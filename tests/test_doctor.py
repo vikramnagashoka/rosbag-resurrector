@@ -43,6 +43,73 @@ class TestIndividualChecks:
         r = _check_index_path()
         assert r.status in {"pass", "warn", "fail"}
 
+
+class TestIndexLocation:
+    """Would catch: "Index location OK" for a ~/.resurrector the user can't write (what old .deb
+    installs under `sudo -E` left behind: every scan then fails), and a check of ~/.resurrector
+    while the CLI uses RESURRECTOR_HOME or RESURRECTOR_DB_PATH."""
+
+    needs_permissions = pytest.mark.skipif(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="POSIX permissions as a non-root user",
+    )
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        for var in ("RESURRECTOR_HOME", "RESURRECTOR_DB_PATH"):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_follows_resurrector_home_and_db_path(self, tmp_path, monkeypatch):
+        home = tmp_path / "state"
+        home.mkdir()
+        monkeypatch.setenv("RESURRECTOR_HOME", str(home))
+        assert str(home) in _check_index_path().detail
+        db = tmp_path / "custom" / "idx.db"
+        db.parent.mkdir()
+        db.write_bytes(b"x")
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+        r = _check_index_path()
+        assert r.status == "pass" and str(db) in r.detail
+
+    @needs_permissions
+    def test_unwritable_home_fails_with_chown(self, tmp_path, monkeypatch):
+        home = tmp_path / "home" / ".resurrector"
+        home.mkdir(parents=True)
+        monkeypatch.setenv("RESURRECTOR_HOME", str(home))
+        home.chmod(0o555)
+        try:
+            r = _check_index_path()
+        finally:
+            home.chmod(0o755)
+        assert r.status == "fail" and "not writable" in r.detail
+        assert r.fix_hint == f'sudo chown -R "$USER" {home}'
+
+    @needs_permissions
+    def test_unwritable_index_file_fails(self, tmp_path, monkeypatch):
+        home = tmp_path / ".resurrector"
+        home.mkdir()
+        db = home / "index.db"
+        db.write_bytes(b"x")
+        monkeypatch.setenv("RESURRECTOR_HOME", str(home))
+        db.chmod(0o444)
+        try:
+            r = _check_index_path()
+        finally:
+            db.chmod(0o644)
+        assert r.status == "fail" and str(db) in r.detail
+
+    @needs_permissions
+    def test_custom_db_folder_is_never_chowned(self, tmp_path, monkeypatch):
+        shared = tmp_path / "data"
+        shared.mkdir()
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(shared / "idx.db"))
+        shared.chmod(0o555)
+        try:
+            r = _check_index_path()
+        finally:
+            shared.chmod(0o755)
+        assert r.status == "fail" and "chown" not in r.fix_hint and "RESURRECTOR_DB_PATH" in r.fix_hint
+
     def test_allowed_roots_reads_env(self, monkeypatch):
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.sep + "tmp")
         r = _check_allowed_roots()

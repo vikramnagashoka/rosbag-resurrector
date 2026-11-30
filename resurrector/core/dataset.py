@@ -124,7 +124,8 @@ class DatasetManager:
     ``manifest.json`` so the dataset is byte-for-byte reproducible.
 
     Args:
-        db_path: Custom index DB. ``None`` uses ``~/.resurrector/index.db``.
+        db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
+            ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
 
     Example::
 
@@ -144,8 +145,10 @@ class DatasetManager:
     """
 
     def __init__(self, db_path: str | Path | None = None):
-        from resurrector.ingest.indexer import DEFAULT_INDEX_PATH
-        self.db_path = Path(db_path) if db_path else DEFAULT_INDEX_PATH
+        # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
+        # so datasets and scanned bags share one index.
+        from resurrector.core.paths import default_index_path
+        self.db_path = Path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = duckdb.connect(str(self.db_path))
         self._init_schema()

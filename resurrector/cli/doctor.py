@@ -66,16 +66,61 @@ def _check_module(name: str, feature: str, fix: str, tier: str = "core") -> Chec
         return CheckResult(feature, "warn", f"{name} not installed", fix, tier=tier)
 
 
+def _owner(path: Path) -> str:
+    try:
+        import pwd
+
+        return pwd.getpwuid(path.stat().st_uid).pw_name
+    except (ImportError, KeyError, OSError):
+        return ""
+
+
+def _unwritable_index(db: Path) -> CheckResult | None:
+    """A fail when the index folder or file exists but this user can't write it.
+
+    Old .deb installs run with `sudo -E` left ~/.resurrector owned by root;
+    then every scan and the demo fail with "Permission denied".
+    """
+    import shlex
+
+    from resurrector.core.paths import resurrector_home
+
+    index_dir = db.parent
+    if os.access(index_dir, os.W_OK | os.X_OK):
+        if not db.exists() or os.access(db, os.R_OK | os.W_OK):
+            return None
+        problem = db
+    else:
+        problem = index_dir
+    owner = _owner(problem)
+    detail = (f"{problem} is not writable by you" + (f" (owned by {owner})" if owner else "")
+              + "; scans and the demo will fail")
+    if os.name == "nt":
+        return CheckResult("Index location", "fail", detail, f"Give your user write access to {problem}")
+    if index_dir == resurrector_home():
+        fix = f'sudo chown -R "$USER" {shlex.quote(str(index_dir))}'
+    elif problem == db:
+        fix = f'sudo chown "$USER" {shlex.quote(str(db))}'
+    else:  # a custom RESURRECTOR_DB_PATH folder: don't suggest taking it over
+        fix = "Set RESURRECTOR_DB_PATH to a file in a folder you can write to"
+    return CheckResult("Index location", "fail", detail, fix)
+
+
 def _check_index_path() -> CheckResult:
-    home = Path.home()
-    index_dir = home / ".resurrector"
+    """The index the CLI and dashboard use: RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db."""
+    from resurrector.core.paths import default_index_path
+
+    db = default_index_path()
+    index_dir = db.parent
     if not index_dir.exists():
         return CheckResult(
             "Index location", "warn", f"{index_dir} does not exist yet",
             "Will be created on first scan — no action needed",
         )
+    unwritable = _unwritable_index(db)
+    if unwritable is not None:
+        return unwritable
     try:
-        db = index_dir / "index.db"
         if db.exists():
             size_mb = db.stat().st_size / (1024 * 1024)
             return CheckResult(
@@ -87,7 +132,7 @@ def _check_index_path() -> CheckResult:
     except OSError as e:
         return CheckResult(
             "Index location", "fail", f"cannot access: {e}",
-            "Check permissions on ~/.resurrector/",
+            f"Check permissions on {index_dir}",
         )
 
 

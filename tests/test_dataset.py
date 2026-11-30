@@ -336,3 +336,34 @@ class TestFailedExportCleanup:
         with pytest.raises(TopicNotFoundError, match=f"not in {healthy_bag.name}"):
             mgr.export_version("ds", "1.0", str(tmp_dir / "exports"))
         assert not (tmp_dir / "exports").exists()
+
+
+class TestDefaultIndex:
+    """Would catch: datasets written to ~/.resurrector/index.db while `scan` (BagIndex) follows
+    RESURRECTOR_HOME or RESURRECTOR_DB_PATH, leaving two indexes that each miss half the data."""
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        for var in ("RESURRECTOR_HOME", "RESURRECTOR_DB_PATH"):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_datasets_and_bags_share_the_index(self, tmp_path, monkeypatch):
+        from resurrector.ingest.indexer import BagIndex
+
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "state"))
+        mgr = DatasetManager()
+        idx = BagIndex()
+        try:
+            assert mgr.db_path == idx.db_path == tmp_path / "state" / "index.db"
+        finally:
+            idx.close()
+            mgr.close()
+
+    def test_db_path_override_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "state"))
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "custom" / "idx.db"))
+        mgr = DatasetManager()
+        try:
+            assert mgr.db_path == tmp_path / "custom" / "idx.db"
+        finally:
+            mgr.close()
