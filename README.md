@@ -741,7 +741,7 @@ That rule applies to: dashboard plotting, sync, health checks, density, cross-ba
 
 Two formats are explicit exceptions: **NumPy `.npz`** is bounded by total converted-array size and hard-capped at 1 M rows (use Parquet for larger topics — clear `LargeTopicError` is raised). The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics > 1 M messages unless the user passes `force=True`.
 
-The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds a 10 M-message synthetic bag and asserts peak RSS deltas across every workflow. Run it locally with `pytest -m slow`.
+The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 120,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
 
 ### Tuning the bounds
 

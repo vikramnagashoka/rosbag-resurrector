@@ -1,15 +1,14 @@
 """Memory-regression tests for the v0.4.0 performance contract.
 
-Builds a large synthetic bag once per session (cached on disk) and
-asserts that every workflow advertised as bounded-memory in the README
-keeps peak RSS delta under its budget. Marked ``@pytest.mark.slow``;
-opt in via ``pytest -m slow``. CI runs slow tests on the wheel-smoke
-job only — PRs stay fast.
+Builds synthetic bags once per session and asserts that every workflow
+advertised as bounded-memory in the README keeps peak RSS delta under
+its budget. Marked ``@pytest.mark.slow``; opt in via ``pytest -m slow``.
+CI runs them in the ``memory-regression`` job.
 
-The fixture is a 100k-message bag (small enough to build in a few
-seconds locally) but the assertions verify the *streaming property* —
-peak RSS should be a small constant regardless of bag size. Bumping
-the fixture to 10M would slow the suite without proving anything new.
+The bags are small (32,500 to 120,000 messages) so the suite runs in
+seconds. A fixed budget only catches a whole-topic load when that load
+costs more than the budget on the fixture; the synced-export bag is
+sized for that (its whole synced table costs several hundred MB).
 """
 
 from __future__ import annotations
