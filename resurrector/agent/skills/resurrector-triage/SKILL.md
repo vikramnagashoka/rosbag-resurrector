@@ -13,7 +13,11 @@ some moment, or what differs between two runs.
 The tools are available as MCP tools (`bag_summary`, `health_check`, ...) when
 the `resurrector` server is connected. Without MCP, run the same tool from a
 shell: `resurrector tool <name> --bag run.mcap --key value`. It prints the
-same JSON.
+same JSON. If the shell can't find `resurrector`, look for it at
+`~/.local/bin/resurrector` (pipx, uv tool), `.venv/bin/resurrector` in the
+project, or `/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector`
+(the macOS app), or ask the user to run `command -v resurrector` in a
+terminal where it works and give you the path.
 
 ## Steps
 

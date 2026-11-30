@@ -42,6 +42,8 @@ pip install mcap mcap-ros2-support
 
 The venv step matters on macOS (Sonoma+) and recent Ubuntu/Debian, where a bare `pip install` outside a virtualenv fails with `error: externally-managed-environment` (PEP 668). If you already manage Python environments with `uv`, `pipx`, `poetry`, or conda, install with whatever you normally use — `pipx install rosbag-resurrector` is a good one-liner if you only need the CLI.
 
+**The `resurrector` command and PATH.** No Python package can add itself to PATH when it installs. A venv's `resurrector` is on PATH only while the venv is active. `pipx install rosbag-resurrector` and `uv tool install rosbag-resurrector` link the command into `~/.local/bin`; if they warn that the folder isn't on PATH, run `pipx ensurepath` or `uv tool update-shell` once and open a new terminal. If your shell says `command not found: resurrector`, run it by its full path, for example `.venv/bin/resurrector doctor` or `~/.local/bin/resurrector doctor`: the "Command line" part of doctor's report prints the fix for your install. `.venv/bin/python -m resurrector` works too.
+
 Optional extras unlock specific features (vision/CLIP, live ROS 2 bridge, additional export formats) — see [Optional Extras](#optional-extras) below.
 
 ### Standalone binaries
@@ -88,7 +90,7 @@ Don't have a bag handy yet? You can explore the entire pipeline using a syntheti
 resurrector doctor
 ```
 
-Prints a pass / warn / fail grid for Python version, the MCAP parser, the DuckDB index path, optional vision/bridge dependencies, and dashboard configuration. Tells you exactly which features are ready to use with your current install.
+Prints a pass / warn / fail grid for Python version, the MCAP parser, the DuckDB index path, optional vision/bridge dependencies, and dashboard configuration, and says whether typing `resurrector` in a new terminal runs this install. Tells you exactly which features are ready to use with your current install.
 
 ### Step 2 — Generate a sample bag (5 seconds)
 

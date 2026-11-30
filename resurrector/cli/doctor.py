@@ -28,6 +28,7 @@ class CheckResult:
     fix_hint: str = ""
     # "core"     — required for the basic install to work; warn/fail counts toward summary
     # "optional" — extras (vision, bridge, watch, …); not installed by default and not a problem
+    # "setup"    — the user's shell (is `resurrector` on PATH); shown with its fix, not counted
     tier: str = "core"
 
 
@@ -105,6 +106,220 @@ def _check_allowed_roots() -> CheckResult:
     )
 
 
+def _same_file(a: str | Path, b: str | Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _under(child: str | Path, parent: str | Path) -> bool:
+    try:
+        return Path(child).resolve().is_relative_to(Path(parent).resolve())
+    except (OSError, ValueError):
+        return False
+
+
+# Where the DMG app's "Install Command" (and the frozen fix below) links the CLI.
+_FROZEN_LINK = Path("/usr/local/bin/resurrector")
+
+
+def _install_kind() -> str:
+    """How this install was made, from where it lives.
+
+    One of frozen, uv-tool, uvx, pipx, pipx-run, pixi, conda, venv or plain.
+    """
+    if getattr(sys, "frozen", False):
+        return "frozen"
+    prefix = Path(sys.prefix)
+    parts = [p.lower() for p in prefix.parts]
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
+    if uv_tool_dir and prefix.parent == Path(uv_tool_dir).expanduser():
+        return "uv-tool"
+    pipx_home = os.environ.get("PIPX_HOME", "").strip()
+    if pipx_home:
+        root = Path(pipx_home).expanduser()
+        if prefix.parent == root / "venvs":
+            return "pipx"
+        if prefix.parent == root / ".cache":
+            return "pipx-run"
+    if prefix.parent.name.startswith("archive-v") and "uv" in parts:
+        return "uvx"
+    if prefix.parent.name == "tools" and "uv" in parts and (prefix / "uv-receipt.toml").is_file():
+        return "uv-tool"
+    if any("pipx" in p for p in parts):
+        if prefix.parent.name == "venvs":
+            return "pipx"
+        if prefix.parent.name == ".cache":
+            return "pipx-run"
+    if ".pixi" in prefix.parts:
+        return "pixi"
+    if (prefix / "conda-meta").is_dir():
+        return "conda"
+    if sys.prefix != sys.base_prefix:
+        return "venv"
+    return "plain"
+
+
+def _shell_name() -> str:
+    return Path(os.environ.get("SHELL", "")).name
+
+
+def _activate(folder: Path) -> str:
+    """The command that activates the venv whose scripts are in ``folder``, for this shell."""
+    import shlex
+
+    from resurrector.core.invocation import WINDOWS, _ps_quote
+
+    if WINDOWS:
+        return f"& {_ps_quote(str(folder / 'Activate.ps1'))}"
+    script = {"fish": "activate.fish", "csh": "activate.csh", "tcsh": "activate.csh"}.get(_shell_name(), "activate")
+    return f"source {shlex.quote(str(folder / script))}"
+
+
+def _conda_env() -> str:
+    import shlex
+
+    prefix = Path(sys.prefix)
+    if prefix.parent.name == "envs":
+        return shlex.quote(prefix.name)
+    if (prefix / "condabin").is_dir() or (prefix / "envs").is_dir():
+        return "base"
+    return shlex.quote(str(prefix))  # a `conda create -p <path>` env
+
+
+def _prepend(folder: Path) -> tuple[str, str]:
+    """(fix, note) that puts ``folder`` first on PATH in new terminals."""
+    import shlex
+
+    from resurrector.core.invocation import WINDOWS, _ps_quote
+
+    if WINDOWS:
+        user_path = "[Environment]::GetEnvironmentVariable('Path','User')"
+        return (f"[Environment]::SetEnvironmentVariable('Path', {_ps_quote(str(folder) + ';')} + {user_path}, 'User')",
+                "then open a new terminal")
+    shell = _shell_name()
+    if shell == "fish":
+        return f"fish_add_path --move {shlex.quote(str(folder))}", ""
+    line = "export PATH=" + shlex.quote(str(folder)) + ':"$PATH"'
+    if shell == "zsh":
+        rc = '"${ZDOTDIR:-$HOME}/.zshrc"'
+    elif shell == "bash":
+        rc = "~/.bash_profile" if sys.platform == "darwin" else "~/.bashrc"
+    else:
+        return line, "add it to your shell's startup file"
+    return f"echo {shlex.quote(line)} >> {rc}", "then open a new terminal"
+
+
+def _env_fix(kind: str) -> tuple[str, str] | None:
+    """The fix for installs a shell reaches by activating them (venv, conda, pixi)."""
+    import shlex
+
+    if kind == "conda":
+        return f"conda activate {_conda_env()}", "in each new terminal"
+    if kind == "pixi":
+        project = Path(sys.prefix).parents[2]  # <project>/.pixi/envs/<env>
+        return f"cd {shlex.quote(str(project))} && pixi shell", "pixi puts the environment on PATH inside `pixi shell`"
+    return None
+
+
+def _path_fix(exe: Path) -> tuple[str, str]:
+    """(copy-pasteable fix, note) that puts ``exe``'s install on PATH when nothing is there."""
+    import shlex
+
+    from resurrector.core.invocation import WINDOWS
+
+    kind = _install_kind()
+    if kind == "uv-tool":
+        return "uv tool update-shell", "then open a new terminal"
+    if kind == "pipx":
+        return "pipx ensurepath", "then open a new terminal"
+    if kind == "uvx":
+        return ("uv tool install rosbag-resurrector && uv tool update-shell",
+                "uvx runs a temporary copy; this installs it and puts uv's bin folder on PATH; then open a new terminal")
+    if kind == "pipx-run":
+        return ("pipx install rosbag-resurrector && pipx ensurepath",
+                "pipx run uses a temporary copy; this installs it and puts pipx's bin folder on PATH; "
+                "then open a new terminal")
+    env_fix = _env_fix(kind)
+    if env_fix:
+        return env_fix
+    if kind == "venv":
+        return _activate(exe.parent), "run it in each new terminal, or install with pipx or uv tool to keep the command"
+    if kind == "frozen" and not WINDOWS and Path(os.path.abspath(exe)) != _FROZEN_LINK \
+            and not _same_file(exe, _FROZEN_LINK):
+        note = "or open the app and choose Install Command" if ".app/" in str(exe) else ""
+        return (f"sudo mkdir -p {_FROZEN_LINK.parent} && sudo ln -sf {shlex.quote(str(exe))} {_FROZEN_LINK}",
+                note)
+    return _prepend(exe.parent)
+
+
+def _shadow_fix(exe: Path) -> tuple[str, str]:
+    """(fix, note) that makes ``exe`` win over another ``resurrector`` earlier on PATH.
+
+    The tool fixes (update-shell, ensurepath, a /usr/local/bin link) only add
+    a folder that's already there, so they can't change the order.
+    """
+    kind = _install_kind()
+    env_fix = _env_fix(kind)
+    if env_fix:
+        return env_fix
+    if kind == "venv":
+        return _activate(exe.parent), "activating puts the venv first"
+    return _prepend(exe.parent)
+
+
+def _lookup_path() -> str:
+    """PATH as a new terminal sees it.
+
+    uvx and ``pipx run`` put their temporary copy's folder first for the one
+    command they run, and ``uv run`` puts the project venv first; none of
+    those stay on PATH afterwards.
+    """
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    if _install_kind() in ("uvx", "pipx-run"):
+        entries = [e for e in entries if not _under(e, sys.prefix)]
+    elif os.environ.get("UV") and entries and _under(entries[0], sys.prefix):
+        entries = entries[1:]
+    return os.pathsep.join(entries)
+
+
+def _is_shim(found: str) -> bool:
+    """A pyenv / asdf / mise shim, which runs whichever install that tool picks."""
+    p = Path(found)
+    return p.parent.name == "shims" and any(k in str(p).lower() for k in ("pyenv", "asdf", "mise"))
+
+
+def _check_on_path() -> CheckResult:
+    """Whether typing `resurrector` in a new terminal runs this install, with the fix for this kind of install.
+
+    The agent tools' commands and hints name the install by full path (see
+    resurrector.core.invocation), so this matters for typing the command by
+    hand and for MCP host configs written with a bare name.
+    """
+    from resurrector.core.invocation import shell_line, this_executable
+
+    name = "resurrector on PATH"
+    me = this_executable()
+    found = shutil.which("resurrector", path=_lookup_path())
+    if found and (me is None or _same_file(found, me)):
+        return CheckResult(name, "pass", found, tier="setup")
+    if found and _is_shim(found):
+        return CheckResult(name, "pass", f"{found}, a version-manager shim (`pyenv which resurrector` "
+                           "or its equivalent shows which install it runs)", tier="setup")
+    if me is None:
+        return CheckResult(name, "warn", "not on PATH (running from source?)",
+                           shell_line([sys.executable, "-m", "resurrector", "--help"]), tier="setup")
+    if found:
+        fix, note = _shadow_fix(me)
+        detail = (f"{found} comes first on PATH, not this install ({me}); "
+                  "uninstall that copy, or put this one first")
+    else:
+        fix, note = _path_fix(me)
+        detail = f"not on PATH; this install is {me}"
+    return CheckResult(name, "warn", detail + (f"; {note}" if note else ""), fix, tier="setup")
+
+
 def _check_converter(name: str, feature: str) -> CheckResult:
     path = shutil.which(name)
     if path:
@@ -174,6 +389,8 @@ def run_all_checks() -> list[CheckResult]:
         _check_module("PIL", "Image decoding", "pip install Pillow (should be bundled)"),
         _check_index_path(),
         _check_allowed_roots(),
+        # --- shell setup ---
+        _check_on_path(),
         # --- optional extras ---
         # Quote the package spec so zsh (default on macOS) doesn't try
         # to glob the [extras] brackets and refuse the command.
@@ -215,7 +432,7 @@ def run_all_checks() -> list[CheckResult]:
 
 
 def render(results: list[CheckResult]) -> tuple[int, int, int]:
-    """Print core + optional tables and return (pass_count, warn_count, fail_count).
+    """Print the core table, the command-line check and the optional table; return (pass, warn, fail) counts.
 
     Only core warnings/failures count toward the summary — missing optional
     extras shouldn't make a fresh install look broken.
@@ -223,6 +440,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
     console = Console()
 
     core = [r for r in results if r.tier == "core"]
+    setup = [r for r in results if r.tier == "setup"]
     optional = [r for r in results if r.tier == "optional"]
 
     core_table = Table(title="Core install", show_header=True, header_style="bold")
@@ -244,6 +462,19 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         else:
             failed += 1
     console.print(core_table)
+
+    if setup:
+        # The shell, not the install: shown with the fix, not counted in the
+        # summary. Plain lines, not a table: a table cell cuts a long path
+        # with "…", and the fix has to copy whole.
+        console.print()
+        console.print("[bold]Command line[/bold]")
+        for r in setup:
+            console.print(f"{_style(r.status)} {escape(r.name)}")
+            console.print("  " + r.detail, markup=False, highlight=False, soft_wrap=True)
+            if r.fix_hint:
+                console.print("  To fix, run:", markup=False, highlight=False)
+                console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
 
     if optional:
         opt_table = Table(

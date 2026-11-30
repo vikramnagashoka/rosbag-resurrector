@@ -436,8 +436,8 @@ resurrector dashboard`}</CodeBlock>
 
           <h3 style={h3Style}>"resurrector doctor" fails on a check</h3>
           <p style={pStyle}>
-            Each row prints the exact <Code>pip install</Code> command needed. Re-run{' '}
-            <Code>resurrector doctor</Code> after installing.
+            Each row prints the command that fixes it. Re-run{' '}
+            <Code>resurrector doctor</Code> afterwards.
           </p>
         </section>
 

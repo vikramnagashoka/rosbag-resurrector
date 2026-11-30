@@ -11,7 +11,11 @@ Use this when someone wants training data (LeRobot, RLDS, Parquet) from a set
 of bags.
 
 The tools are MCP tools when the `resurrector` server is connected; otherwise
-run `resurrector tool <name> ...` in a shell for the same JSON.
+run `resurrector tool <name> ...` in a shell for the same JSON. If the shell
+can't find `resurrector`, look for it at `~/.local/bin/resurrector`,
+`.venv/bin/resurrector` or
+`/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector`, or ask the
+user to run `command -v resurrector` in a terminal where it works.
 
 ## Steps
 

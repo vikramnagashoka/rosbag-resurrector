@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import io
 import os
+import sys
+from pathlib import Path
+
+import pytest
 
 from rich.console import Console
 
@@ -122,3 +126,289 @@ class TestOptionalExportChecks:
         r = doctor._check_lerobot()
         assert r.status == "warn"
         assert "3.12" in r.detail and "3.11" in r.detail
+
+
+
+class TestOnPath:
+    """`resurrector on PATH`: is the command this install, and what fixes it for this kind of install.
+
+    Would catch: a pass when a different install shadows this one or when
+    uvx / `uv run` put a temporary copy on PATH for one command, a fix that
+    names the wrong tool or can't change PATH order, and a fix cut off or
+    broken by the characters in a path.
+    """
+
+    @pytest.fixture
+    def install(self, tmp_path, monkeypatch):
+        import sys
+
+        from resurrector.core import invocation
+        from tests.fixtures.console_script import write_console_script
+
+        prefix = tmp_path / "prefix"
+        exe = write_console_script(prefix / "bin")
+        state = {"exe": exe, "prefix": prefix}
+        monkeypatch.setattr(invocation, "this_executable", lambda: state["exe"])
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        for var in ("UV_TOOL_DIR", "PIPX_HOME", "UV", "ZDOTDIR"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
+        monkeypatch.setenv("SHELL", "/bin/zsh")
+
+        def at(new_prefix, exe_path=None, venv=False):
+            new_prefix.mkdir(parents=True, exist_ok=True)
+            monkeypatch.setattr(sys, "prefix", str(new_prefix))
+            monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base") if venv else str(new_prefix))
+            state["prefix"] = new_prefix
+            if exe_path is not None:
+                state["exe"] = exe_path
+            return state["exe"]
+
+        state["at"] = at
+        return state
+
+    @staticmethod
+    def check():
+        from resurrector.cli.doctor import _check_on_path
+
+        return _check_on_path()
+
+    def test_pass_when_path_finds_this_install(self, install, monkeypatch):
+        monkeypatch.setenv("PATH", str(install["exe"].parent))
+        r = self.check()
+        assert r.status == "pass" and r.detail == str(install["exe"]) and r.tier == "setup"
+
+    # --- fixes when the command is missing ---
+
+    @pytest.mark.parametrize("shell", ["zsh", "bash"])
+    def test_plain_install_fix_puts_the_folder_on_path_when_run(self, install, tmp_path, monkeypatch, shell):
+        """Runs the printed fix in a real shell with a sandbox HOME, then checks a new shell's PATH."""
+        import shutil as sh
+        import subprocess
+
+        exe_shell = sh.which(shell)
+        if exe_shell is None:
+            pytest.skip(f"{shell} not installed")
+        folder = tmp_path / 'My "Tools" $5 `x`' / "bin"
+        install["at"](tmp_path / "prefix", write_console_script_at(folder))
+        monkeypatch.setenv("SHELL", exe_shell)
+        r = self.check()
+        assert r.status == "warn" and f"this install is {install['exe']}" in r.detail
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        subprocess.run([exe_shell, "-c", r.fix_hint], env=env, check=True)
+        rc = {"zsh": ".zshrc", "bash": ".bash_profile" if sys.platform == "darwin" else ".bashrc"}[shell]
+        out = subprocess.run([exe_shell, "-c", f'. "$HOME/{rc}"; printf %s "$PATH"'], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        assert out.split(":")[0] == str(folder)
+        assert not (tmp_path / "x").exists()  # the backtick didn't run anything
+
+    def test_zsh_fix_honours_zdotdir(self, install, monkeypatch):
+        assert '"${ZDOTDIR:-$HOME}/.zshrc"' in self.check().fix_hint
+
+    def test_fish_uses_fish_add_path(self, install, monkeypatch):
+        monkeypatch.setenv("SHELL", "/usr/local/bin/fish")
+        assert self.check().fix_hint == f"fish_add_path --move {install['exe'].parent}"
+
+    @pytest.mark.parametrize("shell,script", [("zsh", "activate"), ("fish", "activate.fish"), ("tcsh", "activate.csh")])
+    def test_venv_activates_for_this_shell(self, install, tmp_path, monkeypatch, shell, script):
+        install["at"](install["prefix"], venv=True)
+        monkeypatch.setenv("SHELL", f"/bin/{shell}")
+        r = self.check()
+        assert r.fix_hint == f"source {install['exe'].parent / script}"
+        assert "pipx or uv tool" in r.detail
+
+    @pytest.mark.parametrize("parts,receipt,fix", [
+        ((".local", "share", "uv", "tools", "rosbag-resurrector"), True, "uv tool update-shell"),
+        (("Library", "Application Support", "pipx", "venvs", "rosbag-resurrector"), False, "pipx ensurepath"),
+        ((".cache", "uv", "archive-v0", "Xy12"), False,
+         "uv tool install rosbag-resurrector && uv tool update-shell"),
+        ((".local", "pipx", ".cache", "d059dc3"), False, "pipx install rosbag-resurrector && pipx ensurepath"),
+    ], ids=["uv tool", "pipx", "uvx", "pipx run"])
+    def test_tool_installers_name_their_own_fix(self, install, tmp_path, parts, receipt, fix):
+        prefix = tmp_path.joinpath(*parts)
+        install["at"](prefix, venv=True)
+        if receipt:
+            (prefix / "uv-receipt.toml").write_text("")
+        assert self.check().fix_hint == fix
+
+    def test_a_venv_under_uv_tools_without_a_receipt_is_a_venv(self, install, tmp_path):
+        install["at"](tmp_path / "code" / "uv" / "tools" / "myvenv", venv=True)
+        assert self.check().fix_hint.startswith("source ")
+
+    def test_custom_tool_homes(self, install, tmp_path, monkeypatch):
+        monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "mytools"))
+        install["at"](tmp_path / "mytools" / "rosbag-resurrector", venv=True)
+        assert self.check().fix_hint == "uv tool update-shell"
+        monkeypatch.delenv("UV_TOOL_DIR")
+        monkeypatch.setenv("PIPX_HOME", str(tmp_path / "apps"))
+        install["at"](tmp_path / "apps" / "venvs" / "rosbag-resurrector", venv=True)
+        assert self.check().fix_hint == "pipx ensurepath"
+
+    def test_conda_envs(self, install, tmp_path):
+        named = tmp_path / "miniconda3" / "envs" / "ros"
+        (named / "conda-meta").mkdir(parents=True)
+        install["at"](named)
+        assert self.check().fix_hint == "conda activate ros"
+        root = tmp_path / "miniconda3"
+        (root / "conda-meta").mkdir()
+        (root / "condabin").mkdir()
+        install["at"](root)
+        assert self.check().fix_hint == "conda activate base"
+        by_path = tmp_path / "proj" / "env"
+        (by_path / "conda-meta").mkdir(parents=True)
+        install["at"](by_path)
+        assert self.check().fix_hint == f"conda activate {by_path}"
+
+    def test_pixi_env_says_pixi_shell(self, install, tmp_path):
+        env = tmp_path / "rosproj" / ".pixi" / "envs" / "default"
+        (env / "conda-meta").mkdir(parents=True)
+        install["at"](env)
+        assert self.check().fix_hint == f"cd {tmp_path / 'rosproj'} && pixi shell"
+
+    def test_macos_app_gets_a_symlink_into_usr_local_bin(self, install, tmp_path, monkeypatch):
+        import shlex
+
+        app_exe = tmp_path / "RosBag Resurrector.app" / "Contents" / "MacOS" / "resurrector"
+        app_exe.parent.mkdir(parents=True)
+        app_exe.write_text("")
+        install["at"](tmp_path, app_exe)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        r = self.check()
+        assert r.fix_hint == ("sudo mkdir -p /usr/local/bin && sudo ln -sf "
+                              f"{shlex.quote(str(app_exe))} /usr/local/bin/resurrector")
+        assert "Install Command" in r.detail
+
+    def test_frozen_binary_already_in_usr_local_bin_is_never_linked_to_itself(self, install, monkeypatch):
+        """`ln -sf X X` on macOS replaces the binary with a link to itself."""
+        from resurrector.cli.doctor import _path_fix
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        fix, _ = _path_fix(Path("/usr/local/bin/resurrector"))
+        assert "ln" not in fix and "/usr/local/bin" in fix
+
+    def test_windows_fixes_escape_apostrophes(self, install, tmp_path, monkeypatch):
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "WINDOWS", True)
+        install["at"](install["prefix"], write_console_script_at(tmp_path / "O'Brien" / "Scripts"))
+        fix = self.check().fix_hint
+        assert fix.startswith("[Environment]::SetEnvironmentVariable('Path', '")
+        assert "O''Brien" in fix
+        install["at"](install["prefix"], venv=True)
+        assert "O''Brien" in self.check().fix_hint
+
+    def test_source_checkout_fix_is_quoted(self, install, monkeypatch):
+        import shlex
+
+        install["exe"] = None
+        monkeypatch.setattr(sys, "executable", "/Users/v/AI projects/repo/.venv/bin/python")
+        r = self.check()
+        assert r.status == "warn"
+        assert shlex.split(r.fix_hint) == ["/Users/v/AI projects/repo/.venv/bin/python", "-m", "resurrector", "--help"]
+
+    # --- PATH as a new terminal sees it ---
+
+    def test_uvx_temporary_copy_on_path_is_not_a_pass(self, install, tmp_path, monkeypatch):
+        prefix = tmp_path / ".cache" / "uv" / "archive-v0" / "Xy12"
+        exe = write_console_script_at(prefix / "bin")
+        install["at"](prefix, exe, venv=True)
+        monkeypatch.setenv("PATH", os.pathsep.join([str(prefix / "bin"), "/usr/bin", "/bin"]))
+        monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
+        r = self.check()
+        assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
+
+    def test_uv_run_puts_the_venv_first_for_one_command(self, install, monkeypatch):
+        install["at"](install["prefix"], venv=True)
+        venv_bin = str(install["exe"].parent)
+        monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
+        monkeypatch.setenv("PATH", os.pathsep.join([venv_bin, "/usr/bin", "/bin"]))
+        assert self.check().status == "warn"
+        # Activated as well: still on PATH after uv run.
+        monkeypatch.setenv("PATH", os.pathsep.join([venv_bin, venv_bin, "/usr/bin"]))
+        assert self.check().status == "pass"
+
+    # --- another install comes first ---
+
+    @pytest.mark.parametrize("parts,receipt", [
+        ((".local", "share", "uv", "tools", "rosbag-resurrector"), True),
+        (("Library", "Application Support", "pipx", "venvs", "rosbag-resurrector"), False),
+    ], ids=["uv tool", "pipx"])
+    def test_shadowed_tool_install_gets_a_prepend_not_a_noop(self, install, tmp_path, monkeypatch, parts, receipt):
+        """update-shell / ensurepath do nothing when their folder is already on PATH."""
+        prefix = tmp_path.joinpath(*parts)
+        install["at"](prefix, venv=True)
+        if receipt:
+            (prefix / "uv-receipt.toml").write_text("")
+        other = write_console_script_at(tmp_path / "other" / "bin")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(other.parent), str(install["exe"].parent)]))
+        r = self.check()
+        assert r.status == "warn"
+        assert f"{other} comes first on PATH, not this install ({install['exe']})" in r.detail
+        assert "update-shell" not in r.fix_hint and "ensurepath" not in r.fix_hint
+        assert str(install["exe"].parent) in r.fix_hint and '"${ZDOTDIR:-$HOME}/.zshrc"' in r.fix_hint
+
+    def test_shadowed_venv_says_activate(self, install, tmp_path, monkeypatch):
+        install["at"](install["prefix"], venv=True)
+        other = write_console_script_at(tmp_path / "other" / "bin")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(other.parent), str(install["exe"].parent)]))
+        assert self.check().fix_hint == f"source {install['exe'].parent / 'activate'}"
+
+    def test_version_manager_shim_is_a_pass(self, install, tmp_path, monkeypatch):
+        """Never suggest putting one interpreter's bin ahead of pyenv's shims."""
+        shim = write_console_script_at(tmp_path / ".pyenv" / "shims")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(shim.parent), "/usr/bin"]))
+        r = self.check()
+        assert r.status == "pass" and "shim" in r.detail and r.fix_hint == ""
+
+    # --- rendering ---
+
+    def test_fix_prints_whole_at_80_columns(self, install):
+        """A table cell would cut a long path with an ellipsis; the fix has to copy whole."""
+        import io
+
+        from rich.console import Console
+
+        from resurrector.cli import doctor
+
+        r = self.check()
+        assert r.status == "warn" and len(r.fix_hint) > 60
+        buf = io.StringIO()
+        original = doctor.Console
+        doctor.Console = lambda *a, **k: Console(file=buf, width=80)
+        try:
+            render([CheckResult("Python", "pass", "3.12"), r])
+        finally:
+            doctor.Console = original
+        lines = buf.getvalue().splitlines()
+        assert "    " + r.fix_hint in lines
+        assert not any("…" in line for line in lines if "resurrector" in line)
+
+    def test_listed_in_its_own_tier_not_counted_as_core(self, install):
+        import io
+
+        from rich.console import Console
+
+        from resurrector.cli import doctor
+
+        r = next(r for r in run_all_checks() if r.name == "resurrector on PATH")
+        assert r.tier == "setup" and r.status == "warn"
+        buf = io.StringIO()
+        original = doctor.Console
+        doctor.Console = lambda *a, **k: Console(file=buf, width=200)
+        try:
+            passed, warned, failed = render([CheckResult("Python", "pass", "3.12"), r])
+        finally:
+            doctor.Console = original
+        assert (passed, warned, failed) == (1, 0, 0)
+        assert "Command line" in buf.getvalue() and "Core install looks good" in buf.getvalue()
+
+
+def write_console_script_at(folder):
+    from tests.fixtures.console_script import write_console_script
+
+    return write_console_script(folder)

@@ -40,7 +40,6 @@ import json
 import logging
 import math
 import os
-import shlex
 import sys
 import threading
 import time
@@ -61,6 +60,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.invocation import command_line, self_command, shell_line
 from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
@@ -149,10 +149,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError(
             "path_not_allowed",
             f"{e.path} is outside the folders this server may read.",
-            hint=(
-                "Allow the folder with `resurrector agent install --allow <dir>` (then restart the "
-                "agent), or set RESURRECTOR_ALLOWED_ROOTS for the server."
-            ),
+            hint=_allow_hint(),
             allowed_roots=roots,
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
@@ -384,7 +381,7 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
             result = e.to_dict()
         except pydantic.ValidationError as e:
             result = ToolError("invalid_arguments", _validation_message(e),
-                               hint=f"`resurrector tool {name} --describe` lists the arguments.").to_dict()
+                               hint=f"`{command_line('tool', name, '--describe')}` lists the arguments.").to_dict()
         except Exception as e:  # noqa: BLE001 - every failure becomes a coded error
             result = _map_exception(e)
         finally:
@@ -576,12 +573,33 @@ def suggest_timeout(seconds: float) -> int:
     return max(60, int(math.ceil(seconds * 2 / 60.0) * 60))
 
 
+def agent_install_available() -> bool:
+    """Whether this build has ``resurrector agent install``: hints name only commands that exist."""
+    try:
+        from resurrector.cli.main import app
+    except Exception:  # noqa: BLE001 - no CLI, no command to name
+        return False
+    names = {g.name for g in app.registered_groups}
+    names |= {c.name or getattr(c.callback, "__name__", "") for c in app.registered_commands}
+    return "agent" in names
+
+
 def _raise_timeout_hint(need: int) -> str:
-    return (
-        f"Raise the tool timeout to {need} s with `resurrector agent install --tool-timeout {need}`, then "
-        f"restart the agent. If the server was set up by hand, raise the host's MCP tool timeout and "
-        f"{TOOL_TIMEOUT_ENV} together; raising only {TOOL_TIMEOUT_ENV} lets the host cut the call off."
-    )
+    by_hand = (f"raise the host's MCP tool timeout to {need} s and set {TOOL_TIMEOUT_ENV}={need} for the "
+               f"server, then restart the agent; raising only {TOOL_TIMEOUT_ENV} lets the host cut the call off.")
+    if agent_install_available():
+        return (f"Raise the tool timeout to {need} s with "
+                f"`{command_line('agent', 'install', '--tool-timeout', str(need))}`, then restart the agent. "
+                f"If the server was set up by hand, {by_hand}")
+    return by_hand[0].upper() + by_hand[1:]
+
+
+def _allow_hint() -> str:
+    by_hand = "add the folder to RESURRECTOR_ALLOWED_ROOTS for the server, then restart the agent."
+    if agent_install_available():
+        return (f"Allow the folder with `{command_line('agent', 'install', '--allow')} <dir>` (then restart "
+                f"the agent), or {by_hand}")
+    return by_hand[0].upper() + by_hand[1:]
 
 
 # Settings a terminal run needs to see the bags, cache and decoders this server sees.
@@ -589,13 +607,17 @@ _SHELL_ENV = (HOME_ENV, ALLOWED_ROOTS_ENV, DECODERS_ENV)
 
 
 def _shell_command(name: str, args: dict[str, Any]) -> str:
-    """The ``resurrector tool`` command that makes this call from a terminal."""
-    env = [f"{v}={shlex.quote(os.environ[v])}" for v in _SHELL_ENV if os.environ.get(v, "").strip()]
-    cmd = ["resurrector", "tool", name, "--args", shlex.quote(json.dumps(args, default=str))]
+    """The terminal command that makes this call through this same install.
+
+    Names the install by full path (see :mod:`resurrector.core.invocation`),
+    so it runs whether or not ``resurrector`` is on the terminal's PATH.
+    """
+    env = {v: os.environ[v] for v in _SHELL_ENV if os.environ.get(v, "").strip()}
+    argv = [*self_command(), "tool", name, "--args", json.dumps(args, default=str)]
     spec = REGISTRY.get(name)
     if spec is not None and not spec.read_only:
-        cmd += ["--out", shlex.quote(str(_ctx().out_dir))]
-    return " ".join(env + cmd)
+        argv += ["--out", str(_ctx().out_dir)]
+    return shell_line(argv, env)
 
 
 def _numeric_columns(df) -> list[str]:
@@ -1439,7 +1461,9 @@ def compare_bags(a: str, b: str) -> dict[str, Any]:
     d = diff_bags(pa, pb).to_dict()
     for k, v in list(d.items()):
         if isinstance(v, list) and len(v) > 100:
-            d[k], meta = budget.cap_list(v, 100, hint="Compare fewer topics, or use resurrector diff --json.")
+            d[k], meta = budget.cap_list(v, 100, hint=(
+                f"For the full list, run `{command_line('diff', str(pa), str(pb), '--json', 'diff.json')}` "
+                f"in a terminal."))
             d[f"{k}_total"] = meta["total"]
     return {"a": str(pa), "b": str(pb), **d}
 

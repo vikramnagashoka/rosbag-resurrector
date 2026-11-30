@@ -2217,11 +2217,13 @@ def dashboard(
 def doctor():
     """Verify the install: prints a pass/warn/fail grid for every dependency.
 
-    Two tables: "Core install" (Python version, MCAP parser, DuckDB
-    index, Polars, FastAPI, image decoding via Pillow — all required and
-    bundled) and "Optional extras" (MP4 video export, CLIP local + OpenAI
-    search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS export,
-    mcap CLI, ros2 CLI).
+    "Core install" (Python version, MCAP parser, DuckDB index, Polars,
+    FastAPI, image decoding via Pillow — all required and bundled);
+    "Command line" (whether typing `resurrector` in a new terminal runs
+    this install, with the fix for how it was installed; not counted in
+    the summary); and "Optional extras" (MP4 video export, CLIP local +
+    OpenAI search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS
+    export, mcap CLI, ros2 CLI).
     Each row tells you exactly what to install if missing — for example:
 
       pip install 'rosbag-resurrector[vision]'
@@ -2554,9 +2556,10 @@ def mcp_cmd(
 ):
     """Serve the agent tools over MCP (stdio by default).
 
-    Add it to an agent with `resurrector agent install`, or point any MCP
-    host at `resurrector mcp`. Logs go to stderr; stdout carries only the
-    protocol.
+    Point an MCP host at this command with the argument `mcp`, giving the
+    host the command's full path (`resurrector doctor` shows it): hosts
+    started from the Dock or an editor may not have your shell's PATH.
+    Logs go to stderr; stdout carries only the protocol.
     """
     import sys as _sys
 

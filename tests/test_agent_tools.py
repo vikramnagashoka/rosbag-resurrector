@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from resurrector.agent.cache import AgentCache
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest import custom_decoders
 from resurrector.ingest.parser import unregister_decoder
+from tests.fixtures.console_script import write_console_script
 from tests.fixtures.undecodable_bag import write_msg_folder, write_undecodable_bag
 
 GIZMO_TYPE = "acme_msgs/msg/Gizmo"
@@ -290,25 +292,56 @@ class TestCancelAndTimeout:
         need = e["suggested_timeout_sec"]
         assert need == max(60, math.ceil(e["estimate_sec"] * 2 / 60) * 60)
         assert e["timeout_sec"] == 1.0
-        assert f"--tool-timeout {need}" in e["hint"]
-        assert "host's MCP tool timeout and RESURRECTOR_TOOL_TIMEOUT together" in e["hint"]
+        assert f"Raise the host's MCP tool timeout to {need} s and set RESURRECTOR_TOOL_TIMEOUT={need}" in e["hint"]
         assert "start/end" not in e["hint"]  # a health pass covers the whole bag
+        # `agent install` isn't in this build, so the hint doesn't name it.
+        assert not tools.agent_install_available() and "agent install" not in e["hint"]
 
-    def test_scan_refusal_command_fills_the_cache_from_another_process(self, ctx, demo_bag, monkeypatch):
-        """The hint's terminal command, run as written, makes the refused call return at once."""
+    def test_hints_name_agent_install_once_it_exists(self, ctx, demo_bag, monkeypatch, tmp_path):
+        from resurrector.core.invocation import command_line
+
+        monkeypatch.setattr(tools, "agent_install_available", lambda: True)
+        self._slow_rates(monkeypatch)
+        ctx.tool_timeout_sec = 1.0
+        e = err(tools.call("health_check", {"bag": str(demo_bag)}, ctx), "timeout_risk")
+        need = e["suggested_timeout_sec"]
+        assert f"`{command_line('agent', 'install', '--tool-timeout', str(need))}`" in e["hint"]
+        assert f"set RESURRECTOR_TOOL_TIMEOUT={need}" in e["hint"]  # the by-hand route stays
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
+        e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, tools.make_context(allowed / "o")),
+                "path_not_allowed")
+        assert f"`{command_line('agent', 'install', '--allow')} <dir>`" in e["hint"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
+    @pytest.mark.parametrize("started_by", ["python -m", "console script"])
+    def test_scan_refusal_command_runs_as_written_and_fills_the_cache(self, ctx, demo_bag, monkeypatch,
+                                                                     tmp_path, started_by):
+        """The hint's terminal command, pasted into a shell whose PATH has only the system
+        folders, runs this same install and makes the refused call return at once."""
+        if started_by == "console script":
+            script = write_console_script(tmp_path / "env with space" / "bin")
+            monkeypatch.setattr(sys, "argv", [str(script), "mcp"])
+            prefix = [str(script)]
+        else:
+            from resurrector.core.invocation import self_command
+
+            prefix = self_command()
+            assert prefix[0] == sys.executable and prefix[-2:] == ["-m", "resurrector"]
         self._slow_rates(monkeypatch)
         ctx.tool_timeout_sec = 1.0
         args = {"bag": str(demo_bag), "start": 1.0, "end": 2.0}
         e = err(tools.call("explain_window", args, ctx), "timeout_risk")
         assert e["shell_command"] in e["hint"] and "start/end" not in e["hint"]
         words = shlex.split(e["shell_command"])
-        i = words.index("resurrector")
-        env = dict(w.split("=", 1) for w in words[:i])
-        assert words[i:i + 3] == ["resurrector", "tool", "health_check"]
+        n = next(i for i, w in enumerate(words) if not re.match(r"[A-Z_][A-Z0-9_]*=", w))
+        env = dict(w.split("=", 1) for w in words[:n])
+        assert words[n:n + len(prefix) + 2] == [*prefix, "tool", "health_check"]
         assert Path(json.loads(words[words.index("--args") + 1])["bag"]).resolve() == demo_bag.resolve()
         assert env["RESURRECTOR_HOME"] == os.environ["RESURRECTOR_HOME"]
-        proc = subprocess.run([sys.executable, "-m", "resurrector.cli.main", *words[i + 1:]],
-                              capture_output=True, text=True, env={**os.environ, **env}, timeout=120)
+        proc = subprocess.run(["/bin/sh", "-c", e["shell_command"]], capture_output=True, text=True,
+                              env={**os.environ, "PATH": os.pathsep.join(["/usr/bin", "/bin"])}, timeout=120)
         assert proc.returncode == 0, proc.stderr[-2000:]
         ok(tools.call("explain_window", args, ctx))
 
@@ -342,7 +375,7 @@ class TestCancelAndTimeout:
             r = ok(tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data"}, ctx))
         assert r["timeout_overrun"]["timeout_sec"] == 1e-9
         assert r["timeout_overrun"]["suggested_timeout_sec"] == 60
-        assert "past the" in caplog.text and "--tool-timeout 60" in caplog.text
+        assert "past the" in caplog.text and "MCP tool timeout to 60 s" in caplog.text
         assert "RESURRECTOR_AGENT_LOG" not in os.environ  # logged without the opt-in
         last = json.loads((ctx.home / "agent_calls.jsonl").read_text().splitlines()[-1])
         assert last["tool"] == "topic_stats" and last["over_timeout"] is True and last["timeout_sec"] == 1e-9
@@ -381,7 +414,7 @@ class TestPathsAndDecoders:
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
         ctx = tools.make_context(allowed / "out")
         e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx), "path_not_allowed")
-        assert "--allow" in e["hint"] and str(allowed.resolve()) in e["allowed_roots"]
+        assert "RESURRECTOR_ALLOWED_ROOTS" in e["hint"] and str(allowed.resolve()) in e["allowed_roots"]
 
     def test_undecodable_topic_then_load_definitions_then_retry(self, ctx, tmp_path):
         bag = write_undecodable_bag(tmp_path / "u.mcap")
