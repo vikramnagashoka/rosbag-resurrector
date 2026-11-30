@@ -65,7 +65,14 @@ curl -LO https://github.com/vikramnagashoka/rosbag-resurrector/releases/latest/d
 open RosBag-Resurrector-macos-latest.dmg
 ```
 
-Drag the app to Applications. Same `_latest` filename pattern — the version-tagged `RosBag-Resurrector-vX.Y.Z-macos.dmg` is also attached to each release if you need to pin to a specific version.
+Same `_latest` filename pattern — the version-tagged `RosBag-Resurrector-vX.Y.Z-macos.dmg` is also attached to each release if you need to pin to a specific version.
+
+Drag the app to Applications and open it. It offers to install the `resurrector` command (it asks for your password and links `/usr/local/bin/resurrector` to the app; the link keeps working when you replace the app with a newer version) and to open the dashboard. To link the command yourself instead:
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo ln -sf "/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector" /usr/local/bin/resurrector
+```
 
 > **Note:** the macOS binary isn't notarized yet, so on first launch you'll need to right-click → Open and confirm.
 

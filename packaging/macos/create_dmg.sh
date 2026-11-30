@@ -18,6 +18,9 @@ if [ -z "$VERSION" ]; then
 fi
 DIST_DIR="$ROOT_DIR/dist/macos"
 DMG_NAME="RosBag-Resurrector-v${VERSION}-macos"
+# No version in the app's name: replacing the app with a newer one keeps the
+# /usr/local/bin/resurrector link the app's "Install Command" made working.
+APP_NAME="RosBag Resurrector"
 
 echo "=== Building macOS DMG: ${DMG_NAME} ==="
 
@@ -29,7 +32,7 @@ if [ ! -f "$DIST_DIR/resurrector" ]; then
 fi
 
 # Create a temporary .app bundle structure
-APP_DIR="$DIST_DIR/${DMG_NAME}.app"
+APP_DIR="$DIST_DIR/${APP_NAME}.app"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
@@ -48,7 +51,7 @@ if command -v create-dmg &>/dev/null; then
     create-dmg \
         --volname "RosBag Resurrector" \
         --window-size 600 400 \
-        --icon "${DMG_NAME}.app" 150 200 \
+        --icon "${APP_NAME}.app" 150 200 \
         --app-drop-link 450 200 \
         --no-internet-enable \
         "$DIST_DIR/${DMG_NAME}.dmg" \
@@ -65,7 +68,7 @@ fi
 echo "=== DMG created: $DIST_DIR/${DMG_NAME}.dmg ==="
 echo ""
 echo "To code-sign (optional, requires Apple Developer ID):"
-echo "  codesign --deep --force --sign 'Developer ID Application: Your Name' $APP_DIR"
+echo "  codesign --deep --force --sign 'Developer ID Application: Your Name' \"$APP_DIR\""
 echo ""
 echo "To notarize (optional):"
 echo "  xcrun notarytool submit $DIST_DIR/${DMG_NAME}.dmg --apple-id YOUR_ID --team-id YOUR_TEAM"

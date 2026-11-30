@@ -2591,4 +2591,10 @@ def mcp_cmd(
 
 
 if __name__ == "__main__":
+    # The frozen DMG/DEB build enters here. Opened from Finder, the macOS app
+    # shows its dialog instead of printing help to nowhere.
+    from resurrector.desktop import launched_from_finder, run as run_app
+
+    if launched_from_finder():
+        raise SystemExit(run_app())
     app()
