@@ -197,8 +197,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.export import ExportError, Exporter
 
 bag, out, downsample, fmt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-# Small chunks, so the chunk-bounded part is a sliver of the budget.
-export_module.CHUNK_SIZE = 5_000
+# Default chunk sizes: the budget is checked at what users get.
 # Route engine='auto' to the streaming engine, the one big bags get.
 sync_module.LARGE_TOPIC_THRESHOLD = 0
 
@@ -256,9 +255,11 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
 
     Would catch: the synced table built in memory before writing. On
     this bag that path peaked around 500 MB (and grows with the bag);
-    the streamed path stays near 70 MB, the same at 3x the rows. HDF5
-    and Zarr (the multimodal preset) go through the same stream plus a
-    per-chunk dtype conversion, the header.frame_id strings included.
+    the streamed path stays near 130 MB at the default chunk sizes, the
+    same at 3x the rows. Also catches a sync chunk default as large as
+    the old 50K rows (350-385 MB here). HDF5 and Zarr (the multimodal
+    preset) go through the same stream plus a per-chunk dtype
+    conversion, the header.frame_id strings included.
     """
     import resurrector
 

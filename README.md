@@ -750,6 +750,7 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | Knob | Default | Where it applies | When to change it |
 |---|---|---|---|
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()`, `stream_bucketed_minmax()`, all chunk-streaming exporters | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
+| `chunk_size=` | `10_000` | `iter_synchronize()` and `export(sync=True)`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this. Lower it for many-topic or wide syncs |
 | `max_buffer_messages=` | `100_000` | `bf.sync(engine="streaming")` per-topic lookahead buffer | Raise if a genuine rate mismatch trips `SyncBufferExceededError`; lower to fail faster on misconfigured topics |
 | `max_lateness_ms=` | `0.0` | `bf.sync(out_of_order="reorder")` watermark window | Set > 0 to admit late samples within the window when reordering. Ignored unless `out_of_order="reorder"` |
 | `tolerance_ms=` | required arg | `bf.sync()` match window | Per-call — depends on your sensor rates |
