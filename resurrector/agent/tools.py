@@ -5,7 +5,8 @@ output budget (:mod:`resurrector.agent.budget`). :func:`call` is the single
 dispatch path: it validates arguments, runs the tool with stdout pointed
 at stderr (stray prints must never reach an MCP stdio stream), maps every
 failure to ``{"error": {"code", "message", "hint"}}``, applies the budget,
-and appends to the call log when ``RESURRECTOR_AGENT_LOG=1``.
+and appends to the call log when ``RESURRECTOR_AGENT_LOG=1`` (and always
+for a call that ran past the tool timeout).
 
 Call path::
 
@@ -39,6 +40,7 @@ import json
 import logging
 import math
 import os
+import shlex
 import sys
 import threading
 import time
@@ -59,7 +61,8 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
-from resurrector.core.paths import resurrector_home, validate_path
+from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path
+from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -204,6 +207,9 @@ class AgentContext:
 
 
 _current: contextvars.ContextVar[AgentContext] = contextvars.ContextVar("resurrector_agent_ctx")
+# The running call's (tool name, arguments), per thread: the MCP server runs
+# calls concurrently on one shared context.
+_current_call: contextvars.ContextVar[tuple[str, dict]] = contextvars.ContextVar("resurrector_agent_call")
 
 
 def _ctx() -> AgentContext:
@@ -217,7 +223,9 @@ def make_context(out_dir: str | os.PathLike | None = None, surface: str = "cli")
     home = resurrector_home()
     out = Path(out_dir or os.environ.get(OUT_ENV) or "./resurrector_out").expanduser().resolve()
     timeout = None
-    raw = os.environ.get(TOOL_TIMEOUT_ENV, "").strip()
+    # Only an MCP host enforces a tool timeout. The shell has none, and the
+    # timeout_risk hint sends people there, so the CLI must not refuse too.
+    raw = os.environ.get(TOOL_TIMEOUT_ENV, "").strip() if surface == "mcp" else ""
     if raw:
         try:
             timeout = float(raw)
@@ -366,6 +374,7 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
                            hint="Tools: " + ", ".join(sorted(REGISTRY))).to_dict()
     else:
         token = _current.set(ctx)
+        call_token = _current_call.set((name, args))
         try:
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr):
@@ -379,15 +388,27 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         except Exception as e:  # noqa: BLE001 - every failure becomes a coded error
             result = _map_exception(e)
         finally:
+            _current_call.reset(call_token)
             _current.reset(token)
-    _log_call(ctx, name, args, result, time.monotonic() - started,
-              ctx.cache.hits - hits0, ctx.cache.misses - misses0)
+    seconds = time.monotonic() - started
+    over = bool(ctx.tool_timeout_sec) and seconds > ctx.tool_timeout_sec
+    if over:
+        need = suggest_timeout(seconds)
+        result["timeout_overrun"] = {"seconds": round(seconds, 1), "timeout_sec": ctx.tool_timeout_sec,
+                                     "suggested_timeout_sec": need}
+        logger.warning(
+            "%s took %.0f s, past the %.0f s tool timeout, so the agent host may have cut it off before "
+            "the agent saw the result. %s", name, seconds, ctx.tool_timeout_sec, _raise_timeout_hint(need),
+        )
+    _log_call(ctx, name, args, result, seconds,
+              ctx.cache.hits - hits0, ctx.cache.misses - misses0, over_timeout=over)
     return result
 
 
 def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: float,
-              cache_hits: int, cache_misses: int) -> None:
-    if os.environ.get(AGENT_LOG_ENV, "").strip() != "1":
+              cache_hits: int, cache_misses: int, over_timeout: bool = False) -> None:
+    # Overruns are always logged, so a cut-off call leaves a trace with the fix.
+    if not over_timeout and os.environ.get(AGENT_LOG_ENV, "").strip() != "1":
         return
     err = result.get("error") if isinstance(result, dict) else None
     line = {
@@ -402,6 +423,8 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
         "ms": round(seconds * 1000, 1),
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
+        "over_timeout": over_timeout,
+        "timeout_sec": ctx.tool_timeout_sec,
     }
     try:
         ctx.home.mkdir(parents=True, exist_ok=True)
@@ -497,12 +520,16 @@ def _view(bf: BagFrame, topic: str, start_ns: int | None, end_ns: int | None) ->
     return _TickingTopicView(bf.path, topic, _topic_info(bf, topic), start_ns, end_ns)
 
 
-def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str] | None = None) -> None:
+def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str] | None = None,
+               windowed: bool = False) -> None:
     """Refuse up front when the estimate says the call can't finish within the host's timeout.
 
     ``kind`` is ``"scan"`` (message indexes only) or ``"decode"`` (a scan plus
     decoding ``topics``). ``fraction`` is the share of the bag's time span the
-    call covers; rates are assumed even across the bag.
+    call covers; rates are assumed even across the bag. ``windowed`` means
+    the call's start/end set ``fraction``, so the refusal can suggest a
+    shorter window. The refusal names a timeout to set, how to set it, and
+    the terminal command that makes the same call with no tool timeout.
     """
     ctx = _ctx()
     if not ctx.tool_timeout_sec:
@@ -514,21 +541,61 @@ def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str]
         wanted = set(topics if topics is not None else bf.topic_names)
         decoded = sum(t.message_count for t in meta.topics if t.name in wanted)
         estimate += decoded * fraction / DECODE_MSGS_PER_SEC
-    if estimate > TIMEOUT_RISK_FRACTION * ctx.tool_timeout_sec:
-        need = int(math.ceil(estimate * 2 / 60.0) * 60)
-        raise ToolError(
-            "timeout_risk",
-            f"This call is estimated to take about {estimate:.0f} s, more than "
-            f"{int(TIMEOUT_RISK_FRACTION * 100)}% of the {ctx.tool_timeout_sec:.0f} s tool timeout, "
-            f"so the agent host would likely cut it off.",
-            hint=(
-                f"Raise the timeout with `resurrector agent install --tool-timeout {need}` and restart the "
-                f"agent, narrow start/end, or run the matching `resurrector` command in a shell, which "
-                f"has no host timeout."
-            ),
-            estimate_sec=round(estimate, 1),
-            timeout_sec=ctx.tool_timeout_sec,
-        )
+    if estimate <= TIMEOUT_RISK_FRACTION * ctx.tool_timeout_sec:
+        return
+    need = suggest_timeout(estimate)
+    hint = _raise_timeout_hint(need)
+    if windowed:
+        hint += " Or pass a shorter start/end."
+    command = None
+    name, args = _current_call.get((None, {}))
+    if kind == "scan":
+        # A terminal run fills the shared health cache; this call then returns at once.
+        command = _shell_command("health_check", {"bag": str(bf.path)})
+        hint += (f" Or run `{command}` in a terminal, where no tool timeout applies; the result is "
+                 f"cached, so this call then returns at once.")
+    elif name:
+        command = _shell_command(name, args)
+        hint += f" Or run `{command}` in a terminal, where no tool timeout applies."
+    data: dict[str, Any] = {"estimate_sec": round(estimate, 1), "timeout_sec": ctx.tool_timeout_sec,
+                            "suggested_timeout_sec": need}
+    if command:
+        data["shell_command"] = command
+    raise ToolError(
+        "timeout_risk",
+        f"This call is estimated to take about {estimate:.0f} s, more than "
+        f"{int(TIMEOUT_RISK_FRACTION * 100)}% of the {ctx.tool_timeout_sec:.0f} s tool timeout, "
+        f"so the agent host would likely cut it off.",
+        hint=hint,
+        **data,
+    )
+
+
+def suggest_timeout(seconds: float) -> int:
+    """A tool timeout for a call of about ``seconds``: twice it, in whole minutes, at least 60 s."""
+    return max(60, int(math.ceil(seconds * 2 / 60.0) * 60))
+
+
+def _raise_timeout_hint(need: int) -> str:
+    return (
+        f"Raise the tool timeout to {need} s with `resurrector agent install --tool-timeout {need}`, then "
+        f"restart the agent. If the server was set up by hand, raise the host's MCP tool timeout and "
+        f"{TOOL_TIMEOUT_ENV} together; raising only {TOOL_TIMEOUT_ENV} lets the host cut the call off."
+    )
+
+
+# Settings a terminal run needs to see the bags, cache and decoders this server sees.
+_SHELL_ENV = (HOME_ENV, ALLOWED_ROOTS_ENV, DECODERS_ENV)
+
+
+def _shell_command(name: str, args: dict[str, Any]) -> str:
+    """The ``resurrector tool`` command that makes this call from a terminal."""
+    env = [f"{v}={shlex.quote(os.environ[v])}" for v in _SHELL_ENV if os.environ.get(v, "").strip()]
+    cmd = ["resurrector", "tool", name, "--args", shlex.quote(json.dumps(args, default=str))]
+    spec = REGISTRY.get(name)
+    if spec is not None and not spec.read_only:
+        cmd += ["--out", shlex.quote(str(_ctx().out_dir))]
+    return " ".join(env + cmd)
 
 
 def _numeric_columns(df) -> list[str]:
@@ -803,7 +870,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     _check_decodable(bf, [topic])
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
-    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic])
+    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     expected = (1.0 / info.frequency_hz) if info.frequency_hz else None
     gap_ns = int(expected * 2.0 * 1e9) if expected else None
@@ -944,7 +1011,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         raise ToolError("invalid_arguments", "Pass at least one field.", hint="topic_stats lists numeric fields.")
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
-    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic])
+    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     max_points = max(1, min(int(max_points), MAX_POINTS_CAP))
     avail_budget = budget.max_bytes() - 2048
@@ -1073,7 +1140,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     expr = _compile_row_wise(where)
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
-    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic])
+    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     limit = max(1, min(int(limit), 200))
     min_ns = float(min_duration_ms) * 1e6
@@ -1262,7 +1329,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     _check_decodable(bf, topics)
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
-    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=topics)
+    _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=topics, windowed=True)
     windowed = start is not None or end is not None
     views = {t: (_view(bf, t, s_ns, e_ns + 1) if windowed else bf[t]) for t in topics}
 

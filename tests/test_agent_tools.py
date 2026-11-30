@@ -8,7 +8,9 @@ test_streaming_oom.py checks the same tools for flat memory on a large bag.
 from __future__ import annotations
 
 import json
+import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -275,11 +277,75 @@ class TestCancelAndTimeout:
         err(tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data"}, ctx), "cancelled")
         assert len(calls) == 1
 
-    def test_timeout_risk_refuses_up_front_with_both_fixes(self, ctx, demo_bag):
-        ctx.tool_timeout_sec = 1e-6
+    @staticmethod
+    def _slow_rates(monkeypatch):
+        """Rates slow enough that the demo bag's estimate is minutes."""
+        monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", 10)
+        monkeypatch.setattr(tools, "DECODE_MSGS_PER_SEC", 5)
+
+    def test_refusal_names_a_timeout_and_how_to_set_it(self, ctx, demo_bag, monkeypatch):
+        self._slow_rates(monkeypatch)
+        ctx.tool_timeout_sec = 1.0
         e = err(tools.call("health_check", {"bag": str(demo_bag)}, ctx), "timeout_risk")
-        assert "--tool-timeout" in e["hint"] and "shell" in e["hint"]
-        assert e["estimate_sec"] >= 0 and e["timeout_sec"] == 1e-6
+        need = e["suggested_timeout_sec"]
+        assert need == max(60, math.ceil(e["estimate_sec"] * 2 / 60) * 60)
+        assert e["timeout_sec"] == 1.0
+        assert f"--tool-timeout {need}" in e["hint"]
+        assert "host's MCP tool timeout and RESURRECTOR_TOOL_TIMEOUT together" in e["hint"]
+        assert "start/end" not in e["hint"]  # a health pass covers the whole bag
+
+    def test_scan_refusal_command_fills_the_cache_from_another_process(self, ctx, demo_bag, monkeypatch):
+        """The hint's terminal command, run as written, makes the refused call return at once."""
+        self._slow_rates(monkeypatch)
+        ctx.tool_timeout_sec = 1.0
+        args = {"bag": str(demo_bag), "start": 1.0, "end": 2.0}
+        e = err(tools.call("explain_window", args, ctx), "timeout_risk")
+        assert e["shell_command"] in e["hint"] and "start/end" not in e["hint"]
+        words = shlex.split(e["shell_command"])
+        i = words.index("resurrector")
+        env = dict(w.split("=", 1) for w in words[:i])
+        assert words[i:i + 3] == ["resurrector", "tool", "health_check"]
+        assert Path(json.loads(words[words.index("--args") + 1])["bag"]).resolve() == demo_bag.resolve()
+        assert env["RESURRECTOR_HOME"] == os.environ["RESURRECTOR_HOME"]
+        proc = subprocess.run([sys.executable, "-m", "resurrector.cli.main", *words[i + 1:]],
+                              capture_output=True, text=True, env={**os.environ, **env}, timeout=120)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        ok(tools.call("explain_window", args, ctx))
+
+    def test_decode_refusal_offers_a_shorter_window_and_the_same_call(self, ctx, demo_bag, monkeypatch):
+        self._slow_rates(monkeypatch)
+        ctx.tool_timeout_sec = 1.0
+        args = {"bag": str(demo_bag), "topic": "/imu/data", "fields": ["linear_acceleration.x"]}
+        e = err(tools.call("read_series", args, ctx), "timeout_risk")
+        assert "shorter start/end" in e["hint"] and e["shell_command"] in e["hint"]
+        words = shlex.split(e["shell_command"])
+        assert words[words.index("tool") + 1] == "read_series"
+        assert json.loads(words[words.index("--args") + 1]) == args
+        assert "--out" not in words  # read-only: nothing to write
+
+        e = err(tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data"]}, ctx), "timeout_risk")
+        words = shlex.split(e["shell_command"])
+        assert words[words.index("--out") + 1] == str(ctx.out_dir)
+        assert "start/end" not in e["hint"]
+
+    def test_cli_ignores_the_tool_timeout_and_mcp_reads_it(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_TOOL_TIMEOUT", "30")
+        assert tools.make_context(tmp_path / "o", surface="cli").tool_timeout_sec is None
+        assert tools.make_context(tmp_path / "o", surface="mcp").tool_timeout_sec == 30.0
+
+    def test_call_past_the_timeout_is_logged_with_the_fix(self, ctx, demo_bag, monkeypatch, caplog):
+        # Estimates of zero pass the pre-flight; a 1 ns timeout makes any real call overrun it.
+        monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", math.inf)
+        monkeypatch.setattr(tools, "DECODE_MSGS_PER_SEC", math.inf)
+        ctx.tool_timeout_sec = 1e-9
+        with caplog.at_level("WARNING", logger="resurrector.agent"):
+            r = ok(tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data"}, ctx))
+        assert r["timeout_overrun"]["timeout_sec"] == 1e-9
+        assert r["timeout_overrun"]["suggested_timeout_sec"] == 60
+        assert "past the" in caplog.text and "--tool-timeout 60" in caplog.text
+        assert "RESURRECTOR_AGENT_LOG" not in os.environ  # logged without the opt-in
+        last = json.loads((ctx.home / "agent_calls.jsonl").read_text().splitlines()[-1])
+        assert last["tool"] == "topic_stats" and last["over_timeout"] is True and last["timeout_sec"] == 1e-9
 
     def test_estimate_counts_messages_scanned_and_decoded(self, ctx, demo_bag, monkeypatch):
         # Slow rates make the estimate whole seconds; the formula is what's pinned.
@@ -300,7 +366,9 @@ class TestCancelAndTimeout:
 
     def test_no_timeout_configured_means_no_refusal(self, ctx, demo_bag):
         assert ctx.tool_timeout_sec is None
-        ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
+        r = ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
+        assert "timeout_overrun" not in r
+        assert not (ctx.home / "agent_calls.jsonl").exists()  # no opt-in, no overrun, no log
 
 
 # ---------------------------------------------------------------- paths and decoders
@@ -558,6 +626,20 @@ class TestSurfaces:
         assert runner.invoke(app, ["tool", "bag_summary", "--args", "[1]"]).exit_code == 1
         listing = json.loads(runner.invoke(app, ["tool", "--list"]).stdout)
         assert len(listing["tools"]) == 13
+
+    def test_mcp_decoders_flag_is_recorded_for_terminal_commands(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from resurrector.agent import server
+        from resurrector.cli.main import app
+
+        src = write_msg_folder(tmp_path / "ws" / "src")
+        monkeypatch.setenv(custom_decoders.ENV_VAR, "")  # restored after the test
+        seen = {}
+        monkeypatch.setattr(server, "run", lambda *a, **k: seen.update(env=os.environ[custom_decoders.ENV_VAR]))
+        r = CliRunner().invoke(app, ["mcp", "--decoders", str(src)])
+        assert r.exit_code == 0, r.output
+        assert seen["env"] == str(src.resolve())
 
     def test_mcp_expect_version_mismatch_exits(self):
         from typer.testing import CliRunner

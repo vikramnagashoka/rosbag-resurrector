@@ -2568,8 +2568,11 @@ def mcp_cmd(
             f"Install the matching version: uv tool install rosbag-resurrector=={expect_version}"
         )
         raise typer.Exit(1)
-    from resurrector.ingest.custom_decoders import load_decoders
+    import os as _os
 
+    from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
+
+    load_env_decoders()  # before --decoders joins the variable below, so nothing loads twice
     for p in decoders or []:
         try:
             types = load_decoders(p)
@@ -2577,6 +2580,10 @@ def mcp_cmd(
         except (OSError, ValueError) as e:
             err_console.print(f"Can't load decoders from {p}: {e}")
             raise typer.Exit(1)
+        # Recorded so the terminal commands in timeout_risk hints load the same
+        # definitions (and so share this server's cache keys).
+        prior = _os.environ.get(ENV_VAR, "").strip()
+        _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, str(Path(p).resolve())) if x)
     from resurrector.agent.server import run as run_server
 
     print(f"resurrector mcp {__version__} ({'http' if http else 'stdio'})", file=_sys.stderr)

@@ -73,7 +73,7 @@ def round_sig(x: Any, digits: int = 6) -> Any:
 def clip_strings(obj: Any, key: str | None = None) -> Any:
     """Cut long strings to :data:`STRING_CAP` characters, recursively."""
     if isinstance(obj, str):
-        if key is not None and (key in _EXEMPT_STRING_KEYS or key.endswith("_path")):
+        if key is not None and (key in _EXEMPT_STRING_KEYS or key.endswith(("_path", "_command"))):
             return obj
         if len(obj) > STRING_CAP:
             return obj[: STRING_CAP - 3] + "..."

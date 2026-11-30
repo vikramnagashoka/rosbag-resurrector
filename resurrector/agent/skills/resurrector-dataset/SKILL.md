@@ -40,5 +40,7 @@ run `resurrector tool <name> ...` in a shell for the same JSON.
 - **Topics that can't be decoded stop the export.** Follow the
   `resurrector-custom-messages` skill, or pass `skip_undecodable=true` and
   say which topics were left out.
-- **Long exports can hit the host's tool timeout** (`timeout_risk`). Run
-  `resurrector export` in a shell instead, which has no host timeout.
+- **Long exports can hit the host's tool timeout** (`timeout_risk`). The
+  error's `shell_command` runs the same export in a shell with no tool
+  timeout, writing to the same folder. Run it, or give it to the user with
+  `suggested_timeout_sec` and the fix the hint names.
