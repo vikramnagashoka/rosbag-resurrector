@@ -741,7 +741,7 @@ That rule applies to: dashboard plotting, sync, health checks, density, cross-ba
 
 Two formats are explicit exceptions: **NumPy `.npz`** is bounded by total converted-array size and hard-capped at 1 M rows (use Parquet for larger topics — clear `LargeTopicError` is raised). The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics > 1 M messages unless the user passes `force=True`.
 
-The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds a 10 M-message synthetic bag and asserts peak RSS deltas across every workflow. Run it locally with `pytest -m slow`.
+The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 120,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
 
 ### Tuning the bounds
 
@@ -750,6 +750,7 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | Knob | Default | Where it applies | When to change it |
 |---|---|---|---|
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()`, `stream_bucketed_minmax()`, all chunk-streaming exporters | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
+| `chunk_size=` | `10_000` | `iter_synchronize()` and `export(sync=True)`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this. Lower it for many-topic or wide syncs |
 | `max_buffer_messages=` | `100_000` | `bf.sync(engine="streaming")` per-topic lookahead buffer | Raise if a genuine rate mismatch trips `SyncBufferExceededError`; lower to fail faster on misconfigured topics |
 | `max_lateness_ms=` | `0.0` | `bf.sync(out_of_order="reorder")` watermark window | Set > 0 to admit late samples within the window when reordering. Ignored unless `out_of_order="reorder"` |
 | `tolerance_ms=` | required arg | `bf.sync()` match window | Per-call — depends on your sensor rates |

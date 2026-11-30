@@ -112,9 +112,11 @@ if TYPE_CHECKING:
 log = logging.getLogger("resurrector.core.sync")
 
 # Rows per chunk yielded by iter_synchronize, and per input chunk the
-# streaming engine reads. Matches TopicView.iter_chunks and the export
-# CHUNK_SIZE.
-SYNC_CHUNK_SIZE = 50_000
+# streaming engine reads. The streaming engine holds one input chunk per
+# topic plus one output chunk as Python row dicts, so its peak memory
+# follows this number: on four 1 kHz topics, 826 MB at 50K rows and
+# 198 MB at 10K, with no loss of speed down to 2K.
+SYNC_CHUNK_SIZE = 10_000
 
 # Floor on the streaming engine's input chunk: a tiny output chunk
 # shouldn't turn every message into its own DataFrame.

@@ -6,6 +6,24 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ---
 
+## [Unreleased]
+
+### Performance
+
+Synced exports and the streaming sync engine use about a quarter of the
+memory, at the same speed or faster. Four 1 kHz topics from a 1.6 GB
+manipulation bag, streaming engine, MacBook Air M5:
+
+| | Peak memory | Time |
+|---|---|---|
+| `iter_synchronize` | 826 MB to 198 MB | 3.73 s to 3.30 s |
+| `export(sync=True)`, Parquet | 831 MB to 292 MB | 3.88 s to 3.40 s |
+| `export(sync=True)`, HDF5 | 781 MB to 232 MB | 4.07 s to 3.65 s |
+
+- The synced table now streams in chunks of 10,000 rows
+  (`SYNC_CHUNK_SIZE`, was 50,000). The rows are the same; only the chunk
+  boundaries move. Pass `chunk_size=` to `iter_synchronize` to change it.
+
 ## [0.9.0] — 2026-11-25
 
 ### What's new

@@ -1030,13 +1030,16 @@ def synced_chunks(
     downsample_hz: float | None,
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
-    gives), streamed in ``CHUNK_SIZE`` chunks and downsampled as one
-    stream when ``downsample_hz`` is set."""
-    from resurrector.core.sync import iter_synchronize
+    gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
+    :mod:`resurrector.core.sync`) and downsampled as one stream when
+    ``downsample_hz`` is set."""
+    from resurrector.core import sync as sync_module
     from resurrector.core.transforms import iter_downsample_temporal
 
     views = {name: bag_frame[name] for name in topics}
-    chunks = iter_synchronize(views, method=sync_method, chunk_size=CHUNK_SIZE)
+    chunks = sync_module.iter_synchronize(
+        views, method=sync_method, chunk_size=sync_module.SYNC_CHUNK_SIZE,
+    )
     if downsample_hz:
         chunks = iter_downsample_temporal(chunks, downsample_hz)
     return chunks
