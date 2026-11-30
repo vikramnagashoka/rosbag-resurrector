@@ -2450,5 +2450,138 @@ def _demo_download(
     )
 
 
+def _parse_tool_args(raw: list[str]) -> dict:
+    """``--key value`` pairs into a dict. Values parse as JSON when they can
+    (numbers, true/false, null, lists); a repeated key collects a list."""
+    out: dict = {}
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if not tok.startswith("--") or len(tok) <= 2:
+            raise typer.BadParameter(f"Expected --name value, got {tok!r}")
+        key = tok[2:].replace("-", "_")
+        if "=" in key:
+            key, value = key.split("=", 1)
+            i += 1
+        elif i + 1 < len(raw) and not raw[i + 1].startswith("--"):
+            value = raw[i + 1]
+            i += 2
+        else:
+            value = "true"  # a bare flag
+            i += 1
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = value
+        if key in out:
+            prev = out[key]
+            out[key] = (prev if isinstance(prev, list) else [prev]) + (parsed if isinstance(parsed, list) else [parsed])
+        else:
+            out[key] = parsed
+    return out
+
+
+@app.command(
+    "tool",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    epilog=(
+        "Examples:\n\n"
+        "  resurrector tool --list\n\n"
+        "  resurrector tool bag_summary --bag run.mcap\n\n"
+        "  resurrector tool read_series --bag run.mcap --topic /imu/data "
+        "--fields linear_acceleration.x --start 10 --end 12\n\n"
+        "  resurrector tool sync_topics --args '{\"bag\": \"run.mcap\", \"topics\": [\"/a\", \"/b\"]}'"
+    ),
+)
+def tool_cmd(
+    ctx: typer.Context,
+    name: Annotated[Optional[str], typer.Argument(help="Tool name; --list shows them all.")] = None,
+    args_json: Annotated[Optional[str], typer.Option("--args", help="All arguments as one JSON object.")] = None,
+    out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
+    list_tools: Annotated[bool, typer.Option("--list", help="List the tools and exit.")] = False,
+    describe: Annotated[bool, typer.Option("--describe", help="Show the tool's full description and arguments.")] = False,
+):
+    """Run one agent tool and print its JSON result on stdout.
+
+    The same tools and results as `resurrector mcp`, for agents (and scripts)
+    without an MCP connection. Exit code 0 on success, 1 for a tool error
+    (the JSON has error.code and a hint), 2 for an internal error.
+    """
+    import inspect as _inspect
+    import sys as _sys
+
+    from resurrector.agent import tools as agent_tools
+
+    if list_tools:
+        _sys.stdout.write(json.dumps({"tools": agent_tools.tool_list()}) + "\n")
+        raise typer.Exit(0)
+    if not name:
+        err_console.print("Name a tool, or pass --list.")
+        raise typer.Exit(1)
+    spec = agent_tools.REGISTRY.get(name)
+    if describe:
+        if spec is None:
+            err_console.print(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
+            raise typer.Exit(1)
+        params = [
+            {"name": p.name, "default": None if p.default is _inspect.Parameter.empty else p.default,
+             "required": p.default is _inspect.Parameter.empty, "type": str(p.annotation)}
+            for p in _inspect.signature(spec.fn).parameters.values()
+        ]
+        _sys.stdout.write(json.dumps({"name": name, "description": spec.description, "arguments": params}, default=str) + "\n")
+        raise typer.Exit(0)
+    try:
+        args = json.loads(args_json) if args_json else {}
+        if not isinstance(args, dict):
+            raise ValueError("--args must be a JSON object")
+        args.update(_parse_tool_args(list(ctx.args)))
+    except (ValueError, typer.BadParameter) as e:
+        _sys.stdout.write(json.dumps({"error": {"code": "invalid_arguments", "message": str(e)}}) + "\n")
+        raise typer.Exit(1)
+    result = agent_tools.call(name, args, agent_tools.make_context(out, surface="cli"))
+    _sys.stdout.write(json.dumps(result, default=str) + "\n")
+    err = result.get("error")
+    raise typer.Exit(0 if err is None else (2 if err.get("code") == "internal_error" else 1))
+
+
+@app.command("mcp")
+def mcp_cmd(
+    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP on 127.0.0.1 instead of stdio.")] = False,
+    port: Annotated[int, typer.Option("--port", help="HTTP port (with --http).")] = 8765,
+    out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
+    decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file to load at start. Repeatable.")] = None,
+    expect_version: Annotated[Optional[str], typer.Option("--expect-version", help="Exit with an error unless this is the installed version.")] = None,
+):
+    """Serve the agent tools over MCP (stdio by default).
+
+    Add it to an agent with `resurrector agent install`, or point any MCP
+    host at `resurrector mcp`. Logs go to stderr; stdout carries only the
+    protocol.
+    """
+    import sys as _sys
+
+    from resurrector import __version__
+
+    if expect_version and expect_version != __version__:
+        err_console.print(
+            f"resurrector mcp: this is version {__version__}, but {expect_version} was expected. "
+            f"Install the matching version: uv tool install rosbag-resurrector=={expect_version}"
+        )
+        raise typer.Exit(1)
+    from resurrector.ingest.custom_decoders import load_decoders
+
+    for p in decoders or []:
+        try:
+            types = load_decoders(p)
+            err_console.print(f"Loaded {len(types)} message type(s) from {p}")
+        except (OSError, ValueError) as e:
+            err_console.print(f"Can't load decoders from {p}: {e}")
+            raise typer.Exit(1)
+    from resurrector.agent.server import run as run_server
+
+    print(f"resurrector mcp {__version__} ({'http' if http else 'stdio'})", file=_sys.stderr)
+    run_server(str(out) if out else None, http=http, port=port)
+
+
 if __name__ == "__main__":
     app()

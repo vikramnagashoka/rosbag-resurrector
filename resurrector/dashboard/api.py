@@ -21,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
-from resurrector.core.exceptions import UndecodableTopicError
+from resurrector.core.exceptions import PathNotAllowedError, UndecodableTopicError
+from resurrector.core.paths import is_within, resolve_allowed_roots, validate_path
 from resurrector.core.export import ExportError
 
 app = FastAPI(
@@ -57,18 +58,10 @@ app.add_middleware(
 #
 # Read the env var on every call rather than at import time so tests (and
 # users) can override it after the module is loaded.
-def _resolve_allowed_roots() -> list[Path]:
-    raw = os.environ.get("RESURRECTOR_ALLOWED_ROOTS", "")
-    parts = [r for r in raw.split(os.pathsep) if r]
-    if parts:
-        return [Path(r).resolve() for r in parts]
-    import tempfile
-    defaults = {
-        Path.home().resolve(),
-        Path(tempfile.gettempdir()).resolve(),
-        Path.cwd().resolve(),
-    }
-    return list(defaults)
+# The rules themselves live in resurrector.core.paths, shared with the
+# agent tools; these names stay for the routes and tests that use them.
+_resolve_allowed_roots = resolve_allowed_roots
+_is_within = is_within
 
 
 def _resolved_export_paths() -> dict[str, str]:
@@ -100,30 +93,12 @@ def _validate_path(path_str: str) -> Path:
     via the ``RESURRECTOR_ALLOWED_ROOTS`` environment variable
     (os.pathsep-separated).
     """
-    if ".." in Path(path_str).parts:
-        raise HTTPException(400, "Path must not contain '..' components")
-    resolved = Path(path_str).resolve()
-    allowed_roots = _resolve_allowed_roots()
-    if not any(_is_within(resolved, root) for root in allowed_roots):
-        # Echo the allowed roots in the error message so users don't have
-        # to reverse-engineer them from the env var name.
-        roots_str = ", ".join(str(r) for r in allowed_roots)
-        raise HTTPException(
-            403,
-            f"Path '{resolved}' is outside the allowed roots. "
-            f"Currently allowed: {roots_str}. "
-            f"Set RESURRECTOR_ALLOWED_ROOTS (os.pathsep-separated) to broaden.",
-        )
-    return resolved
-
-
-def _is_within(child: Path, parent: Path) -> bool:
-    """True if child resolves under parent (no symlink escape)."""
     try:
-        child.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
+        return validate_path(path_str)
+    except PathNotAllowedError as e:
+        # The message echoes the allowed roots so users don't have to
+        # reverse-engineer them from the env var name.
+        raise HTTPException(400 if e.reason == "traversal" else 403, str(e)) from e
 
 
 def _get_index():

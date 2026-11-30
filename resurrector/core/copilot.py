@@ -80,35 +80,9 @@ def gather_evidence(
     bag_start_ns = meta.start_time_ns
     bag_dur = meta.duration_sec
 
-    # Clamp the window to the bag.
-    start_sec = max(0.0, min(start_sec, bag_dur))
-    end_sec = max(start_sec, min(end_sec, bag_dur))
-    win_start_ns = bag_start_ns + int(start_sec * 1e9)
-    win_end_ns = bag_start_ns + int(end_sec * 1e9)
-    win_dur = max(end_sec - start_sec, 1e-9)
-
-    # Per-topic in-window activity.
-    topic_activity: list[dict[str, Any]] = []
-    total_in_window = 0
-    counts: dict[str, int] = {}
-    for topic, ts, _size in bf._parser.iter_sizes(
-        start_time_ns=win_start_ns, end_time_ns=win_end_ns + 1,  # end is exclusive
-    ):
-        if win_start_ns <= ts <= win_end_ns:
-            counts[topic] = counts.get(topic, 0) + 1
-    for ti in meta.topics:
-        count = counts.get(ti.name, 0)
-        if count > 0:
-            topic_activity.append({
-                "topic": ti.name,
-                "message_type": ti.message_type,
-                "count_in_window": count,
-                "rate_in_window_hz": round(count / win_dur, 2),
-                "overall_rate_hz": round(ti.frequency_hz, 2) if ti.frequency_hz else None,
-            })
-            total_in_window += count
-
-    topic_activity.sort(key=lambda t: -t["count_in_window"])
+    start_sec, end_sec, win_dur, topic_activity, total_in_window = window_activity(
+        bf, start_sec, end_sec,
+    )
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
@@ -166,6 +140,54 @@ def gather_evidence(
         "health_issues": overlapping,
         "health_score": (report.score if report is not None else None),
     }
+
+
+def window_activity(bf, start_sec: float, end_sec: float):
+    """Per-topic message counts and rates inside ``[start_sec, end_sec]`` of an open bag.
+
+    The window is clamped to the bag. Streams message timestamps
+    (``iter_sizes``, no decoding), so memory stays bounded and topics of
+    any type count. Shared by :func:`gather_evidence` and the agent's
+    ``explain_window`` tool.
+
+    Returns:
+        ``(start_sec, end_sec, duration_sec, topics, total)``: the clamped
+        window, its length (at least 1e-9), one dict per active topic
+        (most active first), and the total message count in the window.
+    """
+    meta = bf.metadata
+    bag_start_ns = meta.start_time_ns
+    bag_dur = meta.duration_sec
+
+    # Clamp the window to the bag.
+    start_sec = max(0.0, min(start_sec, bag_dur))
+    end_sec = max(start_sec, min(end_sec, bag_dur))
+    win_start_ns = bag_start_ns + int(start_sec * 1e9)
+    win_end_ns = bag_start_ns + int(end_sec * 1e9)
+    win_dur = max(end_sec - start_sec, 1e-9)
+
+    topic_activity: list[dict[str, Any]] = []
+    total_in_window = 0
+    counts: dict[str, int] = {}
+    for topic, ts, _size in bf._parser.iter_sizes(
+        start_time_ns=win_start_ns, end_time_ns=win_end_ns + 1,  # end is exclusive
+    ):
+        if win_start_ns <= ts <= win_end_ns:
+            counts[topic] = counts.get(topic, 0) + 1
+    for ti in meta.topics:
+        count = counts.get(ti.name, 0)
+        if count > 0:
+            topic_activity.append({
+                "topic": ti.name,
+                "message_type": ti.message_type,
+                "count_in_window": count,
+                "rate_in_window_hz": round(count / win_dur, 2),
+                "overall_rate_hz": round(ti.frequency_hz, 2) if ti.frequency_hz else None,
+            })
+            total_in_window += count
+
+    topic_activity.sort(key=lambda t: -t["count_in_window"])
+    return start_sec, end_sec, win_dur, topic_activity, total_in_window
 
 
 def summarize_rule_based(evidence: dict[str, Any]) -> str:

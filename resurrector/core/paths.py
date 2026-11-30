@@ -1,0 +1,90 @@
+"""Where Resurrector keeps its state, and which paths callers may touch.
+
+One implementation of the path rules, shared by the dashboard and the
+agent tools (``resurrector mcp`` / ``resurrector tool``). Before this
+module the rules lived in ``dashboard/api.py`` and raised FastAPI
+``HTTPException``s, which core code can't use; now they raise
+:class:`~resurrector.core.exceptions.PathNotAllowedError` and each
+surface maps it (the dashboard to 400/403, MCP to ``path_not_allowed``).
+
+State locations:
+
+- ``RESURRECTOR_HOME`` (default ``~/.resurrector``): the agent cache,
+  the agent call log, loaded decoder definitions, and the index.
+- ``RESURRECTOR_DB_PATH`` still wins for the index, so existing
+  dashboard and CLI setups keep their index where it was.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+from resurrector.core.exceptions import PathNotAllowedError
+
+HOME_ENV = "RESURRECTOR_HOME"
+DB_PATH_ENV = "RESURRECTOR_DB_PATH"
+ALLOWED_ROOTS_ENV = "RESURRECTOR_ALLOWED_ROOTS"
+
+
+def resurrector_home() -> Path:
+    """The folder Resurrector keeps its state in (``RESURRECTOR_HOME``, default ``~/.resurrector``)."""
+    raw = os.environ.get(HOME_ENV, "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".resurrector"
+
+
+def default_index_path() -> Path:
+    """The index file: ``RESURRECTOR_DB_PATH``, else ``<RESURRECTOR_HOME>/index.db``."""
+    raw = os.environ.get(DB_PATH_ENV, "").strip()
+    return Path(raw).expanduser() if raw else resurrector_home() / "index.db"
+
+
+# Read the env var on every call rather than at import time so tests (and
+# users) can override it after the module is loaded.
+def resolve_allowed_roots() -> list[Path]:
+    """Folders inputs may live under.
+
+    ``RESURRECTOR_ALLOWED_ROOTS`` (os.pathsep-separated) replaces the
+    defaults: the home folder, the OS temp folder and the working folder.
+    """
+    raw = os.environ.get(ALLOWED_ROOTS_ENV, "")
+    parts = [r for r in raw.split(os.pathsep) if r]
+    if parts:
+        return [Path(r).resolve() for r in parts]
+    defaults = {
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+        Path.cwd().resolve(),
+    }
+    return list(defaults)
+
+
+def is_within(child: Path, parent: Path) -> bool:
+    """True if ``child`` resolves under ``parent`` (no symlink escape)."""
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_path(path_str: str | os.PathLike) -> Path:
+    """Resolve ``path_str`` and check it is safe to operate on.
+
+    Rejects paths containing ``..`` components and paths that resolve
+    outside the allowed roots (see :func:`resolve_allowed_roots`). ``~`` is
+    not expanded here (the dashboard never did); callers that accept it
+    expand it first.
+
+    Raises:
+        PathNotAllowedError: ``reason`` is ``"traversal"`` or ``"outside_roots"``.
+    """
+    p = Path(path_str)
+    if ".." in p.parts:
+        raise PathNotAllowedError(str(path_str), reason="traversal")
+    resolved = p.resolve()
+    roots = resolve_allowed_roots()
+    if not any(is_within(resolved, root) for root in roots):
+        raise PathNotAllowedError(str(resolved), reason="outside_roots", allowed_roots=roots)
+    return resolved

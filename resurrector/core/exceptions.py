@@ -366,3 +366,34 @@ class SyncBoundaryError(ResurrectorError):
             f"timestamp {anchor_ts}: {position}. "
             f"Pass boundary='null' (default), 'drop', or 'hold' to tolerate."
         )
+
+
+class PathNotAllowedError(ResurrectorError, ValueError):
+    """A path is outside the folders Resurrector may read or write.
+
+    Raised by :func:`resurrector.core.paths.validate_path`. The dashboard
+    maps ``reason="traversal"`` to HTTP 400 and ``"outside_roots"`` to 403;
+    the agent tools return it as the ``path_not_allowed`` error.
+
+    Attributes
+    ----------
+    path : str
+    reason : str
+        ``"traversal"`` (a ``..`` component) or ``"outside_roots"``.
+    allowed_roots : list
+    """
+
+    def __init__(self, path: str, reason: str, allowed_roots: list | None = None):
+        self.path = path
+        self.reason = reason
+        self.allowed_roots = list(allowed_roots or [])
+        if reason == "traversal":
+            message = "Path must not contain '..' components"
+        else:
+            roots_str = ", ".join(str(r) for r in self.allowed_roots)
+            message = (
+                f"Path '{path}' is outside the allowed roots. "
+                f"Currently allowed: {roots_str}. "
+                f"Set RESURRECTOR_ALLOWED_ROOTS (os.pathsep-separated) to broaden."
+            )
+        super().__init__(message)

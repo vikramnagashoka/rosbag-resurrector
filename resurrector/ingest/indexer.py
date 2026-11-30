@@ -32,11 +32,27 @@ class BagIndex:
     around the shared connection.
     """
 
-    def __init__(self, db_path: str | Path | None = None):
-        self.db_path = Path(db_path) if db_path else DEFAULT_INDEX_PATH
+    def __init__(self, db_path: str | Path | None = None, read_only: bool = False):
+        """Open (and, unless ``read_only``, create and migrate) the index.
+
+        ``db_path`` defaults to :func:`resurrector.core.paths.default_index_path`:
+        ``RESURRECTOR_DB_PATH``, else ``<RESURRECTOR_HOME>/index.db``, which is
+        ``~/.resurrector/index.db`` when neither is set.
+
+        ``read_only=True`` opens an existing index without writing to it, for
+        callers that only search (the agent tools). DuckDB shares a file
+        across processes only when every process opens it read-only, so a
+        read-only open still fails while another process holds it read-write.
+        """
+        from resurrector.core.paths import default_index_path
+
+        self.db_path = Path(db_path) if db_path else default_index_path()
+        self._lock = threading.Lock()
+        if read_only:
+            self.conn = duckdb.connect(str(self.db_path), read_only=True)
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = duckdb.connect(str(self.db_path))
-        self._lock = threading.Lock()
         self._init_schema()
 
     def _init_schema(self):
