@@ -1,15 +1,14 @@
 """Memory-regression tests for the v0.4.0 performance contract.
 
-Builds a large synthetic bag once per session (cached on disk) and
-asserts that every workflow advertised as bounded-memory in the README
-keeps peak RSS delta under its budget. Marked ``@pytest.mark.slow``;
-opt in via ``pytest -m slow``. CI runs slow tests on the wheel-smoke
-job only — PRs stay fast.
+Builds synthetic bags once per session and asserts that every workflow
+advertised as bounded-memory in the README keeps peak RSS delta under
+its budget. Marked ``@pytest.mark.slow``; opt in via ``pytest -m slow``.
+CI runs them in the ``memory-regression`` job.
 
-The fixture is a 100k-message bag (small enough to build in a few
-seconds locally) but the assertions verify the *streaming property* —
-peak RSS should be a small constant regardless of bag size. Bumping
-the fixture to 10M would slow the suite without proving anything new.
+The bags are small (32,500 to 120,000 messages) so the suite runs in
+seconds. A fixed budget only catches a whole-topic load when that load
+costs more than the budget on the fixture; the synced-export bag is
+sized for that (its whole synced table costs several hundred MB).
 """
 
 from __future__ import annotations
@@ -197,8 +196,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.export import ExportError, Exporter
 
 bag, out, downsample, fmt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-# Small chunks, so the chunk-bounded part is a sliver of the budget.
-export_module.CHUNK_SIZE = 5_000
+# Default chunk sizes: the budget is checked at what users get.
 # Route engine='auto' to the streaming engine, the one big bags get.
 sync_module.LARGE_TOPIC_THRESHOLD = 0
 
@@ -256,9 +254,11 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
 
     Would catch: the synced table built in memory before writing. On
     this bag that path peaked around 500 MB (and grows with the bag);
-    the streamed path stays near 70 MB, the same at 3x the rows. HDF5
-    and Zarr (the multimodal preset) go through the same stream plus a
-    per-chunk dtype conversion, the header.frame_id strings included.
+    the streamed path stays near 130 MB at the default chunk sizes, the
+    same at 3x the rows. Also catches a sync chunk default as large as
+    the old 50K rows (350-385 MB here). HDF5 and Zarr (the multimodal
+    preset) go through the same stream plus a per-chunk dtype
+    conversion, the header.frame_id strings included.
     """
     import resurrector
 
