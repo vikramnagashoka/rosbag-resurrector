@@ -90,10 +90,6 @@ FIELD_CAP = 100
 FIND_BAGS_FILE_CAP = 5000
 MAX_POINTS_CAP = 2000
 CHUNK_SIZE = 50_000
-# The streaming sync engine holds a chunk of output rows as Python dicts, so
-# its peak grows with chunk size (69 MB at 5K rows, 234 MB at 20K on a
-# two-topic sync). 10K keeps it near 120 MB at no cost in speed.
-SYNC_CHUNK_ROWS = 10_000
 
 _SEVERITY_ORDER = {"critical": 0, "error": 1, "warning": 2, "info": 3}
 _IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage",
@@ -1335,7 +1331,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     """
     import pyarrow.parquet as pq
 
-    from resurrector.core.sync import iter_synchronize
+    from resurrector.core import sync as sync_module
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -1363,8 +1359,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     prefix_col: dict[str, str] = {}
     preview: list[dict[str, Any]] = []
     try:
-        for chunk in iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
-                                      anchor=anchor, chunk_size=SYNC_CHUNK_ROWS):
+        for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
+                                                  anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE):
             ctx.tick(rows, None, "sync_topics")
             if not prefix_col:
                 for c in chunk.columns:
