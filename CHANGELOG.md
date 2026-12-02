@@ -24,6 +24,60 @@ manipulation bag, streaming engine, MacBook Air M5:
   (`SYNC_CHUNK_SIZE`, was 50,000). The rows are the same; only the chunk
   boundaries move. Pass `chunk_size=` to `iter_synchronize` to change it.
 
+### Install and setup
+
+- Install hints for optional extras (doctor, dashboard banners, error
+  messages, agent tools) give the command for how Resurrector was
+  installed: the venv's own pip, `uv pip`, `uv add`, a `uv tool install`
+  that keeps the tool's current extras, `pipx runpip`, uvx / `pipx run` /
+  `uv run --with`, `pixi add`, or a Python-package install for the
+  desktop app. `resurrector export --list-presets` shows them too.
+- Commands the dashboard hands you to copy (`index-frames`,
+  `dataset add-version`, `demo`, `dashboard --decoders`) name this install
+  by full path and keep the dashboard's index, so they run when
+  `resurrector` isn't on PATH.
+- The .deb installs the command at `/usr/bin/resurrector`. If you
+  installed an earlier .deb with `sudo -E`, run
+  `sudo chown -R "$USER" ~/.resurrector` once; `resurrector doctor`
+  checks for this.
+- `resurrector doctor` suggests removing a second copy that shadows this
+  one on PATH, rather than reordering PATH.
+
+### Fixes
+
+- `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
+  they can't read and name it. The dashboard's scan lists the bag too. A
+  locked folder such as a drive's `lost+found` isn't counted as a bag.
+- `watch` indexes the bags already in the folder when it starts, waits
+  until a bag stops changing before indexing it, and tries again a bag
+  that failed once it changes, so a bag being recorded is indexed when
+  it's done.
+- An index stays readable when the first command that creates it is
+  killed before it finishes.
+- `health --format json` writes valid JSON when piped, whatever the
+  terminal width.
+- `resurrector.scan("~/recordings")` expands `~`.
+- One-line errors from `scan`, `--log-file`, the `dataset` commands,
+  `search-frames`, `index-frames` and an index that's locked or isn't one.
+- `search-frames` checks for indexed frames before loading CLIP.
+- `dataset add-version` checks bag paths, format and sync method before
+  storing the version.
+- The dashboard's Open in Jupyter button works when `RESURRECTOR_HOME` is
+  outside your home folder. `RESURRECTOR_ALLOWED_ROOTS` expands `~`.
+
+### API
+
+- `scan_path()` and `scan()` take `on_error=` and skip a file or folder
+  they can't read instead of raising.
+- `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
+  errors (`DatasetNotFoundError`, `DatasetExistsError`,
+  `InvalidDatasetVersionError`, `UnreadableBagError`) live in
+  `resurrector.core.exceptions` and still import from `core.dataset`.
+- Dashboard API: `/api/system/paths` adds `cli_command` and `cli_shell`;
+  capabilities add `install_note` and `restart_applies`; export presets
+  add `install_fixes`. Creating a dataset version with a missing bag or an
+  unknown format, sync method or field returns 400 (was 409 or 500).
+
 ## [0.9.0] — 2026-11-25
 
 ### What's new
