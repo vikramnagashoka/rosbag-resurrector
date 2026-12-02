@@ -495,6 +495,34 @@ class TestOnPath:
         assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
         assert "uv run --with runs a temporary copy" in r.detail
 
+    def test_uv_run_with_on_a_project_venv_is_not_a_pass(self, install, tmp_path, monkeypatch):
+        """Resurrector in the project's venv, run as `uv run --with X resurrector doctor`.
+
+        Would catch: a pass because uv put the project's .venv/bin on PATH
+        (after the overlay and the --with env) for this one command.
+        uv 0.11 PATH: [overlay/bin, --with env/bin, <extends-environment>/bin, ...].
+        """
+        from resurrector.core import invocation
+
+        project_venv = tmp_path / "proj" / ".venv"
+        exe = write_console_script_at(project_venv / "bin")
+        (project_venv / "pyvenv.cfg").write_text("")
+        monkeypatch.setattr(invocation, "_package_root", lambda: project_venv / "lib" / "python3.13" / "site-packages")
+        overlay = tmp_path / ".cache" / "uv" / "builds-v0" / ".tmpA2cW"
+        with_env = tmp_path / ".cache" / "uv" / "archive-v0" / "UXPh"
+        (overlay / "bin").mkdir(parents=True)
+        (with_env / "bin").mkdir(parents=True)
+        (overlay / "pyvenv.cfg").write_text(f"home = /usr/bin\nextends-environment = {project_venv}\n")
+        install["at"](overlay, exe, venv=True)
+        monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
+        uv_added = [str(overlay / "bin"), str(with_env / "bin"), str(project_venv / "bin")]
+        monkeypatch.setenv("PATH", os.pathsep.join([*uv_added, "/usr/bin", "/bin"]))
+        r = self.check()
+        assert r.status == "warn" and r.fix_hint == f"source {project_venv / 'bin' / 'activate'}"
+        # Activated as well: still on PATH after uv run.
+        monkeypatch.setenv("PATH", os.pathsep.join([*uv_added, str(project_venv / "bin"), "/usr/bin"]))
+        assert self.check().status == "pass"
+
     def test_uv_run_puts_the_venv_first_for_one_command(self, install, monkeypatch):
         install["at"](install["prefix"], venv=True)
         venv_bin = str(install["exe"].parent)
@@ -530,6 +558,38 @@ class TestOnPath:
         other = write_console_script_at(tmp_path / "other" / "bin")
         monkeypatch.setenv("PATH", os.pathsep.join([str(other.parent), str(install["exe"].parent)]))
         assert self.check().fix_hint == f"source {install['exe'].parent / 'activate'}"
+
+    @pytest.mark.parametrize("other,fix", [
+        ((".local", "share", "pipx", "venvs", "rosbag-resurrector", "bin"), "pipx uninstall rosbag-resurrector"),
+        ((".local", "share", "uv", "tools", "rosbag-resurrector", "bin"), "uv tool uninstall rosbag-resurrector"),
+        (("apps", "venvs", "rosbag-resurrector", "bin"), "pipx uninstall rosbag-resurrector"),
+        (None, ""),
+    ], ids=["pipx", "uv tool", "custom PIPX_HOME", "pip --user"])
+    def test_shadowed_deb_install_never_puts_usr_bin_first(self, install, tmp_path, monkeypatch, other, fix):
+        """The .deb installs /usr/bin/resurrector.
+
+        Would catch: `export PATH=/usr/bin:"$PATH"`, which also puts python3,
+        pip and every other system command ahead of conda, pyenv,
+        /usr/local/bin and ~/.local/bin.
+        """
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setenv("PIPX_HOME", str(tmp_path / "apps"))
+        install["exe"] = Path("/usr/bin/resurrector")
+        user_bin = tmp_path / ".local" / "bin"
+        if other:  # pipx and uv tool link their venv's script into ~/.local/bin
+            user_bin.mkdir(parents=True)
+            (user_bin / "resurrector").symlink_to(write_console_script_at(tmp_path.joinpath(*other)))
+        else:
+            write_console_script_at(user_bin)
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(user_bin), "/usr/local/bin", "/usr/bin", "/bin"]))
+        r = self.check()
+        assert r.status == "warn"
+        assert r.detail.startswith(
+            f"{user_bin / 'resurrector'} comes first on PATH, not this install (/usr/bin/resurrector)")
+        assert "put this one first" not in r.detail
+        assert r.fix_hint == fix
+        assert "/usr/bin" not in r.fix_hint
 
     def test_version_manager_shim_is_a_pass(self, install, tmp_path, monkeypatch):
         """Never suggest putting one interpreter's bin ahead of pyenv's shims."""

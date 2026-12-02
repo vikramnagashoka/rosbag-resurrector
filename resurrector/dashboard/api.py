@@ -24,7 +24,13 @@ from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
 from resurrector.core import invocation
-from resurrector.core.exceptions import PathNotAllowedError, UndecodableTopicError
+from resurrector.core.exceptions import (
+    DatasetExistsError,
+    InvalidDatasetVersionError,
+    LeRobotFrameShapeError,
+    PathNotAllowedError,
+    UndecodableTopicError,
+)
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
     resurrector_home, validate_path,
@@ -53,8 +59,9 @@ app.add_middleware(
 
 # Configurable allowed roots for path operations (scan, export). When the
 # RESURRECTOR_ALLOWED_ROOTS env var is unset we default to a SAFE set: the
-# user's home directory, the OS temp dir, AND the cwd of the dashboard
-# process. The cwd is included because if the user launched
+# user's home directory, the OS temp dir, RESURRECTOR_HOME (where the
+# Jupyter button writes), AND the cwd of the dashboard process. The cwd is
+# included because if the user launched
 # `resurrector dashboard` from inside their data folder (e.g. on WSL where
 # bags often live under /mnt/c/...), they clearly trust that location and
 # refusing to write there is just user-hostile.
@@ -76,6 +83,10 @@ def _resolved_export_paths() -> dict[str, str]:
     Used by the frontend to construct outputs without hardcoding
     things like ``~/.resurrector`` (which the browser can't expand
     and the path validator then rejects).
+
+    ``resurrector_cache`` is ``RESURRECTOR_HOME`` (default
+    ``~/.resurrector``), the state folder this process uses; the Jupyter
+    button writes its exports there.
     """
     import tempfile
     home = Path.home().resolve()
@@ -83,7 +94,7 @@ def _resolved_export_paths() -> dict[str, str]:
         "home": str(home),
         "tmp": str(Path(tempfile.gettempdir()).resolve()),
         "cwd": str(Path.cwd().resolve()),
-        "resurrector_cache": str((home / ".resurrector").resolve()),
+        "resurrector_cache": str(resurrector_home().resolve()),
         "allowed_roots": [str(r) for r in _resolve_allowed_roots()],
     }
 
@@ -106,16 +117,9 @@ def _cli_env() -> dict[str, str]:
     return env
 
 
-# Arguments made only of these stay bare in PowerShell: the page's quoteArg
-# safe set (src/lib/cliCommand.ts), so plain Windows paths stay readable.
-_POWERSHELL_SAFE = re.compile(r"[A-Za-z0-9_+=:./\\-]+")
-
-
 def _shell_arg(arg: str) -> str:
     """One argument after ``_cli_command()``, quoted for the same shell."""
-    if invocation.WINDOWS:
-        return arg if _POWERSHELL_SAFE.fullmatch(arg) else invocation._ps_quote(arg)
-    return shlex.quote(arg)
+    return invocation.quote_arg(arg)
 
 
 def _cli_command(*args: str) -> str:
@@ -128,21 +132,17 @@ def _cli_command(*args: str) -> str:
     app before Install Command, or from a venv the user's terminal hasn't
     activated. Placeholders such as ``<bag-path>`` go after the result,
     unquoted.
-
-    Only the program is quoted by ``shell_line``: the rest
-    (``-P -m resurrector``) is plain words in both shells. ``shell_line``
-    would add PowerShell's ``--%`` after it, and single-quoted arguments
-    after ``--%`` reach the program with their quotes.
     """
-    argv = invocation.self_command()
-    words = [invocation.shell_line(argv[:1], _cli_env()), *argv[1:]]
-    return " ".join([*words, *map(_shell_arg, args)])
+    return " ".join([invocation.command_prefix(_cli_env()), *map(_shell_arg, args)])
 
 
-def _vision_install_command() -> str:
-    """The vision capability's command, so Search errors match the install banner."""
+def _vision_install() -> dict[str, str]:
+    """The vision capability's ``install_command`` and ``install_note``, so
+    Search errors match the install banner (the note says, e.g., that a
+    uvx copy keeps the extra only while it runs)."""
     from resurrector.core.capabilities import get_capabilities
-    return get_capabilities()["vision"].install_command
+    cap = get_capabilities()["vision"]
+    return {"install_command": cap.install_command, "install_note": cap.install_note}
 
 
 def _validate_path(path_str: str) -> Path:
@@ -689,6 +689,11 @@ async def get_synced_data(
         index.close()
 
 
+# The capability (GET /api/system/capabilities) behind each extra an export
+# format needs.
+_EXTRA_CAPABILITY = {"lerobot": "lerobot", "all-exports": "all_exports"}
+
+
 @app.get("/api/export-presets")
 async def list_export_presets() -> list[dict[str, Any]]:
     """Return the registered export presets for the dashboard's preset picker.
@@ -701,14 +706,40 @@ async def list_export_presets() -> list[dict[str, Any]]:
     available while ``rlds`` is not. The check is presence-only, so this
     never imports tensorflow or LeRobot (torch).
 
+    ``install_fixes`` is True when the preset is unavailable and running
+    the ``install_command`` that ``GET /api/system/capabilities`` gives the
+    capability gating it (``all_exports`` for ``[all-exports]``) is the
+    whole fix; the dialogs offer that command only then. It is False for
+    an available preset, when a step must come first ("Use Python 3.12+,
+    then: ...", or pipx's ``reinstall --python``), and when the command
+    keeps a Python the extra can't work on. Which installs that is
+    depends on the command: LeRobot's names Python 3.12 itself for a uv
+    tool, uvx, ``uv run --with``, ``pipx run`` and the desktop app, so
+    below 3.12 it is still the whole fix there. The ``[all-exports]``
+    one names a Python with tensorflow wheels only for the desktop app;
+    elsewhere, where tensorflow has no wheel, it installs Zarr only and
+    RLDS stays unavailable. This agrees with the reason-text rule the
+    dialogs used before the field existed (``installWontFix`` in
+    ``src/exportOptions.ts``, still their fallback).
+
     Used by ExportDialog to populate the preset dropdown and disable
     presets whose dependencies are missing on this install.
     """
-    from resurrector.core.export import export_dependency_problem, list_presets
+    from resurrector.core.export import dependency_error, list_presets
 
     out: list[dict[str, Any]] = []
     for p in list_presets():
-        reason = export_dependency_problem(p.format)
+        error = dependency_error(p.format)
+        install_fixes = (
+            error is not None
+            # Set when the fix starts with switching Python or platform.
+            and not error.python_where
+            # The reason's command can switch Python where the capability's
+            # doesn't (a uv tool's RLDS fix on Python 3.14); then the
+            # capability's command, the one the dialogs offer, doesn't fix it.
+            and any(_capability_install_command(x) == error.install_command
+                    for x in p.extras_required if x in _EXTRA_CAPABILITY)
+        )
         out.append({
             "name": p.name,
             "format": p.format,
@@ -718,10 +749,23 @@ async def list_export_presets() -> list[dict[str, Any]]:
             "topic_filter": p.topic_filter,
             "description": p.description,
             "extras_required": list(p.extras_required),
-            "available": reason is None,
-            "unavailable_reason": reason,
+            "available": error is None,
+            "unavailable_reason": None if error is None else str(error),
+            "install_fixes": install_fixes,
         })
     return out
+
+
+def _capability_install_command(extra: str) -> str:
+    """The ``install_command`` of the capability behind ``extra`` (a key of
+    ``_EXTRA_CAPABILITY``), built the way
+    :func:`resurrector.core.capabilities.get_capabilities` builds it. Not
+    that function itself: its vision check imports torch, seconds on the
+    first call, and the preset list must stay cheap."""
+    if extra == "lerobot":
+        from resurrector.core.lerobot_export import missing_lerobot_error
+        return missing_lerobot_error().install_command
+    return invocation.extra_install(extra).command
 
 
 def _export_error_detail(exc: ExportError, message: str | None = None) -> dict[str, Any]:
@@ -742,14 +786,24 @@ def _capability_unavailable(e: ImportError) -> HTTPException:
     """A missing optional extra as a structured 503 whose message names the
     install command, instead of a bare 500. Every export route uses it.
 
-    ``capability``, ``install_command`` and ``description`` are added only
-    when the error names a known capability: LeRobot, or Zarr / tensorflow
-    from ``[all-exports]``. OpenCV for MP4 (``[vision-lite]``) isn't one,
-    so that 503 carries the message alone rather than the wrong extra.
+    ``capability``, ``install_command``, ``install_note`` and
+    ``description`` are added only when the error is about a known
+    capability: LeRobot, or Zarr / tensorflow from ``[all-exports]``.
+    OpenCV for MP4 (``[vision-lite]``) isn't one, so that 503 carries the
+    message alone rather than the wrong extra.
+
+    A :class:`MissingExtraError` names its extra; only that decides. Its
+    message can't: the install command in it restates the extras this
+    install already has (a uv tool with ``[lerobot]`` gets
+    ``[lerobot,vision-lite]`` for OpenCV). A plain ImportError is matched
+    by its text.
     """
     from resurrector.core.capabilities import get_capabilities
     message = str(e)
-    if "lerobot" in message:
+    extra = getattr(e, "extra", None)
+    if extra is not None:
+        cap_name = _EXTRA_CAPABILITY.get(extra)
+    elif "lerobot" in message:
         cap_name = "lerobot"
     elif any(k in message for k in ("all-exports", "zarr", "tensorflow")):
         cap_name = "all_exports"
@@ -761,9 +815,16 @@ def _capability_unavailable(e: ImportError) -> HTTPException:
         detail.update(
             capability=cap_name,
             install_command=cap.install_command,
+            install_note=cap.install_note,
             description=cap.description,
         )
     return HTTPException(status_code=503, detail=detail)
+
+
+def _frame_shape_message(e: LeRobotFrameShapeError) -> str:
+    """``e``'s message with its ``demo`` command naming this install
+    (``_cli_command``), not a bare ``resurrector``."""
+    return str(e.for_program(_cli_command(), quote=_shell_arg))
 
 
 @app.exception_handler(ExportError)
@@ -941,6 +1002,8 @@ async def export_bag(
             )
         except UndecodableTopicError:
             raise  # 422, see _undecodable_handler
+        except LeRobotFrameShapeError as e:
+            raise HTTPException(400, _frame_shape_message(e))
         except ValueError as e:
             # Unknown preset, etc. — surface as 400 not 500.
             raise HTTPException(400, str(e))
@@ -1021,16 +1084,34 @@ def _classify_scan_error(file_path: Path, exc: Exception) -> dict[str, Any]:
     return {"file": str(file_path), "error": msg, "kind": kind}
 
 
+def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
+    """``scan_path`` results, plus a scan error for each bag it couldn't
+    read. The scanner skips those and goes on; without this they would
+    show only in the server log, and a folder of unreadable bags would look
+    empty. A folder it can't open only goes to the log: it may hold no bags
+    (a drive's locked ``lost+found``), so it isn't a failed bag."""
+    from resurrector.ingest.scanner import is_bag_path, scan_path
+
+    skipped: list[dict[str, Any]] = []
+
+    def on_error(path: Path, exc: OSError) -> None:
+        if is_bag_path(path):
+            skipped.append(_classify_scan_error(Path(path), exc))
+        else:
+            logger.warning("Scan skipped %s, can't read it: %s", path, exc.strerror or exc)
+
+    return scan_path(scan_path_obj, on_error=on_error), skipped
+
+
 async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
     """Blocking scan (original behavior)."""
-    from resurrector.ingest.scanner import scan_path
     from resurrector.ingest.parser import parse_bag
     from resurrector.core.bag_frame import BagFrame
 
-    files = scan_path(scan_path_obj)
+    files, errors = _scan_files(scan_path_obj)
+    skipped = len(errors)
     index = _get_index()
     indexed = 0
-    errors = []
 
     try:
         for scanned in files:
@@ -1049,7 +1130,7 @@ async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
         index.close()
 
     return {
-        "scanned": len(files),
+        "scanned": len(files) + skipped,
         "indexed": indexed,
         "errors": errors,
     }
@@ -1057,20 +1138,21 @@ async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
 
 async def _scan_stream(scan_path_obj: Path):
     """Stream scan progress as Server-Sent Events."""
-    from resurrector.ingest.scanner import scan_path
     from resurrector.ingest.parser import parse_bag
     from resurrector.core.bag_frame import BagFrame
 
-    files = scan_path(scan_path_obj)
-    total = len(files)
+    files, errors = _scan_files(scan_path_obj)
+    skipped = len(errors)
+    total = len(files) + skipped
     index = _get_index()
     indexed = 0
-    errors = []
 
     yield f"data: {json.dumps({'event': 'start', 'total': total})}\n\n"
+    for i, err in enumerate(errors):
+        yield f"data: {json.dumps({'event': 'error', 'file': Path(err['file']).name, 'error': err['error'], 'kind': err['kind'], 'progress': i + 1, 'total': total})}\n\n"
 
     try:
-        for i, scanned in enumerate(files):
+        for i, scanned in enumerate(files, start=skipped):
             try:
                 parser = parse_bag(scanned.path)
                 metadata = parser.get_metadata()
@@ -1192,19 +1274,18 @@ def _scan_job_worker(scan_path_str: str):
     so it must be fully synchronous — no asyncio here.
     """
     def worker(progress) -> dict[str, Any]:
-        from resurrector.ingest.scanner import scan_path
         from resurrector.ingest.parser import parse_bag
         from resurrector.core.bag_frame import BagFrame
 
         scan_path_obj = _validate_path(scan_path_str)
-        files = scan_path(scan_path_obj)
-        total = len(files)
+        files, errors = _scan_files(scan_path_obj)
+        skipped = len(errors)
+        total = len(files) + skipped
         index = _get_index()
         indexed = 0
-        errors: list[dict[str, Any]] = []
         progress(0.0, f"scanning {total} file(s)")
         try:
-            for i, scanned in enumerate(files):
+            for i, scanned in enumerate(files, start=skipped):
                 try:
                     parser = parse_bag(scanned.path)
                     metadata = parser.get_metadata()
@@ -1430,7 +1511,7 @@ async def search_frames_api(
                 detail={
                     "kind": "vision_not_installed",
                     "message": str(e),
-                    "install_command": _vision_install_command(),
+                    **_vision_install(),
                 },
             )
 
@@ -1467,7 +1548,7 @@ async def search_frames_api(
                 detail={
                     "kind": "vision_not_installed",
                     "message": str(e),
-                    "install_command": _vision_install_command(),
+                    **_vision_install(),
                 },
             )
 
@@ -1569,7 +1650,7 @@ async def get_search_index_status() -> dict[str, Any]:
 
         return {
             "vision_available": vision_available,
-            "install_command": _vision_install_command(),
+            **_vision_install(),
             "indexed_bags": indexed,
             "unindexed_bags": unindexed,
         }
@@ -1739,15 +1820,10 @@ async def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "'name' is required")
     mgr = _get_dataset_manager()
     try:
-        # duckdb raises ConstraintException on unique-name collision; any
-        # integrity / constraint error here is a 409 to the caller.
         try:
             ds_id = mgr.create(name, description=payload.get("description", ""))
-        except Exception as e:
-            msg = str(e)
-            if "Constraint" in msg or "UNIQUE" in msg or "duplicate" in msg.lower():
-                raise HTTPException(409, f"Dataset '{name}' already exists")
-            raise
+        except DatasetExistsError as e:
+            raise HTTPException(409, str(e))
         return {"name": name, "description": payload.get("description", ""), "id": ds_id}
     finally:
         mgr.close()
@@ -1796,6 +1872,10 @@ async def create_dataset_version_api(
         "downsample_hz": 50,
         "metadata": {"description": "...", "license": "MIT", ...}
       }
+
+    Returns 404 for an unknown dataset, 400 for a bag path that isn't
+    there or an unknown (or null) format or sync method, and 409 for a
+    version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
@@ -1810,10 +1890,14 @@ async def create_dataset_version_api(
     except TypeError as e:
         raise HTTPException(400, f"Invalid bag_refs: {e}")
 
-    sync_cfg = None
-    if payload.get("sync_config"):
-        sync_cfg = SyncConfig(**payload["sync_config"])
-    metadata = DatasetMetadata(**(payload.get("metadata") or {}))
+    try:
+        sync_cfg = SyncConfig(**payload["sync_config"]) if payload.get("sync_config") else None
+    except TypeError as e:
+        raise HTTPException(400, f"Invalid sync_config: {e}")
+    try:
+        metadata = DatasetMetadata(**(payload.get("metadata") or {}))
+    except TypeError as e:
+        raise HTTPException(400, f"Invalid metadata: {e}")
 
     mgr = _get_dataset_manager()
     try:
@@ -1829,7 +1913,12 @@ async def create_dataset_version_api(
             )
         except KeyError as e:
             raise HTTPException(404, str(e))
+        except InvalidDatasetVersionError as e:
+            # A missing bag, or an unknown format or sync method: a bad
+            # request, not a conflict.
+            raise HTTPException(400, str(e))
         except ValueError as e:
+            # Chiefly a version the dataset already has (DatasetExistsError).
             raise HTTPException(409, str(e))
         return {"name": name, "version": version}
     finally:
@@ -1871,6 +1960,8 @@ async def export_dataset_version_api(
             path = mgr.export_version(name, version, output_dir=output_dir)
         except UndecodableTopicError:
             raise  # 422, see _undecodable_handler
+        except LeRobotFrameShapeError as e:
+            raise HTTPException(400, _frame_shape_message(e))
         except ValueError as e:
             # The dataset and version were checked above, so a ValueError
             # here is about the bags' contents (a LeRobot frame error, a
@@ -1886,7 +1977,9 @@ async def export_dataset_version_api(
             if e.suggested_formats:
                 # The version pins the format; this route can't change it.
                 from resurrector.core.dataset import version_format_hint
-                message += "\n" + version_format_hint(name, e.suggested_formats)
+                message += "\n" + version_format_hint(
+                    name, e.suggested_formats, program=_cli_command(), quote=_shell_arg,
+                )
             raise HTTPException(422, _export_error_detail(e, message))
         except Exception as e:
             # Transactional cleanup: user sees the error; partial files may exist

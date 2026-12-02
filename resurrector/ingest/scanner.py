@@ -15,10 +15,16 @@ Two discovery modes:
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 BAG_EXTENSIONS = {".mcap", ".bag", ".db3"}
 
@@ -122,42 +128,114 @@ def ros2_mcap_files(path: Path) -> list[Path]:
     return sorted(p for p in path.glob("*.mcap") if p.is_file())
 
 
-def scan_path(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
+OnError = Callable[[Path, OSError], None]
+
+
+def is_bag_path(path: Path) -> bool:
+    """Whether a path :func:`scan_path` couldn't read stands for a bag (a bag
+    file, or a file inside a ROS 2 bag folder) rather than a folder, which
+    may hold no bags at all: every ext4 mount root has a locked
+    ``lost+found``. Callers count only bags as failed."""
+    path = Path(path)
+    return path.suffix.lower() in BAG_EXTENSIONS or not path.is_dir()
+
+
+def _log_unreadable(path: Path, error: OSError) -> None:
+    logger.warning("Skipped %s, can't read it: %s", path, error.strerror or error)
+
+
+def _walk(path: Path, on_error: OnError) -> tuple[list[Path], set[Path]]:
+    """Every file and folder under ``path``, sorted like ``sorted(path.rglob("*"))``,
+    and the folders that couldn't be listed (already passed to ``on_error``).
+
+    rglob drops a subfolder it can't list without a word (3.13+) or
+    raises later on its contents (3.10-3.12); os.walk reports each one.
+    """
+    unlisted: set[Path] = set()
+
+    def report(e: OSError) -> None:
+        folder = Path(e.filename) if e.filename else path
+        unlisted.add(folder)
+        on_error(folder, e)
+
+    entries: list[Path] = []
+    for folder, dirs, files in os.walk(path, onerror=report):
+        if not os.access(folder, os.X_OK):
+            # Listable but not enterable (read without execute, e.g. after
+            # `chmod -R 644`): its entries can't be opened or even stat'ed,
+            # so report the folder once rather than each name in it.
+            report(PermissionError(errno.EACCES, os.strerror(errno.EACCES), folder))
+            dirs[:] = []
+            continue
+        entries.extend(Path(folder, name) for name in (*dirs, *files))
+    return sorted(entries), unlisted
+
+
+def scan_path(path: str | Path, full_hash: bool = False,
+              on_error: OnError | None = None) -> list[ScannedFile]:
     """Scan a file or directory for bag files.
 
     Args:
-        path: A file path or directory to scan recursively.
+        path: A file path or directory to scan recursively. ``~`` is expanded.
         full_hash: If True, also compute a real SHA256 over every byte
             of each file and populate ``ScannedFile.sha256_full``. Slow
             on large bags — only enable when the index needs to be
             cryptographically reproducible.
+        on_error: Called with ``(path, error)`` for each bag or folder
+            that can't be read (e.g. permission denied); the scan skips
+            it and goes on. Default: log a warning.
 
     Returns:
         List of ScannedFile objects for each discovered bag file. A ROS 2
         bag directory recorded with MCAP storage gives one entry per
         ``.mcap`` file in it; a ``.db3`` one is a single entry pointing to
         the directory itself (not the .db3 shards inside).
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
     """
-    path = Path(path)
+    path = Path(path).expanduser()  # scan("~/recordings"), as the docs show
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
+    report = on_error or _log_unreadable
 
     results: list[ScannedFile] = []
 
-    if path.is_file():
-        if path.suffix.lower() in BAG_EXTENSIONS:
-            results.append(_scan_file(path, full_hash=full_hash))
-    elif ros2_mcap_files(path):
-        results.extend(_scan_file(m, full_hash=full_hash) for m in ros2_mcap_files(path))
-    elif is_ros2_bag_directory(path):
-        # The argument itself is a ROS 2 bag directory.
-        results.append(_scan_ros2_directory(path, full_hash=full_hash))
-    elif path.is_dir():
-        # Directory containing zero or more bags. Walk it, but treat
-        # any ROS 2 bag directory as a single unit — don't recurse
-        # into one looking for its own .db3 shards.
-        seen_ros2_roots: set[Path] = set()
-        for entry in sorted(path.rglob("*")):
+    def add(entry: Path, scan_one: Callable[..., ScannedFile]) -> None:
+        try:
+            results.append(scan_one(entry, full_hash=full_hash))
+        except OSError as e:
+            report(entry, e)
+
+    try:
+        if path.is_file():
+            if path.suffix.lower() in BAG_EXTENSIONS:
+                add(path, _scan_file)
+        elif ros2_mcap_files(path):
+            for m in ros2_mcap_files(path):
+                add(m, _scan_file)
+        elif is_ros2_bag_directory(path):
+            # The argument itself is a ROS 2 bag directory.
+            add(path, _scan_ros2_directory)
+        elif path.is_dir():
+            _scan_folder(path, add, report)
+    except OSError as e:  # 3.10-3.12: is_file() raises on a folder this user can't enter
+        report(path, e)
+
+    results.sort(key=lambda f: f.path)
+    return results
+
+
+def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
+    """Every bag under the folder ``path``, handed to ``add``.
+
+    Treats any ROS 2 bag directory as a single unit: doesn't recurse into
+    one looking for its own .db3 shards.
+    """
+    seen_ros2_roots: set[Path] = set()
+    entries, unlisted = _walk(path, report)
+    for entry in entries:
+        try:
             if entry.is_dir() and is_ros2_bag_directory(entry):
                 if ros2_mcap_files(entry):
                     continue  # its .mcap files are indexed as files below
@@ -165,7 +243,7 @@ def scan_path(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
                 if resolved in seen_ros2_roots:
                     continue
                 seen_ros2_roots.add(resolved)
-                results.append(_scan_ros2_directory(entry, full_hash=full_hash))
+                add(entry, _scan_ros2_directory)
                 continue
             if not entry.is_file():
                 continue
@@ -174,10 +252,12 @@ def scan_path(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
             if any(root in entry.resolve().parents for root in seen_ros2_roots):
                 continue
             if entry.suffix.lower() in BAG_EXTENSIONS:
-                results.append(_scan_file(entry, full_hash=full_hash))
-
-    results.sort(key=lambda f: f.path)
-    return results
+                add(entry, _scan_file)
+        except OSError as e:
+            # 3.10-3.12: is_file() raises on a folder this user can't
+            # enter, which the walk already reported.
+            if entry not in unlisted:
+                report(entry, e)
 
 
 def _scan_file(path: Path, full_hash: bool = False) -> ScannedFile:
@@ -220,7 +300,8 @@ def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
     )
 
 
-def scan(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
+def scan(path: str | Path, full_hash: bool = False,
+         on_error: OnError | None = None) -> list[ScannedFile]:
     """Discover bag files at a path. Returns a :class:`ScannedFile` per bag.
 
     Public API; an alias for :func:`scan_path`. Walks ``path`` recursively
@@ -241,6 +322,9 @@ def scan(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
             reproducibility (matches ``resurrector scan --full-hash`` from
             the CLI). Default uses a fast first-1MB-plus-size fingerprint
             that's sufficient for change detection.
+        on_error: Called with ``(path, error)`` for each bag or folder
+            that can't be read; the scan skips it and goes on. Default:
+            log a warning.
 
     Returns:
         List of :class:`ScannedFile` records, sorted by path. Empty list
@@ -256,4 +340,4 @@ def scan(path: str | Path, full_hash: bool = False) -> list[ScannedFile]:
         for found in scan("~/recordings"):
             print(f"{found.path}  ({found.size_bytes:,} bytes)")
     """
-    return scan_path(path, full_hash=full_hash)
+    return scan_path(path, full_hash=full_hash, on_error=on_error)

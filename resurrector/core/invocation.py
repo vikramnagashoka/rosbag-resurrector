@@ -162,6 +162,32 @@ def command_line(*args: str) -> str:
     return shell_line([*self_command(), *args])
 
 
+def command_prefix(env: dict[str, str] | None = None) -> str:
+    """This install's command (after ``env``), for :func:`quote_arg` words
+    or ``<placeholders>`` to follow.
+
+    Only the program goes through :func:`shell_line`: the rest of
+    :func:`self_command` (``-P -m resurrector``) is plain words in both
+    shells, and the ``--%`` shell_line puts after a PowerShell program
+    would hand single-quoted arguments on with their quotes.
+    """
+    argv = self_command()
+    return " ".join([shell_line(argv[:1], env), *argv[1:]])
+
+
+# Arguments made only of these stay bare in PowerShell, so plain Windows
+# paths stay readable. The dashboard's quoteArg (src/lib/cliCommand.ts)
+# uses the same set.
+_POWERSHELL_SAFE = re.compile(r"[A-Za-z0-9_+=:./\\-]+")
+
+
+def quote_arg(arg: str) -> str:
+    """One argument after :func:`command_prefix`, quoted for the same shell."""
+    if WINDOWS:
+        return arg if _POWERSHELL_SAFE.fullmatch(arg) else _ps_quote(arg)
+    return shlex.quote(arg)
+
+
 # ---------------------------------------------------------------- install kind
 
 

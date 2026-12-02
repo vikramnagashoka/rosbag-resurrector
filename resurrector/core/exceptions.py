@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -348,6 +349,12 @@ class LeRobotFrameShapeError(ResurrectorError, ValueError):
     ``resurrector demo -o <bag>``, so a user's own recording is never named
     there. With no ``bag``, the hint names ``resurrector demo`` generically.
 
+    ``program`` starts that command and ``quote`` quotes the bag's path in
+    it. The defaults suit the user's own terminal (the CLI); the dashboard
+    uses :meth:`for_program` to name this install by full path, since a
+    bare ``resurrector`` may not be on the PATH of the terminal the user
+    pastes into.
+
     Also a ``ValueError``, so callers that already map ValueError to a
     clean error (the CLI, the dashboard's 400) keep doing so.
     """
@@ -362,10 +369,14 @@ class LeRobotFrameShapeError(ResurrectorError, ValueError):
         min_height: int,
         bag: str | os.PathLike | None = None,
         demo_sample: bool = False,
+        program: str = "resurrector",
+        quote: Callable[[str], str] = shlex.quote,
     ):
         self.topic = topic
         self.shape = tuple(shape)
         self.use_videos = use_videos
+        self.min_width = min_width
+        self.min_height = min_height
         self.bag = bag
         self.demo_sample = demo_sample
         h, w = self.shape[:2]
@@ -392,14 +403,26 @@ class LeRobotFrameShapeError(ResurrectorError, ValueError):
             need = f"{image_problem}; PNG images need a height of 2 or at least 4 pixels"
         hint = ""
         if (h, w) == (1, 1) and (demo_sample or not bag):
-            regen = (f"`resurrector demo -o {shlex.quote(os.fspath(bag))}`" if bag
-                     else "`resurrector demo` (or `resurrector demo -o <bag>` for another path)")
+            regen = (f"`{program} demo -o {quote(os.fspath(bag))}`" if bag
+                     else f"`{program} demo` (or `{program} demo -o <bag>` for another path)")
             hint = (" 1x1 frames usually mean a demo bag written by an install without "
                     f"Pillow: regenerate it with {regen}.")
         super().__init__(
             f"Camera topic {topic!r} has {h}x{w} (height x width) frames: "
             f"{need}. Leave the topic out of the export or resize its "
             f"images.{alternative}{hint}"
+        )
+
+    def for_program(
+        self, program: str, quote: Callable[[str], str] = shlex.quote,
+    ) -> LeRobotFrameShapeError:
+        """The same error, with its ``demo`` command started by ``program``
+        and the bag's path quoted by ``quote``."""
+        return type(self)(
+            self.topic, self.shape, self.use_videos,
+            min_width=self.min_width, min_height=self.min_height,
+            bag=self.bag, demo_sample=self.demo_sample,
+            program=program, quote=quote,
         )
 
 
@@ -489,3 +512,114 @@ class PathNotAllowedError(ResurrectorError, ValueError):
                 f"Set RESURRECTOR_ALLOWED_ROOTS (os.pathsep-separated) to broaden."
             )
         super().__init__(message)
+
+
+# ---------------------------------------------------------------- datasets
+# Raised by resurrector.core.dataset.DatasetManager, which re-exports them.
+
+
+class DatasetNotFoundError(ResurrectorError, KeyError):
+    """A dataset, or a version of one, that the index doesn't have.
+
+    A ``KeyError``, which :meth:`~resurrector.core.dataset.DatasetManager.create_version`
+    and :meth:`~resurrector.core.dataset.DatasetManager.export_version`
+    raised before this class (the dashboard answers it with a 404).
+    """
+
+    def __init__(self, name: str, version: str | None = None):
+        self.name = name
+        self.version = version
+        if version is None:
+            self.message = f"Dataset '{name}' not found"
+        else:
+            self.message = f"Version '{version}' not found for dataset '{name}'"
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        # KeyError's own __str__ would quote the whole message.
+        return self.message
+
+
+class DatasetExistsError(ResurrectorError, ValueError):
+    """:meth:`~resurrector.core.dataset.DatasetManager.create` named a
+    dataset that exists, or
+    :meth:`~resurrector.core.dataset.DatasetManager.create_version` a
+    version the dataset already has.
+
+    A ``ValueError``. The dashboard answers it with a 409.
+    """
+
+    def __init__(self, name: str, version: str | None = None):
+        self.name = name
+        self.version = version
+        if version is None:
+            self.message = f"Dataset '{name}' already exists"
+        else:
+            self.message = f"Dataset '{name}' already has version '{version}'"
+        super().__init__(self.message)
+
+
+class InvalidDatasetVersionError(ResurrectorError, ValueError):
+    """:meth:`~resurrector.core.dataset.DatasetManager.create_version` got
+    settings its export would fail on: a bag path that isn't there, a
+    format no exporter writes, or an unknown sync method. Raised before
+    anything is stored, so the mistake shows when the version is added,
+    not at ``export_version``. The dashboard answers it with a 400.
+
+    Attributes:
+        missing_bags: Bag paths that don't exist.
+        export_format: The unknown format as text (``"None"`` for a
+            ``None`` format), or ``None`` if the format is fine.
+        sync_method: The unknown sync method as text, or ``None`` if it
+            is fine.
+    """
+
+    def __init__(
+        self,
+        missing_bags: list[str] | None = None,
+        export_format: str | None = None,
+        sync_method: str | None = None,
+    ):
+        # Imported here: export and sync import this module.
+        from resurrector.core.export import EXPORT_FORMATS
+        from resurrector.core.sync import SYNC_METHODS
+
+        self.missing_bags = list(missing_bags or [])
+        self.export_format = export_format
+        self.sync_method = sync_method
+        parts = []
+        if self.missing_bags:
+            noun = "Bag" if len(self.missing_bags) == 1 else "Bags"
+            parts.append(f"{noun} not found: {', '.join(self.missing_bags)}.")
+        if export_format is not None:
+            parts.append(f"Unknown export format '{export_format}'; "
+                         f"choose one of: {', '.join(EXPORT_FORMATS)}.")
+        if sync_method is not None:
+            parts.append(f"Unknown sync method '{sync_method}'; "
+                         f"choose one of: {', '.join(SYNC_METHODS)}.")
+        self.message = " ".join(parts)
+        super().__init__(self.message)
+
+
+class UnreadableBagError(ResurrectorError, ValueError):
+    """A version's bag that
+    :meth:`~resurrector.core.dataset.DatasetManager.export_version` can't
+    read: not an MCAP file, or cut off mid-write. Raised before any bag is
+    written.
+
+    A ``ValueError``: the dashboard's export route answers one with a 400,
+    as it does for other problems with the bags' contents.
+
+    Attributes:
+        path: The bag's path, as the version stores it.
+        reason: The reader's error (``struct.error`` or ``McapError``).
+    """
+
+    def __init__(self, path: str, reason: BaseException):
+        self.path = str(path)
+        self.reason = reason
+        self.message = (
+            f"Can't read {self.path}: it isn't an MCAP file, or it was cut off "
+            f"mid-write ({str(reason) or type(reason).__name__})"
+        )
+        super().__init__(self.message)

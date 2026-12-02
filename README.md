@@ -209,7 +209,7 @@ In Jupyter, just display the `bf` object — it renders a rich HTML table with h
 ### Common gotchas
 
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
-- **Dashboard scan returns 403** — by default, `RESURRECTOR_ALLOWED_ROOTS` defaults to your home directory. Set it (`os.pathsep`-separated) to broaden the scope
+- **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
 - **Semantic search returns nothing** — frames are only indexed for bags you ran `resurrector index-frames` on, OR if your bags were scanned with v0.2.2+ (which pre-builds the frame index during `scan`)
 - **`.bag` or `.db3` raises NotImplementedError** — make sure `mcap` (for ROS 1) or `ros2` (for ROS 2 SQLite) is on your PATH; we shell out to them for auto-conversion
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)

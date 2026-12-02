@@ -345,6 +345,40 @@ class TestCancelAndTimeout:
         assert proc.returncode == 0, proc.stderr[-2000:]
         ok(tools.call("explain_window", args, ctx))
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
+    def test_shell_command_env_paths_are_absolute(self, demo_bag, monkeypatch, tmp_path):
+        """Would catch: RESURRECTOR_ALLOWED_ROOTS=bags (relative to the server's folder) copied
+        as written, so the command, run from the user's own folder, refused the same bag;
+        likewise a relative RESURRECTOR_HOME or RESURRECTOR_DECODERS naming other folders."""
+        import shutil
+
+        server = tmp_path / "server"
+        (server / "bags").mkdir(parents=True)
+        (server / "defs").mkdir()
+        bag = server / "bags" / "demo.mcap"
+        shutil.copy(demo_bag, bag)
+        monkeypatch.chdir(server)
+        monkeypatch.setenv("RESURRECTOR_HOME", " home ")
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join(["bags", "", "~/elsewhere", " "]))
+        monkeypatch.setenv("RESURRECTOR_DECODERS", "defs")
+        command = tools._shell_command("bag_summary", {"bag": str(bag)})
+        words = shlex.split(command)
+        n = next(i for i, w in enumerate(words) if not re.match(r"[A-Z_][A-Z0-9_]*=", w))
+        env = dict(w.split("=", 1) for w in words[:n])
+        assert env == {
+            "RESURRECTOR_HOME": str(server / "home"),
+            "RESURRECTOR_ALLOWED_ROOTS": os.pathsep.join([str(server / "bags"),
+                                                          str(Path.home() / "elsewhere")]),
+            "RESURRECTOR_DECODERS": str(server / "defs"),
+        }
+        elsewhere = tmp_path / "user"
+        elsewhere.mkdir()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("RESURRECTOR_")}
+        proc = subprocess.run(["/bin/sh", "-c", command], cwd=elsewhere, env=clean,
+                              capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
+        assert "error" not in json.loads(proc.stdout)
+
     def test_decode_refusal_offers_a_shorter_window_and_the_same_call(self, ctx, demo_bag, monkeypatch):
         self._slow_rates(monkeypatch)
         ctx.tool_timeout_sec = 1.0
@@ -360,6 +394,33 @@ class TestCancelAndTimeout:
         words = shlex.split(e["shell_command"])
         assert words[words.index("--out") + 1] == str(ctx.out_dir)
         assert "start/end" not in e["hint"]
+
+    def test_refusal_command_names_a_relative_bag_by_full_path(self, ctx, demo_bag, monkeypatch):
+        """Would catch: `"bag": "demo.mcap"` copied as given, so the terminal run,
+        from another folder, answers not_found."""
+        self._slow_rates(monkeypatch)
+        ctx.tool_timeout_sec = 1.0
+        monkeypatch.chdir(demo_bag.parent)
+        args = {"bag": demo_bag.name, "topic": "/imu/data", "fields": ["linear_acceleration.x"]}
+        e = err(tools.call("read_series", args, ctx), "timeout_risk")
+        words = shlex.split(e["shell_command"])
+        assert json.loads(words[words.index("--args") + 1]) == {**args, "bag": str(demo_bag.resolve())}
+
+    def test_mcp_instructions_give_absolute_settings(self, tmp_path, monkeypatch):
+        """Would catch: the server instructions' example command passing a relative
+        RESURRECTOR_HOME or allowed root on, while the agent's shell runs elsewhere."""
+        from resurrector.agent.server import _shell_instructions
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RESURRECTOR_HOME", "state")
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join(["bags", "~/more"]))
+        example = _shell_instructions(tmp_path / "out").split("`")[1]
+        env = dict(w.split("=", 1) for w in shlex.split(example) if w.startswith("RESURRECTOR_"))
+        assert env["RESURRECTOR_HOME"] == str(tmp_path / "state")
+        assert env["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep) == [
+            str(tmp_path / "bags"), os.path.expanduser("~/more")]
 
     def test_cli_ignores_the_tool_timeout_and_mcp_reads_it(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RESURRECTOR_TOOL_TIMEOUT", "30")
@@ -690,6 +751,38 @@ class TestDispatch:
         assert e["hint"] == (f"The desktop app can't load optional extras. Install Resurrector as a Python "
                              f"package with the extra (`{cmd}`), point the agent's MCP server at that copy's "
                              f"resurrector command (pipx and uv tool put it in ~/.local/bin), then restart the agent.")
+
+    def test_export_missing_extra_has_this_installs_command(self, ctx, demo_bag, uv_tool_install, monkeypatch):
+        """Would catch: the export tool's own missing_extra error, built from the message text,
+        with no install_command or extra and a generic 'install the extra it names'."""
+        monkeypatch.setitem(sys.modules, "zarr", None)
+        e = err(tools.call("export", {"bag": str(demo_bag), "format": "zarr"}, ctx), "missing_extra")
+        cmd = "uv tool install 'rosbag-resurrector[all-exports]'"
+        assert e["install_command"] == cmd and e["extra"] == "all-exports"
+        run, other = e["hint"].split("\n")
+        assert run == f"Run this in a terminal, then restart the agent: {cmd}"
+        assert other.startswith("Or pick a format this install can write: parquet, hdf5, csv, numpy")
+        assert "zarr" not in other
+
+    @pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
+    def test_lerobot_frame_shape_fix_names_this_install(self, ctx, raising, monkeypatch, tmp_path, windows):
+        """Would catch: the 1x1-demo-bag error telling the agent to run a bare
+        `resurrector demo -o <bag>`, which fails where resurrector isn't on PATH."""
+        from resurrector.core import invocation
+        from resurrector.core.exceptions import LeRobotFrameShapeError
+
+        script = write_console_script(tmp_path / "my env" / "bin")
+        monkeypatch.setattr(sys, "argv", [str(script), "mcp"])
+        monkeypatch.setattr(invocation, "WINDOWS", windows)
+        bag = tmp_path / "it's demo.mcap"
+        e = err(tools.call(raising(LeRobotFrameShapeError(
+            "/camera/rgb", (1, 1, 3), True, min_width=25, min_height=4, bag=bag, demo_sample=True)), {}, ctx),
+            "tool_failed")
+        command = e["message"].split("`")[1]
+        if windows:
+            assert command == f"& {invocation._ps_quote(str(script))} demo -o {invocation._ps_quote(str(bag))}"
+        else:
+            assert shlex.split(command) == [str(script), "demo", "-o", str(bag)]
 
     def test_other_import_error_names_this_environment(self, ctx, raising):
         e = err(tools.call(raising(ImportError("No module named 'mcap'")), {}, ctx), "missing_extra")

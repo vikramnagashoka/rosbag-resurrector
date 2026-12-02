@@ -36,8 +36,11 @@ def setup_logging(
     root_logger = logging.getLogger("resurrector")
     root_logger.setLevel(getattr(logging, level.upper(), logging.WARNING))
 
-    # Remove existing handlers to avoid duplicates
-    root_logger.handlers.clear()
+    # Replace the old handlers, so lines aren't logged twice, and close them,
+    # so a second call in one process doesn't leave the old log file open.
+    for old in list(root_logger.handlers):
+        root_logger.removeHandler(old)
+        old.close()
 
     formatter = logging.Formatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

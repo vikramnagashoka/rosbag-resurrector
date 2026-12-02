@@ -45,17 +45,20 @@ def default_index_path() -> Path:
 def resolve_allowed_roots() -> list[Path]:
     """Folders inputs may live under.
 
-    ``RESURRECTOR_ALLOWED_ROOTS`` (os.pathsep-separated) replaces the
-    defaults: the home folder, the OS temp folder and the working folder.
+    ``RESURRECTOR_ALLOWED_ROOTS`` (os.pathsep-separated, ``~`` expanded)
+    replaces the defaults: the home folder, the OS temp folder, the working
+    folder and ``RESURRECTOR_HOME``, where the dashboard's Jupyter button
+    writes its exports.
     """
     raw = os.environ.get(ALLOWED_ROOTS_ENV, "")
-    parts = [r for r in raw.split(os.pathsep) if r]
+    parts = [r.strip() for r in raw.split(os.pathsep) if r.strip()]
     if parts:
-        return [Path(r).resolve() for r in parts]
+        return [Path(r).expanduser().resolve() for r in parts]
     defaults = {
         Path.home().resolve(),
         Path(tempfile.gettempdir()).resolve(),
         Path.cwd().resolve(),
+        resurrector_home().resolve(),
     }
     return list(defaults)
 

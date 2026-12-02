@@ -161,6 +161,11 @@ class BagIndex:
         # Apply any schema migrations (e.g. sha256 -> fingerprint rename
         # for users upgrading from v0.3.x).
         apply_pending(self.conn)
+        # Write the schema into the file now. DuckDB 1.5 can't replay a WAL
+        # that creates the tables and then writes rows, so a first `scan` or
+        # `watch` killed before close() (Ctrl+C on watch, a closed terminal)
+        # left an index no command could open.
+        self.conn.execute("CHECKPOINT")
 
     def upsert_bag(self, scanned: ScannedFile, metadata: BagMetadata) -> int:
         """Insert or update a bag in the index. Returns the bag ID."""

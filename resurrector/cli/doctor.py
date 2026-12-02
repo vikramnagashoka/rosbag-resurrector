@@ -143,8 +143,8 @@ def _check_allowed_roots() -> CheckResult:
     if not raw:
         return CheckResult(
             "Dashboard allowed roots", "pass",
-            f"default ({Path.home()})",
-            "Set RESURRECTOR_ALLOWED_ROOTS to broaden dashboard scan scope",
+            "default: home, temp, the folder the dashboard starts in, RESURRECTOR_HOME",
+            "Set RESURRECTOR_ALLOWED_ROOTS to choose the folders the dashboard may read and write",
         )
     roots = [r for r in raw.split(os.pathsep) if r]
     return CheckResult(
@@ -273,8 +273,32 @@ def _path_fix(exe: Path) -> tuple[str, str]:
     return _prepend(exe.parent)
 
 
-def _shadow_fix(exe: Path) -> tuple[str, str]:
-    """(fix, note) that makes ``exe`` win over another ``resurrector`` earlier on PATH.
+# Putting one of these first on PATH would also put python3, pip and every
+# other system command ahead of conda, pyenv, /usr/local/bin and ~/.local/bin.
+_SYSTEM_BIN = (Path("/usr/bin"), Path("/bin"), Path("/usr/sbin"), Path("/sbin"))
+
+
+def _in_system_bin(exe: Path) -> bool:
+    return Path(os.path.abspath(exe)).parent in _SYSTEM_BIN
+
+
+def _uninstall_fix(found: str) -> str:
+    """The command that removes the pipx or uv tool install ``found`` comes from, or ""."""
+    script = Path(found).resolve()  # pipx and uv tool link their venv's script into ~/.local/bin
+    venv = script.parent.parent
+    pipx_home = os.environ.get("PIPX_HOME", "").strip()
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
+    if (pipx_home and venv.parent == Path(pipx_home).expanduser().resolve() / "venvs") \
+            or (venv.parent.name == "venvs" and any("pipx" in p.lower() for p in venv.parent.parts)):
+        return f"pipx uninstall {venv.name}"
+    if (uv_tool_dir and venv.parent == Path(uv_tool_dir).expanduser().resolve()) \
+            or (venv.parent.name == "tools" and "uv" in [p.lower() for p in venv.parent.parts]):
+        return f"uv tool uninstall {venv.name}"
+    return ""
+
+
+def _shadow_fix(exe: Path, found: str) -> tuple[str, str]:
+    """(fix, note) that makes ``exe`` win over ``found``, another ``resurrector`` earlier on PATH.
 
     The tool fixes (update-shell, ensurepath, a /usr/local/bin link) only add
     a folder that's already there, so they can't change the order.
@@ -285,6 +309,8 @@ def _shadow_fix(exe: Path) -> tuple[str, str]:
         return env_fix
     if kind == "venv":
         return _activate(exe.parent), "activating puts the venv first"
+    if _in_system_bin(exe):  # the .deb's /usr/bin/resurrector
+        return _uninstall_fix(found), ""
     return _prepend(exe.parent)
 
 
@@ -292,22 +318,49 @@ def _lookup_path() -> str:
     """PATH as a new terminal sees it.
 
     uvx and ``pipx run`` put their temporary copy's folder first for the one
-    command they run, ``uv run --with`` its overlay and the cache environment
-    under it, and ``uv run`` puts the project venv first; none of those stay
-    on PATH afterwards.
+    command they run, ``uv run --with`` its overlay, the --with environment
+    and the environment the overlay extends, and ``uv run`` puts the project
+    venv first; none of those stay on PATH afterwards.
     """
+    from resurrector.core.invocation import _in_uv_cache, _package_prefix
+
     entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
     kind = _install_kind()
     if kind in ("uvx", "pipx-run", "uv-run"):
-        from resurrector.core.invocation import _package_prefix
-
         temporary = [sys.prefix]
         if kind == "uv-run" and _package_prefix() is not None:
             temporary.append(str(_package_prefix()))
         entries = [e for e in entries if not any(_under(e, t) for t in temporary)]
     elif os.environ.get("UV") and entries and _under(entries[0], sys.prefix):
         entries = entries[1:]
+    base = _overlay_base() if os.environ.get("UV") else None
+    if base is not None:
+        # After the overlay, uv run --with puts the --with environment and
+        # the environment the overlay extends (the project's venv, or the
+        # base Python) first, for this one command.
+        while entries and _in_uv_cache(Path(entries[0]).parent, "archive"):
+            entries = entries[1:]
+        if entries and _under(entries[0], base):
+            entries = entries[1:]
     return os.pathsep.join(entries)
+
+
+def _overlay_base() -> Path | None:
+    """The environment a ``uv run --with`` overlay extends, from its pyvenv.cfg; None outside one."""
+    from resurrector.core.invocation import _in_uv_cache
+
+    prefix = Path(sys.prefix)
+    if not _in_uv_cache(prefix, "builds"):
+        return None
+    try:
+        lines = (prefix / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "extends-environment" and value.strip():
+            return Path(value.strip())
+    return None
 
 
 def _is_shim(found: str) -> bool:
@@ -337,9 +390,10 @@ def _check_on_path() -> CheckResult:
         return CheckResult(name, "warn", "not on PATH (running from source?)",
                            shell_line([sys.executable, "-m", "resurrector", "--help"]), tier="setup")
     if found:
-        fix, note = _shadow_fix(me)
-        detail = (f"{found} comes first on PATH, not this install ({me}); "
-                  "uninstall that copy, or put this one first")
+        fix, note = _shadow_fix(me, found)
+        detail = f"{found} comes first on PATH, not this install ({me}); uninstall that copy"
+        if not _in_system_bin(me):
+            detail += ", or put this one first"
     else:
         fix, note = _path_fix(me)
         detail = f"not on PATH; this install is {me}"

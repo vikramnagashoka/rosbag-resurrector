@@ -17,7 +17,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 from typing import Any
 
 from resurrector.agent import tools
@@ -43,7 +42,7 @@ def _shell_instructions(out_dir) -> str:
     """The same tools from a shell: this install by full path, with this server's settings."""
     from resurrector.core.invocation import shell_line, self_command
 
-    env = {v: os.environ[v] for v in tools._SHELL_ENV if os.environ.get(v, "").strip()}
+    env = tools._shell_env()  # absolute paths: the agent's shell runs from another folder
     example = shell_line([*self_command(), "tool", "bag_summary", "--args", '{"bag": "/path/run.mcap"}'], env)
     out = shell_line([str(out_dir)])
     return (f"- The same tools run in a shell with the same JSON, e.g. `{example}`. Tools that write "

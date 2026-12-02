@@ -234,7 +234,10 @@ def test_package_scripts_default_to_pyproject_version(pyproject, tmp_path, scrip
     [("ubuntu", "build_deb.sh"), ("macos", "create_dmg.sh")],
 )
 def test_makefile_defaults_to_pyproject_version(pyproject, tmp_path, target, script):
-    if " " in str(tmp_path):
-        pytest.skip("packaging/Makefile splits its own path on spaces")
-    out = _run_in_scratch_checkout(tmp_path, "packaging/Makefile", target)
-    assert f"{script} {pyproject['project']['version']}\n" in out, out
+    # Always from a folder with a space in its name. Would catch: make's
+    # dir/abspath splitting the checkout path on spaces, so VERSION came out
+    # empty and the package scripts ran from the wrong folder.
+    checkout = tmp_path / "AI projects" / "repo"
+    out = _run_in_scratch_checkout(checkout, "packaging/Makefile", target)
+    version = pyproject["project"]["version"]
+    assert f'bash "{checkout}/packaging"/{target}/{script} {version}\n' in out, out

@@ -37,7 +37,10 @@ class Capability:
     copy of Resurrector (see :func:`resurrector.core.invocation.extra_install`),
     one line the dashboard pastes into a copy block. ``install_note`` is
     text to show beside it ("" when none), e.g. that uvx runs a temporary
-    copy.
+    copy. ``restart_applies`` is False where the command puts the extra in
+    another copy (the desktop app, uvx, ``uv run --with``, ``pipx run``),
+    so restarting this dashboard won't turn the feature on and the
+    dashboard drops its "restart" line; the note says what will.
     """
 
     name: str
@@ -45,6 +48,7 @@ class Capability:
     install_command: str
     description: str
     install_note: str = ""
+    restart_applies: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +56,7 @@ class Capability:
             "available": self.available,
             "install_command": self.install_command,
             "install_note": self.install_note,
+            "restart_applies": self.restart_applies,
             "description": self.description,
         }
 
@@ -152,18 +157,29 @@ def _lerobot_available() -> bool:
     return export_dependency_problem("lerobot") is None
 
 
-def _extra(extra: str) -> dict[str, str]:
+def _restart_applies() -> bool:
+    """False where an extra's install command makes another copy rather than
+    adding to this one: the desktop app can't load extras, and uvx, ``uv run
+    --with`` and ``pipx run`` copies are temporary."""
+    from resurrector.core import invocation
+    kind = invocation.install_kind()
+    return kind != "frozen" and kind not in invocation.TEMPORARY_KINDS
+
+
+def _extra(extra: str) -> dict[str, Any]:
     from resurrector.core.invocation import extra_install
     install = extra_install(extra)
-    return {"install_command": install.command, "install_note": install.note}
+    return {"install_command": install.command, "install_note": install.note,
+            "restart_applies": _restart_applies()}
 
 
-def _lerobot_install() -> dict[str, str]:
+def _lerobot_install() -> dict[str, Any]:
     """Below Python 3.12 the extra installs nothing here: the command is for
     a 3.12+ install (uv tool / uvx / pipx switch Python themselves)."""
     from resurrector.core.lerobot_export import missing_lerobot_error
     error = missing_lerobot_error()
-    return {"install_command": error.install_command, "install_note": error.install_note}
+    return {"install_command": error.install_command, "install_note": error.install_note,
+            "restart_applies": _restart_applies()}
 
 
 def get_capabilities() -> dict[str, Capability]:

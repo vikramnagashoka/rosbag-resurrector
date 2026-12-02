@@ -518,6 +518,65 @@ class TestExportPresetsEndpoint:
         if kind == "venv":
             assert ("then: " in reason) is (not supported)
 
+    @pytest.mark.parametrize("kind", ["venv", "uv-tool", "uvx", "pipx", "frozen"])
+    @pytest.mark.parametrize("case", ["rlds", "rlds-no-wheel", "zarr", "lerobot", "lerobot-py311"])
+    def test_install_fixes_says_whether_the_capability_command_fixes_it(
+        self, deps, platform_as, tf_platform, monkeypatch, tmp_path, kind, case,
+    ):
+        """Would catch: ``install_fixes`` offering the capability's command
+        where it doesn't fix the preset (RLDS where tensorflow has no wheel:
+        the extra installs Zarr only; LeRobot below 3.12 on a venv or pipx,
+        which must switch Python first), or withholding it where it does.
+        It must agree with the reason-text rule the export dialogs used
+        before the field existed (installWontFix in
+        dashboard/app/src/exportOptions.ts, still their fallback)."""
+        from resurrector.core import invocation, lerobot_export
+        from resurrector.core.capabilities import get_capabilities
+        prefix = tmp_path / "tools" / "rosbag-resurrector"
+        prefix.mkdir(parents=True)
+        (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "rosbag-resurrector" }]\n')
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
+        if case.startswith("lerobot"):
+            python = (3, 11) if case == "lerobot-py311" else (3, 12)
+            platform_as(python, "Linux", "x86_64")
+            # The capability's command reads sys.version_info, the preset's
+            # reason the pinned platform: both see the same Python here, as
+            # they do outside tests.
+            real = lerobot_export.missing_lerobot_error
+            monkeypatch.setattr(lerobot_export, "missing_lerobot_error",
+                                lambda running=None: real(running or python))
+            # Below 3.12 an older LeRobot can be installed; it still can't be driven.
+            deps(**({"no_import": ("lerobot",)} if python < (3, 12) else {"missing": ("lerobot",)}))
+        else:
+            deps(missing=("zarr", "tensorflow") if case == "zarr" else ("tensorflow",),
+                 installed=() if case == "zarr" else ("zarr",))
+            tf_platform(case != "rlds-no-wheel")
+        caps = get_capabilities()
+        presets = self._presets()
+        for p in presets.values():
+            if p["available"]:
+                assert p["install_fixes"] is False, p["name"]
+                continue
+            command = caps[p["extras_required"][0].replace("-", "_")].install_command
+            reason = p["unavailable_reason"]
+            assert p["install_fixes"] is ("then: " not in reason and command in reason), (reason, command)
+        name = {"zarr": "multimodal"}.get(case, case.split("-")[0])
+        # Installers that put the Python in the command itself (a uv tool
+        # reinstalls onto it, uvx runs on it, the desktop app's suggested
+        # pipx install picks it) are fixed by their capability command:
+        # for LeRobot, the capability's command already names 3.12. The
+        # [all-exports] capability's command doesn't name the Python that
+        # has tensorflow wheels, except the desktop app's.
+        expected = {
+            "rlds-no-wheel": kind == "frozen",
+            "lerobot-py311": kind in ("uv-tool", "uvx", "frozen"),
+        }.get(case, True)
+        assert presets[name]["available"] is False
+        assert presets[name]["install_fixes"] is expected, presets[name]["unavailable_reason"]
+
     def test_rlds_preset_available_without_importing_tensorflow(self, deps):
         deps(installed=("zarr",), no_import=("tensorflow",))
         assert self._presets()["rlds"]["available"] is True

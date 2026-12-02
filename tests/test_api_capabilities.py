@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 
@@ -113,3 +115,31 @@ class TestScanErrorClassification:
             assert "kind" in err
             assert "file" in err
             assert "error" in err
+
+
+@pytest.mark.parametrize("kind, restarts", [
+    ("venv", True), ("plain", True), ("uv-tool", True), ("pipx", True),
+    ("frozen", False), ("uvx", False), ("uv-run", False), ("pipx-run", False),
+])
+def test_restart_applies_only_where_the_command_adds_to_this_copy(monkeypatch, tmp_path, kind, restarts):
+    """Would catch: the install banner saying "Restart the dashboard after
+    installing" under a note that says the desktop app (or a uvx copy) can't
+    load the extra, so a restart changes nothing."""
+    import sys
+
+    from resurrector.core import invocation
+    from resurrector.core.capabilities import get_capabilities
+
+    prefix = tmp_path / "tools" / "rosbag-resurrector"
+    prefix.mkdir(parents=True)
+    (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "rosbag-resurrector" }]\n')
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+    monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+    monkeypatch.setattr(invocation, "_uv_project", lambda: None)
+    caps = {name: cap.to_dict() for name, cap in get_capabilities().items()}
+    for name in ("vision", "all_exports", "lerobot", "publish", "copilot"):
+        assert caps[name]["restart_applies"] is restarts, (name, caps[name])
+    # Not Python extras: ROS 2 and the mcap CLI land outside any copy.
+    assert caps["bridge_live"]["restart_applies"] is True
+    assert caps["ros1_convert"]["restart_applies"] is True

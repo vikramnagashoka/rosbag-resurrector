@@ -55,6 +55,7 @@ from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.exceptions import (
     LargeTopicError,
+    LeRobotFrameShapeError,
     MissingExtraError,
     PathNotAllowedError,
     ResurrectorError,
@@ -62,7 +63,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core import invocation
-from resurrector.core.invocation import command_line, self_command, shell_line
+from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
@@ -138,6 +139,50 @@ def _undecodable_error(und: list) -> ToolError:
     )
 
 
+def _missing_extra(e: MissingExtraError, alternative: str = "") -> ToolError:
+    """The missing_extra error for ``e``, with the fix for how this copy was
+    installed. ``alternative`` (another way to get the job done) ends the hint.
+
+    The command adds the extra to this install (a bare pip may reach another
+    environment). With python_where set it's for a new install on another
+    Python, so it isn't offered as install_command.
+    """
+    data: dict[str, Any] = {"extra": e.extra}
+    note = f"\n{e.install_note}" if e.install_note else ""
+    kind = invocation.install_kind()
+    ctx = _current.get(None)
+    mcp = ctx is None or ctx.surface == "mcp"
+    if e.python_where:
+        hint = f"This install's Python can't use the extra. {e.fix}{note}"
+    elif kind in invocation.TEMPORARY_KINDS:
+        # Restarting relaunches the host's configured command, which
+        # starts a fresh temporary copy without the extra: the command
+        # itself has to change. Nothing to install, so no install_command.
+        label, keep = invocation.TEMPORARY_KINDS[kind]
+        call = _current_call.get(None)
+        args = ("mcp",) if mcp or call is None else ("tool", call[0])
+        run = invocation.run_with_extras(e.extra, args=args, python=e.python)
+        how = (f"Make the agent's MCP server command `{run}`, then restart the agent." if mcp
+               else f"Run the tool as `{run}` with the same arguments.")
+        hint = (f"This Resurrector is a temporary {label} copy, so installing into it doesn't last. {how} "
+                f"Or install a lasting copy with {keep} and the extra.")
+    elif kind == "frozen":
+        # The agent host keeps launching the app's binary, which can't load extras.
+        where = "pipx and uv tool put it in ~/.local/bin"
+        then = (f"point the agent's MCP server at that copy's resurrector command ({where}), "
+                f"then restart the agent" if mcp
+                else f"then run the tool with that copy's resurrector command ({where})")
+        data["install_command"] = e.install_command
+        hint = (f"The desktop app can't load optional extras. Install Resurrector as a Python package "
+                f"with the extra (`{e.install_command}`), {then}.")
+    else:
+        data["install_command"] = e.install_command
+        hint = f"Run this in a terminal, then restart the agent: {e.install_command}{note}"
+    if alternative:
+        hint += f"\n{alternative}"  # its own line, so it doesn't run on from a command
+    return ToolError("missing_extra", str(e), hint=hint, **data)
+
+
 def _map_exception(e: BaseException) -> dict[str, Any]:
     """Turn an exception from a tool body into the error dict an agent reads."""
     if isinstance(e, PathNotAllowedError):
@@ -163,46 +208,17 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
     if isinstance(e, FileNotFoundError):
         return ToolError("not_found", str(e), hint="find_bags lists the bags under a folder.").to_dict()
     if isinstance(e, MissingExtraError):
-        # The command adds the extra to this install (a bare pip may reach
-        # another environment). With python_where set it's for a new
-        # install on another Python, so it isn't offered as install_command.
-        note = f"\n{e.install_note}" if e.install_note else ""
-        if e.python_where:
-            return ToolError("missing_extra", str(e), extra=e.extra,
-                             hint=f"This install's Python can't use the extra. {e.fix}{note}").to_dict()
-        kind = invocation.install_kind()
-        ctx = _current.get(None)
-        mcp = ctx is None or ctx.surface == "mcp"
-        if kind in invocation.TEMPORARY_KINDS:
-            # Restarting relaunches the host's configured command, which
-            # starts a fresh temporary copy without the extra: the command
-            # itself has to change. Nothing to install, so no install_command.
-            label, keep = invocation.TEMPORARY_KINDS[kind]
-            call = _current_call.get(None)
-            args = ("mcp",) if mcp or call is None else ("tool", call[0])
-            run = invocation.run_with_extras(e.extra, args=args, python=e.python)
-            how = (f"Make the agent's MCP server command `{run}`, then restart the agent." if mcp
-                   else f"Run the tool as `{run}` with the same arguments.")
-            return ToolError("missing_extra", str(e), extra=e.extra, hint=(
-                f"This Resurrector is a temporary {label} copy, so installing into it doesn't last. {how} "
-                f"Or install a lasting copy with {keep} and the extra.")).to_dict()
-        if kind == "frozen":
-            # The agent host keeps launching the app's binary, which can't load extras.
-            where = "pipx and uv tool put it in ~/.local/bin"
-            then = (f"point the agent's MCP server at that copy's resurrector command ({where}), "
-                    f"then restart the agent" if mcp
-                    else f"then run the tool with that copy's resurrector command ({where})")
-            return ToolError("missing_extra", str(e), extra=e.extra, install_command=e.install_command, hint=(
-                f"The desktop app can't load optional extras. Install Resurrector as a Python package "
-                f"with the extra (`{e.install_command}`), {then}.")).to_dict()
-        return ToolError("missing_extra", str(e), extra=e.extra, install_command=e.install_command,
-                         hint=f"Run this in a terminal, then restart the agent: {e.install_command}{note}").to_dict()
+        return _missing_extra(e).to_dict()
     if isinstance(e, ImportError):
         return ToolError(
             "missing_extra", str(e),
             hint=f"Install the package named above into the Python environment this Resurrector runs from "
                  f"({sys.prefix}), then restart the agent.",
         ).to_dict()
+    if isinstance(e, LeRobotFrameShapeError):
+        # Its fix is a `demo -o <bag>` command: name this install, not a bare
+        # `resurrector` the agent's shell may not have on PATH.
+        return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg))).to_dict()
     if isinstance(e, (ResurrectorError, ValueError)):
         return ToolError("tool_failed", str(e)).to_dict()
     logger.error("internal error in agent tool:\n%s", "".join(traceback.format_exception(e)))
@@ -586,7 +602,8 @@ def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str]
         hint += (f" Or run `{command}` in a terminal, where no tool timeout applies; the result is "
                  f"cached, so this call then returns at once.")
     elif name:
-        command = _shell_command(name, args)
+        # The terminal runs from another folder: name the bag as this call resolved it.
+        command = _shell_command(name, {**args, "bag": str(bf.path)} if "bag" in args else args)
         hint += f" Or run `{command}` in a terminal, where no tool timeout applies."
     data: dict[str, Any] = {"estimate_sec": round(estimate, 1), "timeout_sec": ctx.tool_timeout_sec,
                             "suggested_timeout_sec": need}
@@ -640,18 +657,34 @@ def _allow_hint() -> str:
 _SHELL_ENV = (HOME_ENV, ALLOWED_ROOTS_ENV, DECODERS_ENV)
 
 
+def _shell_env() -> dict[str, str]:
+    """The :data:`_SHELL_ENV` settings this process has, with every path absolute.
+
+    A relative value names a folder under this server's working folder,
+    and the terminal command runs from another one. ``~`` is expanded
+    first: inside an absolute path it would be a literal folder name. The
+    roots and decoders are os.pathsep-separated lists.
+    """
+    env = {}
+    for var in _SHELL_ENV:
+        parts = os.environ.get(var, "").split(os.pathsep) if var != HOME_ENV else [os.environ.get(var, "")]
+        value = os.pathsep.join(os.path.abspath(os.path.expanduser(p.strip())) for p in parts if p.strip())
+        if value:
+            env[var] = value
+    return env
+
+
 def _shell_command(name: str, args: dict[str, Any]) -> str:
     """The terminal command that makes this call through this same install.
 
     Names the install by full path (see :mod:`resurrector.core.invocation`),
     so it runs whether or not ``resurrector`` is on the terminal's PATH.
     """
-    env = {v: os.environ[v] for v in _SHELL_ENV if os.environ.get(v, "").strip()}
     argv = [*self_command(), "tool", name, "--args", json.dumps(args, default=str)]
     spec = REGISTRY.get(name)
     if spec is not None and not spec.read_only:
         argv += ["--out", str(_ctx().out_dir)]
-    return shell_line(argv, env)
+    return shell_line(argv, _shell_env())
 
 
 def _numeric_columns(df) -> list[str]:
@@ -1445,7 +1478,7 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
     ``skip_undecodable`` is true. Returns the folder, the files written and
     their sizes.
     """
-    from resurrector.core.export import check_format, export_dependency_problem
+    from resurrector.core.export import EXPORT_FORMATS, check_format, dependency_error
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -1453,10 +1486,10 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
         check_format(format)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e)) from e
-    problem = export_dependency_problem(format)
-    if problem:
-        raise ToolError("missing_extra", problem,
-                        hint="Install the extra it names and restart the agent, or pick another format.")
+    missing = dependency_error(format)
+    if missing is not None:
+        plain = ", ".join(f for f in EXPORT_FORMATS if dependency_error(f) is None)
+        raise _missing_extra(missing, f"Or pick a format this install can write: {plain}.")
     for t in topics or []:
         _topic_info(bf, t)
     if not skip_undecodable:

@@ -122,7 +122,10 @@ SYNC_CHUNK_SIZE = 10_000
 # shouldn't turn every message into its own DataFrame.
 _MIN_READ_CHUNK = 1_000
 
-_METHODS = ("nearest", "interpolate", "sample_and_hold")
+# The ``method=`` values synchronize accepts. Public so callers that
+# validate a method before syncing (dataset versions) list the same ones.
+SYNC_METHODS = ("nearest", "interpolate", "sample_and_hold")
+_METHODS = SYNC_METHODS  # the old private name
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +279,7 @@ def iter_synchronize(
         raise ValueError(
             f"Unknown engine: {engine!r}. Use 'eager', 'streaming', or 'auto'."
         )
-    if method not in _METHODS:
+    if method not in SYNC_METHODS:
         raise ValueError(
             f"Unknown sync method: {method}. "
             f"Use 'nearest', 'interpolate', or 'sample_and_hold'."

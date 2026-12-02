@@ -383,9 +383,7 @@ class TestVersionValidation:
         with pytest.raises(DatasetExistsError) as exc:
             mgr.create("ds")
         assert isinstance(exc.value, ValueError)
-        # The dashboard's create route answers 409 only for a message
-        # that says "duplicate" (else 500).
-        assert "duplicate" in str(exc.value).lower()
+        assert str(exc.value) == "Dataset 'ds' already exists"
         assert len(mgr.list_datasets()) == 1
 
     def test_unknown_dataset_is_a_key_error_with_a_plain_message(self, mgr, healthy_bag):
@@ -430,14 +428,28 @@ class TestVersionValidation:
 
     def test_choices_come_from_the_exporter_and_sync_engine(self, mgr, healthy_bag):
         from resurrector.core.dataset import InvalidDatasetVersionError
-        from resurrector.core.sync import _METHODS
+        from resurrector.core.sync import SYNC_METHODS
 
         mgr.create("ds")
         with pytest.raises(InvalidDatasetVersionError) as exc:
             mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))],
                                export_format="bogus", sync_config=SyncConfig(method="bogus"))
-        for choice in (*EXPORT_FORMATS, *_METHODS):
+        for choice in (*EXPORT_FORMATS, *SYNC_METHODS):
             assert choice in str(exc.value)
+
+    def test_dataset_errors_live_in_core_exceptions(self):
+        """Would catch: the dataset errors defined in core/dataset.py, apart
+        from every other typed error (CLAUDE.md), or moved without the
+        re-export that keeps ``from resurrector.core.dataset import ...``
+        (the CLI's import) working."""
+        from resurrector.core import dataset, exceptions
+
+        for name in ("DatasetNotFoundError", "DatasetExistsError",
+                     "InvalidDatasetVersionError", "UnreadableBagError"):
+            cls = getattr(exceptions, name)
+            assert getattr(dataset, name) is cls
+            assert cls.__module__ == "resurrector.core.exceptions"
+            assert issubclass(cls, exceptions.ResurrectorError)
 
     @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
     def test_every_export_format_is_accepted(self, mgr, healthy_bag, fmt):
@@ -488,9 +500,12 @@ class TestDashboardDatasetRoutes:
         return TestClient(app)
 
     def test_duplicate_dataset_is_409(self, client):
+        # Would catch: the route finding a duplicate by the word "duplicate"
+        # in the error's text, which a reworded message turns into a 500.
         assert client.post("/api/datasets", json={"name": "dup"}).status_code == 200
         r = client.post("/api/datasets", json={"name": "dup"})
         assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "Dataset 'dup' already exists"
 
     def test_unknown_dataset_is_404_without_quotes(self, client, healthy_bag):
         r = client.post("/api/datasets/ghost/versions",
@@ -509,13 +524,38 @@ class TestDashboardDatasetRoutes:
         assert "already has version '1.0'" in r.json()["detail"]
 
     def test_null_export_format_is_refused(self, client, healthy_bag):
-        # Would catch: "export_format": null stored, failing only at export.
+        # Would catch: "export_format": null stored, failing only at export,
+        # or refused with a 409 Conflict (InvalidDatasetVersionError is a
+        # ValueError, and the route answered every ValueError with 409).
         client.post("/api/datasets", json={"name": "ds"})
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
                               "export_format": None})
-        assert 400 <= r.status_code < 500, r.text
+        assert r.status_code == 400, r.text
         assert "Unknown export format 'None'" in r.json()["detail"]
+
+    @pytest.mark.parametrize("field, value", [
+        ("sync_config", {"method": "nearest", "tolerence_ms": 25}),
+        ("metadata", {"licence": "MIT"}),
+    ])
+    def test_unknown_key_is_a_400(self, client, healthy_bag, field, value):
+        # Would catch: a misspelt key in sync_config or metadata reaching
+        # SyncConfig(**...) / DatasetMetadata(**...) unguarded: a 500.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}], field: value})
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"].startswith(f"Invalid {field}:")
+        assert client.get("/api/datasets/ds").json()["versions"] == []
+
+    def test_unknown_sync_method_is_a_400(self, client, healthy_bag):
+        # Would catch: a typo in the sync method answered 409 Conflict.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
+                              "sync_config": {"method": "nearset"}})
+        assert r.status_code == 400, r.text
+        assert "Unknown sync method 'nearset'" in r.json()["detail"]
 
     def test_export_with_an_unreadable_bag_is_a_400(self, client, tmp_dir):
         # Would catch: the bare struct.error answered as a 500 "Export
@@ -534,5 +574,6 @@ class TestDashboardDatasetRoutes:
         client.post("/api/datasets", json={"name": "ds"})
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(tmp_dir / "gone.mcap")}]})
-        assert 400 <= r.status_code < 500, r.text
+        # Would catch: a missing bag answered 409 Conflict.
+        assert r.status_code == 400, r.text
         assert "Bag not found" in r.json()["detail"]

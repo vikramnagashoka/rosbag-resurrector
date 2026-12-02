@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.core.export import EXPORT_FORMATS
-from resurrector.core.sync import _METHODS as SYNC_METHODS
+from resurrector.core.sync import SYNC_METHODS
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 # chmod 000 doesn't stop root, and Windows ignores it.
@@ -142,11 +142,10 @@ def test_scan_folder_where_every_bag_fails(tmp_path, good_bag):
 
 
 @needs_posix_permissions
-@pytest.mark.parametrize("command", ["scan", "health", "index-frames", "watch"])
+@pytest.mark.parametrize("command", ["scan", "health", "index-frames"])
 def test_unreadable_bag_in_a_folder(command, tmp_path, good_bag):
     # Would catch: PermissionError from the scanner's fingerprint read
-    # ending in a traceback. watch exits on its first scan, before the poll
-    # loop.
+    # ending in a traceback. The only bag can't be read, so exit 1.
     folder = tmp_path / "bags"
     folder.mkdir()
     locked = folder / "locked.mcap"
@@ -157,7 +156,215 @@ def test_unreadable_bag_in_a_folder(command, tmp_path, good_bag):
         line = _assert_one_line_error(_run(command, folder, *db), "Can't read")
     finally:
         locked.chmod(0o644)
-    assert "locked.mcap: permission denied" in line
+    assert "locked.mcap: permission denied. Skipped it." in line
+
+
+@needs_posix_permissions
+def test_open_bag_says_permission_denied(tmp_path, good_bag):
+    # Would catch: "Can't read run2: it isn't an MCAP file, or it was cut
+    # off mid-write ([Errno 13] Permission denied: ...)" for a rosbag2 folder
+    # whose .mcap this user can't read (Click checks only the folder).
+    bag = tmp_path / "run2"
+    bag.mkdir()
+    (bag / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n")
+    shard = bag / "run2_0.mcap"
+    shard.write_bytes(good_bag.read_bytes())
+    shard.chmod(0)
+    try:
+        line = _assert_one_line_error(_run("info", bag), "Can't read")
+    finally:
+        shard.chmod(0o644)
+    assert line == f"Can't read {shard}: permission denied"
+
+
+def test_open_bag_on_a_file_too_short_to_be_an_mcap(tmp_path):
+    # Control: the reader's seek past the start of a short file is an
+    # OSError (EINVAL) too, and keeps the not-an-MCAP wording.
+    short = tmp_path / "short.mcap"
+    short.write_bytes(b"\x89MCAP0\r\n")
+    line = _assert_one_line_error(_run("info", short), "Can't read")
+    assert "it isn't an MCAP file, or it was cut off mid-write" in line
+
+
+@pytest.fixture
+def folder_with_a_locked_bag(tmp_path, good_bag):
+    """bags/good.mcap and bags/locked.mcap (chmod 000), plus bags/sub/ (chmod 000) holding a bag."""
+    folder = tmp_path / "bags"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "good.mcap").write_bytes(good_bag.read_bytes())
+    (folder / "sub" / "inner.mcap").write_bytes(good_bag.read_bytes())
+    locked = folder / "locked.mcap"
+    locked.write_bytes(good_bag.read_bytes())
+    locked.chmod(0)
+    (folder / "sub").chmod(0)
+    yield folder
+    locked.chmod(0o644)
+    (folder / "sub").chmod(0o755)
+
+
+def _skipped_lines(result):
+    return [line for line in result.stderr.splitlines() if "Can't read" in line]
+
+
+@needs_posix_permissions
+def test_scan_skips_what_it_cant_read_and_indexes_the_rest(folder_with_a_locked_bag, tmp_path):
+    # Would catch: one unreadable bag (or subfolder: 3.10-3.12 raise on it,
+    # 3.13+ dropped it without a word) stopping the scan of the whole folder.
+    db = tmp_path / "index.db"
+    result = _run("scan", folder_with_a_locked_bag, "--db", db)
+    assert result.exit_code == 0, result.output
+    assert "Traceback" not in result.output
+    skipped = _skipped_lines(result)
+    assert len(skipped) == 2, result.stderr
+    assert any(line.endswith("locked.mcap: permission denied. Skipped it.") for line in skipped)
+    assert any("Can't read folder " in line and line.endswith("sub: permission denied. Skipped it.")
+               for line in skipped)
+    # The locked folder is named but isn't counted as a bag: it may hold none.
+    assert "Indexed 1 of 2 bag(s). The index holds 1." in result.stdout
+
+
+@needs_posix_permissions
+@pytest.mark.parametrize("with_bag", [True, False], ids=["bag-and-lost+found", "only-lost+found"])
+def test_a_locked_folder_is_not_a_failed_bag(tmp_path, good_bag, with_bag):
+    # Would catch: every ext4 mount root's chmod-000 lost+found counted as
+    # a bag that failed, so `scan /mnt/data` said "Indexed 1 of 2", health
+    # exited 1 with every bag healthy, and a drive holding no bags made
+    # scan exit 1 instead of "No bag files found."
+    folder = tmp_path / "mnt"
+    (folder / "lost+found").mkdir(parents=True)
+    if with_bag:
+        (folder / "a.mcap").write_bytes(good_bag.read_bytes())
+    (folder / "lost+found").chmod(0)
+    try:
+        scan = _run("scan", folder, "--db", tmp_path / "index.db")
+        health = _run("health", folder, "--format", "json")
+    finally:
+        (folder / "lost+found").chmod(0o755)
+    assert scan.exit_code == 0, scan.output
+    assert [line.split("Can't read ")[1] for line in _skipped_lines(scan)] == [
+        f"folder {folder / 'lost+found'}: permission denied. Skipped it."]
+    if with_bag:
+        assert "Indexed 1 of 1 bag(s)." in scan.stdout
+        assert health.exit_code == 0, health.output
+    else:
+        assert "No bag files found." in scan.stdout
+
+
+@needs_posix_permissions
+def test_health_reports_the_readable_bags_and_exits_1(folder_with_a_locked_bag):
+    # Health exits 1 when any bag can't be read (as for a bag that isn't an
+    # MCAP), but the readable one still gets its report.
+    result = _run("health", folder_with_a_locked_bag, "--format", "json")
+    assert result.exit_code == 1, result.output
+    assert len(_skipped_lines(result)) == 2, result.stderr
+    import json
+
+    assert list(json.loads(result.stdout)) == [str((folder_with_a_locked_bag / "good.mcap").resolve())]
+
+
+@needs_posix_permissions
+def test_index_frames_goes_on_past_an_unreadable_bag(folder_with_a_locked_bag, tmp_path, monkeypatch):
+    from resurrector.core.vision import FrameSearchEngine
+
+    db = tmp_path / "index.db"
+    assert _run("scan", folder_with_a_locked_bag, "--db", db).exit_code == 0
+    monkeypatch.setattr(FrameSearchEngine, "index_bag", lambda self, bag_id, bag_path, **kw: 5)
+    result = _run("index-frames", folder_with_a_locked_bag, "--db", db)
+    assert result.exit_code == 0, result.output
+    assert len(_skipped_lines(result)) == 2, result.stderr
+    assert "Indexed 5 frames from 1 bag(s)." in result.stdout
+
+
+def _stop_after_polls(monkeypatch, polls, between=lambda n: None):
+    """Ctrl+C on the watch's ``polls``-th sleep; ``between(n)`` runs at sleep n."""
+    import time
+
+    count = iter(range(1, polls + 1))
+
+    def fake_sleep(seconds):
+        n = next(count)
+        if n == polls:
+            raise KeyboardInterrupt
+        between(n)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+
+@needs_posix_permissions
+def test_watch_names_an_unreadable_bag_once_and_indexes_it_when_readable(
+        folder_with_a_locked_bag, tmp_path, monkeypatch):
+    # Would catch: the first scan of watch exiting on one unreadable bag, or
+    # the warning repeated on every check.
+    locked = folder_with_a_locked_bag / "locked.mcap"
+    _stop_after_polls(monkeypatch, 4, between=lambda n: n == 2 and locked.chmod(0o644))
+    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0")
+    assert result.exit_code == 0, result.output
+    assert "Traceback" not in result.output
+    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.0s.") == 1
+    assert result.stderr.count("sub: permission denied. Trying again every 0.0s.") == 1
+    assert "New bag detected: locked.mcap" in result.stdout
+    assert "Stopped watching." in result.stdout
+
+
+def test_watch_indexes_the_bags_already_in_the_folder(tmp_path, good_bag, monkeypatch):
+    # Would catch: watch only marking existing bags as seen, so a folder of
+    # recordings stayed out of the index although --help says watch indexes
+    # them; and a restart re-indexing bags the index already holds unchanged.
+    from resurrector.ingest.indexer import BagIndex
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    (folder / "a.mcap").write_bytes(good_bag.read_bytes())
+    db = tmp_path / "index.db"
+    _stop_after_polls(monkeypatch, 1)
+    result = _run("watch", folder, "--db", db)
+    assert result.exit_code == 0, result.output
+    assert "Indexing existing bag 1 of 1: a.mcap" in result.stdout
+    index = BagIndex(db)
+    try:
+        bag = index.get_bag_by_path((folder / "a.mcap").resolve())
+        assert bag is not None and bag["health_score"] is not None
+    finally:
+        index.close()
+
+    _stop_after_polls(monkeypatch, 1)
+    again = _run("watch", folder, "--db", db)
+    assert again.exit_code == 0, again.output
+    assert "Indexing existing bag" not in again.stdout
+
+
+def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag, monkeypatch):
+    # Would catch: watch remembering a path the first time it fails (a bag
+    # still being recorded is "cut off mid-write"), so it never indexed the
+    # finished bag until a restart; and indexing a bag while it still grows.
+    from resurrector.ingest.indexer import BagIndex
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    full = good_bag.read_bytes()
+    bag = folder / "recording.mcap"
+    bag.write_bytes(full[: len(full) // 3])
+    db = tmp_path / "index.db"
+
+    def record(n):
+        if n == 1:
+            bag.write_bytes(full[: 2 * len(full) // 3])  # still growing at this check
+        elif n == 2:
+            bag.write_bytes(full)
+
+    _stop_after_polls(monkeypatch, 5, between=record)
+    result = _run("watch", folder, "--db", db, "--interval", "0")
+    assert result.exit_code == 0, result.output
+    assert "Indexing existing bag 1 of 1: recording.mcap" in result.stdout
+    assert "cut off mid-write" in result.stdout
+    # Checks 1 and 2 saw it change; check 3 saw it settled; check 4 left it be.
+    assert result.stdout.count("Bag changed, indexing it again: recording.mcap") == 1
+    index = BagIndex(db)
+    try:
+        indexed = index.get_bag_by_path(bag.resolve())
+        assert indexed is not None and indexed["health_score"] is not None
+    finally:
+        index.close()
 
 
 def _watch(monkeypatch, polls):
@@ -169,7 +376,7 @@ def _watch(monkeypatch, polls):
 
     answers = iter(polls)
 
-    def fake_scan(path, full_hash=False):
+    def fake_scan(path, full_hash=False, on_error=None):
         answer = next(answers)
         if isinstance(answer, BaseException):
             raise answer
@@ -582,3 +789,18 @@ def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # path or the --db this command used.
     line = _assert_one_line_error(_run("tag", good_bag, "--db", db), "Bag not found in index")
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
+
+
+def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):
+    # Would catch: the JSON going through Rich, which wrapped a long bag
+    # path at the terminal width (a newline inside a key: invalid JSON when
+    # piped to a file) and dropped [bracketed] text as markup.
+    import json
+
+    folder = tmp_path / "a long folder name for a robot run [arm] on the second day of testing"
+    folder.mkdir()
+    bag = folder / "pick_and_place_episode_0042_with_wrist_camera.mcap"
+    bag.write_bytes(good_bag.read_bytes())
+    result = CliRunner().invoke(app, ["health", str(bag), "--format", "json"], env={"COLUMNS": "40"})
+    assert result.exit_code == 0, result.output
+    assert list(json.loads(result.stdout)) == [str(bag)]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sys
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -37,7 +38,9 @@ err_console = Console(stderr=True, soft_wrap=True)
 def _open_bag(path: Path):
     """``BagFrame(path)`` with its metadata read, or a one-line error on
     stderr and exit 1 when the path is missing, isn't a bag format, or
-    isn't a readable bag (not an MCAP at all, or cut off mid-write)."""
+    isn't a readable bag (not an MCAP at all, cut off mid-write, or
+    permission denied)."""
+    import errno
     import struct
 
     from mcap.exceptions import McapError
@@ -55,7 +58,16 @@ def _open_bag(path: Path):
         # needs converting).
         err_console.print(f"[red]Can't read {rich_escape(str(path))}: {rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
-    except (McapError, struct.error, OSError) as e:
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            # The reader seeks back from the end, past the start of a file
+            # too short to be an MCAP.
+            reason, what = _not_mcap_reason(e), path
+        else:  # permission denied: name the file, which may be inside a bag folder
+            reason, what = _os_reason(e), e.filename or path
+        err_console.print(f"[red]Can't read {rich_escape(str(what))}: {rich_escape(reason)}[/red]")
+        raise typer.Exit(1)
+    except (McapError, struct.error) as e:
         err_console.print(
             f"[red]Can't read {rich_escape(str(path))}: {rich_escape(_not_mcap_reason(e))}[/red]"
         )
@@ -80,13 +92,30 @@ def _os_reason(e: OSError) -> str:
     return e.strerror.lower() if e.strerror else str(e)
 
 
-def _scan_path(path: Path, full_hash: bool = False):
-    """``scan_path(path)``, or a one-line error on stderr and exit 1 when
-    the path doesn't exist or a bag under it can't be read."""
-    from resurrector.ingest.scanner import scan_path
+def _scan_path(path: Path, full_hash: bool = False, on_skip=None) -> tuple[list, int]:
+    """``scan_path(path)`` and how many bags it skipped because they can't
+    be read. Each bag or folder it skipped is named in one yellow line on
+    stderr (or passed to ``on_skip(path, error)``); only bags count, since
+    an unreadable folder isn't a failed bag. A path that doesn't exist is a
+    one-line error and exit 1."""
+    from resurrector.ingest.scanner import is_bag_path, scan_path
+
+    skipped = 0
+
+    def skip(p: Path, e: OSError) -> None:
+        nonlocal skipped
+        p = Path(p)
+        is_bag = is_bag_path(p)
+        skipped += is_bag
+        if on_skip is not None:
+            on_skip(p, e)
+        else:
+            what = "" if is_bag else "folder "
+            err_console.print(f"[yellow]Can't read {what}{rich_escape(str(p))}: "
+                              f"{rich_escape(_os_reason(e))}. Skipped it.[/yellow]")
 
     try:
-        return scan_path(path, full_hash=full_hash)
+        files = scan_path(path, full_hash=full_hash, on_error=skip)
     except OSError as e:
         if e.filename is None:
             # scan_path's own "Path does not exist: ..."
@@ -96,6 +125,7 @@ def _scan_path(path: Path, full_hash: bool = False):
                 f"[red]Can't read {rich_escape(str(e.filename))}: {rich_escape(_os_reason(e))}[/red]"
             )
         raise typer.Exit(1)
+    return files, skipped
 
 
 def _db_flag(db: Path | None) -> str:
@@ -250,7 +280,9 @@ def scan(
     from resurrector.ingest.frame_index import build_frame_offsets, image_topics
     from resurrector.cli.formatters import create_progress, console as fmt_console
 
-    files = _scan_path(path, full_hash=full_hash)
+    files, skipped = _scan_path(path, full_hash=full_hash)
+    if skipped and not files:
+        raise typer.Exit(1)  # each one is already named on stderr
     if not files:
         if path.is_file():
             *rest, last = sorted(BAG_EXTENSIONS)
@@ -263,10 +295,11 @@ def scan(
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    console.print(f"Found [cyan]{len(files)}[/cyan] bag file(s)")
+    total_bags = len(files) + skipped
+    console.print(f"Found [cyan]{total_bags}[/cyan] bag file(s)")
 
     index = _open_index(db)
-    failed = 0
+    failed = skipped
     with create_progress() as progress:
         task = progress.add_task("Indexing bags...", total=len(files))
         for scanned_file in files:
@@ -314,10 +347,10 @@ def scan(
 
     total = index.count()
     index.close()
-    if failed == len(files):
+    if failed == total_bags:
         # Nothing indexed: `resurrector scan x.mcap && ...` must not go on.
         raise typer.Exit(1)
-    console.print(f"[green]Indexed {len(files) - failed} of {len(files)} bag(s). "
+    console.print(f"[green]Indexed {total_bags - failed} of {total_bags} bag(s). "
                   f"The index holds {total}.[/green]")
 
 
@@ -379,14 +412,14 @@ def health(
     """
     from resurrector.cli.formatters import print_health_report
 
+    unreadable = 0
     if path.is_dir():
-        files = _scan_path(path)
+        files, unreadable = _scan_path(path)
         paths = [f.path for f in files]
     else:
         paths = [path]
 
     all_reports = {}
-    unreadable = 0
     for bag_path in paths:
         try:
             bf = _open_bag(bag_path)
@@ -427,7 +460,9 @@ def health(
             output.write_text(json_str)
             console.print(f"[green]Report saved to {output}[/green]")
         else:
-            console.print(json_str)
+            # Not console.print: Rich wraps long lines (a long bag path key
+            # broke the JSON when piped) and reads [brackets] as markup.
+            sys.stdout.write(json_str + "\n")
     if unreadable:
         raise typer.Exit(1)
 
@@ -764,13 +799,19 @@ def export(
             )
         console.print(t)
         if any(p.extras_required for p in PRESETS.values()):
+            from resurrector.core.invocation import extra_install_command
+            from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON, missing_lerobot_error
+
+            # The commands for this install, by full path: soft_wrap keeps
+            # each on one line so it pastes whole.
             console.print(
-                "\n[dim]Extras required for some presets: "
-                "`pip install 'rosbag-resurrector\\[lerobot]'` (Python 3.12+) "
-                "for lerobot; `pip install 'rosbag-resurrector\\[all-exports]'` "
-                "for multimodal and rlds (rlds needs tensorflow, which the extra "
-                f"installs on {TENSORFLOW_WHERE}; "
-                "`resurrector doctor` checks this machine).[/dim]"
+                "\n[dim]Extras required for some presets:\n"
+                f"  lerobot (Python {'%d.%d' % LEROBOT_MIN_PYTHON}+): "
+                f"{rich_escape(missing_lerobot_error().install_command)}\n"
+                f"  multimodal and rlds: {rich_escape(extra_install_command('all-exports'))}\n"
+                f"rlds needs tensorflow, which the extra installs on {TENSORFLOW_WHERE}; "
+                "`resurrector doctor` checks this machine.[/dim]",
+                soft_wrap=True,
             )
         raise typer.Exit()
 
@@ -951,7 +992,7 @@ def publish(
             qc_summary=qc_summary, license=license_id, dry_run=dry_run,
         )
     except ImportError as e:
-        console.print(f"[red]{rich_escape(str(e))}[/red]")
+        console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
         raise typer.Exit(1)
 
     if result.dry_run:
@@ -1489,7 +1530,7 @@ def quicklook(
 @app.command()
 def watch(
     path: Annotated[Path, typer.Argument(
-        help="Directory to monitor. Subdirectories are NOT watched recursively. "
+        help="Directory to monitor, subfolders included. "
              "e.g. resurrector watch ~/recordings",
     )],
     db: Annotated[Optional[Path], typer.Option("--db",
@@ -1504,21 +1545,25 @@ def watch(
 ):
     """Watch a folder for newly-recorded bags and index each one as it appears.
 
-    Long-running command: starts a poll loop, indexes every existing bag
-    once, then watches for new files. When a new bag is detected, scans
-    metadata, computes a health report, and writes both to the index.
-    Press Ctrl+C to stop.
-
-    Preconditions:
-      `pip install 'rosbag-resurrector[watch]'` (or just rely on the
-      built-in poll loop — the [watch] extra adds inotify-based detection
-      via watchdog for instant pickup).
+    Long-running command: first indexes the bags already in the folder
+    (skipping ones the index already holds unchanged), then checks the
+    folder every --interval seconds. A new or changed bag is indexed once
+    it looks the same on two checks in a row, so a bag still being
+    recorded or copied in waits until it's done: its metadata and a health
+    report go to the index. A bag that fails to index is tried again when
+    it changes. A bag it can't read is named once and tried again on
+    every check. Press Ctrl+C to stop.
 
     Example:
       resurrector watch ~/recordings --interval 2
     """
+    import os
+    import struct
     import time
-    from resurrector.ingest.scanner import scan_path, BAG_EXTENSIONS
+
+    from mcap.exceptions import McapError
+
+    from resurrector.ingest.scanner import scan_path
     from resurrector.ingest.parser import parse_bag
     from resurrector.core.bag_frame import BagFrame
     from resurrector.cli.formatters import health_badge
@@ -1527,21 +1572,63 @@ def watch(
         console.print(f"[red]Not a directory: {path}[/red]")
         raise typer.Exit(1)
 
-    # Index existing files first
-    existing = _scan_path(path)
-    index = _open_index(db)
-    seen: set[str] = set()
-    for f in existing:
-        seen.add(str(f.path))
+    # Each unreadable bag or folder is named once, not on every check, and
+    # forgotten once a check reads it, so a later failure is named again.
+    unreadable: set[str] = set()
+    failing: set[str] = set()  # this check's
 
-    console.print(f"[bold]Watching[/bold] {path} (poll every {interval}s, {len(seen)} existing files)")
-    console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+    def skip(p: Path, e: OSError) -> None:
+        key = os.path.realpath(p)
+        failing.add(key)
+        if key not in unreadable:
+            unreadable.add(key)
+            err_console.print(f"[yellow]Can't read {rich_escape(str(p))}: {rich_escape(_os_reason(e))}. "
+                              f"Trying again every {interval}s.[/yellow]")
+
+    def index_bag(scanned) -> None:
+        try:
+            metadata = parse_bag(scanned.path).get_metadata()
+            bag_id = index.upsert_bag(scanned, metadata)
+            report = BagFrame(scanned.path).health_report()
+            index.update_health_score(bag_id, report.score)
+            console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
+            console.print(health_badge(report.score))
+        except (McapError, struct.error) as e:
+            console.print(f"  [red]Error: {rich_escape(_not_mcap_reason(e))}[/red]")
+        except Exception as e:
+            console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")
+
+    def up_to_date(scanned) -> bool:
+        bag = index.get_bag_by_path(scanned.path)
+        return (bag is not None and bag["health_score"] is not None
+                and bag["fingerprint"] == scanned.fingerprint and bag["mtime"] == scanned.mtime)
+
+    def signature(scanned) -> tuple:
+        return scanned.fingerprint, scanned.mtime, scanned.size_bytes
+
+    existing, _ = _scan_path(path, on_skip=skip)
+    index = _open_index(db)
+    # What each bag looked like when it was last indexed or tried. A bag that
+    # failed (cut off mid-write, still recording) is tried again once it changes.
+    tried = {str(f.path): signature(f) for f in existing}
+    # A new or changed bag waits here until a second check finds it unchanged,
+    # so one still being written isn't tried on every check.
+    settling: dict[str, tuple] = {}
 
     try:
+        todo = [f for f in existing if not up_to_date(f)]
+        for i, scanned in enumerate(todo, 1):
+            console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {scanned.path.name}")
+            index_bag(scanned)
+
+        console.print(f"[bold]Watching[/bold] {path} (poll every {interval}s, {len(tried)} bag(s) in it)")
+        console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+
         while True:
             time.sleep(interval)
+            failing.clear()
             try:
-                current = scan_path(path)
+                current = scan_path(path, on_error=skip)
             except OSError as e:
                 if not path.is_dir():
                     err_console.print(f"[red]Stopped watching: {rich_escape(str(path))} is gone.[/red]")
@@ -1552,25 +1639,22 @@ def watch(
                 console.print(f"[yellow]Skipped this poll, can't read {what}: "
                               f"{rich_escape(_os_reason(e))}. Trying again in {interval}s.[/yellow]")
                 continue
+            unreadable.intersection_update(failing)
             for scanned in current:
-                key = str(scanned.path)
-                if key not in seen:
-                    seen.add(key)
+                key, sig = str(scanned.path), signature(scanned)
+                if tried.get(key) == sig:
+                    settling.pop(key, None)
+                    continue
+                if settling.get(key) != sig:
+                    settling[key] = sig
+                    continue
+                del settling[key]
+                if key in tried:
+                    console.print(f"[cyan]Bag changed, indexing it again:[/cyan] {scanned.path.name}")
+                else:
                     console.print(f"[cyan]New bag detected:[/cyan] {scanned.path.name}")
-                    try:
-                        parser = parse_bag(scanned.path)
-                        metadata = parser.get_metadata()
-                        bag_id = index.upsert_bag(scanned, metadata)
-
-                        bf = BagFrame(scanned.path)
-                        report = bf.health_report()
-                        index.update_health_score(bag_id, report.score)
-
-                        badge = health_badge(report.score)
-                        console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
-                        console.print(badge)
-                    except Exception as e:
-                        console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")
+                tried[key] = sig
+                index_bag(scanned)
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
     finally:
@@ -1917,7 +2001,11 @@ def export_frames_cmd(
 
     exporter = Exporter()
     if video:
-        result = exporter.export_video(view, output, fps=fps)
+        try:
+            result = exporter.export_video(view, output, fps=fps)
+        except ImportError as e:  # no OpenCV: the message ends with the command that adds it
+            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+            raise typer.Exit(1)
         console.print(f"[green]Video exported to {result}[/green]")
     else:
         result = exporter.export_frames(
@@ -2001,14 +2089,17 @@ def index_frames_cmd(
         raise typer.Exit(1)
 
     # Collect bag files
+    skipped = 0
     if path.is_dir():
-        files = _scan_path(path)
+        files, skipped = _scan_path(path)
         bag_paths = [f.path for f in files]
     else:
         # The index stores the absolute path scan resolved.
         bag_paths = [path.resolve()]
 
     if not bag_paths:
+        if skipped:
+            raise typer.Exit(1)  # each one is already named on stderr
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
@@ -2409,7 +2500,8 @@ def dashboard(
 
     Scope of what the dashboard can scan is controlled by the
     RESURRECTOR_ALLOWED_ROOTS environment variable (os.pathsep-separated
-    list of directory roots). Defaults to the user's home directory.
+    list of directory roots). Defaults to the home folder, the temp
+    folder, the folder you start it from and RESURRECTOR_HOME.
 
     Example:
       resurrector dashboard

@@ -174,8 +174,109 @@ class TestServerMessagesNameThisInstall:
         assert f"`& 'C:\\Res\\resurrector.exe' dashboard --decoders {quoted}`" in r.json()["detail"]
 
 
-def test_vision_install_command_comes_from_capabilities(client, monkeypatch):
-    """The Search page's install hint and the capability banner say the same thing."""
+def _index_bag(bag) -> int:
+    """Index ``bag`` where the fixture's dashboard reads (RESURRECTOR_HOME)."""
+    from resurrector.ingest.indexer import BagIndex
+    from resurrector.ingest.parser import parse_bag
+    from resurrector.ingest.scanner import scan_path
+
+    index = BagIndex()
+    try:
+        return index.upsert_bag(scan_path(bag)[0], parse_bag(bag).get_metadata())
+    finally:
+        index.close()
+
+
+class TestExportHintsNameThisInstall:
+    def test_dataset_format_hint_names_the_install(self, client, tmp_path, monkeypatch):
+        """Would catch: the dataset-version export's 422 ending in a bare
+        `resurrector dataset add-version ...`, which fails when this
+        install isn't on the terminal's PATH."""
+        from resurrector.core.dataset import DatasetManager
+        from resurrector.core.export import FAILURE_UNSTORABLE, ExportColumnFailure, ExportError
+        from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+        script = write_console_script(tmp_path / "my venv" / "bin")
+        monkeypatch.setattr(sys, "argv", [str(script), "dashboard"])
+        bag = generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=0.5))
+        assert client.post("/api/datasets", json={"name": "pick place"}).status_code == 200
+        r = client.post("/api/datasets/pick place/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(bag)}], "export_format": "hdf5"})
+        assert r.status_code == 200, r.text
+        err = ExportError([ExportColumnFailure("data", "TypeError", "a list", kind=FAILURE_UNSTORABLE)],
+                          tmp_path / "out" / "imu_data.h5")
+        assert err.suggested_formats == ["parquet"]
+
+        def refuse(self, *args, **kwargs):
+            raise err
+
+        monkeypatch.setattr(DatasetManager, "export_version", refuse)
+        r = client.post("/api/datasets/pick place/versions/1.0/export",
+                        json={"output_dir": str(tmp_path / "out")})
+        assert r.status_code == 422, r.text
+        message = r.json()["detail"]["message"]
+        cli = _paths(client)["cli_command"]
+        assert f"{cli} dataset add-version " in message
+        command = message.rsplit("then export that version: ", 1)[1]
+        assert _argv(command, tmp_path) == [
+            str(script), "dataset", "add-version", "pick place", "<new-version>",
+            "-b", "<bag>", "...", "-f", "parquet",
+        ]
+
+    def test_frame_shape_hint_names_the_install(self, client, tmp_path, monkeypatch):
+        """Would catch: the bag export's 400 for 1x1 demo frames telling the
+        user to run a bare `resurrector demo -o <bag>`."""
+        from resurrector.core.bag_frame import BagFrame
+        from resurrector.core.exceptions import LeRobotFrameShapeError
+        from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+        script = write_console_script(tmp_path / "my venv" / "bin")
+        monkeypatch.setattr(sys, "argv", [str(script), "dashboard"])
+        bag = generate_bag(tmp_path / "my demo.mcap", BagConfig(duration_sec=0.5))
+        bag_id = _index_bag(bag)
+        err = LeRobotFrameShapeError("/camera/rgb", (1, 1, 3), True, min_width=25, min_height=4,
+                                     bag=bag, demo_sample=True)
+
+        def refuse(self, *args, **kwargs):
+            raise err
+
+        monkeypatch.setattr(BagFrame, "export", refuse)
+        r = client.post(f"/api/bags/{bag_id}/export",
+                        params={"format": "lerobot", "output_dir": str(tmp_path / "lr")})
+        assert r.status_code == 400, r.text
+        detail = r.json()["detail"]
+        cli = _paths(client)["cli_command"]
+        assert f"`{cli} demo -o {shlex.quote(str(bag))}`" in detail
+        command = detail.split("`")[1]
+        assert _argv(command, tmp_path) == [str(script), "demo", "-o", str(bag)]
+        # The rest of the message is the error's own.
+        assert detail == str(err).replace("`resurrector demo", f"`{cli} demo")
+
+
+class TestResurrectorCache:
+    """``resurrector_cache`` is where the Jupyter button writes its exports."""
+
+    def test_follows_resurrector_home(self, client, tmp_path):
+        # Would catch: ~/.resurrector hardcoded, so a dashboard started with
+        # RESURRECTOR_HOME (a hermetic or shared setup) wrote into the
+        # user's real home folder.
+        assert _paths(client)["resurrector_cache"] == str((tmp_path / "home").resolve())
+
+    def test_relative_home_is_absolute(self, client, tmp_path, monkeypatch):
+        # The browser joins file names onto it; a relative path would land
+        # under whatever folder the trim route resolves it against.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RESURRECTOR_HOME", "state")
+        assert _paths(client)["resurrector_cache"] == str((tmp_path / "state").resolve())
+
+    def test_default_is_dot_resurrector(self, client, tmp_path, monkeypatch):
+        monkeypatch.delenv("RESURRECTOR_HOME")
+        monkeypatch.setenv("HOME", str(tmp_path / "user"))
+        assert _paths(client)["resurrector_cache"] == str((tmp_path / "user" / ".resurrector").resolve())
+
+
+def _patched_vision_capability(monkeypatch):
+    """Make the vision capability report a known command and note."""
     from resurrector.core import capabilities
 
     real = capabilities.get_capabilities
@@ -184,12 +285,27 @@ def test_vision_install_command_comes_from_capabilities(client, monkeypatch):
         caps = real()
         caps["vision"] = capabilities.Capability(
             name="vision", available=False,
-            install_command="/x/python -m pip install 'rosbag-resurrector[vision]'",
+            install_command="uvx --from 'rosbag-resurrector[vision]' resurrector",
+            install_note="uvx runs a temporary copy, so the extra is there only when ...",
             description=caps["vision"].description,
         )
         return caps
 
     monkeypatch.setattr(capabilities, "get_capabilities", patched)
-    r = client.get("/api/search/index-status")
-    assert r.status_code == 200, r.text
-    assert r.json()["install_command"] == "/x/python -m pip install 'rosbag-resurrector[vision]'"
+    return patched()["vision"]
+
+
+def test_vision_install_hint_comes_from_capabilities(client, monkeypatch):
+    """The Search page's install hint and the capability banner say the
+    same thing. Would catch: the Search page showing the uvx command
+    without the note that it only lasts while that copy runs."""
+    cap = _patched_vision_capability(monkeypatch)
+    status = client.get("/api/search/index-status").json()
+    assert (status["install_command"], status["install_note"]) == (cap.install_command, cap.install_note)
+
+    monkeypatch.setitem(sys.modules, "resurrector.core.vision", None)
+    r = client.get("/api/search/frames", params={"q": "a robot arm"})
+    assert r.status_code == 503, r.text
+    detail = r.json()["detail"]
+    assert detail["kind"] == "vision_not_installed"
+    assert (detail["install_command"], detail["install_note"]) == (cap.install_command, cap.install_note)
