@@ -9,6 +9,7 @@ from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 from resurrector.core.dataset import (
     DatasetManager, BagRef, SyncConfig, DatasetMetadata,
 )
+from resurrector.core.export import EXPORT_FORMATS
 
 
 @pytest.fixture
@@ -367,3 +368,171 @@ class TestDefaultIndex:
             assert mgr.db_path == tmp_path / "custom" / "idx.db"
         finally:
             mgr.close()
+
+
+class TestVersionValidation:
+    """create / create_version refuse what used to be stored and fail later:
+    a used dataset name or version (duckdb ConstraintException), an unknown
+    dataset (KeyError whose str() was quoted), and bags, formats or sync
+    methods that only failed at export_version."""
+
+    def test_duplicate_dataset(self, mgr):
+        from resurrector.core.dataset import DatasetExistsError
+
+        mgr.create("ds")
+        with pytest.raises(DatasetExistsError) as exc:
+            mgr.create("ds")
+        assert isinstance(exc.value, ValueError)
+        # The dashboard's create route answers 409 only for a message
+        # that says "duplicate" (else 500).
+        assert "duplicate" in str(exc.value).lower()
+        assert len(mgr.list_datasets()) == 1
+
+    def test_unknown_dataset_is_a_key_error_with_a_plain_message(self, mgr, healthy_bag):
+        from resurrector.core.dataset import DatasetNotFoundError
+
+        with pytest.raises(DatasetNotFoundError) as exc:
+            mgr.create_version("nosuch", "1.0", [BagRef(path=str(healthy_bag))])
+        assert isinstance(exc.value, KeyError)
+        assert str(exc.value) == "Dataset 'nosuch' not found"
+
+    def test_duplicate_version(self, mgr, healthy_bag):
+        from resurrector.core.dataset import DatasetExistsError
+
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], export_format="csv")
+        with pytest.raises(DatasetExistsError, match="already has version '1.0'"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))])
+        versions = mgr.get_dataset("ds")["versions"]
+        assert [(v["version"], v["export_format"]) for v in versions] == [("1.0", "csv")]
+
+    @pytest.mark.parametrize(("kwargs", "text"), [
+        ({"bag": "missing.mcap"}, "Bag not found:"),
+        ({"export_format": "bogus"}, "Unknown export format 'bogus'"),
+        ({"sync_config": SyncConfig(method="bogus")}, "Unknown sync method 'bogus'"),
+        # None meant "fine" inside the check, so a null format or method
+        # (a dashboard POST can send one) was stored and failed at export.
+        ({"export_format": None}, "Unknown export format 'None'"),
+        ({"sync_config": SyncConfig(method=None)}, "Unknown sync method 'None'"),
+    ], ids=["missing-bag", "format", "sync", "none-format", "none-sync"])
+    def test_invalid_settings_are_refused(self, mgr, healthy_bag, tmp_dir, kwargs, text):
+        from resurrector.core.dataset import InvalidDatasetVersionError
+
+        mgr.create("ds")
+        kwargs = dict(kwargs)
+        bags = [BagRef(path=str(healthy_bag))]
+        if "bag" in kwargs:
+            bags.append(BagRef(path=str(tmp_dir / kwargs.pop("bag"))))
+        with pytest.raises(InvalidDatasetVersionError, match=text) as exc:
+            mgr.create_version("ds", "1.0", bags, **kwargs)
+        assert isinstance(exc.value, ValueError)
+        assert mgr.get_dataset("ds")["versions"] == []
+
+    def test_choices_come_from_the_exporter_and_sync_engine(self, mgr, healthy_bag):
+        from resurrector.core.dataset import InvalidDatasetVersionError
+        from resurrector.core.sync import _METHODS
+
+        mgr.create("ds")
+        with pytest.raises(InvalidDatasetVersionError) as exc:
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))],
+                               export_format="bogus", sync_config=SyncConfig(method="bogus"))
+        for choice in (*EXPORT_FORMATS, *_METHODS):
+            assert choice in str(exc.value)
+
+    @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+    def test_every_export_format_is_accepted(self, mgr, healthy_bag, fmt):
+        # Control: dataset export hands the format to Exporter.export,
+        # which takes every one of these.
+        mgr.create("ds")
+        assert mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], export_format=fmt) > 0
+
+
+class TestUnreadableBag:
+    """A version's bag that isn't an MCAP file passes create_version (only
+    existence is checked there) and used to fail at export_version with a
+    bare struct.error that named neither the bag nor the problem."""
+
+    @pytest.fixture
+    def junk_version(self, mgr, healthy_bag, tmp_dir):
+        junk = tmp_dir / "junk.mcap"
+        junk.write_text("junk")
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag)), BagRef(path=str(junk))])
+        return junk
+
+    def test_export_names_the_bag(self, mgr, junk_version, tmp_dir):
+        from resurrector.core.dataset import UnreadableBagError
+
+        with pytest.raises(UnreadableBagError) as exc:
+            mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+        assert isinstance(exc.value, ValueError)
+        assert exc.value.path == str(junk_version)
+        assert str(exc.value).startswith(
+            f"Can't read {junk_version}: it isn't an MCAP file, or it was cut off mid-write ("
+        )
+        # Raised before the healthy bag was written.
+        assert not (tmp_dir / "out").exists()
+
+
+class TestDashboardDatasetRoutes:
+    """The dashboard catches what DatasetManager raised before the typed
+    errors; these pin the status codes it still answers with."""
+
+    @pytest.fixture
+    def client(self, tmp_dir, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_dir / "index.db"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_dir))
+        from resurrector.dashboard.api import app
+        return TestClient(app)
+
+    def test_duplicate_dataset_is_409(self, client):
+        assert client.post("/api/datasets", json={"name": "dup"}).status_code == 200
+        r = client.post("/api/datasets", json={"name": "dup"})
+        assert r.status_code == 409, r.text
+
+    def test_unknown_dataset_is_404_without_quotes(self, client, healthy_bag):
+        r = client.post("/api/datasets/ghost/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}]})
+        assert r.status_code == 404, r.text
+        assert r.json()["detail"] == "Dataset 'ghost' not found"
+
+    def test_duplicate_version_is_not_a_500(self, client, healthy_bag):
+        # Would catch: duckdb's ConstraintException, which the route doesn't
+        # catch, answering a used version string with a 500.
+        client.post("/api/datasets", json={"name": "ds"})
+        body = {"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}]}
+        assert client.post("/api/datasets/ds/versions", json=body).status_code == 200
+        r = client.post("/api/datasets/ds/versions", json=body)
+        assert r.status_code == 409, r.text
+        assert "already has version '1.0'" in r.json()["detail"]
+
+    def test_null_export_format_is_refused(self, client, healthy_bag):
+        # Would catch: "export_format": null stored, failing only at export.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
+                              "export_format": None})
+        assert 400 <= r.status_code < 500, r.text
+        assert "Unknown export format 'None'" in r.json()["detail"]
+
+    def test_export_with_an_unreadable_bag_is_a_400(self, client, tmp_dir):
+        # Would catch: the bare struct.error answered as a 500 "Export
+        # failed: unpack requires a buffer of 8 bytes".
+        junk = tmp_dir / "junk.mcap"
+        junk.write_text("junk")
+        client.post("/api/datasets", json={"name": "ds"})
+        body = {"version": "1.0", "bag_refs": [{"path": str(junk)}]}
+        assert client.post("/api/datasets/ds/versions", json=body).status_code == 200
+        r = client.post("/api/datasets/ds/versions/1.0/export",
+                        json={"output_dir": str(tmp_dir / "out")})
+        assert r.status_code == 400, r.text
+        assert f"Can't read {junk}: it isn't an MCAP file" in r.json()["detail"]
+
+    def test_missing_bag_is_refused(self, client, tmp_dir):
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions",
+                        json={"version": "1.0", "bag_refs": [{"path": str(tmp_dir / "gone.mcap")}]})
+        assert 400 <= r.status_code < 500, r.text
+        assert "Bag not found" in r.json()["detail"]

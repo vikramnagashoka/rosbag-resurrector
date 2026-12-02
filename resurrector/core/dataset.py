@@ -25,7 +25,113 @@ from typing import Any
 
 import duckdb
 
+from resurrector.core.exceptions import ResurrectorError
+
 logger = logging.getLogger("resurrector.core.dataset")
+
+
+class DatasetNotFoundError(ResurrectorError, KeyError):
+    """A dataset, or a version of one, that the index doesn't have.
+
+    A ``KeyError``, which :meth:`DatasetManager.create_version` and
+    :meth:`DatasetManager.export_version` raised before this class (the
+    dashboard answers it with a 404).
+    """
+
+    def __init__(self, name: str, version: str | None = None):
+        self.name = name
+        self.version = version
+        if version is None:
+            self.message = f"Dataset '{name}' not found"
+        else:
+            self.message = f"Version '{version}' not found for dataset '{name}'"
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        # KeyError's own __str__ would quote the whole message.
+        return self.message
+
+
+class DatasetExistsError(ResurrectorError, ValueError):
+    """:meth:`DatasetManager.create` named a dataset that exists, or
+    :meth:`DatasetManager.create_version` a version the dataset already has.
+
+    A ``ValueError``: the dashboard answers a ValueError from
+    ``create_version`` with a 409. Its dataset-create route answers a 409
+    only when the message says "duplicate", so the message keeps that word.
+    """
+
+    def __init__(self, name: str, version: str | None = None):
+        self.name = name
+        self.version = version
+        if version is None:
+            self.message = f"Dataset '{name}' already exists (duplicate name)"
+        else:
+            self.message = f"Dataset '{name}' already has version '{version}'"
+        super().__init__(self.message)
+
+
+class InvalidDatasetVersionError(ResurrectorError, ValueError):
+    """:meth:`DatasetManager.create_version` got settings its export would
+    fail on: a bag path that isn't there, a format no exporter writes, or
+    an unknown sync method. Raised before anything is stored, so the
+    mistake shows when the version is added, not at ``export_version``.
+
+    Attributes:
+        missing_bags: Bag paths that don't exist.
+        export_format: The unknown format as text (``"None"`` for a
+            ``None`` format), or ``None`` if the format is fine.
+        sync_method: The unknown sync method as text, or ``None`` if it
+            is fine.
+    """
+
+    def __init__(
+        self,
+        missing_bags: list[str] | None = None,
+        export_format: str | None = None,
+        sync_method: str | None = None,
+    ):
+        from resurrector.core.export import EXPORT_FORMATS
+        from resurrector.core.sync import _METHODS as SYNC_METHODS
+
+        self.missing_bags = list(missing_bags or [])
+        self.export_format = export_format
+        self.sync_method = sync_method
+        parts = []
+        if self.missing_bags:
+            noun = "Bag" if len(self.missing_bags) == 1 else "Bags"
+            parts.append(f"{noun} not found: {', '.join(self.missing_bags)}.")
+        if export_format is not None:
+            parts.append(f"Unknown export format '{export_format}'; "
+                         f"choose one of: {', '.join(EXPORT_FORMATS)}.")
+        if sync_method is not None:
+            parts.append(f"Unknown sync method '{sync_method}'; "
+                         f"choose one of: {', '.join(SYNC_METHODS)}.")
+        self.message = " ".join(parts)
+        super().__init__(self.message)
+
+
+class UnreadableBagError(ResurrectorError, ValueError):
+    """A version's bag that :meth:`DatasetManager.export_version` can't
+    read: not an MCAP file, or cut off mid-write. Raised before any bag is
+    written.
+
+    A ``ValueError``: the dashboard's export route answers one with a 400,
+    as it does for other problems with the bags' contents.
+
+    Attributes:
+        path: The bag's path, as the version stores it.
+        reason: The reader's error (``struct.error`` or ``McapError``).
+    """
+
+    def __init__(self, path: str, reason: BaseException):
+        self.path = str(path)
+        self.reason = reason
+        self.message = (
+            f"Can't read {self.path}: it isn't an MCAP file, or it was cut off "
+            f"mid-write ({str(reason) or type(reason).__name__})"
+        )
+        super().__init__(self.message)
 
 
 @dataclass
@@ -195,10 +301,18 @@ class DatasetManager:
         Returns:
             The new dataset's integer id.
 
+        Raises:
+            DatasetExistsError: A dataset with this name exists (also a
+                ``ValueError``).
+
         Example::
 
             mgr.create("pick-place", "Pick-and-place runs April 2026")
         """
+        # Checked before the INSERT, whose unique-constraint failure is a
+        # duckdb.ConstraintException that names neither the fix nor the dataset.
+        if self._get_dataset_by_name(name) is not None:
+            raise DatasetExistsError(name)
         did = self.conn.execute("SELECT nextval('dataset_id_seq')").fetchone()[0]
         self.conn.execute(
             "INSERT INTO datasets (id, name, description) VALUES (?, ?, ?)",
@@ -251,7 +365,13 @@ class DatasetManager:
             The new version's integer id.
 
         Raises:
-            KeyError: If ``dataset_name`` does not exist.
+            DatasetNotFoundError: ``dataset_name`` does not exist (also a
+                ``KeyError``).
+            DatasetExistsError: The dataset already has this version (also
+                a ``ValueError``).
+            InvalidDatasetVersionError: A bag path doesn't exist, or
+                ``export_format`` or ``sync_config.method`` is unknown (also
+                a ``ValueError``). Nothing is stored.
 
         Example::
 
@@ -268,9 +388,26 @@ class DatasetManager:
                 downsample_hz=50,
             )
         """
+        from resurrector.core.export import EXPORT_FORMATS
+        from resurrector.core.sync import _METHODS as SYNC_METHODS
+
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
-            raise KeyError(f"Dataset '{dataset_name}' not found. Create it first.")
+            raise DatasetNotFoundError(dataset_name)
+        if self._get_version(ds["id"], version) is not None:
+            raise DatasetExistsError(dataset_name, version)
+        # Each of these would otherwise be stored and fail only at export.
+        missing = [br.path for br in bag_refs if not Path(br.path).exists()]
+        format_ok = export_format in EXPORT_FORMATS
+        sync_ok = sync_config is None or sync_config.method in SYNC_METHODS
+        if missing or not format_ok or not sync_ok:
+            # As text: a None format or method (a dashboard POST with
+            # null) is as unknown as a typo, and None means "fine" here.
+            raise InvalidDatasetVersionError(
+                missing,
+                None if format_ok else str(export_format),
+                None if sync_ok else str(sync_config.method),
+            )
 
         config = {
             "bag_refs": [
@@ -354,10 +491,13 @@ class DatasetManager:
             ``Path`` to the version's output directory.
 
         Raises:
-            KeyError: If the dataset or version doesn't exist.
+            DatasetNotFoundError: The dataset or version doesn't exist
+                (also a ``KeyError``).
             ImportError: The export format's optional dependency is
                 missing (raised before anything is written).
             TopicNotFoundError: A bag lacks one of the version's topics.
+            UnreadableBagError: A bag isn't an MCAP file, or was cut off
+                mid-write (also a ``ValueError``).
             EmptyExportError: No bag has any messages to export.
 
         Example::
@@ -373,11 +513,11 @@ class DatasetManager:
 
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
-            raise KeyError(f"Dataset '{dataset_name}' not found")
+            raise DatasetNotFoundError(dataset_name)
 
         ver = self._get_version(ds["id"], version)
         if ver is None:
-            raise KeyError(f"Version '{version}' not found for dataset '{dataset_name}'")
+            raise DatasetNotFoundError(dataset_name, version)
 
         config = json.loads(ver["config_json"])
         metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
@@ -459,6 +599,10 @@ class DatasetManager:
     ) -> None:
         """Write a version's data files into ``output_path`` (see
         :meth:`export_version` for the layout)."""
+        import struct
+
+        from mcap.exceptions import McapError
+
         from resurrector.core.bag_frame import BagFrame
         from resurrector.core.exceptions import EmptyExportError
         from resurrector.core.export import Exporter, check_topics
@@ -468,6 +612,12 @@ class DatasetManager:
         bags = []
         for ref_dict in bag_refs:
             bf = BagFrame(ref_dict["path"])
+            try:
+                bf.metadata  # reads the MCAP summary, where a file that isn't one fails
+            except (McapError, struct.error) as e:
+                # Otherwise a bare "unpack requires a buffer of 8 bytes"
+                # that doesn't say which of the version's bags it was.
+                raise UnreadableBagError(ref_dict["path"], e) from e
             if ref_dict.get("start_time") and ref_dict.get("end_time"):
                 bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
             bags.append(bf)
