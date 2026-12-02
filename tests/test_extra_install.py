@@ -609,14 +609,25 @@ class TestLibraryMessages:
             _llm_narrative({}, "model")
         assert str(ei.value) == f"The copilot needs the anthropic SDK. Install with: {uv_tool('copilot')}"
 
-    def test_lerobot(self, uv_tool, monkeypatch):
+    @pytest.mark.parametrize("python", [(3, 12), (3, 11)], ids=["py312", "py311"])
+    def test_lerobot(self, uv_tool, monkeypatch, python):
+        """Would catch: the hint depending on the Python running the tests
+        (it read sys.version_info while the export presets read the pinned
+        platform, so CI on 3.10/3.11 disagreed with a 3.14 dev box)."""
+        from resurrector.core import export
         from resurrector.core.lerobot_export import import_lerobot_dataset
+        monkeypatch.setattr(export, "_running_platform", lambda: (python, "Linux", "x86_64"))
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
         with pytest.raises(MissingExtraError) as ei:
             import_lerobot_dataset()
-        assert uv_tool("lerobot") in str(ei.value)
-        if sys.version_info >= (3, 12):
-            assert str(ei.value).startswith("LeRobot export needs the [lerobot] extra (Python 3.12+).")
+        if python >= (3, 12):
+            assert str(ei.value) == ("LeRobot export needs the [lerobot] extra (Python 3.12+). "
+                                     f"Install with: {uv_tool('lerobot')}")
+        else:
+            # A uv tool reinstalls onto 3.12 itself.
+            assert str(ei.value) == (
+                "LeRobot export needs the [lerobot] extra, which needs Python 3.12+ (this is 3.11). "
+                "Install with: uv tool install --python 3.12 'rosbag-resurrector[lerobot,watch]'")
 
     def test_capabilities(self, uv_tool):
         from resurrector.core.capabilities import get_capabilities

@@ -67,11 +67,13 @@ LEROBOT_MIN_PYTHON = (3, 12)
 def missing_lerobot_error(python: tuple[int, ...] | None = None) -> MissingExtraError:
     """The error for a missing LeRobot, with the command that adds [lerobot]
     to this install. ``python`` is the running interpreter's version
-    (default ``sys.version_info``); below :data:`LEROBOT_MIN_PYTHON` the
-    extra installs nothing, so the hint switches Python first."""
-    import sys
+    (default: the one the export checks see, ``export._running_platform``,
+    so the capability and the export presets always agree); below
+    :data:`LEROBOT_MIN_PYTHON` the extra installs nothing, so the hint
+    switches Python first."""
+    from resurrector.core.export import _running_platform
 
-    running = tuple((python or sys.version_info)[:2])
+    running = tuple((python or _running_platform()[0])[:2])
     floor = "%d.%d" % LEROBOT_MIN_PYTHON
     if running >= LEROBOT_MIN_PYTHON:
         return MissingExtraError("lerobot", "LeRobot export", f"the [lerobot] extra (Python {floor}+)")

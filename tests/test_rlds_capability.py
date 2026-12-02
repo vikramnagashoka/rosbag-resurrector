@@ -530,7 +530,7 @@ class TestExportPresetsEndpoint:
         It must agree with the reason-text rule the export dialogs used
         before the field existed (installWontFix in
         dashboard/app/src/exportOptions.ts, still their fallback)."""
-        from resurrector.core import invocation, lerobot_export
+        from resurrector.core import invocation
         from resurrector.core.capabilities import get_capabilities
         prefix = tmp_path / "tools" / "rosbag-resurrector"
         prefix.mkdir(parents=True)
@@ -541,13 +541,9 @@ class TestExportPresetsEndpoint:
         monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
         if case.startswith("lerobot"):
             python = (3, 11) if case == "lerobot-py311" else (3, 12)
+            # The capability's command and the preset's reason both read the
+            # pinned platform's Python.
             platform_as(python, "Linux", "x86_64")
-            # The capability's command reads sys.version_info, the preset's
-            # reason the pinned platform: both see the same Python here, as
-            # they do outside tests.
-            real = lerobot_export.missing_lerobot_error
-            monkeypatch.setattr(lerobot_export, "missing_lerobot_error",
-                                lambda running=None: real(running or python))
             # Below 3.12 an older LeRobot can be installed; it still can't be driven.
             deps(**({"no_import": ("lerobot",)} if python < (3, 12) else {"missing": ("lerobot",)}))
         else:
@@ -746,13 +742,14 @@ class TestLeRobotPreflight:
         assert not (tmp_dir / "datasets").exists()
 
     def test_unimportable_writer_caught_before_anything_is_written(
-        self, deps, monkeypatch, tmp_dir, sample_bag,
+        self, deps, monkeypatch, tmp_dir, sample_bag, platform_as,
     ):
         """find_spec sees lerobot but its dataset writer won't import (e.g.
         lerobot installed without its [dataset] extra). The dashboard's
         presence check can't tell; the export-time check imports the writer,
         so the split still leaves nothing behind."""
         from resurrector.core.export import require_export_dependencies
+        platform_as(*SUPPORTED)  # LEROBOT_HINT is the 3.12+ message
         deps(broken=("lerobot",))
         # Independent of whether a real LeRobot was imported earlier.
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
