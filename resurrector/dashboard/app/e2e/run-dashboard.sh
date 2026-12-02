@@ -1,39 +1,98 @@
 #!/usr/bin/env bash
 # Boot a hermetic dashboard for Playwright. Creates a temp data dir
 # with a synthetic bag (the scene demo) pre-indexed, then runs the
-# dashboard on port 8765 — separate from the dev instance on 8080.
+# dashboard on port 8967, separate from the dev instance on 8080.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
+CHECKOUT_PKG="${REPO_ROOT}/resurrector"
 
-# Find the resurrector entrypoint. Priority:
-# 1. CI / user-provided override via RESURRECTOR_BIN
-# 2. PATH (set by CI's `pip install -e .` step)
-# 3. Local dev venv at ~/.venvs/resurrector (CLAUDE.md), then the old /tmp/v060-build
-if [ -n "${RESURRECTOR_BIN:-}" ] && [ -x "${RESURRECTOR_BIN}" ]; then
+# The python next to a resurrector command. It has resurrector's dependencies;
+# `python` on PATH is often the system one (venvs, Docker layers).
+python_next_to() {
+  local dir
+  dir="$(dirname "$1")"
+  if [ -x "${dir}/python" ]; then
+    echo "${dir}/python"
+  elif [ -x "${dir}/python3" ]; then
+    echo "${dir}/python3"
+  fi
+}
+
+# The resurrector package folder that python $1 imports. Run from / because
+# python -c also searches the current folder, which is often the repo root.
+package_dir() {
+  (cd / && "$1" -c 'import importlib.util as u, os
+s = u.find_spec("resurrector")
+print(os.path.realpath(os.path.dirname(s.origin)) if s and s.origin else "")') 2>/dev/null || true
+}
+
+# Which resurrector to test:
+# 1. RESURRECTOR_BIN, an explicit override (e.g. a wheel install), used as is.
+# 2. Otherwise the first of PATH's resurrector (an activated venv, or CI's
+#    `pip install -e ".[dev]"`) and the dev venv at ~/.venvs/resurrector
+#    (CLAUDE.md) that runs this checkout. That skips a released install on
+#    PATH, and the dev venv when this is a git worktree: both would test
+#    other code while the fixture scripts come from here.
+RESURRECTOR_CMD=""
+PYTHON_CMD=""
+if [ -n "${RESURRECTOR_BIN:-}" ]; then
+  if [ ! -f "${RESURRECTOR_BIN}" ] || [ ! -x "${RESURRECTOR_BIN}" ]; then
+    echo "RESURRECTOR_BIN=${RESURRECTOR_BIN} is not an executable file." >&2
+    exit 1
+  fi
+  PYTHON_CMD="$(python_next_to "${RESURRECTOR_BIN}")"
+  if [ -z "${PYTHON_CMD}" ]; then
+    echo "No python next to RESURRECTOR_BIN=${RESURRECTOR_BIN}; the fixture scripts need the one that has its dependencies." >&2
+    exit 1
+  fi
   RESURRECTOR_CMD="${RESURRECTOR_BIN}"
-  PYTHON_CMD="$(dirname "${RESURRECTOR_BIN}")/python"
-elif command -v resurrector >/dev/null 2>&1; then
-  # Use the python sitting next to the resurrector binary so we
-  # inherit its environment (matters in venvs / Docker layers where
-  # `python` on PATH is system, not the one with our deps).
-  RESURRECTOR_CMD="$(command -v resurrector)"
-  PYTHON_CMD="$(dirname "${RESURRECTOR_CMD}")/python"
-  [ -x "${PYTHON_CMD}" ] || PYTHON_CMD="$(dirname "${RESURRECTOR_CMD}")/python3"
-elif [ -x "${HOME}/.venvs/resurrector/bin/resurrector" ]; then
-  RESURRECTOR_CMD="${HOME}/.venvs/resurrector/bin/resurrector"
-  PYTHON_CMD="${HOME}/.venvs/resurrector/bin/python"
-elif [ -x "/tmp/v060-build/bin/resurrector" ]; then
-  RESURRECTOR_CMD="/tmp/v060-build/bin/resurrector"
-  PYTHON_CMD="/tmp/v060-build/bin/python"
+  pkg="$(package_dir "${PYTHON_CMD}")"
+  if [ "${pkg}" != "${CHECKOUT_PKG}" ]; then
+    echo "e2e: RESURRECTOR_BIN runs ${pkg:-no resurrector package}, not this checkout (${CHECKOUT_PKG})." >&2
+  fi
 else
-  echo "Could not find a resurrector binary." >&2
-  echo "Either install: pip install -e .   (CI) " >&2
-  echo "Or create the dev venv: python3 -m venv /tmp/v060-build && /tmp/v060-build/bin/pip install -e .  (local)" >&2
-  exit 1
+  skipped=""
+  seen=""
+  for cmd in "$(command -v resurrector || true)" "${HOME}/.venvs/resurrector/bin/resurrector"; do
+    if [ -z "${cmd}" ] || [ ! -x "${cmd}" ] || [ "${cmd}" = "${seen}" ]; then
+      continue
+    fi
+    seen="${cmd}"
+    py="$(python_next_to "${cmd}")"
+    pkg=""
+    if [ -n "${py}" ]; then
+      pkg="$(package_dir "${py}")"
+    fi
+    if [ -n "${pkg}" ] && [ "${pkg}" = "${CHECKOUT_PKG}" ]; then
+      RESURRECTOR_CMD="${cmd}"
+      PYTHON_CMD="${py}"
+      break
+    elif [ -z "${py}" ]; then
+      skipped="${skipped}  ${cmd} has no python next to it"$'\n'
+    else
+      skipped="${skipped}  ${cmd} runs ${pkg:-no resurrector package}"$'\n'
+    fi
+  done
+  if [ -z "${RESURRECTOR_CMD}" ]; then
+    echo "Could not find a resurrector that runs this checkout (${REPO_ROOT})." >&2
+    printf '%s' "${skipped}" >&2
+    if [ -x "${HOME}/.venvs/resurrector/bin/resurrector" ]; then
+      # Reinstalling the dev venv from here would take it from the main checkout.
+      echo "Give this checkout a venv of its own and activate it (or set RESURRECTOR_BIN to its bin/resurrector), from the repo root:" >&2
+      echo "  python3 -m venv .venv && .venv/bin/pip install -e \".[dev]\" && source .venv/bin/activate" >&2
+    else
+      echo "Create the dev venv from the repo root:" >&2
+      echo "  python3 -m venv ~/.venvs/resurrector && ~/.venvs/resurrector/bin/pip install -e \".[dev]\"" >&2
+    fi
+    exit 1
+  fi
 fi
+echo "e2e: using ${RESURRECTOR_CMD}" >&2
 
-E2E_ROOT="$(mktemp -d -t resurrector-e2e-XXXXXX)"
+# A template path, not -t: macOS's mktemp -t ignores TMPDIR.
+TMP_BASE="${TMPDIR:-/tmp}"
+E2E_ROOT="$(mktemp -d "${TMP_BASE%/}/resurrector-e2e-XXXXXX")"
 export RESURRECTOR_ALLOWED_ROOTS="${E2E_ROOT}"
 # Keep uploaded bags inside the hermetic root (cleaned up on exit, and within
 # the allowed roots so post-upload path validation passes).

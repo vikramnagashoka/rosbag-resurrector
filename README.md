@@ -60,6 +60,8 @@ sudo apt-get install -f   # resolve any missing system libraries
 
 The `_latest` filename always points to the newest release. For a specific version, browse the [releases page](https://github.com/vikramnagashoka/rosbag-resurrector/releases) and download the version-tagged `rosbag-resurrector_X.Y.Z_amd64.deb`.
 
+The package installs the command at `/usr/bin/resurrector`. Releases up to 0.9.0 put it at `/usr/local/bin/resurrector`; installing a newer `.deb` over one of those removes the old file.
+
 **macOS (`.dmg`):**
 
 ```bash
@@ -79,6 +81,17 @@ sudo ln -sf "/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector" /u
 > **Note:** the macOS binary isn't notarized yet, so on first launch you'll need to right-click → Open and confirm.
 
 For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance. The standalone binaries shine when you want a one-file deployable.
+
+To build them from a checkout, run these from the repo root in a venv:
+
+```bash
+(cd resurrector/dashboard/app && npm ci && npm run build)   # the dashboard
+pip install -e . pyinstaller
+make -C packaging macos    # on macOS; needs brew install create-dmg
+make -C packaging ubuntu   # on Linux; needs sudo gem install fpm
+```
+
+The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
 
 ## First 10 minutes
 

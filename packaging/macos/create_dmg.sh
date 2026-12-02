@@ -27,7 +27,7 @@ echo "=== Building macOS DMG: ${DMG_NAME} ==="
 # Check that the binary exists
 if [ ! -f "$DIST_DIR/resurrector" ]; then
     echo "Error: $DIST_DIR/resurrector not found."
-    echo "Run 'make build-base' first."
+    echo "Build it first, on macOS: make -C packaging build-base (from the repo root)."
     exit 1
 fi
 
@@ -46,7 +46,9 @@ cp "$SCRIPT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 sed -i '' "s/__VERSION__/${VERSION}/g" "$APP_DIR/Contents/Info.plist" 2>/dev/null || \
     sed -i "s/__VERSION__/${VERSION}/g" "$APP_DIR/Contents/Info.plist"
 
-# Create DMG
+# Create DMG. create-dmg refuses to overwrite its output, so a rebuild
+# would stop here.
+rm -f "$DIST_DIR/${DMG_NAME}.dmg"
 if command -v create-dmg &>/dev/null; then
     create-dmg \
         --volname "RosBag Resurrector" \
