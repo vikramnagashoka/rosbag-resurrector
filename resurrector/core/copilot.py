@@ -251,10 +251,8 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
         try:
             import anthropic
         except ImportError:
-            raise ImportError(
-                "The copilot needs the anthropic SDK. "
-                "Install with: pip install 'rosbag-resurrector[copilot]'"
-            )
+            from resurrector.core.exceptions import MissingExtraError
+            raise MissingExtraError("copilot", "The copilot", "the anthropic SDK")
         client = anthropic.Anthropic()
 
     import json as _json

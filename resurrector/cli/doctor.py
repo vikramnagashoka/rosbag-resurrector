@@ -30,6 +30,8 @@ class CheckResult:
     # "optional" — extras (vision, bridge, watch, …); not installed by default and not a problem
     # "setup"    — the user's shell (is `resurrector` on PATH); shown with its fix, not counted
     tier: str = "core"
+    # Shown once under the fixes, e.g. that uvx runs a temporary copy.
+    note: str = ""
 
 
 def _style(status: str) -> str:
@@ -170,40 +172,10 @@ _FROZEN_LINK = Path("/usr/local/bin/resurrector")
 
 
 def _install_kind() -> str:
-    """How this install was made, from where it lives.
+    """:func:`resurrector.core.invocation.install_kind`, looked up per call so tests can pin it."""
+    from resurrector.core import invocation
 
-    One of frozen, uv-tool, uvx, pipx, pipx-run, pixi, conda, venv or plain.
-    """
-    if getattr(sys, "frozen", False):
-        return "frozen"
-    prefix = Path(sys.prefix)
-    parts = [p.lower() for p in prefix.parts]
-    uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
-    if uv_tool_dir and prefix.parent == Path(uv_tool_dir).expanduser():
-        return "uv-tool"
-    pipx_home = os.environ.get("PIPX_HOME", "").strip()
-    if pipx_home:
-        root = Path(pipx_home).expanduser()
-        if prefix.parent == root / "venvs":
-            return "pipx"
-        if prefix.parent == root / ".cache":
-            return "pipx-run"
-    if prefix.parent.name.startswith("archive-v") and "uv" in parts:
-        return "uvx"
-    if prefix.parent.name == "tools" and "uv" in parts and (prefix / "uv-receipt.toml").is_file():
-        return "uv-tool"
-    if any("pipx" in p for p in parts):
-        if prefix.parent.name == "venvs":
-            return "pipx"
-        if prefix.parent.name == ".cache":
-            return "pipx-run"
-    if ".pixi" in prefix.parts:
-        return "pixi"
-    if (prefix / "conda-meta").is_dir():
-        return "conda"
-    if sys.prefix != sys.base_prefix:
-        return "venv"
-    return "plain"
+    return invocation.install_kind()
 
 
 def _shell_name() -> str:
@@ -279,9 +251,11 @@ def _path_fix(exe: Path) -> tuple[str, str]:
         return "uv tool update-shell", "then open a new terminal"
     if kind == "pipx":
         return "pipx ensurepath", "then open a new terminal"
-    if kind == "uvx":
+    if kind in ("uvx", "uv-run"):
+        tool = "uvx" if kind == "uvx" else "uv run --with"
         return ("uv tool install rosbag-resurrector && uv tool update-shell",
-                "uvx runs a temporary copy; this installs it and puts uv's bin folder on PATH; then open a new terminal")
+                f"{tool} runs a temporary copy; this installs it and puts uv's bin folder on PATH; "
+                "then open a new terminal")
     if kind == "pipx-run":
         return ("pipx install rosbag-resurrector && pipx ensurepath",
                 "pipx run uses a temporary copy; this installs it and puts pipx's bin folder on PATH; "
@@ -318,12 +292,19 @@ def _lookup_path() -> str:
     """PATH as a new terminal sees it.
 
     uvx and ``pipx run`` put their temporary copy's folder first for the one
-    command they run, and ``uv run`` puts the project venv first; none of
-    those stay on PATH afterwards.
+    command they run, ``uv run --with`` its overlay and the cache environment
+    under it, and ``uv run`` puts the project venv first; none of those stay
+    on PATH afterwards.
     """
     entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
-    if _install_kind() in ("uvx", "pipx-run"):
-        entries = [e for e in entries if not _under(e, sys.prefix)]
+    kind = _install_kind()
+    if kind in ("uvx", "pipx-run", "uv-run"):
+        from resurrector.core.invocation import _package_prefix
+
+        temporary = [sys.prefix]
+        if kind == "uv-run" and _package_prefix() is not None:
+            temporary.append(str(_package_prefix()))
+        entries = [e for e in entries if not any(_under(e, t) for t in temporary)]
     elif os.environ.get("UV") and entries and _under(entries[0], sys.prefix):
         entries = entries[1:]
     return os.pathsep.join(entries)
@@ -376,7 +357,7 @@ def _check_converter(name: str, feature: str) -> CheckResult:
     )
 
 
-def _check_spec(name: str, feature: str, fix: str, missing_detail: str = "") -> CheckResult:
+def _check_spec(name: str, feature: str, fix: str, missing_detail: str = "", note: str = "") -> CheckResult:
     """Optional-tier presence check via find_spec — avoids importing heavy
     packages (torch, tensorflow) just to report that they're installed.
     ``fix`` must stay a bare copy-pasteable command; explanations go in
@@ -384,26 +365,38 @@ def _check_spec(name: str, feature: str, fix: str, missing_detail: str = "") -> 
     if importlib.util.find_spec(name) is not None:
         return CheckResult(feature, "pass", f"{name} available", tier="optional")
     return CheckResult(
-        feature, "warn", missing_detail or f"{name} not installed", fix, tier="optional",
+        feature, "warn", missing_detail or f"{name} not installed", fix, tier="optional", note=note,
     )
+
+
+def _check_extra(module: str, feature: str, extra: str) -> CheckResult:
+    """An optional row whose fix is the command that adds ``extra`` to this install."""
+    from resurrector.core.invocation import extra_install
+
+    install = extra_install(extra)
+    r = _check_module(module, feature, install.command, tier="optional")
+    if r.status != "pass":
+        r.note = install.note
+    return r
 
 
 def _check_lerobot() -> CheckResult:
     """LeRobot needs Python 3.12+; on older interpreters the [lerobot]
     extra installs nothing, so say why instead of a bare 'not installed'."""
-    from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON
+    from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON, missing_lerobot_error
 
     feature = "LeRobot export"
     v = sys.version_info
     floor = ".".join(map(str, LEROBOT_MIN_PYTHON))
+    error = missing_lerobot_error(tuple(v[:2]))
     if tuple(v[:2]) < LEROBOT_MIN_PYTHON:
         return CheckResult(
             feature, "warn",
             f"needs Python {floor}+ (this is {v[0]}.{v[1]})",
-            f"Use Python {floor}+, then: pip install 'rosbag-resurrector[lerobot]'",
-            tier="optional",
+            error.fix,
+            tier="optional", note=error.install_note,
         )
-    return _check_spec("lerobot", feature, "pip install 'rosbag-resurrector[lerobot]'")
+    return _check_spec("lerobot", feature, error.install_command, note=error.install_note)
 
 
 def _check_rlds() -> CheckResult:
@@ -414,14 +407,17 @@ def _check_rlds() -> CheckResult:
     feature = "RLDS export (tensorflow)"
     if export.export_dependency_problem("rlds") is None:
         return CheckResult(feature, "pass", "tensorflow available", tier="optional")
+    error = export._tensorflow_error()
     return CheckResult(
         feature, "warn", export.tensorflow_missing_detail(),
-        export.tensorflow_install_hint(), tier="optional",
+        error.fix, tier="optional", note=error.install_note,
     )
 
 
 def run_all_checks() -> list[CheckResult]:
     """Run every check and return results."""
+    from resurrector.core.capabilities import ROS2_INSTALL
+
     return [
         # --- core ---
         _check_python(),
@@ -437,38 +433,15 @@ def run_all_checks() -> list[CheckResult]:
         # --- shell setup ---
         _check_on_path(),
         # --- optional extras ---
-        # Quote the package spec so zsh (default on macOS) doesn't try
-        # to glob the [extras] brackets and refuse the command.
-        _check_module(
-            "cv2", "Video export",
-            "pip install 'rosbag-resurrector[vision-lite]'",
-            tier="optional",
-        ),
-        _check_module(
-            "sentence_transformers", "CLIP semantic search (local)",
-            "pip install 'rosbag-resurrector[vision]'",
-            tier="optional",
-        ),
-        _check_module(
-            "openai", "CLIP semantic search (OpenAI)",
-            "pip install 'rosbag-resurrector[vision-openai]'",
-            tier="optional",
-        ),
-        _check_module(
-            "rclpy", "Live ROS 2 bridge",
-            "pip install 'rosbag-resurrector[bridge-live]' (requires ROS 2 install)",
-            tier="optional",
-        ),
-        _check_module(
-            "watchdog", "Watch mode (auto-index new bags)",
-            "pip install 'rosbag-resurrector[watch]'",
-            tier="optional",
-        ),
-        _check_module(
-            "zarr", "Zarr export",
-            "pip install 'rosbag-resurrector[all-exports]'",
-            tier="optional",
-        ),
+        # Each fix is the command that adds the extra to this install
+        # (shell-quoted, so zsh doesn't glob the [extras] brackets).
+        _check_extra("cv2", "Video export", "vision-lite"),
+        _check_extra("sentence_transformers", "CLIP semantic search (local)", "vision"),
+        _check_extra("openai", "CLIP semantic search (OpenAI)", "vision-openai"),
+        # Not the [bridge-live] extra: pip can't install a working rclpy.
+        _check_module("rclpy", "Live ROS 2 bridge", ROS2_INSTALL, tier="optional"),
+        _check_extra("watchdog", "Watch mode (auto-index new bags)", "watch"),
+        _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
         _check_converter("mcap", "mcap CLI (.bag -> .mcap conversion)"),
@@ -529,15 +502,23 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         opt_table.add_column("Feature", style="cyan", no_wrap=True)
         opt_table.add_column("Status", width=14)
         opt_table.add_column("Detail", style="dim")
-        opt_table.add_column("Install", style="dim")
         for r in optional:
-            opt_table.add_row(
-                r.name, _optional_style(r.status), escape(r.detail), escape(r.fix_hint)
-            )
+            opt_table.add_row(r.name, _optional_style(r.status), escape(r.detail))
             if r.status == "pass":
                 passed += 1
         console.print()
         console.print(opt_table)
+        # Under the table, not in a cell: the commands name this install by
+        # full path, and a cell would wrap or cut them with "…".
+        todo = [r for r in optional if r.status != "pass" and r.fix_hint]
+        if todo:
+            console.print()
+            console.print("To add one:", markup=False, highlight=False)
+            for r in todo:
+                console.print("  " + r.name, markup=False, highlight=False)
+                console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
+            for note in dict.fromkeys(r.note for r in todo if r.note):
+                console.print(note, markup=False, highlight=False, soft_wrap=True)
 
     console.print()
     summary = f"[green]{passed} passed[/green]"

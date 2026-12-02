@@ -587,6 +587,115 @@ class TestDispatch:
         assert lines[0]["ok"] and lines[1]["code"] == "not_found"
         assert lines[0]["bytes"] > 0 and lines[0]["surface"] == "cli"
 
+    @pytest.fixture
+    def raising(self):
+        """``raising(exc)`` registers a tool that raises ``exc``; returns its name."""
+        names = []
+
+        def _register(exc: BaseException) -> str:
+            def fails() -> dict:
+                """Test tool."""
+                raise exc
+
+            tools.REGISTRY["fails"] = tools.ToolSpec("fails", fails, True, False)
+            names.append("fails")
+            return "fails"
+
+        yield _register
+        for name in names:
+            tools.REGISTRY.pop(name, None)
+
+    @pytest.fixture
+    def uv_tool_install(self, tmp_path, monkeypatch):
+        """This process is a uv tool install, where a bare pip reaches another environment."""
+        from resurrector.core import invocation
+
+        prefix = tmp_path / "tools" / "rosbag-resurrector"
+        prefix.mkdir(parents=True)
+        (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "rosbag-resurrector" }]\n')
+        monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "tools"))
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base"))
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+
+    def test_missing_extra_hint_is_this_installs_command(self, ctx, raising, uv_tool_install):
+        """Would catch: the hint saying `pip install 'rosbag-resurrector[lerobot]'` to a uv tool
+        install, where that pip installs into some other environment."""
+        from resurrector.core.exceptions import MissingExtraError
+
+        e = err(tools.call(raising(MissingExtraError("publish", "Publishing", "the huggingface_hub package")),
+                           {}, ctx), "missing_extra")
+        cmd = "uv tool install 'rosbag-resurrector[publish]'"
+        assert e["install_command"] == cmd and e["extra"] == "publish"
+        assert e["hint"] == f"Run this in a terminal, then restart the agent: {cmd}"
+        assert e["message"].endswith(f"Install with: {cmd}")
+
+    def test_missing_extra_on_the_wrong_python_offers_no_command_to_run_here(self, ctx, raising, monkeypatch,
+                                                                            tmp_path):
+        from resurrector.core import invocation
+        from resurrector.core.exceptions import MissingExtraError
+
+        for var in ("UV_TOOL_DIR", "PIPX_HOME"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base"))
+        monkeypatch.setattr(invocation, "_uv_project", lambda: None)
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        e = err(tools.call(raising(MissingExtraError("lerobot", "LeRobot export", python="3.12")), {}, ctx),
+                "missing_extra")
+        assert "install_command" not in e
+        assert e["hint"] == ("This install's Python can't use the extra. "
+                             "Use Python 3.12+, then: pip install 'rosbag-resurrector[lerobot]'")
+
+    @pytest.mark.parametrize("surface,how", [
+        ("mcp", "Make the agent's MCP server command "
+                "`uvx --from 'rosbag-resurrector[vision-lite]' resurrector mcp`, then restart the agent."),
+        ("cli", "Run the tool as `uvx --from 'rosbag-resurrector[vision-lite]' resurrector tool fails` "
+                "with the same arguments."),
+    ])
+    def test_missing_extra_in_a_temporary_copy_changes_the_command(self, raising, monkeypatch, tmp_path,
+                                                                    surface, how):
+        """Would catch: telling a uvx copy to install and restart, which relaunches the host's
+        `uvx rosbag-resurrector mcp` without the extra, so the same error comes back."""
+        from resurrector.core import invocation
+        from resurrector.core.exceptions import MissingExtraError
+
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / ".cache" / "uv" / "archive-v0" / "AbC"))
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        ctx = tools.make_context(tmp_path / "out", surface=surface)
+        e = err(tools.call(raising(MissingExtraError("vision-lite", "Video export", "OpenCV")), {}, ctx),
+                "missing_extra")
+        assert "install_command" not in e and e["extra"] == "vision-lite"
+        assert e["hint"] == ("This Resurrector is a temporary uvx copy, so installing into it doesn't last. "
+                             f"{how} Or install a lasting copy with uv tool install and the extra.")
+
+    def test_missing_extra_in_the_desktop_app_says_to_point_the_agent_at_the_new_copy(
+            self, raising, monkeypatch, tmp_path):
+        """Would catch: 'install, then restart the agent', which relaunches the app's binary."""
+        from resurrector.core import invocation
+        from resurrector.core.exceptions import MissingExtraError
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
+        ctx = tools.make_context(tmp_path / "out", surface="mcp")
+        e = err(tools.call(raising(MissingExtraError("vision-lite", "Video export", "OpenCV")), {}, ctx),
+                "missing_extra")
+        cmd = "pipx install 'rosbag-resurrector[vision-lite]'"
+        assert e["install_command"] == cmd
+        assert e["hint"] == (f"The desktop app can't load optional extras. Install Resurrector as a Python "
+                             f"package with the extra (`{cmd}`), point the agent's MCP server at that copy's "
+                             f"resurrector command (pipx and uv tool put it in ~/.local/bin), then restart the agent.")
+
+    def test_other_import_error_names_this_environment(self, ctx, raising):
+        e = err(tools.call(raising(ImportError("No module named 'mcap'")), {}, ctx), "missing_extra")
+        assert sys.prefix in e["hint"] and "pip install" not in e["hint"]
+        assert "install_command" not in e
+
     def test_every_tool_has_a_docstring_and_registry_entry(self):
         assert len(tools.REGISTRY) == 13
         for spec in tools.REGISTRY.values():

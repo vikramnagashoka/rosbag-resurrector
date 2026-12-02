@@ -53,6 +53,98 @@ class LargeTopicError(ResurrectorError):
         )
 
 
+class MissingExtraError(ResurrectorError, ImportError):
+    """A feature needs an optional extra that isn't installed.
+
+    The message ends with the command that adds the extra to this copy of
+    Resurrector, however it was installed (see
+    :func:`resurrector.core.invocation.extra_install`): a bare ``pip install``
+    misses a uv tool, a pipx venv, a uv venv without pip, and the desktop app.
+
+    Also an ``ImportError``, so callers that already turn ImportError into a
+    clean message (the CLI, the dashboard's 503s, the agent tools'
+    ``missing_extra``) keep doing so.
+
+    Parameters
+    ----------
+    extra, feature : str
+        The extra (``"vision-lite"``) and what needs it (``"Video export"``).
+    needs : str
+        What's missing, phrased to follow "<feature> needs". Defaults to
+        "the [<extra>] extra".
+    python : str
+        A Python version (``"3.12"``) the extra needs, given only when this
+        interpreter can't use it. Installers that pick their own Python get
+        it; otherwise the message says to switch first.
+    python_where : str
+        Where the extra works, for that "Use <where>, then: ..." line.
+        Defaults to "Python <python>+". Given without ``python`` when no
+        Python version helps on this platform.
+    or_extra : str
+        Another extra that also provides the feature.
+
+    Attributes
+    ----------
+    extra, feature, or_extra : str
+    python : str or None
+    install_command : str
+        One copy-pasteable line. When ``python_where`` is set, it's what to
+        run after switching (for a new environment on that Python, or for
+        pipx after ``pipx reinstall --python``), not a fix on its own.
+    install_note : str
+        Text to show beside the command ("" when none).
+    python_where : str
+        Where to switch to first, or "" when ``install_command`` works as is.
+    fix : str
+        ``install_command``, "Use <python_where>, then: <install_command>",
+        or "Run <command that switches>, then: <install_command>".
+    """
+
+    def __init__(self, extra: str, feature: str, needs: str = "", *, python: str | None = None,
+                 python_where: str = "", or_extra: str = ""):
+        from resurrector.core.invocation import extra_install, pip_install_command
+
+        self._init = ((extra, feature, needs), {"python": python, "python_where": python_where,
+                                                 "or_extra": or_extra})
+        self.extra = extra
+        self.feature = feature
+        self.or_extra = or_extra
+        self.python = python
+        install = extra_install(extra, python=python) if python or not python_where else None
+        self.install_command = install.command if install else pip_install_command(extra)
+        self.install_note = install.note if install else ""
+        if install is not None and install.first:
+            # Two steps (pipx: move the venv to that Python, then add the
+            # extra). "then:" also tells the dashboard this install's plain
+            # command alone won't do it.
+            self.python_where = python_where or f"Python {python}+"
+            self.fix = f"Run {install.first}, then: {self.install_command}"
+            how = self.fix
+        elif install is None or (python and not install.switches_python):
+            self.python_where = python_where or f"Python {python}+"
+            self.fix = f"Use {self.python_where}, then: {self.install_command}"
+            how = self.fix
+        else:
+            self.python_where = ""
+            self.fix = self.install_command
+            how = f"Install with: {self.install_command}"
+        lines = [f"{feature} needs {needs or f'the [{extra}] extra'}. {how}"]
+        if or_extra:
+            lines.append(f"Or, for the [{or_extra}] extra: {extra_install(or_extra).command}")
+        if self.install_note:
+            lines.append(self.install_note)
+        self.message = "\n".join(lines)
+        super().__init__(self.message)
+
+    def __reduce__(self):
+        # ImportError's own reduce would call cls(message); a worker process
+        # raising this must unpickle in the parent.
+        import functools
+
+        args, kwargs = self._init
+        return functools.partial(type(self), **kwargs), args
+
+
 class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
     """An export named topics the bag doesn't have.
 

@@ -1268,10 +1268,13 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
         return MCAPParser(converted)
 
     if ext == ".bag":
+        # Not the [ros1] extra: it installs rosbags, which nothing here reads with.
+        from resurrector.core.invocation import shell_line
+        convert = shell_line(["mcap", "convert", path.name, f"{path.stem}.mcap"])
         raise NotImplementedError(
-            "ROS1 .bag format requires the mcap CLI for auto-convert "
-            "(https://mcap.dev/guides/cli) or the 'rosbags' package "
-            "(pip install 'rosbag-resurrector[ros1]')."
+            "ROS1 .bag files are read by converting them to MCAP first: pass "
+            f"auto_convert=True, or run `{convert}` "
+            "(the mcap CLI: https://mcap.dev/guides/cli)."
         )
     if ext == ".db3":
         raise NotImplementedError(

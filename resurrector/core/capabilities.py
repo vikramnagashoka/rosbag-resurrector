@@ -2,8 +2,9 @@
 
 Each capability corresponds to a feature in the dashboard that requires
 something the base ``pip install rosbag-resurrector`` does not pull in —
-either a pip extra (``[vision]``, ``[all-exports]``) or a system binary
-(``mcap`` CLI, a ROS 2 install on PATH).
+either an extra (``[vision]``, ``[all-exports]``) or a system binary
+(``mcap`` CLI, a ROS 2 install on PATH). An extra's install command is
+the one that adds it to this copy, however it was installed.
 
 The dashboard's Search / Bridge / Library / Export surfaces import
 ``get_capabilities()`` to render the same install banner everywhere
@@ -15,23 +16,42 @@ clutters the response shape.
 """
 from __future__ import annotations
 
+import platform
 import shutil
 from dataclasses import dataclass
 from typing import Any
 
 
+ROS2_INSTALL = (
+    "Install ROS 2 (which provides rclpy). See "
+    "https://docs.ros.org/en/jazzy/Installation.html"
+)
+MCAP_RELEASES = "https://github.com/foxglove/mcap/releases"
+
+
 @dataclass(frozen=True)
 class Capability:
+    """One optional feature.
+
+    ``install_command`` for an extra is the command that adds it to this
+    copy of Resurrector (see :func:`resurrector.core.invocation.extra_install`),
+    one line the dashboard pastes into a copy block. ``install_note`` is
+    text to show beside it ("" when none), e.g. that uvx runs a temporary
+    copy.
+    """
+
     name: str
     available: bool
     install_command: str
     description: str
+    install_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "available": self.available,
             "install_command": self.install_command,
+            "install_note": self.install_note,
             "description": self.description,
         }
 
@@ -91,6 +111,19 @@ def _ros1_convert_available() -> bool:
     return shutil.which("mcap") is not None
 
 
+def _ros1_convert_install() -> dict[str, str]:
+    """Homebrew on macOS (or wherever brew is); elsewhere the release
+    download, which has no one-line command.
+
+    No ``# macOS`` after the command: interactive zsh passes ``#`` and what
+    follows to brew as formula names.
+    """
+    if platform.system() == "Darwin" or shutil.which("brew"):
+        return {"install_command": "brew install mcap",
+                "install_note": f"Or download the mcap CLI from {MCAP_RELEASES}"}
+    return {"install_command": f"Download the mcap CLI for your platform from {MCAP_RELEASES} and put it on PATH"}
+
+
 def _publish_available() -> bool:
     """Publishing to the HuggingFace Hub needs huggingface_hub."""
     try:
@@ -119,60 +152,67 @@ def _lerobot_available() -> bool:
     return export_dependency_problem("lerobot") is None
 
 
+def _extra(extra: str) -> dict[str, str]:
+    from resurrector.core.invocation import extra_install
+    install = extra_install(extra)
+    return {"install_command": install.command, "install_note": install.note}
+
+
+def _lerobot_install() -> dict[str, str]:
+    """Below Python 3.12 the extra installs nothing here: the command is for
+    a 3.12+ install (uv tool / uvx / pipx switch Python themselves)."""
+    from resurrector.core.lerobot_export import missing_lerobot_error
+    error = missing_lerobot_error()
+    return {"install_command": error.install_command, "install_note": error.install_note}
+
+
 def get_capabilities() -> dict[str, Capability]:
     """Return the runtime-detected capability map keyed by name."""
-    from resurrector.core.export import ALL_EXPORTS_INSTALL
     caps = [
         Capability(
             name="vision",
             available=_vision_available(),
-            install_command="pip install 'rosbag-resurrector[vision]'",
             description="Semantic frame search via CLIP embeddings",
+            **_extra("vision"),
         ),
         Capability(
             name="bridge_live",
             available=_bridge_live_available(),
-            install_command=(
-                "Install ROS 2 (which provides rclpy). See "
-                "https://docs.ros.org/en/jazzy/Installation.html"
-            ),
+            # Not the [bridge-live] extra: pip can't install a working rclpy.
+            install_command=ROS2_INSTALL,
             description="Record / relay topics from a running ROS 2 system in real time",
         ),
         Capability(
             name="ros1_convert",
             available=_ros1_convert_available(),
-            install_command=(
-                "brew install mcap   # macOS\n"
-                "# or download a release for your platform from\n"
-                "# https://github.com/foxglove/mcap/releases"
-            ),
             description="Auto-convert ROS 1 .bag files to MCAP during scan",
+            **_ros1_convert_install(),
         ),
         Capability(
             name="all_exports",
             available=_all_exports_available(),
-            install_command=ALL_EXPORTS_INSTALL,
+            # This install's command even where tensorflow has no wheel: it
+            # still delivers Zarr, and the description says where RLDS works.
             description=_all_exports_description(),
+            **_extra("all-exports"),
         ),
         Capability(
             name="lerobot",
             available=_lerobot_available(),
-            # No trailing "# ..." note: zsh doesn't treat # as a comment
-            # interactively, so a pasted command would hand it to pip.
-            install_command="pip install 'rosbag-resurrector[lerobot]'",
             description="LeRobot v3 dataset export (state, actions, camera video). Needs Python 3.12+",
+            **_lerobot_install(),
         ),
         Capability(
             name="publish",
             available=_publish_available(),
-            install_command="pip install 'rosbag-resurrector[publish]'",
             description="Publish datasets to the HuggingFace Hub with an auto card",
+            **_extra("publish"),
         ),
         Capability(
             name="copilot",
             available=_copilot_available(),
-            install_command="pip install 'rosbag-resurrector[copilot]'",
             description="'Ask your bag' — grounded natural-language analysis",
+            **_extra("copilot"),
         ),
     ]
     return {c.name: c for c in caps}

@@ -178,6 +178,94 @@ class TestRender:
             )
 
 
+class TestOptionalExtraCommands:
+    """The optional rows' fixes add the extra to this install.
+
+    Would catch: `pip install 'rosbag-resurrector[x]'` shown to a uv tool
+    install (that pip reaches another environment), a full-path command cut
+    with "…" by a table cell, and the [bridge-live] extra offered as if pip
+    could install rclpy.
+    """
+
+    MODULES = ("cv2", "sentence_transformers", "openai", "rclpy", "watchdog", "zarr", "lerobot", "tensorflow")
+
+    @pytest.fixture
+    def uv_tool(self, tmp_path, monkeypatch):
+        from resurrector.core import invocation
+
+        prefix = tmp_path / "My Tools" / "rosbag-resurrector"
+        prefix.mkdir(parents=True)
+        (prefix / "uv-receipt.toml").write_text(
+            '[tool]\nrequirements = [{ name = "rosbag-resurrector", extras = ["watch"] }]\n')
+        monkeypatch.setenv("UV_TOOL_DIR", str(prefix.parent))
+        monkeypatch.delenv("PIPX_HOME", raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base"))
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        for name in self.MODULES:
+            monkeypatch.setitem(sys.modules, name, None)
+        return lambda extra: f"uv tool install 'rosbag-resurrector[{','.join(sorted({extra, 'watch'}))}]'"
+
+    def test_rows_name_this_installs_command(self, uv_tool):
+        rows = {r.name: r for r in run_all_checks() if r.tier == "optional"}
+        for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search (local)", "vision"),
+                               ("CLIP semantic search (OpenAI)", "vision-openai"), ("Zarr export", "all-exports"),
+                               ("Watch mode (auto-index new bags)", "watch")):
+            assert rows[feature].fix_hint == uv_tool(extra), feature
+        assert "ROS 2" in rows["Live ROS 2 bridge"].fix_hint
+        assert "bridge-live" not in rows["Live ROS 2 bridge"].fix_hint
+        if sys.version_info >= (3, 12):
+            assert rows["LeRobot export"].fix_hint == uv_tool("lerobot")
+
+    def test_lerobot_floor_keeps_its_message_and_lets_uv_switch_python(self, uv_tool, monkeypatch):
+        from resurrector.cli import doctor
+
+        monkeypatch.setattr(doctor.sys, "version_info", (3, 11, 15))
+        r = doctor._check_lerobot()
+        assert r.detail == "needs Python 3.12+ (this is 3.11)"
+        assert r.fix_hint == "uv tool install --python 3.12 'rosbag-resurrector[lerobot,watch]'"
+
+    def test_lerobot_floor_in_a_venv_says_to_switch_first(self, tmp_path, monkeypatch):
+        from resurrector.cli import doctor
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "install_kind", lambda: "venv")
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.setattr(doctor.sys, "version_info", (3, 11, 15))
+        assert doctor._check_lerobot().fix_hint == "Use Python 3.12+, then: pip install 'rosbag-resurrector[lerobot]'"
+
+    def test_fixes_print_whole_under_the_table_at_80_columns(self, uv_tool, monkeypatch):
+        import resurrector.cli.doctor as doc
+
+        rows = [r for r in run_all_checks() if r.tier == "optional" and r.status != "pass"]
+        buf = io.StringIO()
+        monkeypatch.setattr(doc, "Console", lambda *a, **k: Console(file=buf, width=80, force_terminal=False))
+        render(rows)
+        lines = buf.getvalue().splitlines()
+        for r in rows:
+            assert "    " + r.fix_hint in lines, r.fix_hint
+        assert not any("…" in line for line in lines)
+
+    def test_note_prints_once(self, tmp_path, monkeypatch):
+        """uvx runs a temporary copy: say so once, not on every row."""
+        import resurrector.cli.doctor as doc
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / ".cache" / "uv" / "archive-v0" / "Xy12"))
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        for name in self.MODULES:
+            monkeypatch.setitem(sys.modules, name, None)
+        rows = [r for r in run_all_checks() if r.tier == "optional"]
+        assert next(r for r in rows if r.name == "Video export").fix_hint == (
+            "uvx --from 'rosbag-resurrector[vision-lite]' resurrector")
+        buf = io.StringIO()
+        monkeypatch.setattr(doc, "Console", lambda *a, **k: Console(file=buf, width=200, force_terminal=False))
+        render(rows)
+        assert buf.getvalue().count("runs a temporary copy") == 1
+
+
 class TestOptionalExportChecks:
     def test_lerobot_and_rlds_rows_present(self):
         from resurrector.cli.doctor import run_all_checks
@@ -295,7 +383,9 @@ class TestOnPath:
         ((".cache", "uv", "archive-v0", "Xy12"), False,
          "uv tool install rosbag-resurrector && uv tool update-shell"),
         ((".local", "pipx", ".cache", "d059dc3"), False, "pipx install rosbag-resurrector && pipx ensurepath"),
-    ], ids=["uv tool", "pipx", "uvx", "pipx run"])
+        ((".cache", "uv", "builds-v0", ".tmpA2cW"), False,
+         "uv tool install rosbag-resurrector && uv tool update-shell"),
+    ], ids=["uv tool", "pipx", "uvx", "pipx run", "uv run --with"])
     def test_tool_installers_name_their_own_fix(self, install, tmp_path, parts, receipt, fix):
         prefix = tmp_path.joinpath(*parts)
         install["at"](prefix, venv=True)
@@ -388,6 +478,22 @@ class TestOnPath:
         monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
         r = self.check()
         assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
+
+    def test_uv_run_with_temporary_copy_on_path_is_not_a_pass(self, install, tmp_path, monkeypatch):
+        """`uv run --with rosbag-resurrector` puts its overlay and the cache env under it on PATH."""
+        from resurrector.core import invocation
+
+        overlay = tmp_path / ".cache" / "uv" / "builds-v0" / ".tmpA2cW"
+        archive = tmp_path / ".cache" / "uv" / "archive-v0" / "UXPh"
+        write_console_script_at(archive / "bin")
+        (archive / "pyvenv.cfg").write_text("")
+        monkeypatch.setattr(invocation, "_package_root", lambda: archive / "lib" / "python3.13" / "site-packages")
+        install["at"](overlay, write_console_script_at(overlay / "bin"), venv=True)
+        monkeypatch.setenv("PATH", os.pathsep.join([str(overlay / "bin"), str(archive / "bin"), "/usr/bin"]))
+        monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
+        r = self.check()
+        assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
+        assert "uv run --with runs a temporary copy" in r.detail
 
     def test_uv_run_puts_the_venv_first_for_one_command(self, install, monkeypatch):
         install["at"](install["prefix"], venv=True)

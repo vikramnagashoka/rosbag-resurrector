@@ -19,18 +19,27 @@ console script         ``sys.argv[0]`` is the script, or the uv / pipx
                        the link is the path that survives an upgrade)
 anything else          ``sys.executable -m resurrector``
 =====================  ==============================================
+
+The same goes for adding an optional extra: ``pip install
+'rosbag-resurrector[x]'`` reaches whichever pip is first on PATH, and
+fails or lands elsewhere for a uv tool, a pipx venv, a uv venv (no pip
+inside) or the desktop app. :func:`extra_install` names the command for
+the way this copy was installed (:func:`install_kind`).
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 COMMAND = "resurrector"
+DIST = "rosbag-resurrector"
 
 # PowerShell on Windows (the default terminal there), POSIX sh elsewhere.
 WINDOWS = os.name == "nt"
@@ -151,3 +160,636 @@ def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
 def command_line(*args: str) -> str:
     """``resurrector <args>`` for this install, quoted for the local shell."""
     return shell_line([*self_command(), *args])
+
+
+# ---------------------------------------------------------------- install kind
+
+
+def install_kind() -> str:
+    """How this install was made, from where it lives.
+
+    One of frozen, uv-tool, uvx, uv-run, pipx, pipx-run, pixi, conda, venv
+    or plain. uv-run is ``uv run --with`` giving Resurrector from the uv
+    cache: a temporary environment, like uvx.
+    """
+    if getattr(sys, "frozen", False):
+        return "frozen"
+    prefix = _install_prefix()
+    parts = [p.lower() for p in prefix.parts]
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
+    if uv_tool_dir and prefix.parent == Path(uv_tool_dir).expanduser():
+        return "uv-tool"
+    pipx_home = os.environ.get("PIPX_HOME", "").strip()
+    if pipx_home:
+        root = Path(pipx_home).expanduser()
+        if prefix.parent == root / "venvs":
+            return "pipx"
+        if prefix.parent == root / ".cache":
+            return "pipx-run"
+    if _in_uv_cache(prefix, "archive"):
+        return "uvx"
+    if _in_uv_cache(prefix, "builds"):
+        return "uv-run"
+    if prefix.parent.name == "tools" and "uv" in parts and (prefix / "uv-receipt.toml").is_file():
+        return "uv-tool"
+    if any("pipx" in p for p in parts):
+        if prefix.parent.name == "venvs":
+            return "pipx"
+        if prefix.parent.name == ".cache":
+            return "pipx-run"
+    if ".pixi" in prefix.parts:
+        return "pixi"
+    if (prefix / "conda-meta").is_dir():
+        return "conda"
+    if sys.prefix != sys.base_prefix:
+        return "venv"
+    return "plain"
+
+
+def _in_uv_cache(prefix: Path, bucket: str) -> bool:
+    """``prefix`` is an environment in a uv cache's ``<bucket>-vN`` folder.
+
+    uvx and ``uv run --with`` environments live in ``archive-vN``; ``uv run
+    --with`` runs from a ``builds-vN/.tmp*`` overlay that uv deletes when the
+    command ends. The cache root holds a CACHEDIR.TAG, which also finds a
+    cache moved with UV_CACHE_DIR.
+    """
+    if not re.fullmatch(rf"{bucket}-v\d+", prefix.parent.name) or len(prefix.parents) < 2:
+        return False
+    return (prefix.parents[1] / "CACHEDIR.TAG").is_file() or "uv" in (p.lower() for p in prefix.parts)
+
+
+def _package_prefix() -> Path | None:
+    """The environment this package is installed in (the folder with its pyvenv.cfg), if it's a venv."""
+    root = _package_root()
+    for folder in [root, *root.parents][:4]:  # site-packages, lib/pythonX.Y, lib, prefix
+        if (folder / "pyvenv.cfg").is_file():
+            return folder
+    return None
+
+
+def _install_prefix() -> Path:
+    """The environment that holds this install: ``sys.prefix``, except under ``uv run --with``.
+
+    That runs from an overlay uv deletes afterwards, layered on the project's
+    venv (when Resurrector is a project dependency) or on a uv cache
+    environment (when it came from ``--with``). An install into the
+    overlay is lost, so the project's venv is the one to change.
+    """
+    prefix = Path(sys.prefix)
+    if _in_uv_cache(prefix, "builds"):
+        home = _package_prefix()
+        if home is not None and not _in_uv_cache(home, "archive"):
+            return home
+    return prefix
+
+
+def _install_python() -> str:
+    """The Python of :func:`_install_prefix`."""
+    prefix = _install_prefix()
+    if prefix == Path(sys.prefix):
+        return sys.executable
+    return str(prefix / "Scripts" / "python.exe") if WINDOWS else str(prefix / "bin" / "python")
+
+
+# ---------------------------------------------------------------- optional extras
+
+
+@dataclass(frozen=True)
+class ExtraInstall:
+    """A command that adds optional extras to this install.
+
+    ``command`` is one line to paste into a terminal. It never ends in a
+    ``# comment``: zsh doesn't treat ``#`` as a comment interactively, so a
+    pasted note would reach the installer. ``note`` is text to show beside
+    it ("" when none). ``switches_python`` is True when a ``python`` was
+    asked for and the command installs onto it by itself. ``first`` is a
+    command to run before ``command`` ("" when none): pipx moves its venv
+    to another Python with a separate ``pipx reinstall``.
+    """
+
+    command: str
+    note: str = ""
+    switches_python: bool = False
+    first: str = ""
+
+
+def extra_install(*extras: str, python: str | None = None) -> ExtraInstall:
+    """The command that adds ``extras`` to this copy of Resurrector.
+
+    ``python`` is a Python version (``"3.12"``) the extras need, given only
+    when this interpreter can't use them. Installers that choose their own
+    Python (uv tool, uvx, uv run, pipx run, and the install suggested for
+    the desktop app) then install onto it; pipx gets a ``first`` command
+    that moves its venv there; anything else gets the plain
+    :func:`pip_install_command`, for a new environment on that Python, with
+    ``switches_python`` False so the caller says to switch first.
+
+    ==========  ===============================================================
+    uv-tool     ``uv tool install`` again with every requirement, ``--with``
+                package, Python and index option in the tool's
+                ``uv-receipt.toml``, plus the new extras. A plain ``uv tool
+                install '<pkg>[x]'`` drops the extras and ``--with`` packages
+                the tool had, and ``uv pip install`` into the tool lasts only
+                until the next ``uv tool upgrade``. A receipt this can't
+                rebuild (an unknown option, a git source, no TOML parser on
+                3.10) gets the ``uv pip install`` form, with a note.
+    pipx        ``pipx runpip <venv> install '<recorded spec + extras>'``.
+                pipx records the runpip spec as the package's source, so it
+                restates the extras (and pin, URL or path) the venv has, or
+                ``pipx reinstall`` drops them. Another Python: ``first`` is
+                ``pipx reinstall --python X <venv>`` (pipx ignores
+                ``--python`` with ``install --force``).
+    uvx         ``uvx --from '<pkg>[x]' resurrector``, plus a note: a
+    pipx-run    temporary copy keeps nothing (``pipx run --spec`` and
+    uv-run      ``uv run --with`` likewise; see :func:`run_with_extras`)
+    pixi        ``pixi add --manifest-path <manifest> --pypi '<pkg>[x]'``
+    frozen      ``pipx install '<pkg>[x]'`` (``uv tool`` when only uv is
+                here), plus a note: the app can't load extras. Pinned to a
+                Python the extras install on (:func:`_frozen_python`): the
+                app's own Python says nothing about the one pipx picks.
+    venv        ``uv add --project <dir>`` in a uv project (``uv sync`` would
+                remove a ``uv pip`` install); else ``<python> -m pip
+                install``, or ``uv pip install --python <python>`` where
+                the env has no pip (uv makes venvs without it)
+    plain,      ``<python> -m pip install`` (``--user`` for a user-site
+    conda       install), or the ``uv pip`` form without pip
+    ==========  ===============================================================
+
+    Where the command restates the whole requirement (uvx, pipx run, uv run,
+    pixi, pipx), the extras already installed here (:func:`installed_extras`)
+    are kept in it.
+
+    ``--python`` comes before the requirement (and pipx's switch is a
+    separate ``first`` command), so a command that switches Python never
+    contains this install's plain command: the dashboard's export dialog
+    tells "install the extra" from "switch Python first" by that
+    (``installWontFix``).
+    """
+    if not extras:
+        raise ValueError("extra_install needs at least one extra")
+    kind = install_kind()
+    if kind == "uv-tool":
+        return _uv_tool_install(extras, python)
+    if kind in TEMPORARY_KINDS:
+        tool, keep = TEMPORARY_KINDS[kind]
+        # The same for every extra, so doctor can print it once.
+        note = (f"{tool} runs a temporary copy, so the extra is there only when Resurrector starts "
+                f"from this command (add the subcommand, e.g. mcp). To keep it, use {keep} with the extra.")
+        return ExtraInstall(run_with_extras(*extras, python=python) or "", note, switches_python=bool(python))
+    if kind == "frozen":
+        python = python or _frozen_python(extras)
+        tool = ["uv", "tool", "install"] if shutil.which("uv") and not shutil.which("pipx") else ["pipx", "install"]
+        note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
+                "package with the extra; use that copy's resurrector command for this feature.")
+        return ExtraInstall(shell_line([*tool, *(["--python", python] if python else []), _requirement(extras)]),
+                            note, switches_python=bool(python))
+    if kind == "pipx":
+        return _pipx_install(extras, python)
+    if python:
+        return ExtraInstall(pip_install_command(*extras))
+    if kind == "pixi":
+        manifest = _pixi_manifest()
+        if manifest is not None:
+            req = _requirement(extras, installed_extras())
+            return ExtraInstall(shell_line(["pixi", "add", "--manifest-path", str(manifest), "--pypi", req]))
+    if kind == "venv":
+        project = _uv_project()
+        if project is not None:
+            # uv add merges the new extras with the ones the project already lists.
+            return ExtraInstall(shell_line(["uv", "add", "--project", str(project), _requirement(extras)]))
+    return ExtraInstall(shell_line(_pip_argv(_requirement(extras), kind)))
+
+
+# Installs that run from a temporary environment: (how it's named, the
+# installer that keeps a copy).
+TEMPORARY_KINDS = {
+    "uvx": ("uvx", "uv tool install"),
+    "pipx-run": ("pipx run", "pipx install"),
+    "uv-run": ("uv run --with", "uv tool install"),
+}
+
+
+def run_with_extras(*extras: str, args: tuple[str, ...] = (), python: str | None = None) -> str | None:
+    """For a temporary copy (uvx, ``pipx run``, ``uv run --with``): the command
+    that starts one with ``extras`` (and the extras it has now), then ``args``.
+
+    An install into a temporary copy is gone when it exits, so the extra has
+    to be in the command that starts it. None for any other kind of install.
+    """
+    kind = install_kind()
+    if kind not in TEMPORARY_KINDS:
+        return None
+    req = _requirement(extras, installed_extras())
+    py = ["--python", python] if python else []
+    head = {
+        "uvx": ["uvx", *py, "--from", req],
+        "pipx-run": ["pipx", "run", *py, "--spec", req],
+        "uv-run": ["uv", "run", *py, "--with", req],
+    }[kind]
+    return shell_line([*head, COMMAND, *args])
+
+
+def _frozen_python(extras: tuple[str, ...]) -> str | None:
+    """A Python on which ``extras`` install everything, for the desktop app's
+    suggested install (None when any recent Python does)."""
+    if "all-exports" in extras:
+        # tensorflow (RLDS) has wheels only up to a platform's newest Python.
+        from resurrector.core.export import TENSORFLOW_PLATFORMS, _running_platform
+
+        _, system, machine = _running_platform()
+        newest = TENSORFLOW_PLATFORMS.get((system, machine))
+        if newest is not None:
+            return "%d.%d" % newest
+    if "lerobot" in extras:
+        from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON
+
+        return "%d.%d" % LEROBOT_MIN_PYTHON
+    return None
+
+
+def extra_install_command(*extras: str, python: str | None = None) -> str:
+    """Just the command of :func:`extra_install`."""
+    return extra_install(*extras, python=python).command
+
+
+def pip_install_command(*extras: str) -> str:
+    """``pip install '<pkg>[extras]'``, for a new environment (not this install)."""
+    req = _requirement(extras)
+    return "pip install " + (_ps_quote(req) if WINDOWS else shlex.quote(req))
+
+
+def _requirement(*groups) -> str:
+    extras = sorted({e for group in groups for e in group})
+    return f"{DIST}[{','.join(extras)}]"
+
+
+def _normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _has_pip() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("pip") is not None
+
+
+def _pip_argv(req: str, kind: str) -> list[str]:
+    python = _install_python()
+    if not _has_pip():
+        return ["uv", "pip", "install", "--python", python, req]
+    user = ["--user"] if kind == "plain" and _user_site_install() else []
+    return [python, "-m", "pip", "install", *user, req]
+
+
+
+def _user_site_install() -> bool:
+    """True when this package lives in the user site-packages (``pip install --user``)."""
+    try:
+        import site
+
+        return _package_root() == Path(site.getusersitepackages()).resolve()
+    except (AttributeError, OSError):
+        return False
+
+
+def _read_toml(path: Path) -> dict | None:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):  # TOMLDecodeError is a ValueError
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _uv_project() -> Path | None:
+    """The uv project whose environment this is (``<project>/.venv`` from ``uv sync``), or None.
+
+    Only a project whose pyproject.toml has a ``[project]`` table naming
+    another package: ``uv add`` refuses a workspace root without one, and
+    can't add this package to its own checkout. Unreadable (no TOML parser
+    on 3.10) counts as neither.
+    """
+    prefix = _install_prefix()
+    try:
+        cfg = (prefix / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    project = prefix.parent
+    if not re.search(r"^uv\s*=", cfg, re.M) or not (project / "uv.lock").is_file():
+        return None
+    meta = (_read_toml(project / "pyproject.toml") or {}).get("project")
+    if not isinstance(meta, dict) or not isinstance(meta.get("name"), str) or _normalize(meta["name"]) == DIST:
+        return None
+    return project
+
+
+def _pixi_manifest() -> Path | None:
+    """The manifest of the pixi project whose environment this is (``<project>/.pixi/envs/<env>``)."""
+    prefix = _install_prefix()
+    if len(prefix.parents) < 3 or prefix.parent.name != "envs" or prefix.parents[1].name != ".pixi":
+        return None
+    for name in ("pixi.toml", "pyproject.toml"):
+        manifest = prefix.parents[2] / name
+        if manifest.is_file():
+            return manifest
+    return None
+
+
+# Extras a restated requirement keeps. Not dev and packaging (for working on
+# Resurrector itself) or bridge-live (rclpy comes from a ROS 2 install; pip
+# can't install it).
+_NOT_KEPT = frozenset({"dev", "packaging", "bridge-live"})
+_EXTRA_MARKER = re.compile(r"""\bextra\s*==\s*["']([^"']+)["']""")
+
+
+def installed_extras() -> list[str]:
+    """The feature extras whose packages are all installed in this environment.
+
+    An extra counts when it needs at least one package beyond the core
+    dependencies (``[lerobot]`` on Python 3.11 adds only Pillow, which is
+    core, so it doesn't) and every such package that applies here is
+    installed.
+    """
+    from importlib import metadata
+
+    try:
+        requires = metadata.distribution(DIST).requires or []
+    except metadata.PackageNotFoundError:
+        return []
+    core: set[str] = set()
+    by_extra: dict[str, list[tuple[str, str]]] = {}
+    for line in requires:
+        spec, _, marker = line.partition(";")
+        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
+        if not m:
+            continue
+        name = _normalize(m.group(1))
+        extra = _EXTRA_MARKER.search(marker)
+        if extra is None:
+            core.add(name)
+        else:
+            by_extra.setdefault(extra.group(1), []).append((name, marker.strip()))
+    found = []
+    for extra, reqs in by_extra.items():
+        if extra in _NOT_KEPT:
+            continue
+        needed = [name for name, marker in reqs if name not in core and _applies(marker, extra)]
+        if needed and all(_dist_installed(name) for name in needed):
+            found.append(extra)
+    return sorted(found)
+
+
+def _applies(marker: str, extra: str) -> bool:
+    """Whether a requirement's marker holds here for ``extra``.
+
+    ``packaging`` evaluates it (plotly, a core dependency, brings it in);
+    without it, only a marker that says nothing but the extra counts.
+    """
+    try:
+        from packaging.markers import InvalidMarker, Marker
+    except ImportError:
+        rest = _EXTRA_MARKER.sub("", marker).strip("() \t")
+        return rest == ""
+    try:
+        return Marker(marker).evaluate({"extra": extra})
+    except InvalidMarker:
+        return False
+
+
+def _dist_installed(name: str) -> bool:
+    from importlib import metadata
+
+    try:
+        metadata.distribution(name.replace("-", "_"))
+    except metadata.PackageNotFoundError:
+        try:
+            metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- pipx
+
+
+def _pipx_install(extras: tuple[str, ...], python: str | None) -> ExtraInstall:
+    venv = _install_prefix().name  # with any --suffix
+    runpip = shell_line(["pipx", "runpip", venv, "install", *_pipx_spec(extras)])
+    if not python:
+        return ExtraInstall(runpip)
+    # pipx ignores --python with install --force. reinstall --python rebuilds
+    # the venv on it from the recorded spec; runpip then adds the extras. Two
+    # commands, not one joined with &&: that line would contain the plain
+    # runpip line, which the dashboard reads as "this install's command fixes it".
+    return ExtraInstall(runpip, first=shell_line(["pipx", "reinstall", "--python", python, venv]))
+
+
+def _pipx_spec(extras: tuple[str, ...]) -> list[str]:
+    """The pip words for runpip: the venv's recorded source with every extra merged in.
+
+    pipx 1.19 records a runpip spec that names the main package as the
+    package's source (1.11 doesn't), and ``pipx reinstall`` rebuilds from
+    that source. So the spec keeps the extras already there, and the
+    recorded pin, URL, path or ``--editable``; a bare ``'<pkg>[x]'`` would
+    drop the other extras and swap a checkout or URL for PyPI.
+    """
+    import json
+
+    add = {*extras, *installed_extras()}
+    try:
+        meta = json.loads((_install_prefix() / "pipx_metadata.json").read_text(encoding="utf-8"))
+        main = meta["main_package"]
+        spec, pip_args = main["package_or_url"], main.get("pip_args") or []
+    except (OSError, ValueError, KeyError, TypeError):
+        return [_requirement(add)]
+    merged = _merge_spec_extras(spec, add) if isinstance(spec, str) else None
+    if merged is None:
+        return [_requirement(add)]
+    return ["-e", merged] if isinstance(pip_args, list) and {"-e", "--editable"} & set(pip_args) else [merged]
+
+
+_SPEC_NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[([^\]]*)\])?\s*(.*)", re.S)
+_TRAILING_EXTRAS = re.compile(r"(.*?)(?:\[([^\]]*)\])?\s*", re.S)
+
+
+def _merge_spec_extras(spec: str, add: set[str]) -> str | None:
+    """``spec`` (a pipx ``package_or_url``) with extras ``add`` merged in, or None if it isn't one this knows."""
+    def merged(recorded: str | None) -> str:
+        names = {e.strip() for e in (recorded or "").split(",") if e.strip()}
+        known = {_normalize(e) for e in names}
+        return ",".join(sorted(names | {e for e in add if _normalize(e) not in known}))
+
+    m = _SPEC_NAME.fullmatch(spec)
+    if m and _normalize(m.group(1)) == DIST and not m.group(3).startswith((":", "/", "\\")):
+        rest = m.group(3)
+        sep = " " if rest.startswith(("@", ";")) else ""
+        return f"{m.group(1)}[{merged(m.group(2))}]{sep}{rest}"
+    if "://" in spec and not spec.lstrip().startswith(DIST):
+        return f"{DIST}[{merged(None)}] @ {spec.strip()}"
+    p = _TRAILING_EXTRAS.fullmatch(spec)
+    if p and (Path(p.group(1)).is_absolute() or re.match(r"[A-Za-z]:[\\/]", p.group(1))):
+        return f"{p.group(1)}[{merged(p.group(2))}]"
+    return None
+
+
+# ---------------------------------------------------------------- uv tool
+
+
+def _uv_tool_install(extras: tuple[str, ...], python: str | None) -> ExtraInstall:
+    argv = _uv_tool_reinstall(extras, python)
+    if argv is not None:
+        return ExtraInstall(shell_line(argv), switches_python=bool(python))
+    if python:
+        req = _requirement(extras, installed_extras())
+        return ExtraInstall(shell_line(["uv", "tool", "install", "--python", python, req]), switches_python=True)
+    req = _requirement(extras)
+    return ExtraInstall(
+        shell_line(["uv", "pip", "install", "--python", sys.executable, req]),
+        note=("uv tool upgrade removes it again. To keep it, reinstall with uv tool install, "
+              "listing this extra with every extra and --with package you installed it with."),
+    )
+
+
+# Receipt keys rebuilt below. Anything else, or a non-empty constraints /
+# overrides list (those come from files), means the reinstall can't
+# reproduce the tool, so the caller falls back to uv pip.
+_RECEIPT_KEYS = frozenset({"requirements", "python", "entrypoints", "options", "constraints", "overrides",
+                           "build-constraint-dependencies"})
+# [tool.options] keys that are one value or a list, and their flag.
+_RECEIPT_FLAGS = {
+    "index-url": "--index-url",
+    "extra-index-url": "--extra-index-url",
+    "find-links": "--find-links",
+    "index-strategy": "--index-strategy",
+    "keyring-provider": "--keyring-provider",
+    "resolution": "--resolution",
+    "prerelease": "--prerelease",
+    "fork-strategy": "--fork-strategy",
+    "exclude-newer": "--exclude-newer",
+    "link-mode": "--link-mode",
+    "torch-backend": "--torch-backend",
+}
+_RECEIPT_SWITCHES = {
+    "no-index": "--no-index",
+    "compile-bytecode": "--compile-bytecode",
+    "no-sources": "--no-sources",
+    "no-build": "--no-build",
+    "no-binary": "--no-binary",
+    "no-build-isolation": "--no-build-isolation",
+}
+
+
+def _uv_tool_reinstall(extras: tuple[str, ...], python: str | None) -> list[str] | None:
+    """``uv tool install`` argv that rebuilds this tool from its receipt with ``extras`` added, or None."""
+    receipt = _read_toml(Path(sys.prefix) / "uv-receipt.toml") or {}
+    tool = receipt.get("tool")
+    if not isinstance(tool, dict) or set(tool) - _RECEIPT_KEYS:
+        return None
+    if any(tool.get(k) for k in ("constraints", "overrides", "build-constraint-dependencies")):
+        return None
+    reqs = tool.get("requirements")
+    if not isinstance(reqs, list) or not all(isinstance(r, dict) for r in reqs):
+        return None
+    main = next((r for r in reqs if _normalize(str(r.get("name", ""))) == DIST), None)
+    if main is None:
+        return None
+    for ep in tool.get("entrypoints") or []:
+        # --with-executables-from: not rebuilt.
+        if not isinstance(ep, dict) or _normalize(str(ep.get("from", DIST))) != DIST:
+            return None
+    head = _receipt_requirement(main, extras, main=True)
+    if head is None:
+        return None
+    py = python or tool.get("python")
+    if py is not None and not isinstance(py, str):
+        return None
+    # --python first: see extra_install.
+    argv = ["uv", "tool", "install", *(["--python", py] if py else []), *head]
+    for r in reqs:
+        if r is main:
+            continue
+        arg = _receipt_requirement(r, (), main=False)
+        if arg is None:
+            return None
+        argv += arg
+    options = _receipt_options(tool.get("options") or {})
+    if options is None:
+        return None
+    return [*argv, *options]
+
+
+def _receipt_requirement(r: dict, add: tuple[str, ...], *, main: bool) -> list[str] | None:
+    """The argv words for one receipt requirement, with extras ``add`` added: the package, or ``--with <req>``."""
+    if set(r) - {"name", "extras", "marker", "specifier", "url", "path", "directory", "editable"}:
+        return None  # git, subdirectory, index pins, ...
+    name, recorded = r.get("name"), r.get("extras", [])
+    if not isinstance(name, str) or not isinstance(recorded, list) \
+            or not all(isinstance(e, str) for e in recorded):
+        return None
+    if any(not isinstance(r[k], str) for k in ("marker", "specifier", "url", "path", "directory", "editable")
+           if k in r):
+        return None
+    extras = sorted({*recorded, *add})
+    marker = r.get("marker")
+    tail = f" ; {marker}" if marker else ""
+    bracket = f"[{','.join(extras)}]" if extras else ""
+    if "editable" in r:
+        path = r["editable"]
+        if marker or not Path(path).is_absolute():
+            return None
+        return ["-e", path + bracket] if main else ["--with-editable", path + bracket]
+    if "url" in r:
+        req = f"{name}{bracket} @ {r['url']}{tail}"
+    elif "path" in r or "directory" in r:
+        path = r.get("path") or r.get("directory")
+        if not Path(path).is_absolute():
+            return None
+        req = f"{name}{bracket} @ {Path(path).as_uri()}{tail}"
+    else:
+        req = f"{name}{bracket}{r.get('specifier', '')}{tail}"
+    return [req] if main else ["--with", req]
+
+
+def _receipt_options(options: dict) -> list[str] | None:
+    """Flags for a receipt's ``[tool.options]``: ``uv tool install`` replaces them with its own."""
+    if not isinstance(options, dict):
+        return None
+    out: list[str] = []
+    for key, value in options.items():
+        if key in _RECEIPT_SWITCHES and isinstance(value, bool):
+            out += [_RECEIPT_SWITCHES[key]] if value else []
+        elif key in _RECEIPT_FLAGS and isinstance(value, str):
+            out += [_RECEIPT_FLAGS[key], value]
+        elif key in _RECEIPT_FLAGS and isinstance(value, list) and all(isinstance(v, str) for v in value):
+            for v in value:
+                out += [_RECEIPT_FLAGS[key], v]
+        elif key == "index" and isinstance(value, list):
+            for index in value:
+                flag = _receipt_index(index)
+                if flag is None:
+                    return None
+                out += flag
+        else:
+            return None
+    return out
+
+
+def _receipt_index(index) -> list[str] | None:
+    """``--index`` / ``--default-index`` for one ``[[tool.options.index]]`` entry, or None."""
+    if not isinstance(index, dict) or not isinstance(index.get("url"), str):
+        return None
+    # Explicit indexes, flat indexes and custom auth have no flag form.
+    if set(index) - {"name", "url", "explicit", "default", "format", "authenticate"} or index.get("explicit") \
+            or index.get("format", "simple") != "simple" or index.get("authenticate", "auto") != "auto":
+        return None
+    if index.get("default"):
+        return ["--default-index", index["url"]]
+    name = index.get("name")
+    return ["--index", f"{name}={index['url']}" if name else index["url"]]

@@ -55,11 +55,13 @@ from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.exceptions import (
     LargeTopicError,
+    MissingExtraError,
     PathNotAllowedError,
     ResurrectorError,
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core import invocation
 from resurrector.core.invocation import command_line, self_command, shell_line
 from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
@@ -160,10 +162,46 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError("not_found", str(e).strip("'\""), hint="bag_summary lists the bag's topics.").to_dict()
     if isinstance(e, FileNotFoundError):
         return ToolError("not_found", str(e), hint="find_bags lists the bags under a folder.").to_dict()
+    if isinstance(e, MissingExtraError):
+        # The command adds the extra to this install (a bare pip may reach
+        # another environment). With python_where set it's for a new
+        # install on another Python, so it isn't offered as install_command.
+        note = f"\n{e.install_note}" if e.install_note else ""
+        if e.python_where:
+            return ToolError("missing_extra", str(e), extra=e.extra,
+                             hint=f"This install's Python can't use the extra. {e.fix}{note}").to_dict()
+        kind = invocation.install_kind()
+        ctx = _current.get(None)
+        mcp = ctx is None or ctx.surface == "mcp"
+        if kind in invocation.TEMPORARY_KINDS:
+            # Restarting relaunches the host's configured command, which
+            # starts a fresh temporary copy without the extra: the command
+            # itself has to change. Nothing to install, so no install_command.
+            label, keep = invocation.TEMPORARY_KINDS[kind]
+            call = _current_call.get(None)
+            args = ("mcp",) if mcp or call is None else ("tool", call[0])
+            run = invocation.run_with_extras(e.extra, args=args, python=e.python)
+            how = (f"Make the agent's MCP server command `{run}`, then restart the agent." if mcp
+                   else f"Run the tool as `{run}` with the same arguments.")
+            return ToolError("missing_extra", str(e), extra=e.extra, hint=(
+                f"This Resurrector is a temporary {label} copy, so installing into it doesn't last. {how} "
+                f"Or install a lasting copy with {keep} and the extra.")).to_dict()
+        if kind == "frozen":
+            # The agent host keeps launching the app's binary, which can't load extras.
+            where = "pipx and uv tool put it in ~/.local/bin"
+            then = (f"point the agent's MCP server at that copy's resurrector command ({where}), "
+                    f"then restart the agent" if mcp
+                    else f"then run the tool with that copy's resurrector command ({where})")
+            return ToolError("missing_extra", str(e), extra=e.extra, install_command=e.install_command, hint=(
+                f"The desktop app can't load optional extras. Install Resurrector as a Python package "
+                f"with the extra (`{e.install_command}`), {then}.")).to_dict()
+        return ToolError("missing_extra", str(e), extra=e.extra, install_command=e.install_command,
+                         hint=f"Run this in a terminal, then restart the agent: {e.install_command}{note}").to_dict()
     if isinstance(e, ImportError):
         return ToolError(
             "missing_extra", str(e),
-            hint="Install the extra named above (e.g. pip install 'rosbag-resurrector[lerobot]') and restart the agent.",
+            hint=f"Install the package named above into the Python environment this Resurrector runs from "
+                 f"({sys.prefix}), then restart the agent.",
         ).to_dict()
     if isinstance(e, (ResurrectorError, ValueError)):
         return ToolError("tool_failed", str(e)).to_dict()
