@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { api, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
+import { useCliCommand } from '../lib/cliCommand'
 
 export default function Search() {
   const [query, setQuery] = useState('')
@@ -279,6 +280,7 @@ function bannerStyle(background: string, color: string): React.CSSProperties {
 function EmptyIndexBanner({
   unindexed, hasUnindexed,
 }: { unindexed: SearchIndexBagEntry[]; hasUnindexed: boolean }) {
+  const cli = useCliCommand()
   if (!hasUnindexed) {
     return (
       <div style={bannerStyle('#161b22', '#8b949e')}>
@@ -329,7 +331,7 @@ function EmptyIndexBanner({
                 {b.image_topics.join(', ')}
               </div>
             </div>
-            <CopyButton text={`resurrector index-frames "${b.path}"`} />
+            <CopyButton text={cli('index-frames', b.path)} />
           </div>
         ))}
       </div>
@@ -342,6 +344,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
+      title={text}
       onClick={() => {
         navigator.clipboard.writeText(text)
         setCopied(true)

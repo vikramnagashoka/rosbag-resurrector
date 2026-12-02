@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import shlex
 import shutil
 from pathlib import Path
 from typing import Any
@@ -21,8 +23,12 @@ from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
+from resurrector.core import invocation
 from resurrector.core.exceptions import PathNotAllowedError, UndecodableTopicError
-from resurrector.core.paths import is_within, resolve_allowed_roots, validate_path
+from resurrector.core.paths import (
+    DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
+    resurrector_home, validate_path,
+)
 from resurrector.core.export import ExportError
 
 app = FastAPI(
@@ -82,6 +88,63 @@ def _resolved_export_paths() -> dict[str, str]:
     }
 
 
+def _cli_env() -> dict[str, str]:
+    """The settings that decide which index a terminal command uses, as absolute paths.
+
+    ``dashboard --db`` sets RESURRECTOR_DB_PATH for this process only;
+    without it a copied ``index-frames`` would fill an index this
+    dashboard never reads. A relative value (``--db my.db``) names a file
+    in this process's folder, and the user runs the copied command from
+    another one, so each value is made absolute here. ``~`` is expanded
+    first: inside an absolute path it would be a literal folder name.
+    """
+    env = {}
+    if os.environ.get(HOME_ENV, "").strip():
+        env[HOME_ENV] = os.path.abspath(resurrector_home())
+    if os.environ.get(DB_PATH_ENV, "").strip():
+        env[DB_PATH_ENV] = os.path.abspath(default_index_path())
+    return env
+
+
+# Arguments made only of these stay bare in PowerShell: the page's quoteArg
+# safe set (src/lib/cliCommand.ts), so plain Windows paths stay readable.
+_POWERSHELL_SAFE = re.compile(r"[A-Za-z0-9_+=:./\\-]+")
+
+
+def _shell_arg(arg: str) -> str:
+    """One argument after ``_cli_command()``, quoted for the same shell."""
+    if invocation.WINDOWS:
+        return arg if _POWERSHELL_SAFE.fullmatch(arg) else invocation._ps_quote(arg)
+    return shlex.quote(arg)
+
+
+def _cli_command(*args: str) -> str:
+    """A terminal command that runs this install, quoted for the local shell.
+
+    The console script's full path, the frozen app's binary, or
+    ``<python> -P -m resurrector`` (see ``resurrector.core.invocation``),
+    after the ``_cli_env()`` settings this process has, then ``args``.
+    A bare ``resurrector`` fails when the dashboard came from the macOS
+    app before Install Command, or from a venv the user's terminal hasn't
+    activated. Placeholders such as ``<bag-path>`` go after the result,
+    unquoted.
+
+    Only the program is quoted by ``shell_line``: the rest
+    (``-P -m resurrector``) is plain words in both shells. ``shell_line``
+    would add PowerShell's ``--%`` after it, and single-quoted arguments
+    after ``--%`` reach the program with their quotes.
+    """
+    argv = invocation.self_command()
+    words = [invocation.shell_line(argv[:1], _cli_env()), *argv[1:]]
+    return " ".join([*words, *map(_shell_arg, args)])
+
+
+def _vision_install_command() -> str:
+    """The vision capability's command, so Search errors match the install banner."""
+    from resurrector.core.capabilities import get_capabilities
+    return get_capabilities()["vision"].install_command
+
+
 def _validate_path(path_str: str) -> Path:
     """Validate a path is safe to operate on.
 
@@ -116,8 +179,16 @@ async def get_system_paths() -> dict[str, Any]:
 
     Lets the browser ask the server "where can I write?" instead of
     guessing with ``~/...`` strings the browser can't expand.
+
+    Also ``cli_command``, the shell-ready start of a command that runs
+    this install (see ``_cli_command``), and ``cli_shell`` (``posix`` or
+    ``powershell``), how to quote the arguments the page appends to it.
     """
-    return _resolved_export_paths()
+    return {
+        **_resolved_export_paths(),
+        "cli_command": _cli_command(),
+        "cli_shell": "powershell" if invocation.WINDOWS else "posix",
+    }
 
 
 @app.get("/api/system/capabilities")
@@ -798,7 +869,7 @@ async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, 
         raise HTTPException(
             400,
             "The dashboard loads .msg folders only. To use a Python decoder, start "
-            "it with `resurrector dashboard --decoders decoders.py` or set "
+            f"it with `{_cli_command('dashboard', '--decoders', str(target))}` or set "
             "RESURRECTOR_DECODERS.",
         )
     try:
@@ -1322,12 +1393,11 @@ async def get_frame_image(
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}/thumbnail")
 async def get_topic_thumbnail(bag_id: int, topic_name: str) -> Any:
-    """Return a small JPEG of the first frame on an image topic. For Library cards.
+    """Return the topic's first frame as a 320 px wide JPEG. For Library cards.
 
-    Cached on disk under ``~/.resurrector/thumbnails/`` keyed by
-    ``(bag_id, topic, mtime)`` so repeat hits are O(1). Quality and
-    max-dimension are tuned to keep payloads small enough for grid
-    rendering.
+    Same as ``/frame/0?width=320``. No image is cached: each request
+    decodes and resizes the frame again. Only the frame number to
+    timestamp lookup is stored, in the index (see ``get_frame_image``).
     """
     return await get_frame_image(bag_id, topic_name, frame_index=0, width=320)
 
@@ -1360,7 +1430,7 @@ async def search_frames_api(
                 detail={
                     "kind": "vision_not_installed",
                     "message": str(e),
-                    "install_command": "pip install 'rosbag-resurrector[vision]'",
+                    "install_command": _vision_install_command(),
                 },
             )
 
@@ -1374,7 +1444,10 @@ async def search_frames_api(
                 status_code=409,
                 detail={
                     "kind": "no_indexed_frames",
-                    "message": "No bags have CLIP frame embeddings yet. Index a bag with `resurrector index-frames <bag-path>`.",
+                    "message": (
+                        "No bags have CLIP frame embeddings yet. Index a bag with "
+                        f"`{_cli_command()} index-frames <bag-path>`."
+                    ),
                 },
             )
 
@@ -1394,7 +1467,7 @@ async def search_frames_api(
                 detail={
                     "kind": "vision_not_installed",
                     "message": str(e),
-                    "install_command": "pip install 'rosbag-resurrector[vision]'",
+                    "install_command": _vision_install_command(),
                 },
             )
 
@@ -1496,7 +1569,7 @@ async def get_search_index_status() -> dict[str, Any]:
 
         return {
             "vision_available": vision_available,
-            "install_command": "pip install 'rosbag-resurrector[vision]'",
+            "install_command": _vision_install_command(),
             "indexed_bags": indexed,
             "unindexed_bags": unindexed,
         }

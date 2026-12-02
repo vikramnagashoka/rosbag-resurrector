@@ -12,6 +12,7 @@ import {
   exportPresetsFor,
   type ExportEnv,
 } from '../src/exportPresetFixtures'
+import { quoteArg, type CliShell } from '../src/lib/cliCommand'
 
 // Behavioural tests for interactions that screenshot diffs can't
 // reliably capture (clicks, state changes, WebGL canvas content,
@@ -636,6 +637,113 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await expect(page.locator('.nb-title')).toHaveText('Untitled investigation')
   })
 })
+
+test.describe('Copy-paste commands name this install', () => {
+  // Would catch: a copied command that says bare `resurrector` (fails when
+  // it isn't on PATH: the macOS app before Install Command, a venv the
+  // terminal hasn't activated), one that drops the index this dashboard
+  // reads (`dashboard --db`, as run-dashboard.sh starts it), or a bag path
+  // given as a bare file name or quoted for the wrong shell.
+
+  async function cliCommand(request: APIRequestContext): Promise<{ cli: string, shell: CliShell }> {
+    const paths = await (await request.get('/api/system/paths')).json()
+    // Not vacuous: the hermetic dashboard runs from a full path with --db.
+    expect(paths.cli_command).not.toBe('resurrector')
+    return { cli: paths.cli_command, shell: paths.cli_shell }
+  }
+
+  // Records what the page copies (headless clipboard reads need permissions).
+  async function captureClipboard(page: Page) {
+    await page.addInitScript(() => {
+      const copied: string[] = []
+      ;(window as any).__copied = copied
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (t: string) => { copied.push(t) } },
+      })
+    })
+    return () => page.evaluate(() => (window as any).__copied as string[])
+  }
+
+  // Vision present and nothing frame-indexed, whatever this machine has.
+  async function mockVisionInstalled(page: Page, request: APIRequestContext) {
+    const caps = await (await request.get('/api/system/capabilities')).json()
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route =>
+      route.fulfill({ json: { ...caps, vision: { ...caps.vision, available: true } } }))
+    await page.route(/\/api\/bags\/\d+\/frame-index-status/, route =>
+      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [] } }))
+  }
+
+  test('notebook search cell: index-frames runs this install on the full bag path', async ({ page, request }) => {
+    const { cli, shell } = await cliCommand(request)
+    const bags: Array<{ path: string }> = await (await request.get('/api/bags')).json()
+    const expected = bags.map(b => `${cli} index-frames ${quoteArg(b.path, shell)}`)
+    await mockVisionInstalled(page, request)
+    const copied = await captureClipboard(page)
+
+    await page.goto('/n')
+    await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.nb-list-item').first()).toBeVisible()
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+
+    const banner = page.locator('.nb-cell-banner')
+    await expect(banner).toContainText('aren’t indexed yet', { timeout: 10_000 })
+    const code = banner.locator('code')
+    await expect(code).toHaveText(new RegExp(`^${escapeRegExp(cli)} index-frames `))
+    expect(expected).toContain(await code.textContent())
+
+    await banner.locator('.nb-cell-banner-copy').click()
+    await expect.poll(copied).toEqual([await code.textContent()])
+  })
+
+  test('classic Search page: Copy quotes the bag path for the shell', async ({ page, request }) => {
+    const { cli, shell } = await cliCommand(request)
+    const path = "/data/it's here/run 1.mcap"
+    await mockVisionInstalled(page, request)
+    await page.route(/\/api\/search\/index-status(\?|$)/, route => route.fulfill({ json: {
+      vision_available: true,
+      install_command: "pip install 'rosbag-resurrector[vision]'",
+      indexed_bags: [],
+      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], frame_count: 0 }],
+    } }))
+    const copied = await captureClipboard(page)
+
+    await page.goto('/classic/search')
+    await expect(page.getByText('Pick a bag to index.')).toBeVisible({ timeout: 10_000 })
+    const want = `${cli} index-frames ${shell === 'powershell' ? "'/data/it''s here/run 1.mcap'" : "'/data/it'\\''s here/run 1.mcap'"}`
+    const copy = page.getByRole('button', { name: 'Copy', exact: true })
+    // The tooltip shows the command; waiting on it outlasts the bare-`resurrector` fallback.
+    await expect(copy).toHaveAttribute('title', want)
+    await copy.click()
+    await expect.poll(copied).toEqual([want])
+  })
+
+  test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
+    const { cli } = await cliCommand(request)
+    const dashed = `-nb-e2e-dash-${Date.now()}`
+    expect((await request.post('/api/datasets', { data: { name: dashed } })).ok()).toBe(true)
+    await page.goto('/n/datasets')
+    await expect(page.locator('.nb-page-title')).toHaveText('Datasets')
+    await page.getByRole('button', { name: 'New dataset' }).click()
+    const modal = page.locator('.nb-modal')
+    const name = `nb-e2e-cli-${Date.now()}`
+    await modal.locator('input').first().fill(name)
+    await modal.getByRole('button', { name: 'Create' }).click()
+    await page.locator('.nb-ds-item', { hasText: name }).click()
+
+    const hint = page.locator('.nb-panel-empty code')
+    await expect(hint).toHaveText(`${cli} dataset add-version ${name} 1.0 -b <bag> …`)
+
+    // Would catch: `add-version -nb-e2e-dash-… 1.0`, which the CLI rejects
+    // as an unknown option (-n) however the name is quoted.
+    await page.locator('.nb-ds-item', { hasText: dashed }).click()
+    await expect(hint).toHaveText(`${cli} dataset add-version -b <bag> … -- ${dashed} 1.0`)
+  })
+})
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 test.describe('Library → Explorer navigation', () => {
   test('clicking a bag card lands on its Explorer view with topics listed', async ({ page }) => {

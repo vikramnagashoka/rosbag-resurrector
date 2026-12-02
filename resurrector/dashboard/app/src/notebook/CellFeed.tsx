@@ -146,7 +146,7 @@ export default function CellFeed(props: Props) {
             body = (
               <SearchCell
                 bagId={bagId}
-                bagFile={allBags.find(b => b.id === bagId)?.path.split(/[/\\]/).pop()}
+                bagPath={allBags.find(b => b.id === bagId)?.path}
                 query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt}
               />
             )
