@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api'
-import { useCapability } from '../../components/InstallBanner'
+import { installFollowUp, useCapability } from '../../components/InstallBanner'
 import { useCliCommand } from '../../lib/cliCommand'
 
 // `search` cell body — CLIP semantic frame search via /api/search/frames.
@@ -116,10 +116,11 @@ export default function SearchCell({
       {status === 'no_vision' && (
         <div className="nb-cell-banner">
           <div className="nb-cell-banner-title">Semantic search needs the vision extras.</div>
-          <div className="nb-cell-banner-body">
-            CLIP runs locally — install the extra, restart the dashboard, and this cell comes alive.
-          </div>
+          <div className="nb-cell-banner-body">CLIP runs locally. Install the extra with:</div>
           <CmdRow cmd={visionCap?.install_command ?? "pip install 'rosbag-resurrector[vision]'"} />
+          {installFollowUp(visionCap ?? {}).map(line => (
+            <div key={line} className="nb-cell-banner-note">{line}</div>
+          ))}
         </div>
       )}
       {status === 'no_frames' && (

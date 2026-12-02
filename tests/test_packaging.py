@@ -15,8 +15,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -447,24 +449,30 @@ def _fake_install(bin_dir: Path, runs: Path | None = THIS_CHECKOUT, python: bool
     return bin_dir
 
 
-def _run_launcher(tmp_path: Path, stub_log: Path, home: Path, path_dirs=(), tmpdir_suffix: str = "",
-                  cwd: Path | None = None, **extra: str):
-    """Run the launcher with only dirname and mktemp besides ``path_dirs`` on PATH."""
+def _launcher_env(tmp_path: Path, stub_log: Path, home: Path, path_dirs=(), tmpdir_suffix: str = "",
+                  **extra: str) -> dict[str, str]:
+    """PATH holds only dirname, mktemp and rm besides ``path_dirs``; TMPDIR is tmp_path/tmpdir."""
     tools = tmp_path / "tools"
     if not tools.exists():
         tools.mkdir()
-        for tool in ("dirname", "mktemp"):
+        for tool in ("dirname", "mktemp", "rm"):
             os.symlink(shutil.which(tool), tools / tool)
     scratch = tmp_path / "tmpdir"
     scratch.mkdir(exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
-    env = {
+    return {
         "PATH": os.pathsep.join([*map(str, path_dirs), str(tools)]),
         "HOME": str(home),
         "TMPDIR": str(scratch) + tmpdir_suffix,
         "STUB_LOG": str(stub_log),
         **extra,
     }
+
+
+def _run_launcher(tmp_path: Path, stub_log: Path, home: Path, path_dirs=(), tmpdir_suffix: str = "",
+                  cwd: Path | None = None, **extra: str):
+    """Run the launcher to the end (the stub dashboard exits at once)."""
+    env = _launcher_env(tmp_path, stub_log, home, path_dirs, tmpdir_suffix, **extra)
     return subprocess.run([BASH, str(LAUNCHER)], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -582,14 +590,85 @@ def test_launcher_error_names_the_dev_venv(tmp_path, stub_log):
 @needs_bash
 def test_launcher_makes_its_temp_folder_under_tmpdir(tmp_path, stub_log):
     """Would catch: `mktemp -t`, which on macOS ignores TMPDIR, so every
-    launcher test left a folder in the real temp dir."""
+    launcher test left a folder in the real temp dir; and a TMPDIR with a
+    trailing slash giving a `tmpdir//resurrector-e2e-*` path."""
     ci_bin = _fake_install(tmp_path / "ci-python" / "bin")
     # macOS sets TMPDIR with a trailing slash.
     result = _run_launcher(tmp_path, stub_log, tmp_path / "home", [ci_bin], tmpdir_suffix="/")
     assert result.returncode == 0, result.stderr
     [scan] = [c.split()[2] for c in _launcher_calls(stub_log) if c.split()[1] == "scan"]
-    [made] = (tmp_path / "tmpdir").iterdir()
-    assert scan == str(made) and made.name.startswith("resurrector-e2e-")
+    # The logged string, not a Path: pathlib folds the '//'.
+    name = Path(scan).name
+    assert scan == f"{tmp_path / 'tmpdir'}/{name}" and name.startswith("resurrector-e2e-")
+
+
+@needs_bash
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_launcher_removes_its_temp_folder_when_the_dashboard_exits(tmp_path, stub_log, exit_code):
+    """Would catch: `exec`ing the dashboard, which drops the EXIT trap, so
+    every e2e run left a 9-16 MB resurrector-e2e-* folder in TMPDIR. The
+    dashboard's exit status (e.g. port 8967 taken) is the launcher's."""
+    ci_bin = _fake_install(tmp_path / "ci-python" / "bin")
+    with (ci_bin / "resurrector").open("a") as stub:
+        stub.write(f'if [ "$1" = dashboard ]; then exit {exit_code}; fi\n')
+    result = _run_launcher(tmp_path, stub_log, tmp_path / "home", [ci_bin])
+    assert result.returncode == exit_code, result.stderr
+    assert any(" dashboard --port 8967 " in c for c in _launcher_calls(stub_log))
+    assert list((tmp_path / "tmpdir").iterdir()) == []
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@needs_bash
+@pytest.mark.parametrize("target", ["launcher", "process-group"])
+def test_launcher_stops_the_dashboard_and_cleans_up_on_sigterm(tmp_path, stub_log, target):
+    """Playwright stops the web server with SIGTERM to its process group
+    (webServer.gracefulShutdown); a plain `kill` reaches the launcher alone,
+    which must pass it on.
+
+    Would catch: `exec`ing the dashboard (the trap never runs, the folder
+    stays), or a launcher that exits without stopping its dashboard child.
+    """
+    ci_bin = _fake_install(tmp_path / "ci-python" / "bin")
+    pid_file = stub_log / "dashboard.pid"
+    # The dashboard keeps running until signalled; exec keeps the recorded pid.
+    with (ci_bin / "resurrector").open("a") as stub:
+        stub.write(f'if [ "$1" = dashboard ]; then echo $$ > {shlex.quote(str(pid_file))}; '
+                   f'exec {shlex.quote(shutil.which("sleep"))} 60; fi\n')
+    env = _launcher_env(tmp_path, stub_log, tmp_path / "home", [ci_bin])
+    proc = subprocess.Popen([BASH, str(LAUNCHER)], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    dashboard = None
+    try:
+        deadline = time.monotonic() + 30
+        while dashboard is None and time.monotonic() < deadline and proc.poll() is None:
+            text = pid_file.read_text().strip() if pid_file.exists() else ""
+            dashboard = int(text) if text else None
+            time.sleep(0.05)
+        assert dashboard is not None, f"the dashboard never started: {proc.stderr.read() if proc.poll() is not None else ''}"
+        [made] = (tmp_path / "tmpdir").iterdir()
+
+        if target == "launcher":
+            proc.send_signal(signal.SIGTERM)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+
+        assert _gone(dashboard), "the dashboard outlived the launcher"
+        assert not made.exists()
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        if dashboard is not None and not _gone(dashboard):
+            os.kill(dashboard, signal.SIGKILL)
+        proc.stderr.close()
 
 
 @needs_bash

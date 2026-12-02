@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react'
-import { api, ExportPreset } from '../api'
+import { api, Capability, ExportPreset } from '../api'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportFailure from '../components/ExportFailure'
 import { runWithToast, useErrorToast } from '../ErrorToast'
@@ -29,6 +29,17 @@ function applyTopicFilter(topics: string[], filter: string | null): string[] {
   if (filter === 'images') return topics.filter(isLikelyImageTopic)
   if (filter === 'non-images') return topics.filter(t => !isLikelyImageTopic(t))
   return topics
+}
+
+// An extra's install command and its note: for a uvx copy or the desktop
+// app the command alone doesn't make the extra stick.
+function InstallCommand({ capability }: { capability: Capability }) {
+  return (
+    <>
+      <code>{capability.install_command}</code>
+      {capability.install_note && <div className="nb-bridge-banner-note">{capability.install_note}</div>}
+    </>
+  )
 }
 
 export default function ExportDialog({
@@ -131,7 +142,7 @@ export default function ExportDialog({
                 ? lerobotCap.description
                 : 'Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot. Needs Python 3.12+.'}
             </div>
-            {lerobotGap.fixable.length > 0 && <code>{lerobotCap.install_command}</code>}
+            {lerobotGap.fixable.length > 0 && <InstallCommand capability={lerobotCap} />}
           </div>
         )}
         {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
@@ -149,7 +160,7 @@ export default function ExportDialog({
                 ? allExportsCap.description
                 : 'Parquet, HDF5, and CSV work without them. Install for Zarr or RLDS output.'}
             </div>
-            {nAllExports > 0 && <code>{allExportsCap.install_command}</code>}
+            {nAllExports > 0 && <InstallCommand capability={allExportsCap} />}
           </div>
         )}
 

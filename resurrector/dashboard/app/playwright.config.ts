@@ -30,6 +30,10 @@ export default defineConfig({
     url: 'http://127.0.0.1:8967/api/system/capabilities',
     reuseExistingServer: false,
     timeout: 60_000,
+    // Without this Playwright SIGKILLs the server's process group, so
+    // run-dashboard.sh never deletes its temp folder. The dashboard stops in
+    // well under a second; past the timeout Playwright SIGKILLs as before.
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 5_000 },
     stdout: 'pipe',
     stderr: 'pipe',
   },

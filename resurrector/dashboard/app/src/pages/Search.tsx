@@ -55,7 +55,8 @@ export default function Search() {
       <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>Semantic frame search</h1>
       <p style={{ color: '#8b949e', fontSize: 14, marginBottom: 20 }}>
         Describe what you're looking for in plain English. We match against CLIP
-        embeddings of video frames indexed during <code>resurrector scan</code>.
+        embeddings of video frames, which the <code>index-frames</code> command
+        builds once per bag.
       </p>
 
       {visionCap && !visionCap.available && (
@@ -300,7 +301,7 @@ function EmptyIndexBanner({
       <div style={{ marginTop: 8, fontSize: 13, color: '#e1e4e8' }}>
         {unindexed.length} bag{unindexed.length === 1 ? '' : 's'} with image topics
         haven't been indexed yet. Run the command below for one (or pass the
-        whole folder) — first call downloads the CLIP model (~150 MB), subsequent
+        whole folder). The first run downloads the CLIP model (~600 MB); later
         bags are fast.
       </div>
       <div style={{

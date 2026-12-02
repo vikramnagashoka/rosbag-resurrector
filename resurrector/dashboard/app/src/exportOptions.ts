@@ -68,13 +68,15 @@ export function fpsRoundingHint(format: string, rate: string): string | null {
 
 // ---- Preset availability --------------------------------------------------
 // /api/export-presets says why each unavailable preset can't run, and the
-// reason names the fix. Usually that is the extra's pip command ("Install
-// with: pip install 'rosbag-resurrector[all-exports]'"). Where pip can't
-// deliver the dependency on this interpreter (tensorflow has no wheel for
-// Python 3.14, Intel macOS on 3.13 or Windows ARM64), the reason puts a step
-// before it: "Use Python 3.10-3.13 on ..., then: pip install ..."
+// reason names the fix. Usually that is the command that adds the extra to
+// this install ("Install with: <python> -m pip install
+// 'rosbag-resurrector[all-exports]'"). Where that can't deliver the
+// dependency on this interpreter (tensorflow has no wheel for Python 3.14,
+// Intel macOS on 3.13 or Windows ARM64), the reason puts a step before it:
+// "Use Python 3.10-3.13 on ..., then: pip install ..."
 // (tensorflow_install_hint in resurrector/core/export.py). The dialogs must
-// not offer the command as the fix there.
+// not offer the command as the fix there. `install_fixes` carries that
+// verdict; older backends leave it out, and the reason is read instead.
 
 function installCommandFor(preset: ExportPreset, caps: CapabilityMap | null): string | undefined {
   const byName: Record<string, Capability | undefined> = caps ?? {}
@@ -88,14 +90,18 @@ function installCommandFor(preset: ExportPreset, caps: CapabilityMap | null): st
 
 /**
  * True when `preset` is unavailable and installing its extra on this
- * interpreter would not change that: the reason asks for another step
- * first, or doesn't name the extra's install command at all. A preset
- * without a reason reads the old way, with the missing extra as the only
- * gate.
+ * interpreter would not change that.
+ *
+ * The backend says so in `install_fixes`. A backend older than that field
+ * leaves it out; then the reason decides: it asks for another step first,
+ * or doesn't name the extra's install command at all. A preset without a
+ * reason reads the old way, with the missing extra as the only gate.
  */
 export function installWontFix(preset: ExportPreset, caps: CapabilityMap | null): boolean {
+  if (preset.available) return false
+  if (typeof preset.install_fixes === 'boolean') return !preset.install_fixes
   const reason = preset.unavailable_reason
-  if (preset.available || !reason) return false
+  if (!reason) return false
   if (/\bthen: /.test(reason)) return true
   const command = installCommandFor(preset, caps)
   return command !== undefined && !reason.includes(command)

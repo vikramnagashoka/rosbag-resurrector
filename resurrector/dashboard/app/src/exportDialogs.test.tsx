@@ -16,6 +16,7 @@ import {
   EXPORT_COLUMN_FAILURES_MESSAGE,
   RLDS_NOT_INSTALLED_REASON,
   RLDS_NO_WHEEL_REASON,
+  UV_TOOL_UPGRADE_NOTE,
   capabilitiesFor,
   exportPresetsFor,
   type ExportEnv,
@@ -288,5 +289,27 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
     // The banner already covers it; no second copy of the reason.
     expect(document.body).not.toHaveTextContent(RLDS_NOT_INSTALLED_REASON)
     expect(document.body).not.toHaveTextContent('on this interpreter')
+  })
+
+  it("shows the extra's install note under its command", async () => {
+    // Would catch: the notebook dialog dropping install_note, so a uv tool
+    // user runs `uv pip install` and loses the extra at the next
+    // `uv tool upgrade` without being told.
+    const command = "uv pip install --python /home/me/.local/share/uv/tools/rosbag-resurrector/bin/python 'rosbag-resurrector[all-exports]'"
+    // A MissingExtraError message ends with its note on a line of its own.
+    const presets = exportPresetsFor('tensorflow-missing').map(p => p.unavailable_reason
+      ? { ...p, unavailable_reason: p.unavailable_reason.replace(ALL_EXPORTS_CMD, `${command}\n${UV_TOOL_UPGRADE_NOTE}`) }
+      : p)
+    const caps = capabilitiesFor('tensorflow-missing')
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(presets)
+    vi.spyOn(api, 'getCapabilities').mockResolvedValue({
+      ...caps,
+      all_exports: { ...caps.all_exports, install_command: command, install_note: UV_TOOL_UPGRADE_NOTE },
+    } as CapabilityMap)
+    renderDialog(Dialog)
+
+    const shown = await screen.findByText(command, { exact: true })
+    const note = screen.getByText(UV_TOOL_UPGRADE_NOTE, { exact: true })
+    expect(shown.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 })

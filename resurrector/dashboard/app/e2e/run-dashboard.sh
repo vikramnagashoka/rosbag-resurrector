@@ -93,6 +93,23 @@ echo "e2e: using ${RESURRECTOR_CMD}" >&2
 # A template path, not -t: macOS's mktemp -t ignores TMPDIR.
 TMP_BASE="${TMPDIR:-/tmp}"
 E2E_ROOT="$(mktemp -d "${TMP_BASE%/}/resurrector-e2e-XXXXXX")"
+DASHBOARD_PID=""
+
+# Runs on every exit, including a TERM / INT. Stop the dashboard first: it
+# writes into the folder until it exits.
+cleanup() {
+  if [ -n "${DASHBOARD_PID}" ]; then
+    kill -TERM "${DASHBOARD_PID}" 2>/dev/null || true
+    wait "${DASHBOARD_PID}" 2>/dev/null || true
+  fi
+  rm -rf "${E2E_ROOT}"
+}
+trap cleanup EXIT
+# Exiting from the signal traps runs cleanup. INT is forwarded as TERM: a
+# background job of a non-interactive shell starts with SIGINT ignored.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
 export RESURRECTOR_ALLOWED_ROOTS="${E2E_ROOT}"
 # Keep uploaded bags inside the hermetic root (cleaned up on exit, and within
 # the allowed roots so post-upload path validation passes).
@@ -120,7 +137,15 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 # Pre-index so the Library page shows the bag immediately.
 "${RESURRECTOR_CMD}" scan "${E2E_ROOT}" --db "${E2E_ROOT}/index.db" >/dev/null 2>&1 || true
 
-cleanup() { rm -rf "${E2E_ROOT}"; }
-trap cleanup EXIT
-
-exec "${RESURRECTOR_CMD}" dashboard --port 8967 --db "${E2E_ROOT}/index.db"
+# A child, not exec: exec would replace this shell and its cleanup trap, and
+# every run would leave the folder in TMPDIR. Playwright stops the server
+# with SIGTERM (webServer.gracefulShutdown in playwright.config.ts); bash
+# runs a trap only once the command it waits on returns, and `wait` returns
+# on the signal.
+"${RESURRECTOR_CMD}" dashboard --port 8967 --db "${E2E_ROOT}/index.db" &
+DASHBOARD_PID=$!
+status=0
+wait "${DASHBOARD_PID}" || status=$?
+# Reaped: cleanup must not signal a pid the system may have reused.
+DASHBOARD_PID=""
+exit "${status}"

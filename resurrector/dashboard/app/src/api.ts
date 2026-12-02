@@ -247,6 +247,11 @@ export interface ExportPreset {
   // then: pip install ..."). See export_dependency_problem in
   // resurrector/core/export.py.
   unavailable_reason: string | null
+  // True when the preset is unavailable and running its gating capability's
+  // install_command is the whole fix (list_export_presets in
+  // resurrector/dashboard/api.py). Absent from backends older than the
+  // field; installWontFix then reads unavailable_reason instead.
+  install_fixes?: boolean
 }
 
 // POST /api/bags/{id}/export (export_bag in resurrector/dashboard/api.py).
@@ -316,6 +321,15 @@ export interface Capability {
   name: string
   available: boolean
   install_command: string
+  // Shown beside install_command ('' when none). For the desktop app, uvx
+  // and `uv run --with` it says why running the command and restarting
+  // won't clear the banner. Absent from backends older than the field.
+  install_note?: string
+  // False when restarting this dashboard after install_command won't turn
+  // the feature on: the desktop app, uvx, `uv run --with` and `pipx run`
+  // get the extra in another copy, and install_note says which. Absent
+  // from backends older than the field: the restart line shows.
+  restart_applies?: boolean
   description: string
 }
 
