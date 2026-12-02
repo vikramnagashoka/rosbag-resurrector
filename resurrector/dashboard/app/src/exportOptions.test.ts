@@ -11,6 +11,7 @@ import {
   syncAndRateParams,
 } from './exportOptions'
 import {
+  ALL_EXPORTS_CMD,
   RLDS_NOT_INSTALLED_REASON,
   RLDS_NO_WHEEL_REASON,
   ZARR_NOT_INSTALLED_REASON,
@@ -18,9 +19,47 @@ import {
   exportPresetsFor,
 } from './exportPresetFixtures'
 
-describe('installWontFix', () => {
+// A backend from before install_fixes: the dialogs read unavailable_reason.
+function withoutInstallFixes(preset: ExportPreset): ExportPreset {
+  const { install_fixes: _dropped, ...rest } = preset
+  return rest
+}
+
+describe('installWontFix with install_fixes from the backend', () => {
   const caps = capabilitiesFor('no-wheel') as CapabilityMap
   const presets = exportPresetsFor('no-wheel-no-zarr')
+  const byName = (name: string) => presets.find(p => p.name === name) as ExportPreset
+
+  it('follows the backend where the reason alone would mislead', () => {
+    // Would catch: the dialogs still guessing from the reason text when the
+    // backend has said whether the command fixes the preset. Both cases
+    // below are ones where the guess and the field disagree.
+    const named = { ...byName('multimodal'), install_fixes: false }
+    expect(named.unavailable_reason).toContain(ALL_EXPORTS_CMD)
+    expect(installWontFix(named, caps)).toBe(true)
+    // A reason worded without the command, where the command is the fix.
+    const unnamed = { ...byName('rlds'), unavailable_reason: 'RLDS export needs tensorflow.', install_fixes: true }
+    expect(installWontFix(unnamed, caps)).toBe(false)
+  })
+
+  it('reads the fixtures the way the backend reports them', () => {
+    expect(installWontFix(byName('multimodal'), caps)).toBe(false)
+    expect(installWontFix(byName('rlds'), caps)).toBe(true)
+    expect(installWontFix(byName('rlds'), null)).toBe(true)
+    expect(installWontFix(byName('camera-only'), caps)).toBe(false)
+    const missing = exportPresetsFor('tensorflow-missing').find(p => p.name === 'rlds') as ExportPreset
+    expect(missing.install_fixes).toBe(true)
+    expect(installWontFix(missing, caps)).toBe(false)
+  })
+
+  it('never calls an available preset stuck', () => {
+    expect(installWontFix({ ...byName('camera-only'), install_fixes: false }, caps)).toBe(false)
+  })
+})
+
+describe('installWontFix from the reason (backend without install_fixes)', () => {
+  const caps = capabilitiesFor('no-wheel') as CapabilityMap
+  const presets = exportPresetsFor('no-wheel-no-zarr').map(withoutInstallFixes)
   const byName = (name: string) => presets.find(p => p.name === name) as ExportPreset
   const withReason = (name: string, reason: string | null): ExportPreset =>
     ({ ...byName(name), available: false, unavailable_reason: reason })
@@ -28,9 +67,9 @@ describe('installWontFix', () => {
   it('is false where the reason names the extra as the whole fix', () => {
     expect(installWontFix(withReason('multimodal', ZARR_NOT_INSTALLED_REASON), caps)).toBe(false)
     expect(installWontFix(withReason('rlds', RLDS_NOT_INSTALLED_REASON), caps)).toBe(false)
-    // lerobot_export.INSTALL_HINT: no "Install with:", still just the command.
+    // missing_lerobot_error() on Python 3.12+.
     const lerobotHint =
-      "LeRobot export needs the [lerobot] extra (Python 3.12+): pip install 'rosbag-resurrector[lerobot]'"
+      `LeRobot export needs the [lerobot] extra (Python 3.12+). Install with: ${caps.lerobot.install_command}`
     expect(installWontFix(withReason('lerobot', lerobotHint), caps)).toBe(false)
   })
 
@@ -48,6 +87,15 @@ describe('installWontFix', () => {
     expect(installWontFix(withReason('rlds', null), caps)).toBe(false)
     expect(installWontFix(byName('camera-only'), caps)).toBe(false)
   })
+})
+
+describe.each([
+  ['with install_fixes', (p: ExportPreset) => p],
+  ['without install_fixes', withoutInstallFixes],
+])('extraGap and presetOptionLabel %s', (_name, shape) => {
+  const caps = capabilitiesFor('no-wheel') as CapabilityMap
+  const presets = exportPresetsFor('no-wheel-no-zarr').map(shape)
+  const byName = (name: string) => presets.find(p => p.name === name) as ExportPreset
 
   it('splits an extra\'s blocked presets and labels them to match', () => {
     const gap = extraGap(presets, 'all-exports', caps)

@@ -322,6 +322,24 @@ class TestFrameShapeGuard:
         assert "`resurrector demo` (or `resurrector demo -o <bag>`" in self._msg((1, 1, 3))
         assert "resurrector demo" not in self._msg((1, 64, 3), bag=bag)
 
+    def test_for_program_names_another_command(self, tmp_dir):
+        """Would catch: the dashboard's 400 handing out a bare `resurrector
+        demo -o <bag>` (not on PATH for the desktop app or an inactive
+        venv), or a rebuilt error that loses the frame limits or the bag."""
+        bag = generate_bag(tmp_dir / "my demo.mcap", BagConfig(duration_sec=0.5))
+        with pytest.raises(LeRobotFrameShapeError) as exc:
+            check_frame_shape("/cam", (1, 1, 3), True, bag=bag)
+        err = exc.value
+        program = "'/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector'"
+        again = err.for_program(program, quote=lambda s: f"<{s}>")
+        assert str(again) == str(err).replace(
+            f"`resurrector demo -o '{bag}'`", f"`{program} demo -o <{bag}>`")
+        fields = ("topic", "shape", "use_videos", "min_width", "min_height", "bag", "demo_sample")
+        assert [getattr(again, f) for f in fields] == [getattr(err, f) for f in fields]
+        assert (err.min_width, err.min_height) == (MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT)
+        generic = LeRobotFrameShapeError("/cam", (1, 1, 3), True, min_width=25, min_height=4)
+        assert f"`{program} demo` (or `{program} demo -o <bag>`" in str(generic.for_program(program))
+
     def test_one_by_one_hint_never_names_a_bag_from_another_writer(self, tmp_dir):
         """Would catch: telling a user to run `resurrector demo -o
         <their recording>` (demo then offers --force, which replaces the

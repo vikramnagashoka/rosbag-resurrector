@@ -42,8 +42,9 @@ def bag(tmp_path_factory) -> Path:
 
 @pytest.fixture
 def small_chunks(monkeypatch):
-    """Shrink the export chunk so a 3 s bag spans many chunks."""
+    """Shrink the export and sync chunks so a 3 s bag spans many chunks."""
     monkeypatch.setattr(export_module, "CHUNK_SIZE", 64)
+    monkeypatch.setattr(sync_module, "SYNC_CHUNK_SIZE", 64)
     return 64
 
 

@@ -112,15 +112,20 @@ if TYPE_CHECKING:
 log = logging.getLogger("resurrector.core.sync")
 
 # Rows per chunk yielded by iter_synchronize, and per input chunk the
-# streaming engine reads. Matches TopicView.iter_chunks and the export
-# CHUNK_SIZE.
-SYNC_CHUNK_SIZE = 50_000
+# streaming engine reads. The streaming engine holds one input chunk per
+# topic plus one output chunk as Python row dicts, so its peak memory
+# follows this number: on four 1 kHz topics, 826 MB at 50K rows and
+# 198 MB at 10K, with no loss of speed down to 2K.
+SYNC_CHUNK_SIZE = 10_000
 
 # Floor on the streaming engine's input chunk: a tiny output chunk
 # shouldn't turn every message into its own DataFrame.
 _MIN_READ_CHUNK = 1_000
 
-_METHODS = ("nearest", "interpolate", "sample_and_hold")
+# The ``method=`` values synchronize accepts. Public so callers that
+# validate a method before syncing (dataset versions) list the same ones.
+SYNC_METHODS = ("nearest", "interpolate", "sample_and_hold")
+_METHODS = SYNC_METHODS  # the old private name
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +279,7 @@ def iter_synchronize(
         raise ValueError(
             f"Unknown engine: {engine!r}. Use 'eager', 'streaming', or 'auto'."
         )
-    if method not in _METHODS:
+    if method not in SYNC_METHODS:
         raise ValueError(
             f"Unknown sync method: {method}. "
             f"Use 'nearest', 'interpolate', or 'sample_and_hold'."

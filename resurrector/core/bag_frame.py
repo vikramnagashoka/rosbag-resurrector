@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import polars as pl
@@ -702,7 +702,7 @@ class BagFrame:
         end_sec = _parse_time(end)
         return TimeslicedBagFrame(self, start_sec, end_sec)
 
-    def health_report(self) -> BagHealthReport:
+    def health_report(self, progress: Callable[[int], None] | None = None) -> BagHealthReport:
         """Compute a 0-100 quality score for the bag plus per-topic breakdowns.
 
         Detects dropped messages, time gaps, out-of-order timestamps,
@@ -724,6 +724,10 @@ class BagFrame:
         """
         if self._health_report is not None:
             return self._health_report
+
+        # ``progress(n)`` runs every 100,000 messages with the count so far.
+        # The agent tools use it to report progress and to stop a cancelled
+        # pass (by raising); the report is only cached once the pass finishes.
 
         from resurrector.ingest.health_check import (
             TopicHealthState, update_state,
@@ -748,7 +752,11 @@ class BagFrame:
             states[ti.name] = TopicHealthState()
 
         # Health needs timestamps and sizes only, so payloads are never read.
+        seen = 0
         for topic, timestamp_ns, size in self._parser.iter_sizes():
+            seen += 1
+            if progress is not None and seen % 100_000 == 0:
+                progress(seen)
             state = states.get(topic)
             if state is None:
                 # Topic not in metadata (shouldn't happen normally) — skip.

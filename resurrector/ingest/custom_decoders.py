@@ -111,6 +111,38 @@ def loaded_paths() -> list[Path]:
         return list(_loaded)
 
 
+def load_env_decoders() -> None:
+    """Load the ``RESURRECTOR_DECODERS`` paths now instead of on first need.
+
+    Long-running processes (the agent tools, the MCP server) call this at
+    start so the set of loaded definitions doesn't change halfway through
+    a session, which would change what a cached result means.
+    """
+    _load_env_paths()
+
+
+def definitions_fingerprint() -> str:
+    """A short hash of every definition file and decoder module loaded in this process.
+
+    Covers ``.msg`` files from :func:`load_decoders`, ``RESURRECTOR_DECODERS``
+    and Python decoder files, by path, size and modification time, so
+    editing a loaded ``.msg`` file changes the hash. Two processes with
+    different decoder sets get different fingerprints for the same bag.
+    """
+    import hashlib
+
+    with _lock:
+        files = sorted({str(p) for p in _msg_files.values()} | {str(p) for p in _loaded if p.is_file()})
+    h = hashlib.sha256()
+    for name in files:
+        try:
+            st = os.stat(name)
+            h.update(f"{name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+        except OSError:
+            h.update(f"{name}\0missing\n".encode())
+    return h.hexdigest()[:16]
+
+
 def definition_for(msg_type: str, bag_bodies: Callable[[], dict[str, str]]) -> str | None:
     """A full ``ros2msg`` definition of ``msg_type`` built from loaded
     ``.msg`` files, or None when they add nothing for it.

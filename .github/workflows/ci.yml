@@ -261,10 +261,11 @@ jobs:
           cache: npm
           cache-dependency-path: resurrector/dashboard/app/package-lock.json
 
-      - name: Install + build dashboard
+      - name: Install, unit-test + build dashboard
         working-directory: resurrector/dashboard/app
         run: |
           npm ci
+          npm test
           npm run build
 
   lint:

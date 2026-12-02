@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from pathlib import Path
 
 
 def setup_logging(
@@ -13,17 +14,33 @@ def setup_logging(
 
     Args:
         level: Log level (DEBUG, INFO, WARNING, ERROR).
-        log_file: Optional path to a log file.
+        log_file: Optional path to a log file. Missing parent folders are
+            created.
         verbose: If True, sets level to DEBUG.
+
+    Raises:
+        OSError: ``log_file`` can't be opened for appending (permission
+            denied, a folder at that path, a file where a parent folder
+            should be). Raised before the logger is changed.
     """
     if verbose:
         level = "DEBUG"
 
+    # Opened before the logger is touched, so a log file that can't be
+    # written leaves logging as it was.
+    file_handler = None
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file)
+
     root_logger = logging.getLogger("resurrector")
     root_logger.setLevel(getattr(logging, level.upper(), logging.WARNING))
 
-    # Remove existing handlers to avoid duplicates
-    root_logger.handlers.clear()
+    # Replace the old handlers, so lines aren't logged twice, and close them,
+    # so a second call in one process doesn't leave the old log file open.
+    for old in list(root_logger.handlers):
+        root_logger.removeHandler(old)
+        old.close()
 
     formatter = logging.Formatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -35,8 +52,6 @@ def setup_logging(
     stderr_handler.setFormatter(formatter)
     root_logger.addHandler(stderr_handler)
 
-    # Optional file handler
-    if log_file:
-        file_handler = logging.FileHandler(log_file)
+    if file_handler is not None:
         file_handler.setFormatter(formatter)
         root_logger.addHandler(file_handler)

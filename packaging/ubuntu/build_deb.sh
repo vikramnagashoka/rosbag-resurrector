@@ -24,18 +24,25 @@ echo "=== Building Ubuntu DEB: rosbag-resurrector_${VERSION} ==="
 # Check that the binary exists
 if [ ! -f "$DIST_DIR/resurrector" ]; then
     echo "Error: $DIST_DIR/resurrector not found."
-    echo "Run 'make build-base' first."
+    echo "Build it first, on Linux: make -C packaging build-base (from the repo root)."
     exit 1
 fi
 
 # Ensure binary is executable
 chmod +x "$DIST_DIR/resurrector"
 
-# Create staging directory
+# Stage the command at /usr/bin: Debian packages must not install files under
+# /usr/local (Policy 9.1.2). Releases up to 0.9.0 used /usr/local/bin; dpkg
+# removes that file when this package upgrades one of them, because the new
+# version no longer ships it (Policy 6.6).
 STAGING="$DIST_DIR/deb-staging"
 rm -rf "$STAGING"
-mkdir -p "$STAGING/usr/local/bin"
-cp "$DIST_DIR/resurrector" "$STAGING/usr/local/bin/resurrector"
+mkdir -p "$STAGING/usr/bin"
+cp "$DIST_DIR/resurrector" "$STAGING/usr/bin/resurrector"
+
+DEB="$DIST_DIR/rosbag-resurrector_${VERSION}_amd64.deb"
+# fpm refuses to overwrite its output, so a rebuild would stop here.
+rm -f "$DEB"
 
 # Build .deb with fpm
 fpm \
@@ -51,14 +58,14 @@ fpm \
     --depends "libc6 >= 2.17" \
     --after-install "$SCRIPT_DIR/postinst.sh" \
     --category "science" \
-    -p "$DIST_DIR/rosbag-resurrector_${VERSION}_amd64.deb" \
+    -p "$DEB" \
     -C "$STAGING" \
     .
 
-echo "=== DEB created: $DIST_DIR/rosbag-resurrector_${VERSION}_amd64.deb ==="
+echo "=== DEB created: $DEB ==="
 echo ""
 echo "Install with:"
-echo "  sudo dpkg -i $DIST_DIR/rosbag-resurrector_${VERSION}_amd64.deb"
+echo "  sudo dpkg -i $DEB"
 echo ""
-echo "Test with:"
-echo "  resurrector --help"
+echo "It installs the command at /usr/bin/resurrector. Test with:"
+echo "  resurrector doctor"

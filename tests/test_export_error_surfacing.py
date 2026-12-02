@@ -201,6 +201,17 @@ class TestMessage:
             "resurrector dataset add-version -b <bag> ... -f hdf5 -- -runs <new-version>"
         )
 
+    @pytest.mark.parametrize(("name", "tail"), [
+        ("pick place", "P dataset add-version <pick place> <new-version> -b <bag> ... -f hdf5"),
+        ("-runs", "P dataset add-version -b <bag> ... -f hdf5 -- <-runs> <new-version>"),
+    ], ids=["plain", "dash"])
+    def test_dataset_hint_takes_the_program_and_quoting(self, name, tail):
+        """Would catch: either command form keeping a bare `resurrector` or
+        POSIX quoting when the dashboard passes this install's full path
+        and its shell's quoting (PowerShell on Windows)."""
+        hint = version_format_hint(name, ["hdf5", "zarr"], program="P", quote=lambda s: f"<{s}>")
+        assert hint.endswith(f"then export that version: {tail}")
+
     def test_dataset_parquet_hint_word_for_word(self):
         """Would catch: the hint telling a dataset user to "export to
         Parquet", which neither `dataset export` nor the Datasets page can
@@ -508,6 +519,14 @@ class TestCliProcess:
         assert proc.stderr.strip() == "Export failed: Dataset 'nosuch' not found"
 
 
+def _dashboard_cli(client: TestClient) -> dict:
+    """``program`` and ``quote`` for the commands the dashboard's messages
+    name: this install (``cli_command``) and its shell's quoting."""
+    from resurrector.dashboard.api import _shell_arg
+
+    return {"program": client.get("/api/system/paths").json()["cli_command"], "quote": _shell_arg}
+
+
 @pytest.fixture
 def api(bag, tmp_dir, monkeypatch):
     """``(client, bag_id)`` for a dashboard whose index holds ``bag``."""
@@ -583,10 +602,10 @@ class TestApi:
         )
         message = _assert_structured_422(r, written, CSV_FAILURES)
         # A late CSV column is kept by HDF5 or Zarr, which only a new
-        # version can switch to.
+        # version can switch to. The command names this install.
         assert message == (
             f"{ExportError(list(CSV_FAILURES), written[0])}\n"
-            f"{version_format_hint('pick-place', ['hdf5', 'zarr'])}"
+            f"{version_format_hint('pick-place', ['hdf5', 'zarr'], **_dashboard_cli(client))}"
         )
 
     def test_dataset_export_says_how_to_get_parquet(self, api, bag, tmp_dir, failing_writer):
@@ -600,10 +619,10 @@ class TestApi:
             json={"output_dir": str(tmp_dir / "ds")},
         )
         message = _assert_structured_422(r, written, H5_FAILURES)
-        # The same hint `resurrector dataset export` prints.
+        # The hint `resurrector dataset export` prints, naming this install.
         assert message == (
             f"{ExportError(list(H5_FAILURES), written[0])}\n"
-            f"{parquet_version_hint('pick-place')}"
+            f"{version_format_hint('pick-place', ['parquet'], **_dashboard_cli(client))}"
         )
 
     def test_dataset_export_frame_error_returns_400(self, api, bag, tmp_dir, monkeypatch):
@@ -625,7 +644,9 @@ class TestApi:
             json={"output_dir": str(tmp_dir / "ds")},
         )
         assert r.status_code == 400, r.text
-        assert r.json() == {"detail": str(err)}
+        # The 1x1 hint's `demo` command names this install (see
+        # tests/test_api_cli_command.py).
+        assert r.json() == {"detail": str(err.for_program(**_dashboard_cli(client)))}
 
     @pytest.mark.parametrize(("error", "status"), [
         ("format", 400), ("exists", 409), ("missing-extra", 503), ("encoding", 400),
@@ -703,6 +724,51 @@ class TestApi:
         assert detail["kind"] == "capability_unavailable"
         assert "[vision-lite]" in detail["message"]
         assert "capability" not in detail and "install_command" not in detail
+
+    @pytest.mark.parametrize("extra", ["lerobot", "all-exports"])
+    def test_missing_opencv_on_an_install_with_another_extra(self, api, tmp_dir, monkeypatch, extra):
+        """Would catch: the 503 picking its capability from the message.
+        The command for [vision-lite] restates the extras this copy has
+        (a uvx copy with [lerobot] gets ``--from
+        'rosbag-resurrector[lerobot,vision-lite]'``), so a missing OpenCV
+        was labelled ``lerobot`` with the [lerobot] install command, which
+        installs no OpenCV."""
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "install_kind", lambda: "uvx")
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [extra])
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        monkeypatch.setitem(sys.modules, "cv2", None)
+        client, bag_id = api
+        r = client.post(
+            f"/api/bags/{bag_id}/trim",
+            json={"start_sec": 0.0, "end_sec": 0.5, "topics": ["/camera/rgb"],
+                  "format": "mp4", "output_path": str(tmp_dir / "trim")},
+        )
+        assert r.status_code == 503, r.text
+        detail = r.json()["detail"]
+        # The message does name the other extra: the case under test.
+        assert f"'rosbag-resurrector[{extra},vision-lite]'" in detail["message"]
+        assert "capability" not in detail and "install_command" not in detail
+
+    def test_capability_503_carries_the_install_note(self, monkeypatch):
+        """Would catch: the export 503 dropping the capability's note (for
+        uvx: the extra lasts only while that copy runs), so the banner
+        showed a command whose effect it didn't explain."""
+        from resurrector.core import invocation
+        from resurrector.core.capabilities import get_capabilities
+        from resurrector.core.exceptions import MissingExtraError
+        from resurrector.dashboard.api import _capability_unavailable
+
+        monkeypatch.setattr(invocation, "install_kind", lambda: "uvx")
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        monkeypatch.setattr(invocation, "WINDOWS", False)
+        detail = _capability_unavailable(
+            MissingExtraError("all-exports", "Zarr export", "the zarr package")).detail
+        cap = get_capabilities()["all_exports"]
+        assert detail["capability"] == "all_exports"
+        assert cap.install_note and detail["install_note"] == cap.install_note
+        assert detail["install_command"] == cap.install_command
 
     @pytest.mark.parametrize(("message", "capability"), [
         ("LeRobot export needs the [lerobot] extra (Python 3.12+): "

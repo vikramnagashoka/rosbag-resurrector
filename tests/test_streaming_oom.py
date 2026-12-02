@@ -1,15 +1,14 @@
 """Memory-regression tests for the v0.4.0 performance contract.
 
-Builds a large synthetic bag once per session (cached on disk) and
-asserts that every workflow advertised as bounded-memory in the README
-keeps peak RSS delta under its budget. Marked ``@pytest.mark.slow``;
-opt in via ``pytest -m slow``. CI runs slow tests on the wheel-smoke
-job only — PRs stay fast.
+Builds synthetic bags once per session and asserts that every workflow
+advertised as bounded-memory in the README keeps peak RSS delta under
+its budget. Marked ``@pytest.mark.slow``; opt in via ``pytest -m slow``.
+CI runs them in the ``memory-regression`` job.
 
-The fixture is a 100k-message bag (small enough to build in a few
-seconds locally) but the assertions verify the *streaming property* —
-peak RSS should be a small constant regardless of bag size. Bumping
-the fixture to 10M would slow the suite without proving anything new.
+The bags are small (32,500 to 120,000 messages) so the suite runs in
+seconds. A fixed budget only catches a whole-topic load when that load
+costs more than the budget on the fixture; the synced-export bag is
+sized for that (its whole synced table costs several hundred MB).
 """
 
 from __future__ import annotations
@@ -197,8 +196,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.export import ExportError, Exporter
 
 bag, out, downsample, fmt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-# Small chunks, so the chunk-bounded part is a sliver of the budget.
-export_module.CHUNK_SIZE = 5_000
+# Default chunk sizes: the budget is checked at what users get.
 # Route engine='auto' to the streaming engine, the one big bags get.
 sync_module.LARGE_TOPIC_THRESHOLD = 0
 
@@ -256,9 +254,11 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
 
     Would catch: the synced table built in memory before writing. On
     this bag that path peaked around 500 MB (and grows with the bag);
-    the streamed path stays near 70 MB, the same at 3x the rows. HDF5
-    and Zarr (the multimodal preset) go through the same stream plus a
-    per-chunk dtype conversion, the header.frame_id strings included.
+    the streamed path stays near 130 MB at the default chunk sizes, the
+    same at 3x the rows. Also catches a sync chunk default as large as
+    the old 50K rows (350-385 MB here). HDF5 and Zarr (the multimodal
+    preset) go through the same stream plus a per-chunk dtype
+    conversion, the header.frame_id strings included.
     """
     import resurrector
 
@@ -535,3 +535,97 @@ def test_numpy_export_over_cap_raises(large_bag, monkeypatch):
                 bag_frame=bf, topics=["/imu/data"], format="numpy",
                 output_dir=str(d),
             )
+
+
+# ---------------------------------------------------------------------------
+# Agent tools: each whole-bag tool runs on a 1x and an 8x bag in a fresh
+# interpreter. The result must fit the output budget, and peak RSS must not
+# grow with the bag (a tool that loaded the whole topic would add ~100 MB
+# on the 8x bag).
+# ---------------------------------------------------------------------------
+
+_AGENT_BAG_BASE = dict(
+    imu_hz=1000.0, joint_hz=100.0, camera_hz=0.0, lidar_hz=0.0,
+    include_tf=False, include_compressed=False,
+)
+
+_AGENT_TOOL_CHILD = """
+import json, resource, sys
+from resurrector.agent import budget, tools
+
+name, args, out = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+if name == "sync_topics":
+    # Route engine='auto' to the streaming engine, the one big bags get.
+    # Under 1M messages per topic, sync is eager by design (see sync.py).
+    from resurrector.core import sync as sync_module
+    sync_module.LARGE_TOPIC_THRESHOLD = 0
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+ctx = tools.make_context(out)
+# Warm decoders, pydantic and the bag summary on a tiny window, without
+# touching the health cache the measured call may need to fill.
+warm = tools.call("read_series", {"bag": args["bag"], "topic": "/imu/data",
+                                  "fields": ["linear_acceleration.x"], "start": 0.0, "end": 0.01}, ctx)
+assert "error" not in warm, warm
+before = peak_bytes()
+result = tools.call(name, args, ctx)
+print(json.dumps({
+    "delta_mb": (peak_bytes() - before) / 2**20,
+    "bytes": len(json.dumps(result)),
+    "max_bytes": budget.max_bytes(),
+    "error": result.get("error"),
+}))
+"""
+
+
+@pytest.fixture(scope="session")
+def agent_bags(tmp_path_factory):
+    root = tmp_path_factory.mktemp("oom_agent")
+    bags = {}
+    for label, seconds in (("1x", 100.0), ("8x", 800.0)):
+        path = root / f"agent_{label}.mcap"
+        generate_bag(path, BagConfig(duration_sec=seconds, **_AGENT_BAG_BASE))
+        bags[label] = path
+    yield bags
+
+
+def _run_agent_tool(name, args, tmp_path, label):
+    env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / f"home_{label}")}
+    env.pop("RESURRECTOR_AGENT_LOG", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _AGENT_TOOL_CHILD, name, json.dumps(args), str(tmp_path / f"out_{label}")],
+        capture_output=True, text=True, env=env, timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+# Measured on macOS (1x -> 8x): health_check and explain_window 3 MB (they
+# read timestamps only); topic_stats, read_series and find_events 105-121 MB,
+# one decoded 50K-row chunk; sync_topics 128-155 MB.
+@pytest.mark.parametrize("name,extra,cap_mb", [
+    ("health_check", {}, 150),
+    ("topic_stats", {"topic": "/imu/data"}, 150),
+    ("read_series", {"topic": "/imu/data", "fields": ["linear_acceleration.x", "angular_velocity.z"]}, 150),
+    ("find_events", {"topic": "/imu/data", "where": 'pl.col("linear_acceleration.x") > 0.0'}, 150),
+    ("explain_window", {"start": 10.0, "end": 20.0}, 150),
+    ("sync_topics", {"topics": ["/joint_states", "/imu/data"], "anchor": "/joint_states"}, 200),
+])
+def test_agent_tool_bounded(agent_bags, tmp_path, name, extra, cap_mb):
+    runs = {
+        label: _run_agent_tool(name, {"bag": str(path), **extra}, tmp_path, label)
+        for label, path in agent_bags.items()
+    }
+    for label, r in runs.items():
+        assert r["error"] is None, f"{name} on {label}: {r['error']}"
+        assert r["bytes"] <= r["max_bytes"], f"{name} on {label}: {r['bytes']} B over the output budget"
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    assert big < cap_mb, f"{name} peak RSS delta {big:.1f} MB > {cap_mb} MB on the 8x bag"
+    assert big - small < 40, (
+        f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag "
+        f"({small:.1f} -> {big:.1f} MB); it should not grow with the bag"
+    )
