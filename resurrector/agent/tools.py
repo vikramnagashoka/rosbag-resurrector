@@ -64,7 +64,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path
+from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path, working_folder
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
 logger = logging.getLogger("resurrector.agent")
@@ -234,11 +234,43 @@ def _missing_extra(e: MissingExtraError, alternative: str = "") -> ToolError:
 
 
 def _is_damaged_bag(e: BaseException) -> bool:
+    """Errors from bytes that don't parse: a cut-off file, or a chunk that fails to decompress,
+    its CRC or its record lengths (the summary can still read fine)."""
+    import struct
+
+    from resurrector.ingest.fast_mcap import _Unreadable
+
+    if isinstance(e, _Unreadable):
+        return True
+    if isinstance(e, struct.error):  # from the chunk reader; one from a decoder is a bug
+        tb = traceback.extract_tb(e.__traceback__)
+        return bool(tb) and Path(tb[-1].filename).name == "fast_mcap.py"
+    if type(e).__name__ == "ZstdError" or (isinstance(e, RuntimeError) and str(e).startswith("LZ4F_")):
+        return True
     try:
         from mcap.exceptions import McapError
     except ImportError:  # pragma: no cover - mcap is a core dependency
         return False
     return isinstance(e, McapError)
+
+
+def _is_disk_full(e: OSError) -> bool:
+    import errno
+
+    # pyarrow raises OSError with the errno only in its message.
+    return e.errno == errno.ENOSPC or "No space left on device" in str(e)
+
+
+def _output_side(e: OSError, ctx: AgentContext | None) -> bool:
+    """Whether ``e`` is about a file under the output folder (pyarrow names the file only in its message)."""
+    import re
+
+    if ctx is None:
+        return False
+    if isinstance(e.filename, (str, os.PathLike)):
+        target = Path(e.filename).resolve()
+        return target == ctx.out_dir or ctx.out_dir in target.parents
+    return re.search(re.escape(str(ctx.out_dir)) + r"(?![^/\\'\"\s])", str(e)) is not None
 
 
 def _os_error(e: OSError) -> ToolError:
@@ -247,14 +279,23 @@ def _os_error(e: OSError) -> ToolError:
 
     ctx = _current.get(None)
     why = e.strerror or str(e)
-    target = None
-    if isinstance(e.filename, (str, os.PathLike)):
-        target = Path(e.filename).resolve()
-    if ctx is not None and target is not None and (target == ctx.out_dir or ctx.out_dir in target.parents):
+    out_side = _output_side(e, ctx)
+    if ctx is not None and _is_disk_full(e):
+        # pyarrow's disk-full errors name no file; the tools write only under the output folder.
+        where = str(e.filename) if e.filename and not out_side else f"the output folder {ctx.out_dir}"
+        hint = "Free space on that disk (old exports under the output folder are safe to delete), then retry."
+        if where.startswith("the output folder"):
+            hint += (" Or point the server's --out (or RESURRECTOR_OUT) at another disk, then restart the agent."
+                     if ctx.surface == "mcp" else " Or pass --out with a folder on another disk.")
+        return ToolError("tool_failed", f"The disk that holds {where} is full: {why}.", hint=hint)
+    if ctx is not None and out_side:
+        if isinstance(e, FileNotFoundError):
+            return ToolError("tool_failed", f"The output folder {ctx.out_dir} or a file in it went away during "
+                                            f"the call: {why}.",
+                             hint="Something removed the output folder while the call ran. Retry; the folder is "
+                                  "created again.")
         how = ("Point the server's --out (or RESURRECTOR_OUT) at a folder you can write, then restart the agent."
                if ctx.surface == "mcp" else "Pass --out with a folder you can write, or set RESURRECTOR_OUT.")
-        if e.errno == errno.ENOSPC:
-            how = "Free space on that disk. Or: " + how[0].lower() + how[1:]
         return ToolError("tool_failed", f"Can't write to the output folder {ctx.out_dir}: {why}.", hint=how)
     where = f": {e.filename}" if e.filename else ""
     hint = ("Check that this user can read the file and its folder."
@@ -268,9 +309,11 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         if e.reason == "traversal":
             return ToolError("path_not_allowed", str(e), hint="Pass an absolute path without '..'.").to_dict()
         roots = [str(r) for r in e.allowed_roots]
+        ctx = _current.get(None)
+        who = "this command" if ctx is not None and ctx.surface == "cli" else "this server"
         return ToolError(
             "path_not_allowed",
-            f"{e.path} is outside the folders this server may read.",
+            f"{e.path} is outside the folders {who} may read.",
             hint=_allow_hint(),
             allowed_roots=roots,
         ).to_dict()
@@ -282,6 +325,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
     if isinstance(e, (TopicNotFoundError, KeyError)):
         return ToolError("not_found", str(e).strip("'\""), hint="bag_summary lists the bag's topics.").to_dict()
     if isinstance(e, FileNotFoundError):
+        if _output_side(e, _current.get(None)):
+            return _os_error(e).to_dict()
         return ToolError("not_found", str(e), hint="find_bags lists the bags under a folder.").to_dict()
     if isinstance(e, MissingExtraError):
         return _missing_extra(e).to_dict()
@@ -295,9 +340,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         # Its fix is a `demo -o <bag>` command: name this install, not a bare
         # `resurrector` the agent's shell may not have on PATH.
         return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg))).to_dict()
-    if isinstance(e, (ResurrectorError, ValueError)):
-        return ToolError("tool_failed", str(e)).to_dict()
-    if _is_damaged_bag(e):
+    if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
         return ToolError(
             "tool_failed",
             f"The bag can't be read: it is cut off or damaged ({type(e).__name__}: {e}). A recording that "
@@ -305,6 +348,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
             hint="If the recording is still running, wait for it to finish. A bag cut off mid-write can usually "
                  "be rebuilt with the mcap CLI (`mcap recover <bag> -o <fixed.mcap>`); then use the rebuilt copy.",
         ).to_dict()
+    if isinstance(e, (ResurrectorError, ValueError)):
+        return ToolError("tool_failed", str(e)).to_dict()
     if isinstance(e, OSError):
         return _os_error(e).to_dict()
     logger.error("internal error in agent tool:\n%s", "".join(traceback.format_exception(e)))
@@ -357,7 +402,7 @@ def make_context(out_dir: str | os.PathLike | None = None, surface: str = "cli")
     from resurrector.ingest.custom_decoders import load_env_decoders
 
     home = resurrector_home()
-    out = Path(out_dir or os.environ.get(OUT_ENV) or "./resurrector_out").expanduser().resolve()
+    out = Path(out_dir or os.environ.get(OUT_ENV) or default_out_dir()).expanduser().resolve()
     timeout = None
     # Only an MCP host enforces a tool timeout. The shell has none, and the
     # timeout_risk hint sends people there, so the CLI must not refuse too.
@@ -373,6 +418,18 @@ def make_context(out_dir: str | os.PathLike | None = None, surface: str = "cli")
     refresh_decoders(ctx)
     _sweep_partials(out)
     return ctx
+
+
+def default_out_dir() -> Path:
+    """``./resurrector_out``, or ``<RESURRECTOR_HOME>/out`` when the working folder is ``/`` or not writable.
+
+    Hosts and registry installs that start the server in ``/`` pass no
+    ``--out``; ``/resurrector_out`` would be on a read-only volume.
+    """
+    cwd = working_folder()
+    if cwd is None or not os.access(cwd, os.W_OK):
+        return resurrector_home() / "out"
+    return cwd / "resurrector_out"
 
 
 def _sweep_partials(out: Path, max_age_sec: float = 24 * 3600) -> None:
@@ -432,7 +489,9 @@ def refresh_decoders(ctx: AgentContext) -> None:
         try:
             p = validate_path(os.path.expanduser(entry))
         except PathNotAllowedError:
-            logger.warning("decoders.json: skipping %s (outside the allowed roots)", entry)
+            # decoders.json is shared by every workspace; another project's
+            # folder is outside this one's roots. Not worth a line per call.
+            logger.debug("decoders.json: skipping %s (outside the allowed roots)", entry)
             continue
         if str(p) in already:
             continue
@@ -530,28 +589,59 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         result = budget.finalize_error(result)  # errors carry bag text too (topic lists, follow-up calls)
     seconds = time.monotonic() - started
     over = bool(ctx.tool_timeout_sec) and seconds > ctx.tool_timeout_sec
+    fix = None
     if over:
-        need = suggest_timeout(seconds)
+        fix = suggest_timeout(seconds)
         result["timeout_overrun"] = {"seconds": round(seconds, 1), "timeout_sec": ctx.tool_timeout_sec,
-                                     "suggested_timeout_sec": need}
+                                     "suggested_timeout_sec": fix}
         logger.warning(
             "%s took %.0f s, past the %.0f s tool timeout, so the agent host may have cut it off before "
-            "the agent saw the result. %s", name, seconds, ctx.tool_timeout_sec, _raise_timeout_hint(need),
+            "the agent saw the result. %s", name, seconds, ctx.tool_timeout_sec, _raise_timeout_hint(fix),
         )
     # Set only by the MCP server when the host cancels the call (R10). The
     # call may still have finished between two ticks; the host never saw it.
     cancelled = ctx.cancel is not None and ctx.cancel.is_set()
     if cancelled:
-        configured = f" ({TOOL_TIMEOUT_ENV}={ctx.tool_timeout_sec:.0f} s)" if ctx.tool_timeout_sec else ""
-        logger.warning("%s was cancelled by the agent host after %.0f s%s. If the host stopped it at its tool "
-                       "timeout: %s", name, seconds, configured, _raise_timeout_hint(suggest_timeout(seconds)))
-    _log_call(ctx, name, args, result, seconds,
-              ctx.cache.hits - hits0, ctx.cache.misses - misses0, over_timeout=over, cancelled=cancelled)
+        text, fix = cancel_note(name, seconds, ctx.tool_timeout_sec)
+        logger.warning("%s", text)
+    _log_call(ctx, name, args, result, seconds, ctx.cache.hits - hits0, ctx.cache.misses - misses0,
+              over_timeout=over, cancelled=cancelled, fix_timeout_sec=fix)
     return result
 
 
+def cancel_fix(seconds: float, timeout_sec: float | None) -> int | None:
+    """The tool timeout to suggest after a host cancel at ``seconds``, or None.
+
+    Only a cancel at :data:`TIMEOUT_RISK_FRACTION` of the configured timeout
+    or later looks like the host's timeout; an earlier one is the user or
+    the agent stopping the call. With no configured timeout (Claude Code's
+    entries carry none; its own default is hours) there is no way to tell,
+    so nothing is suggested. A suggestion is never below the configured
+    timeout.
+    """
+    if not timeout_sec or seconds < TIMEOUT_RISK_FRACTION * timeout_sec:
+        return None
+    return suggest_timeout(max(seconds, timeout_sec))
+
+
+def cancel_note(name: str, seconds: float, timeout_sec: float | None, while_: str = "") -> tuple[str, int | None]:
+    """The stderr line for a host cancel and the timeout it suggests (see :func:`cancel_fix`)."""
+    head = f"{name} was cancelled by the agent host after {seconds:.0f} s{while_}."
+    fix = cancel_fix(seconds, timeout_sec)
+    if fix is not None:
+        return (f"{head} That is at the {timeout_sec:.0f} s tool timeout ({TOOL_TIMEOUT_ENV}), so the host "
+                f"likely cut it off. {_raise_timeout_hint(fix)}"), fix
+    if timeout_sec:
+        return (f"{head} That is well before the {timeout_sec:.0f} s tool timeout, so the user or the agent "
+                f"stopped it; no setting to change."), None
+    return (f"{head} No tool timeout is set for this server ({TOOL_TIMEOUT_ENV}), so it can't tell a timeout "
+            f"from a stop by the user. If the host has a tool timeout of its own, raise it above "
+            f"{seconds:.0f} s."), None
+
+
 def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: float,
-              cache_hits: int, cache_misses: int, over_timeout: bool = False, cancelled: bool = False) -> None:
+              cache_hits: int, cache_misses: int, over_timeout: bool = False, cancelled: bool = False,
+              fix_timeout_sec: int | None = None) -> None:
     # Overruns and host cancels are always logged, so a cut-off call leaves a trace with the fix.
     if not over_timeout and not cancelled and os.environ.get(AGENT_LOG_ENV, "").strip() != "1":
         return
@@ -571,6 +661,9 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
         "over_timeout": over_timeout,
         "cancelled": cancelled,
         "timeout_sec": ctx.tool_timeout_sec,
+        # The timeout to raise to: set for an overrun or a cancel near the
+        # timeout, null for a stop by the user (`agent status` lists only set ones).
+        "fix_timeout_sec": fix_timeout_sec,
     }
     try:
         ctx.home.mkdir(parents=True, exist_ok=True)
@@ -754,6 +847,13 @@ def _raise_timeout_hint(need: int) -> str:
 
 
 def _allow_hint() -> str:
+    ctx = _current.get(None)
+    if ctx is not None and ctx.surface == "cli":
+        # `agent install --allow` changes host configs, not this command's roots.
+        return (f"`resurrector tool` reads under your home folder, the temp folder, RESURRECTOR_HOME and the "
+                f"folder it runs from. Run it from that folder (cd there first), or set "
+                f"RESURRECTOR_ALLOWED_ROOTS=<dir> for the command; that replaces those defaults, so list every "
+                f"folder it needs, separated by '{os.pathsep}'.")
     by_hand = "add the folder to RESURRECTOR_ALLOWED_ROOTS for the server, then restart the agent."
     if agent_install_available():
         return (f"Allow the folder with `{command_line('agent', 'install', '--allow')} <dir>` (then restart "
@@ -891,6 +991,62 @@ def _finish_partial(partial: Path, final_name: str) -> Path:
     return final
 
 
+def _drop_partial(partial: Path, e: BaseException) -> None:
+    """Remove a failed call's ``.partial-*`` folder; a full disk needs that space for the retry.
+
+    A cancelled call leaves its folder for the R6 sweep (R10): the host has
+    stopped listening, and the next server start removes it after 24 h.
+    """
+    import shutil
+
+    if isinstance(e, ToolError) and e.code == "cancelled":
+        return
+    shutil.rmtree(partial, ignore_errors=True)
+
+
+def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: str | None) -> dict[str, Any]:
+    """Name the exported topics whose pixels or points the files leave out.
+
+    The built-in Image, CompressedImage and PointCloud2 decoders keep each
+    message's header and sizes (``data_length``), so Parquet, CSV, HDF5,
+    NumPy, Zarr and RLDS get no image or point data. LeRobot writes images
+    as one video per camera, but no format writes points.
+    """
+    from resurrector.core.export import apply_topic_filter, resolve_preset
+    from resurrector.ingest import parser
+
+    if topics is None:
+        try:
+            chosen = apply_topic_filter(bf, resolve_preset(preset)["topic_filter"])
+        except ValueError:
+            chosen = bf.topic_names
+    else:
+        chosen = topics
+    types = {t.name: t.message_type for t in bf.metadata.topics}
+    left = []
+    for t in chosen:
+        mt = types.get(t, "")
+        if mt not in parser._METADATA_ONLY or parser._DECODER_REGISTRY.get(mt) not in parser._METADATA_DECODERS:
+            continue  # a .msg override decodes the whole message
+        if format == "lerobot" and mt != "sensor_msgs/msg/PointCloud2":
+            continue
+        left.append({"topic": t, "type": mt})
+    if not left:
+        return {}
+    kept, meta = budget.cap_list(left, TOPIC_CAP, hint="")
+    images = format != "lerobot" and any(x["type"] != "sensor_msgs/msg/PointCloud2" for x in left)
+    clouds = any(x["type"] == "sensor_msgs/msg/PointCloud2" for x in left)
+    parts = [f"The {format} files hold each message's header and sizes for these topics, not the "
+             f"{'pixels' if images and not clouds else 'points' if clouds and not images else 'pixels or points'}."]
+    if images:
+        parts.append(f"For training images, export with format=lerobot (one video per camera), or write image "
+                     f"files with `{command_prefix()} export-frames {quote_arg(str(bf.path))} -t <topic>`.")
+    if clouds:
+        parts.append("No export format writes point cloud points; decode them in Python with "
+                     "resurrector.core.scene.decode_pointcloud2_xyz.")
+    return {"payload_left_out": kept, "payload_left_out_total": meta["total"], "payload_note": " ".join(parts)}
+
+
 def _stamp() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -921,17 +1077,24 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         raise ToolError("not_found", f"No such folder: {root}")
     files: list[Path] = []
     scanned_all = True
+    walked = 0  # files and folders under root seen (R11's cap), so a walk of / or $HOME stops
     if root.is_file():
         files = [root]
     else:
-        for dirpath, dirnames, filenames in os.walk(root):
+        for i, (dirpath, dirnames, filenames) in enumerate(os.walk(root)):
+            if i and walked >= FIND_BAGS_FILE_CAP:
+                scanned_all = False
+                break
+            ctx.tick(walked, None, "find_bags")  # cancel and progress during the walk, once per folder
+            walked += 1 if i else 0  # the folder itself; root is not counted
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS)
             for fn in sorted(filenames):
+                if walked >= FIND_BAGS_FILE_CAP:
+                    scanned_all = False
+                    break
+                walked += 1
                 if Path(fn).suffix in _BAG_SUFFIXES:
                     files.append(Path(dirpath) / fn)
-                    if len(files) >= FIND_BAGS_FILE_CAP:
-                        scanned_all = False
-                        break
             if not scanned_all:
                 break
 
@@ -956,7 +1119,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
 
     bags = []
     for i, f in enumerate(files):
-        ctx.tick(i, len(files), "find_bags")
+        ctx.tick(walked + i, walked + len(files), "find_bags")  # progress goes on from the walk's count
         if text_terms and not all(t.lower() in str(f).lower() for t in text_terms):
             continue
         if index_paths is not None and str(f.resolve()) not in index_paths:
@@ -992,7 +1155,9 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     result: dict[str, Any] = {"root": str(root), "bags": kept, **meta}
     if not scanned_all:
         result["scan_truncated"] = True
-        result["scan_hint"] = f"Stopped after {FIND_BAGS_FILE_CAP} files; pass a narrower path."
+        result["scanned_entries"] = walked
+        result["scan_hint"] = (f"Stopped after {FIND_BAGS_FILE_CAP} files and folders, so bags further down "
+                               f"may be missing; pass a narrower path.")
     if skipped:
         result["filters_skipped"] = skipped
         result["filters_note"] = "These filters need the bag index, which is missing or held by another process."
@@ -1044,10 +1209,18 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
         scores = {t: s for t, s in scores.items() if t in wanted}
     kept, meta = budget.cap_list(issues, ISSUE_CAP,
                                  hint="Pass topics=[...] for one topic's issues, or explain_window for a time range.")
-    return {"bag": str(bf.path), "score": h["score"], "topic_scores": scores,
-            "issues": kept, "issues_total": meta["total"],
-            **({"issues_truncated": True, "hint": meta["hint"]} if meta.get("truncated") else {}),
-            "recommendations": h["recommendations"][:10]}
+    # A robot stack can have 1,000 topics; scores come in bag order, like bag_summary's topics.
+    score_items, smeta = budget.cap_list(list(scores.items()), TOPIC_CAP, hint="")
+    out = {"bag": str(bf.path), "score": h["score"], "topic_scores": dict(score_items),
+           "topic_scores_total": smeta["total"],
+           "issues": kept, "issues_total": meta["total"],
+           **({"issues_truncated": True, "hint": meta["hint"]} if meta.get("truncated") else {}),
+           "recommendations": h["recommendations"][:10]}
+    if smeta.get("truncated"):
+        out["topic_scores_truncated"] = True
+        out["topic_scores_hint"] = (f"Scores for the first {TOPIC_CAP} topics. Pass topics=[...] for others; "
+                                    f"issues covers every topic, worst first.")
+    return out
 
 
 @_tool(read_only=True, long_running=True)
@@ -1550,6 +1723,17 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=topics, windowed=True)
     windowed = start is not None or end is not None
     views = {t: (_view(bf, t, s_ns, e_ns + 1) if windowed else bf[t]) for t in topics}
+    # The sync leaves a topic with no messages out of the table; say which.
+    if windowed:
+        empty = [t for t in topics if next(iter(bf._parser.iter_sizes(
+            topics=[t], start_time_ns=s_ns, end_time_ns=e_ns + 1)), None) is None]
+    else:
+        empty = [t for t in topics if _topic_info(bf, t).message_count == 0]
+    if anchor in empty:
+        raise ToolError("invalid_arguments", f"The anchor {anchor} has no messages in the window, so there are "
+                                             f"no rows to align to.",
+                        hint="Pass another anchor, or none (the fastest topic), or a window where it publishes.",
+                        no_messages=empty)
 
     partial = _partial_dir()
     out_file = partial / "synced.parquet"
@@ -1559,40 +1743,47 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     prefix_col: dict[str, str] = {}
     preview: list[dict[str, Any]] = []
     try:
-        for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
-                                                  anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE):
-            ctx.tick(rows, None, "sync_topics")
-            if not prefix_col:
-                for c in chunk.columns:
-                    if "__" in c:
-                        prefix_col.setdefault(c.split("__", 1)[0], c)
-            for pfx, col in prefix_col.items():
-                matched[pfx] = matched.get(pfx, 0) + int(chunk[col].is_not_null().sum())
-            if not preview:
-                show = chunk.columns[:12]
-                preview = [{k: budget.round_sig(v) for k, v in row.items()} for row in chunk.select(show).head(5).to_dicts()]
-            table = chunk.to_arrow()
-            if writer is None:
-                writer = pq.ParquetWriter(out_file, table.schema)
-            writer.write_table(table)
-            rows += chunk.height
-    except BaseException:
-        if writer is not None:
-            writer.close()
+        try:
+            for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
+                                                      anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE):
+                ctx.tick(rows, None, "sync_topics")
+                if not prefix_col:
+                    for c in chunk.columns:
+                        if "__" in c:
+                            prefix_col.setdefault(c.split("__", 1)[0], c)
+                for pfx, col in prefix_col.items():
+                    matched[pfx] = matched.get(pfx, 0) + int(chunk[col].is_not_null().sum())
+                if not preview:
+                    show = chunk.columns[:12]
+                    preview = [{k: budget.round_sig(v) for k, v in row.items()}
+                               for row in chunk.select(show).head(5).to_dicts()]
+                table = chunk.to_arrow()
+                if writer is None:
+                    writer = pq.ParquetWriter(out_file, table.schema)
+                writer.write_table(table)
+                rows += chunk.height
+        finally:
+            if writer is not None:
+                writer.close()
+        if rows == 0:
+            raise ToolError("tool_failed", "The sync produced no rows.",
+                            hint="Check the window and the anchor topic, or raise tolerance_ms.",
+                            **({"no_messages": empty} if empty else {}))
+        final = _finish_partial(partial, f"sync-{bf.path.stem}-{_stamp()}")
+    except BaseException as e:
+        _drop_partial(partial, e)
         raise
-    if writer is not None:
-        writer.close()
-    if rows == 0:
-        raise ToolError("tool_failed", "The sync produced no rows.",
-                        hint="Check the window and the anchor topic, or raise tolerance_ms.")
-    final = _finish_partial(partial, f"sync-{bf.path.stem}-{_stamp()}")
-    return {
+    out = {
         "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": float(tolerance_ms),
         "anchor": anchor, "window": {"start_sec": s, "end_sec": e},
         "path": str(final / "synced.parquet"), "rows": rows,
         "match_rate": {p: round(n / rows, 4) for p, n in matched.items()},
         "preview": preview,
     }
+    if empty:
+        out["no_messages"] = empty
+        out["no_messages_note"] = "These topics have no messages in the window, so the table has no columns for them."
+    return out
 
 
 @_tool(read_only=False, long_running=True)
@@ -1625,10 +1816,14 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
         _check_decodable(bf, topics or bf.topic_names)
     _preflight(bf, "decode", topics=topics)
     partial = _partial_dir()
-    bf.export(topics=topics, format=format, output=str(partial), preset=preset,
-              skip_undecodable=skip_undecodable)
-    ctx.tick(message="export written")  # a cancel here still leaves only the .partial folder
-    final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")
+    try:
+        bf.export(topics=topics, format=format, output=str(partial), preset=preset,
+                  skip_undecodable=skip_undecodable)
+        ctx.tick(message="export written")  # a cancel here still leaves only the .partial folder
+        final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")
+    except BaseException as e:
+        _drop_partial(partial, e)
+        raise
     files = []
     total_bytes = 0
     for p in sorted(final.rglob("*")):
@@ -1638,7 +1833,7 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
             files.append({"file": str(p.relative_to(final)), "bytes": size})
     kept, meta = budget.cap_list(files, 50, hint="The folder holds the rest.")
     return {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
-            "files_total": meta["total"], "bytes": total_bytes}
+            "files_total": meta["total"], "bytes": total_bytes, **_payload_note(bf, topics, format, preset)}
 
 
 @_tool(read_only=True)

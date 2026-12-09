@@ -6,9 +6,11 @@
 Next to the memory contract: memory is bounded by chunk size, and what a
 tool hands back to an agent is bounded by bytes. Each tool caps its own
 lists first (topics 200, issues 50, events 50, series rows derived from
-the budget). :func:`finalize` is the last guard: it serializes the result
-and halves the longest list until the JSON fits, recording every trim so
-the agent knows there is more and which argument gets it.
+the budget). :func:`finalize` is the last guard: it measures the result as
+it is sent (``json.dumps`` defaults, so non-ASCII text counts as its
+``\\uXXXX`` escapes), halves the biggest list or topic mapping until it
+fits, then lists nested inside entries, and records every trim so the
+agent knows there is more and which argument gets it.
 
 Anything bigger than a preview (synced tables, exports, frames) goes to a
 file under the output folder; the result carries the path.
@@ -29,7 +31,8 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 # and can be long; anything over this is cut. Paths and our own hints are
 # exempt, since cutting them breaks the follow-up call.
 STRING_CAP = 200
-_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason"}
+_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
+                       "payload_note"}  # export: our text plus the bag path
 
 
 def max_bytes() -> int:
@@ -87,19 +90,60 @@ def clip_strings(obj: Any, key: str | None = None) -> Any:
 
 
 def _size(obj: Any) -> int:
-    return len(json.dumps(obj, separators=(",", ":"), default=str).encode())
+    """Bytes of ``obj`` as ``resurrector tool`` and the MCP server send it.
+
+    Both write ``json.dumps(result, default=str)``: ASCII only (a CJK
+    character costs 6 bytes as ``\\uXXXX``) with ", " and ": " separators.
+    """
+    return len(json.dumps(obj, default=str))
+
+
+# A dict of scalars with at least this many keys is a mapping of like items
+# (topic -> score) and may lose entries; smaller ones are records (a window).
+MAPPING_MIN_KEYS = 8
+
+
+def _is_columns(v: Any) -> bool:
+    """A dict of equal-length lists (read_series columns), trimmed together."""
+    if not (isinstance(v, dict) and v and all(isinstance(c, list) for c in v.values())):
+        return False
+    lengths = {len(c) for c in v.values()}
+    return len(lengths) == 1 and lengths.pop() > 1
+
+
+def _is_mapping(v: Any) -> bool:
+    return (isinstance(v, dict) and len(v) >= MAPPING_MIN_KEYS
+            and all(x is None or isinstance(x, (str, int, float, bool)) for x in v.values()))
+
+
+def _length(v: Any) -> int:
+    return len(next(iter(v.values()))) if _is_columns(v) else len(v)
+
+
+def _halve(v: Any) -> Any:
+    keep = _length(v) // 2
+    if isinstance(v, list):
+        return v[:keep]
+    if _is_columns(v):
+        return {c: col[:keep] for c, col in v.items()}
+    return dict(list(v.items())[:keep])  # a mapping: its first entries kept
 
 
 def _candidates(result: dict[str, Any]) -> list[tuple[str, Any]]:
-    """Trimmable lists: top-level lists, and dicts of equal-length lists (columns)."""
+    """Trimmable top-level values: lists, column dicts and mappings, each with more than one item."""
+    return [(k, v) for k, v in result.items()
+            if ((isinstance(v, list) and len(v) > 1) or _is_columns(v) or _is_mapping(v))]
+
+
+def _nested(obj: Any, path: tuple = ()) -> list[tuple[tuple, Any]]:
+    """Lists and column dicts with more than one item below the top level, with their paths."""
     out = []
-    for k, v in result.items():
-        if isinstance(v, list) and len(v) > 1:
-            out.append((k, v))
-        elif isinstance(v, dict) and v and all(isinstance(c, list) for c in v.values()):
-            lengths = {len(c) for c in v.values()}
-            if len(lengths) == 1 and lengths.pop() > 1:
-                out.append((k, v))
+    items = obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()
+    for k, v in items:
+        if isinstance(v, (list, dict)):
+            if path and ((isinstance(v, list) and len(v) > 1) or _is_columns(v)):
+                out.append(((*path, k), v))
+            out.extend(_nested(v, (*path, k)))
     return out
 
 
@@ -131,20 +175,24 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
         cands = _candidates(result)
         if not cands:
             break
-
-        def length(item):
-            v = item[1]
-            return len(v) if isinstance(v, list) else len(next(iter(v.values())))
-
-        key, value = max(cands, key=length)
-        n = length((key, value))
-        keep = n // 2
-        info = trimmed.setdefault(key, {"total": n})
-        info["kept"] = keep
-        if isinstance(value, list):
-            result[key] = value[:keep]
-        else:
-            result[key] = {c: col[:keep] for c, col in value.items()}
+        key, value = max(cands, key=lambda item: _size(item[1]))
+        info = trimmed.setdefault(key, {"total": _length(value)})
+        result[key] = _halve(value)
+        info["kept"] = _length(result[key])
+    # Still over with every top-level list down to one item: one entry holds
+    # a long list of its own (a QC bag's issues). Halve the biggest nested one.
+    while _size(with_record()) > budget:
+        nested = _nested(result)
+        if not nested:
+            break
+        path, value = max(nested, key=lambda item: _size(item[1]))
+        parent = result
+        for k in path[:-1]:
+            parent = parent[k]
+        label = ".".join(str(k) for k in path)
+        info = trimmed.setdefault(label, {"total": _length(value)})
+        parent[path[-1]] = _halve(value)
+        info["kept"] = _length(parent[path[-1]])
     return with_record(force=_size(result) > budget)
 
 

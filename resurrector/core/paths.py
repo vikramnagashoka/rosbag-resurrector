@@ -40,6 +40,20 @@ def default_index_path() -> Path:
     return Path(raw).expanduser() if raw else resurrector_home() / "index.db"
 
 
+def working_folder() -> Path | None:
+    """The working folder, or None when it is a filesystem root (``/``, ``C:\\``) or gone.
+
+    Agent hosts and MCP registry installs often start servers in ``/``. As a
+    default allowed root that would allow every path, and as the parent of
+    the default output folder it is read-only on macOS.
+    """
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return None
+    return None if cwd == Path(cwd.anchor) else cwd
+
+
 # Read the env var on every call rather than at import time so tests (and
 # users) can override it after the module is loaded.
 def resolve_allowed_roots() -> list[Path]:
@@ -47,8 +61,9 @@ def resolve_allowed_roots() -> list[Path]:
 
     ``RESURRECTOR_ALLOWED_ROOTS`` (os.pathsep-separated, ``~`` expanded)
     replaces the defaults: the home folder, the OS temp folder, the working
-    folder and ``RESURRECTOR_HOME``, where the dashboard's Jupyter button
-    writes its exports.
+    folder (unless it is ``/``, see :func:`working_folder`) and
+    ``RESURRECTOR_HOME``, where the dashboard's Jupyter button writes its
+    exports.
     """
     raw = os.environ.get(ALLOWED_ROOTS_ENV, "")
     parts = [r.strip() for r in raw.split(os.pathsep) if r.strip()]
@@ -57,9 +72,11 @@ def resolve_allowed_roots() -> list[Path]:
     defaults = {
         Path.home().resolve(),
         Path(tempfile.gettempdir()).resolve(),
-        Path.cwd().resolve(),
         resurrector_home().resolve(),
     }
+    cwd = working_folder()
+    if cwd is not None:
+        defaults.add(cwd)
     return list(defaults)
 
 

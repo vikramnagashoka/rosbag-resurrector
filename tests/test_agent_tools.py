@@ -310,9 +310,15 @@ class TestCancelAndTimeout:
         allowed = tmp_path / "allowed"
         allowed.mkdir()
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
-        e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, tools.make_context(allowed / "o")),
-                "path_not_allowed")
+        mcp = tools.make_context(allowed / "o", surface="mcp")
+        e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, mcp), "path_not_allowed")
         assert f"`{command_line('agent', 'install', '--allow')} <dir>`" in e["hint"]
+        # DA-E2E-09: from `resurrector tool`, agent install changes host configs, not this
+        # command's roots; the hint names the command's own fixes.
+        cli = err(tools.call("bag_summary", {"bag": str(demo_bag)}, tools.make_context(allowed / "o")),
+                  "path_not_allowed")
+        assert "agent install" not in cli["hint"] and "RESURRECTOR_ALLOWED_ROOTS=<dir>" in cli["hint"]
+        assert "cd there" in cli["hint"] and "this command may read" in cli["message"]
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
     @pytest.mark.parametrize("started_by", ["python -m", "console script"])
