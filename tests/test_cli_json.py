@@ -1,4 +1,4 @@
-"""``--json`` on the read commands: one writer (``_emit_json``), two destinations.
+"""``--json`` on the read commands: one writer (``jsonout.emit_json``), two destinations.
 
 ``--json -`` puts the JSON alone on stdout and everything else the command
 prints on stderr, so an agent can parse stdout. ``--json PATH`` writes the
@@ -22,6 +22,7 @@ import pytest
 from typer.testing import CliRunner
 
 from resurrector.agent import tools
+from resurrector.cli import jsonout
 from resurrector.cli import main as cli
 from resurrector.cli.main import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
@@ -160,9 +161,25 @@ def test_stdout_is_restored_after_the_command(bags, tmp_path):
     # table vanishing into stderr), also when the command exits non-zero.
     assert run("info", tmp_path / "missing.mcap", "--json", "-").exit_code == 1
     assert run("qc", bags["a"], "--json", "-").exit_code == 0
-    assert cli._JSON_STDOUT == []
+    assert jsonout._SAVED_STDOUT == []
     plain = run("qc", bags["a"])
     assert "Bag-side QC" in plain.stdout
+
+
+def test_usage_error_after_dash_leaves_stdout_alone(bags):
+    # Would catch: the redirect entered while parsing --json - and never
+    # exited when a later argument fails to parse (diff's BAG2 is missing).
+    # A generator-based redirect then ran its finally at garbage collection
+    # and pointed sys.stdout at a dead CliRunner stream.
+    import gc
+
+    before = sys.stdout
+    for _ in range(3):
+        r = CliRunner().invoke(app, ["diff", "--json", "-", str(bags["a"])])
+        assert r.exit_code == 2
+    gc.collect()
+    assert sys.stdout is before
+    assert jsonout._SAVED_STDOUT == []
 
 
 def test_dash_on_a_bag_that_cant_be_read_is_an_error_on_stderr_only(tmp_path):
@@ -190,7 +207,7 @@ def test_dash_in_a_real_process(bags, tmp_path):
     ("qc", "QC report"), ("diff", "Diff"), ("benchmark", "Benchmark report"), ("contract-check", "Result"),
 ])
 def test_file_mode_is_byte_for_byte_what_it_was(name, saved, bags, tmp_path):
-    # Would catch: _emit_json changing the format of files CI jobs already parse.
+    # Would catch: emit_json changing the format of files CI jobs already parse.
     # Before 0.10.0 each of these wrote `<report>.to_json()` and printed one
     # "<saved> saved to <path>" line.
     from resurrector.core.bag_diff import diff_bags
@@ -365,6 +382,26 @@ def test_dataset_list_json_empty_and_full(bags, tmp_path):
     assert run("dataset", "create", "pick", "--db", db, "--desc", "demo").exit_code == 0
     payload = json.loads(run("dataset", "list", "--db", db, "--json", "-").stdout)
     assert payload["count"] == 1 and payload["datasets"][0]["name"] == "pick"
+    # Would catch: str(datetime) ("2026-12-09 01:47:32", no zone) next to
+    # list --json's ISO UTC start_utc. DuckDB stores the default as local time.
+    from datetime import datetime, timezone
+
+    created = datetime.fromisoformat(payload["datasets"][0]["created_at"])
+    assert created.utcoffset().total_seconds() == 0
+    assert abs((datetime.now(timezone.utc) - created).total_seconds()) < 600
+
+
+def test_emit_json_refuses_types_it_would_stringify(tmp_path):
+    # Would catch: default=str turning a numpy int64 into the string "42",
+    # or a naive datetime into a zone-less string, with no test noticing.
+    import numpy as np
+    from datetime import datetime
+
+    for bad in (np.int64(42), datetime(2026, 1, 1)):
+        with pytest.raises(TypeError):
+            jsonout.emit_json({"x": bad}, tmp_path / "x.json", "X")
+    jsonout.emit_json({"p": tmp_path}, tmp_path / "ok.json", "X")
+    assert json.loads((tmp_path / "ok.json").read_text()) == {"p": str(tmp_path)}
 
 
 def test_every_json_option_routes_stdout():
