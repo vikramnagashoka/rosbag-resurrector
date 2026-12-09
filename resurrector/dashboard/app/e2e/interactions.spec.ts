@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import AxeBuilder from '@axe-core/playwright'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Locator, type Page, type Route } from '@playwright/test'
 import {
@@ -456,9 +457,13 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await opSelect.selectOption('integral')
     await expect(page.getByText(/\.integral\(/)).toBeVisible()
 
-    // Expression mode swaps in the Polars expression input.
-    await page.getByRole('button', { name: 'Expression' }).click()
+    // Expression mode swaps in the Polars expression input. The modes are
+    // tabs (the shared .nb-tabs strip), so arrow keys switch them too.
+    await page.getByRole('tab', { name: 'Expression' }).click()
     await expect(page.locator('.nb-tf-expr-input')).toBeVisible()
+    await page.getByRole('tab', { name: 'Expression' }).press('ArrowLeft')
+    await expect(page.getByRole('tab', { name: 'Common' })).toHaveAttribute('aria-selected', 'true')
+    await expect(opSelect).toBeVisible()
   })
 
   test('cell ? toggle opens an accurate inline guide', async ({ page }) => {
@@ -1661,5 +1666,239 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await expect(page.locator('.nb-header-meta')).toContainText('topics', { timeout: 10_000 })
     await page.waitForTimeout(800)
     expect(await page.locator('.nb-decoder-notice').count()).toBe(0)
+  })
+})
+
+test.describe('Help: use with your coding agent', () => {
+  const HOSTS = [
+    ['Claude Code', 'claude'], ['Codex', 'codex'], ['Cursor', 'cursor'], ['VS Code Copilot', 'vscode'],
+  ] as const
+  const FETCH_FAILED = 'Installed the desktop app? Use the full path to its resurrector binary.'
+
+  async function cliPrefix(request: APIRequestContext): Promise<string> {
+    const paths = await (await request.get('/api/system/paths')).json()
+    // Not vacuous: the hermetic dashboard runs from a full path with --db.
+    expect(paths.cli_command).not.toBe('resurrector')
+    return paths.cli_command
+  }
+
+  function card(page: Page) {
+    return page.locator('section#agent')
+  }
+
+  // navigator.clipboard is undefined on plain http from a LAN address.
+  async function noClipboard(page: Page) {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+    })
+  }
+
+  // The fallback selected the command and names the keys, visibly and for
+  // screen readers.
+  async function expectManualCopy(page: Page, row: Locator) {
+    const command = await row.locator('code').textContent()
+    const button = row.getByRole('button')
+    await expect(button).toHaveText(/^press (⌘C|Ctrl\+C)$/)
+    const keys = (await button.textContent())!.replace('press ', '')
+    await expect(row.locator('[aria-live="polite"]')).toHaveText(`Press ${keys} to copy`)
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(command)
+  }
+
+  test('sits after Quick start and opens on Claude Code with this install\'s command', async ({ page, request }) => {
+    // Would catch: the card missing from the default Help page, placed
+    // somewhere else, or telling a desktop-app user to run a bare
+    // `resurrector` that isn't on their PATH.
+    const cli = await cliPrefix(request)
+    await page.goto('/n/help')
+    const ids = await page.locator('.nb-doc > section').evaluateAll(els => els.map(e => e.id))
+    expect(ids.slice(0, 3)).toEqual(['quickstart', 'agent', 'tour'])
+    await expect(card(page).getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true')
+    await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText(`${cli} agent install --for claude`)
+    await expect(card(page).locator('code', { hasText: 'agent status' })).toHaveText(`${cli} agent status`)
+    await expect(card(page).getByRole('link', { name: 'What gets installed' }))
+      .toHaveAttribute('href', 'https://github.com/vikramnagashoka/rosbag-resurrector#use-with-your-agent')
+    await expect(card(page)).not.toContainText(FETCH_FAILED)
+  })
+
+  test('keyboard: arrows, Home and End move between hosts; Tab leaves the strip', async ({ page }) => {
+    // Would catch: tabs only reachable by mouse, every tab a separate Tab
+    // stop, or arrow keys that move focus without switching the command.
+    await page.goto('/n/help')
+    const tab = (name: string) => card(page).getByRole('tab', { name })
+    await tab('Claude Code').focus()
+    const install = card(page).locator('code', { hasText: 'agent install' })
+    for (const [key, name, host] of [
+      ['ArrowRight', 'Codex', 'codex'],
+      ['ArrowRight', 'Cursor', 'cursor'],
+      ['End', 'VS Code Copilot', 'vscode'],
+      ['ArrowRight', 'Claude Code', 'claude'],
+      ['ArrowLeft', 'VS Code Copilot', 'vscode'],
+      ['Home', 'Claude Code', 'claude'],
+    ] as const) {
+      await page.keyboard.press(key)
+      await expect(tab(name)).toBeFocused()
+      await expect(tab(name)).toHaveAttribute('aria-selected', 'true')
+      await expect(install).toHaveText(new RegExp(` agent install --for ${host}$`))
+    }
+    await page.keyboard.press('Tab')
+    await expect(card(page).getByRole('tabpanel')).toBeFocused()
+    // A command wider than its row (this dashboard's full path is) is a
+    // focusable scroller first, then its copy button.
+    const row = card(page).locator('.nb-cmd-row', { hasText: 'agent install' })
+    await page.keyboard.press('Tab')
+    if (await row.locator('code').evaluate(el => el.scrollWidth > el.clientWidth)) {
+      await expect(row.locator('code')).toBeFocused()
+      await page.keyboard.press('Tab')
+    }
+    await expect(row.getByRole('button')).toBeFocused()
+  })
+
+  test('copy puts the exact command on the clipboard', async ({ page, request }) => {
+    // Would catch: the copied text drifting from the shown command.
+    const cli = await cliPrefix(request)
+    await page.addInitScript(() => {
+      const copied: string[] = []
+      ;(window as any).__copied = copied
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (t: string) => { copied.push(t) } },
+      })
+    })
+    await page.goto('/n/help')
+    await card(page).getByRole('tab', { name: 'Cursor' }).click()
+    const button = card(page).getByRole('button', { name: `Copy: ${cli} agent install --for cursor` })
+    await button.click()
+    await expect(button).toHaveText('copied ✓')
+    expect(await page.evaluate(() => (window as any).__copied)).toEqual([`${cli} agent install --for cursor`])
+  })
+
+  test('Help card: without a clipboard API, copy selects the command and names the keys', async ({ page }) => {
+    // Would catch: a copy button that silently does nothing when the
+    // dashboard is opened over plain http from another machine.
+    await noClipboard(page)
+    await page.goto('/n/help')
+    const row = card(page).locator('.nb-cmd-row', { hasText: 'agent install' })
+    await row.getByRole('button').click()
+    await expectManualCopy(page, row)
+  })
+
+  test('search cell: without a clipboard API, copy selects the command and names the keys', async ({ page }) => {
+    // Would catch: the shared CopyCommand fallback reaching the Help card
+    // but not SearchCell's install banner (the other caller).
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: {
+      ...capabilitiesFor('tensorflow-missing'),
+      vision: {
+        name: 'vision', available: false, install_command: "pip install 'rosbag-resurrector[vision]'",
+        install_note: '', description: 'Semantic frame search via CLIP embeddings',
+      },
+    } }))
+    await noClipboard(page)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+    const row = page.locator('.nb-cell-banner .nb-cell-banner-cmd')
+    await expect(row).toBeVisible({ timeout: 10_000 })
+    await row.locator('.nb-cell-banner-copy').click()
+    await expectManualCopy(page, row)
+  })
+
+  test('paths request failing: short commands plus the desktop-app line', async ({ page }) => {
+    // Would catch: an empty or broken card when /api/system/paths fails,
+    // with nothing telling desktop-app users their command isn't on PATH.
+    await page.route(/\/api\/system\/paths(\?|$)/, route => route.fulfill({ status: 500, json: { detail: 'boom' } }))
+    await page.goto('/n/help')
+    await expect(card(page)).toContainText(FETCH_FAILED)
+    await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText('resurrector agent install --for claude')
+  })
+
+  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser }) => {
+    // Would catch: the pick lost on reload, or a blocked localStorage
+    // (private window, policy) throwing and blanking the Help page.
+    const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const page = await ctx.newPage()
+    await page.goto('/n/help')
+    await card(page).getByRole('tab', { name: 'Codex' }).click()
+    expect(await page.evaluate(() => localStorage.getItem('rr.help.agentHost'))).toBe('codex')
+    await page.reload()
+    await expect(card(page).getByRole('tab', { name: 'Codex' })).toHaveAttribute('aria-selected', 'true')
+    await expect(card(page)).toContainText('only in projects you trust')
+    await ctx.close()
+
+    const blocked = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    await blocked.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        get() { throw new DOMException('The operation is insecure.', 'SecurityError') },
+      })
+    })
+    const page2 = await blocked.newPage()
+    await page2.goto('/n/help')
+    await expect(card(page2).getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true')
+    await card(page2).getByRole('tab', { name: 'VS Code Copilot' }).click()
+    await expect(card(page2)).toContainText('chat.mcp.workspaceRootConfig.enabled')
+    await blocked.close()
+  })
+
+  test('375 px wide: no sideways page scroll, every copy button visible', async ({ page }) => {
+    // Would catch: long commands or the tab strip widening the page on a
+    // phone, or a command pushing its copy button off screen.
+    await page.setViewportSize({ width: 375, height: 812 })
+    await page.goto('/n/help')
+    await expect(card(page)).toBeVisible()
+    const overflow = () => page.evaluate(() => {
+      const main = document.querySelector('.nb-page-main')!
+      return {
+        doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        main: main.scrollWidth - main.clientWidth,
+      }
+    })
+    for (const [name] of HOSTS) {
+      await card(page).getByRole('tab', { name }).click()
+      expect(await overflow()).toEqual({ doc: 0, main: 0 })
+      const tab = card(page).getByRole('tab', { name })
+      const list = card(page).getByRole('tablist')
+      const [t, l] = [await tab.boundingBox(), await list.boundingBox()]
+      // The selected tab is scrolled into the strip's view.
+      expect(t!.x).toBeGreaterThanOrEqual(l!.x - 1)
+      expect(t!.x + t!.width).toBeLessThanOrEqual(l!.x + l!.width + 1)
+      // Commands stay on one line and scroll inside their row.
+      const heights = await card(page).locator('.nb-cmd-row code').evaluateAll(els =>
+        els.map(el => el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight || '16')))
+      for (const h of heights) expect(h).toBeLessThan(1.9)
+      const buttons = card(page).getByRole('button', { name: /^Copy: / })
+      expect(await buttons.count()).toBeGreaterThanOrEqual(3)
+      for (const b of await buttons.all()) {
+        await b.scrollIntoViewIfNeeded()
+        await expect(b).toBeInViewport({ ratio: 1 })
+      }
+    }
+  })
+
+  test('axe finds no accessibility violations on /n/help', async ({ page }) => {
+    // Would catch: tabs without roles or names, a copy button with no
+    // accessible name, a scrolling command keyboard users can't reach, or a
+    // contrast failure anywhere on the page.
+    //
+    // Tall enough that nothing sits below the fold: axe skips the contrast
+    // of text scrolled out of view, which hid the muted lines at 800 px.
+    await page.setViewportSize({ width: 1280, height: 3600 })
+    await page.goto('/n/help')
+    await expect(card(page)).toBeVisible()
+    for (const [name] of HOSTS) {
+      await card(page).getByRole('tab', { name }).click()
+      const results = await new AxeBuilder({ page }).analyze()
+      const found = results.violations.flatMap(v => v.nodes.map(n => `${v.id}: ${n.target.join(' ')}`))
+      // Shared notebook chrome, not this page: the page subtitle and table
+      // headers use --nb-text-faint (3.0:1, under AA's 4.5:1) on every
+      // notebook page. Listed so a new failure anywhere still fails here.
+      const known = [
+        'color-contrast: .nb-page-sub',
+        'color-contrast: #tour > table > thead > tr > th:nth-child(1)',
+        'color-contrast: #tour > table > thead > tr > th:nth-child(2)',
+        'color-contrast: #cli > table > thead > tr > th:nth-child(1)',
+        'color-contrast: #cli > table > thead > tr > th:nth-child(2)',
+      ]
+      expect(found.filter(f => !known.includes(f)), `host tab ${name}`).toEqual([])
+    }
   })
 })

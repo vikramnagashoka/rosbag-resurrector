@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api'
 import { installFollowUp, useCapability } from '../../components/InstallBanner'
 import { useCliCommand } from '../../lib/cliCommand'
+import CopyCommand from '../CopyCommand'
 
 // `search` cell body — CLIP semantic frame search via /api/search/frames.
 // Query input + min-similarity slider + result grid. "Open frame" adds an
@@ -16,18 +17,7 @@ const SIM_MAX = 0.5
 
 // Copyable install/setup command inside a cell banner.
 function CmdRow({ cmd }: { cmd: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <div className="nb-cell-banner-cmd">
-      <code>{cmd}</code>
-      <button
-        className="nb-cell-banner-copy"
-        onClick={() => navigator.clipboard.writeText(cmd).then(() => {
-          setCopied(true); setTimeout(() => setCopied(false), 1400)
-        })}
-      >{copied ? 'copied ✓' : 'copy'}</button>
-    </div>
-  )
+  return <CopyCommand cmd={cmd} rowClassName="nb-cell-banner-cmd" copyClassName="nb-cell-banner-copy" />
 }
 
 export default function SearchCell({

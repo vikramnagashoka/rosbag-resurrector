@@ -594,17 +594,31 @@
   border: 1px solid var(--nb-border-control); border-radius: 7px;
   padding: 3px 6px;
 }
-/* Transform cell — op/column/expression controls above an inline preview */
-.nb-tf-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
-.nb-tf-tab {
-  font-size: 12px; padding: 5px 13px; cursor: pointer;
-  background: var(--nb-card-bg); color: var(--nb-text-2);
+/* Shared tab strip (src/notebook/Tabs.tsx): Transform cell modes, Help's
+   agent hosts. .nb-tf-tabs / .nb-tf-tab are the old names, kept as aliases
+   (the Bridge page's mode buttons still use them). */
+.nb-tabs, .nb-tf-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.nb-tab, .nb-tf-tab {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  font-size: 12px; padding: 5px 13px; cursor: pointer; white-space: nowrap;
+  font-family: inherit; background: var(--nb-card-bg); color: var(--nb-text-2);
   border: 1px solid var(--nb-border-control); border-radius: 7px;
 }
-.nb-tf-tab.active {
+.nb-tab.active, .nb-tf-tab.active {
   background: var(--nb-accent-chip); color: var(--nb-accent);
   border-color: var(--nb-accent-band-border);
 }
+.nb-tab-icon { width: 16px; height: 16px; flex: 0 0 16px; }
+.nb-tab:focus-visible, .nb-tf-tab:focus-visible, .nb-tabpanel:focus-visible {
+  outline: 2px solid var(--nb-accent); outline-offset: 2px;
+}
+.nb-tabpanel:focus-visible { border-radius: 4px; }
+/* Narrow screens: the strip scrolls sideways instead of wrapping or
+   truncating names; the padding keeps focus rings inside its clip box. */
+@media (max-width: 639px) {
+  .nb-tabs { overflow-x: auto; padding: 3px; margin: -3px -3px 9px; }
+}
+/* Transform cell — op/column/expression controls above an inline preview */
 .nb-tf-controls { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
 .nb-tf-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .nb-tf-field > span { font-size: 10.5px; color: var(--nb-text-faint); }
@@ -640,21 +654,33 @@
 }
 .nb-cell-banner-title { font-size: 13.5px; font-weight: 650; color: var(--nb-text); }
 .nb-cell-banner-body { font-size: 12.5px; color: var(--nb-text-2); margin: 3px 0 9px; }
-.nb-cell-banner-cmd {
-  display: flex; align-items: center; gap: 10px;
+/* One-line command + copy button (src/notebook/CopyCommand.tsx). The
+   command scrolls sideways inside its row; the button stays pinned right.
+   .nb-cell-banner-cmd / -copy are the old names, kept as aliases. */
+.nb-cmd-row, .nb-cell-banner-cmd {
+  display: flex; align-items: center; gap: 10px; min-width: 0;
   background: var(--nb-card-bg); border: 1px solid var(--nb-border-control);
   border-radius: 7px; padding: 7px 10px;
 }
-.nb-cell-banner-cmd code {
+.nb-cmd-row code, .nb-cell-banner-cmd code {
   flex: 1; font-family: var(--nb-font-mono); font-size: 12px; color: var(--nb-text);
   overflow-x: auto; white-space: nowrap;
 }
-.nb-cell-banner-copy {
+.nb-cmd-copy, .nb-cell-banner-copy {
+  flex: 0 0 auto;
   font-family: var(--nb-font-mono); font-size: 11px; color: var(--nb-accent);
   background: var(--nb-accent-chip); border: 1px solid var(--nb-accent-band-border);
   border-radius: 6px; padding: 3px 12px; cursor: pointer; white-space: nowrap;
 }
-.nb-cell-banner-copy:hover { filter: brightness(1.05); }
+.nb-cmd-copy:hover, .nb-cell-banner-copy:hover { filter: brightness(1.05); }
+.nb-cmd-copy:focus-visible, .nb-cell-banner-copy:focus-visible {
+  outline: 2px solid var(--nb-accent); outline-offset: 2px;
+}
+/* Read by screen readers, not shown (CopyCommand's live region). */
+.nb-sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
 .nb-cell-banner-note { font-size: 12px; color: var(--nb-text-faint); margin-top: 7px; }
 .nb-search-input:disabled, .nb-search-go:disabled { opacity: 0.55; cursor: not-allowed; }
 
@@ -1084,7 +1110,9 @@
 .nb-doc p { font-size: 13.5px; line-height: 1.6; color: var(--nb-text-2); margin: 0 0 12px; }
 .nb-doc-h2 { font-size: 17px; font-weight: 600; margin: 0 0 10px; }
 .nb-doc-h3 { font-size: 13.5px; font-weight: 600; margin: 16px 0 5px; color: var(--nb-text); }
-.nb-doc-muted { color: var(--nb-text-faint) !important; font-size: 12.5px !important; }
+/* --nb-text-muted, not -faint: faint is 3.0:1 on the card, under WCAG AA's
+   4.5:1 for 12.5 px text (axe, e2e "axe finds no ... /n/help"). */
+.nb-doc-muted { color: var(--nb-text-muted) !important; font-size: 12.5px !important; }
 .nb-doc-code {
   font-family: var(--nb-font-mono); font-size: 12px;
   background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
@@ -1100,6 +1128,19 @@
 .nb-doc-cmd { font-size: 12px; }
 .nb-doc-link { color: var(--nb-accent); text-decoration: none; }
 .nb-doc-link:hover { text-decoration: underline; }
+.nb-doc-link:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 2px; border-radius: 3px; }
+/* A link inside a sentence needs more than colour to stand out (WCAG 1.4.1). */
+.nb-doc p .nb-doc-link, .nb-doc li .nb-doc-link { text-decoration: underline; text-underline-offset: 2px; }
+.nb-cmd-row code:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 2px; border-radius: 3px; }
+/* Help: "Use with your coding agent" card */
+.nb-doc .nb-agent-note { margin: 8px 0 0; }
+.nb-agent-alt { margin-top: 14px; }
+.nb-agent-label { font-size: 12.5px; color: var(--nb-text-2); margin: 0 0 6px; }
+.nb-agent-alt .nb-cmd-row + .nb-cmd-row { margin-top: 6px; }
+.nb-agent-then { margin-top: 16px; border-top: 1px solid var(--nb-border-hair); }
+.nb-agent-then .nb-doc-h3 { margin: 12px 0 4px; }
+.nb-doc .nb-agent-foot { margin: 14px 0 0; }
+.nb-agent-then ol { margin: 0 0 8px; padding-left: 20px; font-size: 13px; line-height: 1.6; color: var(--nb-text-2); }
 .nb-doc-links { margin: 0; padding-left: 20px; font-size: 13.5px; line-height: 1.7; color: var(--nb-text-2); }
 
 /* Library page (warm) */
