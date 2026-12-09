@@ -42,6 +42,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -236,6 +237,23 @@ def kill_tree(pid: int, seen: dict[int, float] | None = None) -> None:
                 p.kill()
 
 
+def _hold_interrupts() -> tuple[list[int], dict]:
+    """Record instead of raise, for the signals :func:`interrupts_raise` turned into KeyboardInterrupt."""
+    held: list[int] = []
+    saved: dict = {}
+    if threading.current_thread() is not threading.main_thread():
+        return held, saved
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) is signal.default_int_handler:
+            saved[sig] = signal.signal(sig, lambda signum, frame: held.append(signum))
+    return held, saved
+
+
+def _release_interrupts(saved: dict) -> None:
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+
+
 def run_watched(cmd: list[str], env: dict, cwd: Path, stdout, stderr, timeout: float = TIMEOUT_SEC,
                 rss_limit: int = RSS_LIMIT_BYTES, sample: float = SAMPLE_SEC) -> ProcResult:
     """Run ``cmd`` in its own session; kill the whole tree past ``rss_limit`` or ``timeout``.
@@ -244,10 +262,21 @@ def run_watched(cmd: list[str], env: dict, cwd: Path, stdout, stderr, timeout: f
     (leftover shells and servers), a limit, Ctrl-C or any exception.
     """
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
-                            start_new_session=True)
+    # A Ctrl-C or SIGTERM that lands while Popen runs (the agent already
+    # started) would raise before the try below, and its finally would never
+    # kill the tree. Hold it until we're inside the try.
+    held, saved = _hold_interrupts()
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    except BaseException:
+        _release_interrupts(saved)
+        raise
     peak, killed, code, seen = 0, "", None, {}
     try:
+        _release_interrupts(saved)
+        if held:
+            raise KeyboardInterrupt
         while True:
             try:
                 code = proc.wait(timeout=sample)
