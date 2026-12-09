@@ -1111,13 +1111,14 @@ def _export_payload(bag: Path, result: Path, format: Optional[str], preset: Opti
     what this run wrote: files new or changed since ``before``
     (:func:`_files_under` of the output folder before the export)."""
     from resurrector.agent import budget
+    from resurrector.agent.tools import EXPORT_FILE_CAP
     from resurrector.core.export import resolve_preset
 
     format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
     base = result.resolve() if result.is_dir() else result.resolve().parent
     found = [(str(Path(p).relative_to(base)), size)
              for p, (size, mtime) in sorted(_files_under(result).items()) if before.get(p) != (size, mtime)]
-    files, meta = budget.cap_list([{"file": f, "bytes": n} for f, n in found], 50,
+    files, meta = budget.cap_list([{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
                                   hint="The folder holds the rest.")
     return {
         "bag": str(bag.resolve()), "format": format, "preset": preset,

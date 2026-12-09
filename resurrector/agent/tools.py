@@ -1585,7 +1585,7 @@ def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
 
         try:
             c = load_contract(_resolve(contract))
-        except ContractError as e:
+        except (ContractError, RuntimeError) as e:  # RuntimeError: a .yaml contract without pyyaml
             raise ToolError("invalid_arguments", str(e),
                             hint="Fix the contract file; `resurrector contract init` writes a valid one.") from None
         checks = []

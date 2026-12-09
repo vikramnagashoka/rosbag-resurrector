@@ -224,8 +224,8 @@ class TestBadContracts:
         ('{"topics": {"/imu/data": {"type": 5}}}', "type must be a message type string"),
         ('{"topics": ["/imu/data"]}', "topics: expected a mapping of topic names, got a list"),
         ('{"version": 2, "topics": {"/imu/data": {}}}', "version 2 isn't one this resurrector reads"),
-        # The reason's wording differs by Python version; the place doesn't.
-        ('{"topics": {"/imu/data": {}},}', "at line 1 column 29"),
+        # The reason's wording and column differ by Python version.
+        ('{"topics": {"/imu/data": {}},}', "not valid JSON: "),
         ('{"version": 1, "topics": {}, "tf_frames": []}', "requires no topics and no TF frames"),
         ('', "not valid JSON"),
     ])
@@ -238,6 +238,8 @@ class TestBadContracts:
             load_contract(p)
         assert expect in str(exc.value) and str(exc.value).startswith(str(p))
         assert "\n" not in str(exc.value)
+        if text.endswith(",}"):
+            assert "at line 1 column " in str(exc.value)
 
     def test_cli_exit_2_one_line_on_stderr(self, tmp_dir):
         bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
