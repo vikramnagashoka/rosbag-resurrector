@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -59,7 +60,8 @@ register_decoder("acme_msgs/msg/Unused", lambda data: {"y": 0.0})
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items()
            if k not in ("RESURRECTOR_ALLOWED_ROOTS", "RESURRECTOR_TOOL_TIMEOUT", "RESURRECTOR_AGENT_LOG",
-                        "RESURRECTOR_AGENT_MAX_BYTES", "RESURRECTOR_OUT", "RESURRECTOR_DECODERS")}
+                        "RESURRECTOR_AGENT_MAX_BYTES", "RESURRECTOR_OUT", "RESURRECTOR_DECODERS",
+                        "RESURRECTOR_ELICIT")}
     env["RESURRECTOR_HOME"] = str(tmp_path / "home")
     env["COLUMNS"] = "1000"  # the SDK logs through Rich, which wraps at 80 columns off a terminal
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO), os.environ.get("PYTHONPATH", "")) if p)
@@ -285,3 +287,74 @@ def test_server_run_from_python_keeps_stdout_clean(tmp_path, bags):
     lines = proc.stdout.splitlines()
     assert lines and all(json.loads(x)["jsonrpc"] == "2.0" for x in lines), proc.stdout[:500]
     assert "noise: env decoder at import" in proc.stderr and "noise: env decoder fd 1" in proc.stderr
+
+
+# ---------------------------------------------------------------- --http
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def test_http_checks_host_and_origin_and_asks_the_question(tmp_path, bags):
+    """`resurrector mcp --http` for hosts that can't spawn a process. Safety: 127.0.0.1 only,
+    with the SDK's Host and Origin checks, because any web page can reach localhost. Would
+    catch (DA-PR3-10): run() no longer passing its own TransportSecuritySettings (the SDK's
+    default for 127.0.0.1 accepts any localhost port, so any local web app), or the question not
+    working over streamable HTTP in either protocol era."""
+    import httpx
+
+    port = _free_port()
+    with open(tmp_path / "server.stderr", "w") as errlog:
+        proc = subprocess.Popen([sys.executable, *_argv(tmp_path, "--http", "--port", str(port))],
+                                env=_env(tmp_path), cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=errlog)
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                assert proc.poll() is None, (tmp_path / "server.stderr").read_text()
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                    break
+                except OSError:
+                    assert time.monotonic() < deadline, "server never listened"
+                    await anyio.sleep(0.1)
+            url = f"http://127.0.0.1:{port}/mcp"
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "test", "version": "0"}}}
+            base = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+            status = {}
+            async with httpx.AsyncClient() as http:
+                for label, extra in (("good", {}), ("good origin", {"Origin": f"http://127.0.0.1:{port}"}),
+                                     ("evil host", {"Host": "evil.example"}),
+                                     ("host without port", {"Host": "127.0.0.1"}),
+                                     ("evil origin", {"Origin": "http://evil.example"}),
+                                     ("null origin", {"Origin": "null"}),
+                                     # The SDK's own default allows any port on localhost; ours
+                                     # pins this server's, so another local web app can't call it.
+                                     ("other local app", {"Origin": "http://localhost:3000"}),
+                                     ("other local port", {"Host": f"127.0.0.1:{port + 1}"})):
+                    status[label] = (await http.post(url, json=init, headers={**base, **extra})).status_code
+            assert status == {"good": 200, "good origin": 200, "evil host": 421, "host without port": 421,
+                              "evil origin": 403, "null origin": 403, "other local app": 403,
+                              "other local port": 421}, status
+            for mode in ("legacy", "auto"):
+                asked = []
+
+                async def answer(ctx, params):
+                    asked.append(params.message)
+                    return ElicitResult(action="accept", content={"choice": "health_only"})
+
+                async with Client(url, mode=mode, elicitation_callback=answer) as c:
+                    r = await c.call_tool("topic_stats", {"bag": str(bags["und"]), "topic": "/gizmo"})
+                e = r.structured_content["error"]
+                assert r.is_error and e["code"] == "undecodable_topics" and e["user_choice"] == "health_only", (mode, e)
+                assert len(asked) == 1 and "/gizmo" in asked[0], mode
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
