@@ -81,6 +81,25 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return p
 
 
+def freeze(python: Path) -> str:
+    """``uv pip freeze`` of a venv (uv venvs have no pip), the local Resurrector path hidden.
+
+    The tree under test installs as ``rosbag-resurrector @ file:///<checkout>``;
+    run.json's git commit says which tree, and results must not carry home paths.
+    """
+    uv = shutil.which("uv")
+    if not uv:
+        return ""
+    p = subprocess.run([uv, "pip", "freeze", "--python", str(python)], capture_output=True, text=True)
+    return "".join(("rosbag-resurrector @ <--src, see run.json git>" if line.startswith("rosbag-resurrector @")
+                    else line) + "\n" for line in p.stdout.splitlines() if line)
+
+
+def freeze_both(envs: "Envs") -> str:
+    return (f"# arms 2 and 3: {envs.resurrector.name}\n{freeze(envs.resurrector / 'bin' / 'python')}"
+            f"# arm 1: {envs.shell.name}\n{freeze(envs.shell / 'bin' / 'python')}")
+
+
 def build_envs(src: Path, python: str = PYTHON_VERSION, log=print) -> Envs:
     """Create (or refresh) the two venvs with uv.
 
@@ -105,9 +124,9 @@ def build_envs(src: Path, python: str = PYTHON_VERSION, log=print) -> Envs:
     _run([uv, "pip", "install", "-q", "--python", str(res / "bin" / "python"), "-r", str(req)], env=clean)
     _run([uv, "pip", "install", "-q", "--python", str(res / "bin" / "python"), "--reinstall-package",
           "rosbag-resurrector", f"{src}[lerobot]"], env=clean)
-    freeze = _run([uv, "pip", "freeze", "--python", str(res / "bin" / "python")], env=clean).stdout
+    frozen = _run([uv, "pip", "freeze", "--python", str(res / "bin" / "python")], env=clean).stdout
     constraints = root / "constraints.txt"
-    constraints.write_text("".join(line + "\n" for line in freeze.splitlines()
+    constraints.write_text("".join(line + "\n" for line in frozen.splitlines()
                                    if line and not line.lower().startswith(("rosbag-resurrector", "-e "))))
     if not (shell / "bin" / "python").exists():
         log(f"creating {shell}")
@@ -115,7 +134,8 @@ def build_envs(src: Path, python: str = PYTHON_VERSION, log=print) -> Envs:
     _run([uv, "pip", "install", "-q", "--python", str(shell / "bin" / "python"), "-r", str(req),
           "-c", str(constraints)], env=clean)
     version = _run([str(res / "bin" / "resurrector"), "--version"], env=clean).stdout.strip()
-    envs = Envs(shell, res, freeze, version)
+    envs = Envs(shell, res, "", version)
+    envs.freeze = freeze_both(envs)
     problems = check_envs(envs)
     if problems:
         raise RuntimeError("arm venvs are wrong:\n" + "\n".join(problems))
@@ -129,11 +149,11 @@ def existing_envs() -> Envs | None:
     clean = {"PATH": SYSTEM_PATH, "HOME": str(Path.home())}
     try:
         version = _run([str(res / "bin" / "resurrector"), "--version"], env=clean).stdout.strip()
-        freeze = _run([str(res / "bin" / "python"), "-m", "pip", "freeze"], env=clean).stdout \
-            if (res / "bin" / "pip").exists() else ""
     except RuntimeError:
         return None
-    return Envs(shell, res, freeze, version)
+    envs = Envs(shell, res, "", version)
+    envs.freeze = freeze_both(envs)
+    return envs
 
 
 def check_envs(envs: Envs) -> list[str]:
