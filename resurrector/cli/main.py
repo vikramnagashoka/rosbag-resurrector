@@ -428,8 +428,6 @@ def _info_payload(path: Path) -> tuple[dict, dict]:
     Returns the payload and the health_check result it used (quicklook
     adds its issues).
     """
-    from resurrector.agent import budget
-
     ctx = _tool_context()
     health = _tool_result("health_check", {"bag": str(path)}, ctx)
     summary = _tool_result("bag_summary", {"bag": str(path)}, ctx)
@@ -437,7 +435,45 @@ def _info_payload(path: Path) -> tuple[dict, dict]:
     summary.pop("health_hint", None)  # "run health_check": it just ran
     scores = health["topic_scores"]
     summary["topics"] = [{**t, "health_score": scores.get(t["topic"])} for t in summary["topics"]]
-    return budget.finalize(summary, printed=True), health
+    return _fit_printed(summary), health
+
+
+def _fit_printed(payload: dict, earlier: dict | None = None) -> dict:
+    """``payload`` held to the agent output budget as ``--json -`` prints it
+    (indent 2, then a newline), the budget record included.
+
+    ``budget.finalize`` measures compact JSON, about 25% smaller than the
+    printed text, so its target shrinks until the printed text fits. The
+    record then names the real budget, keeps the trims made earlier (the
+    payload's own record, and ``earlier``: another tool result merged in),
+    and gives each cut list its real total (``<key>_total``) where the
+    payload has one.
+    """
+    import copy
+
+    from resurrector.agent import budget
+
+    limit = budget.max_bytes()
+    before = {**(earlier or {}), **((payload.get("budget") or {}).get("trimmed") or {})}
+    target = limit
+    while True:
+        out = budget.finalize(copy.deepcopy(payload), budget=target)
+        trimmed = {k: dict(v) for k, v in before.items() if k in out}
+        for key, info in ((out.get("budget") or {}).get("trimmed") or {}).items():
+            trimmed[key] = {"total": max(info["total"], trimmed.get(key, {}).get("total", 0)), "kept": info["kept"]}
+        for key, info in trimmed.items():
+            total = out.get(f"{key}_total")
+            if isinstance(total, int) and total > info["total"]:
+                info["total"] = total
+        if trimmed:
+            out["truncated"] = True
+            out["budget"] = {"max_bytes": limit, "trimmed": trimmed,
+                             "hint": (out.get("budget") or payload.get("budget") or {}).get("hint")
+                             or "Output was trimmed to fit the agent budget."}
+        size = len(json.dumps(out, indent=2).encode()) + 1
+        if size <= limit or target <= 1024:
+            return out
+        target = max(1024, target * limit // size - 64)
 
 
 @app.command()
@@ -1832,7 +1868,6 @@ def _quicklook_payload(path: Path) -> dict:
     """``quicklook --json``: :func:`_info_payload` plus what the quicklook
     screen adds, each topic's group, the issues and three recommendations,
     held to the agent output budget like a tool result."""
-    from resurrector.agent import budget
     from resurrector.core.topic_groups import classify_topics
 
     payload, health = _info_payload(path)
@@ -1851,14 +1886,9 @@ def _quicklook_payload(path: Path) -> dict:
             f"topic's issues; `{command_line('health', str(path), '--json', 'health.json')}` writes all "
             "of them to a file.")
     payload["recommendations"] = health["recommendations"][:3]
-    # health_check's own trims (issues, recommendations) go in the record
-    # too, or the merged result would say only the topics were cut.
-    trims = {k: v for k, v in ((health.get("budget") or {}).get("trimmed") or {}).items() if k in payload}
-    if trims:
-        record = payload.setdefault("budget", {"max_bytes": budget.max_bytes(), "hint": health["budget"]["hint"]})
-        record["trimmed"] = {**trims, **(record.get("trimmed") or {})}
-        payload["truncated"] = True
-    return budget.finalize(payload, printed=True)
+    # health_check's own trims (issues, recommendations) stay in the record,
+    # or the merged result would say only the topics were cut.
+    return _fit_printed(payload, earlier=(health.get("budget") or {}).get("trimmed"))
 
 
 @app.command()

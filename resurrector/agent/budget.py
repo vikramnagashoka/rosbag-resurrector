@@ -85,14 +85,8 @@ def clip_strings(obj: Any, key: str | None = None) -> Any:
     return obj
 
 
-def _size(obj: Any, printed: bool = False) -> int:
-    if printed:  # as the CLI's `--json -` prints it: indent 2, then a newline
-        return len(json.dumps(obj, indent=2, default=str).encode()) + 1
+def _size(obj: Any) -> int:
     return len(json.dumps(obj, separators=(",", ":"), default=str).encode())
-
-
-_TRIM_HINT = ("Output was trimmed to fit the agent budget. Narrow the time window or the "
-              "field list, or use export to get everything in a file.")
 
 
 def _candidates(result: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -108,27 +102,14 @@ def _candidates(result: dict[str, Any]) -> list[tuple[str, Any]]:
     return out
 
 
-def finalize(result: dict[str, Any], budget: int | None = None, printed: bool = False) -> dict[str, Any]:
-    """Make ``result`` fit the byte budget; record any trim in ``result["budget"]``.
-
-    The budget covers the record itself. Each trimmed list's ``total`` is
-    the real one: the result's ``<key>_total`` when a tool capped the list
-    first, or the first trim's total when a result is finalized again
-    (a CLI command that merges two tool results). ``printed`` measures the
-    JSON as ``--json -`` prints it (indent 2) instead of compact.
-    """
+def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
+    """Make ``result`` fit the byte budget; record any trim in ``result["budget"]``."""
     budget = budget or max_bytes()
     result = clip_strings(result)
-    if _size(result, printed) <= budget:
+    if _size(result) <= budget:
         return result
-    prior = result.get("budget") if isinstance(result.get("budget"), dict) else {}
-    trimmed: dict[str, dict[str, int]] = {k: dict(v) for k, v in (prior.get("trimmed") or {}).items()}
-
-    def over() -> bool:
-        record = {"max_bytes": budget, "trimmed": trimmed, "hint": _TRIM_HINT}
-        return _size({**result, "truncated": True, "budget": record}, printed) > budget
-
-    while over():
+    trimmed: dict[str, dict[str, int]] = {}
+    while _size(result) > budget:
         cands = _candidates(result)
         if not cands:
             break
@@ -140,8 +121,7 @@ def finalize(result: dict[str, Any], budget: int | None = None, printed: bool = 
         key, value = max(cands, key=length)
         n = length((key, value))
         keep = n // 2
-        total = result.get(f"{key}_total")
-        info = trimmed.setdefault(key, {"total": total if isinstance(total, int) and total >= n else n})
+        info = trimmed.setdefault(key, {"total": n})
         info["kept"] = keep
         if isinstance(value, list):
             result[key] = value[:keep]
@@ -151,6 +131,7 @@ def finalize(result: dict[str, Any], budget: int | None = None, printed: bool = 
     result["budget"] = {
         "max_bytes": budget,
         "trimmed": trimmed,
-        "hint": _TRIM_HINT,
+        "hint": "Output was trimmed to fit the agent budget. Narrow the time window or the "
+                "field list, or use export to get everything in a file.",
     }
     return result
