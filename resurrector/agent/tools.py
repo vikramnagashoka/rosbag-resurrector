@@ -74,6 +74,11 @@ TOOL_TIMEOUT_ENV = "RESURRECTOR_TOOL_TIMEOUT"
 AGENT_LOG_ENV = "RESURRECTOR_AGENT_LOG"
 DECODERS_FILE = "decoders.json"
 CALL_LOG_FILE = "agent_calls.jsonl"
+# A human command's --json (`resurrector info run.mcap --json -`) builds the
+# tool's dict for a path the user typed. It reads what the command reads
+# without --json: no allowed-roots check, and no decoders.json (that file
+# records load_definitions calls, which only the agent surfaces honour).
+COMMAND_SURFACE = "command"
 
 # Rates behind the timeout_risk estimate, in messages per second. Measured
 # Nov 29 (Apple Silicon laptop, warm cache) on a 17 GB construction bag,
@@ -240,6 +245,7 @@ class AgentContext:
     home: Path
     cache: AgentCache
     tool_timeout_sec: float | None = None
+    # "mcp" (resurrector mcp), "cli" (resurrector tool) or COMMAND_SURFACE.
     surface: str = "cli"
     progress: Callable[[float | None, float | None, str | None], None] | None = None
     cancel: threading.Event | None = None
@@ -330,6 +336,8 @@ def refresh_decoders(ctx: AgentContext) -> None:
     """
     from resurrector.ingest.custom_decoders import load_decoders, loaded_paths
 
+    if ctx.surface == COMMAND_SURFACE:
+        return
     f = _decoders_file(ctx)
     try:
         mtime = f.stat().st_mtime_ns
@@ -509,7 +517,11 @@ class _AgentBagFrame(BagFrame):
 
 
 def _resolve(path: str) -> Path:
-    return validate_path(os.path.expanduser(path))
+    p = os.path.expanduser(path)
+    ctx = _current.get(None)
+    if ctx is not None and ctx.surface == COMMAND_SURFACE:
+        return Path(p).resolve()
+    return validate_path(p)
 
 
 def _open_bag(bag: str) -> BagFrame:
