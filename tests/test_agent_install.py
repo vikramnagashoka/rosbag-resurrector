@@ -824,8 +824,14 @@ class TestManifests:
 
 def test_cli_hints_name_agent_install():
     """tools.py names `agent install --allow` / `--tool-timeout` only once the command exists."""
+    import typer.main
+
+    from resurrector.cli.main import app
+
     assert tools.agent_install_available()
-    r = run_cli("agent", "install", "--help")
-    for flag in ("--allow", "--tool-timeout", "--for", "--user", "--command", "--decoders", "--bags",
-                 "--agents-md", "--print", "--force"):
-        assert flag in r.output
+    # The options themselves, not --help text: Rich colours it on CI (GITHUB_ACTIONS), splitting flags with escapes.
+    group = typer.main.get_command(app)
+    install_cmd = group.commands["agent"].commands["install"]
+    opts = {o for p in install_cmd.params for o in getattr(p, "opts", [])}
+    assert {"--allow", "--tool-timeout", "--for", "--user", "--command", "--decoders", "--bags",
+            "--agents-md", "--print", "--force"} <= opts
