@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import shlex
 import sys
@@ -13,6 +12,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
 
+from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.core.export import TENSORFLOW_WHERE
 
@@ -188,76 +188,8 @@ def _open_datasets(db: Path | None = None):
     return _open_db(DatasetManager, db)
 
 
-# --json on the read commands. One writer for all of them (_emit_json), one
-# option (_json_option). "--json PATH" writes the file and prints a "saved to"
-# line, as qc, diff, benchmark and contract check did before. "--json -"
-# prints the JSON alone on stdout: the option's callback sends everything
-# else the command prints (tables, notes, prompts) to stderr for the rest of
-# the command, before any of it is printed, so an agent can parse stdout.
-# The JSON is the same bytes either way (indent 2, as the files always were).
-
-_JSON_STDOUT: list = []  # the real stdout, while a `--json -` command runs
-
-
-def _is_stdout(dest: Optional[Path]) -> bool:
-    return dest is not None and str(dest) == "-"
-
-
-@contextlib.contextmanager
-def _stdout_to_stderr():
-    _JSON_STDOUT.append(sys.stdout)
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            yield
-    finally:
-        _JSON_STDOUT.pop()
-
-
-def _json_to_stdout(ctx: typer.Context) -> None:
-    """Send everything the running command prints to stderr until it ends.
-
-    Rich consoles made with no file look up ``sys.stdout`` on every print,
-    so they follow the redirect; :func:`_emit_json` writes to the stdout
-    saved here. The command's context closes the resource when it ends,
-    whether it returns or raises. Always the ``ctx`` Typer passes in, never
-    ``click.get_current_context()``: Typer 0.29 runs its own copy of Click,
-    and a plain install has no ``click`` package at all.
-    """
-    ctx.with_resource(_stdout_to_stderr())
-
-
-def _json_dest(ctx: typer.Context, value: Optional[Path]) -> Optional[Path]:
-    """``--json`` callback: with ``-``, route the command's other output to stderr."""
-    if _is_stdout(value):
-        _json_to_stdout(ctx)
-    return value
-
-
-def _json_option(help: str):
-    """The ``--json`` option every read command shares (see :func:`_emit_json`)."""
-    return typer.Option(
-        "--json", callback=_json_dest,
-        help=f"{help} Pass - to print the JSON on stdout, with everything else on stderr. "
-             "e.g. --json -",
-    )
-
-
-def _emit_json(payload, dest: Path, saved: str) -> None:
-    """Write ``payload`` as JSON to ``dest``: stdout for ``-``, else a file
-    followed by "<saved> saved to <dest>" on stdout. A file that can't be
-    written is a one-line error and exit 1."""
-    text = json.dumps(payload, indent=2, default=str)
-    if _is_stdout(dest):
-        out = _JSON_STDOUT[-1] if _JSON_STDOUT else sys.stdout
-        out.write(text + "\n")
-        out.flush()
-        return
-    try:
-        dest.write_text(text)
-    except OSError as e:
-        err_console.print(f"[red]Can't write {rich_escape(str(dest))}: {rich_escape(_os_reason(e))}[/red]")
-        raise typer.Exit(1)
-    console.print(f"[green]{saved} saved to {rich_escape(str(dest))}[/green]")
+# --json on the read commands: one option (json_option), one writer
+# (emit_json), in resurrector.cli.jsonout so other CLI modules share them.
 
 
 def _tool_context():
@@ -457,7 +389,7 @@ def info(
         help="Path to a bag file (.mcap, .bag, or .db3). "
              "e.g. resurrector info experiment.mcap",
     )],
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the summary as JSON instead of the table: the bag_summary agent "
         "tool's result, with health scores. e.g. --json info.json",
     )] = None,
@@ -481,7 +413,7 @@ def info(
 
     bf = _open_bag(path)
     if json_output is not None:
-        _emit_json(_info_payload(path)[0], json_output, "Bag info")
+        emit_json(_info_payload(path)[0], json_output, "Bag info")
         return
     health = bf.health_report()
     print_bag_info(bf.metadata, health, bf.path.stat().st_size)
@@ -522,7 +454,7 @@ def health(
         help="Write the report to this path instead of stdout. Only used "
              "with --format json. e.g. -o report.json",
     )] = None,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the report as JSON to this path: the same report as "
         "--format json --output PATH.",
     )] = None,
@@ -554,8 +486,8 @@ def health(
         format = "json"
     elif format == "json":
         json_output = output or Path("-")
-        if _is_stdout(json_output):
-            _json_to_stdout(ctx)
+        if is_stdout(json_output):
+            route_stdout_to_stderr(ctx)
 
     unreadable = 0
     if path.is_dir():
@@ -602,7 +534,7 @@ def health(
             }
         # Not console.print: Rich wraps long lines (a long bag path key
         # broke the JSON when piped) and reads [brackets] as markup.
-        _emit_json(json_data, json_output, "Report")
+        emit_json(json_data, json_output, "Report")
     if unreadable:
         raise typer.Exit(1)
 
@@ -614,7 +546,7 @@ def qc(
              "recursively for .mcap. e.g. resurrector qc bag_a.mcap bag_b.mcap "
              "or resurrector qc /data/bags",
     )],
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the QC report as JSON to this path (machine-readable, "
         "stable schema). Suitable for CI gating. e.g. --json qc.json.",
     )] = None,
@@ -658,7 +590,7 @@ def qc(
     report = run_qc(paths, detect_anomalies=anomalies)
 
     if json_output:
-        _emit_json(report.to_dict(), json_output, "QC report")
+        emit_json(report.to_dict(), json_output, "QC report")
     else:
         # Render to console
         console.print(
@@ -776,7 +708,7 @@ def list_bags(
         help="Path to a non-default index database. Defaults to "
              "~/.resurrector/index.db. e.g. --db /data/myindex.db",
     )] = None,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the list as JSON: per bag its path, duration, start, size, "
         "counts, health score and tags. e.g. --json bags.json",
     )] = None,
@@ -810,7 +742,7 @@ def list_bags(
     )
     index.close()
     if json_output is not None:
-        _emit_json(_list_payload(bags), json_output, "Bag list")
+        emit_json(_list_payload(bags), json_output, "Bag list")
         return
     print_bag_list(bags)
 
@@ -931,7 +863,7 @@ def export(
     skip_undecodable: Annotated[bool, typer.Option("--skip-undecodable",
         help=SKIP_HELP,
     )] = False,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write a summary of the finished export as JSON: the folder, the files "
         "written (first 50) and their sizes, the topics left out. With "
         "--list-presets, the presets. e.g. --json export.json",
@@ -971,7 +903,7 @@ def export(
     if list_presets_flag and json_output is not None:
         from dataclasses import asdict
 
-        _emit_json({"presets": [asdict(p) for p in PRESETS.values()]}, json_output, "Presets")
+        emit_json({"presets": [asdict(p) for p in PRESETS.values()]}, json_output, "Presets")
         raise typer.Exit()
     if list_presets_flag:
         from rich.table import Table
@@ -1088,7 +1020,7 @@ def export(
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        _emit_json(_export_payload(path, Path(result_path), format, preset, split_dict, left_out),
+        emit_json(_export_payload(path, Path(result_path), format, preset, split_dict, left_out),
                    json_output, "Export summary")
         return
     console.print(f"[green]Exported to {result_path}[/green]")
@@ -1244,7 +1176,7 @@ def benchmark(
         help="Write the current metric values to the --baseline path and exit "
              "(captures a new baseline). e.g. --update-baseline",
     )] = False,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the benchmark report as JSON. e.g. --json bench.json.",
     )] = None,
     fail_on_regression: Annotated[bool, typer.Option("--fail-on-regression",
@@ -1295,7 +1227,7 @@ def benchmark(
         baseline.write_text(json.dumps(values, indent=2))
         console.print(f"[green]Baseline ({len(values)} metrics) written to {baseline}[/green]")
         if json_output:  # no report to write: the values just captured
-            _emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
+            emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
         return
 
     baseline_values = None
@@ -1317,7 +1249,7 @@ def benchmark(
             undecodable.ask(e.topics, can_skip=False)
 
     if json_output:
-        _emit_json(report.to_dict(), json_output, "Benchmark report")
+        emit_json(report.to_dict(), json_output, "Benchmark report")
     else:
         table = Table(title=f"Benchmark: {bag.name}")
         table.add_column("Metric")
@@ -1351,7 +1283,7 @@ def diff(
     bag2: Annotated[Path, typer.Argument(
         help="Second bag (the comparison / 'after'). e.g. experiment.mcap",
     )],
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the structured diff as JSON to this path (stable schema, "
         "CI-friendly): topics added/removed, type/schema/rate/count "
         "changes, duration + message deltas. e.g. --json diff.json.",
@@ -1391,7 +1323,7 @@ def diff(
     if json_output is not None or fail_on_change:
         result = diff_bags(bag1, bag2)
         if json_output is not None:
-            _emit_json(result.to_dict(), json_output, "Diff")
+            emit_json(result.to_dict(), json_output, "Diff")
         else:
             from resurrector.cli.formatters import print_diff
             from resurrector.ingest.parser import parse_bag
@@ -1428,7 +1360,7 @@ def report(
     use_llm: Annotated[bool, typer.Option("--llm",
         help="Use the AI copilot for the narrative (needs [copilot] + "
              "ANTHROPIC_API_KEY). Falls back to rule-based otherwise.")] = False,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Also write the report's findings as JSON: the window, the probable "
         "cause and why, per-topic activity, health issues, the baseline diff "
         "and the report's path. e.g. --json incident.json",
@@ -1489,7 +1421,7 @@ def report(
     )
     if json_output is not None:
         sections = {k: v for k, v in result.sections.items() if k not in ("bag_path", "thumbnail")}
-        _emit_json({
+        emit_json({
             "bag": str(Path(bag).resolve()), "path": str(Path(out_path).resolve()), "format": result.format,
             **sections,
             # The image itself is in the report file; here, whether there is one.
@@ -1548,7 +1480,7 @@ def contract_check(
     bag: Annotated[Path, typer.Argument(help="Bag to validate. e.g. candidate.mcap")],
     contract_path: Annotated[Path, typer.Option("--contract", "-c",
         help="Contract file (.yaml / .json). e.g. -c contract.yaml")] = Path("contract.yaml"),
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the result as JSON. e.g. --json result.json.")] = None,
     fail_on_violation: Annotated[bool, typer.Option("--fail-on-violation",
         help="Exit non-zero if any violation is found. The CI gate.")] = False,
@@ -1572,7 +1504,7 @@ def contract_check(
     result = check_contract(bag, contract)
 
     if json_output is not None:
-        _emit_json(result.to_dict(), json_output, "Result")
+        emit_json(result.to_dict(), json_output, "Result")
     elif result.passed:
         console.print(f"[green]PASS[/green] {bag.name} satisfies {contract_path.name}")
     else:
@@ -1671,7 +1603,7 @@ def quicklook(
         help="Path to a bag file (.mcap, .bag, or .db3). "
              "e.g. resurrector quicklook experiment.mcap",
     )],
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the overview as JSON: info's JSON plus each topic's group, the "
         "health issues (most severe first) and the top recommendations. "
         "e.g. --json quicklook.json",
@@ -1698,7 +1630,7 @@ def quicklook(
 
     bf = _open_bag(path)
     if json_output is not None:
-        _emit_json(_quicklook_payload(path), json_output, "Quicklook")
+        emit_json(_quicklook_payload(path), json_output, "Quicklook")
         return
     meta = bf.metadata
     health = bf.health_report()
@@ -2151,12 +2083,29 @@ def dataset_export(
     console.print(f"[green]Exported to {result}[/green]")
 
 
+def _utc(value):
+    """A DuckDB ``TIMESTAMP DEFAULT current_timestamp`` as ISO 8601 UTC.
+
+    DuckDB stores that default as naive local time, so ``astimezone``
+    (which reads a naive time as local) gives the right instant."""
+    from datetime import datetime, timezone
+
+    return value.astimezone(timezone.utc).isoformat() if isinstance(value, datetime) else value
+
+
+def _dataset_json(d: dict) -> dict:
+    """``dataset list --json`` entry: the times in UTC, like ``list --json``'s ``start_utc``."""
+    out = {k: _utc(v) for k, v in d.items() if k != "versions"}
+    out["versions"] = [{k: _utc(v) for k, v in ver.items()} for ver in d.get("versions", [])]
+    return out
+
+
 @dataset_app.command("list")
 def dataset_list(
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
-    json_output: Annotated[Optional[Path], _json_option(
+    json_output: Annotated[Optional[Path], json_option(
         "Write the datasets as JSON, each with its versions. "
         "e.g. --json datasets.json",
     )] = None,
@@ -2174,7 +2123,8 @@ def dataset_list(
     datasets = mgr.list_datasets()
     if json_output is not None:
         mgr.close()
-        _emit_json({"datasets": datasets, "count": len(datasets)}, json_output, "Dataset list")
+        emit_json({"datasets": [_dataset_json(d) for d in datasets], "count": len(datasets)},
+                  json_output, "Dataset list")
         return
     if not datasets:
         console.print("[dim]No datasets found.[/dim]")
