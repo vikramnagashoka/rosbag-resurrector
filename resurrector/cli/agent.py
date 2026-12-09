@@ -9,7 +9,6 @@ table) stops it before anything is written.
 from __future__ import annotations
 
 import contextlib
-import json
 import sys
 from pathlib import Path
 from typing import Annotated, Optional
@@ -17,6 +16,8 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 from rich.markup import escape
+
+from resurrector.cli.jsonout import emit_json, json_option
 
 agent_app = typer.Typer(
     help="Add Resurrector's MCP server and skills to Claude Code, Codex, Cursor or VS Code Copilot.",
@@ -27,16 +28,6 @@ out = Console(soft_wrap=True, highlight=False)
 err = Console(stderr=True, soft_wrap=True, highlight=False)
 
 FOR_HELP = "Hosts: claude, codex, cursor, vscode (comma-separated or repeated). Default: the hosts this folder shows signs of."
-
-
-def _json_dest(ctx: typer.Context, value: Optional[str]) -> Optional[str]:
-    """``--json`` callback, the convention every ``--json`` option follows: with ``-`` the JSON is
-    the only thing on stdout, so anything else the command prints goes to stderr."""
-    if value == "-":
-        saved = sys.stdout
-        ctx.meta["resurrector_json_stdout"] = saved
-        ctx.with_resource(contextlib.redirect_stdout(sys.stderr))
-    return value
 
 
 def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str]:
@@ -100,7 +91,7 @@ def install_cmd(
     again updates everything and keeps earlier `--allow` folders,
     `--tool-timeout` and `--decoders`.
     """
-    from resurrector.agent.install import InstallError, InstallOptions, detect_hosts, plan_install
+    from resurrector.agent.install import InstallOptions, detect_hosts, install_lock
 
     ws = Path.cwd()
     scope = "user" if user else "project"
@@ -108,6 +99,17 @@ def install_cmd(
     opts = InstallOptions(workspace=ws, hosts=hosts, user=user, command=command, allow=list(allow or []),
                           decoders=list(decoders or []), tool_timeout=tool_timeout, bags=list(bags or []),
                           agents_md=agents_md, force=force)
+    with contextlib.nullcontext() if print_only else install_lock(_waiting):  # --print writes nothing
+        _install(opts, print_only)
+
+
+def _waiting() -> None:
+    err.print("Waiting for another `resurrector agent install` or `uninstall` to finish...")
+
+
+def _install(opts, print_only: bool) -> None:
+    from resurrector.agent.install import InstallError, plan_install
+
     try:
         plan = plan_install(opts)
     except InstallError as e:
@@ -153,15 +155,22 @@ def uninstall_cmd(
 
     A `resurrector` server entry written by hand stays where it is.
     """
-    from resurrector.agent.install import InstallError, UninstallOptions, parse_hosts, plan_uninstall, present_hosts
+    from resurrector.agent.install import InstallError, install_lock, parse_hosts
 
     ws = Path.cwd()
-    scope = "user" if user else "project"
     try:
-        hosts = parse_hosts(for_) or present_hosts(ws, scope)
+        hosts = parse_hosts(for_)
     except InstallError as e:
         err.print(escape(str(e)))
         raise typer.Exit(1)
+    with contextlib.nullcontext() if print_only else install_lock(_waiting):
+        _uninstall(ws, hosts, user, force, print_only)
+
+
+def _uninstall(ws: Path, hosts: list[str], user: bool, force: bool, print_only: bool) -> None:
+    from resurrector.agent.install import InstallError, UninstallOptions, plan_uninstall, present_hosts
+
+    hosts = hosts or present_hosts(ws, "user" if user else "project")
     plan = plan_uninstall(UninstallOptions(workspace=ws, hosts=hosts, user=user, force=force))
     if plan.refusals:
         for r in plan.refusals:
@@ -183,8 +192,7 @@ def uninstall_cmd(
 
 @agent_app.command("status")
 def status_cmd(
-    ctx: typer.Context,
-    json_out: Annotated[Optional[str], typer.Option("--json", callback=_json_dest, help="Write the report as JSON to this path. Pass - to print the JSON on stdout, with everything else on stderr.")] = None,
+    json_out: Annotated[Optional[Path], json_option("Write the report as JSON to this path.")] = None,
 ):
     """Show what's installed here and for your user, and what's out of date.
 
@@ -198,13 +206,7 @@ def status_cmd(
 
     report = status(Path.cwd())
     if json_out:
-        text = json.dumps(report, indent=2) + "\n"
-        if json_out == "-":
-            stdout = ctx.meta.get("resurrector_json_stdout", sys.stdout)
-            stdout.write(text)
-            stdout.flush()
-        else:
-            Path(json_out).write_text(text, encoding="utf-8")
+        emit_json(report, json_out, "Status")
         raise typer.Exit(1 if report["problems"] else 0)
     out.print(f"Resurrector {report['version']}: {escape(report['command'] or 'no installed command')}")
     for scope, hosts in report["scopes"].items():
@@ -225,7 +227,7 @@ def status_cmd(
     if report["timeout_overruns"]:
         out.print("\nCalls past the tool timeout (last 7 days):")
         for r in report["timeout_overruns"]:
-            what = "ran past the timeout" if r["over_timeout"] else "cancelled by the host"
+            what = "ran past the timeout" if r["over_timeout"] else "cancelled by the host near the timeout"
             out.print(escape(f"  {r['ts']} {r['tool']}: {r['seconds']} s, timeout {r['timeout_sec']} s, {what}. "
                              f"Fix: {r['fix']}"))
     if report["problems"]:
