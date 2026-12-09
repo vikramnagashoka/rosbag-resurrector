@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.vikramnagashoka/rosbag-resurrector",
+  "title": "RosBag Resurrector",
+  "description": "ROS 2 bag (MCAP) tools: health checks, events, time-aligned tables, frames, ML export.",
+  "repository": {
+    "url": "https://github.com/vikramnagashoka/rosbag-resurrector",
+    "source": "github",
+    "id": "1182277421"
+  },
+  "websiteUrl": "https://github.com/vikramnagashoka/rosbag-resurrector#readme",
+  "version": "0.9.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "rosbag-resurrector",
+      "version": "0.9.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

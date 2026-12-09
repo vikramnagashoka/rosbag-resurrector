@@ -1,5 +1,7 @@
 # RosBag Resurrector
 
+<!-- mcp-name: io.github.vikramnagashoka/rosbag-resurrector -->
+
 **Stop letting your rosbag data rot. Analyze it.**
 
 <h3 align="center">Semantic search — describe the moment, find the frames</h3>
