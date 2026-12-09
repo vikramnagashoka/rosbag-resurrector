@@ -1,0 +1,47 @@
+{
+  "run_id": "20261209T094356Z-codex-smoke",
+  "label": "smoke",
+  "dry_run": false,
+  "started_utc": "20261209T094356Z",
+  "set": "pilot",
+  "tasks": [
+    "t01_drops"
+  ],
+  "arms": [
+    3
+  ],
+  "reps": 1,
+  "hosts": [
+    "codex"
+  ],
+  "host_versions": {
+    "codex": "codex-cli 0.172.0"
+  },
+  "settings": {
+    "claude_model": "fable",
+    "claude_effort": "xhigh",
+    "max_budget_usd": 5.0,
+    "codex_model": "gpt-6-astra",
+    "codex_effort": "high",
+    "codex_tool_timeout_sec": 300
+  },
+  "timeout_sec": 900.0,
+  "rss_limit_gb": 8.0,
+  "git": {
+    "commit": "aba844f108abc198a82957552182181e568b5033",
+    "branch": "feat/agent-eval-harness",
+    "dirty": true
+  },
+  "resurrector": "resurrector 0.9.0",
+  "python_envs": "3.12",
+  "machine": {
+    "platform": "macOS-26.4.1-arm64-arm-64bit-Mach-O",
+    "python": "3.14.5"
+  },
+  "bags": {
+    "drops": {
+      "kind": "synthetic",
+      "bytes": 1241554
+    }
+  }
+}

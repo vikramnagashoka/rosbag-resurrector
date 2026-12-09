@@ -1,0 +1,14 @@
+# What every arm's venv holds (design doc "Pilot design", arm table): the
+# readers a shell agent would reach for, plus LeRobot's writer so task 6
+# compares tools, not environments. The Resurrector arms add
+# rosbag-resurrector[lerobot] from the tree under test on top of this, and
+# the shell arm is then built against that venv's versions (uv pip freeze as
+# constraints), so shared packages match exactly between arms.
+# mcap, mcap-ros2-support and rosbags match bench/requirements.txt.
+mcap==1.4.0
+mcap-ros2-support==0.5.7
+rosbags==0.11.10
+numpy
+polars
+pyarrow
+lerobot[dataset]==0.7.0

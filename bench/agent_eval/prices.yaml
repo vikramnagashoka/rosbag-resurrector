@@ -1,0 +1,28 @@
+# Per-million-token prices in USD, used where a host reports no cost
+# (codex exec --json reports tokens only) and to reprice a measured run's
+# tokens at another model in the estimate. Claude Code reports its own
+# total_cost_usd per run (list price); runs.csv records that for Claude.
+#
+# cache_write is the 1-hour-TTL rate (2x input): Claude Code writes 1 h
+# cache entries (usage.cache_creation.ephemeral_1h_input_tokens in the
+# smoke transcripts).
+#
+# claude-fable-5-1 is checked against Claude Code's own costs: all three
+# smoke runs on Dec 9 reproduce to the last digit (e.g. 98 input, 10,059
+# cache write, 24,481 cache read, 2,382 output -> $0.32738025). Its cache
+# read rate ($0.25) comes from that fit. The others: claude-api skill model
+# table, cached 2026-11-03.
+#
+# Claude Code 2.1.292 resolves the alias `fable` to claude-fable-5-1, not
+# 5.2 (init event of every smoke run).
+#
+# OpenAI: NOT FILLED IN (NEEDS USER). Set the Codex model's rates before
+# reading Codex costs; until then Codex rows carry tokens and a blank cost.
+models:
+  fable:            {input: 10.00, cache_write: 20.00, cached_input: 0.25, output: 50.00, resolves_to: claude-fable-5-1}
+  claude-fable-5-1: {input: 10.00, cache_write: 20.00, cached_input: 0.25, output: 50.00}
+  claude-fable-5-2: {input: 8.00, cache_write: 16.00, cached_input: 0.20, output: 40.00}
+  opus:             {input: 4.00, cache_write: 8.00, cached_input: 0.20, output: 20.00, resolves_to: claude-opus-5-5}
+  claude-opus-5-5:  {input: 4.00, cache_write: 8.00, cached_input: 0.20, output: 20.00}
+  sonnet:           {input: 2.00, cache_write: 4.00, cached_input: 0.10, output: 10.00, resolves_to: claude-sonnet-5-5}
+  claude-sonnet-5-5: {input: 2.00, cache_write: 4.00, cached_input: 0.10, output: 10.00}
