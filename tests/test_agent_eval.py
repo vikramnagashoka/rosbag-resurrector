@@ -1279,3 +1279,23 @@ class TestCrosscheckRound1:
                                                   "end": 6.25}}
         out = truth.crosscheck(cnt, bags)
         assert out["ok"] and out["rosbags_answer"] == {"n1": 11, "n2": 13}
+
+
+def test_table_header_says_when_the_tree_is_not_a_release(tmp_path):
+    # Would catch (DA-E2E-32): pilot numbers from a pre-fix tree quoted as the release's. Tool
+    # outputs change between commits (health_check's shape, export's payload note, hints).
+    from bench.agent_eval import analyze, arms
+
+    assert analyze.tree_note({"tag": "v0.10.0", "dirty": False}).startswith("Release tree")
+    for git in ({"tag": "", "dirty": False}, {"tag": "v0.10.0", "dirty": True}, {}):
+        assert analyze.tree_note(git).startswith("**Not a release build**"), git
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    (repo / "f").write_text("x")
+    run("add", "f")
+    run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "c")
+    assert arms.source_info(repo)["tag"] == ""
+    run("tag", "v9.9.9")
+    assert arms.source_info(repo)["tag"] == "v9.9.9"

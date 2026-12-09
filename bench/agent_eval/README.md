@@ -145,7 +145,11 @@ reuses it when its stamp matches `--src`.
 user's call because of the spend below). Which tree it measures is also the
 user's call: the PR1 tools at aba844f (what the design meant the pilot to
 reshape) or main after PR3-PR5. Point `--src` at a clean checkout of that
-commit; `run.json` records it under `git` and `installed_from`.
+commit; `run.json` records it under `git` and `installed_from`. Numbers
+for the README and CHANGELOG come from a run on the release candidate's
+tag: a table from an untagged or modified tree says **Not a release
+build** under its header, because tool outputs (result fields, hints,
+caps) change between commits.
 
 ```bash
 $PY -m bench.agent_eval run --set pilot --reps 3 --hosts claude --yes --label pilot \

@@ -2,6 +2,8 @@
 
 resurrector 0.9.0 at `aba844f10`, hosts claude 2.1.292 (Claude Code), settings {"claude_model": "fable", "claude_effort": "xhigh", "max_budget_usd": 5.0, "codex_model": "gpt-6-astra", "codex_effort": "high", "codex_tool_timeout_sec": 300}. 
 
+**Not a release build** (a modified tree): the tool outputs these agents saw can differ from what ships. Quote numbers from a run on the release candidate.
+
 ## By arm
 
 | Host | Arm | Runs | Correct | Median tokens | Median $ | Total $ | Median s | Registry calls | Over MCP | Off-registry cmds | Installs tried | Flagged runs |
