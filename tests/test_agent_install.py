@@ -668,6 +668,16 @@ class TestStatus:
         assert r.exit_code == 1
         assert "no longer exists" in r.output and "agent install --for claude" in r.output.replace("\n", " ")
 
+    def test_version_probe_ignores_colour(self, env, monkeypatch):
+        """With FORCE_COLOR set (CI does), `resurrector --version` comes back with escape codes in the number."""
+        from resurrector import __version__
+
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        install(env, ["cursor"])
+        rep = inst.status(env["ws"])
+        assert rep["scopes"]["project"]["cursor"]["entry"]["version"] == __version__
+        assert rep["problems"] == []
+
     def test_flags_old_skills_and_server(self, env, monkeypatch):
         install(env, ["cursor"])
         import resurrector

@@ -1366,6 +1366,9 @@ def _prune_empty_dirs(paths: list[Path], stop: Path) -> None:
 # ---------------------------------------------------------------- status
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
 def _server_version(argv: list[str], cache: dict) -> tuple[str | None, str | None]:
     """(version, problem) for the install a server entry runs."""
     key = tuple(argv)
@@ -1382,7 +1385,8 @@ def _server_version(argv: list[str], cache: dict) -> tuple[str | None, str | Non
         return cache[key]
     try:
         r = _run([*argv, "--version"], timeout=30)
-        out = (r.stdout or "") + (r.stderr or "")
+        # Rich colours `--version` when FORCE_COLOR is set, splitting the number with escapes.
+        out = _ANSI.sub("", (r.stdout or "") + (r.stderr or ""))
         m = re.search(r"resurrector\s+(\S+)", out)
         cache[key] = (m.group(1), None) if r.returncode == 0 and m else (None, f"`--version` exited {r.returncode}")
     except (OSError, subprocess.TimeoutExpired) as e:
