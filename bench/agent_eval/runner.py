@@ -523,7 +523,7 @@ def error_row(s: Session, item: dict, exc: BaseException) -> dict:
     row = dict.fromkeys(RUN_FIELDS, "")
     row.update({"run_id": s.run_id, "host": item["host"], "task": item["task"]["id"], "arm": item["arm"],
                 "arm_name": arms.ARM_NAMES[item["arm"]], "rep": item["rep"], "order": item["order"], "slot": slot,
-                "status": "harness_error", "correct": False, "wall_s": 0.0, "total_tokens": 0, "registry_calls": 0,
+                "status": "harness_error", "correct": False,
                 "error": _sanitize(f"{type(exc).__name__}: {exc}")[:300]})
     return row
 
@@ -597,7 +597,7 @@ def run_items(s: Session, items: list[dict], log) -> tuple[list[dict], list[dict
             write_csv(s.record_root / "runs.csv", rows, RUN_FIELDS)
             write_csv(s.record_root / "calls.csv", calls, CALL_FIELDS)
             flag = "" if row["status"] == "correct" else f" {row['status'].upper()}: {row['check_detail'] or row['error']}"
-            log(f"[{i:>3}/{len(items)}] {row['slot']:<34} {row['wall_s']:>7.1f} s "
+            log(f"[{i:>3}/{len(items)}] {row['slot']:<34} {float(row['wall_s'] or 0):>7.1f} s "
                 f"{row['total_tokens']:>9} tok ${row['cost_usd'] or 0:<7} calls {row['registry_calls']:>2}{flag}"
                 + (f"  INIT: {row['init_problems']}" if row["init_problems"] else ""))
     except KeyboardInterrupt:

@@ -338,7 +338,8 @@ def estimate(rows: list[dict], prices: dict, pilot_runs: int = 90, full_runs_per
     per-run budget cap times the run count; the machine-time ceiling is the
     15-minute timeout times the run count.
     """
-    real = [r for r in rows if r.get("model") != "fake"]
+    # A harness_error row measured nothing; its blank cells would only thin the means.
+    real = [r for r in rows if r.get("model") != "fake" and r.get("status") != "harness_error"]
     out: dict[str, Any] = {"measured_runs": len(real), "per_host": {}}
     for host, rs in runs_by(real, "host").items():
         host = host[0]

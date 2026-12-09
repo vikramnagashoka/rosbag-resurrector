@@ -404,7 +404,9 @@ def agent_env(arm: int, w: Workspace, envs: Envs | None, host: str, timeout_sec:
             "MCP_TOOL_TIMEOUT": ms,
         })
     if host == "codex":
-        env["CODEX_HOME"] = str(w.codex_home or codex_home())
+        if w.codex_home is None:
+            raise ValueError("a Codex run needs its own CODEX_HOME (make_workspace with host codex)")
+        env["CODEX_HOME"] = str(w.codex_home)
     return env
 
 
@@ -464,17 +466,6 @@ def claude_command(prompt: str, arm: int, w: Workspace, envs: Envs, hs: HostSett
         (record / "mcp.json").write_text(text)
         cmd += ["--mcp-config", str(cfg)]
     return cmd
-
-
-def codex_home() -> Path:
-    """A shared CODEX_HOME with only the user's auth, for runs made before per-run homes."""
-    home = ws_root() / ".codex-home"
-    home.mkdir(parents=True, exist_ok=True)
-    src = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "auth.json"
-    link = home / "auth.json"
-    if src.exists() and not link.exists():
-        link.symlink_to(src)
-    return home
 
 
 def _toml(v) -> str:

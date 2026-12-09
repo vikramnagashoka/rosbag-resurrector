@@ -160,20 +160,25 @@ resolved model is recorded per run.
 ## Spend estimate (R3-38)
 
 From the smoke on Dec 9 (task t01, one run per arm on Claude Code, one arm-3
-run on Codex); see `bench/results/agent_eval/` for the rows.
+run on Codex) and a Codex re-run with the round-1 flags; see
+`bench/results/agent_eval/` for the rows.
 
-Measured (Dec 9, all four runs correct):
+Measured (Dec 9, all five runs correct):
 
 | Run | Model | Wall | Tokens (input / cache write / cache read / output) | Cost |
 |---|---|---|---|---|
 | Claude arm 1 | claude-fable-5-1, xhigh | 40 s | 98 / 10,059 / 24,481 / 2,382 | $0.33 |
 | Claude arm 2 | same | 48 s | 130 / 14,206 / 46,958 / 2,683 | $0.43 |
 | Claude arm 3 | same | 50 s | 130 / 20,291 / 70,901 / 2,667 | $0.56 |
-| Codex arm 3 | gpt-6-astra, high | 22 s | 17,696 / 0 / 73,472 / 527 | not reported |
+| Codex arm 3 (smoke, apps and plugins on) | gpt-6-astra, high | 22 s | 17,696 / 0 / 73,472 / 527 | not reported |
+| Codex arm 3 (re-run, round-1 flags) | same | 22 s | 25,414 / 0 / 48,000 / 534 | not reported |
 
 Claude Code's costs are list prices (`costBasis: list`); `prices.yaml`
 reproduces all three to the cent. On a subscription they're a share of the
 usage limit, not a bill. Codex reports tokens only; its price isn't filled in.
+The Claude smoke ran with Claude Code's bundled skills listed in arms 2 and 3
+(first-turn cache write 7,418 tokens in arm 1, 10,845 and 15,959 in arms 2
+and 3); with them off, the Claude figures below run a little high.
 
 t01 is one of the simpler tasks (one script, 4 to 6 turns). The real-bag
 tasks, the LeRobot export and the custom-message task take more turns, so the
@@ -186,7 +191,7 @@ planning figure is 3x the t01 mean, and the ceiling is the per-run caps.
 | Pilot: ceiling ($5 cap, 15 min timeout) | 90 | | $450 | 22.5 h |
 | Full eval, Claude (225 cold + 50 warm): planning (3x) | 275 | 54 M | $360 | 10.5 h |
 | Full eval, Claude: ceiling | 275 | | $1,375 | 69 h |
-| Full eval, Codex: planning (3x) | 275 | 76 M (80% cached) | price not set | 5 h |
+| Full eval, Codex: planning (3x) | 275 | 61 M (65% cached) | price not set | 5 h |
 | Full eval, Codex: ceiling | 275 | | no cap flag | 69 h |
 
 The same t01 token mix at other Claude models (`estimate` reprices it):

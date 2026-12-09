@@ -28,6 +28,14 @@ MSGDEF = "float64 x\nfloat64[] v\n"
 SKILLS = ["resurrector-custom-messages", "resurrector-dataset", "resurrector-triage"]
 
 
+@pytest.fixture(autouse=True)
+def _eval_folders_in_tmp(tmp_path, monkeypatch):
+    """No test may write to the real ~/agent-eval-ws or ~/agent-eval-runs: a workspace left there
+    is what the next real run's `ls ..` would see."""
+    monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "_ws"))
+    monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path / "_runs"))
+
+
 def write_bag(path: Path, topics: dict[str, list[tuple[int, float, list[float]]]]) -> Path:
     """MCAP with one ``pkg/msg/Sample`` topic per key; each message is ``(t_ns, x, v)``."""
     from mcap_ros2.writer import Writer
@@ -524,6 +532,9 @@ class TestRunner:
         assert "PYTHONPATH" not in env and "RESURRECTOR_ALLOWED_ROOTS" not in env
         assert env["PATH"] == f"{tmp_path / 'shell' / 'bin'}:{arms.SYSTEM_PATH}"
         assert env["RESURRECTOR_AGENT_LOG"] == "1" and env["RESURRECTOR_HOME"] == str(tmp_path / "home")
+        with pytest.raises(ValueError, match="CODEX_HOME"):  # never fall back to the user's ~/.codex
+            arms.agent_env(2, w, envs, "codex")
+        w.codex_home = tmp_path / "cx"
         assert arms.agent_env(2, w, envs, "codex")["PATH"].startswith(str(tmp_path / "res" / "bin"))
 
     def test_claude_command_per_arm(self, tmp_path):
@@ -946,6 +957,10 @@ class TestHarnessErrors:
         monkeypatch.setattr(runner, "run_one", fake_run_one)
         rows, _ = runner.run_items(s, items, lambda m: None)
         assert [r["status"] for r in rows] == ["harness_error", "correct"]
+        assert rows[0]["wall_s"] == "" and rows[0]["total_tokens"] == ""  # blank, so medians skip it
+        est = analyze.estimate([{**rows[0], "model": "m"}, _row("t1", 1, 1, model="m", wall_s=60, input_tokens=1,
+                                                             cache_write_tokens=1, cache_read_tokens=1)], {})
+        assert est["per_host"]["claude"]["runs"] == 1
         assert "ValueError" in (s.record_root / "t1-a1-claude-r1" / "harness_error.txt").read_text()
         assert (s.record_root / "runs.csv").read_text().count("\n") == 3
 
