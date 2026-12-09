@@ -1,0 +1,16 @@
+{
+  "name": "rosbag-resurrector",
+  "description": "RosBag Resurrector for coding agents: bag tools over MCP plus skills for triage, datasets and custom messages.",
+  "owner": {
+    "name": "RosBag Resurrector Contributors",
+    "url": "https://github.com/vikramnagashoka/rosbag-resurrector"
+  },
+  "plugins": [
+    {
+      "name": "resurrector",
+      "source": "./",
+      "description": "Bag tools (MCP server via uvx) and skills for ROS 2 recordings: health, events, sync, frames, ML export.",
+      "category": "robotics"
+    }
+  ]
+}

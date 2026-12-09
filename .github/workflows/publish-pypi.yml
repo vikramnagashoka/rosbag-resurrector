@@ -64,3 +64,72 @@ jobs:
         # automatically. The "pypi" environment + the publishing
         # config on PyPI's side must match this workflow's identity.
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-mcp-registry:
+    # Lists the server as io.github.vikramnagashoka/rosbag-resurrector in the
+    # MCP Registry once PyPI has the version (registry clients install it from
+    # PyPI, and the registry checks ownership through the `mcp-name:` line in
+    # the README that PyPI shows). Its own job, so a registry failure can be
+    # re-run with "Re-run failed jobs" without repeating the PyPI upload.
+    needs: build-and-publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # mcp-publisher login github-oidc
+      contents: read
+    env:
+      # Pinned on purpose; bump to a release you've checked. The Sigstore
+      # check below ties the binary to that tag of modelcontextprotocol/registry.
+      MCP_PUBLISHER_VERSION: v1.8.21
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check server.json against the tag
+        run: |
+          python3 -c '
+          import json, os, sys
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          d = json.load(open("server.json"))
+          found = sorted({d["version"], *(p["version"] for p in d["packages"])})
+          if found != [tag]:
+              sys.exit(f"server.json says {found} but the tag is v{tag}; bump it in the release PR.")
+          '
+
+      - name: Wait for PyPI to serve this version
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null "https://pypi.org/pypi/rosbag-resurrector/$v/json"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "PyPI still doesn't serve rosbag-resurrector $v after 5 minutes" >&2
+          exit 1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Log in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to the MCP Registry
+        run: ./mcp-publisher publish

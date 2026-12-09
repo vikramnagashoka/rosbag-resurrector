@@ -286,6 +286,7 @@ class TestCancelAndTimeout:
         monkeypatch.setattr(tools, "DECODE_MSGS_PER_SEC", 5)
 
     def test_refusal_names_a_timeout_and_how_to_set_it(self, ctx, demo_bag, monkeypatch):
+        monkeypatch.setattr(tools, "agent_install_available", lambda: False)  # a build without `agent install`
         self._slow_rates(monkeypatch)
         ctx.tool_timeout_sec = 1.0
         e = err(tools.call("health_check", {"bag": str(demo_bag)}, ctx), "timeout_risk")
@@ -294,8 +295,7 @@ class TestCancelAndTimeout:
         assert e["timeout_sec"] == 1.0
         assert f"Raise the host's MCP tool timeout to {need} s and set RESURRECTOR_TOOL_TIMEOUT={need}" in e["hint"]
         assert "start/end" not in e["hint"]  # a health pass covers the whole bag
-        # `agent install` isn't in this build, so the hint doesn't name it.
-        assert not tools.agent_install_available() and "agent install" not in e["hint"]
+        assert "agent install" not in e["hint"]  # names only commands that exist
 
     def test_hints_name_agent_install_once_it_exists(self, ctx, demo_bag, monkeypatch, tmp_path):
         from resurrector.core.invocation import command_line
