@@ -221,7 +221,7 @@ def status_cmd(
     if report["timeout_overruns"]:
         out.print("\nCalls past the tool timeout (last 7 days):")
         for r in report["timeout_overruns"]:
-            what = "cancelled" if r["code"] == "cancelled" and not r["over_timeout"] else "ran past the timeout"
+            what = "ran past the timeout" if r["over_timeout"] else "cancelled by the host"
             out.print(escape(f"  {r['ts']} {r['tool']}: {r['seconds']} s, timeout {r['timeout_sec']} s, {what}. "
                              f"Fix: {r['fix']}"))
     if report["problems"]:

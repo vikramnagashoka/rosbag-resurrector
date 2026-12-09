@@ -690,10 +690,13 @@ class TestStatus:
             {"ts": now.isoformat(), "tool": "bag_summary", "ms": 12, "over_timeout": False, "code": None},
             {"ts": now.isoformat(), "tool": "sync_topics", "ms": 59_000, "over_timeout": False,
              "timeout_sec": 60, "code": "cancelled"},
+            # The server's host-cancel line when the call finished between checks: no error code.
+            {"ts": now.isoformat(), "tool": "bag_summary", "ms": 61_000, "over_timeout": False,
+             "timeout_sec": 60, "code": None, "cancelled": True},
         ]
         log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
         got = inst.timeout_overruns()
-        assert [g["tool"] for g in got] == ["export", "sync_topics"]
+        assert [g["tool"] for g in got] == ["export", "sync_topics", "bag_summary"]
         assert got[0]["fix"] == invocation.command_line("agent", "install", "--tool-timeout", "1920")
         r = run_cli("agent", "status")
         assert "Calls past the tool timeout" in r.output and "export" in r.output

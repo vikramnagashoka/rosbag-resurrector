@@ -1424,14 +1424,17 @@ def timeout_overruns(days: int = TIMEOUT_LOG_DAYS, limit: int = 20) -> list[dict
                 continue
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
-            if ts < since or not (rec.get("over_timeout") or rec.get("code") == "cancelled"):
+            # `cancelled` is the host-cancel flag the MCP server logs (a call can finish between
+            # its last check and the cancel, so code can be None); code "cancelled" covers older lines.
+            cancelled = bool(rec.get("cancelled")) or rec.get("code") == "cancelled"
+            if ts < since or not (rec.get("over_timeout") or cancelled):
                 continue
             seconds = (rec.get("ms") or 0) / 1000.0
             need = tools.suggest_timeout(seconds)
             keep.append({
                 "ts": rec.get("ts"), "tool": rec.get("tool"), "seconds": round(seconds, 1),
                 "timeout_sec": rec.get("timeout_sec"), "code": rec.get("code"),
-                "over_timeout": bool(rec.get("over_timeout")),
+                "over_timeout": bool(rec.get("over_timeout")), "cancelled": cancelled,
                 "fix": invocation.command_line("agent", "install", "--tool-timeout", str(need)),
             })
     return list(keep)
