@@ -278,6 +278,8 @@ def check_command(line: str, where: str) -> str | None:
     """A ``resurrector ...`` line: the command path exists and every flag belongs to it."""
     words = shlex.split(line)
     assert words[0] == "resurrector"
+    if words[1:2] == ["agent"] and "agent" not in getattr(GROUP, "commands", {}):
+        return None  # `resurrector agent` lands with #46; checked in full once both are in
     cmd, path, i = GROUP, [], 1
     # Duck-typed: Typer 0.29 builds its commands on its own copy of Click.
     while i < len(words) and words[i] in getattr(cmd, "commands", {}):
@@ -698,3 +700,24 @@ def test_python_skill_says_how_to_get_the_library():
     assert '`python -c "import resurrector"`' in section
     assert '`pip install "rosbag-resurrector==<version>"`' in section and "`resurrector --version`" in section
     assert "desktop app ships no Python library" in section
+
+
+def test_python_decoders_go_through_agent_install():
+    # Would catch (DA-E2E-24): the skill sending agents to add
+    # `resurrector mcp --decoders` to the host config by hand, which the next
+    # `agent install` replaces. The flag itself is checked by
+    # test_every_command_and_flag_exists once `resurrector agent` exists.
+    lines = commands_in("resurrector-custom-messages")
+    assert "resurrector agent install --decoders decoders.py" in lines
+    assert not [x for x in lines if x.startswith("resurrector mcp")]
+    if "agent" in getattr(GROUP, "commands", {}):
+        install = GROUP.commands["agent"].commands["install"]
+        assert "--decoders" in {o for p in install.params for o in getattr(p, "opts", [])}
+
+
+def test_dataset_skill_routes_images_to_lerobot_or_export_frames():
+    # Would catch (DA-E2E-25): an agent exporting camera topics to Parquet
+    # for training and getting headers and sizes, no pixels.
+    prose = " ".join(strip_fences(parse("resurrector-dataset")[2])[0].split())
+    assert "Only LeRobot exports camera images" in prose and "not the pixels or points" in prose
+    assert any(x.startswith("resurrector export-frames ") for x in commands_in("resurrector-dataset"))

@@ -63,9 +63,11 @@ installed it, and stop: retrying won't help.
 ## Pitfalls
 
 - **`.msg` files only.** `load_definitions` refuses Python decoder files
-  because they run code. A user with a Python decoder adds it to the
-  server's command in the host's MCP config
-  (`resurrector mcp --decoders decoders.py`) and restarts the host.
+  because they run code. A user with a Python decoder file registers it
+  with the server (`resurrector agent install --decoders decoders.py`) and
+  restarts the host. Don't edit the host's MCP config by hand: the next
+  `agent install` rewrites that entry. For `resurrector tool`, set
+  `RESURRECTOR_DECODERS` to the file.
 - **Loading lasts, for the agent tools only.** The folder is remembered (in
   `decoders.json` under the Resurrector home folder) for later tool calls
   and other agent processes, so this is needed once per workspace. The
