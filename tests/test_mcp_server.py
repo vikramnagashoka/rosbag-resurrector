@@ -86,8 +86,9 @@ def three_topic_bag(tmp_path) -> Path:
 
 
 def _write_bag(path: Path, topics: list[str], undecodable: tuple[str, ...] | set[str] = ("/gizmo",),
-               n: int = 100) -> Path:
-    """``n`` messages per topic at 50 Hz; topics in ``undecodable`` are IDL-only Gizmos, the rest Widgets."""
+               n: int = 100, silent: tuple[str, ...] = ()) -> Path:
+    """``n`` messages per topic at 50 Hz; topics in ``undecodable`` are IDL-only Gizmos, the rest
+    Widgets; ``silent`` topics are Widget channels with no messages."""
     from types import SimpleNamespace as NS
 
     from mcap.writer import Writer
@@ -104,6 +105,8 @@ def _write_bag(path: Path, topics: list[str], undecodable: tuple[str, ...] | set
         ws = w.register_schema(ub.WIDGET_TYPE, "ros2msg", (ub.WIDGET_MSG + ub._HEADER_BLOCKS).encode())
         chans = {t: (w.register_channel(t, "cdr", gs), enc_g) if t in undecodable
                  else (w.register_channel(t, "cdr", ws), enc_w) for t in topics}
+        for t in silent:
+            w.register_channel(t, "cdr", ws)
         for i in range(n):
             t = ub.T0 + i * 20_000_000
             stamp = NS(sec=t // 10**9, nanosec=t % 10**9)
@@ -858,8 +861,10 @@ class TestProgress:
         p = Progress()
         async with Client(build_server(str(tmp_path / "out"))) as c:
             r = _ok(await c.call_tool("find_bags", {"path": str(folder)}, progress_callback=p))
-        assert r["total"] == 3 and p.values() == [0.0, 1.0, 2.0]
-        assert {t for _, t, _ in p.seen} == {3.0}
+        # One notification for the folder walk (no total yet; DA-E2E-03), then one per bag
+        # file, counting on from the 3 files the walk saw.
+        assert r["total"] == 3 and p.values() == [0.0, 3.0, 4.0, 5.0]
+        assert [t for _, t, _ in p.seen] == [None, 6.0, 6.0, 6.0]
 
     async def test_progress_is_throttled(self, demo_bag, tmp_path, monkeypatch):
         """Would catch: a notification per camera message flooding the host's stream."""
@@ -1160,8 +1165,10 @@ class TestToolsPlumbing:
         assert seen[0] == (0, total, "health")
 
     def test_cancelled_call_is_logged_without_the_log_switch(self, demo_bag, tmp_path, caplog, monkeypatch):
-        """R5e: a host cancel leaves a call-log line and a stderr line with the fix, also when
-        the call finished between its last tick and the cancel (the host never saw it)."""
+        """R5e: a host cancel leaves a call-log line and a stderr line, also when the call
+        finished between its last tick and the cancel (the host never saw it). Would catch
+        (DA-E2E-02): a cancel 4 s into a 900 s timeout logged with "raise the tool timeout to
+        60 s", which lowers the timeout, and under Claude Code (no timeout written) adds one."""
         monkeypatch.setattr(tools, "CHUNK_SIZE", 100)
         ctx = tools.make_context(tmp_path / "out")
         ctx.cancel = threading.Event()
@@ -1169,12 +1176,30 @@ class TestToolsPlumbing:
         with caplog.at_level(logging.WARNING, logger="resurrector.agent"):
             stopped = tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data"}, ctx)
             finished = tools.call("bag_summary", {"bag": str(demo_bag)}, ctx)  # no ticks: runs to the end
-        assert stopped["error"]["code"] == "cancelled" and "error" not in finished
+            ctx.tool_timeout_sec = 900.0  # what agent install writes for Codex
+            early = tools.call("bag_summary", {"bag": str(demo_bag)}, ctx)
+        assert stopped["error"]["code"] == "cancelled" and "error" not in finished and "error" not in early
         lines = [json.loads(x) for x in (tmp_path / "home" / "agent_calls.jsonl").read_text().splitlines()]
-        assert [(e["tool"], e["cancelled"], e["code"]) for e in lines] == [
-            ("topic_stats", True, "cancelled"), ("bag_summary", True, None)]
+        assert [(e["tool"], e["cancelled"], e["code"], e["fix_timeout_sec"]) for e in lines] == [
+            ("topic_stats", True, "cancelled", None), ("bag_summary", True, None, None),
+            ("bag_summary", True, None, None)]
         assert "topic_stats was cancelled by the agent host" in caplog.text
-        assert "raise the host's mcp tool timeout" in caplog.text.lower()
+        assert "No tool timeout is set for this server" in caplog.text
+        assert "well before the 900 s tool timeout" in caplog.text
+        assert "--tool-timeout" not in caplog.text and "MCP tool timeout to" not in caplog.text.replace("\n", " ")
+
+    def test_only_a_cancel_near_the_timeout_suggests_one_and_never_lower(self):
+        """DA-E2E-02: the fix after a host cancel."""
+        assert tools.cancel_fix(4.0, 900.0) is None            # a user or agent stop
+        assert tools.cancel_fix(4.0, None) is None             # Claude Code: can't tell
+        assert tools.cancel_fix(719.0, 900.0) is None          # under 80%
+        assert tools.cancel_fix(720.0, 900.0) == 1800          # at 80%: twice the configured value
+        assert tools.cancel_fix(950.0, 900.0) == 1920
+        for t in (30.0, 60.0, 900.0, 3600.0):
+            fix = tools.cancel_fix(t, t)
+            assert fix is not None and fix >= t
+        text, fix = tools.cancel_note("sync_topics", 899.0, 900.0)
+        assert fix == 1800 and "at the 900 s tool timeout" in text and f"{fix} s" in text
 
     def test_undecodable_error_caps_and_clips_bag_text(self):
         from resurrector.core.exceptions import UndecodableTopic
@@ -1206,3 +1231,314 @@ class TestToolsPlumbing:
         e = tools._map_exception(exc)["error"]
         assert e["code"] == "undecodable_topics" and e["topics"][0]["topic"] == "/g"
         assert "load_decoders" not in e["message"]
+
+
+# ---------------------------------------------------------------- end-to-end review (DA-E2E-*)
+
+
+@pytest.fixture(scope="module")
+def many_topic_bags(tmp_path_factory) -> dict[str, Path]:
+    """600 ASCII topics (a robot stack's diagnostics) and 303 topics named in CJK (6 bytes
+    per character as sent), half of each undecodable."""
+    d = tmp_path_factory.mktemp("many_topics")
+    ascii_t = [f"/vehicle/diagnostics/sensor_{i:03d}/status" for i in range(600)]
+    cjk_t = [f"/\u6e2c\u8a66\u30bb\u30f3\u30b5\u30fc{i:03d}_" + "\u6e2c" * 12 for i in range(303)]
+    return {"ascii": _write_bag(d / "ascii.mcap", ascii_t, undecodable=set(ascii_t[::2]), n=20),
+            "cjk": _write_bag(d / "cjk.mcap", cjk_t, undecodable=set(cjk_t[::2]), n=20)}
+
+
+class TestManyTopics:
+    """DA-E2E-01: every tool that lists topics stays inside 24 KB as sent, on 600 ASCII topics
+    and on CJK names. Would catch: health_check's topic_scores uncapped (28,100 B on 600
+    topics) or the guard measuring compact UTF-8 (44,553 B sent for 303 CJK topics)."""
+
+    @staticmethod
+    def _calls(bags: dict[str, Path], key: str) -> list[tuple[str, dict]]:
+        bag, other = str(bags[key]), str(bags["cjk" if key == "ascii" else "ascii"])
+        return [("health_check", {"bag": bag}), ("bag_summary", {"bag": bag}),
+                ("explain_window", {"bag": bag, "start": 0.0, "end": 0.2}),
+                ("compare_bags", {"a": bag, "b": other}), ("run_qc", {"path": bag})]
+
+    @pytest.mark.parametrize("key", ["ascii", "cjk"])
+    def test_cli_results_fit_as_sent(self, many_topic_bags, key, tmp_path, monkeypatch):
+        from resurrector.agent import budget
+
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(many_topic_bags[key].parent))
+        ctx = tools.make_context(tmp_path / "out")
+        for name, args in self._calls(many_topic_bags, key):
+            r = tools.call(name, args, ctx)
+            assert "error" not in r, (name, r)
+            sent = len(json.dumps(r, default=str))  # what `resurrector tool` prints
+            assert sent <= budget.DEFAULT_MAX_BYTES, (name, key, sent)
+            assert budget._size(r) == sent
+        # Errors that list topics (half the topics can't be decoded) and the folder listing.
+        bag = str(many_topic_bags[key])
+        for name, args, code in [("export", {"bag": bag}, "undecodable_topics"),
+                                 ("sync_topics", {"bag": bag, "topics": list(tools._open_bag(bag).topic_names)},
+                                  "undecodable_topics"),
+                                 ("find_bags", {"path": str(many_topic_bags[key].parent)}, None)]:
+            r = tools.call(name, args, ctx)
+            assert (r.get("error") or {}).get("code") == code, (name, r)
+            assert len(json.dumps(r, default=str)) <= budget.DEFAULT_MAX_BYTES, (name, key)
+        h = tools.call("health_check", {"bag": str(many_topic_bags[key])}, ctx)
+        assert h["topic_scores_total"] == (600 if key == "ascii" else 303)
+        assert len(h["topic_scores"]) <= tools.TOPIC_CAP
+        if key == "ascii":
+            assert h["topic_scores_truncated"] and "topics=[...]" in h["topic_scores_hint"]
+        else:  # 200 CJK names don't fit; the guard halves the mapping and records it
+            assert h["budget"]["trimmed"]["topic_scores"]["total"] == tools.TOPIC_CAP
+
+    async def test_mcp_text_fits_as_sent(self, many_topic_bags, tmp_path, monkeypatch):
+        from resurrector.agent import budget
+
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(many_topic_bags["cjk"].parent))
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            for name, args in self._calls(many_topic_bags, "cjk"):
+                r = await c.call_tool(name, args)
+                assert not r.is_error, r.content[0].text
+                assert len(r.content[0].text.encode()) <= budget.DEFAULT_MAX_BYTES, name
+
+    def test_guard_trims_topic_mappings_and_lists_nested_in_entries(self):
+        from resurrector.agent import budget
+
+        r = budget.finalize({"topic_scores": {f"/t{i}": 100 for i in range(3000)},
+                             "window": {"start_sec": 0.0, "end_sec": 1.0}}, 4096)
+        assert budget._size(r) <= 4096 and r["window"] == {"start_sec": 0.0, "end_sec": 1.0}
+        assert r["budget"]["trimmed"]["topic_scores"]["total"] == 3000
+        r = budget.finalize({"bags": [{"path": "p", "issues": ["x" * 150] * 200}]}, 4096)
+        assert budget._size(r) <= 4096 and r["bags"][0]["path"] == "p"
+        assert r["budget"]["trimmed"]["bags.0.issues"]["total"] == 200
+
+
+class TestFindBagsWalk:
+    def test_walk_stops_at_the_cap_on_files_that_are_not_bags(self, tmp_path, monkeypatch):
+        """DA-E2E-03: the cap counted bag files found, so a server started in / or $HOME walked
+        the whole disk (no reply after 90 s)."""
+        folder = tmp_path / "junk"
+        folder.mkdir()
+        for i in range(tools.FIND_BAGS_FILE_CAP + 1):
+            (folder / f"f{i:05d}.txt").touch()
+        (folder / "zz.mcap").touch()  # sorted after the cap
+        r = tools.call("find_bags", {"path": str(folder)}, tools.make_context(tmp_path / "out"))
+        assert r["scan_truncated"] and r["scanned_entries"] == tools.FIND_BAGS_FILE_CAP and r["bags"] == []
+
+    def test_deep_empty_folders_count_too(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tools, "FIND_BAGS_FILE_CAP", 20)
+        deep = tmp_path / "deep"
+        p = deep
+        for i in range(40):
+            p = p / f"d{i}"
+        p.mkdir(parents=True)
+        r = tools.call("find_bags", {"path": str(deep)}, tools.make_context(tmp_path / "out"))
+        assert r["scan_truncated"] and r["scanned_entries"] == 20
+
+    def test_cancel_stops_the_walk(self, tmp_path):
+        for i in range(30):
+            (tmp_path / "tree" / f"d{i}").mkdir(parents=True)
+        ctx = tools.make_context(tmp_path / "out")
+        ctx.cancel = threading.Event()
+        seen = []
+        ctx.progress = lambda *a: (seen.append(a), ctx.cancel.set())
+        r = tools.call("find_bags", {"path": str(tmp_path / "tree")}, ctx)
+        assert r["error"]["code"] == "cancelled" and len(seen) == 1
+
+
+class TestStartedInRoot:
+    def test_root_is_neither_an_allowed_root_nor_the_output_parent(self, tmp_path, monkeypatch):
+        """DA-E2E-04: a server started in / (registry installs, hosts that start servers there)
+        allowed every path and wrote to /resurrector_out."""
+        from resurrector.core.paths import resolve_allowed_roots
+
+        monkeypatch.chdir("/")
+        assert Path("/") not in resolve_allowed_roots()
+        ctx = tools.make_context(None, surface="mcp")
+        assert ctx.out_dir == (tmp_path / "home" / "out").resolve()
+        e = tools.call("load_definitions", {"path": "/usr/share"}, ctx)
+        assert e["error"]["code"] == "path_not_allowed"
+
+    def test_unwritable_working_folder_falls_back_for_output(self, tmp_path, monkeypatch):
+        ro = tmp_path / "ro"
+        ro.mkdir()
+        ro.chmod(0o555)
+        try:
+            monkeypatch.chdir(ro)
+            if os.access(ro, os.W_OK):
+                pytest.skip("running as a user who can write anywhere")
+            assert tools.make_context(None).out_dir == (tmp_path / "home" / "out").resolve()
+        finally:
+            ro.chmod(0o755)
+
+
+class TestOutputFailures:
+    def test_failed_export_removes_its_partial_folder_and_names_the_full_disk(self, demo_bag, tmp_path,
+                                                                             monkeypatch):
+        """DA-E2E-07: a failed export left .partial-* for 24 h on the full disk that needed the
+        space, with a generic hint."""
+        import errno
+
+        from resurrector.core import export as export_mod
+
+        def fill(self, bag_frame, topics, format, output_dir, **kw):
+            (Path(output_dir) / "half.csv").write_bytes(b"x" * 1000)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(export_mod.Exporter, "export", fill)
+        ctx = tools.make_context(tmp_path / "out")
+        e = tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data"], "format": "csv"}, ctx)["error"]
+        assert e["code"] == "tool_failed" and "Free space on that disk" in e["hint"]
+        assert not list(ctx.out_dir.glob(".partial-*"))
+
+    def test_failed_sync_removes_its_partial_folder(self, demo_bag, tmp_path, monkeypatch):
+        import pyarrow.parquet as pq
+
+        class Full(pq.ParquetWriter):
+            def write_table(self, *a, **kw):
+                raise OSError("[errno 28] No space left on device")
+
+        monkeypatch.setattr(pq, "ParquetWriter", Full)
+        ctx = tools.make_context(tmp_path / "out")
+        e = tools.call("sync_topics", {"bag": str(demo_bag), "topics": ["/imu/data", "/joint_states"]},
+                       ctx)["error"]
+        assert e["code"] == "tool_failed" and "Free space" in e["hint"]
+        assert not list(ctx.out_dir.glob(".partial-*"))
+
+    def test_output_folder_deleted_mid_call_is_not_a_missing_bag(self, demo_bag, tmp_path, monkeypatch):
+        """DA-E2E-08: FileNotFoundError on the output side came back as not_found with the
+        find_bags hint."""
+        import shutil
+
+        import pyarrow.parquet as pq
+
+        real = pq.ParquetWriter
+
+        def gone(path, *a, **kw):
+            shutil.rmtree(Path(path).parent.parent)
+            return real(path, *a, **kw)
+
+        monkeypatch.setattr(pq, "ParquetWriter", gone)
+        ctx = tools.make_context(tmp_path / "out")
+        e = tools.call("sync_topics", {"bag": str(demo_bag), "topics": ["/imu/data", "/joint_states"]},
+                       ctx)["error"]
+        assert e["code"] == "tool_failed" and str(ctx.out_dir) in e["message"], e
+        assert "find_bags" not in e.get("hint", "")
+
+
+    def test_output_folder_match_is_a_path_not_a_prefix(self, tmp_path):
+        ctx = tools.make_context(tmp_path / "out")
+        token = tools._current.set(ctx)
+        try:
+            assert tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}/x.parquet'"), ctx)
+            assert not tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}2/x.parquet'"), ctx)
+            # A full disk under another folder names that file, not the output folder.
+            e = tools._os_error(OSError(28, "No space left on device", str(tmp_path / "cache" / "x")))
+            assert "cache" in e.message and "output folder" not in e.message
+        finally:
+            tools._current.reset(token)
+
+
+class TestDamagedChunk:
+    def test_corrupt_compressed_chunk_is_a_damaged_bag_not_a_bug(self, tmp_path):
+        """DA-E2E-05: 4,000 bad bytes inside a compressed chunk raised ZstdError, reported as
+        internal_error "This is a bug in Resurrector" while bag_summary read the summary fine."""
+        bag = tmp_path / "damaged.mcap"
+        generate_bag(bag, BagConfig(duration_sec=5.0))
+        data = bytearray(bag.read_bytes())
+        at = len(data) // 3
+        data[at:at + 4000] = os.urandom(4000)
+        bag.write_bytes(bytes(data))
+        ctx = tools.make_context(tmp_path / "out")
+        assert "error" not in tools.call("bag_summary", {"bag": str(bag)}, ctx)
+        e = tools.call("health_check", {"bag": str(bag)}, ctx)["error"]
+        assert e["code"] == "tool_failed" and "mcap recover" in e["hint"], e
+
+    @pytest.mark.parametrize("exc", [
+        "zstd", RuntimeError("LZ4F_decompress failed with code: ERROR_contentChecksum_invalid"), "struct",
+    ])
+    def test_decompression_and_record_errors_map_to_the_damaged_bag_error(self, exc):
+        from types import SimpleNamespace as NS
+
+        from resurrector.ingest import fast_mcap
+
+        if exc == "zstd":
+            zstandard = pytest.importorskip("zstandard")
+            exc = zstandard.ZstdError("decompression error: Data corruption detected")
+        elif exc == "struct":  # a message index cut short, as the chunk reader meets it
+            ci = NS(chunk_start_offset=0, chunk_length=0, message_index_offsets={1: 0})
+            with pytest.raises(__import__("struct").error) as info:
+                fast_mcap._index_offsets(b"\x07", ci, None)
+            exc = info.value
+        for e in (exc, fast_mcap._Unreadable("chunk records overrun their length")):
+            err = tools._map_exception(e)["error"]
+            assert err["code"] == "tool_failed" and "mcap recover" in err["hint"], err
+
+    def test_struct_error_outside_the_chunk_reader_is_still_a_bug(self):
+        """A decoder that misreads a sound message is ours to fix, not the user's bag."""
+        import struct
+
+        with pytest.raises(struct.error) as info:
+            struct.unpack_from("<Q", b"", 0)
+        assert tools._map_exception(info.value)["error"]["code"] == "internal_error"
+
+
+class TestSyncEmptyTopic:
+    def test_topic_with_no_messages_is_named(self, tmp_path):
+        """DA-E2E-11: /tf with 0 messages vanished from the table with no word."""
+        bag = _write_bag(tmp_path / "s.mcap", ["/a", "/b"], undecodable=(), silent=("/tf",))
+        ctx = tools.make_context(tmp_path / "out")
+        r = tools.call("sync_topics", {"bag": str(bag), "topics": ["/tf", "/a", "/b"]}, ctx)
+        assert r["no_messages"] == ["/tf"] and "no columns" in r["no_messages_note"], r
+        assert not any(c.startswith("tf__") for c in r["preview"][0])
+        e = tools.call("sync_topics", {"bag": str(bag), "topics": ["/tf", "/a"], "anchor": "/tf"}, ctx)["error"]
+        assert e["code"] == "invalid_arguments" and "/tf has no messages" in e["message"]
+        r = tools.call("sync_topics", {"bag": str(bag), "topics": ["/tf", "/a", "/b"],
+                                       "start": 0.5, "end": 1.0}, ctx)
+        assert r["no_messages"] == ["/tf"]
+
+
+def test_decoders_json_entry_from_another_workspace_is_not_a_warning(tmp_path, monkeypatch, caplog):
+    """DA-E2E-33: decoders.json is shared by every workspace; each `resurrector tool` call from
+    another project printed a skip warning the agent reads in its shell output."""
+    allowed = tmp_path / "here"
+    allowed.mkdir()
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "decoders.json").write_text(json.dumps({"paths": ["/opt/other/ws/src"]}))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
+    with caplog.at_level(logging.WARNING, logger="resurrector.agent"):
+        tools.make_context(allowed / "out")
+    assert "decoders.json" not in caplog.text
+
+
+
+class TestExportPayloadNote:
+    def test_parquet_export_names_image_and_cloud_topics_it_writes_no_payload_for(self, demo_bag, tmp_path,
+                                                                                   monkeypatch):
+        """DA-E2E-06: 8,854 camera frames exported to a 154 KB Parquet of headers and sizes, and
+        a lidar topic with no points, with nothing in the result saying so."""
+        import pyarrow.parquet as pq
+
+        from resurrector.demo.scene_bag import generate_scene_bag
+
+        ctx = tools.make_context(tmp_path / "out")
+        r = tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data", "/camera/rgb"]}, ctx)
+        assert r["payload_left_out"] == [{"topic": "/camera/rgb", "type": "sensor_msgs/msg/Image"}], r
+        assert "format=lerobot" in r["payload_note"] and "export-frames" in r["payload_note"]
+        assert "pixels" in r["payload_note"] and "point" not in r["payload_note"]
+        cam = next(Path(r["path"]).rglob("*camera*.parquet"))
+        assert "data_length" in pq.read_schema(cam).names and "data" not in pq.read_schema(cam).names
+        only_imu = tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data"]}, ctx)
+        assert "payload_left_out" not in only_imu and "payload_note" not in only_imu
+
+        scene = generate_scene_bag(tmp_path / "scene.mcap")
+        r = tools.call("export", {"bag": str(scene), "topics": ["/lidar/points"]}, ctx)
+        assert r["payload_left_out"] == [{"topic": "/lidar/points", "type": "sensor_msgs/msg/PointCloud2"}]
+        assert "decode_pointcloud2_xyz" in r["payload_note"] and "lerobot" not in r["payload_note"]
+
+    def test_lerobot_writes_the_images_but_not_the_points(self, demo_bag, tmp_path):
+        from resurrector.demo.scene_bag import generate_scene_bag
+
+        bf = tools._open_bag(str(demo_bag))
+        assert tools._payload_note(bf, ["/camera/rgb", "/imu/data"], "lerobot", None) == {}
+        assert tools._payload_note(bf, None, "csv", "images")["payload_left_out_total"] >= 1
+        scene = tools._open_bag(str(generate_scene_bag(tmp_path / "scene.mcap")))
+        note = tools._payload_note(scene, ["/lidar/points"], "lerobot", None)
+        assert [x["topic"] for x in note["payload_left_out"]] == ["/lidar/points"]

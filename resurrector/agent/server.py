@@ -104,6 +104,12 @@ _MODERN_PROTOCOL = "2026-07-28"  # elicitation rides InputRequiredResult from th
 # error with follow_up instead.
 ELICIT_ENV = "RESURRECTOR_ELICIT"
 _OFF_VALUES = {"0", "false", "no", "off"}
+# Cancel flags of the calls running now, so Ctrl-C can stop them (see _on_sigint).
+_RUNNING: set[threading.Event] = set()
+_RUNNING_LOCK = threading.Lock()
+# How long Ctrl-C waits for running calls to reach their next tick (each
+# then logs its cancel) before the process exits anyway.
+SIGINT_GRACE_SEC = 5.0
 # Per tools/call: whether the resolver asked the user, and whether the tool
 # body started. A failed or cancelled question happens in the SDK, before
 # the wrapper runs; call_tool reads this to fall back or log it.
@@ -461,7 +467,13 @@ def _frame_image(result: dict[str, Any], data: bytes | None):
 
 
 def _work(name: str, args: dict, ctx: tools.AgentContext, choice, base: tools.AgentContext):
-    result = _run_tool(name, args, ctx, choice)
+    with _RUNNING_LOCK:
+        _RUNNING.add(ctx.cancel)
+    try:
+        result = _run_tool(name, args, ctx, choice)
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING.discard(ctx.cancel)
     base._decoders_mtime = ctx._decoders_mtime  # spare the next call a decoders.json re-read
     image = _frame_image(result, ctx.frame_jpeg) if name == "get_frame" and "error" not in result else None
     return result, image
@@ -620,14 +632,15 @@ def _server_class():
         def _log_unanswered(self, name: str, arguments: dict, seconds: float) -> None:
             """R5e for a cancel while the user's answer was pending (before 2026-07-28 the
             question is a mid-call request, so the answer time counts against the host's timeout)."""
-            fix = tools._raise_timeout_hint(tools.suggest_timeout(seconds))
-            logger.warning("%s was cancelled by the agent host after %.0f s, while the question about "
-                           "undecodable topics was waiting for the user's answer; it didn't run. The time the "
-                           "user takes to answer counts against the host's tool timeout. If the host stopped "
-                           "it at its tool timeout: %s", name, seconds, fix)
+            text, fix = tools.cancel_note(
+                name, seconds, self.agent_ctx.tool_timeout_sec,
+                while_=", while the question about undecodable topics was waiting for the user's answer "
+                       "(the answer time counts against the host's tool timeout); it didn't run")
+            logger.warning("%s", text)
             err = tools.ToolError("cancelled", "Cancelled by the agent host while the question about "
                                                "undecodable topics was waiting for the user's answer.").to_dict()
-            tools._log_call(self.agent_ctx, name, dict(arguments), err, seconds, 0, 0, cancelled=True)
+            tools._log_call(self.agent_ctx, name, dict(arguments), err, seconds, 0, 0, cancelled=True,
+                            fix_timeout_sec=fix)
 
     return ResurrectorServer
 
@@ -864,11 +877,49 @@ def quiet_stdout():
             os.close(saved)
 
 
+def _on_sigint(signum, frame) -> None:
+    """Ctrl-C on ``resurrector mcp`` (stdio): cancel the running calls, then exit 130.
+
+    Without this the SDK's stdin reader thread keeps the process alive after
+    KeyboardInterrupt, idle or mid-call. Each running call stops at its next
+    tick and logs its cancel; after :data:`SIGINT_GRACE_SEC` the process
+    exits anyway. A second Ctrl-C exits at once.
+    """
+    if getattr(_on_sigint, "stopping", False):
+        os._exit(130)
+    _on_sigint.stopping = True
+    with _RUNNING_LOCK:
+        flags = list(_RUNNING)
+    for flag in flags:
+        flag.set()
+    logger.warning("Interrupted: cancelling %d running call(s) and stopping the server.", len(flags))
+
+    def finish() -> None:
+        deadline = time.monotonic() + SIGINT_GRACE_SEC
+        while time.monotonic() < deadline:
+            with _RUNNING_LOCK:
+                if not _RUNNING:
+                    break
+            time.sleep(0.02)
+        for stream in (sys.stderr, sys.__stderr__):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        os._exit(130)
+
+    threading.Thread(target=finish, name="resurrector-sigint", daemon=True).start()
+
+
 def run(out_dir: str | None = None, http: bool = False, port: int = 8765) -> None:
     """Serve over stdio, or over streamable HTTP on 127.0.0.1 with Host/Origin checks."""
     with quiet_stdout():
         server = build_server(out_dir)
     if not http:
+        import signal
+
+        _on_sigint.stopping = False
+        # Set before the event loop starts: asyncio.Runner then leaves it in place.
+        with contextlib.suppress(ValueError):  # not the main thread (run() from a test thread)
+            signal.signal(signal.SIGINT, _on_sigint)
         server.run("stdio")
         return
     import anyio

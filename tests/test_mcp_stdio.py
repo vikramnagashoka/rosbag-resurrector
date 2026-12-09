@@ -289,6 +289,118 @@ def test_server_run_from_python_keeps_stdout_clean(tmp_path, bags):
     assert "noise: env decoder at import" in proc.stderr and "noise: env decoder fd 1" in proc.stderr
 
 
+# ---------------------------------------------------------------- Ctrl-C, and a server started in /
+
+
+# Holds every call at its first tick until the call is cancelled (or 60 s), and
+# marks that it got there, so SIGINT lands mid-call every time.
+SLOW_TICK = """\
+import os, time
+from pathlib import Path
+import resurrector.agent.tools as t
+
+_tick = t.AgentContext.tick
+
+def tick(self, *a, **kw):
+    _tick(self, *a, **kw)
+    Path(os.environ["TICK_MARKER"]).touch()
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not (self.cancel is not None and self.cancel.is_set()):
+        time.sleep(0.02)
+    return _tick(self, *a, **kw)
+
+t.AgentContext.tick = tick
+"""
+
+
+def _initialized(srv: RawServer) -> None:
+    srv.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "stdio-test", "version": "0"}})
+    srv.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT to a child needs a console group on Windows")
+def test_ctrl_c_stops_the_server_idle(tmp_path):
+    """DA-E2E-10: SIGINT left `resurrector mcp` running (still up 30 s later, idle)."""
+    import signal
+
+    srv = RawServer(tmp_path, env=_env(tmp_path))
+    try:
+        _initialized(srv)
+        srv.proc.send_signal(signal.SIGINT)
+        assert srv.proc.wait(timeout=20) == 130
+    finally:
+        srv.close()
+    assert "Interrupted" in srv.stderr()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT to a child needs a console group on Windows")
+def test_ctrl_c_mid_call_cancels_it_and_exits(tmp_path, bags):
+    """DA-E2E-10: SIGINT mid sync_topics left the server running 120 s later. Now it sets the
+    call's cancel flag (the call stops at its next tick and logs the cancel) and exits."""
+    import signal
+
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(SLOW_TICK)
+    marker = tmp_path / "ticked"
+    env = _env(tmp_path, TICK_MARKER=str(marker))
+    env["PYTHONPATH"] = os.pathsep.join([str(hook), env["PYTHONPATH"]])
+    srv = RawServer(tmp_path, env=env)
+    try:
+        _initialized(srv)
+        srv.send({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                  "params": {"name": "topic_stats", "arguments": {"bag": str(bags["demo"]), "topic": "/imu/data"}}})
+        deadline = time.monotonic() + 60
+        while not marker.exists():
+            assert time.monotonic() < deadline and srv.proc.poll() is None, srv.stderr()[-2000:]
+            time.sleep(0.05)
+        started = time.monotonic()
+        srv.proc.send_signal(signal.SIGINT)
+        assert srv.proc.wait(timeout=20) == 130
+        assert time.monotonic() - started < 10
+    finally:
+        srv.close()
+    entry = json.loads((tmp_path / "home" / "agent_calls.jsonl").read_text().splitlines()[-1])
+    assert entry["tool"] == "topic_stats" and entry["cancelled"] and entry["code"] == "cancelled", entry
+    assert "Interrupted: cancelling 1 running call(s)" in srv.stderr()
+
+
+def test_server_started_in_root_reads_only_the_default_folders_and_writes_under_home(tmp_path, bags):
+    """DA-E2E-04: a registry-style entry (`rosbag-resurrector mcp`, no --out) started with cwd /
+    allowed every path (load_definitions scanned /usr/share) and failed get_frame on
+    /resurrector_out (read-only)."""
+    proc = subprocess.Popen([sys.executable, "-m", "resurrector", "mcp"], cwd="/", env=_env(tmp_path),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "load_definitions", "arguments": {"path": "/usr/share"}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "get_frame", "arguments": {"bag": str(bags["demo"]), "topic": "/camera/rgb",
+                                                           "time_sec": 1.0}}},
+        ]
+        for m in msgs:
+            proc.stdin.write(json.dumps(m) + "\n")
+        proc.stdin.flush()
+        replies = {}
+        while len(replies) < 3:
+            msg = json.loads(proc.stdout.readline())
+            if "id" in msg:
+                replies[msg["id"]] = msg
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+    denied = json.loads(replies[2]["result"]["content"][0]["text"])
+    assert denied["error"]["code"] == "path_not_allowed" and "/" not in denied["error"]["allowed_roots"]
+    frame = json.loads(replies[3]["result"]["content"][0]["text"])
+    assert "error" not in frame, frame
+    assert Path(frame["path"]).is_relative_to((tmp_path / "home" / "out").resolve())
+
+
 # ---------------------------------------------------------------- --http
 
 
