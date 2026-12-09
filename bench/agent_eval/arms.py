@@ -135,7 +135,8 @@ def source_info(src: Path) -> dict:
     diff = g("diff", "HEAD")
     return {"commit": g("rev-parse", "HEAD").strip(), "branch": g("rev-parse", "--abbrev-ref", "HEAD").strip(),
             "dirty": bool(g("status", "--porcelain", "--untracked-files=no").strip()),
-            "diff_sha": hashlib.sha256(diff.encode()).hexdigest()[:16] if diff else ""}
+            "diff_sha": hashlib.sha256(diff.encode()).hexdigest()[:16] if diff else "",
+            "tag": g("describe", "--exact-match", "--tags", "HEAD").strip()}
 
 
 def source_mismatch(envs: Envs, src: Path) -> str:

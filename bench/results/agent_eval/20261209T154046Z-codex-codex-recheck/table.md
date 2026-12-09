@@ -2,6 +2,8 @@
 
 resurrector 0.9.0 at `b67422366`, hosts codex codex-cli 0.172.0, settings {"claude_model": "fable", "claude_effort": "xhigh", "max_budget_usd": 5.0, "codex_model": "gpt-6-astra", "codex_effort": "high", "codex_tool_timeout_sec": 900}. 
 
+**Not a release build** (an untagged tree): the tool outputs these agents saw can differ from what ships. Quote numbers from a run on the release candidate.
+
 Per-call time limits: Claude Bash and MCP 900 s each; Codex MCP 900 s, Codex shell set by the model per command; codex exec has no flag for it. Run limit 900 s.
 
 ## By arm

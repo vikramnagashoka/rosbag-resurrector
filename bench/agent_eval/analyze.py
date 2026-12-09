@@ -413,6 +413,17 @@ def _rule_line(r: dict) -> str:
     return f"- **{r['rule']}**: {state}. " + "; ".join(parts)
 
 
+def tree_note(git: dict) -> str:
+    """What the header says about the tree measured: tool outputs change between commits (result
+    fields, hints, caps), so numbers from an untagged or modified tree aren't the release's."""
+    tag, dirty = str(git.get("tag") or ""), bool(git.get("dirty"))
+    if tag.startswith("v") and not dirty:
+        return f"Release tree: tag `{tag}`.\n"
+    why = "a modified tree" if dirty else "an untagged tree"
+    return (f"**Not a release build** ({why}{', tag ' + tag if tag else ''}): the tool outputs these agents saw "
+            f"can differ from what ships. Quote numbers from a run on the release candidate.\n")
+
+
 def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list[dict], doc: dict,
                  expanded: dict | None = None, details: bool = True) -> str:
     """summary.csv, decisions.json and table.md for one results folder; returns the Markdown.
@@ -436,6 +447,7 @@ def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list
                   f"hosts {', '.join(f'{h} {v}' for h, v in meta.get('host_versions', {}).items()) or meta.get('hosts')}, "
                   f"settings {json.dumps(meta.get('settings', {}))}. "
                   f"{'Dry run with the fake agent: no model calls.' if meta.get('dry_run') else ''}\n")
+        md.append(tree_note(meta.get("git") or {}))
     limits = meta.get("per_call_limits")
     if limits:
         md.append(f"Per-call time limits: Claude Bash and MCP {limits['claude']['mcp_tool_s']:g} s each; Codex MCP "
