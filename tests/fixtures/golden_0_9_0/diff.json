@@ -1,0 +1,48 @@
+{
+  "bag_a": "<BAGS>/a.mcap",
+  "bag_b": "<BAGS>/b.mcap",
+  "topics_added": [],
+  "topics_removed": [],
+  "topic_changes": [
+    {
+      "topic": "/camera/rgb",
+      "kind": "rate",
+      "detail": "rate 30.1 Hz \u2192 21.1 Hz (-30%)",
+      "a_value": 30.08,
+      "b_value": 21.05
+    },
+    {
+      "topic": "/camera/rgb",
+      "kind": "count",
+      "detail": "count 60 \u2192 42 (-18)",
+      "a_value": 60,
+      "b_value": 42
+    },
+    {
+      "topic": "/lidar/scan",
+      "kind": "rate",
+      "detail": "rate 10.0 Hz \u2192 6.0 Hz (-40%)",
+      "a_value": 10.03,
+      "b_value": 6.02
+    },
+    {
+      "topic": "/lidar/scan",
+      "kind": "count",
+      "detail": "count 20 \u2192 12 (-8)",
+      "a_value": 20,
+      "b_value": 12
+    }
+  ],
+  "duration_a_sec": 1.995,
+  "duration_b_sec": 1.995,
+  "duration_delta_sec": 0.0,
+  "message_count_a": 700,
+  "message_count_b": 674,
+  "message_count_delta": -26,
+  "summary": {
+    "topics_added": 0,
+    "topics_removed": 0,
+    "topic_changes": 4,
+    "has_changes": true
+  }
+}

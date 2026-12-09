@@ -10,9 +10,10 @@ Usage::
     python chunked_template.py run.mcap /imu/data --fields linear_acceleration.x --start 10 --end 20
 
 ``--start``/``--end`` are seconds from the bag's first message, the time
-base the agent tools use. Output: count, rate, and per numeric field its
-count, min, max, mean, std and nulls (the same numbers as the
-``topic_stats`` tool).
+base the agent tools use; both ends are included. Output: count, rate
+(null under 2 messages), and per numeric field its count, min, max, mean,
+std and nulls: the same numbers as the ``topic_stats`` tool, which also
+refuses the same windows and unknown fields (exit 1, reason on stderr).
 """
 
 from __future__ import annotations
@@ -59,6 +60,11 @@ class Running:
                 "std": math.sqrt(self.m2 / self.n), "nulls": self.nulls}
 
 
+def fail(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Per-field statistics of one topic, streamed in chunks.")
     ap.add_argument("bag")
@@ -71,33 +77,57 @@ def main(argv: list[str] | None = None) -> int:
 
     bf = BagFrame(args.bag)  # reads the bag's summary, not its messages
     if args.topic not in bf.topic_names:
-        print(f"No topic {args.topic} in {args.bag}. Topics: {', '.join(bf.topic_names)}", file=sys.stderr)
-        return 1
-    start = args.start if args.start is not None else 0.0
-    end = args.end if args.end is not None else bf.duration_sec
-    windowed = args.start is not None or args.end is not None
-    view = bf.time_slice(start, end)[args.topic] if windowed else bf[args.topic]
+        return fail(f"No topic {args.topic} in {args.bag}. Topics: {', '.join(bf.topic_names)}")
+    dur = bf.duration_sec
+    start = 0.0 if args.start is None else args.start
+    end = dur if args.end is None else args.end
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end < 0:
+        return fail(f"start and end are finite seconds from the bag's first message (0 to {dur:.3f} s).")
+    if start > dur:
+        return fail(f"start ({start} s) is after the bag ends ({dur:.3f} s).")
+    if end < start:
+        return fail(f"end ({end}) is before start ({start}).")
+    end = min(end, dur)
+
+    # The window in nanoseconds, both ends included. time_slice is [start, end)
+    # and truncates, so slice a little wider and filter each chunk exactly.
+    t0 = bf.metadata.start_time_ns
+    lo = t0 + round(start * 1e9) if args.start is not None else None
+    hi = t0 + round(end * 1e9) if args.end is not None else None
+    windowed = lo is not None or hi is not None
+    view = bf.time_slice(start, end + 1e-6)[args.topic] if windowed else bf[args.topic]
 
     stats: dict[str, Running] = {}
     count = 0
+    fields = None
     try:
         for chunk in view.iter_chunks(chunk_size=args.chunk_size):
+            if lo is not None:
+                chunk = chunk.filter(pl.col("timestamp_ns") >= lo)
+            if hi is not None:
+                chunk = chunk.filter(pl.col("timestamp_ns") <= hi)
+            if chunk.height == 0:
+                continue
             count += chunk.height
-            numeric = [c for c, t in chunk.schema.items()
-                       if c not in SKIP and t.is_numeric() and t != pl.Boolean]
-            for col in args.fields or numeric:
+            if fields is None:  # from the first chunk, as topic_stats does
+                numeric = [c for c, t in chunk.schema.items()
+                           if c not in SKIP and t.is_numeric() and t != pl.Boolean]
+                missing = [f for f in args.fields or [] if f not in chunk.columns]
+                if missing:
+                    return fail(f"No field(s) {missing} on {args.topic}. Numeric fields include: "
+                                + ", ".join(numeric[:30]))
+                fields = [f for f in args.fields if f in numeric] if args.fields else numeric
+            for col in fields:
                 if col in chunk.columns:  # a field can be missing from some chunks
                     stats.setdefault(col, Running()).add(chunk[col])
     except UndecodableTopicError as e:
-        print(f"{e}\nLoad the topic's .msg definitions first (resurrector.load_decoders(path)).",
-              file=sys.stderr)
-        return 1
+        return fail(f"{e}\nLoad the topic's .msg definitions first (resurrector.load_decoders(path)).")
 
-    seconds = max(end - start, 1e-9)
     print(json.dumps({
         "bag": str(bf.path), "topic": args.topic,
         "window": {"start_sec": start, "end_sec": end},
-        "count": count, "rate_hz": round(count / seconds, 3),
+        # No rate from under 2 messages or a 0 s window.
+        "count": count, "rate_hz": round(count / (end - start), 3) if count >= 2 and end > start else None,
         "fields": {name: r.result() for name, r in stats.items()},
     }, indent=2))
     return 0

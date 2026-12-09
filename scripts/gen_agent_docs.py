@@ -7,8 +7,12 @@ Writes, for every skill in ``resurrector/agent/skills/``:
   read from :mod:`resurrector.agent.tools` and :mod:`resurrector.agent.budget`.
   Each skill gets its own copy because hosts install skills folder by
   folder, and a skill may only link to files inside its own folder.
-- ``metadata.resurrector-version`` in ``SKILL.md``: the package version the
-  skills ship in, so ``agent status`` can compare them with the install.
+- :data:`SKILLS_MIN_VERSION` everywhere a ``SKILL.md`` names a version:
+  ``metadata.resurrector-version``, the "needs resurrector X or newer"
+  line an agent checks before calling anything, and the CI pin
+  (``rosbag-resurrector==X``). It is the oldest release that has every
+  command the skills use, not the version they ship in: ``npx skills add``
+  installs them from the default branch, ahead of a release.
 
 ``tests/test_skills.py`` fails when any of this is stale. After changing a
 tool (name, arguments, defaults, docstring, caps) or bumping the version::
@@ -29,7 +33,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "resurrector" / "agent" / "skills"
 REFERENCE = Path("references") / "tools.md"
+# The oldest release with every command the skills use (`resurrector tool`,
+# `--json -`, `contract check` exit 2). Raise it when a skill starts using
+# something newer; the release that ships that change is the new value.
+SKILLS_MIN_VERSION = "0.10.0"
 _VERSION_LINE = re.compile(r'^(  resurrector-version: )"[^"]*"$', re.MULTILINE)
+# The other places a skill names that version.
+_VERSION_TEXT = (re.compile(r"(need resurrector )\d+\.\d+\.\d+( or newer)"),
+                 re.compile(r"(rosbag-resurrector==)\d+\.\d+\.\d+()"),
+                 re.compile(r"(the YAML above pins )\d+\.\d+\.\d+()"))
 
 
 def error_codes() -> list[str]:
@@ -131,20 +143,23 @@ def render_reference() -> str:
 
 
 def stamp_version(skill_md: str, version: str) -> str:
-    """``SKILL.md`` text with ``metadata.resurrector-version`` set to ``version``."""
+    """``SKILL.md`` text with ``metadata.resurrector-version``, the "need
+    resurrector X or newer" line and any ``rosbag-resurrector==X`` pin set
+    to ``version``."""
     if not _VERSION_LINE.search(skill_md):
         raise ValueError('SKILL.md has no `  resurrector-version: "..."` line under metadata')
-    return _VERSION_LINE.sub(rf'\g<1>"{version}"', skill_md, count=1)
+    skill_md = _VERSION_LINE.sub(rf'\g<1>"{version}"', skill_md, count=1)
+    for pattern in _VERSION_TEXT:
+        skill_md = pattern.sub(rf"\g<1>{version}\g<2>", skill_md)
+    return skill_md
 
 
 def planned_files() -> dict[Path, str]:
     """Every generated file and the text it should hold."""
-    from resurrector import __version__
-
     ref = render_reference()
     files: dict[Path, str] = {}
     for skill in sorted(p for p in SKILLS.iterdir() if (p / "SKILL.md").is_file()):
-        files[skill / "SKILL.md"] = stamp_version((skill / "SKILL.md").read_text(), __version__)
+        files[skill / "SKILL.md"] = stamp_version((skill / "SKILL.md").read_text(), SKILLS_MIN_VERSION)
         files[skill / REFERENCE] = ref
     return files
 

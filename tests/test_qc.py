@@ -235,3 +235,15 @@ class TestQCCLI:
         # Without the flag, errors still exit 0 (informational mode)
         rc, _, _ = _run_cli(str(tmp_dir / "ghost.mcap"))
         assert rc == 0
+
+    def test_fail_on_error_with_no_bags_fails(self, tmp_dir):
+        # Would catch: a CI folder gate passing when the artifact step fetched
+        # nothing (empty folder: n_bags 0, n_errors 0, exit 0 in 0.9.0).
+        empty = tmp_dir / "recordings"
+        empty.mkdir()
+        rc, out, err = _run_cli(str(empty), "--fail-on-error", "--json", "-")
+        assert rc == 1
+        assert json.loads(out)["summary"]["n_bags"] == 0  # the report still prints
+        assert "No .mcap bags found" in err and "nothing was checked" in err
+        # Without the gate flag it's still a report, exit 0.
+        assert _run_cli(str(empty))[0] == 0

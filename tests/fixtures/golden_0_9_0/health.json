@@ -1,0 +1,55 @@
+{
+  "<BAGS>/b.mcap": {
+    "score": 84,
+    "issues": [
+      {
+        "check": "message_rate_stability",
+        "severity": "warning",
+        "message": "Message rate dropped to 1.6Hz (expected ~21.1Hz) for 633ms",
+        "topic": "/camera/rgb",
+        "start_time": 1700000000.7666667
+      },
+      {
+        "check": "time_gaps",
+        "severity": "error",
+        "message": "Gap of 633.3ms detected (~12 missing messages)",
+        "topic": "/camera/rgb",
+        "start_time": 1700000000.7666667
+      },
+      {
+        "check": "message_rate_stability",
+        "severity": "warning",
+        "message": "Message rate dropped to 2.2Hz (expected ~6.0Hz) for 900ms",
+        "topic": "/lidar/scan",
+        "start_time": 1700000000.6
+      },
+      {
+        "check": "time_gaps",
+        "severity": "warning",
+        "message": "Gap of 400.0ms detected (~1 missing messages)",
+        "topic": "/lidar/scan",
+        "start_time": 1700000000.6
+      },
+      {
+        "check": "time_gaps",
+        "severity": "warning",
+        "message": "Gap of 500.0ms detected (~2 missing messages)",
+        "topic": "/lidar/scan",
+        "start_time": 1700000001.0
+      }
+    ],
+    "recommendations": [
+      "Topic /camera/rgb has message rate drops. Consider increasing buffer size or reducing recording frequency.",
+      "Topic /camera/rgb has 1 time gap(s). Check sensor connection stability or recording node health.",
+      "Topic /lidar/scan has 2 time gap(s). Check sensor connection stability or recording node health."
+    ],
+    "topic_scores": {
+      "/camera/compressed": 99,
+      "/camera/rgb": 59,
+      "/imu/data": 100,
+      "/joint_states": 99,
+      "/lidar/scan": 50,
+      "/tf": 100
+    }
+  }
+}

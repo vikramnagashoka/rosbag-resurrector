@@ -2,7 +2,7 @@
 name: resurrector-python
 description: Write Python against the resurrector library (BagFrame) to analyse ROS 2 bags (MCAP) without running out of memory. Use when writing a script, notebook or pipeline that reads bag topics, computes statistics, syncs topics or exports data, especially on large bags. Covers streaming with iter_chunks, materialize_ipc_cache, time_slice, bounded sync and export, and what LargeTopicError means.
 metadata:
-  resurrector-version: "0.9.0"
+  resurrector-version: "0.10.0"
 ---
 
 # Analyse bags in Python with bounded memory
@@ -20,6 +20,20 @@ Before writing code, look at the bag with the tools. With the `resurrector`
 MCP server connected, call them by name; without it, run them in a shell,
 which prints the same JSON. [references/tools.md](references/tools.md)
 lists every tool's arguments.
+
+**Version.** These steps need resurrector 0.10.0 or newer. If
+`resurrector tool --list` fails, or `resurrector --version` prints an
+older version, tell the user to upgrade Resurrector the way they
+installed it, and stop: retrying won't help.
+
+**The library.** Code imports `resurrector` from the project's Python, which
+is not where the `resurrector` command lives when it came from uv tool,
+pipx, uvx or the desktop app (the desktop app ships no Python library).
+Check with `python -c "import resurrector"` in the project's environment.
+If that fails, install the same version there:
+`pip install "rosbag-resurrector==<version>"` with the version
+`resurrector --version` prints (or `uv add` the same requirement in a uv
+project).
 
 ## Steps
 
@@ -44,8 +58,9 @@ lists every tool's arguments.
    Polars DataFrames with `timestamp_ns` and one column per field. Fold each
    chunk into running totals and drop it.
    [scripts/chunked_template.py](scripts/chunked_template.py) is a working
-   example (per-field count, min, max, mean, std); copy it and change what it
-   folds. Run it as `python scripts/chunked_template.py run.mcap /imu/data`.
+   example (per-field count, min, max, mean, std; the same numbers as
+   `topic_stats`); copy it and change what it folds. Run it as
+   `python scripts/chunked_template.py run.mcap /imu/data`.
 4. **Query with Polars, bounded.** `view.materialize_ipc_cache()` streams
    the topic to a temporary Arrow file; filter and aggregate lazily, and
    collect only the small result:

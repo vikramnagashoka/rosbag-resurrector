@@ -18,10 +18,12 @@ Format: YAML when pyyaml is importable (nicer to hand-edit), JSON always
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.exceptions import ContractError
 from resurrector.ingest.parser import parse_bag
 
 # How many /tf messages to sample when discovering frames. Frames are
@@ -30,6 +32,38 @@ _TF_SAMPLE_LIMIT = 500
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
 # so normal run-to-run jitter doesn't trip the contract.
 _DEFAULT_RATE_TOLERANCE = 0.2
+
+# The keys a contract may use, per level. Anything else is refused (see
+# ContractError); a key starting with "_" is a note and is skipped.
+CONTRACT_KEYS = ("version", "topics", "tf_frames")
+TOPIC_KEYS = ("type", "rate_hz")
+RATE_KEYS = ("min", "max")
+
+
+def _kind(v: Any) -> str:
+    return {dict: "a mapping", list: "a list", str: "a string", bool: "true/false",
+            type(None): "null"}.get(type(v), type(v).__name__)
+
+
+def _keys(d: Any, allowed: tuple[str, ...], where: str | None) -> dict:
+    """``d`` as a dict whose keys are all in ``allowed`` (notes, ``_``-keys, dropped)."""
+    if d is None:
+        return {}
+    if not isinstance(d, dict):
+        raise ContractError(f"expected a mapping, got {_kind(d)}", where)
+    for k in d:
+        if not isinstance(k, str) or not (k in allowed or k.startswith("_")):
+            raise ContractError(
+                f"unknown key {k!r}; allowed: {', '.join(allowed)} (start a key with _ for a note)", where)
+    return {k: v for k, v in d.items() if not k.startswith("_")}
+
+
+def _rate(v: Any, where: str) -> float | None:
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ContractError(f"{v!r} is not a number of Hz (write 25.0, not \"25 Hz\"; null for no limit)", where)
+    return float(v)
 
 
 @dataclass
@@ -50,13 +84,19 @@ class TopicContract:
         return d
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "TopicContract":
-        rate = d.get("rate_hz") or {}
-        return cls(
-            message_type=d.get("type"),
-            min_rate_hz=rate.get("min"),
-            max_rate_hz=rate.get("max"),
-        )
+    def from_dict(cls, d: dict[str, Any], name: str = "?") -> "TopicContract":
+        """Raises :class:`ContractError` on an unknown key or a value of the wrong type."""
+        where = f"topic {name}"
+        d = _keys(d, TOPIC_KEYS, where)
+        rate = _keys(d.get("rate_hz"), RATE_KEYS, f"{where}, rate_hz")
+        lo = _rate(rate.get("min"), f"{where}, rate_hz.min")
+        hi = _rate(rate.get("max"), f"{where}, rate_hz.max")
+        if lo is not None and hi is not None and lo > hi:
+            raise ContractError(f"min {lo} is above max {hi}, so every bag would fail", f"{where}, rate_hz")
+        mtype = d.get("type")
+        if mtype is not None and not isinstance(mtype, str):
+            raise ContractError(f"type must be a message type string, got {_kind(mtype)}", f"{where}, type")
+        return cls(message_type=mtype, min_rate_hz=lo, max_rate_hz=hi)
 
 
 @dataclass
@@ -74,19 +114,34 @@ class Contract:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Contract":
+        """Raises :class:`ContractError` on an unknown key or a value of the wrong type."""
+        d = _keys(d, CONTRACT_KEYS, None)
+        try:
+            version = int(d.get("version", 1))
+        except (TypeError, ValueError):
+            raise ContractError(f"version must be 1, got {d.get('version')!r}", "version") from None
+        if version != 1:
+            raise ContractError(f"version {version} isn't one this resurrector reads (1)", "version")
+        frames = d.get("tf_frames") or []
+        if not isinstance(frames, list) or not all(isinstance(f, str) for f in frames):
+            raise ContractError("tf_frames must be a list of frame names", "tf_frames")
+        topics = d.get("topics") or {}
+        if not isinstance(topics, dict):
+            raise ContractError(f"expected a mapping of topic names, got {_kind(topics)}", "topics")
         return cls(
-            version=int(d.get("version", 1)),
+            version=version,
             topics={
-                name: TopicContract.from_dict(tc or {})
-                for name, tc in (d.get("topics") or {}).items()
+                name: TopicContract.from_dict(tc, name)
+                for name, tc in topics.items() if not str(name).startswith("_")
             },
-            tf_frames=list(d.get("tf_frames") or []),
+            tf_frames=list(frames),
         )
 
 
 @dataclass
 class ContractViolation:
-    code: str  # missing_topic | wrong_type | rate_low | rate_high | missing_tf_frame
+    # missing_topic | no_messages | wrong_type | rate_low | rate_high | missing_tf_frame | bag_unreadable
+    code: str
     topic: str | None
     message: str
     severity: str = "error"
@@ -174,8 +229,9 @@ def infer_contract(
 ) -> Contract:
     """Infer a contract from known-good bags.
 
-    A topic is **required** if it appears in *every* provided bag (the strict,
-    useful default — a topic missing from one good run isn't a guarantee). Its
+    A topic is **required** if it recorded messages in *every* provided bag
+    (the strict, useful default: a topic missing from one good run isn't a
+    guarantee, and a channel declared with no messages isn't either). Its
     rate range is the observed [min, max] across bags, widened by
     ``rate_tolerance`` so normal jitter passes. Required TF frames are those
     present in every bag.
@@ -192,7 +248,7 @@ def infer_contract(
     for p in paths:
         meta = parse_bag(p).get_metadata()
         per_bag_topics.append({
-            ti.name: (ti.message_type, ti.frequency_hz) for ti in meta.topics
+            ti.name: (ti.message_type, ti.frequency_hz) for ti in meta.topics if ti.message_count > 0
         })
         per_bag_frames.append(_discover_tf_frames(p))
 
@@ -262,7 +318,23 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                     f"contract {tc.message_type!r}"
                 ),
             ))
+        if not ti.message_count:
+            result.violations.append(ContractViolation(
+                code="no_messages", topic=name,
+                message=f"Required topic {name!r} is declared but recorded no messages",
+            ))
+            continue
         hz = ti.frequency_hz
+        if (hz is None or hz <= 0) and tc.min_rate_hz is not None:
+            # Under 2 messages (or all at one time) there is no rate; a
+            # camera that died after one frame must not pass a minimum.
+            result.violations.append(ContractViolation(
+                code="rate_low", topic=name,
+                message=(
+                    f"{name}: {ti.message_count} message(s), no measurable rate; "
+                    f"contract min {tc.min_rate_hz:.1f} Hz"
+                ),
+            ))
         if hz is not None and hz > 0:
             if tc.min_rate_hz is not None and hz < tc.min_rate_hz:
                 result.violations.append(ContractViolation(
@@ -320,8 +392,18 @@ def save_contract(contract: Contract, path: str | Path) -> Path:
 
 
 def load_contract(path: str | Path) -> Contract:
+    """Read a contract file (.yaml/.yml, else JSON).
+
+    Raises:
+        ContractError: not UTF-8, not valid JSON/YAML, an unknown key, a
+            value of the wrong type, or a contract that requires nothing.
+        RuntimeError: a .yaml contract without pyyaml installed.
+    """
     path = Path(path)
-    text = path.read_text()
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # -sig: PowerShell 5 writes a BOM
+    except UnicodeDecodeError as e:
+        raise ContractError(f"not UTF-8 text ({e.reason} at byte {e.start})", path=path) from None
     if _is_yaml(path):
         try:
             import yaml
@@ -329,7 +411,20 @@ def load_contract(path: str | Path) -> Contract:
             raise RuntimeError(
                 "Reading a .yaml contract needs pyyaml (pip install pyyaml)."
             ) from e
-        data = yaml.safe_load(text)
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ContractError(f"not valid YAML: {' '.join(str(e).split())}", path=path) from None
     else:
-        data = json.loads(text)
-    return Contract.from_dict(data or {})
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ContractError(f"not valid JSON: {e.msg} at line {e.lineno} column {e.colno}",
+                                path=path) from None
+    try:
+        contract = Contract.from_dict(data)
+    except ContractError as e:
+        raise ContractError(e.problem, e.where, path) from None
+    if not contract.topics and not contract.tf_frames:
+        raise ContractError("it requires no topics and no TF frames, so every bag would pass", path=path)
+    return contract

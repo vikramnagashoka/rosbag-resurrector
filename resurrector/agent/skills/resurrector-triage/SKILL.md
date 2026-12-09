@@ -2,7 +2,7 @@
 name: resurrector-triage
 description: Investigate what happened in a ROS 2 bag (MCAP) recording with Resurrector's bag tools. Use for "why did the robot stop at 3:42", "what went wrong in this run", "is this recording usable", or "compare the good run and the bad run". Checks health, finds the moment in the data, explains the time window, looks at the camera frame, and writes a short incident report where every claim cites a bag, topic and time.
 metadata:
-  resurrector-version: "0.9.0"
+  resurrector-version: "0.10.0"
 ---
 
 # Triage a robot recording
@@ -36,6 +36,11 @@ resurrector tool sync_topics --args '{"bag": "run.mcap", "topics": ["/cmd_vel", 
   `/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector` (macOS
   app), or ask the user to run `command -v resurrector` in a terminal where
   it works and give you the path.
+
+**Version.** These steps need resurrector 0.10.0 or newer. If
+`resurrector tool --list` fails, or `resurrector --version` prints an
+older version, tell the user to upgrade Resurrector the way they
+installed it, and stop: retrying won't help.
 
 ## Steps
 
@@ -78,7 +83,10 @@ resurrector tool sync_topics --args '{"bag": "run.mcap", "topics": ["/cmd_vel", 
     tool result and names its bag, topic and time window. Say what you could
     not check. For a shareable HTML version:
     `resurrector report run.mcap -s 217 -e 227 -o incident.html --baseline good.mcap`
-    (add `--json -` to also get its findings as JSON on stdout).
+    (add `--json -` to also get its findings as JSON on stdout: up to 30
+    topics and 30 issues, with `topics_total` and `health_issues_total`;
+    the HTML has all of them). Like `explain_window`, it refuses a window
+    outside the bag.
 
 ## Pitfalls
 

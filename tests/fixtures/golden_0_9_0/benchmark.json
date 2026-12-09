@@ -1,0 +1,32 @@
+{
+  "bag_path": "<BAGS>/a.mcap",
+  "checks": [
+    {
+      "name": "rate:/imu/data",
+      "current": 200.5,
+      "baseline": 200.5,
+      "direction": "higher_is_better",
+      "tolerance": 0.1,
+      "regressed": false,
+      "delta": 0.0,
+      "delta_pct": 0.0,
+      "note": ""
+    },
+    {
+      "name": "health_score",
+      "current": 99.0,
+      "baseline": 84.0,
+      "direction": "higher_is_better",
+      "tolerance": 0.1,
+      "regressed": false,
+      "delta": 15.0,
+      "delta_pct": 0.17857142857142858,
+      "note": ""
+    }
+  ],
+  "summary": {
+    "n_metrics": 2,
+    "n_regressions": 0,
+    "regressed": false
+  }
+}

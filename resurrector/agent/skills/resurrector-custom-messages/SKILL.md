@@ -2,7 +2,7 @@
 name: resurrector-custom-messages
 description: Fix "undecodable_topics" errors from Resurrector's bag tools. A ROS 2 bag can carry topics with custom message types that can't be read without their .msg definitions. Finds the definitions in the user's workspace (or asks for them), loads them with load_definitions, and retries; if none exist, goes on with the health check and says which topics couldn't be read. Use when a tool returns undecodable_topics or bag_summary lists undecodable topics.
 metadata:
-  resurrector-version: "0.9.0"
+  resurrector-version: "0.10.0"
 ---
 
 # Load custom message definitions
@@ -29,6 +29,11 @@ the shell can't find `resurrector`, try `~/.local/bin/resurrector`,
 `.venv/bin/resurrector`, or
 `/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector`, or ask
 the user to run `command -v resurrector` in a terminal where it works.
+
+**Version.** These steps need resurrector 0.10.0 or newer. If
+`resurrector tool --list` fails, or `resurrector --version` prints an
+older version, tell the user to upgrade Resurrector the way they
+installed it, and stop: retrying won't help.
 
 ## Steps
 
@@ -58,8 +63,9 @@ the user to run `command -v resurrector` in a terminal where it works.
 ## Pitfalls
 
 - **`.msg` files only.** `load_definitions` refuses Python decoder files
-  because they run code. A user with a Python decoder starts the server
-  with it themselves: `resurrector mcp --decoders decoders.py`.
+  because they run code. A user with a Python decoder adds it to the
+  server's command in the host's MCP config
+  (`resurrector mcp --decoders decoders.py`) and restarts the host.
 - **Loading lasts, for the agent tools only.** The folder is remembered (in
   `decoders.json` under the Resurrector home folder) for later tool calls
   and other agent processes, so this is needed once per workspace. The
