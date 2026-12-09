@@ -1,3 +1,3 @@
-run_id,slot,host,task,arm,rep,seq,surface,tool,args,ok,code,truncated,bytes,ms
-20261209T094356Z-codex-smoke,t01_drops-a3-codex-r1,codex,t01_drops,3,1,1,mcp,bag_summary,"{""bag"": ""~/agent-eval-ws/ae210d3de19a/bags/robot_run.mcap""}",True,,False,1136,3.7
-20261209T094356Z-codex-smoke,t01_drops-a3-codex-r1,codex,t01_drops,3,1,2,mcp,health_check,"{""bag"": ""~/agent-eval-ws/ae210d3de19a/bags/robot_run.mcap"", ""topics"": null}",True,,False,2162,19.7
+run_id,slot,host,task,arm,rep,seq,surface,tool,ok,code,truncated,bytes,ms
+20261209T094356Z-codex-smoke,t01_drops-a3-codex-r1,codex,t01_drops,3,1,1,mcp,bag_summary,True,,False,1136,3.7
+20261209T094356Z-codex-smoke,t01_drops-a3-codex-r1,codex,t01_drops,3,1,2,mcp,health_check,True,,False,2162,19.7
