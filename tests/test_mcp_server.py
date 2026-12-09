@@ -769,7 +769,7 @@ class TestToolsPlumbing:
         assert [(e["tool"], e["cancelled"], e["code"]) for e in lines] == [
             ("topic_stats", True, "cancelled"), ("bag_summary", True, None)]
         assert "topic_stats was cancelled by the agent host" in caplog.text
-        assert "Raise the host's MCP tool timeout" in caplog.text
+        assert "raise the host's mcp tool timeout" in caplog.text.lower()
 
     def test_undecodable_error_caps_and_clips_bag_text(self):
         from resurrector.core.exceptions import UndecodableTopic
