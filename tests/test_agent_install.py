@@ -45,6 +45,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
     script = write_console_script(tmp_path / "venv" / "bin")
     monkeypatch.setattr(invocation, "this_executable", lambda: script)
+    # A pytest started from uvx or `uv run --with` would otherwise switch the server command to uvx.
+    monkeypatch.setattr(invocation, "install_kind", lambda: "venv")
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.chdir(ws)
