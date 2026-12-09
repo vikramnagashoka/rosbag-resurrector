@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, Dataset } from '../../api'
 import { runWithToast, useErrorToast } from '../../ErrorToast'
+import { addVersionHint, useCliPrefix } from '../../lib/cliCommand'
 import NotebookPageShell from '../NotebookPageShell'
 import ExportFailure, { type DatasetExportError } from '../../components/ExportFailure'
 
@@ -8,6 +9,7 @@ import ExportFailure, { type DatasetExportError } from '../../components/ExportF
 // create / delete / versions / export) in the notebook paper palette.
 
 export default function DatasetsPage() {
+  const cliPrefix = useCliPrefix()
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [selected, setSelected] = useState<Dataset | null>(null)
   const [creating, setCreating] = useState(false)
@@ -124,7 +126,7 @@ export default function DatasetsPage() {
               {!selected.versions || selected.versions.length === 0 ? (
                 <div className="nb-panel-empty nb-panel-empty-dashed">
                   No versions yet. Create one with{' '}
-                  <code>resurrector dataset add-version {selected.name} 1.0 …</code>
+                  <code>{addVersionHint(cliPrefix, selected.name)}</code>
                 </div>
               ) : (
                 <table className="nb-dtable">

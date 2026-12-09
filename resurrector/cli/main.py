@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -36,7 +38,9 @@ err_console = Console(stderr=True, soft_wrap=True)
 def _open_bag(path: Path):
     """``BagFrame(path)`` with its metadata read, or a one-line error on
     stderr and exit 1 when the path is missing, isn't a bag format, or
-    isn't a readable bag (not an MCAP at all, or cut off mid-write)."""
+    isn't a readable bag (not an MCAP at all, cut off mid-write, or
+    permission denied)."""
+    import errno
     import struct
 
     from mcap.exceptions import McapError
@@ -54,13 +58,133 @@ def _open_bag(path: Path):
         # needs converting).
         err_console.print(f"[red]Can't read {rich_escape(str(path))}: {rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
-    except (McapError, struct.error, OSError) as e:
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            # The reader seeks back from the end, past the start of a file
+            # too short to be an MCAP.
+            reason, what = _not_mcap_reason(e), path
+        else:  # permission denied: name the file, which may be inside a bag folder
+            reason, what = _os_reason(e), e.filename or path
+        err_console.print(f"[red]Can't read {rich_escape(str(what))}: {rich_escape(reason)}[/red]")
+        raise typer.Exit(1)
+    except (McapError, struct.error) as e:
         err_console.print(
-            f"[red]Can't read {rich_escape(str(path))}: it isn't an MCAP file, or "
-            f"it was cut off mid-write ({rich_escape(str(e) or type(e).__name__)})[/red]"
+            f"[red]Can't read {rich_escape(str(path))}: {rich_escape(_not_mcap_reason(e))}[/red]"
         )
         raise typer.Exit(1)
     return bf
+
+
+def _not_mcap_reason(e: BaseException) -> str:
+    """Why a bag's bytes didn't parse, for the struct / MCAP errors the
+    reader raises on a file that isn't an MCAP or was cut off mid-write."""
+    return f"it isn't an MCAP file, or it was cut off mid-write ({str(e) or type(e).__name__})"
+
+
+def _os_reason(e: OSError) -> str:
+    """An OSError's cause in words: "permission denied", not
+    "[Errno 13] Permission denied: '/abs/path'" (the caller names the path)."""
+    if isinstance(e, IsADirectoryError):
+        return "it's a folder"
+    if isinstance(e, (FileExistsError, NotADirectoryError)):
+        # mkdir(parents=True) met a file where a folder should be.
+        return "part of that path is a file, not a folder"
+    return e.strerror.lower() if e.strerror else str(e)
+
+
+def _scan_path(path: Path, full_hash: bool = False, on_skip=None) -> tuple[list, int]:
+    """``scan_path(path)`` and how many bags it skipped because they can't
+    be read. Each bag or folder it skipped is named in one yellow line on
+    stderr (or passed to ``on_skip(path, error)``); only bags count, since
+    an unreadable folder isn't a failed bag. A path that doesn't exist is a
+    one-line error and exit 1."""
+    from resurrector.ingest.scanner import is_bag_path, scan_path
+
+    skipped = 0
+
+    def skip(p: Path, e: OSError) -> None:
+        nonlocal skipped
+        p = Path(p)
+        is_bag = is_bag_path(p)
+        skipped += is_bag
+        if on_skip is not None:
+            on_skip(p, e)
+        else:
+            what = "" if is_bag else "folder "
+            err_console.print(f"[yellow]Can't read {what}{rich_escape(str(p))}: "
+                              f"{rich_escape(_os_reason(e))}. Skipped it.[/yellow]")
+
+    try:
+        files = scan_path(path, full_hash=full_hash, on_error=skip)
+    except OSError as e:
+        if e.filename is None:
+            # scan_path's own "Path does not exist: ..."
+            err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        else:
+            err_console.print(
+                f"[red]Can't read {rich_escape(str(e.filename))}: {rich_escape(_os_reason(e))}[/red]"
+            )
+        raise typer.Exit(1)
+    return files, skipped
+
+
+def _db_flag(db: Path | None) -> str:
+    """`` --db PATH`` for a command the CLI suggests, so following the hint
+    acts on the index this command used; "" for the default index."""
+    return f" --db {shlex.quote(str(db))}" if db else ""
+
+
+def _index_reason(path: Path, e: Exception) -> str:
+    """Why DuckDB couldn't open the index at ``path``, and what to do."""
+    import re
+
+    if isinstance(e, OSError):
+        return _os_reason(e)  # its folder couldn't be created
+    msg = str(e)
+    if "Conflicting lock" in msg or "Could not set lock" in msg:
+        pid = re.search(r"\(PID (\d+)\)", msg)
+        who = f"another process (PID {pid.group(1)})" if pid else "another process"
+        return (f"{who} has it open, such as resurrector watch or the dashboard. "
+                f"Try again when it's done, or pass another index with --db.")
+    if path.is_dir():
+        return (f"it's a folder. Pass an index file with --db, "
+                f"e.g. --db {shlex.quote(str(path / 'index.db'))}.")
+    if "not a valid DuckDB database" in msg:
+        return "it isn't a resurrector index. Pass another path with --db."
+    return (msg.removeprefix("IO Error: ").splitlines() or [type(e).__name__])[0]
+
+
+def _open_db(cls, db: Path | None):
+    """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
+    one-line error on stderr and exit 1 when its DuckDB file can't be
+    opened: locked by another process, a folder, not a DuckDB file."""
+    import duckdb
+
+    from resurrector.core.paths import default_index_path
+
+    try:
+        return cls(db) if db else cls()
+    except (duckdb.IOException, OSError) as e:
+        path = Path(db) if db else default_index_path()
+        err_console.print(
+            f"[red]Can't open the index {rich_escape(str(path))}: "
+            f"{rich_escape(_index_reason(path, e))}[/red]"
+        )
+        raise typer.Exit(1)
+
+
+def _open_index(db: Path | None = None):
+    """The bag index at ``db`` (default: the user's), via :func:`_open_db`."""
+    from resurrector.ingest.indexer import BagIndex
+
+    return _open_db(BagIndex, db)
+
+
+def _open_datasets(db: Path | None = None):
+    """A DatasetManager on the index at ``db``, via :func:`_open_db`."""
+    from resurrector.core.dataset import DatasetManager
+
+    return _open_db(DatasetManager, db)
 
 
 def _print_version_and_exit(value: bool) -> None:
@@ -92,13 +216,21 @@ def _root_callback(
 
 
 def _setup_logging(verbose: bool = False, log_file: str | None = None):
-    """Initialize logging based on CLI flags."""
+    """Initialize logging based on CLI flags. A --log-file that can't be
+    opened is a one-line error on stderr and exit 1."""
     from resurrector.logging_config import setup_logging
-    setup_logging(
-        level="DEBUG" if verbose else "WARNING",
-        log_file=log_file,
-        verbose=verbose,
-    )
+    try:
+        setup_logging(
+            level="DEBUG" if verbose else "WARNING",
+            log_file=log_file,
+            verbose=verbose,
+        )
+    except OSError as e:
+        err_console.print(
+            f"[red]Can't write the log file {rich_escape(str(log_file))}: "
+            f"{rich_escape(_os_reason(e))}. Pass another path with --log-file.[/red]"
+        )
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -139,20 +271,35 @@ def scan(
     fast on the first access. Use --skip-frame-index to defer that work.
     """
     _setup_logging(verbose, log_file)
-    from resurrector.ingest.scanner import scan_path
+    import struct
+
+    from mcap.exceptions import McapError
+
+    from resurrector.ingest.scanner import BAG_EXTENSIONS
     from resurrector.ingest.parser import parse_bag
-    from resurrector.ingest.indexer import BagIndex
     from resurrector.ingest.frame_index import build_frame_offsets, image_topics
     from resurrector.cli.formatters import create_progress, console as fmt_console
 
-    files = scan_path(path, full_hash=full_hash)
+    files, skipped = _scan_path(path, full_hash=full_hash)
+    if skipped and not files:
+        raise typer.Exit(1)  # each one is already named on stderr
     if not files:
+        if path.is_file():
+            *rest, last = sorted(BAG_EXTENSIONS)
+            exts = f"{', '.join(rest)} or {last}"
+            err_console.print(
+                f"[red]{rich_escape(str(path))} isn't a bag file. resurrector scan "
+                f"takes {exts} files, or a folder holding them.[/red]"
+            )
+            raise typer.Exit(1)
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    console.print(f"Found [cyan]{len(files)}[/cyan] bag file(s)")
+    total_bags = len(files) + skipped
+    console.print(f"Found [cyan]{total_bags}[/cyan] bag file(s)")
 
-    index = BagIndex(db) if db else BagIndex()
+    index = _open_index(db)
+    failed = skipped
     with create_progress() as progress:
         task = progress.add_task("Indexing bags...", total=len(files))
         for scanned_file in files:
@@ -187,12 +334,24 @@ def scan(
                         )
 
                 progress.advance(task)
+            except (McapError, struct.error) as e:
+                failed += 1
+                err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
+                                  f"{rich_escape(_not_mcap_reason(e))}[/red]")
+                progress.advance(task)
             except Exception as e:
-                console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: {rich_escape(str(e))}[/red]")
+                failed += 1
+                err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
+                                  f"{rich_escape(str(e))}[/red]")
                 progress.advance(task)
 
-    console.print(f"[green]Indexed {index.count()} bag(s) total.[/green]")
+    total = index.count()
     index.close()
+    if failed == total_bags:
+        # Nothing indexed: `resurrector scan x.mcap && ...` must not go on.
+        raise typer.Exit(1)
+    console.print(f"[green]Indexed {total_bags - failed} of {total_bags} bag(s). "
+                  f"The index holds {total}.[/green]")
 
 
 @app.command()
@@ -251,17 +410,16 @@ def health(
       Whole directory, machine-readable JSON output:
           resurrector health ./bags --format json --output report.json
     """
-    from resurrector.ingest.scanner import scan_path
     from resurrector.cli.formatters import print_health_report
 
+    unreadable = 0
     if path.is_dir():
-        files = scan_path(path)
+        files, unreadable = _scan_path(path)
         paths = [f.path for f in files]
     else:
         paths = [path]
 
     all_reports = {}
-    unreadable = 0
     for bag_path in paths:
         try:
             bf = _open_bag(bag_path)
@@ -302,7 +460,9 @@ def health(
             output.write_text(json_str)
             console.print(f"[green]Report saved to {output}[/green]")
         else:
-            console.print(json_str)
+            # Not console.print: Rich wraps long lines (a long bag path key
+            # broke the JSON when piped) and reads [brackets] as markup.
+            sys.stdout.write(json_str + "\n")
     if unreadable:
         raise typer.Exit(1)
 
@@ -490,10 +650,9 @@ def list_bags(
       Recent clean bags with IMU data:
           resurrector list --after 2026-01-01 --has-topic /imu/data --min-health 80
     """
-    from resurrector.ingest.indexer import BagIndex
     from resurrector.cli.formatters import print_bag_list
 
-    index = BagIndex(db) if db else BagIndex()
+    index = _open_index(db)
     bags = index.list_bags(
         after=after,
         before=before,
@@ -640,13 +799,19 @@ def export(
             )
         console.print(t)
         if any(p.extras_required for p in PRESETS.values()):
+            from resurrector.core.invocation import extra_install_command
+            from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON, missing_lerobot_error
+
+            # The commands for this install, by full path: soft_wrap keeps
+            # each on one line so it pastes whole.
             console.print(
-                "\n[dim]Extras required for some presets: "
-                "`pip install 'rosbag-resurrector\\[lerobot]'` (Python 3.12+) "
-                "for lerobot; `pip install 'rosbag-resurrector\\[all-exports]'` "
-                "for multimodal and rlds (rlds needs tensorflow, which the extra "
-                f"installs on {TENSORFLOW_WHERE}; "
-                "`resurrector doctor` checks this machine).[/dim]"
+                "\n[dim]Extras required for some presets:\n"
+                f"  lerobot (Python {'%d.%d' % LEROBOT_MIN_PYTHON}+): "
+                f"{rich_escape(missing_lerobot_error().install_command)}\n"
+                f"  multimodal and rlds: {rich_escape(extra_install_command('all-exports'))}\n"
+                f"rlds needs tensorflow, which the extra installs on {TENSORFLOW_WHERE}; "
+                "`resurrector doctor` checks this machine.[/dim]",
+                soft_wrap=True,
             )
         raise typer.Exit()
 
@@ -827,7 +992,7 @@ def publish(
             qc_summary=qc_summary, license=license_id, dry_run=dry_run,
         )
     except ImportError as e:
-        console.print(f"[red]{rich_escape(str(e))}[/red]")
+        console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
         raise typer.Exit(1)
 
     if result.dry_run:
@@ -1227,12 +1392,12 @@ def tag(
       resurrector tag bag.mcap --remove task          # remove all task tags
       resurrector tag bag.mcap                        # show current tags
     """
-    from resurrector.ingest.indexer import BagIndex
 
-    index = BagIndex(db) if db else BagIndex()
+    index = _open_index(db)
     bag = index.get_bag_by_path(path.resolve())
     if bag is None:
-        console.print(f"[red]Bag not found in index. Run 'resurrector scan' first.[/red]")
+        scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
+        err_console.print(f"[red]Bag not found in index. Run {rich_escape(scan_cmd)} first.[/red]")
         index.close()
         raise typer.Exit(1)
 
@@ -1365,7 +1530,7 @@ def quicklook(
 @app.command()
 def watch(
     path: Annotated[Path, typer.Argument(
-        help="Directory to monitor. Subdirectories are NOT watched recursively. "
+        help="Directory to monitor, subfolders included. "
              "e.g. resurrector watch ~/recordings",
     )],
     db: Annotated[Optional[Path], typer.Option("--db",
@@ -1380,23 +1545,26 @@ def watch(
 ):
     """Watch a folder for newly-recorded bags and index each one as it appears.
 
-    Long-running command: starts a poll loop, indexes every existing bag
-    once, then watches for new files. When a new bag is detected, scans
-    metadata, computes a health report, and writes both to the index.
-    Press Ctrl+C to stop.
-
-    Preconditions:
-      `pip install 'rosbag-resurrector[watch]'` (or just rely on the
-      built-in poll loop — the [watch] extra adds inotify-based detection
-      via watchdog for instant pickup).
+    Long-running command: first indexes the bags already in the folder
+    (skipping ones the index already holds unchanged), then checks the
+    folder every --interval seconds. A new or changed bag is indexed once
+    it looks the same on two checks in a row, so a bag still being
+    recorded or copied in waits until it's done: its metadata and a health
+    report go to the index. A bag that fails to index is tried again when
+    it changes. A bag it can't read is named once and tried again on
+    every check. Press Ctrl+C to stop.
 
     Example:
       resurrector watch ~/recordings --interval 2
     """
+    import os
+    import struct
     import time
-    from resurrector.ingest.scanner import scan_path, BAG_EXTENSIONS
+
+    from mcap.exceptions import McapError
+
+    from resurrector.ingest.scanner import scan_path
     from resurrector.ingest.parser import parse_bag
-    from resurrector.ingest.indexer import BagIndex
     from resurrector.core.bag_frame import BagFrame
     from resurrector.cli.formatters import health_badge
 
@@ -1404,40 +1572,89 @@ def watch(
         console.print(f"[red]Not a directory: {path}[/red]")
         raise typer.Exit(1)
 
-    index = BagIndex(db) if db else BagIndex()
-    seen: set[str] = set()
+    # Each unreadable bag or folder is named once, not on every check, and
+    # forgotten once a check reads it, so a later failure is named again.
+    unreadable: set[str] = set()
+    failing: set[str] = set()  # this check's
 
-    # Index existing files first
-    existing = scan_path(path)
-    for f in existing:
-        seen.add(str(f.path))
+    def skip(p: Path, e: OSError) -> None:
+        key = os.path.realpath(p)
+        failing.add(key)
+        if key not in unreadable:
+            unreadable.add(key)
+            err_console.print(f"[yellow]Can't read {rich_escape(str(p))}: {rich_escape(_os_reason(e))}. "
+                              f"Trying again every {interval}s.[/yellow]")
 
-    console.print(f"[bold]Watching[/bold] {path} (poll every {interval}s, {len(seen)} existing files)")
-    console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+    def index_bag(scanned) -> None:
+        try:
+            metadata = parse_bag(scanned.path).get_metadata()
+            bag_id = index.upsert_bag(scanned, metadata)
+            report = BagFrame(scanned.path).health_report()
+            index.update_health_score(bag_id, report.score)
+            console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
+            console.print(health_badge(report.score))
+        except (McapError, struct.error) as e:
+            console.print(f"  [red]Error: {rich_escape(_not_mcap_reason(e))}[/red]")
+        except Exception as e:
+            console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")
+
+    def up_to_date(scanned) -> bool:
+        bag = index.get_bag_by_path(scanned.path)
+        return (bag is not None and bag["health_score"] is not None
+                and bag["fingerprint"] == scanned.fingerprint and bag["mtime"] == scanned.mtime)
+
+    def signature(scanned) -> tuple:
+        return scanned.fingerprint, scanned.mtime, scanned.size_bytes
+
+    existing, _ = _scan_path(path, on_skip=skip)
+    index = _open_index(db)
+    # What each bag looked like when it was last indexed or tried. A bag that
+    # failed (cut off mid-write, still recording) is tried again once it changes.
+    tried = {str(f.path): signature(f) for f in existing}
+    # A new or changed bag waits here until a second check finds it unchanged,
+    # so one still being written isn't tried on every check.
+    settling: dict[str, tuple] = {}
 
     try:
+        todo = [f for f in existing if not up_to_date(f)]
+        for i, scanned in enumerate(todo, 1):
+            console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {scanned.path.name}")
+            index_bag(scanned)
+
+        console.print(f"[bold]Watching[/bold] {path} (poll every {interval}s, {len(tried)} bag(s) in it)")
+        console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+
         while True:
             time.sleep(interval)
-            current = scan_path(path)
+            failing.clear()
+            try:
+                current = scan_path(path, on_error=skip)
+            except OSError as e:
+                if not path.is_dir():
+                    err_console.print(f"[red]Stopped watching: {rich_escape(str(path))} is gone.[/red]")
+                    raise typer.Exit(1)
+                # A bag still being copied in, or deleted mid-scan, fails
+                # this poll only; the watch keeps going and tries again.
+                what = rich_escape(str(e.filename or e))
+                console.print(f"[yellow]Skipped this poll, can't read {what}: "
+                              f"{rich_escape(_os_reason(e))}. Trying again in {interval}s.[/yellow]")
+                continue
+            unreadable.intersection_update(failing)
             for scanned in current:
-                key = str(scanned.path)
-                if key not in seen:
-                    seen.add(key)
+                key, sig = str(scanned.path), signature(scanned)
+                if tried.get(key) == sig:
+                    settling.pop(key, None)
+                    continue
+                if settling.get(key) != sig:
+                    settling[key] = sig
+                    continue
+                del settling[key]
+                if key in tried:
+                    console.print(f"[cyan]Bag changed, indexing it again:[/cyan] {scanned.path.name}")
+                else:
                     console.print(f"[cyan]New bag detected:[/cyan] {scanned.path.name}")
-                    try:
-                        parser = parse_bag(scanned.path)
-                        metadata = parser.get_metadata()
-                        bag_id = index.upsert_bag(scanned, metadata)
-
-                        bf = BagFrame(scanned.path)
-                        report = bf.health_report()
-                        index.update_health_score(bag_id, report.score)
-
-                        badge = health_badge(report.score)
-                        console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
-                        console.print(badge)
-                    except Exception as e:
-                        console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")
+                tried[key] = sig
+                index_bag(scanned)
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
     finally:
@@ -1475,11 +1692,20 @@ def dataset_create(
       resurrector dataset create pick-place-experiments \\
           --desc "Pick-and-place runs across April"
     """
-    from resurrector.core.dataset import DatasetManager
-    mgr = DatasetManager(db)
-    did = mgr.create(name, description)
+    from resurrector.core.dataset import DatasetExistsError
+    mgr = _open_datasets(db)
+    try:
+        did = mgr.create(name, description)
+    except DatasetExistsError as e:
+        listing = f"resurrector dataset list{_db_flag(db)}"
+        err_console.print(
+            f"[red]{rich_escape(str(e))}. Choose another name; "
+            f"{rich_escape(listing)} shows the names in use.[/red]"
+        )
+        raise typer.Exit(1)
+    finally:
+        mgr.close()
     console.print(f"[green]Created dataset '{name}' (id={did})[/green]")
-    mgr.close()
 
 
 @dataset_app.command("add-version")
@@ -1530,21 +1756,49 @@ def dataset_add_version(
           -t /imu/data -t /joint_states \\
           --sync nearest --downsample 50 --format parquet
     """
-    from resurrector.core.dataset import DatasetManager, BagRef, SyncConfig
-    mgr = DatasetManager(db)
+    from resurrector.core.dataset import (
+        BagRef,
+        DatasetExistsError,
+        DatasetNotFoundError,
+        InvalidDatasetVersionError,
+        SyncConfig,
+    )
+    mgr = _open_datasets(db)
     bag_refs = [BagRef(path=str(b.resolve())) for b in bags]
     sync_cfg = SyncConfig(method=sync_method) if sync_method else None
-    vid = mgr.create_version(
-        dataset_name=name,
-        version=version,
-        bag_refs=bag_refs,
-        topics=topics,
-        sync_config=sync_cfg,
-        export_format=format,
-        downsample_hz=downsample,
-    )
+    listing = f"resurrector dataset list{_db_flag(db)}"
+    try:
+        vid = mgr.create_version(
+            dataset_name=name,
+            version=version,
+            bag_refs=bag_refs,
+            topics=topics,
+            sync_config=sync_cfg,
+            export_format=format,
+            downsample_hz=downsample,
+        )
+    except DatasetNotFoundError as e:
+        # "--" keeps a name with a leading dash from reading as an option,
+        # so --db has to come before it.
+        create = (f"resurrector dataset create{_db_flag(db)} "
+                  f"{'-- ' if name.startswith('-') else ''}{shlex.quote(name)}")
+        err_console.print(
+            f"[red]{rich_escape(str(e))}. Run {rich_escape(listing)} to see your "
+            f"datasets, or {rich_escape(create)} to make this one.[/red]"
+        )
+        raise typer.Exit(1)
+    except DatasetExistsError as e:
+        err_console.print(
+            f"[red]{rich_escape(str(e))}. Choose another version string; "
+            f"{rich_escape(listing)} shows each dataset's versions.[/red]"
+        )
+        raise typer.Exit(1)
+    except InvalidDatasetVersionError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
+    finally:
+        mgr.close()
     console.print(f"[green]Added version '{version}' (id={vid}) to dataset '{name}'[/green]")
-    mgr.close()
 
 
 @dataset_app.command("export")
@@ -1577,11 +1831,11 @@ def dataset_export(
       resurrector dataset export pick-place-experiments 1.0 -o ./datasets
     """
     from resurrector.cli import undecodable
-    from resurrector.core.dataset import DatasetManager, version_format_hint
+    from resurrector.core.dataset import UnreadableBagError, version_format_hint
     from resurrector.core.exceptions import UndecodableTopicError
     from resurrector.core.export import ExportError
     undecodable.load_paths(decoders)
-    mgr = DatasetManager(db)
+    mgr = _open_datasets(db)
     try:
         while True:
             # Raised before any bag is written, so exporting again is safe.
@@ -1601,11 +1855,26 @@ def dataset_export(
         # Unknown dataset or version. str(KeyError) would quote the message.
         err_console.print(f"[red]Export failed: {rich_escape(str(e.args[0] if e.args else e))}[/red]")
         raise typer.Exit(1)
+    except UnreadableBagError as e:
+        # A version's bags are fixed, so the way out is a version without it.
+        err_console.print(
+            f"[red]Export failed: {rich_escape(str(e))}. Replace that bag, or add a "
+            f"version without it (resurrector dataset add-version{rich_escape(_db_flag(db))}).[/red]"
+        )
+        raise typer.Exit(1)
     except (ValueError, FileExistsError) as e:
         # LeRobot's frame guards (LeRobotFrameShapeError / FormatError are
         # ValueErrors), an undecodable camera, an existing LeRobot target:
         # one line, as `resurrector export` prints them.
         err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
+    except FileNotFoundError as e:
+        # A bag moved or deleted after the version was added.
+        err_console.print(
+            f"[red]Export failed: {rich_escape(str(e))}. A version keeps the bag paths it "
+            f"was added with; add a new version with the bag's current path "
+            f"(resurrector dataset add-version{rich_escape(_db_flag(db))}).[/red]"
+        )
         raise typer.Exit(1)
     except ImportError as e:
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
@@ -1621,15 +1890,14 @@ def dataset_list(
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
 ):
-    """Show every dataset in the index, with name, description, and version count.
+    """Show every dataset in the index, with name, description, and versions.
 
     Example:
       resurrector dataset list
     """
-    from resurrector.core.dataset import DatasetManager
     from rich.table import Table
 
-    mgr = DatasetManager(db)
+    mgr = _open_datasets(db)
     datasets = mgr.list_datasets()
     if not datasets:
         console.print("[dim]No datasets found.[/dim]")
@@ -1639,14 +1907,16 @@ def dataset_list(
     table = Table(title="Datasets", show_header=True, header_style="bold")
     table.add_column("Name", style="cyan")
     table.add_column("Description")
-    table.add_column("Versions", justify="right")
+    table.add_column("Versions")
     table.add_column("Updated", style="dim")
 
     for ds in datasets:
+        # The labels, not a count: `dataset add-version` refuses a label in
+        # use and points here to see them.
         table.add_row(
-            ds["name"],
-            ds.get("description", ""),
-            str(len(ds.get("versions", []))),
+            rich_escape(ds["name"]),
+            rich_escape(ds.get("description", "") or ""),
+            rich_escape(", ".join(v["version"] for v in ds.get("versions", [])) or "none"),
             str(ds.get("updated_at", "")),
         )
 
@@ -1731,7 +2001,11 @@ def export_frames_cmd(
 
     exporter = Exporter()
     if video:
-        result = exporter.export_video(view, output, fps=fps)
+        try:
+            result = exporter.export_video(view, output, fps=fps)
+        except ImportError as e:  # no OpenCV: the message ends with the command that adds it
+            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+            raise typer.Exit(1)
         console.print(f"[green]Video exported to {result}[/green]")
     else:
         result = exporter.export_frames(
@@ -1805,32 +2079,44 @@ def index_frames_cmd(
       Re-index after the bag was edited or after upgrading the CLIP backend:
           resurrector index-frames experiment.mcap --force
     """
-    from resurrector.ingest.scanner import scan_path
-    from resurrector.ingest.indexer import BagIndex
     from resurrector.core.vision import FrameSearchEngine
     from resurrector.cli.formatters import create_progress
 
+    if not path.exists():
+        # Otherwise it reads as "Bag not indexed. Run 'resurrector scan'
+        # first", and scan then fails on the same path.
+        err_console.print(f"[red]Path does not exist: {rich_escape(str(path))}[/red]")
+        raise typer.Exit(1)
+
     # Collect bag files
+    skipped = 0
     if path.is_dir():
-        files = scan_path(path)
+        files, skipped = _scan_path(path)
         bag_paths = [f.path for f in files]
     else:
-        bag_paths = [path]
+        # The index stores the absolute path scan resolved.
+        bag_paths = [path.resolve()]
 
     if not bag_paths:
+        if skipped:
+            raise typer.Exit(1)  # each one is already named on stderr
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    index = BagIndex(db) if db else BagIndex()
+    index = _open_index(db)
     engine = FrameSearchEngine(index)
     total_frames = 0
+    failed = 0
+    scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
 
     with create_progress() as progress:
         task = progress.add_task("Indexing frames...", total=len(bag_paths))
         for bag_path in bag_paths:
             bag = index.get_bag_by_path(bag_path)
             if bag is None:
-                console.print(f"[yellow]Bag not indexed: {rich_escape(bag_path.name)}. Run 'resurrector scan' first.[/yellow]")
+                failed += 1
+                err_console.print(f"[yellow]Bag not indexed: {rich_escape(bag_path.name)}. "
+                                  f"Run {rich_escape(scan_cmd)} first.[/yellow]")
                 progress.advance(task)
                 continue
             try:
@@ -1841,11 +2127,15 @@ def index_frames_cmd(
                 )
                 total_frames += n
             except Exception as e:
-                console.print(f"[red]Error: {rich_escape(bag_path.name)}: {rich_escape(str(e))}[/red]")
+                failed += 1
+                err_console.print(f"[red]Error: {rich_escape(bag_path.name)}: {rich_escape(str(e))}[/red]")
             progress.advance(task)
 
-    console.print(f"[green]Indexed {total_frames} frames from {len(bag_paths)} bag(s).[/green]")
     index.close()
+    if failed == len(bag_paths):
+        # No bag got frame embeddings: a script must not carry on to search-frames.
+        raise typer.Exit(1)
+    console.print(f"[green]Indexed {total_frames} frames from {len(bag_paths) - failed} bag(s).[/green]")
 
 
 @app.command(name="search-frames")
@@ -1925,17 +2215,36 @@ def search_frames_cmd(
           resurrector search-frames "collision" --min-sim 0.30
     """
     from rich.table import Table
-    from resurrector.ingest.indexer import BagIndex
+
+    index = _open_index(db)
+    # Checked before anything loads CLIP: embedding the query downloads a
+    # ~600 MB model on first use, to search nothing. Exit 1, not the 0 of
+    # "No matching frames found": nothing was searched, and a script must
+    # not read this as "no frame shows the query". The dashboard's
+    # /api/search/frames answers the same case with a 409 and this wording.
+    if index.count_frame_embeddings() == 0:
+        index.close()
+        err_console.print(
+            "[yellow]No bags have CLIP frame embeddings yet. Index a bag with: "
+            f"resurrector index-frames <bag-path>{rich_escape(_db_flag(db))}[/yellow]"
+        )
+        raise typer.Exit(1)
+
     from resurrector.core.vision import FrameSearchEngine, save_search_results
 
-    index = BagIndex(db) if db else BagIndex()
     engine = FrameSearchEngine(index)
 
     if clips:
-        results = engine.search_temporal(
-            query, clip_duration_sec=clip_duration,
-            top_k=top_k, min_similarity=min_similarity,
-        )
+        try:
+            results = engine.search_temporal(
+                query, clip_duration_sec=clip_duration,
+                top_k=top_k, min_similarity=min_similarity,
+            )
+        except ImportError as e:
+            # Neither CLIP backend installed (frames indexed by another install).
+            index.close()
+            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+            raise typer.Exit(1)
         if not results:
             console.print("[dim]No matching clips found.[/dim]")
             index.close()
@@ -1964,9 +2273,14 @@ def search_frames_cmd(
             save_search_results(results, query, save, extract_clips=True)
             console.print(f"[green]Results saved to {save}[/green]")
     else:
-        results = engine.search(
-            query, top_k=top_k, min_similarity=min_similarity,
-        )
+        try:
+            results = engine.search(
+                query, top_k=top_k, min_similarity=min_similarity,
+            )
+        except ImportError as e:
+            index.close()
+            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+            raise typer.Exit(1)
         if not results:
             console.print("[dim]No matching frames found.[/dim]")
             index.close()
@@ -2186,7 +2500,8 @@ def dashboard(
 
     Scope of what the dashboard can scan is controlled by the
     RESURRECTOR_ALLOWED_ROOTS environment variable (os.pathsep-separated
-    list of directory roots). Defaults to the user's home directory.
+    list of directory roots). Defaults to the home folder, the temp
+    folder, the folder you start it from and RESURRECTOR_HOME.
 
     Example:
       resurrector dashboard
@@ -2217,11 +2532,13 @@ def dashboard(
 def doctor():
     """Verify the install: prints a pass/warn/fail grid for every dependency.
 
-    Two tables: "Core install" (Python version, MCAP parser, DuckDB
-    index, Polars, FastAPI, image decoding via Pillow — all required and
-    bundled) and "Optional extras" (MP4 video export, CLIP local + OpenAI
-    search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS export,
-    mcap CLI, ros2 CLI).
+    "Core install" (Python version, MCAP parser, DuckDB index, Polars,
+    FastAPI, image decoding via Pillow — all required and bundled);
+    "Command line" (whether typing `resurrector` in a new terminal runs
+    this install, with the fix for how it was installed; not counted in
+    the summary); and "Optional extras" (MP4 video export, CLIP local +
+    OpenAI search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS
+    export, mcap CLI, ros2 CLI).
     Each row tells you exactly what to install if missing — for example:
 
       pip install 'rosbag-resurrector[vision]'
@@ -2450,5 +2767,152 @@ def _demo_download(
     )
 
 
+def _parse_tool_args(raw: list[str]) -> dict:
+    """``--key value`` pairs into a dict. Values parse as JSON when they can
+    (numbers, true/false, null, lists); a repeated key collects a list."""
+    out: dict = {}
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if not tok.startswith("--") or len(tok) <= 2:
+            raise typer.BadParameter(f"Expected --name value, got {tok!r}")
+        key = tok[2:].replace("-", "_")
+        if "=" in key:
+            key, value = key.split("=", 1)
+            i += 1
+        elif i + 1 < len(raw) and not raw[i + 1].startswith("--"):
+            value = raw[i + 1]
+            i += 2
+        else:
+            value = "true"  # a bare flag
+            i += 1
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = value
+        if key in out:
+            prev = out[key]
+            out[key] = (prev if isinstance(prev, list) else [prev]) + (parsed if isinstance(parsed, list) else [parsed])
+        else:
+            out[key] = parsed
+    return out
+
+
+@app.command(
+    "tool",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    epilog=(
+        "Examples:\n\n"
+        "  resurrector tool --list\n\n"
+        "  resurrector tool bag_summary --bag run.mcap\n\n"
+        "  resurrector tool read_series --bag run.mcap --topic /imu/data "
+        "--fields linear_acceleration.x --start 10 --end 12\n\n"
+        "  resurrector tool sync_topics --args '{\"bag\": \"run.mcap\", \"topics\": [\"/a\", \"/b\"]}'"
+    ),
+)
+def tool_cmd(
+    ctx: typer.Context,
+    name: Annotated[Optional[str], typer.Argument(help="Tool name; --list shows them all.")] = None,
+    args_json: Annotated[Optional[str], typer.Option("--args", help="All arguments as one JSON object.")] = None,
+    out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
+    list_tools: Annotated[bool, typer.Option("--list", help="List the tools and exit.")] = False,
+    describe: Annotated[bool, typer.Option("--describe", help="Show the tool's full description and arguments.")] = False,
+):
+    """Run one agent tool and print its JSON result on stdout.
+
+    The same tools and results as `resurrector mcp`, for agents (and scripts)
+    without an MCP connection. Exit code 0 on success, 1 for a tool error
+    (the JSON has error.code and a hint), 2 for an internal error.
+    """
+    import inspect as _inspect
+    import sys as _sys
+
+    from resurrector.agent import tools as agent_tools
+
+    if list_tools:
+        _sys.stdout.write(json.dumps({"tools": agent_tools.tool_list()}) + "\n")
+        raise typer.Exit(0)
+    if not name:
+        err_console.print("Name a tool, or pass --list.")
+        raise typer.Exit(1)
+    spec = agent_tools.REGISTRY.get(name)
+    if describe:
+        if spec is None:
+            err_console.print(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
+            raise typer.Exit(1)
+        params = [
+            {"name": p.name, "default": None if p.default is _inspect.Parameter.empty else p.default,
+             "required": p.default is _inspect.Parameter.empty, "type": str(p.annotation)}
+            for p in _inspect.signature(spec.fn).parameters.values()
+        ]
+        _sys.stdout.write(json.dumps({"name": name, "description": spec.description, "arguments": params}, default=str) + "\n")
+        raise typer.Exit(0)
+    try:
+        args = json.loads(args_json) if args_json else {}
+        if not isinstance(args, dict):
+            raise ValueError("--args must be a JSON object")
+        args.update(_parse_tool_args(list(ctx.args)))
+    except (ValueError, typer.BadParameter) as e:
+        _sys.stdout.write(json.dumps({"error": {"code": "invalid_arguments", "message": str(e)}}) + "\n")
+        raise typer.Exit(1)
+    result = agent_tools.call(name, args, agent_tools.make_context(out, surface="cli"))
+    _sys.stdout.write(json.dumps(result, default=str) + "\n")
+    err = result.get("error")
+    raise typer.Exit(0 if err is None else (2 if err.get("code") == "internal_error" else 1))
+
+
+@app.command("mcp")
+def mcp_cmd(
+    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP on 127.0.0.1 instead of stdio.")] = False,
+    port: Annotated[int, typer.Option("--port", help="HTTP port (with --http).")] = 8765,
+    out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
+    decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file to load at start. Repeatable.")] = None,
+    expect_version: Annotated[Optional[str], typer.Option("--expect-version", help="Exit with an error unless this is the installed version.")] = None,
+):
+    """Serve the agent tools over MCP (stdio by default).
+
+    Point an MCP host at this command with the argument `mcp`, giving the
+    host the command's full path (`resurrector doctor` shows it): hosts
+    started from the Dock or an editor may not have your shell's PATH.
+    Logs go to stderr; stdout carries only the protocol.
+    """
+    import sys as _sys
+
+    from resurrector import __version__
+
+    if expect_version and expect_version != __version__:
+        err_console.print(
+            f"resurrector mcp: this is version {__version__}, but {expect_version} was expected. "
+            f"Install the matching version: uv tool install rosbag-resurrector=={expect_version}"
+        )
+        raise typer.Exit(1)
+    import os as _os
+
+    from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
+
+    load_env_decoders()  # before --decoders joins the variable below, so nothing loads twice
+    for p in decoders or []:
+        try:
+            types = load_decoders(p)
+            err_console.print(f"Loaded {len(types)} message type(s) from {p}")
+        except (OSError, ValueError) as e:
+            err_console.print(f"Can't load decoders from {p}: {e}")
+            raise typer.Exit(1)
+        # Recorded so the terminal commands in timeout_risk hints load the same
+        # definitions (and so share this server's cache keys).
+        prior = _os.environ.get(ENV_VAR, "").strip()
+        _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, str(Path(p).resolve())) if x)
+    from resurrector.agent.server import run as run_server
+
+    print(f"resurrector mcp {__version__} ({'http' if http else 'stdio'})", file=_sys.stderr)
+    run_server(str(out) if out else None, http=http, port=port)
+
+
 if __name__ == "__main__":
+    # The frozen DMG/DEB build enters here. Opened from Finder, the macOS app
+    # shows its dialog instead of printing help to nowhere.
+    from resurrector.desktop import launched_from_finder, run as run_app
+
+    if launched_from_finder():
+        raise SystemExit(run_app())
     app()

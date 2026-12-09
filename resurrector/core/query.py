@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from resurrector.ingest.indexer import BagIndex, DEFAULT_INDEX_PATH
+from resurrector.ingest.indexer import BagIndex
 
 
 def search(
@@ -33,7 +33,8 @@ def search(
 
     Args:
         query: The filter string. Empty string returns every indexed bag.
-        db_path: Custom index DB path. ``None`` uses ``~/.resurrector/index.db``.
+        db_path: Custom index DB path. ``None`` uses the default index
+            (``RESURRECTOR_DB_PATH``, else ``~/.resurrector/index.db``).
 
     Returns:
         List of bag dicts (each has ``id``, ``path``, ``health_score``,
@@ -48,7 +49,7 @@ def search(
         for bag in hits:
             print(bag["path"], "score:", bag["health_score"])
     """
-    index = BagIndex(db_path or DEFAULT_INDEX_PATH)
+    index = BagIndex(db_path)
     try:
         return index.search(query)
     finally:

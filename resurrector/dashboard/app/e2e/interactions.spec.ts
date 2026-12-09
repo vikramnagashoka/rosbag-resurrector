@@ -4,14 +4,18 @@ import { test, expect, type APIRequestContext, type Locator, type Page, type Rou
 import {
   ALL_EXPORTS_CMD,
   ALL_EXPORTS_NO_WHEEL_DESCRIPTION,
+  DESKTOP_APP_NOTE,
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
   EXPORT_FAILED_COLUMN_LINES,
   RLDS_NO_WHEEL_REASON,
+  UVX_NOTE,
+  UV_TOOL_UPGRADE_NOTE,
   capabilitiesFor,
   exportPresetsFor,
   type ExportEnv,
 } from '../src/exportPresetFixtures'
+import { quoteArg, type CliShell } from '../src/lib/cliCommand'
 
 // Behavioural tests for interactions that screenshot diffs can't
 // reliably capture (clicks, state changes, WebGL canvas content,
@@ -634,6 +638,229 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     // The new blank notebook appears in the rail and becomes active.
     await expect(untitled).toHaveCount(1)
     await expect(page.locator('.nb-title')).toHaveText('Untitled investigation')
+  })
+})
+
+test.describe('Copy-paste commands name this install', () => {
+  // Would catch: a copied command that says bare `resurrector` (fails when
+  // it isn't on PATH: the macOS app before Install Command, a venv the
+  // terminal hasn't activated), one that drops the index this dashboard
+  // reads (`dashboard --db`, as run-dashboard.sh starts it), or a bag path
+  // given as a bare file name or quoted for the wrong shell.
+
+  async function cliCommand(request: APIRequestContext): Promise<{ cli: string, shell: CliShell }> {
+    const paths = await (await request.get('/api/system/paths')).json()
+    // Not vacuous: the hermetic dashboard runs from a full path with --db.
+    expect(paths.cli_command).not.toBe('resurrector')
+    return { cli: paths.cli_command, shell: paths.cli_shell }
+  }
+
+  // Records what the page copies (headless clipboard reads need permissions).
+  async function captureClipboard(page: Page) {
+    await page.addInitScript(() => {
+      const copied: string[] = []
+      ;(window as any).__copied = copied
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (t: string) => { copied.push(t) } },
+      })
+    })
+    return () => page.evaluate(() => (window as any).__copied as string[])
+  }
+
+  // Vision present and nothing frame-indexed, whatever this machine has.
+  async function mockVisionInstalled(page: Page, request: APIRequestContext) {
+    const caps = await (await request.get('/api/system/capabilities')).json()
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route =>
+      route.fulfill({ json: { ...caps, vision: { ...caps.vision, available: true } } }))
+    await page.route(/\/api\/bags\/\d+\/frame-index-status/, route =>
+      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [] } }))
+  }
+
+  test('notebook search cell: index-frames runs this install on the full bag path', async ({ page, request }) => {
+    const { cli, shell } = await cliCommand(request)
+    const bags: Array<{ path: string }> = await (await request.get('/api/bags')).json()
+    const expected = bags.map(b => `${cli} index-frames ${quoteArg(b.path, shell)}`)
+    await mockVisionInstalled(page, request)
+    const copied = await captureClipboard(page)
+
+    await page.goto('/n')
+    await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.nb-list-item').first()).toBeVisible()
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+
+    const banner = page.locator('.nb-cell-banner')
+    await expect(banner).toContainText('aren’t indexed yet', { timeout: 10_000 })
+    const code = banner.locator('code')
+    await expect(code).toHaveText(new RegExp(`^${escapeRegExp(cli)} index-frames `))
+    expect(expected).toContain(await code.textContent())
+
+    await banner.locator('.nb-cell-banner-copy').click()
+    await expect.poll(copied).toEqual([await code.textContent()])
+  })
+
+  test('classic Search page: Copy quotes the bag path for the shell', async ({ page, request }) => {
+    const { cli, shell } = await cliCommand(request)
+    const path = "/data/it's here/run 1.mcap"
+    await mockVisionInstalled(page, request)
+    await page.route(/\/api\/search\/index-status(\?|$)/, route => route.fulfill({ json: {
+      vision_available: true,
+      install_command: "pip install 'rosbag-resurrector[vision]'",
+      indexed_bags: [],
+      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], frame_count: 0 }],
+    } }))
+    const copied = await captureClipboard(page)
+
+    await page.goto('/classic/search')
+    await expect(page.getByText('Pick a bag to index.')).toBeVisible({ timeout: 10_000 })
+    const want = `${cli} index-frames ${shell === 'powershell' ? "'/data/it''s here/run 1.mcap'" : "'/data/it'\\''s here/run 1.mcap'"}`
+    const copy = page.getByRole('button', { name: 'Copy', exact: true })
+    // The tooltip shows the command; waiting on it outlasts the bare-`resurrector` fallback.
+    await expect(copy).toHaveAttribute('title', want)
+    await copy.click()
+    await expect.poll(copied).toEqual([want])
+  })
+
+  test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
+    const { cli } = await cliCommand(request)
+    const dashed = `-nb-e2e-dash-${Date.now()}`
+    expect((await request.post('/api/datasets', { data: { name: dashed } })).ok()).toBe(true)
+    await page.goto('/n/datasets')
+    await expect(page.locator('.nb-page-title')).toHaveText('Datasets')
+    await page.getByRole('button', { name: 'New dataset' }).click()
+    const modal = page.locator('.nb-modal')
+    const name = `nb-e2e-cli-${Date.now()}`
+    await modal.locator('input').first().fill(name)
+    await modal.getByRole('button', { name: 'Create' }).click()
+    await page.locator('.nb-ds-item', { hasText: name }).click()
+
+    const hint = page.locator('.nb-panel-empty code')
+    await expect(hint).toHaveText(`${cli} dataset add-version ${name} 1.0 -b <bag> …`)
+
+    // Would catch: `add-version -nb-e2e-dash-… 1.0`, which the CLI rejects
+    // as an unknown option (-n) however the name is quoted.
+    await page.locator('.nb-ds-item', { hasText: dashed }).click()
+    await expect(hint).toHaveText(`${cli} dataset add-version -b <bag> … -- ${dashed} 1.0`)
+  })
+})
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+test.describe('Install banner', () => {
+  const RESTART_LINE = 'Restart the dashboard after installing.'
+  // Installs where restarting this dashboard doesn't load the extra
+  // (restart_applies false), with what extra_install
+  // (resurrector/core/invocation.py) gives them.
+  const ELSEWHERE_INSTALLS = [
+    { kind: 'a uvx copy', install_command: "uvx --from 'rosbag-resurrector[vision]' resurrector", install_note: UVX_NOTE },
+    { kind: 'the desktop app', install_command: "pipx install 'rosbag-resurrector[vision]'", install_note: DESKTOP_APP_NOTE },
+  ]
+
+  type VisionInstall = { install_command: string, install_note: string, restart_applies?: boolean }
+
+  // Vision missing, whatever this machine has, and no bag list from the index.
+  async function mockVisionMissing(page: Page, install: VisionInstall) {
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: {
+      ...capabilitiesFor('tensorflow-missing'),
+      vision: {
+        name: 'vision', available: false, ...install,
+        description: 'Semantic frame search via CLIP embeddings',
+      },
+    } }))
+    await page.route(/\/api\/search\/index-status(\?|$)/, route => route.fulfill({ json: {
+      vision_available: false, install_command: install.install_command, indexed_bags: [], unindexed_bags: [],
+    } }))
+  }
+
+  // The note sits under the command, and no restart line contradicts it.
+  async function expectNoteInsteadOfRestart(scope: Locator, install: VisionInstall) {
+    const command = scope.getByText(install.install_command, { exact: true })
+    const note = scope.getByText(install.install_note, { exact: true })
+    await expect(command).toBeVisible()
+    await expect(note).toBeVisible()
+    const [commandBox, noteBox] = [await command.boundingBox(), await note.boundingBox()]
+    expect(noteBox!.y).toBeGreaterThan(commandBox!.y + commandBox!.height)
+    await expect(scope).not.toContainText(/restart/i)
+  }
+
+  for (const { kind, ...install } of ELSEWHERE_INSTALLS) {
+    test(`Search page: ${kind} gets its install note and no restart line`, async ({ page }) => {
+      // Would catch: install_note never reaching the banner, or "Restart the
+      // dashboard after installing." under a note saying this copy can't
+      // load the extra: the user restarts and still sees the banner.
+      await mockVisionMissing(page, { ...install, restart_applies: false })
+      await page.goto('/classic/search')
+      const banner = page.locator('div', { has: page.getByText('Semantic search needs the vision extras.') }).last()
+      await expect(banner).toBeVisible({ timeout: 10_000 })
+      await expectNoteInsteadOfRestart(banner, install)
+    })
+
+    test(`notebook search cell: ${kind} gets its install note and no restart line`, async ({ page }) => {
+      // Would catch: the default UI (/) showing the command with "install
+      // the extra, restart the dashboard" and no note, which never clears
+      // the gate for this install.
+      await mockVisionMissing(page, { ...install, restart_applies: false })
+      await page.goto('/n')
+      await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
+      await expect(page.locator('.nb-list-item').first()).toBeVisible()
+      await page.getByRole('button', { name: /Semantic search/ }).click()
+      const banner = page.locator('.nb-cell-banner')
+      await expect(banner).toContainText('needs the vision extras', { timeout: 10_000 })
+      await expectNoteInsteadOfRestart(banner, install)
+      await expect(banner).not.toContainText('—')
+    })
+  }
+
+  test('notebook search cell: a plain install still says to restart', async ({ page }) => {
+    // Would catch: the restart line lost where it is the whole follow-up
+    // (a pip install; a backend without restart_applies).
+    await mockVisionMissing(page, { install_command: "pip install 'rosbag-resurrector[vision]'", install_note: '' })
+    await page.goto('/n')
+    await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.nb-list-item').first()).toBeVisible()
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+    const banner = page.locator('.nb-cell-banner')
+    await expect(banner.getByText(RESTART_LINE, { exact: true })).toBeVisible({ timeout: 10_000 })
+  })
+
+  test('notebook export dialog: the extra\'s install note sits under its command', async ({ page }) => {
+    // Would catch: the notebook dialog showing only install_command, so a
+    // uv tool user runs `uv pip install` and loses the extra at the next
+    // `uv tool upgrade` without being told.
+    const command = "uv pip install --python /home/me/.local/share/uv/tools/rosbag-resurrector/bin/python 'rosbag-resurrector[all-exports]'"
+    // A MissingExtraError message ends with its note on a line of its own.
+    const presets = exportPresetsFor('tensorflow-missing').map(p => p.unavailable_reason
+      ? { ...p, unavailable_reason: p.unavailable_reason.replace(ALL_EXPORTS_CMD, `${command}\n${UV_TOOL_UPGRADE_NOTE}`) }
+      : p)
+    const caps = capabilitiesFor('tensorflow-missing')
+    await page.route(/\/api\/export-presets(\?|$)/, route => route.fulfill({ json: presets }))
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: {
+      ...caps,
+      all_exports: { ...caps.all_exports, install_command: command, install_note: UV_TOOL_UPGRADE_NOTE },
+    } }))
+    const modal = await openNotebookExportDialog(page)
+    const shown = modal.getByText(command, { exact: true })
+    const note = modal.getByText(UV_TOOL_UPGRADE_NOTE, { exact: true })
+    await expect(shown).toBeVisible()
+    await expect(note).toBeVisible()
+    const [commandBox, noteBox] = [await shown.boundingBox(), await note.boundingBox()]
+    expect(noteBox!.y).toBeGreaterThan(commandBox!.y + commandBox!.height)
+  })
+
+  test('Search page names the commands every install has', async ({ page }) => {
+    // Would catch: "Restart resurrector dashboard", a command desktop-app
+    // users never ran, and the page saying frames are indexed during
+    // `resurrector scan` (CLIP embeddings come from index-frames).
+    await mockVisionMissing(page, { install_command: "pip install 'rosbag-resurrector[vision]'", install_note: '' })
+    await page.goto('/classic/search')
+    await expect(page.getByText('Semantic search needs the vision extras.')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('Restart the dashboard after installing.')).toBeVisible()
+    const intro = page.getByText(/We match against CLIP embeddings/)
+    await expect(intro).toContainText('index-frames')
+    await expect(intro).not.toContainText('scan')
+    await expect(page.locator('body')).not.toContainText('resurrector dashboard')
   })
 })
 

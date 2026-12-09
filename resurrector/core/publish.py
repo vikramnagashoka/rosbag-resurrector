@@ -434,10 +434,8 @@ def publish_dataset(
     try:
         from huggingface_hub import HfApi
     except ImportError:
-        raise ImportError(
-            "Publishing needs the huggingface_hub package. "
-            "Install with: pip install 'rosbag-resurrector[publish]'"
-        )
+        from resurrector.core.exceptions import MissingExtraError
+        raise MissingExtraError("publish", "Publishing", "the huggingface_hub package")
 
     api = HfApi(token=token)
     api.create_repo(

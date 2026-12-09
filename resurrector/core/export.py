@@ -56,6 +56,7 @@ import polars as pl
 from resurrector.core.exceptions import (
     EmptyExportError,
     LargeTopicError,
+    MissingExtraError,
     ResurrectorError,
     TopicNotFoundError,
     UndecodableTopicError,
@@ -79,7 +80,14 @@ NUMPY_HARD_CAP = 1_000_000
 # writer warns and points to Parquet / Zarr; it still writes the column.
 _NPZ_TEXT_WARN_BYTES = 256 * 2**20
 
-ALL_EXPORTS_INSTALL = "pip install 'rosbag-resurrector[all-exports]'"
+
+def __getattr__(name: str):
+    # ALL_EXPORTS_INSTALL was a constant pip command; the command now
+    # depends on how this copy was installed, so it's computed on access.
+    if name == "ALL_EXPORTS_INSTALL":
+        from resurrector.core.invocation import extra_install_command
+        return extra_install_command("all-exports")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Where tensorflow (the RLDS writer's dependency) publishes stable wheels,
 # as (system, machine) -> newest Python with one. pyproject.toml's
@@ -173,13 +181,28 @@ def tensorflow_wheels_available(
 
 
 def tensorflow_install_hint() -> str:
-    """How to get tensorflow: the extra's pip command, or, where the extra
-    can't install it, which interpreter to switch to first. That second
-    form is prose, so it belongs in messages and `doctor`'s fix column,
-    never in a capability's ``install_command``."""
+    """How to get tensorflow: the command that adds the extra to this
+    install, or, where the extra can't install tensorflow on this
+    interpreter, "Use <where>, then: <command>" (unless this install's
+    installer can switch Python itself, e.g. ``uv tool install --python``).
+    That second form is prose, so it belongs in messages and `doctor`'s
+    fix lines, never in a capability's ``install_command``."""
+    return _tensorflow_error().fix
+
+
+def _tensorflow_error() -> MissingExtraError:
+    needs = f"tensorflow, which {_tensorflow_gap()}"
     if tensorflow_wheels_available():
-        return ALL_EXPORTS_INSTALL
-    return f"Use {TENSORFLOW_WHERE}, then: {ALL_EXPORTS_INSTALL}"
+        return MissingExtraError("all-exports", "RLDS export", needs)
+    _, system, machine = _running_platform()
+    newest = TENSORFLOW_PLATFORMS.get((system, machine))
+    return MissingExtraError("all-exports", "RLDS export", needs,
+                             python="%d.%d" % newest if newest else None,
+                             python_where=TENSORFLOW_WHERE)
+
+
+def _zarr_error() -> MissingExtraError:
+    return MissingExtraError("all-exports", "Zarr export", "the zarr package")
 
 
 def _tensorflow_gap() -> str:
@@ -218,18 +241,22 @@ def export_dependency_problem(format: str) -> str | None:
     with it torch). A package that is present but fails to import passes
     here; :func:`require_export_dependencies` catches that for LeRobot.
     """
+    error = dependency_error(format)
+    return None if error is None else str(error)
+
+
+def dependency_error(format: str) -> MissingExtraError | None:
+    """The :class:`MissingExtraError` behind :func:`export_dependency_problem`
+    (same presence-only check), for callers that raise it."""
     if format == "zarr" and not _module_installed("zarr"):
-        return f"Zarr export requires the zarr package. Install with: {ALL_EXPORTS_INSTALL}"
+        return _zarr_error()
     if format == "rlds" and not _module_installed("tensorflow"):
-        hint = tensorflow_install_hint()
-        if hint == ALL_EXPORTS_INSTALL:
-            hint = f"Install with: {hint}"
-        return f"RLDS export needs tensorflow, which {_tensorflow_gap()}. {hint}"
+        return _tensorflow_error()
     if format == "lerobot":
-        from resurrector.core.lerobot_export import INSTALL_HINT, LEROBOT_MIN_PYTHON
+        from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON, missing_lerobot_error
         python, _, _ = _running_platform()
         if python < LEROBOT_MIN_PYTHON or not _module_installed("lerobot"):
-            return INSTALL_HINT
+            return missing_lerobot_error(python)
     return None
 
 
@@ -243,9 +270,9 @@ def require_export_dependencies(format: str) -> None:
     without its ``[dataset]`` extra) would otherwise fail only after a
     split or dataset export had created its directories.
     """
-    problem = export_dependency_problem(format)
-    if problem:
-        raise ImportError(problem)
+    error = dependency_error(format)
+    if error is not None:
+        raise error
     if format == "lerobot":
         from resurrector.core.lerobot_export import import_lerobot_dataset
         import_lerobot_dataset()
@@ -944,10 +971,7 @@ class Exporter:
         try:
             import cv2
         except ImportError:
-            raise ImportError(
-                "Video export requires OpenCV. "
-                "Install with: pip install 'rosbag-resurrector[vision-lite]'"
-            )
+            raise MissingExtraError("vision-lite", "Video export", "OpenCV")
 
         output_file = Path(output_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1030,13 +1054,16 @@ def synced_chunks(
     downsample_hz: float | None,
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
-    gives), streamed in ``CHUNK_SIZE`` chunks and downsampled as one
-    stream when ``downsample_hz`` is set."""
-    from resurrector.core.sync import iter_synchronize
+    gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
+    :mod:`resurrector.core.sync`) and downsampled as one stream when
+    ``downsample_hz`` is set."""
+    from resurrector.core import sync as sync_module
     from resurrector.core.transforms import iter_downsample_temporal
 
     views = {name: bag_frame[name] for name in topics}
-    chunks = iter_synchronize(views, method=sync_method, chunk_size=CHUNK_SIZE)
+    chunks = sync_module.iter_synchronize(
+        views, method=sync_method, chunk_size=sync_module.SYNC_CHUNK_SIZE,
+    )
     if downsample_hz:
         chunks = iter_downsample_temporal(chunks, downsample_hz)
     return chunks
@@ -1886,10 +1913,8 @@ def _stream_rlds(
     except ImportError as e:
         # find_spec can see a tensorflow that still fails to import (a
         # broken install), in which case there's no packaging reason to give.
-        raise ImportError(
-            export_dependency_problem("rlds")
-            or f"RLDS export needs tensorflow, which failed to import: {e}"
-        ) from e
+        raise (dependency_error("rlds")
+               or ImportError(f"RLDS export needs tensorflow, which failed to import: {e}")) from e
 
     output_path.mkdir(parents=True, exist_ok=True)
     filepath = output_path / f"{name}.tfrecord"
@@ -2091,9 +2116,7 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     try:
         import zarr
     except ImportError:
-        raise ImportError(
-            f"Zarr export requires the zarr package. Install with: {ALL_EXPORTS_INSTALL}"
-        )
+        raise _zarr_error()
 
     filepath = output_path / f"{name}.zarr"
     filepath.parent.mkdir(parents=True, exist_ok=True)

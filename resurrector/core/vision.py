@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
 
+from resurrector.core.exceptions import MissingExtraError
+
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import TopicView
     from resurrector.ingest.indexer import BagIndex
@@ -172,10 +174,7 @@ class CLIPEmbedder:
                 return
             except ImportError:
                 if self.backend == "local":
-                    raise ImportError(
-                        "Local CLIP requires sentence-transformers. "
-                        "Install with: pip install 'rosbag-resurrector[vision]'"
-                    )
+                    raise MissingExtraError("vision", "Local CLIP", "sentence-transformers")
 
         if self.backend in ("auto", "openai"):
             try:
@@ -186,15 +185,14 @@ class CLIPEmbedder:
                 return
             except ImportError:
                 if self.backend == "openai":
-                    raise ImportError(
-                        "OpenAI backend requires the openai package. "
-                        "Install with: pip install 'rosbag-resurrector[vision-openai]'"
-                    )
+                    raise MissingExtraError("vision-openai", "The OpenAI backend",
+                                            "the openai package")
 
-        raise ImportError(
-            "Semantic search requires either:\n"
-            "  pip install 'rosbag-resurrector[vision]'         # Local CLIP (recommended)\n"
-            "  pip install 'rosbag-resurrector[vision-openai]'  # OpenAI API (lighter install)"
+        raise MissingExtraError(
+            "vision", "Semantic search",
+            "the [vision] extra (local CLIP, recommended) or the [vision-openai] extra "
+            "(OpenAI API, lighter install)",
+            or_extra="vision-openai",
         )
 
     def embed_image(self, image: np.ndarray) -> np.ndarray:

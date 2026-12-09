@@ -51,6 +51,7 @@ import polars as pl
 from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
+    MissingExtraError,
 )
 
 if TYPE_CHECKING:
@@ -58,13 +59,37 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-INSTALL_HINT = (
-    "LeRobot export needs the [lerobot] extra (Python 3.12+): "
-    "pip install 'rosbag-resurrector[lerobot]'"
-)
 # LeRobot's own floor; pyproject's [lerobot] marker installs nothing below
 # it (tests/test_rlds_capability.py checks the two agree).
 LEROBOT_MIN_PYTHON = (3, 12)
+
+
+def missing_lerobot_error(python: tuple[int, ...] | None = None) -> MissingExtraError:
+    """The error for a missing LeRobot, with the command that adds [lerobot]
+    to this install. ``python`` is the running interpreter's version
+    (default: the one the export checks see, ``export._running_platform``,
+    so the capability and the export presets always agree); below
+    :data:`LEROBOT_MIN_PYTHON` the extra installs nothing, so the hint
+    switches Python first."""
+    from resurrector.core.export import _running_platform
+
+    running = tuple((python or _running_platform()[0])[:2])
+    floor = "%d.%d" % LEROBOT_MIN_PYTHON
+    if running >= LEROBOT_MIN_PYTHON:
+        return MissingExtraError("lerobot", "LeRobot export", f"the [lerobot] extra (Python {floor}+)")
+    return MissingExtraError(
+        "lerobot", "LeRobot export",
+        f"the [lerobot] extra, which needs Python {floor}+ (this is {running[0]}.{running[1]})",
+        python=floor,
+    )
+
+
+def __getattr__(name: str):
+    # INSTALL_HINT was a constant naming a bare pip; the command now
+    # depends on how this copy was installed, so it's computed on access.
+    if name == "INSTALL_HINT":
+        return str(missing_lerobot_error())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DEFAULT_FPS = 30
 
@@ -81,13 +106,14 @@ def import_lerobot_dataset():
     """Import and return LeRobot's ``LeRobotDataset`` writer class.
 
     Pulls in torch, so it costs seconds the first time. Raises
-    ``ImportError(INSTALL_HINT)`` chained to the real failure, which may
-    be a missing package or lerobot's own ``require_package`` check.
+    :func:`missing_lerobot_error` (an ImportError) chained to the real
+    failure, which may be a missing package or lerobot's own
+    ``require_package`` check.
     """
     try:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
     except Exception as e:
-        raise ImportError(INSTALL_HINT) from e
+        raise missing_lerobot_error() from e
     return LeRobotDataset
 
 
@@ -607,7 +633,7 @@ def export_lerobot(
         use_videos: Encode cameras as MP4 (LeRobot default) vs PNG images.
 
     Raises:
-        ImportError: LeRobot isn't installed (see :data:`INSTALL_HINT`).
+        MissingExtraError: LeRobot isn't installed (an ImportError; see :func:`missing_lerobot_error`).
         FileExistsError: ``output_dir`` exists and is non-empty.
         LeRobotFrameShapeError: A camera's frames are a size LeRobot
             mishandles (see the class); for the first bag, raised before

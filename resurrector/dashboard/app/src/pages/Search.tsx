@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { api, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
+import { useCliCommand } from '../lib/cliCommand'
 
 export default function Search() {
   const [query, setQuery] = useState('')
@@ -54,7 +55,8 @@ export default function Search() {
       <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>Semantic frame search</h1>
       <p style={{ color: '#8b949e', fontSize: 14, marginBottom: 20 }}>
         Describe what you're looking for in plain English. We match against CLIP
-        embeddings of video frames indexed during <code>resurrector scan</code>.
+        embeddings of video frames, which the <code>index-frames</code> command
+        builds once per bag.
       </p>
 
       {visionCap && !visionCap.available && (
@@ -279,6 +281,7 @@ function bannerStyle(background: string, color: string): React.CSSProperties {
 function EmptyIndexBanner({
   unindexed, hasUnindexed,
 }: { unindexed: SearchIndexBagEntry[]; hasUnindexed: boolean }) {
+  const cli = useCliCommand()
   if (!hasUnindexed) {
     return (
       <div style={bannerStyle('#161b22', '#8b949e')}>
@@ -298,7 +301,7 @@ function EmptyIndexBanner({
       <div style={{ marginTop: 8, fontSize: 13, color: '#e1e4e8' }}>
         {unindexed.length} bag{unindexed.length === 1 ? '' : 's'} with image topics
         haven't been indexed yet. Run the command below for one (or pass the
-        whole folder) — first call downloads the CLIP model (~150 MB), subsequent
+        whole folder). The first run downloads the CLIP model (~600 MB); later
         bags are fast.
       </div>
       <div style={{
@@ -329,7 +332,7 @@ function EmptyIndexBanner({
                 {b.image_topics.join(', ')}
               </div>
             </div>
-            <CopyButton text={`resurrector index-frames "${b.path}"`} />
+            <CopyButton text={cli('index-frames', b.path)} />
           </div>
         ))}
       </div>
@@ -342,6 +345,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
+      title={text}
       onClick={() => {
         navigator.clipboard.writeText(text)
         setCopied(true)

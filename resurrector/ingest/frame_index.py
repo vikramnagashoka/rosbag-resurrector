@@ -146,3 +146,46 @@ def read_single_frame(
         if "_pixel_data_offset" in msg.data:
             return get_image_array(msg), msg.timestamp_ns
     return None, None
+
+
+def read_nearest_frame(
+    bag_path: str | Path, topic: str, timestamp_ns: int, window_ns: int,
+):
+    """Read the image nearest to ``timestamp_ns`` within ``±window_ns``.
+
+    Unlike :func:`read_single_frame` (forward-only, used by the dashboard),
+    this looks both ways, so a time inside a camera gap still finds the
+    frame just before it. Reads the MCAP time range ``[t - w, t + w]`` and
+    never touches the index. Memory holds one candidate message at a time.
+
+    Returns:
+        ``(array, frame_timestamp_ns)``, or ``(None, None)`` when no image
+        message falls in the window.
+    """
+    from resurrector.ingest.parser import (
+        parse_bag, get_image_array, get_compressed_image_array,
+    )
+
+    parser = parse_bag(bag_path)
+    best = None
+    best_dist = None
+    for msg in parser.read_messages(
+        topics=[topic],
+        start_time_ns=max(0, timestamp_ns - window_ns),
+        end_time_ns=timestamp_ns + window_ns + 1,
+    ):
+        if msg.topic != topic:
+            continue
+        dist = abs(msg.timestamp_ns - timestamp_ns)
+        # Ties prefer the later frame, matching the sync engine's rule.
+        if best is None or dist < best_dist or (dist == best_dist and msg.timestamp_ns > best.timestamp_ns):
+            best, best_dist = msg, dist
+        elif msg.timestamp_ns > timestamp_ns and dist > best_dist:
+            break  # moving away from t; no closer frame follows
+    if best is None:
+        return None, None
+    if "_compressed_data_offset" in best.data:
+        return get_compressed_image_array(best), best.timestamp_ns
+    if "_pixel_data_offset" in best.data:
+        return get_image_array(best), best.timestamp_ns
+    return None, None

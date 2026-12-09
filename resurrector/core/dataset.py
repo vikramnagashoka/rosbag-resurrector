@@ -18,12 +18,22 @@ import json
 import logging
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import duckdb
+
+# Defined in core.exceptions with the other typed errors; imported here so
+# ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
+from resurrector.core.exceptions import (  # noqa: F401
+    DatasetExistsError,
+    DatasetNotFoundError,
+    InvalidDatasetVersionError,
+    UnreadableBagError,
+)
 
 logger = logging.getLogger("resurrector.core.dataset")
 
@@ -124,7 +134,8 @@ class DatasetManager:
     ``manifest.json`` so the dataset is byte-for-byte reproducible.
 
     Args:
-        db_path: Custom index DB. ``None`` uses ``~/.resurrector/index.db``.
+        db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
+            ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
 
     Example::
 
@@ -144,8 +155,10 @@ class DatasetManager:
     """
 
     def __init__(self, db_path: str | Path | None = None):
-        from resurrector.ingest.indexer import DEFAULT_INDEX_PATH
-        self.db_path = Path(db_path) if db_path else DEFAULT_INDEX_PATH
+        # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
+        # so datasets and scanned bags share one index.
+        from resurrector.core.paths import default_index_path
+        self.db_path = Path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = duckdb.connect(str(self.db_path))
         self._init_schema()
@@ -192,10 +205,18 @@ class DatasetManager:
         Returns:
             The new dataset's integer id.
 
+        Raises:
+            DatasetExistsError: A dataset with this name exists (also a
+                ``ValueError``).
+
         Example::
 
             mgr.create("pick-place", "Pick-and-place runs April 2026")
         """
+        # Checked before the INSERT, whose unique-constraint failure is a
+        # duckdb.ConstraintException that names neither the fix nor the dataset.
+        if self._get_dataset_by_name(name) is not None:
+            raise DatasetExistsError(name)
         did = self.conn.execute("SELECT nextval('dataset_id_seq')").fetchone()[0]
         self.conn.execute(
             "INSERT INTO datasets (id, name, description) VALUES (?, ?, ?)",
@@ -248,7 +269,13 @@ class DatasetManager:
             The new version's integer id.
 
         Raises:
-            KeyError: If ``dataset_name`` does not exist.
+            DatasetNotFoundError: ``dataset_name`` does not exist (also a
+                ``KeyError``).
+            DatasetExistsError: The dataset already has this version (also
+                a ``ValueError``).
+            InvalidDatasetVersionError: A bag path doesn't exist, or
+                ``export_format`` or ``sync_config.method`` is unknown (also
+                a ``ValueError``). Nothing is stored.
 
         Example::
 
@@ -265,9 +292,26 @@ class DatasetManager:
                 downsample_hz=50,
             )
         """
+        from resurrector.core.export import EXPORT_FORMATS
+        from resurrector.core.sync import SYNC_METHODS
+
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
-            raise KeyError(f"Dataset '{dataset_name}' not found. Create it first.")
+            raise DatasetNotFoundError(dataset_name)
+        if self._get_version(ds["id"], version) is not None:
+            raise DatasetExistsError(dataset_name, version)
+        # Each of these would otherwise be stored and fail only at export.
+        missing = [br.path for br in bag_refs if not Path(br.path).exists()]
+        format_ok = export_format in EXPORT_FORMATS
+        sync_ok = sync_config is None or sync_config.method in SYNC_METHODS
+        if missing or not format_ok or not sync_ok:
+            # As text: a None format or method (a dashboard POST with
+            # null) is as unknown as a typo, and None means "fine" here.
+            raise InvalidDatasetVersionError(
+                missing,
+                None if format_ok else str(export_format),
+                None if sync_ok else str(sync_config.method),
+            )
 
         config = {
             "bag_refs": [
@@ -351,10 +395,13 @@ class DatasetManager:
             ``Path`` to the version's output directory.
 
         Raises:
-            KeyError: If the dataset or version doesn't exist.
+            DatasetNotFoundError: The dataset or version doesn't exist
+                (also a ``KeyError``).
             ImportError: The export format's optional dependency is
                 missing (raised before anything is written).
             TopicNotFoundError: A bag lacks one of the version's topics.
+            UnreadableBagError: A bag isn't an MCAP file, or was cut off
+                mid-write (also a ``ValueError``).
             EmptyExportError: No bag has any messages to export.
 
         Example::
@@ -370,11 +417,11 @@ class DatasetManager:
 
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
-            raise KeyError(f"Dataset '{dataset_name}' not found")
+            raise DatasetNotFoundError(dataset_name)
 
         ver = self._get_version(ds["id"], version)
         if ver is None:
-            raise KeyError(f"Version '{version}' not found for dataset '{dataset_name}'")
+            raise DatasetNotFoundError(dataset_name, version)
 
         config = json.loads(ver["config_json"])
         metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
@@ -456,6 +503,10 @@ class DatasetManager:
     ) -> None:
         """Write a version's data files into ``output_path`` (see
         :meth:`export_version` for the layout)."""
+        import struct
+
+        from mcap.exceptions import McapError
+
         from resurrector.core.bag_frame import BagFrame
         from resurrector.core.exceptions import EmptyExportError
         from resurrector.core.export import Exporter, check_topics
@@ -465,6 +516,12 @@ class DatasetManager:
         bags = []
         for ref_dict in bag_refs:
             bf = BagFrame(ref_dict["path"])
+            try:
+                bf.metadata  # reads the MCAP summary, where a file that isn't one fails
+            except (McapError, struct.error) as e:
+                # Otherwise a bare "unpack requires a buffer of 8 bytes"
+                # that doesn't say which of the version's bags it was.
+                raise UnreadableBagError(ref_dict["path"], e) from e
             if ref_dict.get("start_time") and ref_dict.get("end_time"):
                 bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
             bags.append(bf)
@@ -653,7 +710,13 @@ def _file_sha256(path: Path) -> str:
 _FORMAT_LABELS = {"parquet": "Parquet", "hdf5": "HDF5", "zarr": "Zarr"}
 
 
-def version_format_hint(name: str, formats: list[str]) -> str:
+def version_format_hint(
+    name: str,
+    formats: list[str],
+    *,
+    program: str = "resurrector",
+    quote: Callable[[str], str] = shlex.quote,
+) -> str:
     """What to do when exporting a version of dataset ``name`` failed with
     an :class:`~resurrector.core.export.ExportError` that suggests
     ``formats`` (its ``suggested_formats``, e.g. ``["parquet"]`` or
@@ -662,16 +725,21 @@ def version_format_hint(name: str, formats: list[str]) -> str:
     ``resurrector dataset export`` and the dashboard's dataset-version
     export both show it. Neither can change the format: it is fixed when
     the version is added, so the way to another format is a new version.
+
+    ``program`` starts the command and ``quote`` quotes the dataset name.
+    The defaults suit the CLI, run from the user's own terminal; the
+    dashboard passes the full path of this install and its shell's
+    quoting, since a bare ``resurrector`` may not be on that PATH.
     """
     label = " or ".join(_FORMAT_LABELS.get(f, f) for f in formats)
     flags = " or ".join(f"-f {f}" for f in formats)
     if name.startswith("-"):
         # Quoting doesn't stop a leading dash reading as an option; "--"
         # does, so the positionals go after it.
-        command = (f"resurrector dataset add-version -b <bag> ... -f {formats[0]} "
-                   f"-- {shlex.quote(name)} <new-version>")
+        command = (f"{program} dataset add-version -b <bag> ... -f {formats[0]} "
+                   f"-- {quote(name)} <new-version>")
     else:
-        command = (f"resurrector dataset add-version {shlex.quote(name)} "
+        command = (f"{program} dataset add-version {quote(name)} "
                    f"<new-version> -b <bag> ... -f {formats[0]}")
     return (
         f"A dataset version's format is set when the version is added. To get "

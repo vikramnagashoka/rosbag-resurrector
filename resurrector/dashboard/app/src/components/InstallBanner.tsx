@@ -37,13 +37,29 @@ export function InstallBanner({ capability, title, helperText, installable = tru
           <div style={{ marginTop: 12 }}>
             <CopyBlock text={capability.install_command} />
           </div>
-          <div style={{ marginTop: 8, fontSize: 12, color: '#8b949e' }}>
-            Restart <code>resurrector dashboard</code> after installing.
-          </div>
+          {installFollowUp(capability).map(line => (
+            <div key={line} style={{ marginTop: 8, fontSize: 12, color: '#8b949e' }}>
+              {line}
+            </div>
+          ))}
         </>
       )}
     </div>
   )
+}
+
+export const RESTART_LINE = 'Restart the dashboard after installing.'
+
+// The lines under a capability's install command: its note, then the
+// restart line. No restart line where restarting this dashboard won't load
+// the install (the desktop app, uvx): the note says what will, and a
+// restart line under it would contradict it.
+export function installFollowUp(
+  capability: Partial<Pick<Capability, 'install_note' | 'restart_applies'>>,
+): string[] {
+  const lines = capability.install_note ? [capability.install_note] : []
+  if (capability.restart_applies !== false) lines.push(RESTART_LINE)
+  return lines
 }
 
 // Tiny hook for pages that need the full capability map.

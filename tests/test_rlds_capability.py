@@ -31,17 +31,37 @@ from resurrector.core.bag_frame import BagFrame
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
-EXTRA_CMD = "pip install 'rosbag-resurrector[all-exports]'"
+# The _pip_venv fixture pins this install to a venv with pip here, so every
+# message names the same command on any host. tests/test_extra_install.py
+# covers the other kinds of install.
+VENV_PYTHON = "/venv/bin/python"
+EXTRA_CMD = f"{VENV_PYTHON} -m pip install 'rosbag-resurrector[all-exports]'"
+# For a new environment on another Python, not this install.
+NEW_ENV_CMD = "pip install 'rosbag-resurrector[all-exports]'"
 TF_WHERE = (
     "Python 3.10-3.13 on x86_64/aarch64 Linux, Apple-silicon macOS or x64 "
     "Windows, or Python 3.10-3.12 on Intel macOS"
 )
 CAP_BASE = "Zarr and RLDS (TFRecord) export formats"
 LEROBOT_HINT = (
-    "LeRobot export needs the [lerobot] extra (Python 3.12+): "
-    "pip install 'rosbag-resurrector[lerobot]'"
+    "LeRobot export needs the [lerobot] extra (Python 3.12+). "
+    f"Install with: {VENV_PYTHON} -m pip install 'rosbag-resurrector[lerobot]'"
+)
+LEROBOT_PY311_HINT = (
+    "LeRobot export needs the [lerobot] extra, which needs Python 3.12+ (this is 3.11). "
+    "Use Python 3.12+, then: pip install 'rosbag-resurrector[lerobot]'"
 )
 BROKEN_TF = "libtensorflow_framework.2.dylib: cannot open shared object file"
+
+
+@pytest.fixture(autouse=True)
+def _pip_venv(monkeypatch):
+    from resurrector.core import invocation
+    monkeypatch.setattr(invocation, "install_kind", lambda: "venv")
+    monkeypatch.setattr(invocation, "_uv_project", lambda: None)
+    monkeypatch.setattr(invocation, "_has_pip", lambda: True)
+    monkeypatch.setattr(invocation, "WINDOWS", False)
+    monkeypatch.setattr(sys, "executable", VENV_PYTHON)
 
 
 @pytest.fixture
@@ -343,7 +363,7 @@ class TestPlatformMessages:
         deps(missing=("tensorflow",))
         platform_as(*plat)
         detail = f"tensorflow publishes no stable wheel for {label}"
-        hint = f"Use {TF_WHERE}, then: {EXTRA_CMD}"
+        hint = f"Use {TF_WHERE}, then: {NEW_ENV_CMD}"
         assert export.tensorflow_missing_detail() == detail
         assert export.tensorflow_install_hint() == hint
         assert export.export_dependency_problem("rlds") == (
@@ -420,7 +440,7 @@ class TestAllExportsCapability:
         cap = get_capabilities()["all_exports"]
         assert cap.install_command == EXTRA_CMD
         assert shlex.split(cap.install_command) == [
-            "pip", "install", "rosbag-resurrector[all-exports]",
+            VENV_PYTHON, "-m", "pip", "install", "rosbag-resurrector[all-exports]",
         ]
         assert not any(c in cap.install_command for c in "()\n.:")
         assert cap.available is (zarr == "installed" and tf == "installed")
@@ -468,21 +488,90 @@ class TestExportPresetsEndpoint:
         assert presets["multimodal"]["available"] is True
         assert presets["multimodal"]["unavailable_reason"] is None
 
+    @pytest.mark.parametrize("kind", ["venv", "uv-tool", "uvx", "pipx", "frozen"])
     @pytest.mark.parametrize("supported", [True, False])
-    def test_reason_tells_the_dashboard_whether_pip_fixes_it(
-        self, deps, tf_platform, supported,
+    def test_reason_tells_the_dashboard_whether_the_capability_command_fixes_it(
+        self, deps, tf_platform, supported, kind, monkeypatch, tmp_path,
     ):
         """Would catch: rewording the rlds reason so the export dialogs
         (installWontFix in dashboard/app/src/exportOptions.ts) can no
         longer tell "run the extra's command" from "switch interpreter,
-        then run it", and go back to offering pip on Python 3.14."""
+        then run it", and go back to offering a Zarr-only install as the
+        RLDS fix on Python 3.14. A uv tool's switching command once ended
+        in --python, so the plain command was a prefix of it."""
+        from resurrector.core import invocation
         from resurrector.core.capabilities import get_capabilities
+        prefix = tmp_path / "tools" / "rosbag-resurrector"
+        prefix.mkdir(parents=True)
+        (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "rosbag-resurrector" }]\n')
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
         deps(installed=("zarr",), missing=("tensorflow",))
         tf_platform(supported)
         reason = self._presets()["rlds"]["unavailable_reason"]
         command = get_capabilities()["all_exports"].install_command
-        assert command in reason
-        assert ("then: " in reason) is (not supported)
+        wont_fix = "then: " in reason or command not in reason
+        # The desktop app's command already names a Python with tensorflow wheels.
+        assert wont_fix is (not supported and kind != "frozen"), (reason, command)
+        if kind == "venv":
+            assert ("then: " in reason) is (not supported)
+
+    @pytest.mark.parametrize("kind", ["venv", "uv-tool", "uvx", "pipx", "frozen"])
+    @pytest.mark.parametrize("case", ["rlds", "rlds-no-wheel", "zarr", "lerobot", "lerobot-py311"])
+    def test_install_fixes_says_whether_the_capability_command_fixes_it(
+        self, deps, platform_as, tf_platform, monkeypatch, tmp_path, kind, case,
+    ):
+        """Would catch: ``install_fixes`` offering the capability's command
+        where it doesn't fix the preset (RLDS where tensorflow has no wheel:
+        the extra installs Zarr only; LeRobot below 3.12 on a venv or pipx,
+        which must switch Python first), or withholding it where it does.
+        It must agree with the reason-text rule the export dialogs used
+        before the field existed (installWontFix in
+        dashboard/app/src/exportOptions.ts, still their fallback)."""
+        from resurrector.core import invocation
+        from resurrector.core.capabilities import get_capabilities
+        prefix = tmp_path / "tools" / "rosbag-resurrector"
+        prefix.mkdir(parents=True)
+        (prefix / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "rosbag-resurrector" }]\n')
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: [])
+        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
+        if case.startswith("lerobot"):
+            python = (3, 11) if case == "lerobot-py311" else (3, 12)
+            # The capability's command and the preset's reason both read the
+            # pinned platform's Python.
+            platform_as(python, "Linux", "x86_64")
+            # Below 3.12 an older LeRobot can be installed; it still can't be driven.
+            deps(**({"no_import": ("lerobot",)} if python < (3, 12) else {"missing": ("lerobot",)}))
+        else:
+            deps(missing=("zarr", "tensorflow") if case == "zarr" else ("tensorflow",),
+                 installed=() if case == "zarr" else ("zarr",))
+            tf_platform(case != "rlds-no-wheel")
+        caps = get_capabilities()
+        presets = self._presets()
+        for p in presets.values():
+            if p["available"]:
+                assert p["install_fixes"] is False, p["name"]
+                continue
+            command = caps[p["extras_required"][0].replace("-", "_")].install_command
+            reason = p["unavailable_reason"]
+            assert p["install_fixes"] is ("then: " not in reason and command in reason), (reason, command)
+        name = {"zarr": "multimodal"}.get(case, case.split("-")[0])
+        # Installers that put the Python in the command itself (a uv tool
+        # reinstalls onto it, uvx runs on it, the desktop app's suggested
+        # pipx install picks it) are fixed by their capability command:
+        # for LeRobot, the capability's command already names 3.12. The
+        # [all-exports] capability's command doesn't name the Python that
+        # has tensorflow wheels, except the desktop app's.
+        expected = {
+            "rlds-no-wheel": kind == "frozen",
+            "lerobot-py311": kind in ("uv-tool", "uvx", "frozen"),
+        }.get(case, True)
+        assert presets[name]["available"] is False
+        assert presets[name]["install_fixes"] is expected, presets[name]["unavailable_reason"]
 
     def test_rlds_preset_available_without_importing_tensorflow(self, deps):
         deps(installed=("zarr",), no_import=("tensorflow",))
@@ -511,7 +600,8 @@ class TestExportPresetsEndpoint:
         ))
         platform_as(python, "Linux", "x86_64")
         preset = self._presets()["lerobot"]
-        assert (preset["available"], preset["unavailable_reason"]) == (False, LEROBOT_HINT)
+        hint = LEROBOT_HINT if python >= (3, 12) else LEROBOT_PY311_HINT
+        assert (preset["available"], preset["unavailable_reason"]) == (False, hint)
         assert finder.exploded == []
 
 
@@ -608,7 +698,7 @@ class TestLeRobotPreflight:
         from resurrector.core import export
         finder = deps(no_import=("lerobot",))
         platform_as((3, 11), "Linux", "x86_64")
-        assert export.export_dependency_problem("lerobot") == LEROBOT_HINT
+        assert export.export_dependency_problem("lerobot") == LEROBOT_PY311_HINT
         assert finder.exploded == []
 
     def test_exporter_creates_nothing(self, deps, tmp_dir, sample_bag):
@@ -652,13 +742,14 @@ class TestLeRobotPreflight:
         assert not (tmp_dir / "datasets").exists()
 
     def test_unimportable_writer_caught_before_anything_is_written(
-        self, deps, monkeypatch, tmp_dir, sample_bag,
+        self, deps, monkeypatch, tmp_dir, sample_bag, platform_as,
     ):
         """find_spec sees lerobot but its dataset writer won't import (e.g.
         lerobot installed without its [dataset] extra). The dashboard's
         presence check can't tell; the export-time check imports the writer,
         so the split still leaves nothing behind."""
         from resurrector.core.export import require_export_dependencies
+        platform_as(*SUPPORTED)  # LEROBOT_HINT is the 3.12+ message
         deps(broken=("lerobot",))
         # Independent of whether a real LeRobot was imported earlier.
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
@@ -742,7 +833,7 @@ class TestDoctorRldsRow:
         tf_platform(False)
         row = doctor._check_rlds()
         assert "Python 3.14 on Linux x86_64" in row.detail
-        assert TF_WHERE in row.fix_hint and row.fix_hint.endswith(EXTRA_CMD)
+        assert row.fix_hint == f"Use {TF_WHERE}, then: {NEW_ENV_CMD}"
 
     def test_pass_without_importing_tensorflow(self, deps):
         from resurrector.cli import doctor

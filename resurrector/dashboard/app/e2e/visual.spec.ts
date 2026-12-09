@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { capabilitiesFor } from '../src/exportPresetFixtures'
 
 // Visual regression tests — full-page screenshots compared against
 // committed baselines. Run `bun --bun run e2e:update-snapshots` after
@@ -47,15 +48,24 @@ test.describe('Visual baselines', () => {
     await expect(nav).toHaveScreenshot('navbar-active-help.png')
   })
 
-  test('Search page empty state with install banner', async ({ page, request }) => {
+  test('Search page empty state with install banner', async ({ page }) => {
     // Would catch: the install-banner styling regressing (border color,
     // copy block layout, copy button alignment).
     //
-    // This baseline only exists when the vision extras are ABSENT (the
-    // banner is the subject). On a dev box with [vision] installed there's
-    // no banner to snapshot, so skip rather than fail.
-    const caps = await request.get('/api/system/capabilities').then(r => r.ok() ? r.json() : null)
-    test.skip(caps?.vision?.available === true, 'vision installed — no install banner to snapshot')
+    // Vision is mocked missing with a fixed command: the real one names this
+    // machine's python, and a box with [vision] installed shows no banner.
+    // index-status is mocked too, or such a box adds its bag list.
+    const command = "pip install 'rosbag-resurrector[vision]'"
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: {
+      ...capabilitiesFor('tensorflow-missing'),
+      vision: {
+        name: 'vision', available: false, install_command: command, install_note: '',
+        description: 'Semantic frame search via CLIP embeddings',
+      },
+    } }))
+    await page.route(/\/api\/search\/index-status(\?|$)/, route => route.fulfill({ json: {
+      vision_available: false, install_command: command, indexed_bags: [], unindexed_bags: [],
+    } }))
 
     await page.goto('/classic/search')
     await expect(

@@ -42,6 +42,8 @@ pip install mcap mcap-ros2-support
 
 The venv step matters on macOS (Sonoma+) and recent Ubuntu/Debian, where a bare `pip install` outside a virtualenv fails with `error: externally-managed-environment` (PEP 668). If you already manage Python environments with `uv`, `pipx`, `poetry`, or conda, install with whatever you normally use — `pipx install rosbag-resurrector` is a good one-liner if you only need the CLI.
 
+**The `resurrector` command and PATH.** No Python package can add itself to PATH when it installs. A venv's `resurrector` is on PATH only while the venv is active. `pipx install rosbag-resurrector` and `uv tool install rosbag-resurrector` link the command into `~/.local/bin`; if they warn that the folder isn't on PATH, run `pipx ensurepath` or `uv tool update-shell` once and open a new terminal. If your shell says `command not found: resurrector`, run it by its full path, for example `.venv/bin/resurrector doctor` or `~/.local/bin/resurrector doctor`: the "Command line" part of doctor's report prints the fix for your install. `.venv/bin/python -m resurrector` works too.
+
 Optional extras unlock specific features (vision/CLIP, live ROS 2 bridge, additional export formats) — see [Optional Extras](#optional-extras) below.
 
 ### Standalone binaries
@@ -58,6 +60,8 @@ sudo apt-get install -f   # resolve any missing system libraries
 
 The `_latest` filename always points to the newest release. For a specific version, browse the [releases page](https://github.com/vikramnagashoka/rosbag-resurrector/releases) and download the version-tagged `rosbag-resurrector_X.Y.Z_amd64.deb`.
 
+The package installs the command at `/usr/bin/resurrector`. Releases up to 0.9.0 put it at `/usr/local/bin/resurrector`; installing a newer `.deb` over one of those removes the old file.
+
 **macOS (`.dmg`):**
 
 ```bash
@@ -65,11 +69,29 @@ curl -LO https://github.com/vikramnagashoka/rosbag-resurrector/releases/latest/d
 open RosBag-Resurrector-macos-latest.dmg
 ```
 
-Drag the app to Applications. Same `_latest` filename pattern — the version-tagged `RosBag-Resurrector-vX.Y.Z-macos.dmg` is also attached to each release if you need to pin to a specific version.
+Same `_latest` filename pattern — the version-tagged `RosBag-Resurrector-vX.Y.Z-macos.dmg` is also attached to each release if you need to pin to a specific version.
+
+Drag the app to Applications and open it. It offers to install the `resurrector` command (it asks for your password and links `/usr/local/bin/resurrector` to the app; the link keeps working when you replace the app with a newer version) and to open the dashboard. To link the command yourself instead:
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo ln -sf "/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector" /usr/local/bin/resurrector
+```
 
 > **Note:** the macOS binary isn't notarized yet, so on first launch you'll need to right-click → Open and confirm.
 
 For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance. The standalone binaries shine when you want a one-file deployable.
+
+To build them from a checkout, run these from the repo root in a venv:
+
+```bash
+(cd resurrector/dashboard/app && npm ci && npm run build)   # the dashboard
+pip install -e . pyinstaller
+make -C packaging macos    # on macOS; needs brew install create-dmg
+make -C packaging ubuntu   # on Linux; needs sudo gem install fpm
+```
+
+The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
 
 ## First 10 minutes
 
@@ -81,7 +103,7 @@ Don't have a bag handy yet? You can explore the entire pipeline using a syntheti
 resurrector doctor
 ```
 
-Prints a pass / warn / fail grid for Python version, the MCAP parser, the DuckDB index path, optional vision/bridge dependencies, and dashboard configuration. Tells you exactly which features are ready to use with your current install.
+Prints a pass / warn / fail grid for Python version, the MCAP parser, the DuckDB index path, optional vision/bridge dependencies, and dashboard configuration, and says whether typing `resurrector` in a new terminal runs this install. Tells you exactly which features are ready to use with your current install.
 
 ### Step 2 — Generate a sample bag (5 seconds)
 
@@ -187,7 +209,7 @@ In Jupyter, just display the `bf` object — it renders a rich HTML table with h
 ### Common gotchas
 
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
-- **Dashboard scan returns 403** — by default, `RESURRECTOR_ALLOWED_ROOTS` defaults to your home directory. Set it (`os.pathsep`-separated) to broaden the scope
+- **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
 - **Semantic search returns nothing** — frames are only indexed for bags you ran `resurrector index-frames` on, OR if your bags were scanned with v0.2.2+ (which pre-builds the frame index during `scan`)
 - **`.bag` or `.db3` raises NotImplementedError** — make sure `mcap` (for ROS 1) or `ros2` (for ROS 2 SQLite) is on your PATH; we shell out to them for auto-conversion
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)
@@ -741,7 +763,7 @@ That rule applies to: dashboard plotting, sync, health checks, density, cross-ba
 
 Two formats are explicit exceptions: **NumPy `.npz`** is bounded by total converted-array size and hard-capped at 1 M rows (use Parquet for larger topics — clear `LargeTopicError` is raised). The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics > 1 M messages unless the user passes `force=True`.
 
-The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds a 10 M-message synthetic bag and asserts peak RSS deltas across every workflow. Run it locally with `pytest -m slow`.
+The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 120,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
 
 ### Tuning the bounds
 
@@ -750,6 +772,7 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | Knob | Default | Where it applies | When to change it |
 |---|---|---|---|
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()`, `stream_bucketed_minmax()`, all chunk-streaming exporters | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
+| `chunk_size=` | `10_000` | `iter_synchronize()` and `export(sync=True)`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this. Lower it for many-topic or wide syncs |
 | `max_buffer_messages=` | `100_000` | `bf.sync(engine="streaming")` per-topic lookahead buffer | Raise if a genuine rate mismatch trips `SyncBufferExceededError`; lower to fail faster on misconfigured topics |
 | `max_lateness_ms=` | `0.0` | `bf.sync(out_of_order="reorder")` watermark window | Set > 0 to admit late samples within the window when reordering. Ignored unless `out_of_order="reorder"` |
 | `tolerance_ms=` | required arg | `bf.sync()` match window | Per-call — depends on your sensor rates |
