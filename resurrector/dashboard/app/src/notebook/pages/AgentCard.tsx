@@ -53,7 +53,7 @@ const HOST_TEXT: Record<AgentHost, HostText> = {
       },
       SKILLS_ALTERNATIVE,
     ],
-    reload: 'Restart your Claude Code session.',
+    reload: 'Restart your Claude Code session and approve the resurrector server when it asks.',
   },
   codex: {
     note: <>Codex reads the project&rsquo;s <C>.codex/config.toml</C> only in projects you trust. In an untrusted folder, add <C>--user</C>.</>,

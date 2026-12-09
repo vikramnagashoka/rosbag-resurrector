@@ -117,7 +117,7 @@ resurrector agent install
 npx skills add vikramnagashoka/rosbag-resurrector
 ```
 
-Then restart the agent (Codex: trust the project first; Cursor and VS Code: reload the window) and ask it something like "check the health of run_042.mcap". The dashboard's Help page has the same commands per host, with copy buttons.
+Then restart the agent (Claude Code: approve the `resurrector` server when it asks; Codex: trust the project first; Cursor and VS Code: reload the window) and ask it something like "check the health of run_042.mcap". The dashboard's Help page has the same commands per host, with copy buttons.
 
 | Tool | What it returns |
 |---|---|

@@ -141,7 +141,8 @@ describe('AgentCard', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})))
     render(<AgentCard />)
     expect(screen.getByText('/plugin install resurrector@rosbag-resurrector')).toBeInTheDocument()
-    expect(screen.getByText('Restart your Claude Code session.')).toBeInTheDocument()
+    // Claude Code holds a project .mcp.json server as "Pending approval" until someone approves it.
+    expect(screen.getByText('Restart your Claude Code session and approve the resurrector server when it asks.')).toBeInTheDocument()
     for (const [tab, reload] of [
       ['Codex', 'Trust the project in Codex, then restart Codex.'],
       ['Cursor', 'Reload the Cursor window.'],
