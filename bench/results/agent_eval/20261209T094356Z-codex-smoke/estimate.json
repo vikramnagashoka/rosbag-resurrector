@@ -1,0 +1,40 @@
+{
+  "measured_runs": 1,
+  "per_host": {
+    "codex": {
+      "runs": 1,
+      "per_arm": {
+        "3": {
+          "input_tokens": 17696.0,
+          "cache_write_tokens": 0.0,
+          "cache_read_tokens": 73472.0,
+          "output_tokens": 527.0,
+          "total_tokens": 91695.0,
+          "cost_usd": null,
+          "wall_s": 22.2
+        }
+      },
+      "per_run": {
+        "input_tokens": 17696.0,
+        "cache_write_tokens": 0.0,
+        "cache_read_tokens": 73472.0,
+        "output_tokens": 527.0,
+        "total_tokens": 91695.0,
+        "cost_usd": null,
+        "wall_s": 22.2
+      },
+      "repriced": {},
+      "pilot_runs": 90,
+      "full_runs": 275,
+      "pilot_cost_usd": null,
+      "full_cost_usd": null,
+      "pilot_tokens": 8252550,
+      "full_tokens": 25216125,
+      "pilot_hours": 0.6,
+      "full_hours": 1.7,
+      "pilot_hours_cap": 22.5,
+      "full_hours_cap": 68.8,
+      "pilot_cost_cap_usd": 450.0
+    }
+  }
+}

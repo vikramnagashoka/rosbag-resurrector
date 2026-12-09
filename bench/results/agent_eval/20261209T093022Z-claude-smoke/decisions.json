@@ -1,0 +1,83 @@
+[
+  {
+    "rule": "merge sync_topics into export",
+    "fires": false,
+    "split": false,
+    "arms": {
+      "2": {
+        "holds": false,
+        "tasks": {
+          "t05_sync": {
+            "runs": 0,
+            "hits": 0,
+            "holds": false
+          },
+          "t06_lerobot": {
+            "runs": 0,
+            "hits": 0,
+            "holds": false
+          }
+        }
+      },
+      "3": {
+        "holds": false,
+        "tasks": {
+          "t05_sync": {
+            "runs": 0,
+            "hits": 0,
+            "holds": false
+          },
+          "t06_lerobot": {
+            "runs": 0,
+            "hits": 0,
+            "holds": false
+          }
+        }
+      }
+    }
+  },
+  {
+    "rule": "single triage tool",
+    "fires": false,
+    "split": false,
+    "arms": {
+      "2": {
+        "runs": 0,
+        "median_calls": null,
+        "limit": 8,
+        "holds": false
+      },
+      "3": {
+        "runs": 0,
+        "median_calls": null,
+        "limit": 8,
+        "holds": false
+      }
+    }
+  },
+  {
+    "rule": "lower read_series sizes",
+    "fires": false,
+    "split": false,
+    "arms": {
+      "2": {
+        "calls": 0,
+        "truncated": 0,
+        "share": null,
+        "holds": false
+      },
+      "3": {
+        "calls": 0,
+        "truncated": 0,
+        "share": null,
+        "holds": false
+      }
+    }
+  },
+  {
+    "rule": "rename or re-default an argument",
+    "fires": false,
+    "split": false,
+    "candidates": []
+  }
+]

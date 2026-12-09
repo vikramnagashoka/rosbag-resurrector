@@ -1,0 +1,79 @@
+{
+  "measured_runs": 3,
+  "per_host": {
+    "claude": {
+      "runs": 3,
+      "per_arm": {
+        "1": {
+          "input_tokens": 98.0,
+          "cache_write_tokens": 10059.0,
+          "cache_read_tokens": 24481.0,
+          "output_tokens": 2382.0,
+          "total_tokens": 37020.0,
+          "cost_usd": 0.3274,
+          "wall_s": 40.4
+        },
+        "2": {
+          "input_tokens": 130.0,
+          "cache_write_tokens": 14206.0,
+          "cache_read_tokens": 46958.0,
+          "output_tokens": 2683.0,
+          "total_tokens": 63977.0,
+          "cost_usd": 0.4313,
+          "wall_s": 48.1
+        },
+        "3": {
+          "input_tokens": 130.0,
+          "cache_write_tokens": 20291.0,
+          "cache_read_tokens": 70901.0,
+          "output_tokens": 2667.0,
+          "total_tokens": 93989.0,
+          "cost_usd": 0.5582,
+          "wall_s": 50.4
+        }
+      },
+      "per_run": {
+        "input_tokens": 119.33333333333333,
+        "cache_write_tokens": 14852.0,
+        "cache_read_tokens": 47446.666666666664,
+        "output_tokens": 2577.3333333333335,
+        "total_tokens": 64995.333333333336,
+        "cost_usd": 0.43896666666666667,
+        "wall_s": 46.300000000000004
+      },
+      "repriced": {
+        "claude-fable-5-1": {
+          "per_run": 0.439,
+          "pilot": 39.51,
+          "full_host": 120.72
+        },
+        "claude-fable-5-2": {
+          "per_run": 0.3512,
+          "pilot": 31.61,
+          "full_host": 96.58
+        },
+        "claude-opus-5-5": {
+          "per_run": 0.1803,
+          "pilot": 16.23,
+          "full_host": 49.58
+        },
+        "claude-sonnet-5-5": {
+          "per_run": 0.0902,
+          "pilot": 8.12,
+          "full_host": 24.8
+        }
+      },
+      "pilot_runs": 90,
+      "full_runs": 275,
+      "pilot_cost_usd": 39.51,
+      "full_cost_usd": 120.72,
+      "pilot_tokens": 5849580,
+      "full_tokens": 17873717,
+      "pilot_hours": 1.2,
+      "full_hours": 3.5,
+      "pilot_hours_cap": 22.5,
+      "full_hours_cap": 68.8,
+      "pilot_cost_cap_usd": 450.0
+    }
+  }
+}

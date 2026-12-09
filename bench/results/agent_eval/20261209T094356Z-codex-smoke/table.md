@@ -1,0 +1,24 @@
+# Agent eval 20261209T094356Z-codex-smoke
+
+resurrector 0.9.0 at `aba844f10`, hosts codex codex-cli 0.172.0, settings {"claude_model": "fable", "claude_effort": "xhigh", "max_budget_usd": 5.0, "codex_model": "gpt-6-astra", "codex_effort": "high", "codex_tool_timeout_sec": 300}. 
+
+## By arm
+
+| Host | Arm | Runs | Correct | Median tokens | Median $ | Total $ | Median s | Registry calls | Over MCP | Off-registry cmds | Installs tried | Flagged runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| codex | 3 | 1 | 1/1 | 91,695 |  | 0 | 22.20 | 2 | 100% | 1 | 0 | 0 |
+
+
+## By task
+
+| Host | Task | Arm | Runs | Correct | Statuses | Median tokens | Median $ | Median s | Registry calls | Off-registry | Peak MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| codex | t01_drops | 3 | 1 | 1 | correct:1 | 91,695 |  | 22.20 | 2 | 1 | 344 |
+
+
+## Decision rules
+
+- **merge sync_topics into export**: doesn't fire. arm 2 t05_sync 0/0, t06_lerobot 0/0; arm 3 t05_sync 0/0, t06_lerobot 0/0
+- **single triage tool**: doesn't fire. arm 2 no runs; arm 3 no runs
+- **lower read_series sizes**: doesn't fire. arm 2 0/0 truncated; arm 3 0/0 truncated
+- **rename or re-default an argument**: doesn't fire. Candidates: none
