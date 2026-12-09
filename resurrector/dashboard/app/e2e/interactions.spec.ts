@@ -1862,8 +1862,11 @@ test.describe('Help: use with your coding agent', () => {
       expect(t!.x).toBeGreaterThanOrEqual(l!.x - 1)
       expect(t!.x + t!.width).toBeLessThanOrEqual(l!.x + l!.width + 1)
       // Commands stay on one line and scroll inside their row.
-      const heights = await card(page).locator('.nb-cmd-row code').evaluateAll(els =>
-        els.map(el => el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight || '16')))
+      const heights = await card(page).locator('.nb-cmd-row code').evaluateAll(els => els.map(el => {
+        const style = getComputedStyle(el)
+        const line = parseFloat(style.lineHeight)  // NaN for 'normal'
+        return el.getBoundingClientRect().height / (Number.isFinite(line) ? line : parseFloat(style.fontSize) * 1.3)
+      }))
       for (const h of heights) expect(h).toBeLessThan(1.9)
       const buttons = card(page).getByRole('button', { name: /^Copy: / })
       expect(await buttons.count()).toBeGreaterThanOrEqual(3)

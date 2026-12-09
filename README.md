@@ -168,7 +168,7 @@ Host notes:
 - Times in arguments are seconds from the bag's first message. Every result names its bag, topic and time window.
 - A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
 - Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.
-- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP on 127.0.0.1). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](examples/27_agent_tools.py) for the tools from Python and over MCP.
+- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP on 127.0.0.1). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
 
 ## First 10 minutes
 
@@ -310,7 +310,7 @@ Run `resurrector doctor` any time to see which extras are active.
 
 ## Try every feature in 30 seconds
 
-The repo ships with **27 standalone exploration scripts** under [examples/](https://github.com/vikramnagashoka/rosbag-resurrector/tree/main/examples) — one per major feature. They use a synthetic sample bag (auto-generated on first run) so you don't need your own data:
+The repo ships with **26 standalone exploration scripts** under [examples/](https://github.com/vikramnagashoka/rosbag-resurrector/tree/main/examples) — one per major feature. They use a synthetic sample bag (auto-generated on first run) so you don't need your own data:
 
 ```bash
 python examples/01_bag_frame_basics.py        # the pandas-like API
@@ -332,7 +332,7 @@ Each script:
 - Auto-skips with install instructions when an optional extra (CLIP, OpenCV, etc.) isn't installed
 - Has a one-line "what this is and why" header so you can decide whether to keep reading
 
-Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 25 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or a CLIP backend, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
+Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 26 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or a CLIP backend, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
 
 ## Features
 
