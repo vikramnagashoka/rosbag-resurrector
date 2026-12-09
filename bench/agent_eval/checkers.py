@@ -138,18 +138,26 @@ def check_regex(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
     return bool(re.fullmatch(spec["pattern"], answer)), f"{answer!r} vs /{spec['pattern']}/"
 
 
+_ISO = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?")
+
+
 def check_utc_time(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
-    m = re.search(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?", answer)
+    """An ISO 8601 time within ``abs`` seconds. Parsed by hand: Python 3.10's
+    fromisoformat rejects ``Z`` and fractions that aren't 3 or 6 digits."""
+    m = _ISO.search(answer)
     if not m:
         return False, f"no ISO 8601 time in {answer!r}"
-    text = m.group(0).replace(" ", "T").replace("Z", "+00:00")
+    date, clock, frac, tz = m.groups()
     try:
-        t = datetime.fromisoformat(text)
+        t = datetime.strptime(f"{date}T{clock}", "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
     except ValueError:
         return False, f"unparseable time {m.group(0)!r}"
-    if t.tzinfo is None:
-        t = t.replace(tzinfo=timezone.utc)  # the prompt asks for UTC
-    diff = abs(t.timestamp() - expected["ns"] / 1e9)
+    seconds = t.timestamp() + (float(frac) if frac else 0.0)
+    if tz and tz != "Z":  # no offset means UTC, which the prompt asks for
+        sign = -1 if tz[0] == "-" else 1
+        hh, mm = int(tz[1:3]), int(tz[-2:])
+        seconds -= sign * (hh * 3600 + mm * 60)
+    diff = abs(seconds - expected["ns"] / 1e9)
     return diff <= float(spec.get("abs", 1.0)), f"{m.group(0)} is {diff:.3f} s from {expected['utc']}"
 
 
