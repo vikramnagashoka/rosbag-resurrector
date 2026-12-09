@@ -335,8 +335,11 @@ def test_frontmatter_follows_the_agent_skills_spec(skill):
     assert 1 <= len(desc) <= 1024, f"{skill}: description is {len(desc)} characters"
     assert "Use " in desc, f"{skill}: say when to use it in the description"
     assert all(isinstance(v, str) for v in data["metadata"].values())
-    assert data["metadata"]["resurrector-version"] == resurrector.__version__, (
-        "Run `python scripts/gen_agent_docs.py` after a version bump.")
+    # The oldest release the steps work on (`resurrector tool` arrived in
+    # 0.10.0), not the version they ship in: `npx skills add` installs them
+    # from the default branch, ahead of a release.
+    assert data["metadata"]["resurrector-version"] == gen.SKILLS_MIN_VERSION, (
+        "Run `python scripts/gen_agent_docs.py`.")
     assert len(body.splitlines()) < 500  # the spec's limit for SKILL.md
 
 
@@ -481,6 +484,9 @@ def test_stamp_version_replaces_only_the_metadata_line():
     text = parse("resurrector-triage")[2]
     md = '---\nname: x\nmetadata:\n  resurrector-version: "0.0.1"\n---\nbody "0.0.1"\n'
     assert gen.stamp_version(md, "9.9.9") == md.replace('"0.0.1"\n---', '"9.9.9"\n---')
+    md2 = md + "need resurrector 0.0.1 or newer; pip install rosbag-resurrector==0.0.1; 0.0.1\n"
+    assert gen.stamp_version(md2, "9.9.9").endswith(
+        "need resurrector 9.9.9 or newer; pip install rosbag-resurrector==9.9.9; 0.0.1\n")
     with pytest.raises(ValueError):
         gen.stamp_version("---\nname: x\n---\n", "1.0")
     assert text  # parse works on a real skill
@@ -499,26 +505,196 @@ def _template(*args) -> dict:
     return json.loads(p.stdout)
 
 
-def test_chunked_template_matches_topic_stats(demo, tmp_path):
+@pytest.mark.parametrize("window", [
+    {}, {"start": 1.0025, "end": 2.0025},
+    # Would catch: [start, end) instead of topic_stats' inclusive end on the
+    # 5 ms message grid, and a start-only window cut at the bag's end.
+    {"start": 1.0, "end": 2.0}, {"start": 0.0}, {"end": 1.0},
+])
+def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
     # Would catch: the template the python skill hands out computing wrong
     # statistics, or chunk merging going wrong at chunk boundaries (small chunks).
     ctx = tools.make_context(tmp_path / "out")
-    for window in ((), (1.0025, 2.0025)):
-        flags = ["--start", window[0], "--end", window[1]] if window else []
-        mine = _template(demo["path"], "/imu/data", "--chunk-size", 37, *flags)
-        args = {"bag": str(demo["path"]), "topic": "/imu/data"}
-        if window:
-            args.update(start=window[0], end=window[1])
-        ref = tools.call("topic_stats", args, ctx)
-        assert mine["count"] == ref["count"]
-        for field, st in ref["fields"].items():
-            got = mine["fields"][field]
-            assert got["count"] == st["count"] and got["nulls"] == st["nulls"], field
-            for k in ("min", "max", "mean", "std"):
-                assert got[k] == pytest.approx(st[k], rel=1e-5, abs=1e-9), (field, k)
+    flags = [x for k, v in window.items() for x in (f"--{k}", v)]
+    mine = _template(demo["path"], "/imu/data", "--chunk-size", 37, *flags)
+    ref = tools.call("topic_stats", {"bag": str(demo["path"]), "topic": "/imu/data", **window}, ctx)
+    assert mine["count"] == ref["count"] and mine["window"] == ref["window"]
+    assert mine["rate_hz"] == pytest.approx(ref["rate_hz"])
+    assert set(mine["fields"]) == set(ref["fields"])
+    for field, st in ref["fields"].items():
+        got = mine["fields"][field]
+        assert got["count"] == st["count"] and got["nulls"] == st["nulls"], field
+        for k in ("min", "max", "mean", "std"):
+            assert got[k] == pytest.approx(st[k], rel=1e-5, abs=1e-9), (field, k)
+
+
+def test_chunked_template_has_no_rate_for_one_message(tmp_path):
+    # Would catch: count / max(window, 1e-9) giving 1e9 Hz on a one-message bag.
+    from tests.fixtures.sync_fixtures import write_sync_fixture
+
+    bag = write_sync_fixture(tmp_path / "one.mcap", [1_700_000_000_000_000_000], [])
+    ref = tools.call("topic_stats", {"bag": str(bag), "topic": "/imu/data"}, tools.make_context(tmp_path / "out"))
+    mine = _template(bag, "/imu/data")
+    assert mine["count"] == ref["count"] == 1
+    assert mine["rate_hz"] is None and ref["rate_hz"] is None
+
+
+@pytest.mark.parametrize("flags,args,says", [
+    (["--start", 2, "--end", 1], {"start": 2, "end": 1}, "end (1.0) is before start (2.0)"),
+    (["--start", 500], {"start": 500}, "is after the bag ends"),
+    (["--start", "nan"], {"start": float("nan")}, "finite"),
+    (["--fields", "nope"], {"fields": ["nope"]}, "No field(s) ['nope'] on /imu/data"),
+])
+def test_chunked_template_refuses_what_topic_stats_refuses(flags, args, says, demo, tmp_path):
+    # Would catch: an empty or wrong answer with exit 0 where topic_stats
+    # returns an error (reversed window, start past the end, NaN, unknown field).
+    ref = tools.call("topic_stats", {"bag": str(demo["path"]), "topic": "/imu/data", **args},
+                     tools.make_context(tmp_path / "out"))
+    assert ref["error"]["code"] in ("invalid_arguments", "not_found")
+    p = subprocess.run([sys.executable, str(TEMPLATE), str(demo["path"]), "/imu/data", *map(str, flags)],
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1 and p.stdout == "" and says in p.stderr, p.stderr
 
 
 def test_chunked_template_names_a_missing_topic(demo):
     p = subprocess.run([sys.executable, str(TEMPLATE), str(demo["path"]), "/nope"],
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 1 and "/imu/data" in p.stderr and p.stdout == ""
+
+
+# ---------------------------------------------------------------- tests: version, installs, defaults, caps
+
+
+def _ver(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.split("."))
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+SKEW = ("**Version.** These steps need resurrector {v} or newer. If `resurrector tool --list` fails, or "
+        "`resurrector --version` prints an older version, tell the user to upgrade Resurrector the way they "
+        "installed it, and stop: retrying won't help.")
+
+
+@pytest.mark.parametrize("skill", SKILL_NAMES)
+def test_how_to_call_says_what_to_do_on_an_older_install(skill):
+    # Would catch: a skill installed from the default branch ahead of a
+    # release, run against an install without `resurrector tool` (0.9.0
+    # wrote `--json -` to a file named "-"), with no instruction but retry.
+    assert _ver(gen.SKILLS_MIN_VERSION) >= (0, 10, 0)  # where `resurrector tool` arrived
+    body = parse(skill)[2]
+    section = body.split("\n## How to call the tools\n", 1)[1].split("\n## ", 1)[0]
+    assert SKEW.format(v=gen.SKILLS_MIN_VERSION) in _flat(section)
+
+
+INSTALL_RE = re.compile(r"\b(pip install|uv pip install|uv tool install|pipx install|uv add)\s+([^`\n]*)")
+REQUIREMENT_RE = re.compile(r'"?rosbag-resurrector(\[[a-z0-9,-]+\])?(==(\d+\.\d+\.\d+|<version>))?"?')
+
+
+@pytest.mark.parametrize("skill", SKILL_NAMES)
+def test_every_install_line_installs_resurrector(skill):
+    # Would catch: a typo installing whatever owns another name
+    # (`pip install rosbag-resurector`), or an unpinned install in the CI
+    # snippet right above the pitfall that says to pin it.
+    body = parse(skill)[2]
+    for m in INSTALL_RE.finditer(body):
+        words = [w for w in m.group(2).split() if not w.startswith("-")]
+        assert words, f"{skill}: `{m.group(0)}` installs nothing"
+        req = words[0]
+        assert REQUIREMENT_RE.fullmatch(req), f"{skill}: `{m.group(0)}` doesn't install rosbag-resurrector"
+        pin = REQUIREMENT_RE.fullmatch(req).group(3)
+        assert pin in ("<version>", gen.SKILLS_MIN_VERSION), f"{skill}: `{m.group(0)}`: pin {gen.SKILLS_MIN_VERSION}"
+    _, blocks = strip_fences(body)
+    for lang, code in blocks:
+        if lang == "yaml" and "pip install" in code:
+            assert "rosbag-resurrector==" in code, f"{skill}: pin the version in the CI snippet"
+
+
+def _click_defaults() -> dict[str, set]:
+    out: dict[str, set] = {}
+
+    def walk(cmd):
+        for p in getattr(cmd, "params", []):
+            for o in getattr(p, "opts", []):
+                out.setdefault(o, set()).add(p.default)
+        for sub in getattr(cmd, "commands", {}).values():
+            walk(sub)
+
+    walk(GROUP)
+    return out
+
+
+@pytest.mark.parametrize("skill", SKILL_NAMES)
+def test_quoted_defaults_match_the_code(skill):
+    # Would catch: "`--rate-tolerance` (default 0.5)" when the option's
+    # default is 0.2, and a tool argument's quoted default drifting.
+    prose = _flat(strip_fences(parse(skill)[2])[0])
+    defaults = _click_defaults()
+    found = re.findall(r"`(--[a-z][\w-]*|[a-z_][a-z0-9_]*)` \(default ([^,;)\s]+)", prose)
+    for name, value in found:
+        if name.startswith("--"):
+            allowed = defaults.get(name, set())
+        else:
+            allowed = {p.default for n in tools.REGISTRY for k, p in _params(n).items() if k == name}
+        assert allowed, f"{skill}: `{name}` has no default to quote"
+        assert any(str(a) == value or (isinstance(a, (int, float)) and float(value) == a) for a in allowed
+                   if not isinstance(a, bool)), f"{skill}: `{name}` (default {value}) but the code says {allowed}"
+    if skill == "resurrector-ci-gate":
+        assert ("--rate-tolerance", "0.2") in found  # the check is live
+
+
+@pytest.mark.parametrize("skill", SKILL_NAMES)
+def test_flags_said_to_belong_to_a_command_do(skill):
+    # Would catch: SC1's class of mistake in prose, "`qc` takes
+    # `--fail-on-violation`", which only `contract check` has.
+    prose = _flat(strip_fences(parse(skill)[2])[0])
+    pairs = re.findall(r"`([a-z][a-z -]*)` takes `(--[a-z][\w-]*)`", prose)
+    for path, flag in pairs:
+        cmd = GROUP
+        for word in path.split():
+            assert word in getattr(cmd, "commands", {}), f"{skill}: no command `{path}`"
+            cmd = cmd.commands[word]
+        opts = {o for p in cmd.params for o in getattr(p, "opts", [])}
+        assert flag in opts, f"{skill}: `{path}` has no {flag}"
+    if skill == "resurrector-ci-gate":
+        assert len(pairs) == 4
+
+
+def _caps() -> dict[tuple[str, str], int]:
+    from resurrector.agent import budget
+    from resurrector.cli.main import REPORT_JSON_CAP
+    from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
+
+    return {
+        ("more than", "files"): tools.FIND_BAGS_FILE_CAP,
+        ("up to", "bags"): tools.QC_BAG_CAP,
+        ("up to", "files"): tools.EXPORT_FILE_CAP,
+        ("up to", "types"): tools.LOADED_TYPE_CAP,
+        ("up to", "topics"): REPORT_JSON_CAP,
+        ("over", "messages"): LARGE_TOPIC_THRESHOLD,
+        ("about", "KB"): budget.DEFAULT_MAX_BYTES // 1024,
+    }
+
+
+@pytest.mark.parametrize("skill", SKILL_NAMES)
+def test_quoted_caps_match_the_constants(skill):
+    # Would catch: FIND_BAGS_FILE_CAP changed to 4000 while the dataset
+    # skill still says "more than 5,000 files". A new quoted number needs a
+    # line in _caps() naming its constant.
+    prose = _flat(strip_fences(parse(skill)[2])[0])
+    caps = _caps()
+    for phrase, number, unit in re.findall(r"\b(up to|more than|at most|over|about) ([\d,]+) ([A-Za-z]+)", prose):
+        key = (phrase, unit)
+        assert key in caps, f"{skill}: '{phrase} {number} {unit}' isn't tied to a constant; add it to _caps()"
+        assert int(number.replace(",", "")) == caps[key], f"{skill}: '{phrase} {number} {unit}' but the code says {caps[key]}"
+
+
+def test_python_skill_says_how_to_get_the_library():
+    # Would catch: an agent whose `resurrector` came from uv tool, pipx, uvx
+    # or the desktop app hitting ModuleNotFoundError with no next step.
+    section = _flat(parse("resurrector-python")[2].split("\n## Steps\n", 1)[0])
+    assert '`python -c "import resurrector"`' in section
+    assert '`pip install "rosbag-resurrector==<version>"`' in section and "`resurrector --version`" in section
+    assert "desktop app ships no Python library" in section
