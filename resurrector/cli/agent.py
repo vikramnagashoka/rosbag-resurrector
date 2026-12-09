@@ -83,14 +83,14 @@ def _notes(plan) -> None:
 def install_cmd(
     for_: Annotated[Optional[list[str]], typer.Option("--for", help=FOR_HELP)] = None,
     user: Annotated[bool, typer.Option("--user", help="Install for your user (every project) instead of this folder.")] = False,
-    command: Annotated[str, typer.Option("--command", help="auto: this install's resurrector by full path. uvx: `uvx --from rosbag-resurrector==<this version>`.")] = "auto",
+    command: Annotated[str, typer.Option("--command", help="auto: this install's resurrector by full path (uvx when this copy runs from uv's cache). uvx: `uvx --from rosbag-resurrector==<this version>`.")] = "auto",
     allow: Annotated[Optional[list[Path]], typer.Option("--allow", help="A folder the tools may read bags from, besides home, temp and this folder. Repeatable; earlier ones are kept.")] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file the server loads at start. Repeatable.")] = None,
     tool_timeout: Annotated[Optional[int], typer.Option("--tool-timeout", min=1, help="Tool timeout in seconds, written to the host (Codex, Claude Code) and the server. Codex default 900.")] = None,
     bags: Annotated[Optional[list[Path]], typer.Option("--bags", help="Where the bags are: sizes the Codex timeout from the largest bag and names the folder with --agents-md. Default: bags found in this folder.")] = None,
     agents_md: Annotated[bool, typer.Option("--agents-md", help="Also add a short block to AGENTS.md / CLAUDE.md naming the bags, the tools and the output folder.")] = False,
     print_only: Annotated[bool, typer.Option("--print", help="Show every change and write nothing.")] = False,
-    force: Annotated[bool, typer.Option("--force", help="Replace skills that were edited, or that this installer didn't write.")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Replace skills that were edited, and skills or `resurrector` server entries this installer didn't write.")] = False,
 ):
     """Write the MCP server entry and copy the skills for each agent host.
 
@@ -149,7 +149,10 @@ def uninstall_cmd(
     force: Annotated[bool, typer.Option("--force", help="Also remove skills that were edited after install.")] = False,
     print_only: Annotated[bool, typer.Option("--print", help="Show what would be removed and remove nothing.")] = False,
 ):
-    """Remove the server entries and skills `agent install` wrote, and nothing else."""
+    """Remove the server entries and skills `agent install` wrote, and nothing else.
+
+    A `resurrector` server entry written by hand stays where it is.
+    """
     from resurrector.agent.install import InstallError, UninstallOptions, parse_hosts, plan_uninstall, present_hosts
 
     ws = Path.cwd()
@@ -188,7 +191,8 @@ def status_cmd(
     Flags a server command that no longer exists (a rebuilt venv), a server
     or skill version that differs from this install, and tool calls from the
     last 7 days that ran past the tool timeout. Exit code 1 when anything is
-    flagged.
+    flagged. Runs no server command: versions come from the uvx pin or the
+    files installed next to the command.
     """
     from resurrector.agent.install import HOST_NAMES, status
 
