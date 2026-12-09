@@ -98,7 +98,8 @@ class _McpBridge:
 
 
 class FakeAgent:
-    def __init__(self, task: dict, arm: int, w: arms.Workspace, env: dict, envs: arms.Envs):
+    def __init__(self, task: dict, arm: int, w: arms.Workspace, env: dict, envs: arms.Envs,
+                 skills: list[str] | None = None):
         self.task, self.arm, self.w, self.env, self.envs = task, arm, w, env, envs
         self.events: list[dict] = []
         self.n = 0
@@ -109,7 +110,7 @@ class FakeAgent:
         self.events.append({
             "type": "system", "subtype": "init", "model": "fake", "tools": tools,
             "mcp_servers": [{"name": "resurrector", "status": "connected"}] if arm == 3 else [],
-            "skills": list(arms.SKILLS) if arm in (2, 3) else [],
+            "skills": list(skills or []) if arm in (2, 3) else [],
         })
         if arm == 3:
             e = arms.mcp_entry(w, envs)
@@ -364,9 +365,9 @@ def _t12(a: FakeAgent) -> str:
 
 
 def run(task: dict, arm: int, w: arms.Workspace, env: dict, envs: arms.Envs, tpath: Path,
-        expected: dict) -> None:
+        expected: dict, skills: list[str] | None = None) -> None:
     """Play ``task`` in arm ``arm`` and write the transcript to ``tpath``."""
-    agent = FakeAgent(task, arm, w, env, envs)
+    agent = FakeAgent(task, arm, w, env, envs, skills)
     try:
         answer = oracle_answer(task, expected, w, envs) if arm == 1 else SOLVERS[task["id"]](agent)
         agent.finish(answer, tpath)

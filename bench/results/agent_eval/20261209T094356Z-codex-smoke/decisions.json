@@ -78,6 +78,7 @@
     "rule": "rename or re-default an argument",
     "fires": false,
     "split": false,
-    "candidates": []
+    "candidates": [],
+    "missing_args": []
   }
 ]

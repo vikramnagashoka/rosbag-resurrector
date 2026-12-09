@@ -2,15 +2,16 @@
 
 Reads with the ``mcap`` reader and ``mcap-ros2-support`` only, never
 Resurrector: the eval grades Resurrector's arms, so its ground truth can't
-come from Resurrector's own parser. ``crosscheck`` reads a small window of
-each real bag with ``rosbags`` as a second, independent reader.
+come from Resurrector's own parser. ``crosscheck`` re-reads each real-bag answer's
+window with ``rosbags`` as a second, independent reader.
 
 Times are seconds from the bag's first message log time (the summary's
 ``message_start_time``), which is what every task prompt defines. Each
 task in tasks.yaml names a function here and its arguments under
 ``truth:``; ``answer(task, bags)`` runs it. Answers for real bags take a
 pass over a multi-GB file, so they're cached on disk, keyed by the task's
-truth spec and the bag's size and mtime.
+truth spec, the bag's size and mtime, and this file's text (a change to any
+truth function recomputes every answer).
 """
 
 from __future__ import annotations
@@ -277,8 +278,12 @@ def largest_gap(path: Path, topic: str, **_) -> dict[str, Any]:
 
 @_truth
 def field_extrema(path: Path, topic: str, field: str, **_) -> dict[str, Any]:
-    _, v = field_values(path, topic, field)
-    return {"max": float(np.max(v)), "min": float(np.min(v)), "n": int(len(v))}
+    """Largest and smallest value, and the log time of the first message holding each."""
+    t0 = bag_start_ns(path)
+    ts, v = field_values(path, topic, field)
+    hi, lo = int(np.argmax(v)), int(np.argmin(v))
+    return {"max": float(v[hi]), "min": float(v[lo]), "n": int(len(v)),
+            "t_max": _sec(ts[hi], t0), "t_min": _sec(ts[lo], t0)}
 
 
 @_truth
@@ -317,10 +322,15 @@ def _cache_dir() -> Path:
     return runs_home() / ".cache" / "truth"
 
 
+@lru_cache(maxsize=1)
+def _code_version() -> str:
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
 def _key(fn: str, args: dict, path: Path) -> str:
     _, size, mtime = _stat(path)
-    blob = json.dumps({"fn": fn, "args": args, "path": str(path), "size": size, "mtime": mtime},
-                      sort_keys=True, default=str)
+    blob = json.dumps({"fn": fn, "args": args, "path": str(path), "size": size, "mtime": mtime,
+                       "code": _code_version()}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:24]
 
 
@@ -359,38 +369,91 @@ def answer(task: dict, bags: dict, use_cache: bool = True) -> dict[str, Any]:
 # ---------------------------------------------------------------- second reader
 
 
-def crosscheck(task: dict, bags: dict, window_sec: float = 2.0) -> dict[str, Any]:
-    """Re-read a small window of a real bag with rosbags and compare to the mcap reader.
+def crosscheck_windows(task: dict, ans: dict, window_sec: float = 2.0) -> list[tuple[float, float]]:
+    """Windows (seconds from bag start) that hold the task's answer, for the second reader.
 
-    Compares message counts per topic in the first ``window_sec`` seconds
-    of the task's window, and for a field task the field's values there.
+    largest_gap: the gap with a second either side. field_extrema: a second
+    either side of the max and of the min. A task with start and end: that
+    window. Anything else: the bag's first ``window_sec`` seconds.
+    """
+    spec = task["truth"]
+    fn = spec["fn"]
+    if fn == "largest_gap":
+        return [(ans["start"] - 1.0, ans["start"] + ans["gap"] + 1.0)]
+    if fn == "field_extrema":
+        return [(ans["t_max"] - 1.0, ans["t_max"] + 1.0), (ans["t_min"] - 1.0, ans["t_min"] + 1.0)]
+    if "start" in spec and "end" in spec:
+        return [(float(spec["start"]), float(spec["end"]))]
+    return [(0.0, window_sec)]
+
+
+def crosscheck(task: dict, bags: dict, window_sec: float = 2.0) -> dict[str, Any]:
+    """Re-read the windows that hold a real-bag task's answer with rosbags and compare.
+
+    In each window (``crosscheck_windows``): message counts per topic from
+    both readers, and for a field task the field's values. Then the answer
+    itself from rosbags' reading: the largest gap and its start (t08), the
+    max and min (t09), the window counts (t10), the first log time (t12).
     Returns ``{"ok": bool, ...}`` with both readers' numbers.
     """
     from rosbags.highlevel import AnyReader
 
     spec = task["truth"]
     bag = bags[task["bag"]]
-    topics = spec.get("topics") or [spec["topic"]]
+    ans = answer(task, bags)
+    topics = spec.get("topics") or ([spec["topic"]] if "topic" in spec else None)
     t0 = bag_start_ns(bag.path)
-    lo = t0 + int(round(float(spec.get("start", 0.0)) * 1e9))
-    hi = lo + int(window_sec * 1e9)
-    mc = log_times(bag.path, topics)
-    mcap_counts = {t: int(np.count_nonzero((mc[t] >= lo) & (mc[t] < hi))) for t in topics}
-    rb_counts = dict.fromkeys(topics, 0)
-    rb_vals: list[float] = []
+    windows = crosscheck_windows(task, ans, window_sec)
+    out: dict[str, Any] = {"task": task["id"], "windows_sec": windows, "checks": {}}
+    ok = True
+    rb_times: dict[str, list[int]] = {}
+    rb_vals: list[list[float]] = []
     # The .mcap file, not its rosbag2 folder: rosbags 0.11.10's folder mode
     # yields no messages from the construction bags (bench/run.py notes the same).
     with AnyReader([bag.path]) as reader:
-        conns = [c for c in reader.connections if c.topic in topics]
-        for conn, t, raw in reader.messages(connections=conns, start=lo, stop=hi):
-            rb_counts[conn.topic] += 1
-            if "field" in spec and conn.topic == spec.get("topic"):
-                rb_vals.append(float(get_field(reader.deserialize(raw, conn.msgtype), spec["field"])))
-    out: dict[str, Any] = {"task": task["id"], "window_ns": [lo, hi], "mcap": mcap_counts, "rosbags": rb_counts}
-    ok = mcap_counts == rb_counts
-    if "field" in spec:
-        _, mv = field_values(bag.path, spec["topic"], spec["field"], start_ns=lo, end_ns=hi)
-        out["field_values_equal"] = bool(len(mv) == len(rb_vals) and np.allclose(np.sort(mv), np.sort(rb_vals)))
-        ok = ok and out["field_values_equal"]
-    out["ok"] = ok
+        all_topics = topics or sorted({c.topic for c in reader.connections})
+        conns = [c for c in reader.connections if c.topic in all_topics]
+        mc = log_times(bag.path, all_topics)
+        for a, b in windows:
+            lo, hi = t0 + int(round(a * 1e9)), t0 + int(round(b * 1e9))
+            mcap_counts = {t: int(np.count_nonzero((mc.get(t, np.array([])) >= lo) & (mc.get(t, np.array([])) < hi)))
+                           for t in all_topics}
+            rb_counts = dict.fromkeys(all_topics, 0)
+            vals: list[float] = []
+            for conn, t, raw in reader.messages(connections=conns, start=lo, stop=hi):
+                rb_counts[conn.topic] += 1
+                rb_times.setdefault(conn.topic, []).append(t)
+                if "field" in spec and conn.topic == spec.get("topic"):
+                    vals.append(float(get_field(reader.deserialize(raw, conn.msgtype), spec["field"])))
+            rb_vals.append(vals)
+            key = f"[{a:g}, {b:g}) s"
+            out["checks"][key] = {"mcap": {t: n for t, n in mcap_counts.items() if n},
+                                  "rosbags": {t: n for t, n in rb_counts.items() if n}}
+            ok &= mcap_counts == rb_counts
+            if "field" in spec:
+                _, mv = field_values(bag.path, spec["topic"], spec["field"], start_ns=lo, end_ns=hi)
+                same = bool(len(mv) == len(vals) and np.array_equal(np.sort(mv), np.sort(vals)))
+                out["checks"][key]["field_values_equal"] = same
+                ok &= same
+    fn = spec["fn"]
+    if fn == "largest_gap":
+        ts = np.sort(np.asarray(rb_times.get(spec["topic"], []), dtype=np.int64))
+        d = np.diff(ts)
+        got = {"gap": round(int(d.max()) / 1e9, 6), "start": _sec(ts[int(np.argmax(d))], t0)} if len(d) else {}
+        out["rosbags_answer"] = got
+        ok &= got == {"gap": ans["gap"], "start": ans["start"]}
+    elif fn == "field_extrema":
+        got = {"max": max(rb_vals[0], default=None), "min": min(rb_vals[1], default=None)}
+        out["rosbags_answer"] = got
+        ok &= got == {"max": ans["max"], "min": ans["min"]}
+    elif fn == "window_counts":
+        got = {f"n{i + 1}": int(out["checks"][next(iter(out["checks"]))]["rosbags"].get(t, 0))
+               for i, t in enumerate(spec["topics"])}
+        out["rosbags_answer"] = got
+        ok &= got == {k: v for k, v in ans.items() if k.startswith("n")}
+    elif fn == "start_utc":
+        first = min((min(v) for v in rb_times.values() if v), default=None)
+        out["rosbags_answer"] = {"ns": first}
+        ok &= first == ans["ns"]
+    out["ok"] = bool(ok)
     return out

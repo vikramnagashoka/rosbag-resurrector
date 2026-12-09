@@ -26,7 +26,14 @@
 #
 # Times: seconds from the bag's first message log time, the earliest log
 # time of any message in the bag. Tolerances (design doc): times 0.01 s,
-# values 1e-4 relative, counts exact.
+# values 1e-4 relative, counts exact. A time on a topic faster than 50 Hz
+# gets less than half its sample period instead (t02: 100 Hz, 0.004 s;
+# t08: 200 Hz, 0.002 s), so an answer one message off fails. A gap length
+# gets 0.001 s: 0.01 s would pass the median interval for a 12.5 ms gap.
+#
+# agrees_with names a Resurrector tool whose output is the task's answer on
+# this bag, when the task's definition was chosen with that in view (D4).
+# Reported with the results, so a Resurrector-arm win there reads as such.
 
 version: 1
 
@@ -51,6 +58,10 @@ tasks:
       the log time of the first message after its last drop.
     answer: "topic=<topic name> start=<seconds> end=<seconds>"
     truth: {fn: drop_window, factor: 2.5}
+    # 1.5x and 2.5x both clear the float margin; 2.5x was picked partly because
+    # health_check's time_gaps (2.0x the running mean interval) give the same
+    # span on this bag. NEEDS USER: keep, or pick the factor from the margin alone.
+    agrees_with: health_check
     check:
       kind: fields
       fields:
@@ -74,7 +85,7 @@ tasks:
       of its last message].
     answer: "[[<start>, <end>], [<start>, <end>], ...] as a JSON list, in time order"
     truth: {fn: threshold_intervals, topic: /joint_states, field: "velocity[5]", threshold: 2.0, absolute: true}
-    check: {kind: intervals, abs: 0.01}
+    check: {kind: intervals, abs: 0.004}
     prescribed:
       - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states}}
       - {tool: find_events, args: {bag: "{bag}", topic: /joint_states}, example: {where: 'pl.col("velocity.5").abs() > 2.0'}}
@@ -197,8 +208,8 @@ tasks:
     check:
       kind: fields
       fields:
-        gap: {kind: number, abs: 0.01}
-        start: {kind: number, abs: 0.01}
+        gap: {kind: number, abs: 0.001}
+        start: {kind: number, abs: 0.002}
     prescribed:
       - {tool: bag_summary, args: {bag: "{bag}"}}
       - {tool: topic_stats, args: {bag: "{bag}", topic: /livox/imu}}

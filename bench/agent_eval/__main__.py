@@ -39,7 +39,8 @@ def cmd_setup(a) -> int:
     for k, b in all_.items():
         print(f"  {k:<20} {b.kind:<9} {b.size / 1e9:8.3f} GB  {b.problem or b.path}")
     if not a.no_envs:
-        envs = arms.build_envs(a.src.resolve())
+        with runner.session_lock("setup"):  # a running session's agents use these venvs
+            envs = arms.build_envs(a.src.resolve())
         print(f"venvs: {envs.shell}, {envs.resurrector} ({envs.resurrector_version})")
     doc, tasks = runner.load_tasks(a.set)
     print("expected answers:")
@@ -74,14 +75,9 @@ def cmd_run(a) -> int:
 
 
 def cmd_report(a) -> int:
-    from bench.agent_eval import analyze, runner
+    from bench.agent_eval import runner
 
-    rows, calls = analyze.load_results(a.results)
-    meta = json.loads((a.results / "run.json").read_text())
-    doc, tasks = runner.load_tasks("all", meta.get("tasks"))
-    pres = a.results / "prescribed.json"
-    expanded = json.loads(pres.read_text()) if pres.is_file() else None
-    print(analyze.write_report(a.results, rows, calls, tasks, doc, expanded))
+    print(runner.report(a.results))
     return 0
 
 
@@ -143,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--discard-workspaces", action="store_true", help="don't keep each run's workspace")
     p.set_defaults(fn=cmd_run)
 
-    p = sub.add_parser("report", help="rewrite summary.csv, decisions.json and table.md for a results folder")
+    p = sub.add_parser("report", help="rewrite summary.csv, decisions.json and table.md from the local record")
     p.add_argument("results", type=Path)
     p.set_defaults(fn=cmd_report)
 

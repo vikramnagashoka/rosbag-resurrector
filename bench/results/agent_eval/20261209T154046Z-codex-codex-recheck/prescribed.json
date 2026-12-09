@@ -1,0 +1,16 @@
+{
+ "t01_drops-a3-codex-r1": [
+  {
+   "tool": "bag_summary",
+   "args": {
+    "bag": "~/agent-eval-ws/8ae5ed979546/bags/robot_run.mcap"
+   }
+  },
+  {
+   "tool": "health_check",
+   "args": {
+    "bag": "~/agent-eval-ws/8ae5ed979546/bags/robot_run.mcap"
+   }
+  }
+ ]
+}

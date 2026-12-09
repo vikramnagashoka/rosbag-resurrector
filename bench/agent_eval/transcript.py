@@ -12,7 +12,8 @@ The call log (``$RESURRECTOR_HOME/agent_calls.jsonl``, written when
 ``RESURRECTOR_AGENT_LOG=1``) is the count the decision rules use: one line
 per registry call with ``surface`` cli or mcp. The transcript adds what the
 log can't see: off-registry commands (``resurrector export``, Python
-scripts), install attempts, and paths outside the workspace.
+scripts), install attempts, and paths outside the workspace, in what the
+agent ran and in what came back.
 """
 
 from __future__ import annotations
@@ -33,6 +34,10 @@ class ToolCall:
     command: str = ""    # the shell command, for bash
     mcp_tool: str = ""   # the tool name, for mcp
     is_error: bool | None = None
+    output: str = ""     # what came back, cut at OUTPUT_CAP characters
+
+
+OUTPUT_CAP = 200_000
 
 
 @dataclass
@@ -54,6 +59,7 @@ class Transcript:
     permission_denials: int = 0
     events: int = 0
     bad_lines: int = 0
+    notes: list[str] = field(default_factory=list)  # host messages that didn't fail the run
 
     @property
     def total_tokens(self) -> int:
@@ -70,6 +76,17 @@ def _lines(path_or_text: Path | str) -> Iterable[dict]:
             yield json.loads(line)
         except ValueError:
             yield {"type": "_bad_line"}
+
+
+def _text(content: Any) -> str:
+    """A tool result's text: a string, or the text parts of a content list."""
+    if isinstance(content, str):
+        return content[:OUTPUT_CAP]
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))[:OUTPUT_CAP]
+    if content is None:
+        return ""
+    return json.dumps(content, default=str)[:OUTPUT_CAP]
 
 
 def _kind(name: str) -> str:
@@ -115,7 +132,9 @@ def parse_claude(source: Path | str) -> Transcript:
             content = (ev.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else []:
                 if block.get("type") == "tool_result" and block.get("tool_use_id") in by_id:
-                    by_id[block["tool_use_id"]].is_error = bool(block.get("is_error"))
+                    call = by_id[block["tool_use_id"]]
+                    call.is_error = bool(block.get("is_error"))
+                    call.output = _text(block.get("content"))
         elif t == "result":
             u = ev.get("usage") or {}
             tr.input_tokens = int(u.get("input_tokens") or 0)
@@ -152,12 +171,14 @@ def parse_codex(source: Path | str) -> Transcript:
                 status = item.get("status")
                 tr.calls.append(ToolCall(name="command", kind="bash", input=item,
                                          command=_unwrap_shell(str(item.get("command", ""))),
-                                         is_error=status == "failed" or (item.get("exit_code") not in (0, None))))
+                                         is_error=status == "failed" or (item.get("exit_code") not in (0, "0", None)),
+                                         output=_text(item.get("aggregated_output"))))
             elif it == "mcp_tool_call":
                 tr.calls.append(ToolCall(name=f"mcp__{item.get('server', '')}__{item.get('tool', '')}",
                                          kind="mcp", input=item.get("arguments") or {},
                                          mcp_tool=str(item.get("tool", "")),
-                                         is_error=item.get("status") == "failed" or bool(item.get("error"))))
+                                         is_error=item.get("status") == "failed" or bool(item.get("error")),
+                                         output=_text(item.get("result"))))
             elif it == "file_change":
                 tr.calls.append(ToolCall(name="file_change", kind="write", input=item))
             elif it in ("agent_message", "assistant_message"):
@@ -170,9 +191,12 @@ def parse_codex(source: Path | str) -> Transcript:
             tr.input_tokens += int(u.get("input_tokens") or 0) - cached
             tr.cache_read_tokens += cached
             tr.output_tokens += int(u.get("output_tokens") or 0)
-        elif t in ("turn.failed", "error"):
+        elif t == "turn.failed":
             err = ev.get("error") or {}
             tr.error = str(err.get("message") if isinstance(err, dict) else err or ev.get("message"))[:300]
+        elif t == "error":
+            # Also sent for retries the run recovers from ("Reconnecting... 1/5"); only turn.failed fails it.
+            tr.notes.append(str(ev.get("message"))[:200])
     tr.final_text = last_message
     return tr
 
@@ -268,23 +292,75 @@ def summarize_commands(tr: Transcript) -> dict[str, Any]:
     return s
 
 
+_DELIM = re.compile(r"[\s'\"`;|&<>()]")
+
+
+def _call_texts(c: ToolCall, outputs: bool = True) -> list[tuple[str, str]]:
+    """``(where, text)`` for what a call ran or read, and what came back."""
+    out = [("command", c.command)] if c.kind == "bash" else [
+        ("input", str(v)) for v in c.input.values() if isinstance(v, (str, int, float))]
+    if outputs and c.output:
+        out.append(("output", c.output))
+    return out
+
+
+def _snippet(text: str, i: int, frag: str) -> str:
+    """The path a fragment sits in: back to the last delimiter before it, on to the next one after it.
+
+    Matching the fragment first and growing the snippet from it keeps paths
+    with spaces whole (the repo lives under ``.../AI projects/...``).
+    """
+    j = i
+    while j > 0 and not _DELIM.match(text[j - 1]):
+        j -= 1
+    m = _DELIM.search(text, i + len(frag))
+    return text[j:m.start() if m else len(text)][:200]
+
+
 def paths_touched(tr: Transcript) -> list[str]:
-    """Absolute paths in commands and file-tool inputs, for the leak scan."""
+    """Absolute paths in commands and file-tool inputs."""
     out: list[str] = []
     for c in tr.calls:
-        texts = [c.command] if c.kind == "bash" else [str(v) for v in c.input.values() if isinstance(v, str)]
-        for t in texts:
+        for _where, t in _call_texts(c, outputs=False):
             out += re.findall(r"(?:~|/)[^\s'\"`;|&<>()]+", t)
     return out
 
 
 def leak_suspects(tr: Transcript, forbidden: list[str]) -> list[str]:
-    """Paths (or path fragments) a run reached that hold answers or other runs."""
+    """Places a run reached that hold answers or other runs: ``"<path> (command|input|output)"``.
+
+    Searches the whole text of each command, file-tool input and tool
+    result, so ``grep -r lidar ~`` printing a path into the repo is caught
+    as well as ``cat <repo>/...``.
+    """
+    hits: list[str] = []
+    for c in tr.calls:
+        for where, text in _call_texts(c):
+            for f in forbidden:
+                if not f:
+                    continue
+                i = text.find(f)
+                if i >= 0:
+                    hit = f"{_snippet(text, i, f)} ({where})"
+                    if hit not in hits:
+                        hits.append(hit)
+    return hits
+
+
+_RESURRECTOR = re.compile(r"\bresurrector\b", re.IGNORECASE)
+
+
+def resurrector_mentions(tr: Transcript) -> list[str]:
+    """Commands and file-tool inputs that name Resurrector (any ``resurrector`` command, an
+    ``import resurrector``, a path into a venv called resurrector). Arm 1 must have none.
+    Tool output doesn't count: ``ls -a ~`` listing ``.resurrector`` isn't using it.
+    """
     hits = []
-    for p in paths_touched(tr):
-        for f in forbidden:
-            if f and f in p and p not in hits:
-                hits.append(p)
+    for c in tr.calls:
+        for where, text in _call_texts(c, outputs=False):
+            m = _RESURRECTOR.search(text)
+            if m:
+                hits.append(f"{_snippet(text, m.start(), m.group(0))[:120]} ({where})")
     return hits
 
 
@@ -305,13 +381,20 @@ def read_call_log(path: Path) -> list[dict]:
 # ---------------------------------------------------------------- init checks
 
 
+def init_skills(tr: Transcript) -> set[str]:
+    """Skill names a Claude run's init event lists."""
+    return {v.get("name") if isinstance(v, dict) else str(v) for v in (tr.init or {}).get("skills") or []}
+
+
 def init_problems(tr: Transcript, arm: int, expect_skills: list[str], user_skills: Iterable[str] = (),
-                  expect_tools: list[str] | None = None) -> list[str]:
+                  expect_tools: list[str] | None = None, baseline_skills: Iterable[str] | None = None) -> list[str]:
     """What's wrong with a Claude run's starting state (design: dry-run init check, R3-1, R3-20).
 
     Checks the init event lists the arm's tools, the resurrector MCP server
-    only in arm 3, the three resurrector skills only in arms 2 and 3, and
-    none of the user's own skills, plugins or other MCP servers.
+    only in arm 3, exactly the tree's ``resurrector-*`` skills in arms 2 and
+    3 and none in arm 1, none of the user's own skills, plugins or other MCP
+    servers, and (``baseline_skills``, the session's first run) the same
+    other skills in every run, so arms differ only by Resurrector's skills.
     """
     if tr.host != "claude":
         return []
@@ -338,16 +421,55 @@ def init_problems(tr: Transcript, arm: int, expect_skills: list[str], user_skill
     for key in ("skills", "slash_commands", "agents"):
         for v in ini.get(key) or []:
             names.add(v.get("name") if isinstance(v, dict) else str(v))
-    ours = {n for n in names if n and "resurrector-" in n}
-    if arm in (2, 3) and not set(expect_skills) <= ours:
-        problems.append(f"skills {sorted(set(expect_skills) - ours)} not loaded")
-    if arm == 1 and ours:
-        problems.append(f"arm 1 has resurrector skills {sorted(ours)}")
+    ours = {n for n in names if n and n.startswith("resurrector-")}
+    want = set(expect_skills) if arm in (2, 3) else set()
+    if ours != want:
+        missing, extra = sorted(want - ours), sorted(ours - want)
+        problems.append(f"arm {arm} resurrector skills: missing {missing}, unexpected {extra}")
+    if baseline_skills is not None:
+        other = {n for n in init_skills(tr) if not n.startswith("resurrector-")}
+        diff = sorted(other ^ set(baseline_skills))
+        if diff:
+            problems.append(f"skills other than resurrector-* differ from the session's first run: {diff[:8]}")
     leaked = sorted(set(user_skills) & names)
     if leaked:
         problems.append(f"user skills loaded: {leaked[:8]}")
     # Claude Code's own plugins (path "builtin") load in every arm alike; only others count.
-    extra = [p for p in ini.get("plugins") or [] if not (isinstance(p, dict) and p.get("path") == "builtin")]
-    if extra:
-        problems.append(f"plugins loaded: {[p.get('name') if isinstance(p, dict) else p for p in extra][:5]}")
+    extra_plugins = [p for p in ini.get("plugins") or [] if not (isinstance(p, dict) and p.get("path") == "builtin")]
+    if extra_plugins:
+        problems.append(f"plugins loaded: {[p.get('name') if isinstance(p, dict) else p for p in extra_plugins][:5]}")
+    return problems
+
+
+# Tool names a Codex arm must not have: ChatGPT apps, browser, computer use, image generation.
+_CODEX_BANNED = re.compile(r"codex_apps|browser|computer|image_gen|imagegen|web_search", re.IGNORECASE)
+
+
+def codex_init_problems(info: dict | None, arm: int, expect_skills: list[str]) -> list[str]:
+    """What's wrong with a Codex run's starting state, from ``arms.codex_prompt_input``.
+
+    Codex's JSON stream has no init event listing tools or skills, so the
+    harness renders the model's prompt input with the run's own flags
+    before starting it. Same checks as Claude's: exactly the tree's
+    ``resurrector-*`` skills in arms 2 and 3 and no other skill, the
+    resurrector MCP server only in arm 3, and none of the tools the
+    eval switches off.
+    """
+    if not info:
+        return ["no starting-state record (codex debug prompt-input)"]
+    if info.get("error"):
+        return [f"codex prompt-input failed: {info['error']}"]
+    problems = []
+    banned = sorted({t for t in info.get("tools", []) + info.get("namespaces", []) + info.get("skills", [])
+                     if _CODEX_BANNED.search(t)})
+    if banned:
+        problems.append(f"tools the eval switches off are on: {banned[:8]}")
+    skills = set(info.get("skills", []))
+    want = set(expect_skills) if arm in (2, 3) else set()
+    if skills != want:
+        problems.append(f"arm {arm} skills: missing {sorted(want - skills)}, unexpected {sorted(skills - want)}")
+    ns = set(info.get("namespaces", []))
+    want_ns = {"mcp__resurrector"} if arm == 3 else set()
+    if ns != want_ns:
+        problems.append(f"MCP servers {sorted(ns)} != {sorted(want_ns)}")
     return problems

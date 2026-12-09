@@ -5,7 +5,9 @@ format, so grading is deterministic: no model judges another model. The
 check kinds (``check.kind`` in tasks.yaml):
 
 - ``fields``: ``key=value`` pairs, each with its own rule (``exact``,
-  ``exact_int``, ``number`` with ``abs`` or ``rel`` tolerance).
+  ``exact_int``, ``number`` with ``abs`` or ``rel`` tolerance). A key
+  given twice with different values is a hedge and fails. ``3,734`` reads
+  as 3734.
 - ``number``: one number with ``abs`` or ``rel`` tolerance.
 - ``intervals``: a JSON list of ``[start, end]`` pairs; the same count, and
   each pair within ``abs`` of the expected one, in time order.
@@ -18,6 +20,8 @@ check kinds (``check.kind`` in tasks.yaml):
   lerobot (the Resurrector arm's venv), so it runs in a subprocess.
 
 A check returns ``(ok, detail)``; ``detail`` says what differed, in one line.
+Anything the agent wrote that can't be read (a string where a number goes,
+a list column, a feature without a dtype) is a wrong answer, not a crash.
 """
 
 from __future__ import annotations
@@ -31,7 +35,9 @@ from pathlib import Path
 from typing import Any
 
 _ANSWER = re.compile(r"^\W*ANSWER\W*:\s*(.*?)\s*$", re.IGNORECASE)
-_PAIR = re.compile(r"([A-Za-z_][\w]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+# A value: quoted, a number with thousands separators (3,734), or a run up to a space, comma or semicolon.
+_PAIR = re.compile(r"([A-Za-z_][\w]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)|[^\s,;]+)")
+_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _NUM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
@@ -52,7 +58,7 @@ def parse_answer(text: str | None) -> str | None:
 def _num(s: Any) -> float | None:
     if isinstance(s, (int, float)) and not isinstance(s, bool):
         return float(s)
-    m = _NUM.search(str(s).replace(",", ""))
+    m = _NUM.search(_THOUSANDS.sub("", str(s)))
     return float(m.group(0)) if m else None
 
 
@@ -80,18 +86,30 @@ def check_value(got: Any, want: Any, rule: dict) -> tuple[bool, str]:
 
 
 def parse_fields(answer: str) -> dict[str, str]:
-    return {k: v.strip("'\"") for k, v in _PAIR.findall(answer)}
+    return {k: v[-1] for k, v in parse_fields_all(answer).items()}
+
+
+def parse_fields_all(answer: str) -> dict[str, list[str]]:
+    """Every value given for each key, in order."""
+    out: dict[str, list[str]] = {}
+    for k, v in _PAIR.findall(answer):
+        out.setdefault(k, []).append(v.strip("'\""))
+    return out
 
 
 def check_fields(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
-    got = parse_fields(answer)
+    every = parse_fields_all(answer)
     ok, notes = True, []
     for key, rule in spec["fields"].items():
-        if key not in got:
+        if key not in every:
             ok = False
             notes.append(f"{key} missing")
             continue
-        good, why = check_value(got[key], expected[key], rule)
+        if len(set(every[key])) > 1:
+            ok = False
+            notes.append(f"{key} given twice: {every[key][:4]}")
+            continue
+        good, why = check_value(every[key][0], expected[key], rule)
         ok &= good
         if not good:
             notes.append(f"{key}: {why}")
@@ -123,7 +141,8 @@ def check_intervals(answer: str, expected: dict, spec: dict) -> tuple[bool, str]
         return False, f"{len(got)} intervals vs {len(want)}"
     tol = float(spec.get("abs", 0.01))
     for i, (g, w) in enumerate(zip(sorted(got), want)):
-        if abs(g[0] - w[0]) > tol + 1e-12 or abs(g[1] - w[1]) > tol + 1e-12:
+        # "not <=" so a NaN (json reads NaN) fails: every comparison with NaN is False.
+        if not (abs(g[0] - w[0]) <= tol + 1e-12 and abs(g[1] - w[1]) <= tol + 1e-12):
             return False, f"interval {i}: {g} vs {w}"
     return True, f"{len(got)} intervals match"
 
@@ -190,7 +209,11 @@ def check_parquet_sync(answer: str, expected: dict, spec: dict, workspace: Path)
     want = expected["values"]
     rel = float(spec.get("rel", 1e-9))
     for i, (g, w) in enumerate(zip(got, want)):
-        if g is None or not math.isclose(float(g), w, rel_tol=rel, abs_tol=1e-12):
+        try:
+            same = g is not None and math.isclose(float(g), w, rel_tol=rel, abs_tol=1e-12)
+        except (TypeError, ValueError):
+            return False, f"row {i}: {cols[0]}={g!r} isn't a number"
+        if not same:
             return False, f"row {i}: {cols[0]}={g} vs {w}"
     return True, f"{table.num_rows} rows, {cols[0]} matches"
 
@@ -224,23 +247,28 @@ def probe_lerobot(path: Path, python: str, timeout: float = 300.0) -> dict | str
 
 def judge_lerobot(info: dict, expected: dict, spec: dict) -> tuple[bool, str]:
     """Frame count within ``frames_abs``, a camera feature, and a numeric state feature."""
-    feats = info.get("features", {})
-    visual = [k for k, v in feats.items() if v.get("dtype") in ("image", "video")]
-    state = [k for k, v in feats.items()
-             if v.get("dtype", "").startswith(("float", "int")) and k not in ("timestamp", "frame_index",
-                                                                              "episode_index", "index",
-                                                                              "task_index")]
+    feats = info.get("features")
+    feats = {k: v if isinstance(v, dict) else {} for k, v in feats.items()} if isinstance(feats, dict) else {}
+    dtype = {k: str(v.get("dtype") or "") for k, v in feats.items()}
+    visual = [k for k, d in dtype.items() if d in ("image", "video")]
+    state = [k for k, d in dtype.items()
+             if d.startswith(("float", "int")) and k not in ("timestamp", "frame_index", "episode_index", "index",
+                                                             "task_index")]
     notes = []
     tol = int(spec.get("frames_abs", 1))
-    if abs(int(info.get("frames", -1)) - expected["frames"]) > tol:
+    frames = _num(info.get("frames"))
+    if frames is None or abs(frames - expected["frames"]) > tol:
         notes.append(f"{info.get('frames')} frames vs {expected['frames']} (+/-{tol})")
-    if info.get("fps") not in (None, expected["fps"]) and not math.isclose(float(info["fps"]), expected["fps"]):
-        notes.append(f"fps {info.get('fps')} vs {expected['fps']}")
+    fps = info.get("fps")
+    if fps is not None and fps != expected["fps"]:
+        n = _num(fps)
+        if n is None or not math.isclose(n, expected["fps"]):
+            notes.append(f"fps {fps} vs {expected['fps']}")
     if not visual:
         notes.append("no image or video feature (the camera)")
     if not state:
         notes.append("no numeric state feature (the joint states)")
-    return not notes, "; ".join(notes) or f"{info['frames']} frames, cameras {visual}, state {state}"
+    return not notes, "; ".join(notes) or f"{info.get('frames')} frames, cameras {visual}, state {state}"
 
 
 def check(task: dict, answer_text: str | None, expected: dict, workspace: Path,
