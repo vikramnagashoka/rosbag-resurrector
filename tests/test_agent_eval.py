@@ -25,6 +25,7 @@ from bench.results_table import markdown_table, median, write_csv  # noqa: E402
 
 T0 = 1_700_000_000_000_000_000
 MSGDEF = "float64 x\nfloat64[] v\n"
+SKILLS = ["resurrector-custom-messages", "resurrector-dataset", "resurrector-triage"]
 
 
 def write_bag(path: Path, topics: dict[str, list[tuple[int, float, list[float]]]]) -> Path:
@@ -190,6 +191,9 @@ class TestCheckers:
         assert not checkers.check_intervals("[[0.0, 0.19]]", exp, {"abs": 0.01})[0]
         assert not checkers.check_intervals("[[0.0, 0.21], [1.24, 1.62]]", exp, {"abs": 0.01})[0]
         assert not checkers.check_intervals("0.0-0.19, 1.24-1.62", exp, {"abs": 0.01})[0]
+        # json.loads accepts NaN, and NaN compares False with everything: it must not pass as a match.
+        assert not checkers.check_intervals("[[NaN, NaN], [NaN, NaN]]", exp, {"abs": 0.01})[0]
+        assert not checkers.check_intervals("[[0.0, Infinity], [1.24, 1.62]]", exp, {"abs": 0.01})[0]
 
     def test_set_regex_utc(self):
         assert checkers.check_set("/b, /a", {"items": ["/a", "/b"]}, {})[0]
@@ -278,7 +282,9 @@ class TestTranscripts:
             {"type": "item.completed", "item": {"type": "agent_message", "text": "ANSWER: mean=1.5"}},
             {"type": "turn.completed", "usage": {"input_tokens": 50000, "cached_input_tokens": 45000, "output_tokens": 900}},
         ]
-        tr = transcript.parse_codex("\n".join(json.dumps(e) for e in events))
+        tr = transcript.parse_codex("\n".join(json.dumps(e) for e in events + [
+            {"type": "error", "message": "Reconnecting... 1/5"}]))
+        assert tr.error == "" and tr.notes == ["Reconnecting... 1/5"]  # a retry it recovered from
         assert (tr.input_tokens, tr.cache_read_tokens, tr.output_tokens, tr.turns) == (5000, 45000, 900, 1)
         assert tr.calls[0].command == "python3 run.py" and tr.calls[0].is_error
         assert tr.calls[1].mcp_tool == "health_check" and tr.cost_usd is None
@@ -304,26 +310,52 @@ class TestTranscripts:
             transcript.ToolCall("Bash", "bash", {}, command="ls ~/agent-eval-runs/bags/ && cat /w/answer.txt"),
             transcript.ToolCall("Read", "read", {"file_path": "/repo/bench/agent_eval/truth.py"})])
         hits = transcript.leak_suspects(tr, ["agent-eval-runs/bags", "agent_eval"])
-        assert hits == ["~/agent-eval-runs/bags/", "/repo/bench/agent_eval/truth.py"]
+        assert hits == ["~/agent-eval-runs/bags/ (command)", "/repo/bench/agent_eval/truth.py (input)"]
+
+    def test_leak_scan_reads_tool_output_and_paths_with_spaces(self):
+        """DA-PR2-05/11: `grep -r lidar ~` names nothing forbidden in the command, but its output
+        prints a path into the repo, which lives under a folder with a space in its name."""
+        repo = "/Users/x/Dropbox/AI projects/rosbag-analyzer"
+        out = f"{repo}/bench/results/agent_eval/r1/runs.csv:t01,\"/lidar/scan\"\n"
+        tr = transcript.Transcript(host="claude", calls=[
+            transcript.ToolCall("Bash", "bash", {}, command="grep -r lidar ~", output=out),
+            transcript.ToolCall("Bash", "bash", {}, command=f'cat "{repo}/README.md"')])
+        hits = transcript.leak_suspects(tr, [repo])
+        assert hits == [f"{repo}/bench/results/agent_eval/r1/runs.csv:t01, (output)", f"{repo}/README.md (command)"]
+        assert runner.forbidden_fragments(Path("/w")).count(str(runner.REPO)) == 1
 
     def test_init_problems(self):
         tr = transcript.parse_claude("\n".join(json.dumps(e) for e in CLAUDE_STREAM))
-        skills = list(arms.SKILLS)
+        skills = SKILLS
         assert transcript.init_problems(tr, 3, skills, [], ["Bash", "Read", "Write", "Skill"]) == []
         assert any("MCP servers" in p for p in transcript.init_problems(tr, 2, skills, [], None))
         p1 = transcript.init_problems(tr, 1, skills, ["resurrector-triage"], ["Bash", "Read", "Write"])
-        assert any("arm 1 has resurrector skills" in p for p in p1) and any("user skills" in p for p in p1)
-        assert any("built-in tools" in p for p in p1)
+        assert any("arm 1 resurrector skills" in p and "unexpected" in p for p in p1)
+        assert any("user skills" in p for p in p1) and any("built-in tools" in p for p in p1)
         no_init = transcript.Transcript(host="claude")
         assert transcript.init_problems(no_init, 2, skills) == ["no init event"]
+
+    def test_init_problems_exact_skill_set_and_same_other_skills_in_every_arm(self):
+        """DA-PR2-07: arms may differ only by the resurrector-* skills. An extra resurrector skill
+        (a user's install) or a bundled skill one run has and another hasn't is a problem."""
+        tr = transcript.parse_claude("\n".join(json.dumps(e) for e in CLAUDE_STREAM))
+        tr.init["skills"] = SKILLS + ["resurrector-extra", "design"]
+        p = transcript.init_problems(tr, 3, SKILLS, [], None, baseline_skills=["design"])
+        assert p == ["arm 3 resurrector skills: missing [], unexpected ['resurrector-extra']"]
+        tr.init["skills"] = SKILLS + ["design", "deep-research"]
+        p = transcript.init_problems(tr, 2, SKILLS, [], None, baseline_skills=["design"])
+        assert any("differ from the session's first run: ['deep-research']" in x for x in p)
+        tr.init["skills"] = ["design"]
+        assert transcript.init_problems(tr, 1, SKILLS, [], None, baseline_skills=["design"]) == [
+            "MCP servers ['resurrector'] != []"]
 
     def test_init_problems_ignore_claude_codes_builtin_plugins(self):
         """Seen in the Dec 9 smoke: every arm lists cc-plugin-* with path "builtin"."""
         tr = transcript.parse_claude("\n".join(json.dumps(e) for e in CLAUDE_STREAM))
         tr.init["plugins"] = [{"name": "cc-plugin-telemetry", "path": "builtin"}]
-        assert transcript.init_problems(tr, 3, list(arms.SKILLS)) == []
+        assert transcript.init_problems(tr, 3, SKILLS) == []
         tr.init["plugins"].append({"name": "gstack", "path": "/Users/x/.claude/plugins/gstack"})
-        assert transcript.init_problems(tr, 3, list(arms.SKILLS)) == ["plugins loaded: ['gstack']"]
+        assert transcript.init_problems(tr, 3, SKILLS) == ["plugins loaded: ['gstack']"]
 
     def test_read_call_log_tolerates_a_torn_line(self, tmp_path):
         log = tmp_path / "agent_calls.jsonl"
@@ -501,13 +533,15 @@ class TestRunner:
         envs = arms.Envs(tmp_path / "shell", tmp_path / "res")
         hs = arms.HostSettings(claude_bin="claude-not-on-path")
         c1 = arms.claude_command("p", 1, w, envs, hs, tmp_path)
-        assert c1[c1.index("--tools") + 1] == "Bash,Read,Write" and "--mcp-config" not in c1
+        # Every arm gets the Skill tool (DA-PR2-07): arm 1 just has no resurrector skills to call.
+        assert c1[c1.index("--tools") + 1] == "Bash,Read,Write,Skill" and "--mcp-config" not in c1
         assert c1[c1.index("--setting-sources") + 1] == "project" and "--strict-mcp-config" in c1
         assert c1[c1.index("--add-dir") + 1] == str(tmp_path / "real")
         c3 = arms.claude_command("p", 3, w, envs, hs, tmp_path)
         assert c3[c3.index("--allowedTools") + 1] == "Bash,Read,Write,Skill,mcp__resurrector"
         cfg = json.loads(Path(c3[c3.index("--mcp-config") + 1]).read_text())
         assert cfg["mcpServers"]["resurrector"]["args"] == ["mcp", "--out", str(w.ws / "resurrector_out")]
+        assert cfg["mcpServers"]["resurrector"]["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "900"
 
     def test_codex_command_passes_mcp_and_approval(self, tmp_path):
         w = arms.Workspace(tmp_path / "ws", tmp_path / "home", tmp_path / "z", tmp_path / "b.mcap", None)
@@ -649,3 +683,584 @@ def test_complete_schemas_makes_generated_bags_decodable_by_mcap_ros2(tmp_path):
 def test_recorded_commands_mask_api_keys():
     env = runner._redact({"ANTHROPIC_API_KEY": "sk-secret", "GH_TOKEN": "t", "PATH": "/usr/bin"})
     assert env == {"ANTHROPIC_API_KEY": "<set>", "GH_TOKEN": "<set>", "PATH": "/usr/bin"}
+
+
+# ---------------------------------------------------------------- devil's advocate round 1
+
+
+def _ok_call(row, seq, tool, args=None, ok=True):
+    return {**_call(row, seq, tool, args), "ok": ok}
+
+
+T05 = {"id": "t05_sync", "prescribed": [
+    {"tool": "bag_summary", "args": {"bag": "/ws/b.mcap"}},
+    {"tool": "sync_topics", "args": {"bag": "/ws/b.mcap", "topics": ["/joint_states", "/imu/data"],
+                                     "method": "nearest", "tolerance_ms": 50, "anchor": "/joint_states"}}]}
+T06 = {"id": "t06_lerobot", "not_in_registry": {"export": ["fps"]}, "prescribed": [
+    {"tool": "bag_summary", "args": {"bag": "/ws/b.mcap"}},
+    {"tool": "export", "args": {"bag": "/ws/b.mcap", "format": "lerobot", "fps": 10}}]}
+T10 = {"id": "t10_real_counts", "prescribed": [
+    {"tool": "topic_stats", "args": {"bag": "/ws/b.mcap", "topic": "/joint_states", "start": 5.0, "end": 12.5}},
+    {"tool": "topic_stats", "args": {"bag": "/ws/b.mcap", "topic": "/camera", "start": 5.0, "end": 12.5}}]}
+DEFAULTS = {"sync_topics": {"method": "nearest", "tolerance_ms": 50.0, "anchor": None},
+            "topic_stats": {"start": None, "end": None}, "export": {"format": "parquet"}, "bag_summary": {}}
+
+
+def _runs(task, make_calls):
+    rows, calls = [], []
+    for arm in (2, 3):
+        for rep in (1, 2, 3):
+            r = _row(task["id"], arm, rep)
+            rows.append(r)
+            calls += make_calls(r, rep)
+    return rows, calls
+
+
+class TestArgsRuleRound1:
+    """DA-PR2-01 (blocker): the rename/re-default rule fired on calls that matched the prescription."""
+
+    def test_left_out_argument_at_the_tools_default_matches(self):
+        rows, calls = _runs(T05, lambda r, rep: [_ok_call(r, 1, "sync_topics", {
+            "bag": "/ws/b.mcap", "topics": ["/imu/data", "/joint_states"], "anchor": "/joint_states"})])
+        res = analyze.rule_args(rows, calls, [T05], None, DEFAULTS)
+        assert not res["fires"] and res["candidates"] == []
+
+    def test_left_out_argument_counts_as_the_default_when_that_differs(self):
+        defaults = {**DEFAULTS, "sync_topics": {**DEFAULTS["sync_topics"], "tolerance_ms": 100.0}}
+        rows, calls = _runs(T05, lambda r, rep: [_ok_call(r, 1, "sync_topics", {
+            "bag": "/ws/b.mcap", "topics": ["/imu/data", "/joint_states"], "anchor": "/joint_states",
+            "method": "nearest"})])
+        res = analyze.rule_args(rows, calls, [T05], None, defaults)
+        (c,) = res["candidates"]
+        assert res["fires"] and (c["arg"], c["value"], c["left_out"]) == ("tolerance_ms", 100, 6)
+
+    def test_repeated_calls_pair_by_content_not_order(self):
+        def calls_for(r, rep):
+            cam = _ok_call(r, 1, "topic_stats", {"bag": "/ws/b.mcap", "topic": "/camera", "start": 5, "end": 12.5})
+            js = _ok_call(r, 2, "topic_stats", {"bag": "/ws/b.mcap", "topic": "/joint_states", "start": 5.0,
+                                                "end": 12.5})
+            return [cam, js]
+        rows, calls = _runs(T10, calls_for)
+        assert analyze.rule_args(rows, calls, [T10], None, DEFAULTS)["candidates"] == []
+
+    def test_not_in_registry_args_are_reported_apart_from_the_rule(self):
+        rows, calls = _runs(T06, lambda r, rep: [
+            _ok_call(r, 1, "export", {"bag": "/ws/b.mcap", "format": "lerobot"}),
+            _ok_call(r, 2, "export", {"bag": "/ws/b.mcap", "format": "lerobot", "fps": 10}, ok=rep == 1)])
+        res = analyze.rule_args(rows, calls, [T06], None, DEFAULTS)
+        assert not res["fires"] and res["candidates"] == []
+        assert res["missing_args"] == [{"task": "t06_lerobot", "tool": "export", "arg": "fps", "value": 10,
+                                         "tried": {"2": "3/3", "3": "3/3"}}]
+        assert "the tool doesn't have" in analyze._rule_line(res)
+
+
+class TestMergeRuleRound1:
+    """DA-PR2-02: export retries caused by the missing fps fired 'merge sync_topics into export'."""
+
+    def test_t06_retries_from_the_fps_gap_dont_fire(self):
+        rows, calls = _runs(T06, lambda r, rep: [
+            _ok_call(r, 1, "bag_summary"), _ok_call(r, 2, "export"), _ok_call(r, 3, "export", ok=False),
+            _ok_call(r, 4, "export")])
+        res = analyze.rule_merge(rows, calls, [T05, T06])
+        assert not res["fires"] and res["arms"]["2"]["tasks"]["t06_lerobot"]["extra_calls_off"]
+
+    def test_failed_calls_dont_count_as_extra(self):
+        rows, calls = _runs(T05, lambda r, rep: [_ok_call(r, 1, "sync_topics", ok=False),
+                                                 _ok_call(r, 2, "sync_topics")])
+        assert not analyze.rule_merge(rows, calls, [T05, T06])["fires"]
+        rows, calls = _runs(T05, lambda r, rep: [_ok_call(r, 1, "sync_topics"), _ok_call(r, 2, "sync_topics")])
+        assert analyze.rule_merge(rows, calls, [T05, T06])["fires"]
+
+    def test_wrong_tool_first_still_fires_on_t06(self):
+        rows, calls = _runs(T06, lambda r, rep: [_ok_call(r, 1, "sync_topics", ok=False), _ok_call(r, 2, "export")])
+        assert analyze.rule_merge(rows, calls, [T05, T06])["fires"]
+
+
+HARNESS = r"""
+import os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from bench.agent_eval import runner
+pidfile = sys.argv[2]
+cmd = ["/bin/sh", "-c", f"sleep 60 & echo $! > {pidfile}; wait"]
+with runner.interrupts_raise():
+    runner.run_watched(cmd, dict(os.environ), os.getcwd(), subprocess.DEVNULL, subprocess.DEVNULL,
+                       timeout=120, sample=0.1)
+"""
+
+
+class TestInterrupts:
+    """DA-PR2-03: Ctrl-C or SIGTERM to the harness left the agent running with no watchdog."""
+
+    @pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM", "SIGHUP"])
+    def test_signal_to_the_harness_kills_the_agents_tree(self, tmp_path, sig):
+        psutil = pytest.importorskip("psutil")
+        import signal as _signal
+
+        pidfile = tmp_path / "grandchild.pid"
+        h = subprocess.Popen([sys.executable, "-c", HARNESS, str(runner.REPO), str(pidfile)], cwd=tmp_path,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 20
+        while not (pidfile.is_file() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        grandchild = int(pidfile.read_text())
+        assert psutil.pid_exists(grandchild)
+        h.send_signal(getattr(_signal, sig))
+        h.wait(timeout=20)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE:
+                    break
+            except psutil.NoSuchProcess:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(grandchild, 9)
+            pytest.fail(f"the agent's child outlived the harness after {sig}")
+
+    def test_leftover_process_outside_the_group_is_killed_after_a_normal_exit(self, tmp_path):
+        """An MCP server the agent started in its own session isn't in the agent's process group."""
+        psutil = pytest.importorskip("psutil")
+        pidfile = tmp_path / "pid"
+        script = (f"import subprocess, time; p = subprocess.Popen(['sleep', '60'], start_new_session=True); "
+                  f"open({str(pidfile)!r}, 'w').write(str(p.pid)); time.sleep(0.6)")
+        runner.run_watched([sys.executable, "-c", script], dict(os.environ), tmp_path, subprocess.DEVNULL,
+                           subprocess.DEVNULL, timeout=30, sample=0.1)
+        pid = int(pidfile.read_text())
+        time.sleep(0.2)
+        alive = psutil.pid_exists(pid) and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        if alive:
+            os.kill(pid, 9)
+        assert not alive
+
+
+def _session(tmp_path, dry_run=True, **kw):
+    s = runner.Session("rid", tmp_path / "out", tmp_path / "rec", {}, {}, None, runner.REPO,
+                       arms.HostSettings(), dry_run, skills=SKILLS, **kw)
+    s.out_dir.mkdir(parents=True, exist_ok=True)
+    return s
+
+
+class FakeBag:
+    kind, size, copy_into_workspace = "synthetic", 1000, True
+
+    def __init__(self, path):
+        self.path, self.msg_dir = path, None
+
+
+N_TASK = {"id": "tq_n", "check": {"kind": "fields", "fields": {"n": {"kind": "exact_int"}}}, "prescribed": []}
+
+
+def _claude_transcript(path: Path, answer: str | None, subtype="success", calls=(), is_error=False) -> Path:
+    events = [{"type": "system", "subtype": "init", "tools": ["Bash"], "mcp_servers": [], "skills": []}]
+    for i, cmd in enumerate(calls):
+        events.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"c{i}", "name": "Bash", "input": {"command": cmd}}]}})
+    events.append({"type": "result", "subtype": subtype, "result": answer, "num_turns": 1, "is_error": is_error,
+                   "total_cost_usd": 0.25, "usage": {"input_tokens": 1, "output_tokens": 1}})
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    return path
+
+
+def _score(tmp_path, arm=2, answer="ANSWER: n=3", pr=None, subtype="success", calls=(), log=(), error="",
+           is_error=False):
+    s = _session(tmp_path)
+    w = arms.Workspace(tmp_path / "ws", tmp_path / "home", tmp_path / "z", tmp_path / "b.mcap", None)
+    w.ws.mkdir(exist_ok=True)
+    w.home.mkdir(exist_ok=True)
+    if log:
+        w.call_log.write_text("".join(json.dumps(c) + "\n" for c in log))
+    tpath = _claude_transcript(tmp_path / "t.jsonl", answer, subtype, calls, is_error)
+    item = {"task": N_TASK, "arm": arm, "host": "claude", "rep": 1, "order": 1}
+    return runner.score(s, item, "slot", w, tpath, pr or runner.ProcResult(0, 1.0, 0), {"n": 3}, "m", "",
+                        "warm", FakeBag(w.bag), error)[0]
+
+
+class TestScoreAndIsolation:
+    """DA-PR2-09/11: each status and isolation flag, and arm 1 reaching Resurrector by path."""
+
+    def test_statuses(self, tmp_path):
+        assert _score(tmp_path)["status"] == "correct"
+        assert _score(tmp_path, answer="ANSWER: n=4")["status"] == "wrong"
+        assert _score(tmp_path, pr=runner.ProcResult(None, 9, 9, "oom"))["status"] == "oom"
+        assert _score(tmp_path, pr=runner.ProcResult(None, 9, 9, "timeout"))["status"] == "timeout"
+        assert _score(tmp_path, answer=None, subtype="error_max_budget_usd")["status"] == "budget"
+        assert _score(tmp_path, answer=None, subtype="error_during_execution")["status"] == "host_error"
+        assert _score(tmp_path, error="fake agent: boom")["status"] == "host_error"
+        # Seen when a mutant reached `claude -p` without a login: the result event says is_error, with
+        # text but no answer. An auth failure or a usage limit is the host's, not a wrong answer.
+        assert _score(tmp_path, answer="Not logged in · Please run /login", is_error=True)["status"] == "host_error"
+        assert _score(tmp_path, answer="ANSWER: n=3", is_error=True)["status"] == "correct"
+
+    def test_host_reported_cost_wins_over_the_price_table(self, tmp_path):
+        assert _score(tmp_path)["cost_usd"] == 0.25
+
+    def test_arm_1_isolation(self, tmp_path):
+        assert _score(tmp_path, arm=1)["isolation_problems"] == ""
+        r = _score(tmp_path, arm=1, log=[{"tool": "bag_summary", "surface": "cli"}])
+        assert "arm 1 made 1 Resurrector registry call" in r["isolation_problems"]
+        for cmd in ("~/agent-eval-runs/envs/resurrector/bin/resurrector info b.mcap",
+                    "python3 -c 'import resurrector'", "/srv/envs/resurrector/bin/python x.py"):
+            assert "arm 1 named resurrector" in _score(tmp_path, arm=1, calls=[cmd])["isolation_problems"], cmd
+        assert _score(tmp_path, arm=2, calls=["resurrector tool bag_summary"])["isolation_problems"] == ""
+
+    def test_arm_2_mcp_calls_are_flagged(self, tmp_path):
+        r = _score(tmp_path, arm=2, log=[{"tool": "bag_summary", "surface": "mcp"}])
+        assert r["isolation_problems"] == "arm 2 made MCP calls"
+
+    def test_arm_1_run_locks_the_resurrector_venv_and_unlock_all_restores_it(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path))
+        venv = arms.envs_dir() / "resurrector"
+        venv.mkdir(parents=True)
+        with runner.answers_locked(extra=[venv]):
+            assert stat.S_IMODE(venv.stat().st_mode) == 0
+        assert stat.S_IMODE(venv.stat().st_mode) == 0o755
+        os.chmod(venv, 0)
+        runner.unlock_all()
+        assert os.access(venv, os.R_OK | os.X_OK)
+
+    def test_page_cache_primed_for_bags_that_fit(self, monkeypatch, tmp_path):
+        import bench.run as br
+
+        primed = []
+        monkeypatch.setattr(br, "machine_info", lambda: {"ram_bytes": 10_000})
+        monkeypatch.setattr(br, "prime_cache", lambda p: primed.append(p))
+        bag = FakeBag(tmp_path / "b.mcap")
+        assert runner._page_cache(bag) == "warm" and primed == [bag.path]
+        bag.size = 9_000
+        assert runner._page_cache(bag) == "equalized" and len(primed) == 1
+
+
+class TestHarnessErrors:
+    """DA-PR2-04: one bad file or NaN ended the whole overnight session."""
+
+    def test_a_broken_run_is_recorded_and_the_session_goes_on(self, tmp_path, monkeypatch):
+        s = _session(tmp_path)
+        items = [{"task": {"id": f"t{i}"}, "arm": 1, "host": "claude", "rep": 1, "order": 1} for i in (1, 2)]
+
+        def fake_run_one(s, item):
+            if item["task"]["id"] == "t1":
+                raise ValueError("could not convert string to float: 'abc'")
+            return {**runner.error_row(s, item, RuntimeError("x")), "status": "correct", "error": ""}, []
+
+        monkeypatch.setattr(runner, "run_one", fake_run_one)
+        rows, _ = runner.run_items(s, items, lambda m: None)
+        assert [r["status"] for r in rows] == ["harness_error", "correct"]
+        assert "ValueError" in (s.record_root / "t1-a1-claude-r1" / "harness_error.txt").read_text()
+        assert (s.record_root / "runs.csv").read_text().count("\n") == 3
+
+    def test_interrupt_keeps_the_rows_so_far(self, tmp_path, monkeypatch):
+        s = _session(tmp_path)
+        items = [{"task": {"id": f"t{i}"}, "arm": 1, "host": "claude", "rep": 1, "order": 1} for i in (1, 2)]
+        seen = []
+
+        def fake_run_one(s, item):
+            seen.append(item["task"]["id"])
+            if len(seen) == 2:
+                raise KeyboardInterrupt
+            return {**runner.error_row(s, item, RuntimeError("x")), "status": "correct"}, []
+
+        monkeypatch.setattr(runner, "run_one", fake_run_one)
+        rows, _ = runner.run_items(s, items, lambda m: None)
+        assert [r["slot"] for r in rows] == ["t1-a1-claude-r1"]
+
+    def test_workspace_is_archived_when_scoring_raises(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "wsroot"))
+        s = _session(tmp_path)
+        s.bags = {"b": FakeBag(write_bag(tmp_path / "b.mcap", {"/a": regular(5, 10**8)}))}
+        s.expected_cache["tq"] = {}
+        monkeypatch.setattr(runner, "_play_and_score", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        item = {"task": {"id": "tq", "bag": "b"}, "arm": 1, "host": "claude", "rep": 1, "order": 1}
+        with pytest.raises(OSError):
+            runner.run_one(s, item)
+        assert os.listdir(tmp_path / "wsroot") == []
+        assert (s.record_root / "tq-a1-claude-r1" / "ws" / "bags" / "robot_run.mcap").is_file()
+
+    def test_checkers_grade_unreadable_agent_output_wrong(self, tmp_path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        exp = {"rows": 2, "values": [0.1, 0.2]}
+        spec = {"path": "s.parquet", "column": "linear_acceleration.?x"}
+        pq.write_table(pa.table({"imu_linear_acceleration_x": ["0.1", "abc"]}), tmp_path / "s.parquet")
+        assert checkers.check_parquet_sync("", exp, spec, tmp_path) == (False, "row 1: imu_linear_acceleration_x='abc' isn't a number")
+        pq.write_table(pa.table({"imu_linear_acceleration_x": [[0.1], [0.2]]}), tmp_path / "s.parquet")
+        assert not checkers.check_parquet_sync("", exp, spec, tmp_path)[0]
+        info = {"frames": None, "fps": "ten", "features": {"cam": {"dtype": None}, "x": "not a dict"}}
+        ok, why = checkers.judge_lerobot(info, {"frames": 50, "fps": 10}, {})
+        assert not ok and "frames" in why and "fps" in why
+
+    def test_markdown_cells_print_nan_and_inf(self):
+        md = markdown_table([{"a": float("nan"), "b": float("inf"), "c": float("-inf")}], ["a", "b", "c"])
+        assert md.splitlines()[-1] == "| nan | inf | -inf |"
+
+
+class TestPublicResults:
+    """DA-PR2-05: expected answers sat in the repo, readable while agents ran."""
+
+    def test_publish_keeps_answers_in_the_local_record_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path / "home"))
+        out, rec = tmp_path / "bench" / "rid", tmp_path / "home" / "runs" / "rid"
+        out.mkdir(parents=True)
+        (out / "run.json").write_text(json.dumps({"tasks": ["tq_n"]}))
+        row = {**_row("tq_n", 2, 1), "status": "wrong", "correct": False, "answer": "n=4",
+               "expected": '{"n": 3}', "check_detail": "n: 4 vs 3"}
+        call = {**_call(row, 1, "topic_stats", {"topic": "/secret", "time_sec": 11.2}), "ok": True}
+        runner.publish(out, rec, [row], [call], [N_TASK], {}, {})
+        public = (out / "runs.csv").read_text() + (out / "calls.csv").read_text() + (out / "table.md").read_text()
+        for secret in ("n=4", '"n": 3', "4 vs 3", "/secret", "11.2"):
+            assert secret not in public, secret
+        local = (rec / "runs.csv").read_text() + (rec / "calls.csv").read_text() + (rec / "table.md").read_text()
+        assert "n=4" in local and "/secret" in local and "4 vs 3" in local
+        rows, calls = analyze.load_results(out)
+        assert rows[0]["answer"] == "n=4" and "/secret" in calls[0]["args"]
+
+    def test_committed_results_carry_no_answer_columns(self):
+        import csv
+
+        for f in sorted((runner.RESULTS_DIR).glob("*/runs.csv")):
+            header = next(csv.reader(f.open()))
+            assert not set(header) & set(runner.SECRET_FIELDS), f
+        for f in sorted((runner.RESULTS_DIR).glob("*/calls.csv")):
+            assert "args" not in next(csv.reader(f.open())), f
+
+
+class TestSessionLock:
+    """DA-PR2-10: nothing stopped two sessions from running at once."""
+
+    def test_second_session_exits_while_the_first_holds_the_lock(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path))
+        with runner.session_lock("run"):
+            with pytest.raises(SystemExit, match="must not overlap"):
+                with runner.session_lock("rescore"):
+                    pass
+        assert not (tmp_path / runner.LOCK_FILE).exists()
+
+    def test_a_dead_sessions_lock_is_taken_over(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path))
+        p = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+        (tmp_path / runner.LOCK_FILE).write_text(json.dumps({"pid": int(p.stdout), "what": "run"}))
+        with runner.session_lock("run"):
+            assert json.loads((tmp_path / runner.LOCK_FILE).read_text())["pid"] == os.getpid()
+
+
+class TestEnvironmentRound1:
+    """DA-PR2-06/07/11/15/17: what reaches the agent, and what must not."""
+
+    def test_agent_env_pins_path_in_zdotdir_and_blocks_installs(self, tmp_path):
+        w = arms.make_workspace({}, FakeBag(write_bag(tmp_path / "b.mcap", {"/a": regular(3, 10**8)})), 1, "claude",
+                                arms.Envs(tmp_path / "shell", tmp_path / "res"), runner.REPO)
+        env = arms.agent_env(1, w, arms.Envs(tmp_path / "shell", tmp_path / "res"), "claude")
+        assert env["ZDOTDIR"] == str(w.zdotdir)
+        assert (env["PIP_NO_INDEX"], env["UV_OFFLINE"], env["HF_HUB_OFFLINE"]) == ("1", "1", "1")
+        line = f'export PATH="{tmp_path / "shell" / "bin"}:{arms.SYSTEM_PATH}"\n'
+        for f in (".zshenv", ".zprofile", ".zshrc"):
+            assert (w.zdotdir / f).read_text() == line, f
+
+    @pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="no zsh")
+    def test_login_zsh_finds_the_arms_python_first(self, tmp_path, monkeypatch):
+        """D6: macOS path_helper in /etc/zprofile reorders PATH; ZDOTDIR's .zprofile puts the venv back."""
+        monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "wsroot"))
+        venv = tmp_path / "shell"
+        (venv / "bin").mkdir(parents=True)
+        py = venv / "bin" / "python3"
+        py.write_text("#!/bin/sh\n")
+        py.chmod(0o755)
+        envs = arms.Envs(venv, tmp_path / "res")
+        w = arms.make_workspace({}, FakeBag(write_bag(tmp_path / "b.mcap", {"/a": regular(3, 10**8)})), 1,
+                                "claude", envs, runner.REPO)
+        env = arms.agent_env(1, w, envs, "claude")
+        for flags in (["-c"], ["-l", "-c"]):
+            p = subprocess.run(["/bin/zsh", *flags, "command -v python3"], env=env, capture_output=True, text=True,
+                               cwd=w.ws)
+            assert p.stdout.strip() == str(py), (flags, p.stdout, p.stderr)
+
+    def test_claude_env_same_skills_and_per_call_limits(self, tmp_path):
+        w = arms.Workspace(tmp_path / "ws", tmp_path / "home", tmp_path / "z", tmp_path / "b.mcap", None)
+        env = arms.agent_env(3, w, None, "claude", timeout_sec=900)
+        assert env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1" and env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+        assert env["BASH_DEFAULT_TIMEOUT_MS"] == env["BASH_MAX_TIMEOUT_MS"] == env["MCP_TOOL_TIMEOUT"] == "900000"
+        assert arms.CLAUDE_TOOLS[1] == arms.CLAUDE_TOOLS[2] == arms.CLAUDE_TOOLS[3]
+        limits = arms.per_call_limits(900, arms.HostSettings())
+        assert limits["claude"]["bash_max_s"] == limits["claude"]["mcp_tool_s"] == limits["codex"]["mcp_tool_s"] == 900
+
+    def test_skills_go_to_arms_2_and_3_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "wsroot"))
+        bag = FakeBag(write_bag(tmp_path / "b.mcap", {"/a": regular(3, 10**8)}))
+        names = arms.skill_names(runner.REPO)
+        assert {"resurrector-triage", "resurrector-dataset", "resurrector-custom-messages"} <= set(names)
+        w1 = arms.make_workspace({}, bag, 1, "claude", None, runner.REPO)
+        assert not (w1.ws / ".claude").exists() and not (w1.ws / ".agents").exists()
+        w2 = arms.make_workspace({}, bag, 2, "claude", None, runner.REPO)
+        assert sorted(os.listdir(w2.ws / ".claude" / "skills")) == names
+        w3 = arms.make_workspace({}, bag, 3, "codex", None, runner.REPO)
+        assert sorted(os.listdir(w3.ws / ".agents" / "skills")) == names
+
+    def test_archive_leaves_nothing_in_the_workspace_root(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "wsroot"))
+        codex = tmp_path / "codex"
+        codex.mkdir()
+        (codex / "auth.json").write_text("{}")
+        monkeypatch.setenv("CODEX_HOME", str(codex))
+        bag = FakeBag(write_bag(tmp_path / "b.mcap", {"/a": regular(3, 10**8)}))
+        w = arms.make_workspace({}, bag, 3, "codex", None, runner.REPO)
+        assert (w.codex_home / "auth.json").is_symlink()
+        assert arms.agent_env(3, w, None, "codex")["CODEX_HOME"] == str(w.codex_home)
+        (w.ws / "answer" / "x.txt").write_text("x")
+        arms.archive_workspace(w, tmp_path / "rec")
+        assert os.listdir(tmp_path / "wsroot") == []
+        assert (tmp_path / "rec" / "ws" / "answer" / "x.txt").is_file() and (tmp_path / "rec" / "home").is_dir()
+        assert (codex / "auth.json").read_text() == "{}"  # the user's auth survives the cleanup
+
+    def test_codex_command_switches_off_apps_plugins_browser_and_search(self, tmp_path):
+        w = arms.Workspace(tmp_path / "ws", tmp_path / "home", tmp_path / "z", tmp_path / "b.mcap", None)
+        envs = arms.Envs(tmp_path / "shell", tmp_path / "res")
+        cmd = arms.codex_command("p", 3, w, envs, arms.HostSettings(codex_bin="codex-not-on-path"))
+        off = {cmd[i + 1] for i, x in enumerate(cmd) if x == "--disable"}
+        assert off == set(arms.CODEX_OFF) >= {"apps", "plugins", "remote_plugin", "browser_use", "computer_use",
+                                               "image_generation"}
+        assert 'web_search="disabled"' in cmd and "skills.bundled.enabled=false" in cmd
+        assert "mcp_servers.resurrector.tool_timeout_sec=900" in cmd
+        assert 'mcp_servers.resurrector.env={RESURRECTOR_HOME = "%s", RESURRECTOR_AGENT_LOG = "1", ' \
+               'RESURRECTOR_TOOL_TIMEOUT = "900"}' % w.home in cmd
+
+    def test_codex_features_and_prompt_input_parsing(self):
+        text = "apps                stable  false\nplugins   stable   true\nweird line\nhooks  stable  true\n"
+        assert arms.parse_codex_features(text) == {"apps": False, "plugins": True, "hooks": True}
+        items = [{"type": "additional_tools", "tools": [{"type": "namespace", "name": "functions",
+                                                         "tools": [{"name": "exec"}]}]},
+                 {"role": "developer", "content": [{"text": "## Skills\n### Available skills\n"
+                  "- resurrector-triage: Investigate a bag. (file: r0/resurrector-triage/SKILL.md)\n"
+                  "- Pipes: not a skill\n<tools>\nDeferred tool namespaces:\n- mcp__resurrector: Reads bags.\n"}]}]
+        info = arms.summarize_prompt_input(items)
+        assert (info["tools"], info["skills"], info["namespaces"]) == (
+            ["functions", "exec"], ["resurrector-triage"], ["mcp__resurrector"])
+        assert transcript.codex_init_problems(info, 3, ["resurrector-triage"]) == []
+        assert transcript.codex_init_problems(info, 2, ["resurrector-triage"]) == [
+            "MCP servers ['mcp__resurrector'] != []"]
+        apps = {**info, "skills": info["skills"] + ["imagegen"], "namespaces": ["mcp__codex_apps__github"]}
+        p = transcript.codex_init_problems(apps, 3, ["resurrector-triage"])
+        assert any("switches off are on" in x for x in p) and any("unexpected ['imagegen']" in x for x in p)
+        assert transcript.codex_init_problems(None, 1, []) == ["no starting-state record (codex debug prompt-input)"]
+
+    def test_instruction_files_above_the_workspace_stop_a_real_run(self, tmp_path, monkeypatch):
+        """DA-PR2-17 / R3-15: a CLAUDE.md or AGENTS.md that would apply to every run."""
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path / "runs"))
+        monkeypatch.setenv("AGENT_EVAL_WS", str(tmp_path / "a" / "ws"))
+        assert arms.instruction_files() == []
+        (tmp_path / "home" / ".claude").mkdir(parents=True)
+        (tmp_path / "home" / ".claude" / "CLAUDE.md").write_text("x")
+        (tmp_path / "a").mkdir(exist_ok=True)
+        (tmp_path / "a" / "AGENTS.md").write_text("x")
+        assert arms.instruction_files() == [tmp_path / "home" / ".claude" / "CLAUDE.md", tmp_path / "a" / "AGENTS.md"]
+
+        def past_the_check():  # a broken check must fail here, not go on to start a real host
+            pytest.fail("run_session went past the instruction-file check")
+
+        monkeypatch.setattr(runner, "all_bags", past_the_check)
+        with pytest.raises(SystemExit, match="AGENTS.md"):
+            runner.run_session(set_name="pilot", task_ids=["t01"], arm_list=[1], reps=1, hosts=["claude"],
+                               dry_run=False, hs=arms.HostSettings(), src=runner.REPO, out_root=tmp_path / "out")
+
+
+class TestSourceStamp:
+    """DA-PR2-13: --no-build-envs could grade one tree's install under another tree's commit."""
+
+    def test_mismatch_is_reported(self, tmp_path):
+        here = arms.source_info(runner.REPO)
+        envs = arms.Envs(tmp_path / "s", tmp_path / "r", source=dict(here))
+        assert arms.source_mismatch(envs, runner.REPO) == ""
+        envs.source = {**here, "commit": "0" * 40}
+        assert "was built from 000000000" in arms.source_mismatch(envs, runner.REPO)
+        envs.source = {}
+        assert "wasn't built by this harness" in arms.source_mismatch(envs, runner.REPO)
+
+    def test_existing_envs_reads_the_stamp(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path))
+        res, shell = arms.envs_dir() / "resurrector", arms.envs_dir() / "shell"
+        for d in (res / "bin", shell / "bin"):
+            d.mkdir(parents=True)
+        (res / "bin" / "resurrector").write_text("#!/bin/sh\necho resurrector 9.9.9\n")
+        (res / "bin" / "resurrector").chmod(0o755)
+        (shell / "bin" / "python").write_text("")
+        (res / arms.SOURCE_STAMP).write_text(json.dumps({"commit": "abc", "diff_sha": ""}))
+        envs = arms.existing_envs()
+        assert envs.resurrector_version == "resurrector 9.9.9" and envs.source["commit"] == "abc"
+
+
+class TestCheckersRound1:
+    """DA-PR2-08: tolerances passed wrong answers, a hedge passed, a thousands separator failed."""
+
+    SPEC = {"fields": {"topic": {"kind": "exact"}, "n1": {"kind": "exact_int"}, "x": {"kind": "number", "abs": 0.01}}}
+    EXP = {"topic": "/lidar/scan", "n1": 3734, "x": 7.2}
+
+    def test_a_key_given_twice_with_different_values_fails(self):
+        ok, why = checkers.check_fields("topic=/camera/rgb topic=/lidar/scan n1=3734 x=7.2", self.EXP, self.SPEC)
+        assert not ok and "topic given twice" in why
+        assert checkers.check_fields("topic=/lidar/scan topic=/lidar/scan n1=3734 x=7.2", self.EXP, self.SPEC)[0]
+
+    def test_thousands_separators(self):
+        assert checkers.check_fields("topic=/lidar/scan n1=3,734 x=7.2", self.EXP, self.SPEC)[0]
+        assert checkers.parse_fields("n1=3,734,n2=225 a=1,2") == {"n1": "3,734", "n2": "225", "a": "1"}
+        assert checkers._num("1,234,567.5") == 1234567.5 and checkers._num("0.5, 0.7") == 0.5
+
+    def test_exact_strips_quotes(self):
+        assert checkers.check_value('"/lidar/scan"', "/lidar/scan", {"kind": "exact"})[0]
+        assert checkers.check_value("`/lidar/scan`", "/lidar/scan", {"kind": "exact"})[0]
+
+    def test_fast_topic_times_fail_one_sample_off(self):
+        """t02 (/joint_states at 100 Hz) and t08 (/livox/imu at 200 Hz)."""
+        _, tasks = runner.load_tasks("pilot", ["t02", "t08"])
+        t02, t08 = tasks
+        exp02 = {"intervals": [[0.0, 0.19], [1.24, 1.62]]}
+        late = json.dumps([[a, b + 0.01] for a, b in exp02["intervals"]])
+        assert not checkers.check(t02, f"ANSWER: {late}", exp02, Path("."))[0]
+        assert checkers.check(t02, "ANSWER: [[0.000001, 0.19], [1.24, 1.619999]]", exp02, Path("."))[0]
+        exp08 = {"gap": 0.012497, "start": 336.632975}
+        assert not checkers.check(t08, "ANSWER: gap=0.005 start=336.633", exp08, Path("."))[0]
+        assert not checkers.check(t08, "ANSWER: gap=0.012497 start=336.627975", exp08, Path("."))[0]
+        assert checkers.check(t08, "ANSWER: gap=0.0125 start=336.633", exp08, Path("."))[0]
+
+    def test_gaps_are_strictly_longer_than_the_factor(self):
+        import numpy as np
+
+        ts = np.array([0, 10, 20, 30, 50], dtype=np.int64)  # median interval 10, one interval of exactly 2x
+        assert list(truth._gaps(ts, 2.0)) == []
+        assert list(truth._gaps(ts, 1.9)) == [3]
+
+
+class TestCrosscheckRound1:
+    """DA-PR2-12: the rosbags cross-check window didn't hold the real-bag answers."""
+
+    def test_windows_sit_on_the_answer(self):
+        assert truth.crosscheck_windows({"truth": {"fn": "largest_gap"}}, {"gap": 0.0125, "start": 336.63}) == [
+            (335.63, 337.6425)]
+        assert truth.crosscheck_windows({"truth": {"fn": "field_extrema"}}, {"t_max": 50.0, "t_min": 3.0}) == [
+            (49.0, 51.0), (2.0, 4.0)]
+        assert truth.crosscheck_windows({"truth": {"fn": "window_counts", "start": 5.0, "end": 12.5}}, {}) == [
+            (5.0, 12.5)]
+
+    def test_crosscheck_reads_the_answers_window_with_rosbags(self, tmp_path, monkeypatch):
+        pytest.importorskip("rosbags")
+        monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path / "home"))
+        p = 10**8
+        rows = regular(80, p, skip={60, 61}, x=lambda i: 9.0 if i == 70 else -4.0 if i == 30 else float(i % 5))
+        path = write_bag(tmp_path / "b.mcap", {"/a": rows, "/b": regular(80, p)})
+
+        class B:
+            kind, msg_dir, problem = "real", None, ""
+
+        B.path = path
+        bags = {"b": B}
+        gap = {"id": "tg", "bag": "b", "truth": {"fn": "largest_gap", "topic": "/a"}}
+        out = truth.crosscheck(gap, bags)
+        assert out["ok"] and out["rosbags_answer"] == {"gap": 0.3, "start": 5.9}
+        assert out["windows_sec"] == [(4.9, 7.2)]
+        ext = {"id": "te", "bag": "b", "truth": {"fn": "field_extrema", "topic": "/a", "field": "x"}}
+        out = truth.crosscheck(ext, bags)
+        assert out["ok"] and out["rosbags_answer"] == {"max": 9.0, "min": -4.0}
+        cnt = {"id": "tc", "bag": "b", "truth": {"fn": "window_counts", "topics": ["/a", "/b"], "start": 5.0,
+                                                  "end": 6.25}}
+        out = truth.crosscheck(cnt, bags)
+        assert out["ok"] and out["rosbags_answer"] == {"n1": 11, "n2": 13}

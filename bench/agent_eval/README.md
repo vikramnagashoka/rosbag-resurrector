@@ -5,13 +5,16 @@ tasks, same agent, three arms:
 
 | Arm | What the agent has | Claude Code tools | MCP |
 |---|---|---|---|
-| 1 shell | a Python 3.12 venv with `mcap`, `mcap-ros2-support`, `rosbags`, `numpy`, `polars`, `pyarrow`, `lerobot[dataset]`; no Resurrector | Bash, Read, Write | none |
-| 2 CLI + skills | arm 1 plus `rosbag-resurrector[lerobot]` from the tree under test; the three `resurrector-*` skills in the workspace | Bash, Read, Write, Skill | none |
+| 1 shell | a Python 3.12 venv with `mcap`, `mcap-ros2-support`, `rosbags`, `numpy`, `polars`, `pyarrow`, `lerobot[dataset]`; no Resurrector | Bash, Read, Write, Skill | none |
+| 2 CLI + skills | arm 1 plus `rosbag-resurrector[lerobot]` from the tree under test; every `resurrector-*` skill in that tree, in the workspace | Bash, Read, Write, Skill | none |
 | 3 MCP + skills | same as arm 2 | same as arm 2 | `resurrector mcp` |
 
 Arms 2 and 3 differ only in the MCP server; arm 1 has no Resurrector. Every
 arm gets the LeRobot writer, so the LeRobot task compares tools, not
-environments.
+environments. Every arm also gets the Skill tool with Claude Code's bundled
+skills off, so the skills an agent can call differ between arms only by
+Resurrector's (the design listed arm 1 without Skill; with it, arms 2 and 3
+could call bundled skills such as `dataviz` that arm 1 couldn't).
 
 Costs API money and runs locally only. CI runs the unit tests
 (`tests/test_agent_eval.py`), never a model.
@@ -31,28 +34,58 @@ Costs API money and runs locally only. CI runs the unit tests
 | `fake_agent.py` | the dry run's scripted agent (no model calls). |
 | `prices.yaml` | per-million-token prices for repricing and for hosts that report no cost. |
 
-Results go to `bench/results/agent_eval/<run id>/`: `runs.csv` (one row per
-run), `calls.csv` (one row per registry call, with `surface` cli or mcp),
-`summary.csv`, `decisions.json`, `table.md`, `run.json`, `env-freeze.txt`.
-Transcripts, prompts, commands and each run's workspace stay local, under
-`~/agent-eval-runs/runs/<run id>/<task>-a<arm>-<host>-r<rep>/`, since they hold
-local paths. CSV text fields have the home folder replaced by `~`.
+Each session writes its full results to the local record,
+`~/agent-eval-runs/runs/<run id>/` (locked while agents run): `runs.csv` (one
+row per run, with the answer, the expected answer and why a wrong one was
+wrong), `calls.csv` (one row per registry call with its arguments and
+`surface` cli or mcp), `summary.csv`, `decisions.json`, `table.md`, and per run
+`<task>-a<arm>-<host>-r<rep>/` with the transcript, prompt, command,
+workspace and, for Codex, `codex-start.json`. At the end it writes the copy
+for the repo to `bench/results/agent_eval/<run id>/`: the same files without
+the `answer`, `expected` and `check_detail` columns and without call
+arguments, since an agent in a later session could find the repo. `report`,
+`rescore` and `estimate` read the local record when it's there. CSV text
+fields have the home folder replaced by `~`.
 `bench/results_table.py` writes the CSVs and Markdown tables for both this
 harness and `bench/run.py`.
 
 ## How a run works
 
+- **One session at a time:** `run`, `rescore` and `setup` (when it builds the
+  venvs) take `~/agent-eval-runs/session.lock` and exit if another session
+  holds it. Two sessions would unlock each other's answer folders and
+  reinstall the venv the other's agents use, so never run Claude and Codex
+  side by side; use `--hosts claude,codex` in one session.
 - **Workspace:** `~/agent-eval-ws/<random hex>/`, outside the repo and outside
   Dropbox, with the bag copied in as `bags/robot_run.mcap` (real bags are read
   in place), `answer/`, and for arms 2 and 3 the skills (`.claude/skills/` for
-  Claude, `.agents/skills/` for Codex). Archived after scoring, so the next
-  run's `ls ..` finds nothing.
+  Claude, `.agents/skills/` for Codex). Archived after scoring, whatever
+  happened (an exception, Ctrl-C), so the next run's `ls ..` finds nothing.
 - **Environment:** built from an allowlist (HOME, USER, SHELL, TERM, LANG, ...),
   never inherited. `PATH` is the arm's venv plus `/usr/bin:/bin:/usr/sbin:/sbin`,
   pinned again in a per-run `ZDOTDIR` because macOS `path_helper` reorders PATH
   in login shells. `RESURRECTOR_HOME` is empty per run, `RESURRECTOR_AGENT_LOG=1`
   in every arm (arm 1's log must stay empty), `PIP_NO_INDEX=1`, `UV_OFFLINE=1`,
-  `HF_HUB_OFFLINE=1`.
+  `HF_HUB_OFFLINE=1`. Claude Code gets `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1`
+  and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`.
+- **No instruction files:** a real run refuses to start while
+  `~/.claude/CLAUDE.md`, or a `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or
+  `AGENTS.override.md` in `~/agent-eval-ws` or any folder above it, exists
+  (R3-15). Move it aside for the session.
+- **Codex:** a fresh `CODEX_HOME` per run holding only a link to `auth.json`,
+  `--ignore-user-config`, and `--disable` for ChatGPT apps, plugins, remote
+  plugins, browser and computer use, image generation, sub-agents and tool
+  suggestions, plus `web_search="disabled"` and `skills.bundled.enabled=false`.
+  A session refuses to start if `codex features list` shows one still on.
+  Before each run, `codex debug prompt-input` with the run's flags (no model
+  call) records the tools, skills and MCP servers the model will see
+  (`codex-start.json`); the init check reads it.
+- **Per-call limits:** the run's 15 minutes on every surface. Claude Code gets
+  `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS` and `MCP_TOOL_TIMEOUT` of
+  900000, and the MCP server `RESURRECTOR_TOOL_TIMEOUT=900`; Codex's MCP entry
+  gets `tool_timeout_sec = 900` (what `resurrector agent install --for codex`
+  writes). Codex's shell timeout is chosen by the model per command; no flag
+  sets it. `run.json` records all of them under `per_call_limits`.
 - **Starting state:** the task's bag is read once before the run so the page
   cache is warm for every arm (`page_cache=equalized` for a bag over 80% of
   RAM). Arm order rotates by repetition: 1-2-3, 2-3-1, 3-1-2.
@@ -60,14 +93,29 @@ harness and `bench/run.py`.
   tree (agent, shells, MCP server), sampled every 0.5 s; past either the tree
   is killed and the run scores `timeout` or `oom`. Claude runs also get
   `--max-budget-usd` (status `budget` when hit). All three count as wrong.
+  Ctrl-C, SIGTERM and SIGHUP to the harness kill the agent's tree too, and a
+  process the agent left behind in another process group is killed when the
+  run ends.
+- **Harness errors:** a run the harness fails on (a checker bug, a full disk)
+  scores `harness_error`, its traceback goes to `harness_error.txt` in the
+  run's record, and the session goes on. `rescore` re-grades it after a fix.
 - **Answers out of reach:** while a real agent runs,
-  `~/agent-eval-runs/{runs,bags,.cache}` are mode 000 (restored afterwards and
-  at the next start). Transcripts are scanned for paths into them, the repo,
-  `truth.py` or `tasks.yaml`; hits land in `leak_suspects`.
+  `~/agent-eval-runs/{runs,bags,.cache}` are mode 000, and in arm 1
+  `~/agent-eval-runs/envs/resurrector` too (restored afterwards and at the next
+  start). Transcripts are scanned for paths into them, the repo, `truth.py` or
+  `tasks.yaml`, in commands, file-tool inputs and what the tools returned;
+  hits land in `leak_suspects`.
 - **Checks per run:** Claude's init event must list the arm's tools, the
-  `resurrector` server only in arm 3, the three skills only in arms 2 and 3, and
-  none of your own skills or plugins (`init_problems`). Arm 1 must make no
-  registry calls and arm 2 no MCP calls (`isolation_problems`).
+  `resurrector` server only in arm 3, exactly the tree's `resurrector-*` skills
+  in arms 2 and 3 and none in arm 1, the same other skills as the session's
+  first run, and none of your own skills or plugins (`init_problems`). Codex's
+  `codex-start.json` gets the same skill and MCP checks. Arm 1 must make no
+  registry calls and name `resurrector` in no command or file path (an
+  absolute path to a venv, `import resurrector`), and arm 2 must make no MCP
+  calls (`isolation_problems`).
+- **Tree under test:** `run` installs Resurrector from `--src` and stamps the
+  venv with its commit and a hash of its uncommitted changes. `--no-build-envs`
+  refuses to run when the stamp doesn't match `--src` as it is now.
 - **Counting:** registry calls come from the call log (both surfaces). Off-registry
   commands (`resurrector export` and other human commands, Python scripts) and
   install attempts come from the transcript and are reported, never used by the
@@ -91,10 +139,13 @@ $PY -m bench.agent_eval estimate bench/results/agent_eval/<run id>
 
 Real runs refuse to start without `--yes`. Each `run` reinstalls Resurrector
 from `--src` (default: this checkout) into the arm venv first; `--no-build-envs`
-reuses it as is.
+reuses it when its stamp matches `--src`.
 
 **Start the pilot** (10 tasks x 3 arms x 3 runs = 90 Claude Code runs, the
-user's call because of the spend below):
+user's call because of the spend below). Which tree it measures is also the
+user's call: the PR1 tools at aba844f (what the design meant the pilot to
+reshape) or main after PR3-PR5. Point `--src` at a clean checkout of that
+commit; `run.json` records it under `git` and `installed_from`.
 
 ```bash
 $PY -m bench.agent_eval run --set pilot --reps 3 --hosts claude --yes --label pilot \
@@ -154,10 +205,26 @@ split and the current shape stays:
 
 | Rule | Holds in an arm when |
 |---|---|
-| merge `sync_topics` into `export` | in t05 or t06, in 2 of 3 runs, more sync/export calls than prescribed, or the other one first |
+| merge `sync_topics` into `export` | in t05 or t06, in 2 of 3 runs, more successful sync/export calls than prescribed, or the other one first |
 | single `triage` tool | t03's median registry calls exceed the 5 prescribed plus 3 |
 | lower `read_series` sizes | over 20% of `read_series` calls were cut by the budget guard |
-| rename or re-default an argument | in some task, the same non-prescribed value of one argument in 2 of 3 runs |
+| rename or re-default an argument | in some task, the same value of one prescribed argument, other than tasks.yaml's, in 2 of 3 runs |
+
+How the rules read the calls:
+
+- An argument the agent left out counts as the tool's own default, read from
+  the venv under test (`run.json` `tool_defaults`): leaving out `method` when
+  the prescription says `nearest` and the default is `nearest` is a match.
+- Two prescribed calls of one tool (t10's `topic_stats` per topic) pair with
+  the agent's calls by content, in whatever order it made them.
+- A prescribed argument the tool doesn't have yet (`not_in_registry`: t06's
+  `export.fps`) is reported as a missing argument, with how many runs passed
+  it anyway, and doesn't feed the argument rule. The merge rule's extra-call
+  count is off for t06 while that gap exists; calling `sync_topics` before
+  `export` still counts.
+
+Task definitions chosen to agree with a tool's output on their bag carry
+`agrees_with` in tasks.yaml (t01: `health_check`), and `table.md` lists them.
 
 `table.md` also reports the share of arm-3 registry calls made over MCP
 (R3-18): arm 3 keeps Bash and the skills name the CLI form of each tool, so
@@ -171,5 +238,10 @@ it can use either.
   parser is covered by unit tests and the Codex smoke.
 - The `lerobot` check needs the Resurrector venv (it has `lerobot`); without
   it task 6 can't pass.
-- Claude's Bash isn't sandboxed. The workspace layout, the 000 lock and the
-  leak scan make reading answers unlikely and visible, not impossible.
+- Claude's Bash isn't sandboxed. The workspace layout, the 000 lock, the
+  answer-free public copy and the leak scan make reading answers unlikely and
+  visible, not impossible.
+- `setup --crosscheck` re-reads, with rosbags, the window around each real-bag
+  answer (t08's gap, t09's max and min, t10's whole window, t12's start) and
+  recomputes the answer from that reading. It shows two readers agree there;
+  a bug both readers share would go unseen.

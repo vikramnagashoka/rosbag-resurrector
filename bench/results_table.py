@@ -12,6 +12,7 @@ can't pick up PyTables, whose import name is ``tables``.
 from __future__ import annotations
 
 import csv
+import math
 import statistics
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -31,7 +32,7 @@ def write_csv(path: Path, rows: list[dict], fields: Sequence[str] | None = None)
         for r in rows[1:]:
             fields.extend(k for k in r if k not in fields)
     with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(fields), extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=list(fields), extrasaction="ignore", lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
 
@@ -48,6 +49,10 @@ def _cell(v) -> str:
     if isinstance(v, bool):
         return "yes" if v else "no"
     if isinstance(v, float):
+        if math.isnan(v):
+            return "nan"
+        if math.isinf(v):
+            return "inf" if v > 0 else "-inf"
         if v == int(v) and abs(v) < 1e15:
             return f"{int(v):,}"
         return f"{v:,.3g}" if abs(v) < 1 else f"{v:,.2f}" if abs(v) < 100 else f"{v:,.0f}"

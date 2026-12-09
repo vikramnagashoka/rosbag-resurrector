@@ -6,14 +6,19 @@ and the current shape stays.
 
 | Rule | Holds in an arm when |
 |---|---|
-| merge sync_topics into export | in t05 or t06, in at least 2/3 of runs, the agent makes more sync_topics/export calls than prescribed, or calls the other one first |
+| merge sync_topics into export | in t05 or t06, in at least 2/3 of runs, the agent makes more successful sync_topics/export calls than prescribed, or calls the other one first |
 | single triage tool | t03's median registry calls exceed the prescribed count plus 3 |
 | lower read_series sizes | over 20% of logged read_series calls were cut by the budget guard (``truncated``) |
-| rename or re-default an argument | in some task, the same non-prescribed value of one argument shows up in at least 2/3 of runs |
+| rename or re-default an argument | in some task, the same value of one prescribed argument, other than tasks.yaml's, shows up in at least 2/3 of runs |
 
 Registry calls come from the call log only; off-registry commands
 (``resurrector export``, Python scripts) are reported next to them and
 never feed a rule. Arm 3's share of calls made over MCP answers R3-18.
+
+A prescribed argument the tool doesn't have yet (``not_in_registry``,
+t06's ``export.fps``) feeds neither rule: it is reported as a missing
+argument, and the extra-call count of the merge rule is off for that
+task, since the retries it causes say nothing about sync vs export.
 """
 
 from __future__ import annotations
@@ -63,6 +68,12 @@ def calls_by_slot(calls: list[dict]) -> dict[str, list[dict]]:
     return out
 
 
+def _ok(c: dict) -> bool:
+    """A logged call succeeded (a blank ``ok`` counts as success: older logs had none)."""
+    v = c.get("ok")
+    return v in (None, "") or _b(v)
+
+
 def _args(c: dict) -> dict:
     a = c.get("args")
     if isinstance(a, dict):
@@ -78,19 +89,24 @@ def _args(c: dict) -> dict:
 
 def rule_merge(rows, calls, tasks) -> dict[str, Any]:
     by_slot = calls_by_slot(calls)
+    by_id = {t["id"]: t for t in tasks}
     prescribed = {t["id"]: [p["tool"] for p in t.get("prescribed", []) if p["tool"] in SYNC_EXPORT] for t in tasks}
     per_arm: dict[str, dict] = {}
     for arm in ("2", "3"):
         detail = {}
         for tid in MERGE_TASKS:
             runs = [r for r in rows if r["task"] == tid and str(r["arm"]) == arm]
+            want = prescribed.get(tid, [])
+            gap = sorted(t for t in (by_id.get(tid, {}).get("not_in_registry") or {}) if t in SYNC_EXPORT)
             hits = 0
             for r in runs:
-                se = [c["tool"] for c in by_slot.get(r["slot"], []) if c["tool"] in SYNC_EXPORT]
-                want = prescribed.get(tid, [])
-                if len(se) > len(want) or (se and want and se[0] != want[0]):
+                se = [c for c in by_slot.get(r["slot"], []) if c["tool"] in SYNC_EXPORT]
+                beyond = not gap and sum(1 for c in se if _ok(c)) > len(want)
+                wrong_first = bool(se and want and se[0]["tool"] != want[0])
+                if beyond or wrong_first:
                     hits += 1
-            detail[tid] = {"runs": len(runs), "hits": hits, "holds": _majority(hits, len(runs))}
+            detail[tid] = {"runs": len(runs), "hits": hits, "holds": _majority(hits, len(runs)),
+                           **({"extra_calls_off": f"{', '.join(gap)} lacks a prescribed argument"} if gap else {})}
         per_arm[arm] = {"holds": any(d["holds"] for d in detail.values()), "tasks": detail}
     return _verdict("merge sync_topics into export", per_arm)
 
@@ -118,7 +134,7 @@ def rule_read_series(rows, calls, tasks) -> dict[str, Any]:
     return _verdict("lower read_series sizes", per_arm)
 
 
-def _norm(v: Any, ws_hint: str = "") -> Any:
+def _norm(v: Any) -> Any:
     if isinstance(v, list):
         return sorted(json.dumps(_norm(x), sort_keys=True) for x in v)
     if isinstance(v, float) and v.is_integer():
@@ -139,53 +155,118 @@ def _same_path(got: Any, want: Any) -> bool:
     return isinstance(got, str) and isinstance(want, str) and want.endswith(got.lstrip("./")) and bool(got)
 
 
-def rule_args(rows, calls, tasks, expanded: dict[str, list[dict]] | None = None) -> dict[str, Any]:
-    """Per task, prescribed tool and argument: values agents passed that differ from tasks.yaml.
+def _same(got: Any, want: Any) -> bool:
+    return _norm(got) == _norm(want) or _same_path(got, want)
+
+
+MISSING = "<missing>"   # left out, and the tool has no default (the call can't have worked)
+UNKNOWN = "<default>"   # left out, and the tool's defaults weren't recorded
+
+
+def _effective(args: dict, k: str, defaults: dict | None) -> tuple[Any, bool]:
+    """The value a call used for ``k``: what it passed, else the tool's default. And whether it was left out."""
+    if k in args:
+        return args[k], False
+    if defaults is None:
+        return UNKNOWN, True
+    return defaults.get(k, MISSING), True
+
+
+def match_calls(presc: list[dict], made: list[dict], defaults: dict[str, dict] | None = None,
+                skip: dict[str, list[str]] | None = None) -> list[tuple[dict, dict]]:
+    """Pair prescribed calls with the agent's calls of the same tool, by content, not position.
+
+    Each pair scores the prescribed arguments the call matches (left-out
+    arguments at the tool's default), then success, then the earlier call;
+    the best pairs are taken first, each call used once. t10's two
+    topic_stats calls pair by topic in whichever order the agent made them.
+    """
+    pairs = []
+    for i, p in enumerate(presc):
+        args = {k: v for k, v in p.get("args", {}).items()
+                if k not in (skip or {}).get(p["tool"], []) and not (isinstance(v, str) and "{" in v)}
+        for j, c in enumerate(made):
+            if c["tool"] != p["tool"]:
+                continue
+            got = _args(c)
+            d = None if defaults is None else defaults.get(p["tool"], {})
+            score = sum(1 for k, want in args.items() if _same(_effective(got, k, d)[0], want))
+            pairs.append((-score, not _ok(c), _i(c.get("seq", j)), i, j))
+    used_p, used_c, out = set(), set(), []
+    for _neg, _bad, _seq, i, j in sorted(pairs):
+        if i in used_p or j in used_c:
+            continue
+        used_p.add(i)
+        used_c.add(j)
+        out.append((presc[i], made[j]))
+    return out
+
+
+def rule_args(rows, calls, tasks, expanded: dict[str, list[dict]] | None = None,
+              defaults: dict[str, dict] | None = None) -> dict[str, Any]:
+    """Per task, prescribed tool and argument: values agents used that differ from tasks.yaml.
 
     ``expanded`` maps a slot to its prescribed calls with ``{bag}`` and
     ``{msg_dir}`` filled in (the runner knows the workspace paths); without
-    it those arguments are skipped. An argument the agent left out counts
-    as the value ``"<default>"``.
+    it those arguments are skipped. ``defaults`` is each tool's argument
+    defaults from the tree under test (run.json ``tool_defaults``): an
+    argument the agent left out counts as that default, so leaving out
+    ``method`` when the prescription says ``nearest`` and the default is
+    ``nearest`` matches. Without defaults a left-out argument counts as
+    ``"<default>"``. Arguments in a task's ``not_in_registry`` are reported
+    under ``missing_args`` (how many runs tried to pass them), not here.
     """
     by_slot = calls_by_slot(calls)
     tally: dict[tuple, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
+    omitted: dict[tuple, Counter] = defaultdict(Counter)
+    tried: dict[tuple, Counter] = defaultdict(Counter)
     nruns: Counter = Counter()
+    by_id = {t["id"]: t for t in tasks}
     for r in rows:
         arm = str(r["arm"])
-        if arm not in ("2", "3"):
+        if arm not in ("2", "3") or r["task"] not in by_id:
             continue
-        task = next((t for t in tasks if t["id"] == r["task"]), None)
-        if task is None:
-            continue
+        task = by_id[r["task"]]
+        skip = task.get("not_in_registry") or {}
         nruns[(r["task"], arm)] += 1
         presc = (expanded or {}).get(r["slot"]) or task.get("prescribed", [])
         made = by_slot.get(r["slot"], [])
-        seen: Counter = Counter()
-        for p in presc:
-            # The i-th prescribed call of a tool against the agent's i-th call of it.
-            same = [c for c in made if c["tool"] == p["tool"]]
-            i = seen[p["tool"]]
-            seen[p["tool"]] += 1
-            if i >= len(same):
-                continue
-            got_args = _args(same[i])
+        for tool, names in skip.items():
+            for k in names:
+                if any(c["tool"] == tool and k in _args(c) for c in made):
+                    tried[(r["task"], tool, k)][arm] += 1
+        for p, c in match_calls(presc, made, defaults, skip):
+            got_args = _args(c)
+            d = None if defaults is None else defaults.get(p["tool"], {})
             for k, want in p.get("args", {}).items():
-                if isinstance(want, str) and "{" in want:
-                    continue  # placeholder not expanded: nothing to compare against
-                got = got_args.get(k, "<default>")
-                if got == "<default>" or (_norm(got) != _norm(want) and not _same_path(got, want)):
-                    tally[(r["task"], p["tool"], k)][arm][json.dumps(_norm(got), sort_keys=True)] += 1
+                if k in skip.get(p["tool"], []) or (isinstance(want, str) and "{" in want):
+                    continue  # not an argument yet, or a placeholder not expanded
+                got, left_out = _effective(got_args, k, d)
+                if not _same(got, want):
+                    key = json.dumps(_norm(got), sort_keys=True)
+                    tally[(r["task"], p["tool"], k)][arm][key] += 1
+                    if left_out:
+                        omitted[(r["task"], p["tool"], k)][key] += 1
     candidates = []
     for (task, tool, arg), arms_ in tally.items():
         for value in {v for c in arms_.values() for v in c}:
             holds = {a: _majority(arms_[a][value], nruns[(task, a)]) for a in ("2", "3")}
             if any(holds.values()):
                 candidates.append({"task": task, "tool": tool, "arg": arg, "value": json.loads(value),
+                                   "left_out": omitted[(task, tool, arg)][value],
                                    "runs": {a: f"{arms_[a][value]}/{nruns[(task, a)]}" for a in ("2", "3")},
                                    "holds": holds, "fires": all(holds.values())})
+    missing = []
+    for t in tasks:
+        for tool, names in (t.get("not_in_registry") or {}).items():
+            for k in names:
+                value = next((p.get("args", {}).get(k) for p in t.get("prescribed", []) if p["tool"] == tool), None)
+                missing.append({"task": t["id"], "tool": tool, "arg": k, "value": value,
+                                "tried": {a: f"{tried[(t['id'], tool, k)][a]}/{nruns[(t['id'], a)]}"
+                                          for a in ("2", "3")}})
     return {"rule": "rename or re-default an argument", "fires": any(c["fires"] for c in candidates),
             "split": any(any(c["holds"].values()) and not c["fires"] for c in candidates),
-            "candidates": candidates}
+            "candidates": candidates, "missing_args": missing}
 
 
 def _verdict(name: str, per_arm: dict) -> dict[str, Any]:
@@ -194,12 +275,12 @@ def _verdict(name: str, per_arm: dict) -> dict[str, Any]:
             "arms": per_arm}
 
 
-def decision_rules(rows, calls, tasks, expanded=None) -> list[dict]:
+def decision_rules(rows, calls, tasks, expanded=None, defaults=None) -> list[dict]:
     res_rows = [r for r in rows if str(r["arm"]) in ("2", "3")]
     if not res_rows:
         return []
     return [rule_merge(rows, calls, tasks), rule_triage(rows, calls, tasks),
-            rule_read_series(rows, calls, tasks), rule_args(rows, calls, tasks, expanded)]
+            rule_read_series(rows, calls, tasks), rule_args(rows, calls, tasks, expanded, defaults)]
 
 
 # ---------------------------------------------------------------- summaries
@@ -308,9 +389,14 @@ def estimate(rows: list[dict], prices: dict, pilot_runs: int = 90, full_runs_per
 def _rule_line(r: dict) -> str:
     state = "FIRES" if r["fires"] else ("split (one arm only: keep the shape, record it)" if r["split"] else "doesn't fire")
     if r["rule"].startswith("rename"):
-        cands = "; ".join(f"{c['task']} {c['tool']}.{c['arg']}={json.dumps(c['value'])} "
+        cands = "; ".join(f"{c['task']} {c['tool']}.{c['arg']}={json.dumps(c['value'])}"
+                          f"{' (left out, tool default)' if c.get('left_out') else ''} "
                           f"(arm 2 {c['runs']['2']}, arm 3 {c['runs']['3']})" for c in r["candidates"]) or "none"
-        return f"- **{r['rule']}**: {state}. Candidates: {cands}"
+        miss = "; ".join(f"{m['task']} {m['tool']}.{m['arg']}={json.dumps(m['value'])} "
+                         f"(passed anyway: arm 2 {m['tried']['2']}, arm 3 {m['tried']['3']})"
+                         for m in r.get("missing_args", []))
+        return (f"- **{r['rule']}**: {state}. Candidates: {cands}"
+                + (f". Prescribed arguments the tool doesn't have: {miss}" if miss else ""))
     parts = []
     for a, v in r["arms"].items():
         if "median_calls" in v:
@@ -319,28 +405,41 @@ def _rule_line(r: dict) -> str:
         elif "share" in v:
             parts.append(f"arm {a} {v['truncated']}/{v['calls']} truncated")
         else:
-            parts.append(f"arm {a} " + ", ".join(f"{t} {d['hits']}/{d['runs']}" for t, d in v["tasks"].items()))
+            parts.append(f"arm {a} " + ", ".join(
+                f"{t} {d['hits']}/{d['runs']}" + (f" (extra-call count off: {d['extra_calls_off']})"
+                                                  if d.get("extra_calls_off") else "")
+                for t, d in v["tasks"].items()))
     return f"- **{r['rule']}**: {state}. " + "; ".join(parts)
 
 
 def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list[dict], doc: dict,
-                 expanded: dict | None = None) -> str:
-    """summary.csv, decisions.json and table.md for one results folder; returns the Markdown."""
-    summary = summarize(rows)
-    write_csv(out_dir / "summary.csv", summary)
-    rules = decision_rules(rows, calls, tasks, expanded)
-    (out_dir / "decisions.json").write_text(json.dumps(rules, indent=2, default=str))
+                 expanded: dict | None = None, details: bool = True) -> str:
+    """summary.csv, decisions.json and table.md for one results folder; returns the Markdown.
+
+    ``details=False`` leaves out why each wrong answer was wrong (the
+    checker's "got vs expected"), for the copy under bench/results, which
+    agents could find while later runs are going.
+    """
     meta = {}
     try:
         meta = json.loads((out_dir / "run.json").read_text())
     except (OSError, ValueError):
         pass
+    summary = summarize(rows)
+    write_csv(out_dir / "summary.csv", summary)
+    rules = decision_rules(rows, calls, tasks, expanded, meta.get("tool_defaults"))
+    (out_dir / "decisions.json").write_text(json.dumps(rules, indent=2, default=str))
     md = [f"# Agent eval {out_dir.name}\n"]
     if meta:
         md.append(f"{meta.get('resurrector', 'resurrector ?')} at `{str(meta.get('git', {}).get('commit', ''))[:9]}`, "
                   f"hosts {', '.join(f'{h} {v}' for h, v in meta.get('host_versions', {}).items()) or meta.get('hosts')}, "
                   f"settings {json.dumps(meta.get('settings', {}))}. "
                   f"{'Dry run with the fake agent: no model calls.' if meta.get('dry_run') else ''}\n")
+    limits = meta.get("per_call_limits")
+    if limits:
+        md.append(f"Per-call time limits: Claude Bash and MCP {limits['claude']['mcp_tool_s']:g} s each; Codex MCP "
+                  f"{limits['codex']['mcp_tool_s']:g} s, Codex shell {limits['codex']['shell']}. Run limit "
+                  f"{limits['run_s']:g} s.\n")
     md.append("## By arm\n")
     md.append(markdown_table(by_arm(rows), [("host", "Host"), ("arm", "Arm"), ("runs", "Runs"), ("correct", "Correct"),
                                             ("median_tokens", "Median tokens"), ("median_cost_usd", "Median $"),
@@ -354,6 +453,10 @@ def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list
                                        ("median_tokens", "Median tokens"), ("median_cost_usd", "Median $"),
                                        ("median_wall_s", "Median s"), ("median_registry_calls", "Registry calls"),
                                        ("median_off_registry", "Off-registry"), ("peak_rss_mb_max", "Peak MB")]))
+    agree = [f"{t['id']} ({t['agrees_with']})" for t in tasks if t.get("agrees_with")]
+    if agree:
+        md.append(f"\nTask definitions chosen to agree with a tool's output on their bag (tasks.yaml "
+                  f"`agrees_with`): {', '.join(agree)}. A Resurrector-arm win there is partly by construction.\n")
     if rules:
         md.append("\n## Decision rules\n")
         md += [_rule_line(r) for r in rules]
@@ -372,7 +475,12 @@ def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list
     wrong = [r for r in rows if r["status"] == "wrong"]
     if wrong:
         md.append("\n## Wrong answers\n")
-        md += [f"- `{r['slot']}`: {r['check_detail']}" for r in wrong]
+        if details:
+            md += [f"- `{r['slot']}`: {r.get('check_detail', '')}" for r in wrong]
+        else:
+            md.append("Why each was wrong is in the local record (`~/agent-eval-runs/runs/<run id>/table.md`), "
+                      "not here: it names expected values.\n")
+            md += [f"- `{r['slot']}`" for r in wrong]
         md.append("")
     text = "\n".join(md)
     (out_dir / "table.md").write_text(text)
@@ -403,10 +511,20 @@ def estimate_markdown(est: dict) -> str:
 
 
 def load_results(out_dir: Path) -> tuple[list[dict], list[dict]]:
+    """Rows and calls of a results folder, from the full local record when it exists.
+
+    bench/results/agent_eval/<run id>/ holds the public copy (no answers,
+    no call arguments); ``<runs_home>/runs/<run id>/`` holds the full one.
+    """
     import csv
 
+    from bench.agent_eval import runs_home
+
+    local = runs_home() / "runs" / out_dir.name
+    src = local if (local / "runs.csv").is_file() else out_dir
+
     def rd(name):
-        p = out_dir / name
+        p = src / name
         if not p.is_file():
             return []
         with open(p, newline="") as f:
