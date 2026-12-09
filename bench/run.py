@@ -36,7 +36,9 @@ Data lives in $ROSDATA (default ~/rosdata), which must not be a synced
 folder. Results go to $ROSDATA/bench-results/<run id>/:
 
     runs.csv       one row per measured run
-    summary.csv    medians per bag, op and cache mode
+    summary.csv    medians per bag, op and cache mode (summary.md: the same as a
+                   Markdown table, via bench/results_table.py, which the agent
+                   eval's tables use too)
     coverage.csv   per-topic decode coverage (the ``coverage`` op)
     run.json       machine, versions, git commit and arguments
     logs/          each run's output; holds full local paths, so publish
@@ -54,7 +56,6 @@ import platform
 import re
 import resource
 import shutil
-import statistics
 import subprocess
 import sys
 import time
@@ -64,6 +65,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+# results_table sits next to this file; -I child runs leave the script's folder off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from results_table import markdown_table, median, write_csv  # noqa: E402  (shared with bench/agent_eval)
 ROSDATA = Path(os.environ.get("ROSDATA", "~/rosdata")).expanduser()
 SYNCED_MARKERS = ("/Library/CloudStorage/", "/Mobile Documents/", "/Dropbox")
 
@@ -636,8 +640,8 @@ def summarize(rows: list[dict]) -> list[dict]:
             groups.setdefault((r["bag"], r["op"], r["cache"]), []).append(r)
 
     def med(rs: list[dict], key: str):
-        vals = [float(r[key]) for r in rs if r[key] != ""]
-        return statistics.median(vals) if vals else ""
+        m = median(r[key] for r in rs)
+        return "" if m is None else m
 
     out = []
     for (bag, op, cache), rs in groups.items():
@@ -654,12 +658,7 @@ def summarize(rows: list[dict]) -> list[dict]:
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
-    if not rows:
-        return
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
+    write_csv(path, rows)
 
 
 def _progress(i: int, total: int, row: dict) -> str:
@@ -837,6 +836,10 @@ def main(argv: list[str] | None = None) -> int:
     _write_csv(out_dir / "coverage.csv", coverage_rows)
     summary = summarize(runner.rows)
     _write_csv(out_dir / "summary.csv", summary)
+    if summary:
+        (out_dir / "summary.md").write_text(markdown_table(summary, [
+            ("bag", "Bag"), ("op", "Op"), ("cache", "Cache"), ("runs", "Runs"), ("wall_s", "Median s"),
+            ("mb_per_s", "MB/s"), ("msgs_per_s", "Msgs/s"), ("rss_peak_mb", "Peak MB")]))
 
     if coverage_rows:
         print("\ndecode coverage (messages with a built-in decoder):")
