@@ -65,7 +65,7 @@ const HOST_TEXT: Record<AgentHost, HostText> = {
     reload: 'Reload the Cursor window.',
   },
   vscode: {
-    note: <>Copilot reads the server from <C>.mcp.json</C> at the workspace root. If it doesn&rsquo;t show up, turn on <C>chat.mcp.workspaceRootConfig.enabled</C> or update VS Code.</>,
+    note: <>Copilot reads the server from <C>.mcp.json</C> at the workspace root (checked in VS Code 1.148). If it doesn&rsquo;t show up, update VS Code.</>,
     alternatives: [SKILLS_ALTERNATIVE],
     reload: 'Reload the VS Code window (Developer: Reload Window).',
   },

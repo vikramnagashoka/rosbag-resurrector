@@ -149,22 +149,28 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 | VS Code Copilot | `.mcp.json` (shared with Claude Code) | `.github/skills/` |
 
 - The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
-- The tools read bags under your home folder, the temp folder and the project folder. Add others with `--allow /path/to/bags`. Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project.
+- The tools read bags under your home folder, the temp folder and the project folder. Add others with `--allow /path/to/bags`.
+- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out` (or `--out`). `RESURRECTOR_OUT` overrides all of these.
 - Skills are copied with a `.resurrector-managed` marker. A skill you edited is never overwritten without `--force`.
 - `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.
-- `.mcp.json` holds absolute paths from your machine, so don't commit it; teammates run `agent install` themselves.
+- The server entries (`.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`) and the installed skills hold absolute paths from your machine, so don't commit them; teammates run `agent install` themselves. Install lists the files it wrote; add them and `resurrector_out/` to `.gitignore`.
 
 Host notes:
 
-- **Codex** reads `.codex/config.toml` only in projects you trust; in an untrusted folder use `--user`. Its default tool timeout is 60 s, so `agent install` writes `tool_timeout_sec = 900` (raised for big bags found in the folder, or set with `--tool-timeout`) and `startup_timeout_sec = 30`. Read-only tools run without asking; `export` and `load_definitions` ask each time.
+- **Codex** reads `.codex/config.toml` only in projects you trust; in an untrusted folder use `--user`. Its default tool timeout is 60 s, so `agent install` writes `tool_timeout_sec = 900` (raised for big bags found in the folder, or set with `--tool-timeout`) and `startup_timeout_sec = 30`. It also writes `default_tools_approval_mode = "approve"`, so every tool runs without asking, `export` included (it writes only under the output folder): a tool set to ask always fails under `codex exec`. To have `export` ask first in the Codex app, add this table to `.codex/config.toml`; reinstalls keep it:
+
+  ```toml
+  [mcp_servers.resurrector.tools.export]
+  approval_mode = "prompt"
+  ```
 - **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees.
-- **VS Code Copilot** reads the server from `.mcp.json` at the workspace root. If it doesn't appear, turn on `chat.mcp.workspaceRootConfig.enabled` or update VS Code.
+- **VS Code Copilot** reads the server from `.mcp.json` at the workspace root (checked in VS Code 1.148). If it doesn't appear, update VS Code.
 - **Cursor** documents no MCP timeout settings.
 - `npx skills add` installs the skills only. They fall back to `resurrector tool NAME`, which prints the same JSON as the MCP tool, so `rosbag-resurrector` must be installed and on PATH.
 
 ### Bounded output, and other rules the tools follow
 
-- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON (about 6k tokens; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A trimmed list says `truncated: true` with the total and the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A trimmed list says `truncated: true` with the total and the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
 - Times in arguments are seconds from the bag's first message. Every result names its bag, topic and time window.
 - A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
 - Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.

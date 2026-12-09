@@ -181,9 +181,10 @@ Copilot) thirteen tools over the same core: `bag_summary`, `health_check`,
   bounded by a configured size, not by bag, topic or export size: 24 KB of
   JSON per result (`RESURRECTOR_AGENT_MAX_BYTES`). Each tool caps its own lists
   (topics 200, issues 50, events 50, series 2000 points); `budget.finalize`
-  serializes the result and halves the longest list until it fits, marking
-  each trimmed list `truncated` with the total and the argument that gets the
-  rest. Anything bigger (synced tables, exports, frames) goes to a file under
+  measures the result as sent (`json.dumps`, so a CJK character costs 6
+  bytes) and halves the biggest list or topic mapping until it fits, then
+  lists nested inside entries, marking each trim with the total and the
+  argument that gets the rest. Anything bigger (synced tables, exports, frames) goes to a file under
   the output folder and the result returns the path and a five-row preview.
   The memory-regression job runs each streaming tool on a 100 s and an 800 s
   synthetic bag and checks both bounds: bytes under budget, and peak memory

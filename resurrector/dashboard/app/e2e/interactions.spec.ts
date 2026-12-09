@@ -1835,7 +1835,7 @@ test.describe('Help: use with your coding agent', () => {
     await page2.goto('/n/help')
     await expect(card(page2).getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true')
     await card(page2).getByRole('tab', { name: 'VS Code Copilot' }).click()
-    await expect(card(page2)).toContainText('chat.mcp.workspaceRootConfig.enabled')
+    await expect(card(page2)).toContainText('update VS Code')
     await blocked.close()
   })
 
