@@ -24,6 +24,47 @@ manipulation bag, streaming engine, MacBook Air M5:
   (`SYNC_CHUNK_SIZE`, was 50,000). The rows are the same; only the chunk
   boundaries move. Pass `chunk_size=` to `iter_synchronize` to change it.
 
+### Coding agents
+
+Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
+result stays under 24 KB of JSON, and memory doesn't scale with the bag:
+8x the messages costs at most 28 MB more. A 100 s and an 800 s synthetic
+bag (100K and 800K IMU messages), MacBook Air M5:
+
+| Tool | Peak memory, 100 s to 800 s bag | Result size |
+|---|---|---|
+| `health_check` | 3 MB to 3 MB | 0.4 KB |
+| `explain_window` | 2 MB to 3 MB | 0.7 KB |
+| `topic_stats` | 105 MB to 116 MB | 1.6 KB |
+| `find_events` | 106 MB to 112 MB | 7.5 KB |
+| `read_series` | 111 MB to 121 MB | 19 KB |
+| `sync_topics` (streaming engine) | 128 MB to 156 MB | 3.1 KB |
+
+- `resurrector agent install` adds the tools (an MCP server) and five
+  skills to the project for each host it finds, or `--for
+  claude,codex,cursor,vscode`; `--user` for every project. `agent status`
+  shows what's installed and `agent uninstall` removes it.
+- Also as a Claude Code plugin (`/plugin marketplace add
+  vikramnagashoka/rosbag-resurrector`), skills only with `npx skills add
+  vikramnagashoka/rosbag-resurrector`, and in the MCP Registry as
+  `io.github.vikramnagashoka/rosbag-resurrector`.
+- Thirteen tools: `find_bags`, `bag_summary`, `health_check`,
+  `topic_stats`, `read_series`, `find_events`, `explain_window`,
+  `get_frame`, `sync_topics`, `export`, `compare_bags`, `run_qc` and
+  `load_definitions`. Big results (synced tables, exports, frames) go to
+  files; capped lists say how to get the rest.
+- `resurrector mcp` serves them over stdio, or streamable HTTP on
+  127.0.0.1 with `--http`. Hosts that support it ask you what to do
+  about a topic with no message definition; long calls report progress
+  and stop when the host cancels.
+- `resurrector tool NAME` runs any tool from a shell with the same JSON.
+  `info`, `health`, `list`, `quicklook`, `export`, `report` and
+  `dataset list` take `--json PATH`, and `--json -` prints JSON alone on
+  stdout.
+- The dashboard's Help page has the install command for each host, with
+  copy buttons that work over plain http too.
+- `examples/27_agent_tools.py` calls the tools from Python and over MCP.
+
 ### Install and setup
 
 - Install hints for optional extras (doctor, dashboard banners, error
