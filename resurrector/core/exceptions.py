@@ -601,30 +601,6 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
-class UnreadableBagError(ResurrectorError, ValueError):
-    """A version's bag that
-    :meth:`~resurrector.core.dataset.DatasetManager.export_version` can't
-    read: not an MCAP file, or cut off mid-write. Raised before any bag is
-    written.
-
-    A ``ValueError``: the dashboard's export route answers one with a 400,
-    as it does for other problems with the bags' contents.
-
-    Attributes:
-        path: The bag's path, as the version stores it.
-        reason: The reader's error (``struct.error`` or ``McapError``).
-    """
-
-    def __init__(self, path: str, reason: BaseException):
-        self.path = str(path)
-        self.reason = reason
-        self.message = (
-            f"Can't read {self.path}: it isn't an MCAP file, or it was cut off "
-            f"mid-write ({str(reason) or type(reason).__name__})"
-        )
-        super().__init__(self.message)
-
-
 class ContractError(ResurrectorError, ValueError):
     """A contract that can't be used: not valid JSON or YAML, an unknown
     key, or a value of the wrong type.
@@ -646,4 +622,28 @@ class ContractError(ResurrectorError, ValueError):
         self.path = None if path is None else str(path)
         loc = ", ".join(x for x in (self.path, where) if x)
         self.message = f"{loc}: {problem}" if loc else problem
+        super().__init__(self.message)
+
+
+class UnreadableBagError(ResurrectorError, ValueError):
+    """A version's bag that
+    :meth:`~resurrector.core.dataset.DatasetManager.export_version` can't
+    read: not an MCAP file, or cut off mid-write. Raised before any bag is
+    written.
+
+    A ``ValueError``: the dashboard's export route answers one with a 400,
+    as it does for other problems with the bags' contents.
+
+    Attributes:
+        path: The bag's path, as the version stores it.
+        reason: The reader's error (``struct.error`` or ``McapError``).
+    """
+
+    def __init__(self, path: str, reason: BaseException):
+        self.path = str(path)
+        self.reason = reason
+        self.message = (
+            f"Can't read {self.path}: it isn't an MCAP file, or it was cut off "
+            f"mid-write ({str(reason) or type(reason).__name__})"
+        )
         super().__init__(self.message)
