@@ -122,20 +122,65 @@ class ToolError(Exception):
         return {"error": err}
 
 
-def _undecodable_error(und: list) -> ToolError:
-    topics = [{"topic": u.topic, "message_type": u.message_type, "reason": u.reason} for u in und]
-    names = ", ".join(t["topic"] for t in topics)
+UNDECODABLE_CHOICES = ["load_definitions", "health_only", "stop"]
+UNDECODABLE_CAP = 50
+
+
+def _undecodable_follow_up(name: str, args: dict[str, Any], und_names: list[str],
+                           selected: list[str] | None = None) -> dict[str, Any]:
+    """The exact call behind each choice of an ``undecodable_topics`` error.
+
+    ``health_only`` means: export the other topics (``skip_undecodable``),
+    sync the other topics (when two remain and the anchor isn't one of
+    the undecodable ones), or read the health check instead. An export
+    that already skipped and still failed had nothing decodable left, so
+    it gets the health check, never the same call again. ``selected`` is
+    the call's topic selection when the caller knows it (export's default
+    is every topic).
+    """
+    bag = args.get("bag")
+    follow: dict[str, Any] = {
+        "load_definitions": {"tool": "load_definitions", "args": {"path": "<folder of .msg files>"},
+                             "then": f"retry {name} with the same arguments"},
+    }
+    und = set(und_names)
+    selected = selected if selected is not None else (args.get("topics") or [])
+    if name == "export" and not args.get("skip_undecodable") and not (selected and set(selected) <= und):
+        follow["health_only"] = {"tool": "export", "args": {**args, "skip_undecodable": True}}
+    elif name == "sync_topics" and args.get("anchor") not in und and len([t for t in selected if t not in und]) >= 2:
+        follow["health_only"] = {"tool": "sync_topics",
+                                 "args": {**args, "topics": [t for t in selected if t not in und]}}
+    else:
+        follow["health_only"] = {"tool": "health_check", "args": {"bag": bag, "topics": und_names[:UNDECODABLE_CAP]}}
+    return follow
+
+
+def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
+                       selected: list[str] | None = None) -> ToolError:
+    """The ``undecodable_topics`` error: topics, the three choices, and the call behind each.
+
+    ``call`` is the (tool, arguments) the follow-up calls repeat; it
+    defaults to the running call. ``selected`` is the topics the call reads.
+    """
+    topics = budget.clip_strings([{"topic": u.topic, "message_type": u.message_type, "reason": u.reason}
+                                  for u in und])
+    names = ", ".join(t["topic"] for t in topics[:10]) + (f" and {len(topics) - 10} more" if len(topics) > 10 else "")
+    data: dict[str, Any] = {"topics": topics[:UNDECODABLE_CAP], "choices": list(UNDECODABLE_CHOICES)}
+    if len(topics) > UNDECODABLE_CAP:
+        data["topics_total"] = len(topics)
+    call = call or _current_call.get(None)
+    if call is not None:
+        data["follow_up"] = _undecodable_follow_up(call[0], call[1], [t["topic"] for t in topics], selected)
     return ToolError(
         "undecodable_topics",
         f"Resurrector can't decode {names}: the bag has no usable message definition for "
         f"{'it' if len(topics) == 1 else 'them'}.",
         hint=(
-            "Ask the user for a folder of .msg definitions (a ROS workspace like ~/ros2_ws/src) "
-            "and call load_definitions(path), then retry. Or continue with health_check, which "
-            "works without decoding; export and sync_topics also take skip_undecodable=true."
+            "Ask the user for a folder of .msg definitions (a ROS workspace like ~/ros2_ws/src), "
+            "call load_definitions(path), then retry this call. Or go on without these topics: "
+            "follow_up.health_only is that call (the health checks still cover them)."
         ),
-        topics=topics,
-        choices=["load_definitions", "health_only", "stop"],
+        **data,
     )
 
 
@@ -196,11 +241,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
             allowed_roots=roots,
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
-        return ToolError(
-            "undecodable_topics", str(e),
-            hint="Call load_definitions(path) with a folder of .msg files, or continue with health_check.",
-            choices=["load_definitions", "health_only", "stop"],
-        ).to_dict()
+        # Same shape as the tools' own check (its text names the Python API, not the tools).
+        return _undecodable_error(e.topics).to_dict()
     if isinstance(e, LargeTopicError):
         return ToolError("large_topic", str(e), hint="Narrow the time window, or use export.").to_dict()
     if isinstance(e, (TopicNotFoundError, KeyError)):
@@ -447,15 +489,22 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
             "%s took %.0f s, past the %.0f s tool timeout, so the agent host may have cut it off before "
             "the agent saw the result. %s", name, seconds, ctx.tool_timeout_sec, _raise_timeout_hint(need),
         )
+    # Set only by the MCP server when the host cancels the call (R10). The
+    # call may still have finished between two ticks; the host never saw it.
+    cancelled = ctx.cancel is not None and ctx.cancel.is_set()
+    if cancelled:
+        configured = f" ({TOOL_TIMEOUT_ENV}={ctx.tool_timeout_sec:.0f} s)" if ctx.tool_timeout_sec else ""
+        logger.warning("%s was cancelled by the agent host after %.0f s%s. If the host stopped it at its tool "
+                       "timeout: %s", name, seconds, configured, _raise_timeout_hint(suggest_timeout(seconds)))
     _log_call(ctx, name, args, result, seconds,
-              ctx.cache.hits - hits0, ctx.cache.misses - misses0, over_timeout=over)
+              ctx.cache.hits - hits0, ctx.cache.misses - misses0, over_timeout=over, cancelled=cancelled)
     return result
 
 
 def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: float,
-              cache_hits: int, cache_misses: int, over_timeout: bool = False) -> None:
-    # Overruns are always logged, so a cut-off call leaves a trace with the fix.
-    if not over_timeout and os.environ.get(AGENT_LOG_ENV, "").strip() != "1":
+              cache_hits: int, cache_misses: int, over_timeout: bool = False, cancelled: bool = False) -> None:
+    # Overruns and host cancels are always logged, so a cut-off call leaves a trace with the fix.
+    if not over_timeout and not cancelled and os.environ.get(AGENT_LOG_ENV, "").strip() != "1":
         return
     err = result.get("error") if isinstance(result, dict) else None
     line = {
@@ -471,6 +520,7 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
         "over_timeout": over_timeout,
+        "cancelled": cancelled,
         "timeout_sec": ctx.tool_timeout_sec,
     }
     try:
@@ -500,6 +550,15 @@ class _TickingTopicView(TopicView):
         for chunk in source:
             _ctx().tick(message=self.name)
             yield chunk
+
+    def iter_messages(self):
+        # Camera frames (LeRobot's frame grid, image exports) come one message
+        # at a time; a tick per message is a flag check, and the MCP server
+        # throttles the progress it sends.
+        ctx = _ctx()
+        for msg in super().iter_messages():
+            ctx.tick(message=self.name)
+            yield msg
 
 
 class _AgentBagFrame(BagFrame):
@@ -560,7 +619,7 @@ def _topic_info(bf: BagFrame, topic: str):
 def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
     und = bf.undecodable_topics(topics)
     if und:
-        raise _undecodable_error(und)
+        raise _undecodable_error(und, selected=topics)
 
 
 def _view(bf: BagFrame, topic: str, start_ns: int | None, end_ns: int | None) -> TopicView:
@@ -703,6 +762,7 @@ def _health(bf: BagFrame) -> dict[str, Any]:
         return cached
     _preflight(bf, "scan")
     total = bf.metadata.message_count or None
+    ctx.tick(0, total, "health")  # the pass ticks every 100,000 messages; say it started
     rep = bf.health_report(progress=lambda n: ctx.tick(n, total, "health"))
     t0 = bf.metadata.start_time_ns
     issues = []
