@@ -829,6 +829,45 @@ class TestInterrupts:
             os.kill(grandchild, 9)
             pytest.fail(f"the agent's child outlived the harness after {sig}")
 
+    def test_signal_while_popen_runs_still_kills_the_tree(self, tmp_path, monkeypatch):
+        """The SIGTERM flake in CI (PR6's run on e70cda3): the signal landed while the harness
+        was still inside Popen, so KeyboardInterrupt came before run_watched's try and its
+        finally never killed the agent's tree. Here it lands right after the agent started."""
+        psutil = pytest.importorskip("psutil")
+        import signal as _signal
+
+        pidfile = tmp_path / "pid"
+        real = subprocess.Popen
+        started = []
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            started.append(p.pid)
+            deadline = time.monotonic() + 10
+            while not (pidfile.is_file() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), _signal.SIGTERM)  # arrives before Popen returns to run_watched
+            time.sleep(0.05)
+            return p
+
+        monkeypatch.setattr(runner.subprocess, "Popen", popen)
+        cmd = ["/bin/sh", "-c", f"sleep 60 & echo $! > {pidfile}; wait"]
+        with pytest.raises(KeyboardInterrupt), runner.interrupts_raise():
+            runner.run_watched(cmd, dict(os.environ), tmp_path, subprocess.DEVNULL, subprocess.DEVNULL,
+                               timeout=60, sample=0.1)
+        for pid in (started[0], int(pidfile.read_text())):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, 9)
+                pytest.fail(f"{pid} outlived a SIGTERM that arrived during Popen")
+
     def test_leftover_process_outside_the_group_is_killed_after_a_normal_exit(self, tmp_path):
         """An MCP server the agent started in its own session isn't in the agent's process group."""
         psutil = pytest.importorskip("psutil")
