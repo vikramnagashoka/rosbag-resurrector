@@ -8,6 +8,7 @@ table) stops it before anything is written.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -26,6 +27,16 @@ out = Console(soft_wrap=True, highlight=False)
 err = Console(stderr=True, soft_wrap=True, highlight=False)
 
 FOR_HELP = "Hosts: claude, codex, cursor, vscode (comma-separated or repeated). Default: the hosts this folder shows signs of."
+
+
+def _json_dest(ctx: typer.Context, value: Optional[str]) -> Optional[str]:
+    """``--json`` callback, the convention every ``--json`` option follows: with ``-`` the JSON is
+    the only thing on stdout, so anything else the command prints goes to stderr."""
+    if value == "-":
+        saved = sys.stdout
+        ctx.meta["resurrector_json_stdout"] = saved
+        ctx.with_resource(contextlib.redirect_stdout(sys.stderr))
+    return value
 
 
 def _hosts(values: list[str] | None, detected: list[str], verb: str) -> list[str]:
@@ -169,7 +180,8 @@ def uninstall_cmd(
 
 @agent_app.command("status")
 def status_cmd(
-    json_out: Annotated[Optional[str], typer.Option("--json", help="Write the report as JSON to this path, or - for stdout.")] = None,
+    ctx: typer.Context,
+    json_out: Annotated[Optional[str], typer.Option("--json", callback=_json_dest, help="Write the report as JSON to this path. Pass - to print the JSON on stdout, with everything else on stderr.")] = None,
 ):
     """Show what's installed here and for your user, and what's out of date.
 
@@ -184,7 +196,9 @@ def status_cmd(
     if json_out:
         text = json.dumps(report, indent=2) + "\n"
         if json_out == "-":
-            sys.stdout.write(text)
+            stdout = ctx.meta.get("resurrector_json_stdout", sys.stdout)
+            stdout.write(text)
+            stdout.flush()
         else:
             Path(json_out).write_text(text, encoding="utf-8")
         raise typer.Exit(1 if report["problems"] else 0)

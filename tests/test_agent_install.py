@@ -398,7 +398,10 @@ class TestSkills:
         plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
         assert any("didn't write" in r for r in plan.refusals)
         # The same files `npx skills add` copies: adopted without --force.
-        (dest / "SKILL.md").write_bytes((inst.skills_source() / "resurrector-triage" / "SKILL.md").read_bytes())
+        import shutil
+
+        shutil.rmtree(dest)
+        shutil.copytree(inst.skills_source() / "resurrector-triage", dest)
         install(env, ["claude"])
         assert inst.skill_state(dest).state == "managed"
 
