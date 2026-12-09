@@ -1,0 +1,71 @@
+{
+  "bags": [
+    {
+      "bag_path": "<BAGS>/a.mcap",
+      "health_score": 99,
+      "duration_sec": 1.995,
+      "message_count": 700,
+      "n_topics": 6,
+      "issues": []
+    },
+    {
+      "bag_path": "<BAGS>/b.mcap",
+      "health_score": 84,
+      "duration_sec": 1.995,
+      "message_count": 674,
+      "n_topics": 6,
+      "issues": [
+        {
+          "severity": "warning",
+          "code": "message_rate_stability",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/camera/rgb",
+          "message": "Message rate dropped to 1.6Hz (expected ~21.1Hz) for 633ms"
+        },
+        {
+          "severity": "error",
+          "code": "time_gaps",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/camera/rgb",
+          "message": "Gap of 633.3ms detected (~12 missing messages)"
+        },
+        {
+          "severity": "warning",
+          "code": "message_rate_stability",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/lidar/scan",
+          "message": "Message rate dropped to 2.2Hz (expected ~6.0Hz) for 900ms"
+        },
+        {
+          "severity": "warning",
+          "code": "time_gaps",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/lidar/scan",
+          "message": "Gap of 400.0ms detected (~1 missing messages)"
+        },
+        {
+          "severity": "warning",
+          "code": "time_gaps",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/lidar/scan",
+          "message": "Gap of 500.0ms detected (~2 missing messages)"
+        }
+      ]
+    }
+  ],
+  "fleet_issues": [
+    {
+      "severity": "warning",
+      "code": "coverage_overlap",
+      "bag": null,
+      "topic": null,
+      "message": "Overlap of 2.0s between a.mcap and b.mcap \u2014 bags share a wall-clock window"
+    }
+  ],
+  "anomaly_ranking": [],
+  "summary": {
+    "n_bags": 2,
+    "n_errors": 1,
+    "n_warnings": 5
+  }
+}

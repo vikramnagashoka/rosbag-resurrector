@@ -142,3 +142,140 @@ class TestRoundTrip:
         c2 = Contract.from_dict(c.to_dict())
         assert set(c.topics) == set(c2.topics)
         assert c.version == c2.version
+
+
+# ---------------------------------------------------------------------------
+# 0.10.0: dead topics fail, broken contracts are refused
+# ---------------------------------------------------------------------------
+
+def _imu_and_joints(path: Path, n_joint: int) -> Path:
+    """/imu/data at 100 Hz for 10 s; /joint_states declared with ``n_joint`` messages."""
+    from tests.fixtures.sync_fixtures import write_sync_fixture
+
+    t0 = 1_700_000_000_000_000_000
+    imu = [t0 + i * 10_000_000 for i in range(1000)]
+    return write_sync_fixture(path, imu, [t0 + 5_000_000_000 + i for i in range(n_joint)])
+
+
+def _gate(*args):
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    return CliRunner().invoke(app, ["contract", "check", *[str(a) for a in args],
+                                    "--fail-on-violation", "--json", "-"])
+
+
+class TestDeadTopics:
+    """Would catch: a camera that died after 0 or 1 frames passing a 25 Hz
+    minimum (frequency_hz is None under 2 messages and the rate check
+    was skipped), and a declared channel with no messages passing as present."""
+
+    def test_one_message_fails_a_rate_minimum(self, tmp_dir):
+        bag = _imu_and_joints(tmp_dir / "deadcam.mcap", 1)
+        c = Contract(topics={"/joint_states": TopicContract(min_rate_hz=25.0)})
+        res = check_contract(bag, c)
+        assert [(v.code, v.topic) for v in res.violations] == [("rate_low", "/joint_states")]
+        assert "1 message(s), no measurable rate" in res.violations[0].message
+        # Only a minimum needs a rate: a max-only rule passes one message.
+        assert check_contract(bag, Contract(topics={"/joint_states": TopicContract(max_rate_hz=50.0)})).passed
+
+    def test_zero_messages_fails_even_a_type_only_rule(self, tmp_dir):
+        bag = _imu_and_joints(tmp_dir / "empty_joint.mcap", 0)
+        for tc in (TopicContract(message_type="sensor_msgs/msg/JointState"), TopicContract(min_rate_hz=25.0)):
+            res = check_contract(bag, Contract(topics={"/joint_states": tc}))
+            assert [(v.code, v.topic) for v in res.violations] == [("no_messages", "/joint_states")]
+
+    def test_cli_gate_exits_1_on_a_dead_topic(self, tmp_dir):
+        bag = _imu_and_joints(tmp_dir / "deadcam.mcap", 1)
+        contract = tmp_dir / "c.json"
+        contract.write_text('{"topics": {"/joint_states": {"rate_hz": {"min": 25.0}}}}')
+        r = _gate(bag, "-c", contract)
+        assert r.exit_code == 1
+        import json as _json
+        out = _json.loads(r.stdout)
+        assert out["passed"] is False and out["violations"][0]["code"] == "rate_low"
+
+    def test_init_skips_channels_with_no_messages(self, tmp_dir):
+        # Would catch: init requiring a channel that never published, so the
+        # next good run that doesn't declare it fails missing_topic.
+        bag = _imu_and_joints(tmp_dir / "empty_joint.mcap", 0)
+        c = infer_contract([bag])
+        assert set(c.topics) == {"/imu/data"}
+        assert check_contract(bag, c).passed
+        other = _imu_and_joints(tmp_dir / "two.mcap", 2)
+        assert check_contract(other, c).passed
+
+
+class TestBadContracts:
+    """Would catch: a misspelled rule silently dropped (the gate then passes
+    every bag), and a wrong value type or malformed file crashing with a
+    traceback and exit 1, the same code as a real violation."""
+
+    GOOD = '{"topics": {"/imu/data": {"type": "sensor_msgs/msg/Imu", "rate_hz": {"min": 50.0, "max": null}}}}'
+
+    @pytest.mark.parametrize("text,expect", [
+        ('{"topics": {"/imu/data": {"min_rate_hz": 250}}}', "topic /imu/data: unknown key 'min_rate_hz'; allowed: type, rate_hz"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"minimum": 25}}}}', "topic /imu/data, rate_hz: unknown key 'minimum'; allowed: min, max"),
+        ('{"topcs": {"/imu/data": {}}}', "unknown key 'topcs'; allowed: version, topics, tf_frames"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"min": "25 Hz"}}}}', "topic /imu/data, rate_hz.min: '25 Hz' is not a number of Hz"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"min": true}}}}', "rate_hz.min: True is not a number of Hz"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"min": 30, "max": 20}}}}', "min 30.0 is above max 20.0"),
+        ('{"topics": {"/imu/data": {"type": 5}}}', "type must be a message type string"),
+        ('{"topics": ["/imu/data"]}', "topics: expected a mapping of topic names, got a list"),
+        ('{"version": 2, "topics": {"/imu/data": {}}}', "version 2 isn't one this resurrector reads"),
+        # The reason's wording differs by Python version; the place doesn't.
+        ('{"topics": {"/imu/data": {}},}', "at line 1 column 29"),
+        ('{"version": 1, "topics": {}, "tf_frames": []}', "requires no topics and no TF frames"),
+        ('', "not valid JSON"),
+    ])
+    def test_refused_with_one_line_naming_the_key(self, tmp_dir, text, expect):
+        from resurrector.core.exceptions import ContractError
+
+        p = tmp_dir / "c.json"
+        p.write_text(text)
+        with pytest.raises(ContractError) as exc:
+            load_contract(p)
+        assert expect in str(exc.value) and str(exc.value).startswith(str(p))
+        assert "\n" not in str(exc.value)
+
+    def test_cli_exit_2_one_line_on_stderr(self, tmp_dir):
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        p = tmp_dir / "c.json"
+        p.write_text('{"topics": {"/imu/data": {"min_rate_hz": 250}}}')
+        r = _gate(bag, "-c", p)
+        assert r.exit_code == 2 and r.stdout == ""
+        assert "unknown key 'min_rate_hz'" in r.stderr and "Traceback" not in r.stderr
+        missing = _gate(bag, "-c", tmp_dir / "nope.json")
+        assert missing.exit_code == 2 and "Contract not found" in missing.stderr and missing.stdout == ""
+
+    def test_bom_and_notes_are_fine(self, tmp_dir):
+        # PowerShell 5's Out-File writes a UTF-8 BOM; "_"-keys are notes.
+        p = tmp_dir / "c.json"
+        p.write_bytes(b"\xef\xbb\xbf" + b'{"_why": "camera must stay up", "topics": {"/imu/data": '
+                      b'{"_owner": "perception", "rate_hz": {"min": 50.0, "_note": "100 Hz nominal"}}}}')
+        c = load_contract(p)
+        assert c.topics["/imu/data"].min_rate_hz == 50.0
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        assert _gate(bag, "-c", p).exit_code == 0
+
+    def test_invalid_yaml_is_one_line(self, tmp_dir):
+        pytest.importorskip("yaml")
+        from resurrector.core.exceptions import ContractError
+
+        p = tmp_dir / "c.yaml"
+        p.write_text("topics:\n  /imu/data: {rate_hz: {min: 25\n")
+        with pytest.raises(ContractError, match="not valid YAML") as exc:
+            load_contract(p)
+        assert "\n" not in str(exc.value)
+
+    def test_run_qc_tool_names_the_bad_key(self, tmp_dir, monkeypatch):
+        from resurrector.agent import tools
+
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_dir / "home"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_dir))
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        p = tmp_dir / "c.json"
+        p.write_text('{"topics": {"/imu/data": {"rate_hz": {"minimum": 25}}}}')
+        err = tools.call("run_qc", {"path": str(bag), "contract": str(p)})["error"]
+        assert err["code"] == "invalid_arguments" and "unknown key 'minimum'" in err["message"]

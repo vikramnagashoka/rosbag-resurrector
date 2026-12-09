@@ -93,6 +93,7 @@ Streams the topic in chunks, so memory stays flat on any bag size. A gap
 is an interval longer than twice the topic's expected period; the five
 largest are listed. ``start``/``end`` are seconds from the bag's first
 message. ``fields`` defaults to every numeric field (up to 100).
+``rate_hz`` is null under 2 messages or for a 0 s window.
 
 | Argument | Type | Default |
 |---|---|---|
