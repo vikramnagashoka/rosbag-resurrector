@@ -446,7 +446,7 @@ def test_every_json_option_routes_stdout():
     walk(group, [])
     assert sorted(found) == sorted([
         "info", "health", "list", "quicklook", "export", "report", "dataset list",
-        "qc", "diff", "benchmark", "contract check",
+        "qc", "diff", "benchmark", "contract check", "agent status",
     ])
 
 

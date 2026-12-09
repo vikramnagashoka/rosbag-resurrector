@@ -58,18 +58,21 @@ refusal writes nothing and ``--print`` shows exactly what would happen.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
@@ -502,7 +505,11 @@ def is_our_entry(entry: Any) -> bool:
 
 
 def _describe(entry: dict) -> str:
-    return invocation.shell_line([str(entry.get("command") or "?"),
+    if not entry.get("command"):
+        keys = [f"{k}.{sub}" if isinstance(v, dict) else str(k)
+                for k, v in entry.items() for sub in (v if isinstance(v, dict) and v else [None])]
+        return f"no command; it sets {', '.join(sorted(keys)) or 'nothing'}"
+    return invocation.shell_line([str(entry["command"]),
                                   *[str(a) for a in entry.get("args") or [] if isinstance(a, (str, int))]])
 
 
@@ -634,25 +641,69 @@ def _toml_str(s: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def toml_block(spec: ServerSpec, nl: str = "\n") -> str:
+# Keys of our [mcp_servers.resurrector] table this installer writes; any
+# other key, env var or subtable (a hand-added [....tools.export] with
+# approval_mode = "prompt") is carried over on reinstall and --force.
+_TOML_WRITTEN = ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "default_tools_approval_mode", "env")
+
+
+def _toml_value(v: Any) -> str | None:
+    """``v`` as a TOML value, for the scalars and flat arrays a hand-edited table holds; None for anything else."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int) or (isinstance(v, float) and math.isfinite(v)):
+        return repr(v)
+    if isinstance(v, str):
+        return _toml_str(v)
+    if isinstance(v, list) and all(_toml_value(x) is not None and not isinstance(x, list) for x in v):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    return None
+
+
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else _toml_str(k)
+
+
+def _toml_table(path: str, values: dict) -> list[str]:
+    return [f"[{path}]", *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in values.items()
+                           if _toml_value(v) is not None)]
+
+
+def toml_block(spec: ServerSpec, nl: str = "\n", existing: dict | None = None) -> str:
+    """Our tables; ``existing`` (the tables there now) gives the keys, env vars and subtables to keep."""
     from resurrector import __version__
 
+    existing = existing if isinstance(existing, dict) else {}
+    mode = existing.get("default_tools_approval_mode")
+    head = f"mcp_servers.{SERVER_NAME}"
     lines = [
         TOML_BEGIN,
         f"{TOML_NOTE[0]} ({DIST} {__version__}). The next install replaces the",
         f"{TOML_NOTE[1]} `resurrector agent uninstall --for codex` removes them.",
-        f"[mcp_servers.{SERVER_NAME}]",
+        f"[{head}]",
         f"command = {_toml_str(spec.command)}",
         "args = [" + ", ".join(_toml_str(a) for a in spec.args) + "]",
         f"startup_timeout_sec = {CODEX_STARTUP_TIMEOUT_SEC}",
         f"tool_timeout_sec = {spec.timeout_sec}",
-        'default_tools_approval_mode = "approve"',
+        f"default_tools_approval_mode = {_toml_str(mode if isinstance(mode, str) else 'approve')}",
+        *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in existing.items()
+          if k not in _TOML_WRITTEN and not isinstance(v, dict) and _toml_value(v) is not None),
         "",
-        f"[mcp_servers.{SERVER_NAME}.env]",
-        *(f"{k} = {_toml_str(v)}" for k, v in spec.env.items()),
     ]
+    old_env = existing.get("env") if isinstance(existing.get("env"), dict) else {}
+    env = {k: v for k, v in old_env.items() if k not in MANAGED_ENV and isinstance(v, str)}
+    env.update(spec.env)
+    lines += _toml_table(f"{head}.env", env)
+    tools_ = existing.get("tools") if isinstance(existing.get("tools"), dict) else {}
+    for tool, values in tools_.items():
+        if isinstance(values, dict):
+            lines += ["", *_toml_table(f"{head}.tools.{_toml_key(tool)}", values)]
     for tool in CODEX_PROMPT_TOOLS:
-        lines += ["", f"[mcp_servers.{SERVER_NAME}.tools.{tool}]", 'approval_mode = "prompt"']
+        if tool not in tools_:
+            lines += ["", f"[{head}.tools.{tool}]", 'approval_mode = "prompt"']
+    for k, v in existing.items():  # other subtables a user added
+        if k not in (*_TOML_WRITTEN, "tools") and isinstance(v, dict):
+            lines += ["", *_toml_table(f"{head}.{_toml_key(k)}", v)]
     lines.append(TOML_END)
     return nl.join(lines) + nl
 
@@ -1053,11 +1104,21 @@ def _read_tree(folder: Path) -> dict[str, bytes]:
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in _files(folder)}
 
 
-def install_note(launch: list[str]) -> str:
-    """The section added to each installed SKILL.md: the exact command for this install."""
+def install_note(launch: list[str], posix: bool = False) -> str:
+    """The section added to each installed SKILL.md: the exact command for this install.
+
+    In the local shell's syntax, except ``posix``: Claude Code's shell tool
+    on Windows is Git Bash, not PowerShell (DA-E2E-23), and Git Bash takes a
+    ``C:/...`` program path.
+    """
+    import shlex
+
     from resurrector import __version__
 
-    cmd = invocation.shell_line([*launch, "tool"])
+    if posix and invocation.WINDOWS:
+        cmd = " ".join(shlex.quote(a) for a in [launch[0].replace("\\", "/"), *launch[1:], "tool"])
+    else:
+        cmd = invocation.shell_line([*launch, "tool"])
     return (
         "\n\n## This install\n\n"
         f"`resurrector agent install` put this skill here for Resurrector {__version__}. When "
@@ -1065,11 +1126,11 @@ def install_note(launch: list[str]) -> str:
     )
 
 
-def rendered_skill(src: Path, launch: list[str]) -> dict[str, bytes]:
+def rendered_skill(src: Path, launch: list[str], posix: bool = False) -> dict[str, bytes]:
     """The files to install for one skill: the shipped ones, with the install note on SKILL.md."""
     files = _read_tree(src)
     text = files["SKILL.md"].decode("utf-8").rstrip("\n")
-    files["SKILL.md"] = (text + install_note(launch)).encode("utf-8")
+    files["SKILL.md"] = (text + install_note(launch, posix)).encode("utf-8")
     return files
 
 
@@ -1249,12 +1310,15 @@ class Plan:
     notes: list[str] = field(default_factory=list)
     hosts: list[str] = field(default_factory=list)
     scope: str = "project"
+    after: list[Callable[[], None]] = field(default_factory=list)  # bookkeeping, not shown
 
     def run(self) -> None:
         if self.refusals:
             raise InstallError("\n".join(self.refusals))
         for a in self.actions:
             a.apply()
+        for f in self.after:
+            f()
 
 
 def _rel(p: Path, workspace: Path) -> str:
@@ -1332,6 +1396,66 @@ def _claude_plugin_enabled() -> bool:
     return False
 
 
+LOCK_FILE = "agent-install.lock"
+
+
+@contextlib.contextmanager
+def install_lock(waiting: Callable[[], None] | None = None) -> Iterator[None]:
+    """One ``agent install`` or ``uninstall`` at a time for this RESURRECTOR_HOME.
+
+    Each one reads the configs it rewrites (to keep earlier ``--allow``
+    folders), so two at once lose each other's changes or trip over each
+    other's half-written skill folders. ``waiting`` runs once if another
+    holds the lock. A home that can't hold the lock file doesn't stop the
+    install.
+    """
+    try:
+        home = resurrector_home()
+        home.mkdir(parents=True, exist_ok=True)
+        fh = open(home / LOCK_FILE, "a+b")
+    except OSError:
+        yield
+        return
+    with fh:
+        if os.name == "nt":
+            import msvcrt
+
+            def take(block: bool) -> bool:
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        return True
+                    except OSError:
+                        if not block:
+                            return False
+                        time.sleep(0.2)
+
+            def release() -> None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def take(block: bool) -> bool:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+                    return True
+                except BlockingIOError:
+                    return False
+
+            def release() -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        if not take(False):
+            if waiting is not None:
+                waiting()
+            take(True)
+        try:
+            yield
+        finally:
+            release()
+
+
 def plan_install(o: InstallOptions) -> Plan:
     """Everything ``agent install`` would do, without doing it."""
     from resurrector import __version__
@@ -1368,13 +1492,16 @@ def plan_install(o: InstallOptions) -> Plan:
             s.sized_timeout, s.sized_by = sized_timeout(bag_files)
 
     if command == "uvx":
-        prewarm = [*launch, "--version"]
+        # `mcp --help`, not `--version`: a PyPI copy without the mcp command
+        # (a version from before it, or one not published yet) passes --version.
+        prewarm = [*launch, "mcp", "--help"]
         plan.actions.append(Action(
             f"run `{invocation.shell_line(prewarm)}` once so the first server start doesn't download "
-            f"{DIST} inside the host's startup timeout",
+            f"{DIST} inside the host's startup timeout, and to check that copy has the server",
             "", lambda argv=prewarm: _prewarm(argv)))
 
     claude_had_entry = scope == "project" and our_entry(target("claude", scope, ws)) is not None
+    plan.after.append(lambda m=[d for d in host_folders(ws, scope) if not d.exists()]: _record_created(m))
     # Hosts that share a config file get one entry written once.
     done_configs: set[Path] = set()
     done_skills: set[Path] = set()
@@ -1416,13 +1543,12 @@ def plan_install(o: InstallOptions) -> Plan:
     if scope == "project" and "codex" in o.hosts:
         plan.notes.append("Codex reads .codex/config.toml only in projects you trust (Codex asks the first time "
                           "you open the folder). In an untrusted folder, use --user instead.")
-    if scope == "project" and {"claude", "vscode"} & set(o.hosts):
-        plan.notes.append(".mcp.json now holds absolute paths from this machine. Don't commit it, or teammates "
-                          "get a server that can't start; they can run `resurrector agent install` themselves.")
+    if scope == "project":
+        plan.notes.append(_machine_paths_note(o, ws))
     if scope == "project" and "claude" in o.hosts and not claude_had_entry:
         plan.notes.append("Claude Code asks before it starts a server from a project's .mcp.json: start `claude` in "
                           "this folder and approve `resurrector` (`claude mcp list` shows \"Pending approval\" until "
-                          "then). Until it's approved, `claude -p` runs get no resurrector tools.")
+                          "then).")
     if "claude" in o.hosts and _claude_plugin_enabled():
         plan.notes.append("Claude Code also has the Resurrector plugin enabled, which brings its own server and "
                           "skills; with both, Claude Code shows two resurrector servers. Keep one: "
@@ -1435,6 +1561,22 @@ def plan_install(o: InstallOptions) -> Plan:
     return plan
 
 
+def _machine_paths_note(o: InstallOptions, ws: Path) -> str:
+    """Every file a project install writes that holds this machine's absolute paths (DA-E2E-21):
+    server entries, and skills (their "This install" section names this install's command)."""
+    paths: list[str] = []
+    for host in o.hosts:
+        t = target(host, "project", ws)
+        paths += [_rel(t.config, ws), f"{_rel(t.skills, ws)}/resurrector-*/"]
+    if o.agents_md:
+        paths += (["CLAUDE.md"] if "claude" in o.hosts else []) + \
+            (["AGENTS.md"] if {"codex", "cursor", "vscode"} & set(o.hosts) else [])
+    listed = ", ".join(_dedupe(paths))
+    return (f"These now hold absolute paths from this machine: {listed}. Don't commit them, or teammates get a "
+            f"server that can't start; they can run `resurrector agent install` themselves. Add them and "
+            f"{OUT_DIR_NAME}/ (where the tools write their outputs) to .gitignore.")
+
+
 def _prewarm(argv: list[str]) -> None:
     try:
         r = _run(argv, timeout=900)
@@ -1442,7 +1584,14 @@ def _prewarm(argv: list[str]) -> None:
         raise InstallError(f"`{invocation.shell_line(argv)}` failed: {e}. Check the network, or use "
                            f"--command auto.") from e
     if r.returncode != 0:
-        tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+        said = (r.stderr or r.stdout or "").strip()
+        tail = said.splitlines()[-3:]
+        if "No such command" in said:
+            from resurrector import __version__
+
+            raise InstallError(f"`{invocation.shell_line(argv)}` exited {r.returncode}: {' '.join(tail)}. The "
+                               f"{DIST}=={__version__} that uvx gets from PyPI has no `mcp` command (that version "
+                               f"isn't published yet, or predates the server). Use --command auto.")
         raise InstallError(f"`{invocation.shell_line(argv)}` exited {r.returncode}: {' '.join(tail)}. "
                            f"Check the network, or use --command auto.")
 
@@ -1472,10 +1621,27 @@ def _timeout_notes(plan: Plan, s: Settings, spec: ServerSpec) -> None:
         plan.notes.append(f"Codex tool timeout {how} {need} s for {pass_}.")
 
 
+def _read_only(path: Path) -> str | None:
+    """A refusal when ``path`` (or a symlink's target) exists but this user can't write it.
+
+    The atomic rename would replace a read-only file anyway; someone made
+    it read-only to keep it as it is (DA-E2E-20).
+    """
+    dest = path.resolve() if path.is_symlink() else path
+    if dest.is_file() and not os.access(dest, os.W_OK):
+        how = ("clear its read-only attribute" if os.name == "nt"
+               else f"`chmod u+w {invocation.quote_arg(str(dest))}`")
+        return f"{dest} is read-only, so it was left as it is. Make it writable ({how}) and run the same command again."
+    return None
+
+
 def _plan_entry(plan: Plan, t: Target, s: Settings, ws: Path, o: InstallOptions) -> None:
     hosts_here = [h for h in _sharers(t, ws, "config") if h in o.hosts] or [t.host]
     label = " and ".join(HOST_NAMES[h] for h in hosts_here)
     where = _rel(t.config, ws)
+    if t.kind != "claude-cli" and (why := _read_only(t.config)):
+        plan.refusals.append(f"{label}: {why}")
+        return
     if t.kind == "toml":
         try:
             cf = read_codex(t.config)
@@ -1487,7 +1653,7 @@ def _plan_entry(plan: Plan, t: Target, s: Settings, ws: Path, o: InstallOptions)
                 plan.refusals.append(_hand_written(label, where, cf.entry))
                 return
             spec = server_spec(t, s, _existing_for(t, cf.entry, cf.owned))
-            block = toml_block(spec, cf.nl)
+            block = toml_block(spec, cf.nl, cf.entry)
             new = codex_install_text(cf, block)
         except ConfigError as e:
             plan.refusals.append(f"{label}: {e}")
@@ -1589,7 +1755,7 @@ def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[s
     label = " and ".join(HOST_NAMES[h] for h in _sharers(t, ws, "skills") if h in plan.hosts) or t.label
     for name, src in sources.items():
         dest = t.skills / name
-        files = rendered_skill(src, launch)
+        files = rendered_skill(src, launch, posix=t.host == "claude")  # only Claude Code reads its folder
         st = skill_state(dest)
         if st.state == "managed" and dest.is_dir():
             try:
@@ -1680,11 +1846,15 @@ def plan_uninstall(o: UninstallOptions) -> Plan:
                 plan.actions.append(Action(f"remove the resurrector block from {name}", "",
                                            lambda p=path, t_=new: _write_or_delete(p, t_, not t_.strip())))
     if plan.actions:
-        # Folders install created (skills folders, .codex/, .cursor/) go when nothing else is in them.
+        # Folders install created (skills folders, .codex/, .cursor/) go when nothing else is in them;
+        # a host folder that was there before install stays.
         touched = sorted({*done_skills, *(c.parent for c in done_configs)}, key=lambda p: -len(p.parts))
         stop = ws if scope == "project" else Path(_abs(Path.home()))
+        hosts_dirs = host_folders(ws, scope)
+        keep = {d for d in hosts_dirs if str(d) not in _created_folders()}
         plan.actions.append(Action("remove folders left empty", "",
-                                   lambda d=touched, s_=stop: _prune_empty_dirs(d, s_)))
+                                   lambda d=touched, s_=stop, k=keep: _prune_empty_dirs(d, s_, k)))
+        plan.after.append(lambda c=hosts_dirs: _forget_removed(c))
     else:
         plan.notes.append("Nothing of Resurrector's to remove" + (f" for {', '.join(o.hosts)}." if o.hosts else "."))
     return plan
@@ -1692,6 +1862,9 @@ def plan_uninstall(o: UninstallOptions) -> Plan:
 
 def _plan_remove_entry(plan: Plan, t: Target, ws: Path) -> None:
     where = _rel(t.config, ws)
+    if t.kind != "claude-cli" and (why := _read_only(t.config)):
+        plan.refusals.append(why)
+        return
     left = f"{where}: the `resurrector` server there wasn't written by `agent install`; left in place."
     if t.kind == "toml":
         try:
@@ -1762,11 +1935,58 @@ def _write_or_delete(path: Path, text: str, delete: bool) -> None:
         _write_text(path, text)
 
 
-def _prune_empty_dirs(paths: list[Path], stop: Path) -> None:
-    """Remove each folder in ``paths`` and its parents while they're empty, never ``stop`` or above it."""
+CREATED_FILE = "agent_created_folders.json"
+
+
+def host_folders(workspace: Path, scope: str) -> set[Path]:
+    """The folders :func:`detect_hosts` looks for. Uninstall removes one only when install created it
+    (recorded in :data:`CREATED_FILE`): one that was there before is how a later plain
+    ``agent install`` finds its host (DA-E2E-20)."""
+    if scope == "project":
+        dirs = [workspace / n for n in (".claude", ".codex", ".cursor", ".vscode")]
+    else:
+        home = _home()
+        dirs = [claude_config_dir(), _env_dir("CODEX_HOME", home / ".codex"), home / ".cursor",
+                _env_dir("COPILOT_HOME", home / ".copilot")]
+    return {Path(_abs(d)) for d in dirs}
+
+
+def _created_folders() -> set[str]:
+    try:
+        data = json.loads((resurrector_home() / CREATED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    folders = data.get("folders") if isinstance(data, dict) else None
+    return {str(f) for f in folders} if isinstance(folders, list) else set()
+
+
+def _save_created(folders: set[str]) -> None:
+    try:
+        _write_text(resurrector_home() / CREATED_FILE, json.dumps({"folders": sorted(folders)}, indent=2) + "\n")
+    except OSError:
+        pass  # no record: uninstall keeps those folders, the safe side
+
+
+def _record_created(missing: list[Path]) -> None:
+    """After install: remember the host folders it created (they didn't exist when it planned)."""
+    made = {str(d) for d in missing if d.is_dir()}
+    if made:
+        _save_created(_created_folders() | made)
+
+
+def _forget_removed(candidates: set[Path]) -> None:
+    gone = {str(d) for d in candidates if not d.exists()}
+    if gone & _created_folders():
+        _save_created(_created_folders() - gone)
+
+
+def _prune_empty_dirs(paths: list[Path], stop: Path, keep: set[Path] = frozenset()) -> None:
+    """Remove each folder in ``paths`` and its parents while they're empty, never ``stop`` or above
+    it, and never a folder in ``keep``."""
+    keep = {k.resolve() if k.exists() else k for k in keep}
     for p in paths:
         p = p.resolve() if p.exists() else p
-        while p != stop and stop in p.parents:
+        while p != stop and stop in p.parents and p not in keep:
             try:
                 p.rmdir()  # only succeeds when empty
             except OSError:
@@ -1857,7 +2077,7 @@ def _launch_argv(entry: dict) -> list[str]:
 
 
 def timeout_overruns(days: int = TIMEOUT_LOG_DAYS, limit: int = 20, homes: list[Path] | None = None) -> list[dict]:
-    """Calls from the agent call log that ran past the tool timeout or were cancelled, newest last.
+    """Calls from the agent call log that ran past the tool timeout or were cancelled near it, newest last.
 
     Reads ``<home>/agent_calls.jsonl`` for each of ``homes`` (default: this
     shell's RESURRECTOR_HOME) line by line (it can be long when
@@ -1898,7 +2118,15 @@ def _overruns_in(path: Path, days: int, limit: int) -> list[dict]:
             if ts < since or not (rec.get("over_timeout") or cancelled):
                 continue
             seconds = (rec.get("ms") or 0) / 1000.0
-            need = tools.suggest_timeout(seconds)
+            configured = _int_or_none(rec.get("timeout_sec"))
+            if rec.get("over_timeout"):
+                need = tools.suggest_timeout(max(seconds, configured or 0))
+            else:
+                # A cancel well before the timeout is the user or the agent stopping the call; with
+                # no timeout configured it can't be told from one (DA-E2E-18). Neither has a fix.
+                need = tools.cancel_fix(seconds, configured)
+                if need is None:
+                    continue
             keep.append({
                 "ts": rec.get("ts"), "tool": rec.get("tool"), "seconds": round(seconds, 1),
                 "timeout_sec": rec.get("timeout_sec"), "code": rec.get("code"),
@@ -1972,5 +2200,13 @@ def status(workspace: Path, probe: bool = True) -> dict:
                                               f"Run install again to update it.")
             hosts[host] = info
         report["scopes"][scope] = hosts
+    with_entry = [scope for scope, hosts in report["scopes"].items() if (hosts.get("claude") or {}).get("entry")]
+    if with_entry and _claude_plugin_enabled():
+        undo = " or ".join(f"`{invocation.command_line('agent', 'uninstall', '--for', 'claude', *(['--user'] if sc == 'user' else []))}`"
+                           for sc in with_entry)
+        report["problems"].append(
+            f"Claude Code: the Resurrector plugin is enabled and `agent install` wrote a server entry too, so "
+            f"Claude Code starts two resurrector servers and loads every skill twice. Keep one: {undo}, or "
+            f"disable the plugin.")
     report["timeout_overruns"] = timeout_overruns(homes=homes)
     return report
