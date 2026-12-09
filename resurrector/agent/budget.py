@@ -16,6 +16,7 @@ file under the output folder; the result carries the path.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -102,14 +103,31 @@ def _candidates(result: dict[str, Any]) -> list[tuple[str, Any]]:
     return out
 
 
+_TRIM_HINT = ("Output was trimmed to fit the agent budget. Narrow the time window or the "
+              "field list, or use export to get everything in a file.")
+
+
 def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
-    """Make ``result`` fit the byte budget; record any trim in ``result["budget"]``."""
+    """Make ``result`` fit the byte budget; record any trim in ``result["budget"]``.
+
+    The record counts toward the budget. A result finalized before (the MCP
+    server adds fields to a finished result) keeps its earlier trims, each
+    with the list's original ``total``.
+    """
     budget = budget or max_bytes()
     result = clip_strings(result)
-    if _size(result) <= budget:
-        return result
+    prior = result.pop("budget", None)
     trimmed: dict[str, dict[str, int]] = {}
-    while _size(result) > budget:
+    if isinstance(prior, dict) and isinstance(prior.get("trimmed"), dict):
+        trimmed.update(prior["trimmed"])
+
+    def with_record(force: bool = False) -> dict[str, Any]:
+        if not (trimmed or prior is not None or force):
+            return result
+        return {**result, "truncated": True,
+                "budget": {"max_bytes": budget, "trimmed": trimmed, "hint": _TRIM_HINT}}
+
+    while _size(with_record()) > budget:
         cands = _candidates(result)
         if not cands:
             break
@@ -127,11 +145,70 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
             result[key] = value[:keep]
         else:
             result[key] = {c: col[:keep] for c, col in value.items()}
-    result["truncated"] = True
-    result["budget"] = {
-        "max_bytes": budget,
-        "trimmed": trimmed,
-        "hint": "Output was trimmed to fit the agent budget. Narrow the time window or the "
-                "field list, or use export to get everything in a file.",
-    }
+    return with_record(force=_size(result) > budget)
+
+
+def finalize_error(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
+    """Make an ``{"error": {...}}`` result fit the byte budget; record any trim in ``error["budget"]``.
+
+    Strings are cut as in :func:`finalize`, except inside ``follow_up``:
+    those are calls to copy, and a cut topic name names no topic. While the
+    result (record included) is over the budget, in order: the error's own
+    lists are halved, longest first (``choices`` stays whole); topic lists of
+    health-check follow-ups are halved (fewer topics is still a valid call);
+    ``follow_up`` is dropped (export and sync follow-ups repeat the agent's
+    own arguments, which can't be cut without changing the call; the hint
+    still says what to call); long strings are cut to 1,000 characters.
+    """
+    budget = budget or max_bytes()
+    err = result.get("error")
+    if not isinstance(err, dict):
+        return result
+    follow = copy.deepcopy(err.get("follow_up"))
+    result = clip_strings({**result, "error": {k: v for k, v in err.items() if k != "follow_up"}})
+    err = result["error"]
+    if follow is not None:
+        err["follow_up"] = follow
+    prior = err.pop("budget", None)
+    trimmed: dict[str, dict[str, int]] = {}
+    if isinstance(prior, dict) and isinstance(prior.get("trimmed"), dict):
+        trimmed.update(prior["trimmed"])
+
+    def size() -> int:
+        if not (trimmed or prior is not None):
+            return _size(result)
+        return _size({**result, "error": {**err, "truncated": True, "budget": {
+            "max_bytes": budget, "trimmed": trimmed, "hint": _ERROR_TRIM_HINT}}})
+
+    def halve(container: dict, key: str, label: str) -> None:
+        items = container[key]
+        info = trimmed.setdefault(label, {"total": len(items)})
+        info["kept"] = len(items) // 2
+        container[key] = items[: len(items) // 2]
+
+    while size() > budget:
+        lists = [k for k, v in err.items() if isinstance(v, list) and len(v) > 1 and k != "choices"]
+        if not lists:
+            break
+        key = max(lists, key=lambda k: len(err[k]))
+        halve(err, key, key)
+    for choice, call in list((err.get("follow_up") or {}).items()):
+        args = call.get("args") if isinstance(call, dict) and call.get("tool") == "health_check" else None
+        while (isinstance(args, dict) and isinstance(args.get("topics"), list) and len(args["topics"]) > 1
+               and size() > budget):
+            halve(args, "topics", f"follow_up.{choice}.args.topics")
+    if size() > budget and "follow_up" in err:
+        del err["follow_up"]
+        trimmed["follow_up"] = {"total": 1, "kept": 0}
+    if size() > budget:
+        for k, v in list(err.items()):
+            if isinstance(v, str) and len(v) > 1000:
+                err[k] = v[:997] + "..."
+                trimmed[k] = {"total": len(v), "kept": 1000}
+    if trimmed or prior is not None or _size(result) > budget:
+        err["truncated"] = True
+        err["budget"] = {"max_bytes": budget, "trimmed": trimmed, "hint": _ERROR_TRIM_HINT}
     return result
+
+
+_ERROR_TRIM_HINT = "This error was trimmed to fit the agent budget; the hint still says what to do."

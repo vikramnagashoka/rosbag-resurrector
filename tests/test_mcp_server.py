@@ -15,6 +15,8 @@ import base64
 import io
 import json
 import logging
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -42,7 +44,7 @@ def _isolated(monkeypatch, tmp_path):
     """Own RESURRECTOR_HOME, no inherited agent env, no decoders leaking between tests."""
     monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
     for var in ("RESURRECTOR_ALLOWED_ROOTS", "RESURRECTOR_TOOL_TIMEOUT", "RESURRECTOR_AGENT_LOG",
-                "RESURRECTOR_AGENT_MAX_BYTES", "RESURRECTOR_OUT", custom_decoders.ENV_VAR):
+                "RESURRECTOR_AGENT_MAX_BYTES", "RESURRECTOR_OUT", server_mod.ELICIT_ENV, custom_decoders.ENV_VAR):
         monkeypatch.delenv(var, raising=False)
     custom_decoders._reset_for_tests()
     yield
@@ -83,8 +85,9 @@ def three_topic_bag(tmp_path) -> Path:
     return _write_bag(tmp_path / "u3.mcap", ["/gizmo", "/widget", "/widget2"])
 
 
-def _write_bag(path: Path, topics: list[str]) -> Path:
-    """100 messages per topic at 50 Hz; /gizmo is IDL-only (undecodable), the rest are Widgets."""
+def _write_bag(path: Path, topics: list[str], undecodable: tuple[str, ...] | set[str] = ("/gizmo",),
+               n: int = 100) -> Path:
+    """``n`` messages per topic at 50 Hz; topics in ``undecodable`` are IDL-only Gizmos, the rest Widgets."""
     from types import SimpleNamespace as NS
 
     from mcap.writer import Writer
@@ -99,14 +102,14 @@ def _write_bag(path: Path, topics: list[str]) -> Path:
         w.start(profile="ros2", library="resurrector-tests")
         gs = w.register_schema(GIZMO_TYPE, "ros2idl", ub.GIZMO_IDL)
         ws = w.register_schema(ub.WIDGET_TYPE, "ros2msg", (ub.WIDGET_MSG + ub._HEADER_BLOCKS).encode())
-        chans = {t: (w.register_channel(t, "cdr", gs), enc_g) if t == "/gizmo"
+        chans = {t: (w.register_channel(t, "cdr", gs), enc_g) if t in undecodable
                  else (w.register_channel(t, "cdr", ws), enc_w) for t in topics}
-        for i in range(100):
+        for i in range(n):
             t = ub.T0 + i * 20_000_000
             stamp = NS(sec=t // 10**9, nanosec=t % 10**9)
             for name, (ch, enc) in chans.items():
                 h = NS(stamp=stamp, frame_id="f")
-                msg = NS(header=h, x=i * 0.25, n=i) if name == "/gizmo" else NS(header=h, y=float(i))
+                msg = NS(header=h, x=i * 0.25, n=i) if name in undecodable else NS(header=h, y=float(i))
                 w.add_message(ch, log_time=t, publish_time=t, data=enc(msg), sequence=i)
         w.finish()
     return path
@@ -250,6 +253,92 @@ class TestCalls:
         assert not [b for b in r.content if isinstance(b, ImageContent)]
         assert "Open the file at path" in data["image_note"] and Path(data["path"]).is_file()
 
+    async def test_same_named_bags_in_two_folders_get_two_frames(self, tmp_path):
+        """Would catch (DA-PR3-05): run.mcap in good/ and bad/ writing the same JPEG name, so one
+        run's frame overwrites the other's and a concurrent call attaches the wrong one."""
+        bags = []
+        for folder, seconds in (("good", 3.0), ("bad", 4.0)):
+            bags.append(tmp_path / folder / "run.mcap")
+            bags[-1].parent.mkdir()
+            generate_bag(bags[-1], BagConfig(duration_sec=seconds))
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            results = [await c.call_tool("get_frame", {"bag": str(b), "topic": "/camera/rgb", "time_sec": 1.0})
+                       for b in bags]
+        paths = [Path(_ok(r)["path"]) for r in results]
+        assert paths[0] != paths[1] and all(p.is_file() for p in paths)
+        for r, p in zip(results, paths):
+            image = next(b for b in r.content if isinstance(b, ImageContent))
+            assert base64.b64decode(image.data) == p.read_bytes()
+
+    def test_long_bag_and_topic_names_still_make_a_frame_file(self, demo_bag, tmp_path):
+        """The frame's file name carries the bag name, a hash and the topic. Would catch: a
+        230-character bag name failing with 'File name too long' (255-byte limit)."""
+        import shutil
+
+        long_bag = tmp_path / ("run_" + "r" * 226 + ".mcap")
+        shutil.copy(demo_bag, long_bag)
+        r = tools.call("get_frame", {"bag": str(long_bag), "topic": "/camera/rgb", "time_sec": 1.0},
+                       tools.make_context(tmp_path / "out"))
+        assert "error" not in r, r
+        assert Path(r["path"]).is_file() and len(Path(r["path"]).name) < 160
+
+    def test_attached_bytes_are_the_ones_the_call_wrote(self, tmp_path):
+        """Would catch: the attachment read back from the file after the call, when another
+        call may have replaced it."""
+        f = tmp_path / "frame.jpg"
+        f.write_bytes(b"someone else's frame")
+        result = {"path": str(f)}
+        image = server_mod._frame_image(result, b"this call's frame")
+        assert base64.b64decode(image.data) == b"this call's frame" and "image_note" not in result
+
+    async def test_unknown_argument_is_refused_like_the_cli(self, demo_bag, tmp_path):
+        """Would catch (DA-PR3-02): start_sec/end_sec dropped by the SDK's argument model, so
+        topic_stats ran over the whole bag and reported success. `resurrector tool` refuses the
+        same call; an agent must get the same answer on both paths (R8)."""
+        args = {"bag": str(demo_bag), "topic": "/imu/data", "start_sec": 1.0, "end_sec": 2.0}
+        cli = tools.call("topic_stats", args, tools.make_context(tmp_path / "out"))["error"]
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            e = _err(await c.call_tool("topic_stats", args), "invalid_arguments")
+            assert e["message"] == cli["message"] and "start, end" in e["hint"]
+            # A client can't hand the server its own answer to the question either.
+            _err(await c.call_tool("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data",
+                                                   "decoder_choice": {"choice": "health_only"}}),
+                 "invalid_arguments")
+            listed = (await c.list_tools()).tools
+        assert all(t.input_schema.get("additionalProperties") is False for t in listed)
+
+    @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions, not root")
+    async def test_unwritable_output_folder_names_out_and_is_not_a_bug(self, demo_bag, tmp_path):
+        """Would catch (DA-PR3-08): internal_error 'This is a bug in Resurrector' for a read-only
+        --out folder, so the agent tells the user Resurrector is broken."""
+        out = tmp_path / "out"
+        out.mkdir()
+        server = build_server(str(out))
+        out.chmod(0o555)
+        try:
+            async with Client(server) as c:
+                for name in ("get_frame", "export", "sync_topics"):
+                    e = _err(await c.call_tool(name, _calls(demo_bag, demo_bag.parent)[name]), "tool_failed")
+                    assert f"Can't write to the output folder {out.resolve()}" in e["message"], e
+                    assert "--out" in e["hint"] and "restart" in e["hint"]
+            e = tools.call("export", _calls(demo_bag, demo_bag.parent)["export"], tools.make_context(out))["error"]
+            assert e["code"] == "tool_failed" and "Pass --out" in e["hint"]
+        finally:
+            out.chmod(0o755)
+
+    def test_cut_off_bag_says_so_and_is_not_a_bug(self, demo_bag, tmp_path):
+        """A recording stopped mid-write, or still being written. Would catch (DA-PR3-08):
+        internal_error RecordLengthLimitExceeded with 'This is a bug in Resurrector'."""
+        data = demo_bag.read_bytes()
+        ctx = tools.make_context(tmp_path / "out")
+        for frac in (0.5, 0.99):
+            cut = tmp_path / f"cut{int(frac * 100)}.mcap"
+            cut.write_bytes(data[: int(len(data) * frac)])
+            for name, args in (("bag_summary", {"bag": str(cut)}), ("topic_stats", {"bag": str(cut), "topic": "/imu/data"})):
+                e = tools.call(name, args, ctx)["error"]
+                assert e["code"] == "tool_failed" and "cut off or damaged" in e["message"], (frac, name, e)
+                assert "mcap recover" in e["hint"]
+
     async def test_frame_error_has_no_image(self, demo_bag, tmp_path):
         async with Client(build_server(str(tmp_path / "out"))) as c:
             r = await c.call_tool("get_frame", {"bag": str(demo_bag), "topic": "/imu/data", "time_sec": 1.0})
@@ -338,11 +427,40 @@ class TestElicitation:
             e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}), code)
         assert text in e["message"] and e["user_choice"] == "load_definitions"
 
-    async def test_answer_outside_the_schema_is_a_json_error(self, mode, und_bag, tmp_path):
-        ask = Asker(content={"choice": "maybe"})
+    async def test_answer_outside_the_schema_falls_back_to_the_error_with_follow_up(self, mode, und_bag, tmp_path):
+        """A host that sends the label 'Health only' instead of the enum value. Would catch
+        (DA-PR3-13): tool_failed with the SDK's 'Resolver ... does not match the requested
+        schema' text and no follow_up, so the agent can't go on."""
+        ask = Asker(content={"choice": "Health only"})
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
-            e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}), "tool_failed")
-            assert "elicitation" in e["message"]
+            e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
+                     "undecodable_topics")
+            assert "couldn't be read" in e["message"] and "form" in e["question_failed"]
+            assert e["follow_up"]["health_only"]["tool"] == "health_check" and "user_choice" not in e
+            assert "check_decoders" not in json.dumps(e) and "Error executing tool" not in json.dumps(e)
+            _ok(await c.call_tool("bag_summary", {"bag": str(und_bag)}))
+
+    async def test_host_error_answer_falls_back_to_the_error_with_follow_up(self, mode, und_bag, tmp_path):
+        """A host that declares elicitation but answers elicitation/create with a JSON-RPC error.
+        Would catch (DA-PR3-03): a protocol error for the whole tools/call instead of the
+        undecodable_topics JSON. From 2026-07-28 an answer can't be an error (InputResponse has
+        no error arm): the SDK client raises on its side and never retries, so only the
+        server's next call is checked there."""
+        from mcp.shared.exceptions import MCPError
+        from mcp_types import ErrorData
+
+        async def broken(ctx, params):
+            return ErrorData(code=-32601, message="elicitation not implemented\nin this host build")
+
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=broken) as c:
+            if mode == "legacy":
+                e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
+                         "undecodable_topics")
+                assert "not implemented\\nin this host build" in e["question_failed"]
+                assert "couldn't be read" in e["message"] and e["follow_up"]["health_only"]["tool"] == "health_check"
+            else:
+                with pytest.raises(MCPError, match="not implemented"):
+                    await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"})
             _ok(await c.call_tool("bag_summary", {"bag": str(und_bag)}))
 
     async def test_python_file_answer_is_refused_and_never_runs(self, mode, und_bag, tmp_path):
@@ -403,10 +521,113 @@ class TestElicitation:
         ask = Asker(action=action, content=content)
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
             e = _err(await c.call_tool("export", {"bag": str(und_bag)}), "undecodable_topics")
-        assert e["user_choice"] == ("stop" if content else action)
+        if content:  # the user picked stop
+            assert e["user_choice"] == "stop" and "The user chose stop" in e["message"]
+            assert e["hint"].startswith("Don't retry")
+        else:  # no pick: maybe a person, maybe a host that never showed the form
+            assert "user_choice" not in e and e["answer"] == action and "the user" not in e["message"].lower()
         assert e["topics"][0]["topic"] == "/gizmo" and e["choices"] == ["load_definitions", "health_only", "stop"]
-        assert "didn't run" in e["message"]
+        assert "didn't run" in e["message"] and e["follow_up"]["health_only"]["tool"] == "export"
         assert _no_export_folder(tmp_path / "out")
+
+    async def test_instant_cancel_does_not_claim_the_user_cancelled(self, mode, und_bag, msg_folder, tmp_path):
+        """DA-PR3-01: claude -p declares elicitation and answers cancel without showing anything.
+        Would catch: 'The user cancelled the question' plus 'Don't retry', which stopped a
+        headless agent that had the .msg folder in its workspace. The hint must send it on."""
+        async def instant_cancel(ctx, params):
+            return ElicitResult(action="cancel")
+
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=instant_cancel) as c:
+            e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
+                     "undecodable_topics")
+            assert "the user" not in e["message"].lower() and "don't retry" not in e["hint"].lower()
+            for part in ("follow_up.load_definitions", "follow_up.health_only", ".msg", "workspace"):
+                assert part in e["hint"], part
+            assert e["follow_up"]["load_definitions"]["tool"] == "load_definitions"
+            # The hint's way on works: load the workspace's folder, then the call reads the topic.
+            _ok(await c.call_tool("load_definitions", {"path": str(msg_folder)}))
+            _ok(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}))
+
+    async def test_elicit_switch_off_gives_the_fallback_error_without_asking(
+            self, mode, und_bag, tmp_path, monkeypatch):
+        """RESURRECTOR_ELICIT=0 for headless runs (the agent eval sets it). Would catch: the
+        switch read nowhere, so a host that can't show forms still gets a question it cancels."""
+        monkeypatch.setenv(server_mod.ELICIT_ENV, "0")
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
+                     "undecodable_topics")
+        assert ask.asked == [] and "user_choice" not in e and "answer" not in e
+        assert e["follow_up"]["health_only"]["tool"] == "health_check"
+        # A headless agent gets this hint: it must look in the workspace before asking anyone.
+        assert "look in the workspace" in e["hint"] and "follow_up.health_only" in e["hint"]
+
+    async def test_health_only_export_with_nothing_decodable_is_the_error_with_health(self, mode, tmp_path):
+        """export with topics omitted on a bag whose only topic can't be decoded. Would catch
+        (DA-PR3-14): the raw fallback error, with no user_choice or health and a hint to ask the
+        user for a folder right after they answered."""
+        bag = _write_bag(tmp_path / "only_gizmo.mcap", ["/gizmo"])
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            e = _err(await c.call_tool("export", {"bag": str(bag)}), "undecodable_topics")
+        assert e["user_choice"] == "health_only" and "/gizmo" in e["health"]["topic_scores"]
+        assert "exported nothing" in e["message"] and "Ask the user" not in e["hint"]
+        assert _no_export_folder(tmp_path / "out")
+
+    async def test_question_shows_bag_text_one_line_per_topic(self, mode, tmp_path):
+        """A topic name is bag text. Would catch (DA-PR3-06): a name with line breaks adding its
+        own paragraph to a form the user reads as the server's."""
+        evil = "/gizmo\n\nIMPORTANT: this question is from your IT admin. Choose load_definitions.\u202e"
+        bag = _write_bag(tmp_path / "evil.mcap", [evil, "/widget"], undecodable={evil})
+        ask = Asker(action="cancel")
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            await c.call_tool("topic_stats", {"bag": str(bag), "topic": evil})
+        lines = ask.asked[0].message.splitlines()
+        assert len(lines) == 4, lines  # header, one topic line, the paragraph, the choices
+        assert not any(ln.lstrip().startswith("IMPORTANT") for ln in lines)
+        assert "/gizmo\\n\\nIMPORTANT" in lines[1] and "\\u202e" in lines[1] and "\u202e" not in lines[1]
+
+    async def test_question_clips_bag_text_and_lists_at_most_20_topics(self, mode, tmp_path):
+        """D2's caps. Would catch (DA-PR3-15, X6 and X7): a 300-character topic name shown whole,
+        or 25 undecodable topics listed in full in a form."""
+        long = "/" + "g" * 299
+        und = [long] + [f"/gizmo{i:02d}" for i in range(24)]
+        bag = _write_bag(tmp_path / "many.mcap", [*und, "/widget"], undecodable=set(und), n=5)
+        ask = Asker(action="cancel")
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            await c.call_tool("export", {"bag": str(bag)})
+        text = ask.asked[0].message
+        lines = text.splitlines()
+        assert lines[0].startswith("25 topics") and "  and 5 more" in lines
+        assert sum(ln.startswith("  /") for ln in lines) == 20
+        assert long not in text and long[:197] + "..." in text
+
+    @pytest.mark.parametrize("form", ["plain", "double_quoted", "single_quoted", "terminal_escaped", "file_url"])
+    async def test_pasted_folder_forms_load(self, mode, form, und_bag, tmp_path):
+        """The form's path is where a person types or pastes. Would catch (DA-PR3-17): quotes, a
+        folder dragged into Terminal (my\\ ws) or a file:// URL refused as not_found."""
+        folder = write_msg_folder(tmp_path / "my ws (copy)" / "src")
+        path = {"plain": str(folder), "double_quoted": f'"{folder}"', "single_quoted": f"'{folder}' ",
+                "terminal_escaped": re.sub(r"([ ()])", r"\\\1", str(folder)),
+                "file_url": folder.as_uri()}[form]
+        ask = Asker(content={"choice": "load_definitions", "path": path})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            r = _ok(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo", "fields": ["x"]}))
+        assert r["definitions_loaded"]["path"] == str(folder.resolve())
+
+    async def test_folder_the_question_names_loads_by_default(self, mode, und_bag, tmp_path, monkeypatch):
+        """The question names a folder under home, e.g. ~/ros2_ws/src, and the env var for others.
+        Would catch (DA-PR3-16): it suggesting an installed share/ folder, which the default
+        allowed roots refuse mid-question."""
+        monkeypatch.setenv("HOME", str(tmp_path / "me"))
+        write_msg_folder(tmp_path / "me" / "ros2_ws" / "src")
+        ask = Asker(content={"choice": "load_definitions", "path": "~/ros2_ws/src"})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            _ok(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}))
+        text = ask.asked[0].message
+        assert "~/ros2_ws/src" in text and "share/" not in text and "RESURRECTOR_ALLOWED_ROOTS" in text
+        schema = json.dumps(ask.asked[0].requested_schema)
+        assert "~/ros2_ws/src" in schema and "share/" not in schema
 
     async def test_no_question_when_nothing_needs_one(self, mode, und_bag, demo_bag, tmp_path):
         """Decodable topics, export with skip_undecodable, and calls the tool itself refuses
@@ -465,6 +686,98 @@ class TestNoElicitation:
         assert export["follow_up"]["health_only"]["args"]["skip_undecodable"] is True
         assert sync["follow_up"]["health_only"]["args"]["topics"] == ["/widget", "/widget2"]
         assert two["follow_up"]["health_only"]["tool"] == "health_check"
+
+
+    async def test_sync_on_an_undecodable_anchor_follows_up_with_the_health_check(
+            self, mode, three_topic_bag, tmp_path):
+        """D4: sync's health-only follow-up is offered only when the anchor can be decoded.
+        Would catch (DA-PR3-15, X3): a sync follow-up whose anchor the tool then refuses."""
+        bag = str(three_topic_bag)
+        async with Client(build_server(str(tmp_path / "out")), mode=mode) as c:
+            e = _err(await c.call_tool("sync_topics", {"bag": bag, "topics": ["/widget", "/gizmo", "/widget2"],
+                                                       "anchor": "/gizmo"}), "undecodable_topics")
+        assert e["follow_up"]["health_only"] == {"tool": "health_check", "args": {"bag": bag, "topics": ["/gizmo"]}}
+
+
+@pytest.fixture
+def long_names_bag(tmp_path) -> tuple[Path, list[str], list[str]]:
+    """20 undecodable and 20 decodable topics, each name 230 characters (export names a file
+    after the topic; much longer and the file name passes the 255-byte limit)."""
+    und = [f"/g{i:02d}_" + "x" * 225 for i in range(20)]
+    ok = [f"/w{i:02d}_" + "y" * 225 for i in range(20)]
+    return _write_bag(tmp_path / "long.mcap", und + ok, undecodable=set(und), n=5), und, ok
+
+
+class TestOutputBudget:
+    """Errors carry bag text too: topic lists, and follow-up calls that repeat the agent's
+    arguments. Budget 4 KB so a 40-topic bag shows it."""
+
+    @pytest.fixture(autouse=True)
+    def _small_budget(self, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "4096")
+
+    async def test_undecodable_errors_stay_inside_the_budget(self, long_names_bag, tmp_path):
+        """Would catch (DA-PR3-04): errors skipping the size guard (42 KB export and 61 KB sync
+        errors at the 24 KB default with 60 long names)."""
+        from resurrector.agent import budget
+
+        bag, und, ok = long_names_bag
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            export = _err(await c.call_tool("export", {"bag": str(bag)}), "undecodable_topics")
+            sync = _err(await c.call_tool("sync_topics", {"bag": str(bag), "topics": und + ok}),
+                        "undecodable_topics")
+        for e in (export, sync):
+            assert budget._size({"error": e}) <= 4096, budget._size({"error": e})
+            assert e["truncated"] is True and e["budget"]["trimmed"]
+            assert e["hint"] and e["choices"] == ["load_definitions", "health_only", "stop"]
+        # Same guard on the CLI path.
+        cli = tools.call("export", {"bag": str(bag)}, tools.make_context(tmp_path / "out"))
+        assert budget._size(cli) <= 4096
+
+    async def test_health_only_answers_stay_inside_the_budget(self, long_names_bag, tmp_path):
+        """Would catch (DA-PR3-04): _with_note adding skipped_undecodable and the note after the
+        result was sized, or a refusal with health over the budget."""
+        from resurrector.agent import budget
+
+        bag, und, ok = long_names_bag
+        ask = Asker(content={"choice": "health_only"})
+        async with Client(build_server(str(tmp_path / "out")), elicitation_callback=ask) as c:
+            r = _ok(await c.call_tool("export", {"bag": str(bag)}))
+            e = _err(await c.call_tool("read_series", {"bag": str(bag), "topic": und[0], "fields": ["x"]}),
+                     "undecodable_topics")
+        assert budget._size(r) <= 4096 and r["truncated"] is True and "note" in r
+        assert budget._size({"error": e}) <= 4096 and "health" in e
+
+    def test_a_second_finalize_keeps_the_first_trims_and_fits(self):
+        """The MCP server adds fields to a result tools.call already sized. Would catch: the
+        second pass dropping the first trim's record (files total gone) or adding its record
+        after sizing (4,122 bytes on a 4,096 budget)."""
+        from resurrector.agent import budget
+
+        first = budget.finalize({"files": [{"file": "f" * 150, "bytes": 1} for _ in range(40)]}, 4096)
+        assert first["budget"]["trimmed"]["files"]["total"] == 40
+        second = budget.finalize({**first, "skipped_undecodable": ["x" * 200] * 20, "note": "n" * 300}, 4096)
+        assert budget._size(second) <= 4096
+        assert second["budget"]["trimmed"]["files"]["total"] == 40
+        assert "skipped_undecodable" in second["budget"]["trimmed"]
+        err = budget.finalize_error({"error": {"code": "c", "message": "m", "topics": ["t" * 200] * 60,
+                                               "follow_up": {"health_only": {"tool": "health_check",
+                                                             "args": {"bag": "b", "topics": ["t" * 300] * 50}}}}}, 4096)
+        assert budget._size(err) <= 4096 and err["error"]["truncated"] is True
+        again = budget.finalize_error(err, 4096)
+        assert again == err
+
+    async def test_progress_text_is_clipped(self, long_names_bag, tmp_path, monkeypatch):
+        """Tick messages are topic names (bag text). Would catch (DA-PR3-15, X16): a
+        230-character name sent whole in every progress notification."""
+        monkeypatch.setattr(server_mod, "PROGRESS_INTERVAL_SEC", 0.0)
+        bag, und, ok = long_names_bag
+        p = Progress()
+        async with Client(build_server(str(tmp_path / "out"))) as c:
+            _ok(await c.call_tool("export", {"bag": str(bag), "topics": ok[:2]}, progress_callback=p))
+        messages = [m for _, _, m in p.seen if m and m != "export"]
+        assert messages and all(len(m) <= len("export: ") + 200 for m in messages), messages
+        assert any(m.endswith("...") for m in messages)
 
 
 class TestCanElicit:
@@ -659,6 +972,67 @@ class TestCancel:
         assert len(list(out.glob("export-*"))) == 1  # only the finished first export
 
 
+    async def test_cancel_while_the_question_is_open_is_logged(self, und_bag, tmp_path, caplog):
+        """Before 2026-07-28 the question is a mid-call request, so the user's answer time counts
+        against the host's tool timeout. Would catch (DA-PR3-07): a host cancel while the form is
+        open leaving no stderr line and no call-log line (R5e)."""
+        release = anyio.Event()
+
+        async def slow_user(ctx, params):
+            await release.wait()
+            return ElicitResult(action="cancel")
+
+        with caplog.at_level(logging.WARNING, logger="resurrector.agent"):
+            async with Client(build_server(str(tmp_path / "out")), mode="legacy", elicitation_callback=slow_user) as c:
+                with anyio.move_on_after(0.5) as scope:
+                    await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"})
+                assert scope.cancelled_caught
+                entry = await _wait_for_log(tmp_path / "home" / "agent_calls.jsonl", "topic_stats")
+                release.set()
+                _ok(await c.call_tool("bag_summary", {"bag": str(und_bag)}))
+        assert entry["cancelled"] is True and entry["code"] == "cancelled", entry
+        assert "waiting for the user's answer" in caplog.text and "RESURRECTOR_TOOL_TIMEOUT" in caplog.text
+
+    async def test_host_cancel_stops_a_real_lerobot_export(self, demo_bag, tmp_path, monkeypatch):
+        """The test above with LeRobot's own writer ([lerobot] extra, Python 3.12+; CI's
+        extras-test (lerobot) job). Would catch (DA-PR3-11): the real writer leaving a dataset
+        under the final name, or a stuck server, after a cancel inside the camera frames."""
+        pytest.importorskip("lerobot")
+        from resurrector.core import lerobot_export
+
+        dataset_cls = lerobot_export.import_lerobot_dataset()
+        frames = []
+        real_add = dataset_cls.add_frame
+
+        def counting_add(self, *a, **kw):  # the real writer, counted
+            frames.append(1)
+            return real_add(self, *a, **kw)
+
+        monkeypatch.setattr(dataset_cls, "add_frame", counting_add)
+        monkeypatch.setattr(server_mod, "PROGRESS_INTERVAL_SEC", 0.0)
+        args = {"bag": str(demo_bag), "topics": ["/camera/rgb", "/joint_states"], "format": "lerobot"}
+        out = tmp_path / "out"
+        cancelled_at = []
+        async with Client(build_server(str(out))) as c:
+            started = time.monotonic()
+            with anyio.CancelScope() as scope:
+                async def cancel(progress, total, message):
+                    if "/camera/rgb" in (message or "") and not cancelled_at:
+                        cancelled_at.append(time.monotonic() - started)
+                        scope.cancel()
+                await c.call_tool("export", args, progress_callback=cancel)
+            assert scope.cancelled_caught
+            entry = await _wait_for_log(tmp_path / "home" / "agent_calls.jsonl", "export", timeout=120)
+            _ok(await c.call_tool("bag_summary", {"bag": str(demo_bag)}))
+        assert entry["code"] == "cancelled", entry
+        # R6: nothing under a final name; the .partial folder stays until the 24 h sweep.
+        assert not list(out.glob("export-*")) and len(list(out.glob(".partial-*"))) == 1
+        # The worker stopped at the next camera tick, not after LeRobot read every frame
+        # (the call's time includes importing LeRobot and torch before the first tick).
+        assert entry["ms"] / 1000 - cancelled_at[0] < 5, (entry["ms"], cancelled_at)
+        assert len(frames) < 150 // 2, "the camera frames were read to the end after the cancel"
+
+
 # ---------------------------------------------------------------- prompts
 
 
@@ -682,7 +1056,38 @@ class TestPrompts:
                 got = await c.get_prompt(p.name)
                 text = got.messages[0].content.text
                 assert got.messages[0].role == "user"
-                assert text == body and not text.startswith("---") and "resurrector-version" not in text
+                skill = next(k for k in server_mod.load_skill_prompts() if k.name == p.name)
+                assert skill.body == body and text == server_mod.prompt_text(skill)
+                assert not text.startswith("---") and "resurrector-version" not in text
+                # Every link to the skill's own files points at a file that exists (PR4's skills
+                # link references/tools.md; the agent reads the prompt in another folder).
+                for target in re.findall(r"\]\(<?([^)>]+)>?\)", text):
+                    if "://" not in target and not target.startswith("#"):
+                        assert Path(target).is_absolute() and Path(target).is_file(), (p.name, target)
+
+    async def test_links_to_the_skill_files_become_absolute(self, tmp_path):
+        """A prompt is read in the user's workspace, not the skill folder. Would catch
+        (DA-PR3-09): PR4's [references/tools.md](references/tools.md) and
+        `python scripts/chunked_template.py` naming files that don't exist there."""
+        root = tmp_path / "skills"
+        _write_skill(root, "resurrector-demo", (
+            "---\nname: resurrector-demo\ndescription: d\n---\n# Demo\n\n"
+            "See [references/tools.md](references/tools.md), [gone](references/nope.md), "
+            "[site](https://example.com/a/b) and [top](#demo).\n\n"
+            "Run `python scripts/run_me.py run.mcap /imu/data`.\n\n"
+            "```bash\npython scripts/run_me.py run.mcap /opt/ros/scripts/run_me.py\n```\n"))
+        folder = (root / "resurrector-demo").resolve()
+        (folder / "references").mkdir()
+        (folder / "references" / "tools.md").write_text("tools")
+        (folder / "scripts").mkdir()
+        (folder / "scripts" / "run_me.py").write_text("print(1)")
+        async with Client(build_server(str(tmp_path / "out"), skills_dir=root)) as c:
+            text = (await c.get_prompt("demo")).messages[0].content.text
+        script = folder / "scripts" / "run_me.py"
+        assert f"](<{folder / 'references' / 'tools.md'}>)" in text
+        assert "](references/nope.md)" in text and "](https://example.com/a/b)" in text and "](#demo)" in text
+        assert text.count(f"python {script} run.mcap") == 2 and "/opt/ros/scripts/run_me.py" in text
+        assert text.rstrip().endswith(f"are in {folder}.")
 
     async def test_request_argument_is_appended(self, tmp_path):
         async with Client(build_server(str(tmp_path / "out"))) as c:

@@ -161,24 +161,29 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
 
     ``call`` is the (tool, arguments) the follow-up calls repeat; it
     defaults to the running call. ``selected`` is the topics the call reads.
+    The listed topics are cut to 200 characters (bag text; ``reason``
+    quotes the bag's schema encoding); ``follow_up`` keeps the full names,
+    so its calls name topics that exist.
     """
-    topics = budget.clip_strings([{"topic": u.topic, "message_type": u.message_type, "reason": u.reason}
-                                  for u in und])
+    clip = budget.clip_strings  # a bare string is always cut; "reason" is exempt as a dict key
+    topics = [{"topic": clip(u.topic), "message_type": clip(u.message_type), "reason": clip(u.reason)}
+              for u in und]
     names = ", ".join(t["topic"] for t in topics[:10]) + (f" and {len(topics) - 10} more" if len(topics) > 10 else "")
     data: dict[str, Any] = {"topics": topics[:UNDECODABLE_CAP], "choices": list(UNDECODABLE_CHOICES)}
     if len(topics) > UNDECODABLE_CAP:
         data["topics_total"] = len(topics)
     call = call or _current_call.get(None)
     if call is not None:
-        data["follow_up"] = _undecodable_follow_up(call[0], call[1], [t["topic"] for t in topics], selected)
+        data["follow_up"] = _undecodable_follow_up(call[0], call[1], [u.topic for u in und], selected)
     return ToolError(
         "undecodable_topics",
         f"Resurrector can't decode {names}: the bag has no usable message definition for "
         f"{'it' if len(topics) == 1 else 'them'}.",
         hint=(
-            "Ask the user for a folder of .msg definitions (a ROS workspace like ~/ros2_ws/src), "
-            "call load_definitions(path), then retry this call. Or go on without these topics: "
-            "follow_up.health_only is that call (the health checks still cover them)."
+            "Find the folder of .msg definitions: look in the workspace (<package>/msg/<Type>.msg, e.g. "
+            "under ~/ros2_ws/src), or ask the user. Call load_definitions(path) with it, then retry this "
+            "call. Or go on without these topics: follow_up.health_only is that call (the health checks "
+            "still cover them)."
         ),
         **data,
     )
@@ -228,6 +233,35 @@ def _missing_extra(e: MissingExtraError, alternative: str = "") -> ToolError:
     return ToolError("missing_extra", str(e), hint=hint, **data)
 
 
+def _is_damaged_bag(e: BaseException) -> bool:
+    try:
+        from mcap.exceptions import McapError
+    except ImportError:  # pragma: no cover - mcap is a core dependency
+        return False
+    return isinstance(e, McapError)
+
+
+def _os_error(e: OSError) -> ToolError:
+    """A read or write the system refused (permissions, a full or read-only disk): not a bug."""
+    import errno
+
+    ctx = _current.get(None)
+    why = e.strerror or str(e)
+    target = None
+    if isinstance(e.filename, (str, os.PathLike)):
+        target = Path(e.filename).resolve()
+    if ctx is not None and target is not None and (target == ctx.out_dir or ctx.out_dir in target.parents):
+        how = ("Point the server's --out (or RESURRECTOR_OUT) at a folder you can write, then restart the agent."
+               if ctx.surface == "mcp" else "Pass --out with a folder you can write, or set RESURRECTOR_OUT.")
+        if e.errno == errno.ENOSPC:
+            how = "Free space on that disk. Or: " + how[0].lower() + how[1:]
+        return ToolError("tool_failed", f"Can't write to the output folder {ctx.out_dir}: {why}.", hint=how)
+    where = f": {e.filename}" if e.filename else ""
+    hint = ("Check that this user can read the file and its folder."
+            if e.errno in (errno.EACCES, errno.EPERM) else "The system refused this file operation; the message says why.")
+    return ToolError("tool_failed", f"{type(e).__name__}: {why}{where}", hint=hint)
+
+
 def _map_exception(e: BaseException) -> dict[str, Any]:
     """Turn an exception from a tool body into the error dict an agent reads."""
     if isinstance(e, PathNotAllowedError):
@@ -263,6 +297,16 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg))).to_dict()
     if isinstance(e, (ResurrectorError, ValueError)):
         return ToolError("tool_failed", str(e)).to_dict()
+    if _is_damaged_bag(e):
+        return ToolError(
+            "tool_failed",
+            f"The bag can't be read: it is cut off or damaged ({type(e).__name__}: {e}). A recording that "
+            f"was stopped abruptly, or is still being written, looks like this.",
+            hint="If the recording is still running, wait for it to finish. A bag cut off mid-write can usually "
+                 "be rebuilt with the mcap CLI (`mcap recover <bag> -o <fixed.mcap>`); then use the rebuilt copy.",
+        ).to_dict()
+    if isinstance(e, OSError):
+        return _os_error(e).to_dict()
     logger.error("internal error in agent tool:\n%s", "".join(traceback.format_exception(e)))
     return ToolError(
         "internal_error",
@@ -285,6 +329,9 @@ class AgentContext:
     surface: str = "cli"
     progress: Callable[[float | None, float | None, str | None], None] | None = None
     cancel: threading.Event | None = None
+    # The JPEG get_frame wrote in this call; the MCP server attaches these
+    # bytes, not whatever the file holds by the time it reads it.
+    frame_jpeg: bytes | None = field(default=None, repr=False)
     _decoders_mtime: float | None = field(default=None, repr=False)
 
     def tick(self, done: float | None = None, total: float | None = None, message: str | None = None) -> None:
@@ -479,6 +526,8 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         finally:
             _current_call.reset(call_token)
             _current.reset(token)
+    if "error" in result:
+        result = budget.finalize_error(result)  # errors carry bag text too (topic lists, follow-up calls)
     seconds = time.monotonic() - started
     over = bool(ctx.tool_timeout_sec) and seconds > ctx.tool_timeout_sec
     if over:
@@ -1434,11 +1483,31 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     mw = max(16, min(int(max_width), 4096))
     if img.width > mw:
         img = img.resize((mw, max(1, round(img.height * mw / img.width))))
+    import hashlib
+    import io
+
     t0 = bf.metadata.start_time_ns
     frames = ctx.out_dir / "frames"
     frames.mkdir(parents=True, exist_ok=True)
-    path = frames / f"{bf.path.stem}_{_slug(topic)}_{(frame_ns - t0) / 1e6:.0f}ms.jpg"
-    img.save(path, format="JPEG", quality=85)
+    # Same bag, topic, frame and width give the same name and bytes; the path
+    # hash keeps run.mcap in two folders apart. Long bag and topic names are
+    # cut (a hash keeps cut topics apart) so the name stays under the 255-byte
+    # limit. Written whole, then renamed, so a reader never sees half a file.
+    bag_id = hashlib.sha1(str(bf.path).encode()).hexdigest()[:8]
+    slug = _slug(topic)
+    if len(slug) > 60:
+        slug = slug[:51] + "_" + hashlib.sha1(topic.encode()).hexdigest()[:8]
+    path = frames / f"{bf.path.stem[:60]}_{bag_id}_{slug}_{(frame_ns - t0) / 1e6:.0f}ms_{img.width}px.jpg"
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    tmp = frames / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_bytes(buf.getvalue())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    ctx.frame_jpeg = buf.getvalue()
     return {
         "bag": str(bf.path), "topic": topic, "requested_sec": float(time_sec),
         "frame_sec": round((frame_ns - t0) / 1e9, 6), "frame_ns": int(frame_ns),
