@@ -253,3 +253,24 @@ def test_example_26_runs_the_qc_cli(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     cli_section = proc.stdout.split("Same thing via the CLI", 1)[1]
     assert "5 bag(s)" in cli_section, cli_section
+
+
+def test_example_27_calls_the_tools_from_python_and_over_mcp(tmp_path):
+    """27 must run on an install: tools.call, mcp.Client in-process, and
+    `resurrector mcp` over stdio.
+
+    Would catch: the example drifting from the tool result shapes (it read
+    a `name` key bag_summary doesn't have while being written), or the stdio
+    server it starts failing to answer.
+    """
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "RESURRECTOR_HOME": str(tmp_path / "rhome")}
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLES / "27_agent_tools.py")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = proc.stdout
+    assert "code: bad_expression" in out
+    assert "truncated; hint: Raise limit" in out
+    assert "13 tools (9 read-only)" in out
+    assert "13 tools over stdio; health_check score" in out
