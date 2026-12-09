@@ -74,6 +74,11 @@ TOOL_TIMEOUT_ENV = "RESURRECTOR_TOOL_TIMEOUT"
 AGENT_LOG_ENV = "RESURRECTOR_AGENT_LOG"
 DECODERS_FILE = "decoders.json"
 CALL_LOG_FILE = "agent_calls.jsonl"
+# A human command's --json (`resurrector info run.mcap --json -`) builds the
+# tool's dict for a path the user typed. It reads what the command reads
+# without --json: no allowed-roots check, and no decoders.json (that file
+# records load_definitions calls, which only the agent surfaces honour).
+COMMAND_SURFACE = "command"
 
 # Rates behind the timeout_risk estimate, in messages per second. Measured
 # Nov 29 (Apple Silicon laptop, warm cache) on a 17 GB construction bag,
@@ -91,6 +96,9 @@ ISSUE_CAP = 50
 EVENT_CAP = 50
 FIELD_CAP = 100
 FIND_BAGS_FILE_CAP = 5000
+QC_BAG_CAP = 50  # run_qc's bags
+EXPORT_FILE_CAP = 50  # export's files
+LOADED_TYPE_CAP = 200  # load_definitions' loaded_types
 MAX_POINTS_CAP = 2000
 CHUNK_SIZE = 50_000
 
@@ -371,6 +379,7 @@ class AgentContext:
     home: Path
     cache: AgentCache
     tool_timeout_sec: float | None = None
+    # "mcp" (resurrector mcp), "cli" (resurrector tool) or COMMAND_SURFACE.
     surface: str = "cli"
     progress: Callable[[float | None, float | None, str | None], None] | None = None
     cancel: threading.Event | None = None
@@ -476,6 +485,8 @@ def refresh_decoders(ctx: AgentContext) -> None:
     """
     from resurrector.ingest.custom_decoders import load_decoders, loaded_paths
 
+    if ctx.surface == COMMAND_SURFACE:
+        return
     f = _decoders_file(ctx)
     try:
         mtime = f.stat().st_mtime_ns
@@ -710,7 +721,11 @@ class _AgentBagFrame(BagFrame):
 
 
 def _resolve(path: str) -> Path:
-    return validate_path(os.path.expanduser(path))
+    p = os.path.expanduser(path)
+    ctx = _current.get(None)
+    if ctx is not None and ctx.surface == COMMAND_SURFACE:
+        return Path(p).resolve()
+    return validate_path(p)
 
 
 def _open_bag(bag: str) -> BagFrame:
@@ -736,6 +751,9 @@ def _window(bf: BagFrame, start: float | None, end: float | None) -> tuple[float
     dur = meta.duration_sec
     s = 0.0 if start is None else float(start)
     e = dur if end is None else float(end)
+    if not (math.isfinite(s) and math.isfinite(e)):
+        raise ToolError("invalid_arguments", "start and end must be finite numbers of seconds.",
+                        hint=f"This bag runs from 0 to {dur:.3f} s.")
     if s < 0 or e < 0:
         raise ToolError("invalid_arguments",
                         "start and end are seconds from the bag's first message and can't be negative.",
@@ -1232,6 +1250,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     is an interval longer than twice the topic's expected period; the five
     largest are listed. ``start``/``end`` are seconds from the bag's first
     message. ``fields`` defaults to every numeric field (up to 100).
+    ``rate_hz`` is null under 2 messages or for a 0 s window.
     """
     import numpy as np
 
@@ -1301,7 +1320,6 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
             st[0] = n
             st[3] = min(st[3], float(vals.min()))
             st[4] = max(st[4], float(vals.max()))
-    window_sec = max(e - s, 1e-9)
     field_stats = {
         c: {"count": int(st[0]), "min": budget.round_sig(st[3]) if st[0] else None,
             "max": budget.round_sig(st[4]) if st[0] else None,
@@ -1313,7 +1331,9 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     return {
         "bag": str(bf.path), "topic": topic,
         "window": {"start_sec": s, "end_sec": e},
-        "count": count, "rate_hz": round(count / window_sec, 3),
+        # No rate from under 2 messages or a 0 s window (a one-message bag
+        # gave 1e9 Hz), the same rule as the bag's own frequency_hz.
+        "count": count, "rate_hz": round(count / (e - s), 3) if count >= 2 and e > s else None,
         "expected_rate_hz": round(info.frequency_hz, 3) if info.frequency_hz else None,
         "gaps": {
             "count": gap_count,
@@ -1587,6 +1607,9 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
 
     bf = _open_bag(bag)
     s, e, _, _ = _window(bf, start, end)
+    if e <= s:  # clamped to the bag's end: a 0 s window has no rates
+        raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
+                        hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)
     active_names = {t["topic"] for t in active}
     silent = [t.name for t in bf.metadata.topics if t.message_count > 0 and t.name not in active_names]
@@ -1831,7 +1854,7 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
             size = p.stat().st_size
             total_bytes += size
             files.append({"file": str(p.relative_to(final)), "bytes": size})
-    kept, meta = budget.cap_list(files, 50, hint="The folder holds the rest.")
+    kept, meta = budget.cap_list(files, EXPORT_FILE_CAP, hint="The folder holds the rest.")
     return {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
             "files_total": meta["total"], "bytes": total_bytes, **_payload_note(bf, topics, format, preset)}
 
@@ -1877,13 +1900,18 @@ def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
     ctx.tick(message="run_qc")
     report = _run_qc([p]).to_dict()
     bags = report.get("bags") or report.get("results") or []
-    kept, meta = budget.cap_list(bags, 50, hint="Pass a narrower folder.")
+    kept, meta = budget.cap_list(bags, QC_BAG_CAP, hint="Pass a narrower folder.")
     out = {"path": str(p), **{k: v for k, v in report.items() if k not in ("bags", "results")},
            "bags": kept, "bags_total": meta["total"]}
     if contract:
         from resurrector.core.contract import check_contract, load_contract
+        from resurrector.core.exceptions import ContractError
 
-        c = load_contract(_resolve(contract))
+        try:
+            c = load_contract(_resolve(contract))
+        except (ContractError, RuntimeError) as e:  # RuntimeError: a .yaml contract without pyyaml
+            raise ToolError("invalid_arguments", str(e),
+                            hint="Fix the contract file; `resurrector contract init` writes a valid one.") from None
         checks = []
         for entry in kept:
             bag_path = entry.get("path") or entry.get("bag_path")
@@ -1926,6 +1954,6 @@ def load_definitions(path: str) -> dict[str, Any]:
     except ValueError as e:
         raise ToolError("not_found", str(e), hint="Look for <package>/msg/<Type>.msg under your workspace.") from e
     _record_decoder_path(ctx, p)
-    kept, meta = budget.cap_list(types, 200, hint="All of them are loaded; only the list is cut.")
+    kept, meta = budget.cap_list(types, LOADED_TYPE_CAP, hint="All of them are loaded; only the list is cut.")
     return {"path": str(p), "loaded_types": kept, "loaded_total": meta["total"],
             "next": "Retry the call that reported undecodable_topics."}

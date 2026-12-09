@@ -617,6 +617,30 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+class ContractError(ResurrectorError, ValueError):
+    """A contract that can't be used: not valid JSON or YAML, an unknown
+    key, or a value of the wrong type.
+
+    Unknown keys are refused rather than ignored: a misspelled rule
+    (``min_rate_hz`` instead of ``rate_hz.min``) would otherwise be dropped
+    and the CI gate would pass every bag. Keys that start with ``_`` are
+    notes and are allowed anywhere.
+
+    Attributes:
+        problem: What's wrong, one line.
+        where: Which part of the contract (``topic /camera, rate_hz.min``), or None.
+        path: The contract file, or None when it came from a dict.
+    """
+
+    def __init__(self, problem: str, where: str | None = None, path: str | None = None):
+        self.problem = problem
+        self.where = where
+        self.path = None if path is None else str(path)
+        loc = ", ".join(x for x in (self.path, where) if x)
+        self.message = f"{loc}: {problem}" if loc else problem
+        super().__init__(self.message)
+
+
 class UnreadableBagError(ResurrectorError, ValueError):
     """A version's bag that
     :meth:`~resurrector.core.dataset.DatasetManager.export_version` can't
