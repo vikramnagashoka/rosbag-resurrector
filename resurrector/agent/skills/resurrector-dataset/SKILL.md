@@ -68,6 +68,7 @@ installed it, and stop: retrying won't help.
    `lerobot`, `rlds` or `parquet`
    (`resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format lerobot`),
    or a `preset` (`resurrector export --list-presets --json -` lists them).
+   Only `lerobot` carries camera images (see Pitfalls).
    A `missing_extra` error names the install command to give the user;
    LeRobot needs Python 3.12+.
    For settings the tool doesn't take (fps, action topics, the task label, a
@@ -96,6 +97,13 @@ installed it, and stop: retrying won't help.
   summary. If it was stopped (Ctrl+C, or a shell timeout such as 2 minutes
   for a coding agent's shell tool), delete the folder and run it again in
   the background or with a longer timeout.
+- **Only LeRobot exports camera images.** Parquet, CSV, HDF5, NumPy, Zarr
+  and RLDS keep the header and sizes of each image and point cloud message,
+  not the pixels or points, and the export result names those topics. For
+  camera training data use `format=lerobot` (one video per camera), or
+  write image files with
+  `resurrector export-frames run.mcap -t /camera/image_raw -o ./frames`.
+  No format writes point cloud points.
 - **Topics that can't be decoded stop the export.** Follow the
   `resurrector-custom-messages` skill, or pass `skip_undecodable=true` to
   `export` and tell the user which topics were left out. For `sync_topics`,
