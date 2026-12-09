@@ -623,3 +623,19 @@ class UnreadableBagError(ResurrectorError, ValueError):
             f"mid-write ({str(reason) or type(reason).__name__})"
         )
         super().__init__(self.message)
+
+
+class AgentInstallError(ResurrectorError):
+    """``resurrector agent install / uninstall`` refused, or a host CLI it ran failed.
+
+    The installer plans every change before it writes, so a refusal means
+    nothing was written; the message names the file and what to do next.
+    """
+
+
+class AgentConfigError(AgentInstallError):
+    """A host config ``agent install`` won't edit: not valid JSON or TOML, JSON
+    with comments, or a ``resurrector`` definition it can't change without
+    touching the user's settings. The message carries the entry to paste
+    by hand when there is one.
+    """

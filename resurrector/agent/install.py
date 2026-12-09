@@ -21,26 +21,36 @@ What one install writes:
   ``sys.executable``; pip, pipx, uv tool: the console script), never a
   bare ``resurrector``: hosts started from the Dock or an editor often lack
   the shell's PATH. ``--command uvx`` writes ``<abs uvx> --from
-  rosbag-resurrector==<version> resurrector`` instead. Args are ``mcp
-  --out <workspace>/resurrector_out``. ``env`` pins
-  ``RESURRECTOR_ALLOWED_ROOTS`` (home, temp, the workspace, RESURRECTOR_HOME
-  and each ``--allow``), ``RESURRECTOR_DECODERS`` with ``--decoders``, and
-  ``RESURRECTOR_TOOL_TIMEOUT`` equal to the host timeout written. PATH is
-  never set: VS Code appends to it, Codex replaces it.
+  rosbag-resurrector==<version> resurrector`` instead (also what ``auto``
+  writes when this copy runs from uvx's cache). Args are ``mcp --out
+  <workspace>/resurrector_out``. ``env`` pins ``RESURRECTOR_ALLOWED_ROOTS``
+  (home, temp, the workspace or with ``--user`` the server's working
+  folder ``.``, RESURRECTOR_HOME and each ``--allow``),
+  ``RESURRECTOR_HOME`` when the shell sets it, ``RESURRECTOR_DECODERS``
+  with ``--decoders``, ``RESURRECTOR_TOOL_TIMEOUT`` equal to the host
+  timeout written, and ``RESURRECTOR_INSTALLED_BY``: the mark that tells
+  this installer's entries from hand-written ones (it also records a
+  ``--tool-timeout`` the user gave). PATH is never set: VS Code appends to
+  it, Codex replaces it.
 - **Codex** gets ``startup_timeout_sec``, ``tool_timeout_sec`` (default 900,
-  raised for big bags), tools approved, and ``export`` / ``load_definitions``
-  asking first (:data:`CODEX_PROMPT_TOOLS`).
+  raised for big bags) and every tool approved (:data:`CODEX_PROMPT_TOOLS`
+  lists tools that ask first; none by default).
 - **Skills**: every folder in ``resurrector/agent/skills/``, copied with a
   ``.resurrector-managed`` file (version and content hash). An edited copy
   is never overwritten or removed without ``--force``.
 
 Merge rules: JSON configs keep every other key (and every other key of our
-own entry, and env vars we don't manage); a file that isn't plain JSON
-(comments, trailing commas) is refused with the entry to paste. TOML is
-edited only between ``# >>> resurrector >>>`` and ``# <<< resurrector <<<``,
-with no TOML writer dependency; tomllib checks the result on 3.11+. A
-re-install keeps what the earlier one pinned unless a flag replaces it:
-allowed roots add up, the timeout and decoders stay.
+own entry, and env vars we don't manage), the file's BOM and line endings;
+a file that isn't plain JSON (comments, trailing commas) is refused with
+the entry to paste. TOML: our ``[mcp_servers.resurrector*]`` tables are
+found by their headers (Codex's own writer drops comments, so the
+``# >>> resurrector >>>`` markers are a courtesy, not the anchor); nothing
+else in the file is edited, with no TOML writer dependency, and tomllib
+(or tomli) checks that the result parses and that every other setting is
+unchanged. An entry this installer didn't write is replaced only with
+``--force`` and never removed. A re-install keeps what the earlier one
+pinned unless a flag replaces it: allowed roots add up, the timeout and
+decoders stay.
 
 Every command first builds a :class:`Plan` of actions and refusals, so a
 refusal writes nothing and ``--print`` shows exactly what would happen.
@@ -62,7 +72,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from resurrector.core import invocation
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, resurrector_home
+from resurrector.core.exceptions import AgentConfigError, AgentInstallError
+from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
 HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "vscode": "VS Code Copilot"}
@@ -73,7 +84,13 @@ MANAGED_FILE = ".resurrector-managed"
 
 TOOL_TIMEOUT_ENV = "RESURRECTOR_TOOL_TIMEOUT"
 DECODERS_ENV = "RESURRECTOR_DECODERS"
-MANAGED_ENV = (ALLOWED_ROOTS_ENV, DECODERS_ENV, TOOL_TIMEOUT_ENV)
+# Marks an entry this installer wrote. Kept in env because every host keeps
+# env (Claude Code's `add-json` drops unknown keys, Codex's writer drops
+# comments). Its value also records a --tool-timeout the user gave, so a
+# later install can tell it from a timeout the installer chose.
+INSTALLED_BY_ENV = "RESURRECTOR_INSTALLED_BY"
+INSTALLED_BY = "resurrector agent install"
+MANAGED_ENV = (INSTALLED_BY_ENV, ALLOWED_ROOTS_ENV, HOME_ENV, DECODERS_ENV, TOOL_TIMEOUT_ENV)
 # Keys of a JSON server entry this installer owns; any other key the user
 # added (``disabled``, ``alwaysAllow``, ...) survives a re-install.
 MANAGED_KEYS = ("type", "command", "args", "env", "timeout")
@@ -82,13 +99,17 @@ MANAGED_KEYS = ("type", "command", "args", "env", "timeout")
 CODEX_STARTUP_TIMEOUT_SEC = 30
 CODEX_TOOL_TIMEOUT_SEC = 900
 # Tools Codex asks about on every call (`approval_mode = "prompt"`); the rest
-# run without asking (`default_tools_approval_mode = "approve"`). export can
-# write a whole bag to disk; load_definitions changes what every later
-# process decodes (decoders.json).
-CODEX_PROMPT_TOOLS = ("export", "load_definitions")
+# run without asking (`default_tools_approval_mode = "approve"`). Empty: a
+# "prompt" tool always fails under `codex exec` (approval policy never) and
+# can't be approved for a session, and Codex's own `auto` mode asks for none
+# of these tools (the server marks them non-destructive and closed-world).
+# export writes only under --out. Decision D5, pending the user's call.
+CODEX_PROMPT_TOOLS: tuple[str, ...] = ()
 
 TOML_BEGIN = "# >>> resurrector >>>"
 TOML_END = "# <<< resurrector <<<"
+# The two comment lines under TOML_BEGIN (matched by prefix when removing).
+TOML_NOTE = ("# Written by `resurrector agent install`", "# mcp_servers.resurrector tables;")
 MD_BEGIN = "<!-- >>> resurrector >>> -->"
 MD_END = "<!-- <<< resurrector <<< -->"
 
@@ -98,8 +119,12 @@ WALK_ENTRY_CAP = 20_000
 TIMEOUT_LOG_DAYS = 7
 
 
-class InstallError(Exception):
-    """A problem that stops the command before it writes anything."""
+# Short names used throughout this module and by the CLI.
+InstallError = AgentInstallError
+ConfigError = AgentConfigError
+
+
+_ISSUES_URL = "https://github.com/vikramnagashoka/rosbag-resurrector/issues"
 
 
 # ---------------------------------------------------------------- where things go
@@ -208,9 +233,12 @@ def detect_hosts(workspace: Path, scope: str) -> list[str]:
 
 
 def present_hosts(workspace: Path, scope: str) -> list[str]:
-    """Hosts whose config has our entry or whose skills folder has our skills (shared files count for each)."""
+    """Hosts whose config has an entry this installer wrote, or whose skills folder has our skills.
+
+    Shared files count for each host that reads them.
+    """
     return [h for h in HOSTS
-            if read_entry(target(h, scope, workspace)) is not None
+            if our_entry(target(h, scope, workspace)) is not None
             or managed_skills(target(h, scope, workspace).skills)]
 
 
@@ -228,7 +256,7 @@ def installed_hosts(workspace: Path, scope: str) -> list[str]:
         t = target(h, scope, workspace)
         own_config = len(_sharers(t, workspace, "config")) == 1
         own_skills = len(_sharers(t, workspace, "skills")) == 1
-        has_entry = read_entry(t) is not None
+        has_entry = our_entry(t) is not None
         has_skills = bool(managed_skills(t.skills))
         if (own_config and has_entry) or (own_skills and has_skills):
             out.append(h)
@@ -282,16 +310,22 @@ def _abs(p: Path | str) -> str:
     return str(Path(os.path.expanduser(str(p))).resolve())
 
 
-def default_roots(workspace: Path, scope: str) -> list[str]:
-    """Home, temp, the workspace (project scope) and RESURRECTOR_HOME, as absolute paths.
+# An allowed root of "." is the server's working folder: core.paths
+# resolves each root when a call checks a path, so a relative one follows
+# the folder the host started the server in.
+SERVER_CWD_ROOT = "."
 
-    The same defaults ``core.paths.resolve_allowed_roots`` uses, with the
-    workspace standing in for the server's working folder, which each host
-    sets differently.
+
+def default_roots(workspace: Path, scope: str) -> list[str]:
+    """The defaults ``core.paths.resolve_allowed_roots`` uses: home, temp, the working folder, RESURRECTOR_HOME.
+
+    Project scope pins the workspace as the working folder. User scope
+    serves every project, so it writes ``.`` (the server's working folder,
+    resolved per call) and a project outside home and temp stays readable,
+    as it is for a server started without the env var.
     """
     roots = [_abs(Path.home()), _abs(tempfile.gettempdir())]
-    if scope == "project":
-        roots.append(_abs(workspace))
+    roots.append(_abs(workspace) if scope == "project" else SERVER_CWD_ROOT)
     roots.append(_abs(resurrector_home()))
     return roots
 
@@ -318,7 +352,8 @@ class ExistingEntry:
 
     roots: list[str] = field(default_factory=list)
     decoders: list[str] = field(default_factory=list)
-    timeout_sec: int | None = None
+    timeout_sec: int | None = None  # the timeout written, whoever chose it
+    user_timeout: int | None = None  # a --tool-timeout the user gave (recorded in INSTALLED_BY_ENV)
 
 
 def _int_or_none(v: Any) -> int | None:
@@ -327,6 +362,14 @@ def _int_or_none(v: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return n if n > 0 else None
+
+
+_INSTALLED_BY_VALUE = re.compile(rf"{re.escape(INSTALLED_BY)}(?: --tool-timeout (\d+))?")
+
+
+def installed_by_value(user_timeout: int | None) -> str:
+    """The INSTALLED_BY_ENV value: the mark, plus a --tool-timeout the user gave."""
+    return INSTALLED_BY + (f" --tool-timeout {user_timeout}" if user_timeout else "")
 
 
 def existing_settings(t: Target, entry: dict | None) -> ExistingEntry:
@@ -341,7 +384,10 @@ def existing_settings(t: Target, entry: dict | None) -> ExistingEntry:
         timeout = ms // 1000 if ms and ms >= 1000 else None
     if timeout is None:
         timeout = _int_or_none(env.get(TOOL_TIMEOUT_ENV))
-    return ExistingEntry(_split_paths(env.get(ALLOWED_ROOTS_ENV)), _split_paths(env.get(DECODERS_ENV)), timeout)
+    m = _INSTALLED_BY_VALUE.fullmatch(str(env.get(INSTALLED_BY_ENV) or ""))
+    user_timeout = _int_or_none(m.group(1)) if m else None
+    return ExistingEntry(_split_paths(env.get(ALLOWED_ROOTS_ENV)), _split_paths(env.get(DECODERS_ENV)), timeout,
+                         user_timeout)
 
 
 @dataclass
@@ -371,28 +417,43 @@ class ServerSpec:
     args: list[str]
     env: dict[str, str]
     timeout_sec: int | None  # the host timeout written, also RESURRECTOR_TOOL_TIMEOUT
+    raised_from: int | None = None  # an earlier installer-chosen timeout that sizing raised
 
 
 def server_spec(t: Target, s: Settings, existing: ExistingEntry) -> ServerSpec:
     roots = _dedupe([*existing.roots, *default_roots(s.workspace, s.scope), *s.allow])
-    env = {ALLOWED_ROOTS_ENV: os.pathsep.join(roots)}
+    user_timeout = s.tool_timeout or existing.user_timeout
+    env = {INSTALLED_BY_ENV: installed_by_value(user_timeout), ALLOWED_ROOTS_ENV: os.pathsep.join(roots)}
+    # The shell's RESURRECTOR_HOME, so the server keeps its cache, call log and
+    # decoders where `agent status` (run from that shell) looks. Codex passes
+    # MCP servers only an allowlist of env vars, and editors started from the
+    # Dock don't have the shell's.
+    if os.environ.get(HOME_ENV, "").strip():
+        env[HOME_ENV] = _abs(resurrector_home())
     decoders = s.decoders or existing.decoders
     if decoders:
         env[DECODERS_ENV] = os.pathsep.join(decoders)
-    if s.tool_timeout:
-        timeout = s.tool_timeout
-    elif existing.timeout_sec:
-        timeout = existing.timeout_sec  # an earlier install's value (maybe a --tool-timeout) stays
+    raised_from = None
+    if user_timeout:
+        timeout = user_timeout  # the user's --tool-timeout, now or from an earlier install, stays
     elif t.host == "codex":
-        timeout = max(CODEX_TOOL_TIMEOUT_SEC, s.sized_timeout or 0)
+        # Installer-chosen: the default, raised by sizing; never lowered without --tool-timeout.
+        timeout = max(CODEX_TOOL_TIMEOUT_SEC, s.sized_timeout or 0, existing.timeout_sec or 0)
+        if existing.timeout_sec and timeout > existing.timeout_sec:
+            raised_from = existing.timeout_sec
     else:
         # Claude Code's default is about 28 h; Cursor and VS Code document
         # none. Write one only when asked.
-        timeout = None
+        timeout = existing.timeout_sec
     if timeout:
         env[TOOL_TIMEOUT_ENV] = str(timeout)
     argv = [*s.launcher, "mcp", "--out", s.out_dir]
-    return ServerSpec(command=argv[0], args=argv[1:], env=env, timeout_sec=timeout)
+    return ServerSpec(command=argv[0], args=argv[1:], env=env, timeout_sec=timeout, raised_from=raised_from)
+
+
+def _claude_reads(t: Target) -> bool:
+    """Whether Claude Code reads ``t``'s config (its own, or the project .mcp.json it shares with VS Code)."""
+    return t.host == "claude" or (t.scope == "project" and t.config.name == ".mcp.json")
 
 
 def json_entry(t: Target, spec: ServerSpec, existing: dict | None) -> dict:
@@ -402,9 +463,11 @@ def json_entry(t: Target, spec: ServerSpec, existing: dict | None) -> dict:
     env = {k: v for k, v in old_env.items() if k not in MANAGED_ENV}
     env.update(spec.env)
     entry["env"] = env
-    # Claude Code's per-server `timeout` (ms). The shared .mcp.json also feeds
-    # VS Code, whose reader ignores unknown keys (checked in VS Code 1.148).
-    if spec.timeout_sec and t.host == "claude":
+    # Claude Code's per-server `timeout` (ms), written whatever host this run
+    # targets when Claude Code reads the file: a VS Code-only install into the
+    # shared .mcp.json must not drop it. VS Code's reader ignores unknown keys
+    # (checked in VS Code 1.148).
+    if spec.timeout_sec and _claude_reads(t):
         entry["timeout"] = spec.timeout_sec * 1000
     for k, v in (existing or {}).items():
         if k not in MANAGED_KEYS:
@@ -415,8 +478,8 @@ def json_entry(t: Target, spec: ServerSpec, existing: dict | None) -> dict:
     return entry
 
 
-def is_our_entry(entry: Any) -> bool:
-    """Whether a ``resurrector`` server entry runs Resurrector's MCP server (ours, or a hand-written one)."""
+def runs_resurrector(entry: Any) -> bool:
+    """Whether a server entry runs Resurrector's MCP server (written by this installer or by hand)."""
     if not isinstance(entry, dict):
         return False
     args = [a for a in entry.get("args") or [] if isinstance(a, str)]
@@ -427,11 +490,23 @@ def is_our_entry(entry: Any) -> bool:
     )
 
 
+def is_our_entry(entry: Any) -> bool:
+    """Whether this installer wrote the entry: its env carries :data:`INSTALLED_BY_ENV`.
+
+    Only these are updated without ``--force`` and removed by uninstall; a
+    hand-written ``resurrector`` entry is the user's.
+    """
+    if not isinstance(entry, dict) or not isinstance(entry.get("env"), dict):
+        return False
+    return str(entry["env"].get(INSTALLED_BY_ENV) or "").startswith(INSTALLED_BY)
+
+
+def _describe(entry: dict) -> str:
+    return invocation.shell_line([str(entry.get("command") or "?"),
+                                  *[str(a) for a in entry.get("args") or [] if isinstance(a, (str, int))]])
+
+
 # ---------------------------------------------------------------- JSON files
-
-
-class ConfigError(InstallError):
-    """A host config this installer won't edit (bad JSON or TOML, our block broken, a duplicate)."""
 
 
 def _strip_jsonc(text: str) -> str:
@@ -516,8 +591,28 @@ def _write_text(path: Path, text: str) -> None:
         raise
 
 
-def _dump_json(data: dict) -> str:
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+@dataclass(frozen=True)
+class TextStyle:
+    """What a rewrite keeps from the file it replaces: a UTF-8 BOM and the line ending."""
+
+    bom: bool = False
+    nl: str = "\n"
+
+
+def text_style(path: Path) -> TextStyle:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return TextStyle()
+    return TextStyle(raw.startswith(b"\xef\xbb\xbf"), "\r\n" if b"\r\n" in raw else "\n")
+
+
+def _dump_json(data: dict, style: TextStyle = TextStyle()) -> str:
+    # json.dumps escapes newlines inside strings, so every "\n" here is a line break.
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if style.nl != "\n":
+        text = text.replace("\n", style.nl)
+    return ("\ufeff" if style.bom else "") + text
 
 
 # ---------------------------------------------------------------- TOML (Codex)
@@ -544,8 +639,8 @@ def toml_block(spec: ServerSpec, nl: str = "\n") -> str:
 
     lines = [
         TOML_BEGIN,
-        f"# Written by `resurrector agent install` ({DIST} {__version__}). The next install replaces",
-        "# everything between these markers; `resurrector agent uninstall --for codex` removes it.",
+        f"{TOML_NOTE[0]} ({DIST} {__version__}). The next install replaces the",
+        f"{TOML_NOTE[1]} `resurrector agent uninstall --for codex` removes them.",
         f"[mcp_servers.{SERVER_NAME}]",
         f"command = {_toml_str(spec.command)}",
         "args = [" + ", ".join(_toml_str(a) for a in spec.args) + "]",
@@ -614,94 +709,266 @@ def _parse_block(block: str) -> dict:
     return data
 
 
-def _codex_entry(block: str) -> dict | None:
-    data = None
-    try:
-        data = _toml_loads(block)
-    except ValueError:
-        data = None
-    if data is None:
-        data = _parse_block(block)
-    entry = (data.get("mcp_servers") or {}).get(SERVER_NAME)
-    return entry if isinstance(entry, dict) else None
-
-
-_DUP_PATTERNS = (
-    re.compile(r"""^\s*\[\[?\s*mcp_servers\s*\.\s*["']?resurrector["']?\s*[\].]""", re.M),
-    re.compile(r"""^\s*mcp_servers\s*\.\s*["']?resurrector["']?\s*[.=]""", re.M),
-)
-
-
-def _duplicate_outside(outside: str, path: Path) -> str | None:
-    """Why the file already defines mcp_servers.resurrector outside our markers (None if it doesn't)."""
-    try:
-        data = _toml_loads(outside)
-    except ValueError as e:
-        raise ConfigError(f"{path} isn't valid TOML ({e}). Fix it first; Codex can't read it either.") from e
-    if data is not None:
-        servers = data.get("mcp_servers")
-        if isinstance(servers, dict) and SERVER_NAME in servers:
-            return "defines mcp_servers.resurrector"
-        return None
-    for pat in _DUP_PATTERNS:  # Python 3.10 without tomli: the common spellings
-        m = pat.search(outside)
-        if m:
-            line = outside.count("\n", 0, m.start()) + 1
-            return f"defines mcp_servers.resurrector at line {line}"
-    section = re.search(r"^\s*\[\s*mcp_servers\s*\]\s*$(.*?)(?=^\s*\[|\Z)", outside, re.M | re.S)
-    if section and re.search(r"""^\s*["']?resurrector["']?\s*[.=]""", section.group(1), re.M):
-        return "defines resurrector under [mcp_servers]"
-    return None
-
-
 def _read_text(path: Path) -> str:
+    """The file's text with its line endings as they are (CRLF stays CRLF); "" when missing."""
     try:
-        return path.read_text(encoding="utf-8")
+        with open(path, encoding="utf-8", newline="") as fh:  # Path.read_text has no newline= before 3.13
+            return fh.read()
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"Can't read {path}: {e}") from e
 
 
-def toml_with_block(path: Path, block: str | None) -> str:
-    """The file's text with our block replaced (or added at the end, or removed when ``block`` is None)."""
+def _nl(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _lines(text: str) -> list[str]:
+    """``text`` split after each "\\n" only (str.splitlines also splits on form feeds and U+2028)."""
+    return [ln for ln in re.split(r"(?<=\n)", text) if ln]
+
+
+_KEY_PART = r"""(?:[A-Za-z0-9_-]+|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')"""
+_KEY_PATH = re.compile(rf"\s*{_KEY_PART}\s*(?:\.\s*{_KEY_PART}\s*)*")
+_HEADER = re.compile(r"^[ \t]*(\[\[?)([^\[\]\n]*?)(\]\]?)[ \t]*(?:#[^\n]*)?\r?\n?$")
+
+
+def _toml_header(line: str) -> tuple[list[str], bool] | None:
+    """(key path, is an array of tables) when ``line`` is a table header, else None."""
+    m = _HEADER.match(line)
+    if not m or len(m.group(1)) != len(m.group(3)) or not _KEY_PATH.fullmatch(m.group(2)):
+        return None
+    parts = [p[1:-1] if p[:1] in "\"'" else p for p in re.findall(_KEY_PART, m.group(2))]
+    return parts, m.group(1) == "[["
+
+
+def _is_blank_or_comment(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+
+@dataclass
+class CodexFile:
+    """A Codex config.toml and where our server's tables are in it.
+
+    Our tables are found by their ``[mcp_servers.resurrector...]`` headers,
+    not by the marker comments: ``codex mcp add`` re-serializes the
+    mcp_servers tables and drops comments (checked with Codex 0.172, which
+    dropped TOML_BEGIN and the notes and left TOML_END after the next
+    server's table).
+    """
+
+    path: Path
+    text: str
+    lines: list[str]
+    ours: set[int]  # line numbers of our tables, the marker lines and the blank lines between them
+    our_headers: set[int]  # line numbers of our [mcp_servers.resurrector...] headers
+    entry: dict | None  # our tables, parsed
+    owned: bool  # written by this installer (INSTALLED_BY_ENV) or still inside intact markers
+    foreign: str | None  # a definition of mcp_servers.resurrector outside table headers (can't be edited)
+    base: dict | None  # the file without our lines, parsed (None without tomllib/tomli)
+
+    @property
+    def nl(self) -> str:
+        return _nl(self.text)
+
+    def _runs(self) -> list[tuple[int, int]]:
+        runs: list[tuple[int, int]] = []
+        for i in sorted(self.ours):
+            if runs and runs[-1][1] == i:
+                runs[-1] = (runs[-1][0], i + 1)
+            else:
+                runs.append((i, i + 1))
+        return runs
+
+    def _keep(self, tidy: list[tuple[int, int]]) -> list[bool]:
+        """Which lines stay once ``self.ours`` goes; around each run in ``tidy``, one blank line instead of two."""
+        n = len(self.lines)
+        keep = [i not in self.ours for i in range(n)]
+        for a, b in tidy:
+            if b == n:  # the run ended the file: drop the blank lines install put before it
+                k = a - 1
+                while k >= 0 and keep[k] and not self.lines[k].strip():
+                    keep[k] = False
+                    k -= 1
+            elif not self.lines[b].strip() and (a == 0 or not self.lines[a - 1].strip()):
+                keep[b] = False
+        return keep
+
+    def with_block(self, block: str) -> str:
+        """The file with our tables replaced by ``block``: where the first of them was, else at the end.
+
+        A stray marker line alone is never the place: it may sit inside
+        someone else's table, whose keys would then land in ours.
+        """
+        runs = self._runs()
+        at = next((r for r in runs if any(r[0] <= h < r[1] for h in self.our_headers)), None)
+        if at is None:
+            text = self.without_block()
+            if not text.strip():
+                return block
+            return text + (self.nl if text.endswith("\n") else self.nl + self.nl) + block
+        keep = self._keep([r for r in runs if r != at])
+        out = []
+        for i, ln in enumerate(self.lines):
+            if i == at[0]:
+                out.append(block)
+            if keep[i]:
+                out.append(ln)
+        return "".join(out)
+
+    def without_block(self) -> str:
+        keep = self._keep(self._runs())
+        return "".join(ln for i, ln in enumerate(self.lines) if keep[i])
+
+
+def _strip_ours(data: dict) -> dict:
+    """``data`` without mcp_servers.resurrector (and without an mcp_servers left empty)."""
+    out = dict(data)
+    servers = out.get("mcp_servers")
+    if isinstance(servers, dict):
+        servers = {k: v for k, v in servers.items() if k != SERVER_NAME}
+        if servers:
+            out["mcp_servers"] = servers
+        else:
+            out.pop("mcp_servers")
+    return out
+
+
+# Python 3.10 without tomli: definitions of mcp_servers.resurrector that aren't table headers.
+_DUP_PATTERNS = (
+    re.compile(r"""^\s*\[\[\s*mcp_servers\s*\.\s*["']?resurrector["']?\s*[\].]""", re.M),
+    re.compile(r"""^\s*["']?mcp_servers["']?\s*\.\s*["']?resurrector["']?\s*[.=]""", re.M),
+)
+# ... and a shape the regexes can't vouch for: mcp_servers assigned as a key
+# (an inline table), which a [mcp_servers.resurrector] header would break.
+_INLINE_SERVERS = re.compile(r"""^\s*["']?mcp_servers["']?\s*=""", re.M)
+
+
+def _foreign_without_parser(rest: str) -> str | None:
+    for pat in _DUP_PATTERNS:
+        m = pat.search(rest)
+        if m:
+            return f"defines mcp_servers.resurrector at line {rest.count(chr(10), 0, m.start()) + 1}"
+    section = re.search(r"^\s*\[\s*[\"']?mcp_servers[\"']?\s*\]\s*$(.*?)(?=^\s*\[|\Z)", rest, re.M | re.S)
+    if section and re.search(r"""^\s*["']?resurrector["']?\s*[.=]""", section.group(1), re.M):
+        return "defines resurrector under [mcp_servers]"
+    return None
+
+
+def read_codex(path: Path) -> CodexFile:
+    """Read ``path`` and find our tables; ConfigError when the file isn't valid TOML."""
     text = _read_text(path)
-    nl = "\r\n" if "\r\n" in text else "\n"
-    before, old, after = split_block(text, TOML_BEGIN, TOML_END, path)
-    if block is not None:
-        dup = _duplicate_outside(before + after, path)
-        if dup:
-            raise ConfigError(
-                f"{path} already {dup} outside the resurrector markers. Two definitions make the file invalid "
-                f"for Codex, and this installer doesn't edit outside its markers: remove that table, then run "
-                f"install again."
-            )
-    if old is None and block is None:
-        return text
-    if old is not None and block is not None:
-        new = before + block + after
-    elif old is not None:  # remove, with the blank line install put before the block
-        new = before + after
-        if not after.strip():
-            new = before.rstrip("\r\n") + nl if before.strip() else ""
-    elif not text:
-        new = block
-    else:  # add after a blank line
-        new = text + (nl if text.endswith("\n") else nl + nl) + block
-    if block is not None:
+    lines = _lines(text)
+    headers: list[tuple[int, list[str], bool]] = []
+    in_string: str | None = None  # inside a multi-line string, a "[x]" line isn't a header
+    for i, ln in enumerate(lines):
+        if in_string is None:
+            h = _toml_header(ln)
+            if h:
+                headers.append((i, *h))
+                continue
+        pos = 0
+        while True:
+            if in_string:
+                j = ln.find(in_string, pos)
+                if j < 0:
+                    break
+                in_string, pos = None, j + 3
+            else:
+                found = [(j, q) for q in ('"""', "'''") if (j := ln.find(q, pos)) >= 0]
+                if not found:
+                    break
+                j, q = min(found)
+                in_string, pos = q, j + 3
+    ours: set[int] = set()
+    section_lines: list[int] = []
+    our_headers: set[int] = set()
+    for k, (i, path_, is_array) in enumerate(headers):
+        if is_array or path_[:2] != ["mcp_servers", SERVER_NAME]:
+            continue
+        our_headers.add(i)
+        end = headers[k + 1][0] if k + 1 < len(headers) else len(lines)
+        while end > i + 1 and _is_blank_or_comment(lines[end - 1]):
+            end -= 1  # trailing comments belong to the next table
+        section_lines += range(i, end)
+    ours.update(section_lines)
+    markers = [i for i, ln in enumerate(lines) if ln.strip() in (TOML_BEGIN, TOML_END)]
+    ours.update(markers)
+    ours.update(i for i, ln in enumerate(lines) if ln.lstrip().startswith(TOML_NOTE))
+    # Blank lines between two of our lines go with them.
+    marked = sorted(ours)
+    for a, b in zip(marked, marked[1:]):
+        if all(not lines[j].strip() for j in range(a + 1, b)):
+            ours.update(range(a + 1, b))
+
+    rest = "".join(ln for i, ln in enumerate(lines) if i not in ours)
+    try:
+        base = _toml_loads(rest)
+    except ValueError as e:
+        raise ConfigError(f"{path} isn't valid TOML ({e}). Fix it first; Codex can't read it either.") from e
+    foreign = None
+    if base is not None:
+        servers = base.get("mcp_servers")
+        if isinstance(servers, dict) and SERVER_NAME in servers:
+            foreign = "defines mcp_servers.resurrector"
+    else:
+        foreign = _foreign_without_parser(rest)
+
+    entry = None
+    if section_lines:
+        ours_text = "".join(lines[i] for i in section_lines)
         try:
-            _toml_loads(new)
-        except ValueError as e:
-            raise ConfigError(f"Adding the resurrector table to {path} would make it invalid TOML ({e}). "
-                              f"Paste this block by hand where it fits:\n{block}") from e
+            data = _toml_loads(ours_text)
+        except ValueError:
+            data = None  # edited into something that doesn't parse: still ours to replace
+        if data is None:
+            data = _parse_block(ours_text)
+        found = (data.get("mcp_servers") or {}).get(SERVER_NAME)
+        entry = found if isinstance(found, dict) else {}
+    begins = [i for i in markers if lines[i].strip() == TOML_BEGIN]
+    ends = [i for i in markers if lines[i].strip() == TOML_END]
+    inside = (len(begins) == 1 and len(ends) == 1 and section_lines
+              and begins[0] < min(section_lines) and max(section_lines) < ends[0]
+              and not any(begins[0] < i < ends[0] and i not in ours for i, _, _ in headers))
+    owned = entry is not None and (is_our_entry(entry) or bool(inside))
+    return CodexFile(path, text, lines, ours, our_headers, entry, owned, foreign, base)
+
+
+def _check_toml(cf: CodexFile, new: str, want: dict | None, block: str | None) -> None:
+    """Refuse ``new`` unless it parses, holds ``want`` as our entry (None: no entry), and keeps everything else."""
+    paste = f" Paste this block by hand where it fits:\n{block}" if block else ""
+    try:
+        data = _toml_loads(new)
+    except ValueError as e:
+        what = "Adding the resurrector table to" if block else "Removing the resurrector table from"
+        raise ConfigError(f"{what} {cf.path} would make it invalid TOML ({e}).{paste}") from e
+    if data is None or cf.base is None:
+        return  # Python 3.10 without tomli: the regex checks in read_codex are all there is
+    got = (data.get("mcp_servers") or {}).get(SERVER_NAME)
+    if got != want or _strip_ours(data) != _strip_ours(cf.base):
+        raise ConfigError(f"{cf.path}: couldn't change the resurrector table without changing other settings "
+                          f"in the file.{paste}")
+
+
+def codex_install_text(cf: CodexFile, block: str) -> str:
+    """The file with ``block`` as our tables, checked (see :func:`_check_toml`)."""
+    rest = "".join(ln for i, ln in enumerate(cf.lines) if i not in cf.ours)
+    if cf.base is None and _INLINE_SERVERS.search(rest):  # base is None: no TOML parser here
+        raise ConfigError(f"{cf.path} assigns mcp_servers as an inline table, which a [mcp_servers.resurrector] "
+                          f"table would break, and this Python has no TOML parser to check the result "
+                          f"(Python 3.11+, or `pip install tomli`). Paste this block by hand where it fits:\n{block}")
+    new = cf.with_block(block)
+    want = _toml_loads(block)
+    _check_toml(cf, new, (want or {}).get("mcp_servers", {}).get(SERVER_NAME) if want else None, block)
     return new
 
 
-def _newline_of(path: Path) -> str:
-    try:
-        return "\r\n" if b"\r\n" in path.read_bytes() else "\n"
-    except OSError:
-        return "\n"
+def codex_uninstall_text(cf: CodexFile) -> str:
+    new = cf.without_block()
+    _check_toml(cf, new, None, None)
+    return new
 
 
 # ---------------------------------------------------------------- reading entries
@@ -718,7 +985,7 @@ def _read_claude_user_entry() -> dict | None:
 
 
 def read_entry(t: Target) -> dict | None:
-    """Our ``resurrector`` entry in ``t``'s config, or None (also None for a file we can't parse)."""
+    """The ``resurrector`` entry in ``t``'s config, whoever wrote it; None when there's none (or the file won't parse)."""
     try:
         if t.kind == "claude-cli":
             return _read_claude_user_entry()
@@ -726,10 +993,21 @@ def read_entry(t: Target) -> dict | None:
             servers = _servers_key(read_json(t.config), t.config)
             entry = servers.get(SERVER_NAME)
             return entry if isinstance(entry, dict) else None
-        _, block, _ = split_block(_read_text(t.config), TOML_BEGIN, TOML_END, t.config)
-        return _codex_entry(block) if block else None
+        return read_codex(t.config).entry
     except ConfigError:
         return None
+
+
+def our_entry(t: Target) -> dict | None:
+    """The ``resurrector`` entry in ``t``'s config when this installer wrote it (see :func:`is_our_entry`)."""
+    if t.kind == "toml":
+        try:
+            cf = read_codex(t.config)
+        except ConfigError:
+            return None
+        return cf.entry if cf.owned else None
+    entry = read_entry(t)
+    return entry if is_our_entry(entry) else None
 
 
 # ---------------------------------------------------------------- skills
@@ -881,17 +1159,21 @@ def md_block(s: Settings, bag_dirs: list[str], launch: list[str]) -> str:
 
 
 def md_with_block(path: Path, block: str | None) -> str:
+    """The file with our block replaced, added at the end, or removed (``block`` None), in the file's line endings."""
     text = _read_text(path)
+    nl = _nl(text)
+    if block is not None and nl != "\n":
+        block = block.replace("\n", nl)
     before, old, after = split_block(text, MD_BEGIN, MD_END, path)
     if old is not None:
         if block is None:
-            return (before.rstrip("\n") + "\n" + after.lstrip("\n")) if before.strip() else after.lstrip("\n")
+            return (before.rstrip("\r\n") + nl + after.lstrip("\r\n")) if before.strip() else after.lstrip("\r\n")
         return before + block + after
     if block is None:
         return text
     if not text:
         return block
-    return text + ("\n" if text.endswith("\n") else "\n\n") + block
+    return text + (nl if text.endswith("\n") else nl + nl) + block
 
 
 # ---------------------------------------------------------------- bags and timeouts
@@ -1003,8 +1285,51 @@ class InstallOptions:
     force: bool = False
 
 
-def _claude_cli_argv(entry: dict) -> list[str]:
-    return ["claude", "mcp", "add-json", SERVER_NAME, json.dumps(entry, ensure_ascii=False), "--scope", "user"]
+def _claude_exe() -> str | None:
+    """``claude`` as found on PATH, by full path: on Windows that's npm's claude.cmd, which
+    subprocess can't find from the bare name (it only tries .exe)."""
+    return shutil.which("claude")
+
+
+def _claude_cli_argv(entry: dict, exe: str = "claude") -> list[str]:
+    return [exe, "mcp", "add-json", SERVER_NAME, json.dumps(entry, ensure_ascii=False), "--scope", "user"]
+
+
+# Installs that live in a temporary environment: a server command pointing
+# into it breaks when the cache is cleaned (`uv cache clean`, pipx's 14-day expiry).
+_TEMPORARY_KINDS = {"uvx": "uv's cache (uvx)", "uv-run": "uv's cache (uv run --with)",
+                    "pipx-run": "pipx's cache (pipx run)"}
+
+
+def _launcher_for(o: InstallOptions, plan: Plan) -> tuple[list[str], str]:
+    """(launcher, effective --command). ``auto`` from a temporary environment switches to uvx or refuses."""
+    if o.command != "auto":
+        return launcher(o.command), o.command
+    kind = invocation.install_kind()
+    if kind not in _TEMPORARY_KINDS:
+        return launcher("auto"), "auto"
+    where = _TEMPORARY_KINDS[kind]
+    if kind == "pipx-run" or shutil.which("uvx") is None:
+        raise InstallError(
+            f"This Resurrector runs from {where}, which gets cleaned up, so a server entry pointing into it "
+            f"would stop working. Install it (`pipx install {DIST}` or `uv tool install {DIST}`) and run "
+            f"`resurrector agent install` from there, or use --command uvx.")
+    plan.notes.append(f"This Resurrector runs from {where}, which `uv cache clean` deletes, so the server entry "
+                      f"runs `uvx --from {DIST}==<this version>` instead (--command uvx).")
+    return launcher("uvx"), "uvx"
+
+
+def _claude_plugin_enabled() -> bool:
+    """Whether Claude Code has the Resurrector plugin enabled (its own `resurrector` server and skills)."""
+    for f in (claude_config_dir() / "settings.json",):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        plugins = data.get("enabledPlugins") if isinstance(data, dict) else None
+        if isinstance(plugins, dict) and any(str(k).startswith("resurrector@") and v for k, v in plugins.items()):
+            return True
+    return False
 
 
 def plan_install(o: InstallOptions) -> Plan:
@@ -1014,7 +1339,7 @@ def plan_install(o: InstallOptions) -> Plan:
     scope = "user" if o.user else "project"
     ws = Path(_abs(o.workspace))
     plan = Plan(hosts=list(o.hosts), scope=scope)
-    launch = launcher(o.command)
+    launch, command = _launcher_for(o, plan)
 
     allow = []
     # --bags names where the bags are, so the tools may read there too.
@@ -1042,19 +1367,24 @@ def plan_install(o: InstallOptions) -> Plan:
         if "codex" in o.hosts and bag_files:
             s.sized_timeout, s.sized_by = sized_timeout(bag_files)
 
-    if o.command == "uvx":
+    if command == "uvx":
         prewarm = [*launch, "--version"]
         plan.actions.append(Action(
             f"run `{invocation.shell_line(prewarm)}` once so the first server start doesn't download "
             f"{DIST} inside the host's startup timeout",
             "", lambda argv=prewarm: _prewarm(argv)))
 
+    claude_had_entry = scope == "project" and our_entry(target("claude", scope, ws)) is not None
     # Hosts that share a config file get one entry written once.
     done_configs: set[Path] = set()
     done_skills: set[Path] = set()
     sources = skill_sources()
     if not sources:
-        plan.notes.append(f"No skills found in {skills_source()}; installing the MCP server entries only.")
+        # A build that lost its skills folder (a frozen app missing the data
+        # files, say): installing nothing beats retiring every skill on disk.
+        plan.notes.append(f"This build of Resurrector ships no skills ({skills_source()} is missing or empty), so "
+                          f"only the MCP server entries were installed and skills already installed were left "
+                          f"as they are. Reinstall Resurrector, or report the build at {_ISSUES_URL}.")
     for host in o.hosts:
         t = target(host, scope, ws)
         if t.config not in done_configs:
@@ -1089,6 +1419,14 @@ def plan_install(o: InstallOptions) -> Plan:
     if scope == "project" and {"claude", "vscode"} & set(o.hosts):
         plan.notes.append(".mcp.json now holds absolute paths from this machine. Don't commit it, or teammates "
                           "get a server that can't start; they can run `resurrector agent install` themselves.")
+    if scope == "project" and "claude" in o.hosts and not claude_had_entry:
+        plan.notes.append("Claude Code asks before it starts a server from a project's .mcp.json: start `claude` in "
+                          "this folder and approve `resurrector` (`claude mcp list` shows \"Pending approval\" until "
+                          "then). Until it's approved, `claude -p` runs get no resurrector tools.")
+    if "claude" in o.hosts and _claude_plugin_enabled():
+        plan.notes.append("Claude Code also has the Resurrector plugin enabled, which brings its own server and "
+                          "skills; with both, Claude Code shows two resurrector servers. Keep one: "
+                          "`resurrector agent uninstall --for claude`, or disable the plugin.")
     if o.tool_timeout and {"cursor", "vscode"} & set(o.hosts):
         names = " and ".join(HOST_NAMES[h] for h in ("cursor", "vscode") if h in o.hosts)
         plan.notes.append(f"{names} document no MCP tool timeout setting, so --tool-timeout there only sets the "
@@ -1109,51 +1447,79 @@ def _prewarm(argv: list[str]) -> None:
                            f"Check the network, or use --command auto.")
 
 
+def _hand_written(label: str, where: str, old: dict) -> str:
+    return (f"{label}: {where} already has a `resurrector` server that `agent install` didn't write "
+            f"({_describe(old)}). Re-run with --force to replace it (its other keys and env vars are kept), "
+            f"or remove it.")
+
+
+def _existing_for(t: Target, old: dict | None, owned: bool) -> ExistingEntry:
+    """Settings to carry over: from our entry, or from a hand-written Resurrector one that --force replaces."""
+    return existing_settings(t, old if old is not None and (owned or runs_resurrector(old)) else None)
+
+
+def _timeout_notes(plan: Plan, s: Settings, spec: ServerSpec) -> None:
+    need, why = s.sized_timeout, s.sized_by
+    if not (need and why and spec.timeout_sec is not None):
+        return
+    pass_ = f"a full pass over {why['bag']} ({why['messages']:,} messages, about {why['estimate_sec']:.0f} s)"
+    if spec.timeout_sec < need:
+        plan.notes.append(f"Codex tool timeout stays {spec.timeout_sec} s (your --tool-timeout), but {pass_} needs "
+                          f"about {need} s; long calls on it will be refused with timeout_risk. Raise it with "
+                          f"--tool-timeout {need}.")
+    elif spec.timeout_sec == need and need > CODEX_TOOL_TIMEOUT_SEC:
+        how = f"raised from {spec.raised_from} s to" if spec.raised_from else "set to"
+        plan.notes.append(f"Codex tool timeout {how} {need} s for {pass_}.")
+
+
 def _plan_entry(plan: Plan, t: Target, s: Settings, ws: Path, o: InstallOptions) -> None:
     hosts_here = [h for h in _sharers(t, ws, "config") if h in o.hosts] or [t.host]
     label = " and ".join(HOST_NAMES[h] for h in hosts_here)
     where = _rel(t.config, ws)
     if t.kind == "toml":
         try:
-            _, old_block, _ = split_block(_read_text(t.config), TOML_BEGIN, TOML_END, t.config)
-            old = _codex_entry(old_block) if old_block else None
-            existing = existing_settings(t, old)
-            spec = server_spec(t, s, existing)
-            block = toml_block(spec, _newline_of(t.config))
-            new = toml_with_block(t.config, block)
+            cf = read_codex(t.config)
+            if cf.foreign:
+                raise ConfigError(f"{t.config} already {cf.foreign} outside [mcp_servers.resurrector] table headers "
+                                  f"(a dotted key or an inline table), which this installer doesn't edit: remove "
+                                  f"it, then run install again.")
+            if cf.entry is not None and not cf.owned and not o.force:
+                plan.refusals.append(_hand_written(label, where, cf.entry))
+                return
+            spec = server_spec(t, s, _existing_for(t, cf.entry, cf.owned))
+            block = toml_block(spec, cf.nl)
+            new = codex_install_text(cf, block)
         except ConfigError as e:
             plan.refusals.append(f"{label}: {e}")
             return
-        need, why = s.sized_timeout, s.sized_by
-        if need and why and spec.timeout_sec is not None:
-            pass_ = f"a full pass over {why['bag']} ({why['messages']:,} messages, about {why['estimate_sec']:.0f} s)"
-            if spec.timeout_sec < need:
-                plan.notes.append(f"Codex tool timeout stays {spec.timeout_sec} s, but {pass_} needs about {need} s; "
-                                  f"long calls on it will be refused with timeout_risk. Raise it with "
-                                  f"--tool-timeout {need}.")
-            elif spec.timeout_sec == need and need > CODEX_TOOL_TIMEOUT_SEC:
-                plan.notes.append(f"Codex tool timeout set to {need} s for {pass_}.")
-        if new == _read_text(t.config):
+        _timeout_notes(plan, s, spec)
+        if new == cf.text:
             plan.notes.append(f"{label}: {where} already up to date.")
             return
-        plan.actions.append(Action(f"{'update' if old_block else 'add'} the resurrector block in {where} ({label})",
-                                   block, lambda p=t.config, text=new: _write_text(p, text)))
+        if cf.entry is not None and not cf.owned:
+            plan.notes.append(f"{label}: replaced the hand-written [mcp_servers.resurrector] table in {where} (--force).")
+        plan.actions.append(Action(f"{'update' if cf.entry is not None else 'add'} the resurrector tables in "
+                                   f"{where} ({label})", block, lambda p=t.config, text=new: _write_text(p, text)))
         return
     if t.kind == "claude-cli":
         old = _read_claude_user_entry()
-        spec = server_spec(t, s, existing_settings(t, old if is_our_entry(old) else None))
+        if old is not None and not is_our_entry(old) and not o.force:
+            plan.refusals.append(_hand_written(label, "the user-scope config", old))
+            return
+        spec = server_spec(t, s, _existing_for(t, old, is_our_entry(old)))
         entry = json_entry(t, spec, old)
-        argv = _claude_cli_argv(entry)
+        exe = _claude_exe()
+        argv = _claude_cli_argv(entry, exe or "claude")
         if old == entry:
             plan.notes.append(f"{label}: user MCP entry already up to date.")
             return
-        if shutil.which("claude") is None:
+        if exe is None:
             plan.notes.append("Claude Code's `claude` command isn't on PATH, so the user-scope server entry wasn't "
                               "added. Run this, then restart Claude Code:\n  " + invocation.shell_line(argv))
             return
         plan.actions.append(Action(f"{'replace' if old else 'add'} the user-scope MCP server with "
                                    f"`claude mcp add-json` ({label})", invocation.shell_line(argv),
-                                   lambda a=argv, had=old is not None: _claude_add(a, had)))
+                                   lambda e=exe, a=argv, prev=old: _claude_add(e, a, prev)))
         return
     try:
         data = read_json(t.config)
@@ -1165,36 +1531,60 @@ def _plan_entry(plan: Plan, t: Target, s: Settings, ws: Path, o: InstallOptions)
         return
     old = servers.get(SERVER_NAME)
     old = old if isinstance(old, dict) else None
-    spec = server_spec(t, s, existing_settings(t, old if is_our_entry(old) else None))
+    if old is not None and not is_our_entry(old) and not o.force:
+        plan.refusals.append(_hand_written(label, where, old))
+        return
+    spec = server_spec(t, s, _existing_for(t, old, is_our_entry(old)))
     entry = json_entry(t, spec, old)
     if old == entry:
         plan.notes.append(f"{label}: {where} already up to date.")
         return
     if old is not None and not is_our_entry(old):
-        plan.notes.append(f"{label}: {where} had a different `resurrector` server ({old.get('command')}); "
-                          f"replaced, keeping its other keys.")
+        plan.notes.append(f"{label}: replaced the hand-written `resurrector` server in {where} (--force), "
+                          f"keeping its other keys and env vars.")
     new_data = dict(data)
     new_servers = dict(servers)
     new_servers[SERVER_NAME] = entry
     new_data["mcpServers"] = new_servers
+    style = text_style(t.config)
     plan.actions.append(Action(
         f"{'update' if old else 'add'} mcpServers.{SERVER_NAME} in {where} ({label})",
         json.dumps({SERVER_NAME: entry}, indent=2),
-        lambda p=t.config, d=new_data: _write_text(p, _dump_json(d))))
+        lambda p=t.config, d=new_data, st=style: _write_text(p, _dump_json(d, st))))
 
 
-def _claude_add(argv: list[str], had: bool) -> None:
-    if had:
-        _run(["claude", "mcp", "remove", SERVER_NAME, "--scope", "user"])  # add-json refuses to overwrite
-    r = _run(argv)
-    if r.returncode != 0:
-        raise InstallError(f"`claude mcp add-json` failed ({r.returncode}): {(r.stderr or r.stdout).strip()}")
+def _run_ok(argv: list[str]) -> tuple[bool, str]:
+    """(succeeded, what it printed or why it couldn't start)."""
+    try:
+        r = _run(argv)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return r.returncode == 0, (r.stderr or r.stdout or "").strip() or f"exit code {r.returncode}"
+
+
+def _claude_add(exe: str, argv: list[str], old: dict | None) -> None:
+    """``claude mcp add-json`` our entry; on failure put ``old`` (removed first: add-json won't overwrite) back."""
+    if old is not None:
+        _run_ok([exe, "mcp", "remove", SERVER_NAME, "--scope", "user"])
+    ok, said = _run_ok(argv)
+    if ok:
+        return
+    msg = f"`claude mcp add-json` failed: {said}."
+    if old is not None:
+        back = _claude_cli_argv(old, exe)
+        restored, _ = _run_ok(back)
+        msg += (" The earlier user-scope entry was put back." if restored else
+                " Putting the earlier user-scope entry back failed too; restore it with:\n  "
+                + invocation.shell_line(back))
+    raise InstallError(msg)
 
 
 def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[str], force: bool,
                  ws: Path) -> None:
     from resurrector import __version__
 
+    if not sources:
+        return  # see plan_install: no shipped skills never retires installed ones
     where = _rel(t.skills, ws)
     label = " and ".join(HOST_NAMES[h] for h in _sharers(t, ws, "skills") if h in plan.hosts) or t.label
     for name, src in sources.items():
@@ -1302,26 +1692,37 @@ def plan_uninstall(o: UninstallOptions) -> Plan:
 
 def _plan_remove_entry(plan: Plan, t: Target, ws: Path) -> None:
     where = _rel(t.config, ws)
+    left = f"{where}: the `resurrector` server there wasn't written by `agent install`; left in place."
     if t.kind == "toml":
         try:
-            text = _read_text(t.config)
-            new = toml_with_block(t.config, None)
+            cf = read_codex(t.config)
+            if cf.entry is not None and not cf.owned:
+                plan.notes.append(left)
+                return
+            new = codex_uninstall_text(cf)
         except ConfigError as e:
             plan.refusals.append(str(e))
             return
-        if new != text:
-            plan.actions.append(Action(f"remove the resurrector block from {where}", "",
+        if new != cf.text:
+            plan.actions.append(Action(f"remove the resurrector tables from {where}", "",
                                        lambda p=t.config, x=new: _write_or_delete(p, x, not x.strip())))
         return
     if t.kind == "claude-cli":
-        if is_our_entry(_read_claude_user_entry()):
-            argv = ["claude", "mcp", "remove", SERVER_NAME, "--scope", "user"]
-            if shutil.which("claude") is None:
-                plan.notes.append("`claude` isn't on PATH; remove the user-scope server with:\n  "
-                                  + invocation.shell_line(argv))
-            else:
-                plan.actions.append(Action("remove the user-scope MCP server (`claude mcp remove`)",
-                                           invocation.shell_line(argv), lambda a=argv: _run(a)))
+        old = _read_claude_user_entry()
+        if old is None:
+            return
+        if not is_our_entry(old):
+            plan.notes.append("Claude Code (user): the `resurrector` server there wasn't written by `agent install`; "
+                              "left in place.")
+            return
+        exe = _claude_exe()
+        argv = [exe or "claude", "mcp", "remove", SERVER_NAME, "--scope", "user"]
+        if exe is None:
+            plan.notes.append("`claude` isn't on PATH; remove the user-scope server with:\n  "
+                              + invocation.shell_line(argv))
+        else:
+            plan.actions.append(Action("remove the user-scope MCP server (`claude mcp remove`)",
+                                       invocation.shell_line(argv), lambda a=argv: _claude_remove(a)))
         return
     try:
         data = read_json(t.config)
@@ -1334,18 +1735,28 @@ def _plan_remove_entry(plan: Plan, t: Target, ws: Path) -> None:
     if entry is None:
         return
     if not is_our_entry(entry):
-        plan.notes.append(f"{where}: the `resurrector` entry doesn't run Resurrector's server; left in place.")
+        plan.notes.append(left)
         return
     new_servers = {k: v for k, v in servers.items() if k != SERVER_NAME}
     new_data = dict(data)
     new_data["mcpServers"] = new_servers
     empty = not new_servers and set(new_data) == {"mcpServers"}  # nothing but what install added
+    style = text_style(t.config)
     plan.actions.append(Action(f"remove mcpServers.{SERVER_NAME} from {where}" + (" (now empty: deleted)" if empty else ""),
-                               "", lambda p=t.config, d=new_data, e=empty: _write_or_delete(p, _dump_json(d), e)))
+                               "", lambda p=t.config, d=new_data, e=empty, st=style:
+                               _write_or_delete(p, _dump_json(d, st), e)))
+
+
+def _claude_remove(argv: list[str]) -> None:
+    ok, said = _run_ok(argv)
+    if not ok:
+        raise InstallError(f"`claude mcp remove` failed: {said}.")
 
 
 def _write_or_delete(path: Path, text: str, delete: bool) -> None:
-    if delete:
+    """Write ``text``, or delete the file when ``delete``. A symlinked config (a dotfile manager's) is
+    never unlinked: its target gets ``text``, so our entry leaves the target and the link stays."""
+    if delete and not path.is_symlink():
         path.unlink(missing_ok=True)
     else:
         _write_text(path, text)
@@ -1366,32 +1777,75 @@ def _prune_empty_dirs(paths: list[Path], stop: Path) -> None:
 # ---------------------------------------------------------------- status
 
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_DIST_INFO = DIST.replace("-", "_") + "-*.dist-info"
 
 
-def _server_version(argv: list[str], cache: dict) -> tuple[str | None, str | None]:
-    """(version, problem) for the install a server entry runs."""
+def _version_near(exe: str) -> str | None:
+    """The Resurrector version installed beside ``exe``, read from files only.
+
+    A console script or venv python ``<prefix>/bin/x`` (``Scripts\\x.exe`` on
+    Windows) has ``<prefix>/lib/python*/site-packages/rosbag_resurrector-*.dist-info``;
+    a pipx or uv tool link is followed to its venv. The macOS app has
+    ``Contents/Info.plist`` beside ``Contents/MacOS/resurrector``.
+    """
+    p = Path(exe)
+    if not p.is_absolute():
+        return None
+    for parent in list(p.parents)[:2]:
+        plist = parent / "Info.plist"
+        if parent.name == "Contents" and plist.is_file():
+            import plistlib
+
+            try:
+                v = plistlib.loads(plist.read_bytes()).get("CFBundleShortVersionString")
+            except (OSError, ValueError):
+                v = None
+            if isinstance(v, str) and v and "__" not in v:
+                return v
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    for prefix in _dedupe([p.parent.parent, resolved.parent.parent]):
+        metas = sorted(prefix.glob(f"lib/python*/site-packages/{_DIST_INFO}/METADATA")) + \
+            sorted(prefix.glob(f"Lib/site-packages/{_DIST_INFO}/METADATA"))
+        for meta in metas:
+            try:
+                m = re.search(r"^Version:\s*(\S+)", meta.read_text(encoding="utf-8", errors="replace"), re.M)
+            except OSError:
+                continue
+            if m:
+                return m.group(1)
+    return None
+
+
+def _server_version(argv: list[str], here: list[str] | None, cache: dict) -> tuple[str | None, str | None]:
+    """(version, problem) for the install a server entry runs, without running anything.
+
+    `agent status` may run in a cloned repo whose .mcp.json names a script
+    in the repo; starting it would skip the approval Claude Code asks for
+    and the trust Codex requires. So the version comes from the uvx pin,
+    from this install when the entry runs it, or from files next to the
+    command (:func:`_version_near`); otherwise it's unknown.
+    """
+    from resurrector import __version__
+
     key = tuple(argv)
     if key in cache:
         return cache[key]
     m = next((re.fullmatch(rf"{re.escape(DIST)}(?:\[[^\]]*\])?==(.+)", a) for a in argv
               if a.startswith(DIST)), None)
-    if m:  # uvx --from rosbag-resurrector==X: pinned, nothing to run
-        cache[key] = (m.group(1), None)
-        return cache[key]
     exe = argv[0]
-    if os.path.isabs(exe) and not os.path.exists(exe):
-        cache[key] = (None, "missing")
-        return cache[key]
-    try:
-        r = _run([*argv, "--version"], timeout=30)
-        # Rich colours `--version` when FORCE_COLOR is set, splitting the number with escapes.
-        out = _ANSI.sub("", (r.stdout or "") + (r.stderr or ""))
-        m = re.search(r"resurrector\s+(\S+)", out)
-        cache[key] = (m.group(1), None) if r.returncode == 0 and m else (None, f"`--version` exited {r.returncode}")
-    except (OSError, subprocess.TimeoutExpired) as e:
-        cache[key] = (None, f"couldn't run it ({e})")
-    return cache[key]
+    if m:  # uvx --from rosbag-resurrector==X: pinned
+        result: tuple[str | None, str | None] = (m.group(1), None)
+    elif os.path.isabs(exe) and not os.path.exists(exe):
+        result = (None, "missing")
+    elif here and argv == here:
+        result = (__version__, None)
+    else:
+        result = (_version_near(exe), None)
+    cache[key] = result
+    return result
 
 
 def _launch_argv(entry: dict) -> list[str]:
@@ -1402,17 +1856,27 @@ def _launch_argv(entry: dict) -> list[str]:
     return [str(entry.get("command") or ""), *args]
 
 
-def timeout_overruns(days: int = TIMEOUT_LOG_DAYS, limit: int = 20) -> list[dict]:
+def timeout_overruns(days: int = TIMEOUT_LOG_DAYS, limit: int = 20, homes: list[Path] | None = None) -> list[dict]:
     """Calls from the agent call log that ran past the tool timeout or were cancelled, newest last.
 
-    Reads the log line by line (it can be long when RESURRECTOR_AGENT_LOG=1
-    logs every call) and keeps at most ``limit`` entries.
+    Reads ``<home>/agent_calls.jsonl`` for each of ``homes`` (default: this
+    shell's RESURRECTOR_HOME) line by line (it can be long when
+    RESURRECTOR_AGENT_LOG=1 logs every call) and keeps at most ``limit`` entries.
     """
+    from resurrector.agent import tools
+
+    found: list[dict] = []
+    for home in _dedupe(homes or [resurrector_home()]):
+        found += _overruns_in(home / tools.CALL_LOG_FILE, days, limit)
+    found.sort(key=lambda r: str(r["ts"]))
+    return found[-limit:]
+
+
+def _overruns_in(path: Path, days: int, limit: int) -> list[dict]:
     from collections import deque
 
     from resurrector.agent import tools
 
-    path = resurrector_home() / tools.CALL_LOG_FILE
     since = datetime.now(timezone.utc) - timedelta(days=days)
     keep: deque = deque(maxlen=limit)
     try:
@@ -1445,16 +1909,21 @@ def timeout_overruns(days: int = TIMEOUT_LOG_DAYS, limit: int = 20) -> list[dict
 
 
 def status(workspace: Path, probe: bool = True) -> dict:
-    """What's installed in the workspace and for the user, and what's wrong with it."""
+    """What's installed in the workspace and for the user, and what's wrong with it.
+
+    Reads files only: no server command is run (see :func:`_server_version`).
+    """
     from resurrector import __version__
 
     ws = Path(_abs(workspace))
     try:
-        here = invocation.shell_line(launcher("auto"))
+        here_argv: list[str] | None = launcher("auto")
     except InstallError:
-        here = None
+        here_argv = None
+    here = invocation.shell_line(here_argv) if here_argv else None
     report: dict[str, Any] = {"version": __version__, "command": here, "workspace": str(ws),
-                              "scopes": {}, "problems": [], "timeout_overruns": timeout_overruns()}
+                              "scopes": {}, "problems": [], "timeout_overruns": []}
+    homes = [resurrector_home()]
     cache: dict = {}
     for scope in ("project", "user"):
         hosts = {}
@@ -1476,19 +1945,20 @@ def status(workspace: Path, probe: bool = True) -> dict:
             where = f"{HOST_NAMES[host]} ({scope})"
             if entry is not None:
                 argv = _launch_argv(entry)
-                e_info: dict[str, Any] = {"command": invocation.shell_line(argv), "ours": is_our_entry(entry),
-                                          "allowed_roots": _split_paths((entry.get("env") or {}).get(ALLOWED_ROOTS_ENV)),
+                env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+                e_info: dict[str, Any] = {"command": invocation.shell_line(argv), "ours": our_entry(t) is not None,
+                                          "allowed_roots": _split_paths(env.get(ALLOWED_ROOTS_ENV)),
                                           "timeout_sec": existing_settings(t, entry).timeout_sec}
+                if isinstance(env.get(HOME_ENV), str) and env[HOME_ENV].strip():
+                    homes.append(Path(env[HOME_ENV]).expanduser())  # where that server logs its calls
                 if probe and argv[0]:
-                    version, problem = _server_version(argv, cache)
+                    version, problem = _server_version(argv, here_argv, cache)
                     e_info["version"] = version
                     if problem == "missing":
                         report["problems"].append(
                             f"{where}: the server command {argv[0]} no longer exists (a rebuilt or deleted "
                             f"environment?). Run `{invocation.command_line('agent', 'install', '--for', host, *(['--user'] if scope == 'user' else []))}`.")
-                    elif problem:
-                        report["problems"].append(f"{where}: can't check the server command {argv[0]}: {problem}.")
-                    elif version != __version__:
+                    elif version is not None and version != __version__:
                         report["problems"].append(f"{where}: the server runs {version}, this is {__version__}.")
                 info["entry"] = e_info
             else:
@@ -1502,4 +1972,5 @@ def status(workspace: Path, probe: bool = True) -> dict:
                                               f"Run install again to update it.")
             hosts[host] = info
         report["scopes"][scope] = hosts
+    report["timeout_overruns"] = timeout_overruns(homes=homes)
     return report
