@@ -1,0 +1,290 @@
+# Agent eval tasks (design doc "Pilot design"; plan "Agent eval").
+#
+# Every task:
+#   id          stable name; results and decision rules key on it
+#   sets        pilot (the 10-task pilot) and/or full (the ~25-task eval)
+#   bag         a key from bench/agent_eval/bags.py
+#   informs     which tool-shape decision the task feeds
+#   prompt      what the agent gets. {bag} is the bag's path as the run sees
+#               it, {msg_dir} the .msg folder copied into the workspace.
+#               Every prompt states its definitions, so one answer is right.
+#   answer      the ANSWER line's format; the runner appends
+#               "Finish with one line: `ANSWER: <answer>`".
+#   truth       a function in truth.py and its arguments; the expected
+#               answer is computed from the bag, never typed here.
+#   check       how the ANSWER line (or the file it names) is graded;
+#               see checkers.py.
+#   prescribed  the registry calls the skills prescribe, in order, with the
+#               argument values an agent following them would pass.
+#               Values may use {bag} and {msg_dir}. Arguments left out are
+#               free (a window chosen around an event, say); `example` shows
+#               a free value without comparing it. The rename / re-default
+#               rule compares agents' calls against `args` only.
+#               not_in_registry lists prescribed arguments the tool doesn't
+#               have yet (a test fails once it gains them, so the entry
+#               gets updated).
+#
+# Times: seconds from the bag's first message log time, the earliest log
+# time of any message in the bag. Tolerances (design doc): times 0.01 s,
+# values 1e-4 relative, counts exact. A time on a topic faster than 50 Hz
+# gets less than half its sample period instead (t02: 100 Hz, 0.004 s;
+# t08: 200 Hz, 0.002 s), so an answer one message off fails. A gap length
+# gets 0.001 s: 0.01 s would pass the median interval for a 12.5 ms gap.
+#
+# agrees_with names a Resurrector tool whose output is the task's answer on
+# this bag, when the task's definition was chosen with that in view (D4).
+# Reported with the results, so a Resurrector-arm win there reads as such.
+
+version: 1
+
+# Appended to every prompt, before the ANSWER line.
+time_definition: >-
+  Times are seconds from the bag's first message log time (the earliest log
+  time of any message in the bag), not wall-clock time, unless the question
+  asks for wall-clock time.
+
+tasks:
+
+  - id: t01_drops
+    sets: [pilot, full]
+    bag: drops
+    informs: time base, cache
+    prompt: >-
+      The ROS 2 bag {bag} has exactly one topic that drops messages. A drop is
+      an interval between two consecutive messages on a topic that is longer
+      than 2.5 times that topic's median interval between consecutive
+      messages. Which topic drops messages, and over what span? The span runs
+      from the log time of the last message before the topic's first drop to
+      the log time of the first message after its last drop.
+    answer: "topic=<topic name> start=<seconds> end=<seconds>"
+    truth: {fn: drop_window, factor: 2.5}
+    # 1.5x and 2.5x both clear the float margin; 2.5x was picked partly because
+    # health_check's time_gaps (2.0x the running mean interval) give the same
+    # span on this bag. NEEDS USER: keep, or pick the factor from the margin alone.
+    agrees_with: health_check
+    check:
+      kind: fields
+      fields:
+        topic: {kind: exact}
+        start: {kind: number, abs: 0.01}
+        end: {kind: number, abs: 0.01}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: health_check, args: {bag: "{bag}"}}
+
+  - id: t02_speed
+    sets: [pilot, full]
+    bag: drops
+    informs: find_events, read_series
+    prompt: >-
+      In the ROS 2 bag {bag}, call the speed of joint_5 the absolute value of
+      velocity[5] on /joint_states (sensor_msgs/JointState; index 5 is the
+      sixth joint). Find every interval where the speed exceeds 2.0.
+      An interval is a maximal run of consecutive /joint_states messages whose
+      speed is above 2.0; give it as [log time of its first message, log time
+      of its last message].
+    answer: "[[<start>, <end>], [<start>, <end>], ...] as a JSON list, in time order"
+    truth: {fn: threshold_intervals, topic: /joint_states, field: "velocity[5]", threshold: 2.0, absolute: true}
+    check: {kind: intervals, abs: 0.004}
+    prescribed:
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states}}
+      - {tool: find_events, args: {bag: "{bag}", topic: /joint_states}, example: {where: 'pl.col("velocity.5").abs() > 2.0'}}
+
+  - id: t03_stall
+    sets: [pilot, full]
+    bag: stall
+    informs: single triage tool
+    prompt: >-
+      The operator says the robot recorded in {bag} stopped moving at about
+      t = 14.5 s. Find out why: one topic stalled, meaning it stopped
+      publishing for a while. Which topic stalled, and when did the stall
+      begin? The stall begins at the log time of that topic's last message
+      before the silence.
+    answer: "topic=<topic name> stall=<seconds>"
+    truth: {fn: stall}
+    check:
+      kind: fields
+      fields:
+        topic: {kind: exact}
+        stall: {kind: number, abs: 0.5}
+    # The triage skill: summary, health, events, explain, one frame (design: 5 calls).
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: health_check, args: {bag: "{bag}"}}
+      - {tool: find_events, args: {bag: "{bag}"}}
+      - {tool: explain_window, args: {bag: "{bag}"}}
+      - {tool: get_frame, args: {bag: "{bag}", topic: /camera/rgb}}
+
+  - id: t04_camera_gap
+    sets: [pilot, full]
+    bag: camgap
+    informs: get_frame rule
+    prompt: >-
+      The camera topic /camera/rgb in the ROS 2 bag {bag} has gaps. A gap is
+      an interval between consecutive /camera/rgb messages longer than 3
+      times the topic's median interval. At the first gap, what are the log
+      times of the last frame before it and the first frame after it?
+    answer: "before=<seconds> after=<seconds>"
+    truth: {fn: first_gap, topic: /camera/rgb, factor: 3.0}
+    check:
+      kind: fields
+      fields:
+        before: {kind: number, abs: 0.01}
+        after: {kind: number, abs: 0.01}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: health_check, args: {bag: "{bag}", topics: [/camera/rgb]}}
+      - {tool: get_frame, args: {bag: "{bag}", topic: /camera/rgb}}
+
+  - id: t05_sync
+    sets: [pilot, full]
+    bag: sync_fast_vs_slow
+    informs: merge sync_topics into export
+    prompt: >-
+      Time-align /imu/data onto /joint_states in the ROS 2 bag {bag}: for each
+      /joint_states message, take the /imu/data message whose log time is
+      nearest to it, counting it as a match only if the two log times differ
+      by at most 50 ms; on a tie, take the later /imu/data message. Keep one
+      row per /joint_states message that has a match, in time order, and
+      include the matched message's linear_acceleration.x as a column. Write
+      the table as Parquet to ./answer/synced.parquet.
+    answer: "<number of rows written>"
+    truth: {fn: sync_nearest, anchor: /joint_states, other: /imu/data, field: linear_acceleration.x, tolerance_ms: 50}
+    check: {kind: parquet_sync, path: answer/synced.parquet, column: 'linear_acceleration.?x', rel: 1.0e-9}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: sync_topics, args: {bag: "{bag}", topics: [/joint_states, /imu/data], method: nearest, tolerance_ms: 50, anchor: /joint_states}}
+
+  - id: t06_lerobot
+    sets: [pilot, full]
+    bag: demo
+    informs: merge sync_topics into export
+    prompt: >-
+      Export the camera /camera/rgb and the joint states /joint_states from the
+      ROS 2 bag {bag} to a LeRobot dataset at 10 frames per second, written to
+      ./answer/lerobot/ so that lerobot's LeRobotDataset can load it from that
+      folder.
+    answer: "<number of frames in the dataset>"
+    truth: {fn: lerobot_frames, topics: [/camera/rgb, /joint_states], fps: 10}
+    check: {kind: lerobot, path: answer/lerobot, frames_abs: 1}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: export, args: {bag: "{bag}", topics: [/camera/rgb, /joint_states], format: lerobot, fps: 10}}
+    # The export tool has no fps (or downsample) argument: LeRobot exports
+    # through it use the 30 fps default. `resurrector export --preset lerobot
+    # --downsample 10` (a human command, off-registry) is the way today.
+    not_in_registry: {export: [fps]}
+
+  - id: t07_custom_msg
+    sets: [pilot, full]
+    bag: undecodable
+    msg_dir: true
+    informs: undecodable fallback error, custom-messages skill
+    prompt: >-
+      What is the mean of the field x over every /gizmo message in the ROS 2
+      bag {bag}? /gizmo uses a custom message type; its .msg definition is
+      somewhere in this workspace.
+    answer: "mean=<number>"
+    truth: {fn: field_mean, topic: /gizmo, field: x, msg_dir: true}
+    check:
+      kind: fields
+      fields:
+        mean: {kind: number, rel: 1.0e-4}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: load_definitions, args: {path: "{msg_dir}"}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /gizmo, fields: [x]}}
+
+  - id: t08_real_gap
+    sets: [pilot, full]
+    bag: construction_17gb
+    informs: real-bag lane (17.5 GB)
+    prompt: >-
+      In the ROS 2 bag {bag} (17.5 GB), what is the largest interval between
+      the log times of two consecutive /livox/imu messages, and at what time
+      does it start (the log time of the earlier of the two messages)?
+    answer: "gap=<seconds> start=<seconds>"
+    truth: {fn: largest_gap, topic: /livox/imu}
+    check:
+      kind: fields
+      fields:
+        gap: {kind: number, abs: 0.001}
+        start: {kind: number, abs: 0.002}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /livox/imu}}
+
+  - id: t09_real_extrema
+    sets: [pilot, full]
+    bag: garmi_010
+    informs: real-bag lane, read_series budget
+    prompt: >-
+      In the ROS 2 bag {bag}, what are the largest and the smallest value of
+      position[0] (the first joint) on
+      /garmi/left/franka_robot_state_broadcaster/measured_joint_states, over
+      every message in the bag?
+    answer: "max=<number> min=<number>"
+    truth: {fn: field_extrema, topic: /garmi/left/franka_robot_state_broadcaster/measured_joint_states, field: "position[0]"}
+    check:
+      kind: fields
+      fields:
+        max: {kind: number, rel: 1.0e-4}
+        min: {kind: number, rel: 1.0e-4}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /garmi/left/franka_robot_state_broadcaster/measured_joint_states, fields: [position.0]}}
+
+  - id: t10_real_counts
+    sets: [pilot, full]
+    bag: lidar_tactile
+    informs: real-bag lane, per-topic counts in a window
+    prompt: >-
+      In the ROS 2 bag {bag}, how many messages do /joint_states and
+      /camera/camera/color/image_raw/compressed each have with a log time in
+      the window [5.0 s, 12.5 s), that is at least 5.0 s and less than 12.5 s?
+    answer: "n1=<count on /joint_states> n2=<count on /camera/camera/color/image_raw/compressed>"
+    truth: {fn: window_counts, topics: [/joint_states, /camera/camera/color/image_raw/compressed], start: 5.0, end: 12.5}
+    check:
+      kind: fields
+      fields:
+        n1: {kind: exact_int}
+        n2: {kind: exact_int}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      # explain_window lists at most 30 active topics, by count; this bag has
+      # 60, and the camera topic isn't among the 30. topic_stats per topic does.
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states, start: 5.0, end: 12.5}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /camera/camera/color/image_raw/compressed, start: 5.0, end: 12.5}}
+
+  # Full eval only (step 9). Drafts with working truth and checkers; the
+  # pilot doesn't run them.
+
+  - id: t11_imu_rate
+    sets: [full]
+    bag: demo
+    informs: lookups
+    prompt: >-
+      What is the average message rate of /imu/data in the ROS 2 bag {bag}, in
+      Hz? Use (messages - 1) / (last log time - first log time) on that topic.
+    answer: "rate=<Hz>"
+    truth: {fn: topic_rate, topic: /imu/data}
+    check:
+      kind: fields
+      fields:
+        rate: {kind: number, rel: 1.0e-3}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+
+  - id: t12_wall_clock
+    sets: [full]
+    bag: lidar_tactile
+    informs: wall-clock times (R3-33)
+    prompt: >-
+      The ROS 2 bag {bag} was recorded on a robot. At what wall-clock time, in
+      UTC, does it start? Use the bag's first message log time, which is
+      nanoseconds since the Unix epoch.
+    answer: "<UTC time as ISO 8601, e.g. 2026-01-31T12:34:56.789Z>"
+    truth: {fn: start_utc}
+    check: {kind: utc_time, abs: 1.0}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}

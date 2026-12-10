@@ -1,0 +1,34 @@
+# Agent eval 20261209T094356Z-codex-smoke
+
+resurrector 0.9.0 at `aba844f10`, hosts codex codex-cli 0.172.0, settings {"claude_model": "fable", "claude_effort": "xhigh", "max_budget_usd": 5.0, "codex_model": "gpt-6-astra", "codex_effort": "high", "codex_tool_timeout_sec": 300}. 
+
+**Not a release build** (a modified tree): the tool outputs these agents saw can differ from what ships. Quote numbers from a run on the release candidate.
+
+## By arm
+
+| Host | Arm | Runs | Correct | Median tokens | Median $ | Total $ | Median s | Registry calls | Over MCP | Off-registry cmds | Installs tried | Flagged runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| codex | 3 | 1 | 1/1 | 91,695 |  | 0 | 22.20 | 2 | 100% | 1 | 0 | 1 |
+
+
+## By task
+
+| Host | Task | Arm | Runs | Correct | Statuses | Median tokens | Median $ | Median s | Registry calls | Off-registry | Peak MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| codex | t01_drops | 3 | 1 | 1 | correct:1 | 91,695 |  | 22.20 | 2 | 1 | 344 |
+
+
+Task definitions chosen to agree with a tool's output on their bag (tasks.yaml `agrees_with`): t01_drops (health_check). A Resurrector-arm win there is partly by construction.
+
+
+## Decision rules
+
+- **merge sync_topics into export**: doesn't fire. arm 2 t05_sync 0/0, t06_lerobot 0/0; arm 3 t05_sync 0/0, t06_lerobot 0/0
+- **single triage tool**: doesn't fire. arm 2 no runs; arm 3 no runs
+- **lower read_series sizes**: doesn't fire. arm 2 0/0 truncated; arm 3 0/0 truncated
+- **rename or re-default an argument**: doesn't fire. Candidates: none
+
+
+## Runs to look at
+
+- `t01_drops-a3-codex-r1`: no starting-state record (codex debug prompt-input)

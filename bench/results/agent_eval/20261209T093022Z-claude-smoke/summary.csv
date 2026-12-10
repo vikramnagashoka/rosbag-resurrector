@@ -1,0 +1,4 @@
+host,task,arm,runs,correct,statuses,median_wall_s,median_tokens,median_output_tokens,median_cost_usd,median_registry_calls,median_off_registry,peak_rss_mb_max
+claude,t01_drops,1,1,1,correct:1,40.4,37020.0,2382.0,0.3274,0.0,2.0,310.8
+claude,t01_drops,2,1,1,correct:1,48.1,63977.0,2683.0,0.4313,0.0,3.0,326.6
+claude,t01_drops,3,1,1,correct:1,50.4,93989.0,2667.0,0.5582,2.0,2.0,465.3

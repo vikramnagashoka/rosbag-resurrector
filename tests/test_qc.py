@@ -245,5 +245,9 @@ class TestQCCLI:
         assert rc == 1
         assert json.loads(out)["summary"]["n_bags"] == 0  # the report still prints
         assert "No .mcap bags found" in err and "nothing was checked" in err
+        # The --json path once skipped the text branch's local import, so the
+        # message line raised UnboundLocalError; its traceback quotes the line,
+        # which is why the substring check above passed on the crash.
+        assert "Traceback" not in err and "Error" not in err
         # Without the gate flag it's still a report, exit 0.
         assert _run_cli(str(empty))[0] == 0
