@@ -160,3 +160,22 @@ class TestDiffAPI:
         client = TestClient(api_mod.app)
         r = client.get("/api/diff", params={"bag_a_id": 999, "bag_b_id": 998})
         assert r.status_code == 404
+
+
+def test_fail_on_change_fails_two_healthy_runs_of_different_length(tmp_dir):
+    # Pins the 0.10.0 call (R9): any message-count change is a change, so
+    # --fail-on-change fits fixed-length or replayed runs only, and the
+    # help text and the ci-gate skill say so. Would catch the skill or the
+    # help promising "topic set, types or rates" while counts fail it too.
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    a = generate_bag(tmp_dir / "short.mcap", BagConfig(duration_sec=2.0))
+    b = generate_bag(tmp_dir / "long.mcap", BagConfig(duration_sec=3.0))
+    r = CliRunner().invoke(app, ["diff", str(a), str(b), "--fail-on-change", "--json", "-"])
+    assert r.exit_code == 1
+    kinds = {c["kind"] for c in json.loads(r.stdout)["topic_changes"]}
+    assert kinds == {"count"}
+    help_text = " ".join(CliRunner().invoke(app, ["diff", "--help"], env={"COLUMNS": "200"}).stdout.split())
+    assert "message count" in help_text and "different length fail" in help_text

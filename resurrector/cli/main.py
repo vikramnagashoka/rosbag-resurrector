@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
 
+from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.core.export import TENSORFLOW_WHERE
 
@@ -187,6 +188,34 @@ def _open_datasets(db: Path | None = None):
     return _open_db(DatasetManager, db)
 
 
+# --json on the read commands: one option (json_option), one writer
+# (emit_json), in resurrector.cli.jsonout so other CLI modules share them.
+
+
+def _tool_context():
+    """The agent-tool context a read command's ``--json`` runs tools in:
+    the path the user typed is read as is (no allowed roots) and the
+    decoders are the command's own (see ``COMMAND_SURFACE``)."""
+    from resurrector.agent import tools as agent_tools
+
+    return agent_tools.make_context(surface=agent_tools.COMMAND_SURFACE)
+
+
+def _tool_result(name: str, args: dict, ctx) -> dict:
+    """An agent tool's result for a read command's ``--json``: the dict
+    ``resurrector tool`` prints. A tool error is a one-line error on stderr
+    and exit 1 (2 for a bug), like the command without --json."""
+    from resurrector.agent import tools as agent_tools
+
+    result = agent_tools.call(name, args, ctx)
+    err = result.get("error")
+    if err:
+        hint = f" {err['hint']}" if err.get("hint") else ""
+        err_console.print(f"[red]{rich_escape(err.get('message', ''))}{rich_escape(hint)}[/red]")
+        raise typer.Exit(2 if err.get("code") == "internal_error" else 1)
+    return result
+
+
 def _print_version_and_exit(value: bool) -> None:
     """`--version` callback. Typer doesn't add this automatically."""
     if not value:
@@ -360,6 +389,10 @@ def info(
         help="Path to a bag file (.mcap, .bag, or .db3). "
              "e.g. resurrector info experiment.mcap",
     )],
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the summary as JSON instead of the table: the bag_summary agent "
+        "tool's result, with health scores. e.g. --json info.json",
+    )] = None,
 ):
     """Print a detailed summary of a single bag: topics, message counts, duration, health.
 
@@ -367,20 +400,85 @@ def info(
     as a formatted table. Useful as a "what's in this file?" first
     inspection before scanning into the index.
 
-    Example:
+    With **--json** you get the same summary as the `bag_summary` agent
+    tool (`resurrector tool bag_summary`), plus each topic's health score.
+
+    Examples:
       resurrector info experiment.mcap
+
+      resurrector info experiment.mcap --json -
     """
     from resurrector.cli.formatters import print_bag_info
     from resurrector.cli.undecodable import info_note
 
     bf = _open_bag(path)
+    if json_output is not None:
+        emit_json(_info_payload(path)[0], json_output, "Bag info")
+        return
     health = bf.health_report()
     print_bag_info(bf.metadata, health, bf.path.stat().st_size)
     info_note(bf.undecodable_topics())
 
 
+def _info_payload(path: Path) -> tuple[dict, dict]:
+    """``info --json``: the bag_summary tool's dict, with the bag's health
+    score filled in (as the table shows it) and each listed topic's, held
+    to the agent output budget as printed (indent 2), like a tool result.
+
+    Returns the payload and the health_check result it used (quicklook
+    adds its issues).
+    """
+    ctx = _tool_context()
+    health = _tool_result("health_check", {"bag": str(path)}, ctx)
+    summary = _tool_result("bag_summary", {"bag": str(path)}, ctx)
+    summary["health_score"] = health["score"]
+    summary.pop("health_hint", None)  # "run health_check": it just ran
+    scores = health["topic_scores"]
+    summary["topics"] = [{**t, "health_score": scores.get(t["topic"])} for t in summary["topics"]]
+    return _fit_printed(summary), health
+
+
+def _fit_printed(payload: dict, earlier: dict | None = None) -> dict:
+    """``payload`` held to the agent output budget as ``--json -`` prints it
+    (indent 2, then a newline), the budget record included.
+
+    ``budget.finalize`` measures compact JSON, about 25% smaller than the
+    printed text, so its target shrinks until the printed text fits. The
+    record then names the real budget, keeps the trims made earlier (the
+    payload's own record, and ``earlier``: another tool result merged in),
+    and gives each cut list its real total (``<key>_total``) where the
+    payload has one.
+    """
+    import copy
+
+    from resurrector.agent import budget
+
+    limit = budget.max_bytes()
+    before = {**(earlier or {}), **((payload.get("budget") or {}).get("trimmed") or {})}
+    target = limit
+    while True:
+        out = budget.finalize(copy.deepcopy(payload), budget=target)
+        trimmed = {k: dict(v) for k, v in before.items() if k in out}
+        for key, info in ((out.get("budget") or {}).get("trimmed") or {}).items():
+            trimmed[key] = {"total": max(info["total"], trimmed.get(key, {}).get("total", 0)), "kept": info["kept"]}
+        for key, info in trimmed.items():
+            total = out.get(f"{key}_total")
+            if isinstance(total, int) and total > info["total"]:
+                info["total"] = total
+        if trimmed:
+            out["truncated"] = True
+            out["budget"] = {"max_bytes": limit, "trimmed": trimmed,
+                             "hint": (out.get("budget") or payload.get("budget") or {}).get("hint")
+                             or "Output was trimmed to fit the agent budget."}
+        size = len(json.dumps(out, indent=2).encode()) + 1
+        if size <= limit or target <= 1024:
+            return out
+        target = max(1024, target * limit // size - 64)
+
+
 @app.command()
 def health(
+    ctx: typer.Context,
     path: Annotated[Path, typer.Argument(
         help="A single bag file or a directory of bags. Directories are "
              "scanned recursively and every found bag gets its own report. "
@@ -395,6 +493,10 @@ def health(
         help="Write the report to this path instead of stdout. Only used "
              "with --format json. e.g. -o report.json",
     )] = None,
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the report as JSON to this path: the same report as "
+        "--format json --output PATH.",
+    )] = None,
 ):
     """Score every bag for data-quality issues — dropped messages, time gaps, anomalies.
 
@@ -408,9 +510,23 @@ def health(
           resurrector health experiment.mcap
 
       Whole directory, machine-readable JSON output:
-          resurrector health ./bags --format json --output report.json
+          resurrector health ./bags --json report.json
+
+      JSON on stdout (same as --format json):
+          resurrector health experiment.mcap --json -
     """
     from resurrector.cli.formatters import print_health_report
+
+    # --json DEST is --format json with DEST as the output ("-" = stdout), so
+    # both spellings share one code path and write the same bytes.
+    if json_output is not None:
+        if output is not None:
+            ctx.fail("Pass --json PATH or --format json --output PATH, not both.")
+        format = "json"
+    elif format == "json":
+        json_output = output or Path("-")
+        if is_stdout(json_output):
+            route_stdout_to_stderr(ctx)
 
     unreadable = 0
     if path.is_dir():
@@ -455,14 +571,9 @@ def health(
                     k: v.score for k, v in report.topic_scores.items()
                 },
             }
-        json_str = json.dumps(json_data, indent=2)
-        if output:
-            output.write_text(json_str)
-            console.print(f"[green]Report saved to {output}[/green]")
-        else:
-            # Not console.print: Rich wraps long lines (a long bag path key
-            # broke the JSON when piped) and reads [brackets] as markup.
-            sys.stdout.write(json_str + "\n")
+        # Not console.print: Rich wraps long lines (a long bag path key
+        # broke the JSON when piped) and reads [brackets] as markup.
+        emit_json(json_data, json_output, "Report")
     if unreadable:
         raise typer.Exit(1)
 
@@ -474,13 +585,14 @@ def qc(
              "recursively for .mcap. e.g. resurrector qc bag_a.mcap bag_b.mcap "
              "or resurrector qc /data/bags",
     )],
-    json_output: Annotated[Optional[Path], typer.Option("--json",
-        help="Write the QC report as JSON to this path (machine-readable, "
-             "stable schema). Suitable for CI gating. e.g. --json qc.json",
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the QC report as JSON to this path (machine-readable, "
+        "stable schema). Suitable for CI gating. e.g. --json qc.json.",
     )] = None,
     fail_on_error: Annotated[bool, typer.Option("--fail-on-error",
         help="Exit non-zero if the report contains any 'error'-severity "
-             "issues. Useful for CI pipelines. e.g. --fail-on-error",
+             "issues, or if no bag was found to check. Useful for CI "
+             "pipelines. e.g. --fail-on-error",
     )] = False,
     anomalies: Annotated[bool, typer.Option("--anomalies",
         help="Also run relative cross-bag outlier detection and rank the "
@@ -518,8 +630,7 @@ def qc(
     report = run_qc(paths, detect_anomalies=anomalies)
 
     if json_output:
-        json_output.write_text(report.to_json())
-        console.print(f"[green]QC report saved to {json_output}[/green]")
+        emit_json(report.to_dict(), json_output, "QC report")
     else:
         # Render to console
         console.print(
@@ -552,7 +663,6 @@ def qc(
 
         # Anomaly ranking (only populated with --anomalies)
         if report.anomaly_ranking:
-            from rich.markup import escape as rich_escape
             console.print("\n[bold]Most suspicious bags[/bold] [dim](relative outliers)[/dim]")
             ranked = [r for r in report.anomaly_ranking if r["score"] > 0]
             if not ranked:
@@ -570,8 +680,6 @@ def qc(
             )
 
         # Fleet issues
-        from rich.markup import escape as rich_escape
-
         if report.fleet_issues:
             console.print("\n[bold]Cross-bag findings[/bold]")
             for issue in report.fleet_issues:
@@ -612,6 +720,12 @@ def qc(
 
     if fail_on_error and report.n_errors > 0:
         raise typer.Exit(code=1)
+    if fail_on_error and report.n_bags == 0:
+        # An artifact step that fetched nothing, or a wrong folder: a gate
+        # that checked nothing must not pass.
+        where = ", ".join(str(p) for p in paths)
+        err_console.print(f"[red]No .mcap bags found in {rich_escape(where)}, so nothing was checked.[/red]")
+        raise typer.Exit(code=1)
 
 
 @app.command(name="list")
@@ -637,11 +751,16 @@ def list_bags(
         help="Path to a non-default index database. Defaults to "
              "~/.resurrector/index.db. e.g. --db /data/myindex.db",
     )] = None,
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the list as JSON: per bag its path, duration, start, size, "
+        "counts, health score and tags. e.g. --json bags.json",
+    )] = None,
 ):
     """List bags in the index, optionally filtered by date, topic, or health score.
 
     Filters compose with AND — passing --after, --has-topic, and
-    --min-health together returns bags matching all three.
+    --min-health together returns bags matching all three. Shows the 100
+    most recent matches.
 
     Examples:
       Everything in the index:
@@ -649,18 +768,57 @@ def list_bags(
 
       Recent clean bags with IMU data:
           resurrector list --after 2026-01-01 --has-topic /imu/data --min-health 80
+
+      As JSON on stdout:
+          resurrector list --has-topic /imu/data --json -
     """
     from resurrector.cli.formatters import print_bag_list
 
     index = _open_index(db)
+    # One more than the table shows, so the JSON can say there are more.
     bags = index.list_bags(
         after=after,
         before=before,
         has_topic=has_topic,
         min_health=min_health,
+        limit=LIST_LIMIT + 1 if json_output is not None else LIST_LIMIT,
     )
-    print_bag_list(bags)
     index.close()
+    if json_output is not None:
+        emit_json(_list_payload(bags), json_output, "Bag list")
+        return
+    print_bag_list(bags)
+
+
+LIST_LIMIT = 100  # rows `resurrector list` shows (the index's list_bags default)
+
+
+def _list_payload(bags: list[dict]) -> dict:
+    """``list --json``: one entry per bag, keyed like find_bags entries."""
+    from datetime import datetime, timezone
+
+    def utc(ns):
+        return None if ns is None else datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).isoformat()
+
+    entries = [{
+        "id": b["id"],
+        "path": b["path"],
+        "format": b.get("format"),
+        "size_bytes": b.get("size_bytes"),
+        "start_utc": utc(b.get("start_time_ns")),
+        "start_ns": b.get("start_time_ns"),
+        "duration_sec": b.get("duration_sec"),
+        "message_count": b.get("message_count"),
+        "topic_count": len(b.get("topics", [])),
+        "health_score": b.get("health_score"),
+        "tags": [f"{t['key']}:{t['value']}" for t in b.get("tags", [])],
+    } for b in bags[:LIST_LIMIT]]
+    payload: dict = {"bags": entries, "count": len(entries)}
+    if len(bags) > LIST_LIMIT:
+        payload["truncated"] = True
+        payload["hint"] = (f"Showing the {LIST_LIMIT} most recent matches. Narrow with "
+                           f"--after, --before, --has-topic or --min-health.")
+    return payload
 
 
 @app.command(epilog=(
@@ -669,6 +827,7 @@ def list_bags(
     f"tensorflow, which the extra installs on {TENSORFLOW_WHERE}."
 ))
 def export(
+    ctx: typer.Context,
     path: Annotated[Optional[Path], typer.Argument(
         help="Path to a bag file (.mcap). Not needed with --list-presets. "
              "e.g. resurrector export experiment.mcap --preset lerobot",
@@ -747,6 +906,11 @@ def export(
     skip_undecodable: Annotated[bool, typer.Option("--skip-undecodable",
         help=SKIP_HELP,
     )] = False,
+    json_output: Annotated[Optional[Path], json_option(
+        "Write a summary of the finished export as JSON: the folder, the files "
+        "written (first 50) and their sizes, the topics left out. With "
+        "--list-presets, the presets. e.g. --json export.json",
+    )] = None,
 ):
     """Export bag data to ML-ready formats — Parquet, HDF5, NumPy, Zarr, LeRobot, RLDS.
 
@@ -779,6 +943,11 @@ def export(
     from resurrector.core.export import PRESETS, ExportError
 
     # --list-presets short-circuits to a table dump and exits
+    if list_presets_flag and json_output is not None:
+        from dataclasses import asdict
+
+        emit_json({"presets": [asdict(p) for p in PRESETS.values()]}, json_output, "Presets")
+        raise typer.Exit()
     if list_presets_flag:
         from rich.table import Table
         t = Table(title="Export presets", show_header=True, header_style="bold")
@@ -816,10 +985,7 @@ def export(
         raise typer.Exit()
 
     if path is None:
-        import click
-        raise click.UsageError(
-            "Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot"
-        )
+        ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
     from resurrector.core.exceptions import UndecodableTopicError
@@ -848,6 +1014,10 @@ def export(
             except ValueError:
                 err_console.print(f"[red]--split {rich_escape(repr(item))}: ratio must be numeric[/red]")
                 raise typer.Exit(2)
+
+    # What the output folder already holds, so --json lists only this run's
+    # files (the default ./export is reused across runs).
+    before = _files_under(output) if json_output is not None else {}
 
     # Errors go to stderr, unwrapped: an ExportError has one failed column
     # per line, which hard wrapping at 80 columns would break up.
@@ -895,13 +1065,66 @@ def export(
         raise typer.Exit(1)
 
     if left_out:
-        undecodable.left_out_note(left_out)
+        undecodable.left_out_note(left_out)  # stderr with --json -
+    if json_output is not None:
+        emit_json(_export_payload(path, Path(result_path), format, preset, split_dict, left_out, before),
+                  json_output, "Export summary")
+        return
     console.print(f"[green]Exported to {result_path}[/green]")
     if preset:
         console.print(f"[dim]Used preset: {preset}[/dim]")
     if split_dict:
         names = ", ".join(split_dict.keys())
         console.print(f"[dim]Split ({split_strategy}): {names}[/dim]")
+
+
+def _files_under(root: Path) -> dict[str, tuple[int, int]]:
+    """Every file under ``root`` (a file: just it) as absolute path ->
+    (size, mtime_ns). Folders starting with "." (.git, .venv) are skipped:
+    no exporter writes there, and `-o .` would otherwise walk them."""
+    import os
+
+    root = root.resolve()
+    if root.is_file():
+        st = root.stat()
+        return {str(root): (st.st_size, st.st_mtime_ns)}
+    out: dict[str, tuple[int, int]] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            try:
+                st = os.stat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            out[os.path.join(dirpath, name)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _export_payload(bag: Path, result: Path, format: Optional[str], preset: Optional[str],
+                    split: Optional[dict], left_out: list, before: dict[str, tuple[int, int]]) -> dict:
+    """``export --json``: keyed like the export agent tool's result (bag,
+    format, path, files, files_total, bytes), plus the preset, the split
+    and the topics left out as undecodable. ``files`` and ``bytes`` count
+    what this run wrote: files new or changed since ``before``
+    (:func:`_files_under` of the output folder before the export)."""
+    from resurrector.agent import budget
+    from resurrector.agent.tools import EXPORT_FILE_CAP
+    from resurrector.core.export import resolve_preset
+
+    format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
+    base = result.resolve() if result.is_dir() else result.resolve().parent
+    found = [(str(Path(p).relative_to(base)), size)
+             for p, (size, mtime) in sorted(_files_under(result).items()) if before.get(p) != (size, mtime)]
+    files, meta = budget.cap_list([{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
+                                  hint="The folder holds the rest.")
+    return {
+        "bag": str(bag.resolve()), "format": format, "preset": preset,
+        "path": str(result.resolve()), "files": files, "files_total": meta["total"],
+        "bytes": sum(n for _, n in found),
+        "split": split,
+        "skipped_topics": [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason}
+                           for t in left_out],
+    }
 
 
 @app.command()
@@ -1023,8 +1246,8 @@ def benchmark(
         help="Write the current metric values to the --baseline path and exit "
              "(captures a new baseline). e.g. --update-baseline",
     )] = False,
-    json_output: Annotated[Optional[Path], typer.Option("--json",
-        help="Write the benchmark report as JSON. e.g. --json bench.json",
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the benchmark report as JSON. e.g. --json bench.json.",
     )] = None,
     fail_on_regression: Annotated[bool, typer.Option("--fail-on-regression",
         help="Exit non-zero if any metric regressed past its tolerance. "
@@ -1073,6 +1296,8 @@ def benchmark(
             raise typer.Exit(1)
         baseline.write_text(json.dumps(values, indent=2))
         console.print(f"[green]Baseline ({len(values)} metrics) written to {baseline}[/green]")
+        if json_output:  # no report to write: the values just captured
+            emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
         return
 
     baseline_values = None
@@ -1094,8 +1319,7 @@ def benchmark(
             undecodable.ask(e.topics, can_skip=False)
 
     if json_output:
-        json_output.write_text(report.to_json())
-        console.print(f"[green]Benchmark report saved to {json_output}[/green]")
+        emit_json(report.to_dict(), json_output, "Benchmark report")
     else:
         table = Table(title=f"Benchmark: {bag.name}")
         table.add_column("Metric")
@@ -1129,15 +1353,17 @@ def diff(
     bag2: Annotated[Path, typer.Argument(
         help="Second bag (the comparison / 'after'). e.g. experiment.mcap",
     )],
-    json_output: Annotated[Optional[Path], typer.Option("--json",
-        help="Write the structured diff as JSON to this path (stable schema, "
-             "CI-friendly): topics added/removed, type/schema/rate/count "
-             "changes, duration + message deltas. e.g. --json diff.json",
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the structured diff as JSON to this path (stable schema, "
+        "CI-friendly): topics added/removed, type/schema/rate/count "
+        "changes, duration + message deltas. e.g. --json diff.json.",
     )] = None,
     fail_on_change: Annotated[bool, typer.Option("--fail-on-change",
-        help="Exit non-zero if any structural change is detected (topic "
-             "added/removed, type/schema/rate change). A CI gate that a "
-             "recording's shape stays stable. e.g. --fail-on-change",
+        help="Exit non-zero if any change is detected: a topic added or "
+             "removed, a type, schema or rate change, or any change in a "
+             "topic's message count, so two healthy runs of different "
+             "length fail it. A CI gate for fixed-length or replayed runs. "
+             "e.g. --fail-on-change",
     )] = False,
 ):
     """Compare topic lists, message counts, and durations across two bags.
@@ -1169,8 +1395,7 @@ def diff(
     if json_output is not None or fail_on_change:
         result = diff_bags(bag1, bag2)
         if json_output is not None:
-            json_output.write_text(result.to_json())
-            console.print(f"[green]Diff saved to {json_output}[/green]")
+            emit_json(result.to_dict(), json_output, "Diff")
         else:
             from resurrector.cli.formatters import print_diff
             from resurrector.ingest.parser import parse_bag
@@ -1185,6 +1410,84 @@ def diff(
     parser1 = parse_bag(bag1)
     parser2 = parse_bag(bag2)
     print_diff(parser1.get_metadata(), parser2.get_metadata())
+
+
+# report --json lists at most this many active topics, health issues,
+# probable-cause reasons and baseline-diff entries (each with its total); the
+# report file has all of them. 30, as explain_window: a 240-topic, 480-issue
+# bag prints about 16 KB (40 KB at 50, 186 KB for `health --json -`).
+REPORT_JSON_CAP = 30
+
+
+def _report_payload(bag: Path, out_path: Path, result) -> dict:
+    """``report --json``: the report's sections, minus the image. Lists are
+    capped at :data:`REPORT_JSON_CAP` (topics most active first, issues
+    errors first), each followed by ``<key>_total`` and, when cut, a
+    ``<key>_hint``."""
+    from resurrector.agent import budget
+    from resurrector.core.invocation import command_line
+
+    one_topic = (f"`{command_line('tool', 'health_check', '--bag', str(bag), '--topics', 'TOPIC')}` lists one "
+                 "topic's issues; the report file has all of them.")
+    hints = {
+        "topics": "The report file lists every active topic; a narrower window lists fewer.",
+        "health_issues": one_topic,
+        "probable_cause_reasons": one_topic,
+        "topic_changes": "The report file lists every change; `resurrector diff A B --json FILE` writes them.",
+    }
+
+    def capped(d: dict, key: str) -> None:
+        kept, meta = budget.cap_list(d.get(key) or [], REPORT_JSON_CAP, hint=hints.get(key, "The report file has the rest."))
+        items = list(d.items())
+        d.clear()
+        for k, v in items:
+            d[k] = kept if k == key else v
+            if k == key:
+                d[f"{key}_total"] = meta["total"]
+                if meta.get("truncated"):
+                    d[f"{key}_hint"] = meta["hint"]
+
+    sections = {k: v for k, v in result.sections.items() if k not in ("bag_path", "thumbnail")}
+    rank = {"error": 0, "warning": 1, "info": 2}
+    sections["health_issues"] = sorted(sections.get("health_issues") or [],
+                                       key=lambda i: rank.get(i.get("severity"), 3))
+    for key in ("topics", "health_issues", "probable_cause_reasons"):
+        capped(sections, key)
+    if isinstance(sections.get("diff"), dict):
+        sections["diff"] = dict(sections["diff"])
+        for key in ("topics_added", "topics_removed", "topic_changes"):
+            capped(sections["diff"], key)
+    return {"bag": str(Path(bag).resolve()), "path": str(out_path.resolve()), "format": result.format,
+            **sections,
+            # The image itself is in the report file; here, whether there is one.
+            "thumbnail": result.sections.get("thumbnail") is not None}
+
+
+def _report_window(dur: float, start: float, end: Optional[float]) -> float:
+    """``report``'s window end, after refusing the windows the explain_window
+    tool refuses (same words): not finite, negative, starting after the bag
+    ends, reversed, or holding no time inside the bag. Each is a one-line
+    error and exit 1; before 0.10.0 they were clamped into a 0 s window and
+    reported with a rate of 1e9 Hz."""
+    import math
+
+    end_sec = dur if end is None else end
+    where = f"This bag runs from 0 to {dur:.3f} s."
+    if not (math.isfinite(start) and math.isfinite(end_sec)):
+        problem = "start and end must be finite numbers of seconds."
+    elif start < 0 or end_sec < 0:
+        problem = "start and end are seconds from the bag's first message and can't be negative."
+    elif start > dur:
+        problem = f"start ({start} s) is after the bag ends ({dur:.3f} s)."
+        where = "Times are seconds from the bag's first message, not wall-clock time."
+    elif end_sec < start:
+        problem = f"end ({end_sec}) is before start ({start})."
+    elif min(end_sec, dur) <= start:
+        problem = f"The window {start}-{end_sec} s holds no time inside the bag."
+    else:
+        return end_sec
+    err_console.print(f"[red]{rich_escape(problem)} {rich_escape(where)}[/red]")
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -1207,6 +1510,11 @@ def report(
     use_llm: Annotated[bool, typer.Option("--llm",
         help="Use the AI copilot for the narrative (needs [copilot] + "
              "ANTHROPIC_API_KEY). Falls back to rule-based otherwise.")] = False,
+    json_output: Annotated[Optional[Path], json_option(
+        "Also write the report's findings as JSON: the window, the probable "
+        "cause and why, per-topic activity, health issues, the baseline diff "
+        "and the report's path. e.g. --json incident.json",
+    )] = None,
 ):
     """Generate a shareable incident report for a time window.
 
@@ -1228,13 +1536,16 @@ def report(
 
       Markdown for a GitHub issue:
           resurrector report run.mcap -s 12 -e 18 -o incident.md
+
+      The findings as JSON on stdout (the report file is still written):
+          resurrector report run.mcap -s 12 -e 18 -o incident.html --json -
     """
     from resurrector.core.report import generate_incident_report
 
     bf = _open_bag(bag)
     if baseline is not None:
         _open_bag(baseline)
-    end_sec = end if end is not None else bf.metadata.duration_sec
+    end_sec = _report_window(bf.metadata.duration_sec, start, end)
 
     # Resolve format from the output extension when present.
     resolved_fmt = fmt
@@ -1258,6 +1569,8 @@ def report(
         f"[green]Report written to {out_path}[/green]  "
         f"probable cause: [{cause_color}]{result.probable_cause}[/{cause_color}]"
     )
+    if json_output is not None:
+        emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
 
 
 # Bag Contracts — versioned 'what a good run looks like' spec, enforced in CI.
@@ -1279,7 +1592,8 @@ def contract_init(
 ):
     """Infer a contract from known-good bags.
 
-    A topic is required if it appears in every input bag; its rate range is
+    A topic is required if it recorded messages in every input bag (a
+    channel declared with no messages isn't required); its rate range is
     the observed [min, max] widened by --rate-tolerance. Required TF frames
     are those present in every bag. Edit the output by hand, commit it, and
     enforce with `resurrector contract check` in CI.
@@ -1294,6 +1608,9 @@ def contract_init(
         raise typer.Exit(code=1)
 
     c = infer_contract(resolved, rate_tolerance=tolerance)
+    if not c.topics and not c.tf_frames:
+        err_console.print("[yellow]No topic recorded messages in every bag, so this contract requires "
+                          "nothing; `contract check` refuses it until you add a topic.[/yellow]")
     try:
         save_contract(c, output)
     except RuntimeError as e:
@@ -1311,32 +1628,40 @@ def contract_check(
     bag: Annotated[Path, typer.Argument(help="Bag to validate. e.g. candidate.mcap")],
     contract_path: Annotated[Path, typer.Option("--contract", "-c",
         help="Contract file (.yaml / .json). e.g. -c contract.yaml")] = Path("contract.yaml"),
-    json_output: Annotated[Optional[Path], typer.Option("--json",
-        help="Write the result as JSON. e.g. --json result.json")] = None,
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the result as JSON. e.g. --json result.json.")] = None,
     fail_on_violation: Annotated[bool, typer.Option("--fail-on-violation",
         help="Exit non-zero if any violation is found. The CI gate.")] = False,
 ):
     """Validate a bag against a contract.
 
-    Reports every violation (missing topic, wrong type, rate out of range,
-    missing TF frame). With --fail-on-violation it's a CI gate.
+    Reports every violation (missing topic, a topic with no messages, wrong
+    type, rate out of range or too few messages for a rate, missing TF
+    frame). With --fail-on-violation it's a CI gate: exit 1 on a violation.
+    A contract that can't be used (missing, not valid JSON/YAML, an unknown
+    key such as a misspelled rule, a rate that isn't a number) is a one-line
+    error and exit 2, so a broken contract never passes as a clean bag.
 
     Example:
         resurrector contract check candidate.mcap -c contract.yaml --fail-on-violation
     """
     from resurrector.core.contract import load_contract, check_contract
+    from resurrector.core.exceptions import ContractError
     from rich.markup import escape as rich_escape
 
     if not contract_path.exists():
-        console.print(f"[red]Contract not found: {contract_path}[/red]")
-        raise typer.Exit(code=1)
+        err_console.print(f"[red]Contract not found: {rich_escape(str(contract_path))}[/red]")
+        raise typer.Exit(code=2)
 
-    contract = load_contract(contract_path)
+    try:
+        contract = load_contract(contract_path)
+    except (ContractError, RuntimeError) as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(code=2)
     result = check_contract(bag, contract)
 
     if json_output is not None:
-        json_output.write_text(result.to_json())
-        console.print(f"[green]Result saved to {json_output}[/green]")
+        emit_json(result.to_dict(), json_output, "Result")
     elif result.passed:
         console.print(f"[green]PASS[/green] {bag.name} satisfies {contract_path.name}")
     else:
@@ -1435,6 +1760,11 @@ def quicklook(
         help="Path to a bag file (.mcap, .bag, or .db3). "
              "e.g. resurrector quicklook experiment.mcap",
     )],
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the overview as JSON: info's JSON plus each topic's group, the "
+        "health issues (most severe first) and the top recommendations. "
+        "e.g. --json quicklook.json",
+    )] = None,
 ):
     """At-a-glance bag summary in the terminal: health, topics, sparklines, anomalies.
 
@@ -1444,8 +1774,10 @@ def quicklook(
     short bullet list of any data-quality issues. Best for triaging a
     folder of bags one at a time.
 
-    Example:
+    Examples:
       resurrector quicklook experiment.mcap
+
+      resurrector quicklook experiment.mcap --json -
     """
     from resurrector.core.topic_groups import classify_topics
     from rich.panel import Panel
@@ -1454,6 +1786,9 @@ def quicklook(
     from resurrector.cli.formatters import health_badge, format_size
 
     bf = _open_bag(path)
+    if json_output is not None:
+        emit_json(_quicklook_payload(path), json_output, "Quicklook")
+        return
     meta = bf.metadata
     health = bf.health_report()
     groups = classify_topics(bf.topic_names)
@@ -1525,6 +1860,33 @@ def quicklook(
             console.print(f"  [dim]→ {rec}[/dim]")
 
     console.print()
+
+
+def _quicklook_payload(path: Path) -> dict:
+    """``quicklook --json``: :func:`_info_payload` plus what the quicklook
+    screen adds, each topic's group, the issues and three recommendations,
+    held to the agent output budget like a tool result."""
+    from resurrector.core.topic_groups import classify_topics
+
+    payload, health = _info_payload(path)
+    group_of = {t: g.name for g in classify_topics([t["topic"] for t in payload["topics"]]) for t in g.topics}
+    payload["topics"] = [{**t, "group": group_of.get(t["topic"])} for t in payload["topics"]]
+    payload["issues"] = health["issues"]
+    payload["issues_total"] = health["issues_total"]
+    if health.get("issues_truncated"):
+        from resurrector.core.invocation import command_line
+
+        # Bounded follow-ups only: `health --json -` prints every issue
+        # (83 KB for 295 issues on a 650 MB bag), past what an agent reads.
+        payload["issues_truncated"] = True
+        payload["issues_hint"] = (
+            f"`{command_line('tool', 'health_check', '--bag', str(path), '--topics', 'TOPIC')}` lists one "
+            f"topic's issues; `{command_line('health', str(path), '--json', 'health.json')}` writes all "
+            "of them to a file.")
+    payload["recommendations"] = health["recommendations"][:3]
+    # health_check's own trims (issues, recommendations) stay in the record,
+    # or the merged result would say only the topics were cut.
+    return _fit_printed(payload, earlier=(health.get("budget") or {}).get("trimmed"))
 
 
 @app.command()
@@ -1884,21 +2246,49 @@ def dataset_export(
     console.print(f"[green]Exported to {result}[/green]")
 
 
+def _utc(value):
+    """A DuckDB ``TIMESTAMP DEFAULT current_timestamp`` as ISO 8601 UTC.
+
+    DuckDB stores that default as naive local time, so ``astimezone``
+    (which reads a naive time as local) gives the right instant."""
+    from datetime import datetime, timezone
+
+    return value.astimezone(timezone.utc).isoformat() if isinstance(value, datetime) else value
+
+
+def _dataset_json(d: dict) -> dict:
+    """``dataset list --json`` entry: the times in UTC, like ``list --json``'s ``start_utc``."""
+    out = {k: _utc(v) for k, v in d.items() if k != "versions"}
+    out["versions"] = [{k: _utc(v) for k, v in ver.items()} for ver in d.get("versions", [])]
+    return out
+
+
 @dataset_app.command("list")
 def dataset_list(
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
+    json_output: Annotated[Optional[Path], json_option(
+        "Write the datasets as JSON, each with its versions. "
+        "e.g. --json datasets.json",
+    )] = None,
 ):
     """Show every dataset in the index, with name, description, and versions.
 
-    Example:
+    Examples:
       resurrector dataset list
+
+      resurrector dataset list --json -
     """
     from rich.table import Table
 
     mgr = _open_datasets(db)
     datasets = mgr.list_datasets()
+    if json_output is not None:
+        mgr.close()
+        emit_json({"datasets": [_dataset_json(d) for d in datasets], "count": len(datasets)},
+                  json_output, "Dataset list")
+        return
     if not datasets:
         console.print("[dim]No datasets found.[/dim]")
         mgr.close()
@@ -2798,6 +3188,27 @@ def _parse_tool_args(raw: list[str]) -> dict:
     return out
 
 
+def _list_params(fn) -> set[str]:
+    """Names of ``fn``'s parameters that take a list (``list[str]``, ``list[str] | None``)."""
+    import types
+    import typing
+
+    names = set()
+    for name, tp in typing.get_type_hints(fn).items():
+        options = typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
+        if name != "return" and any(t is list or typing.get_origin(t) is list for t in options):
+            names.add(name)
+    return names
+
+
+def _listify(fn, flags: dict) -> dict:
+    """One ``--topics /a`` is a list of one: a flag given once can't spell a
+    list otherwise (``--topics /a --topics /b`` already collects one)."""
+    lists = _list_params(fn)
+    return {k: [v] if k in lists and v is not None and not isinstance(v, list) else v
+            for k, v in flags.items()}
+
+
 @app.command(
     "tool",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -2851,7 +3262,8 @@ def tool_cmd(
         args = json.loads(args_json) if args_json else {}
         if not isinstance(args, dict):
             raise ValueError("--args must be a JSON object")
-        args.update(_parse_tool_args(list(ctx.args)))
+        flags = _parse_tool_args(list(ctx.args))
+        args.update(_listify(spec.fn, flags) if spec is not None else flags)
     except (ValueError, typer.BadParameter) as e:
         _sys.stdout.write(json.dumps({"error": {"code": "invalid_arguments", "message": str(e)}}) + "\n")
         raise typer.Exit(1)

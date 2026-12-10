@@ -723,3 +723,55 @@ def test_agent_tool_bounded(agent_bags, tmp_path, name, extra, cap_mb):
         f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag "
         f"({small:.1f} -> {big:.1f} MB); it should not grow with the bag"
     )
+
+
+# ---------------------------------------------------------------------------
+# The python skill's scripts/chunked_template.py, which the skill hands to
+# agents as the bounded way to read a topic: run on the 1x and 8x agent bags
+# in a fresh interpreter, peak RSS must not grow with the bag.
+# ---------------------------------------------------------------------------
+
+_TEMPLATE = (Path(__file__).resolve().parents[1] / "resurrector" / "agent" / "skills"
+             / "resurrector-python" / "scripts" / "chunked_template.py")
+
+_TEMPLATE_CHILD = """
+import contextlib, io, json, resource, runpy, sys
+from resurrector import BagFrame
+
+template, bag = sys.argv[1], sys.argv[2]
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+# Warm imports and the decoder on a 10 ms window, as the agent-tool child does.
+for _ in BagFrame(bag).time_slice(0, 0.01)["/imu/data"].iter_chunks():
+    pass
+before = peak_bytes()
+sys.argv = [template, bag, "/imu/data"]
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    try:
+        runpy.run_path(template, run_name="__main__")
+    except SystemExit as e:
+        assert e.code in (0, None), e.code
+out = json.loads(buf.getvalue())
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "count": out["count"]}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_chunked_template_bounded(agent_bags):
+    runs = {}
+    for label, path in agent_bags.items():
+        proc = subprocess.run([sys.executable, "-c", _TEMPLATE_CHILD, str(_TEMPLATE), str(path)],
+                              capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        runs[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert runs["8x"]["count"] == 8 * runs["1x"]["count"]
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    assert big < 150, f"template peak RSS delta {big:.1f} MB > 150 MB on the 8x bag"
+    assert big - small < 40, (
+        f"template peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag "
+        f"({small:.1f} -> {big:.1f} MB); it should not grow with the bag"
+    )
