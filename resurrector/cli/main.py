@@ -2888,21 +2888,23 @@ def mcp_cmd(
         raise typer.Exit(1)
     import os as _os
 
+    from resurrector.agent.server import quiet_stdout, run as run_server
     from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
 
-    load_env_decoders()  # before --decoders joins the variable below, so nothing loads twice
-    for p in decoders or []:
-        try:
-            types = load_decoders(p)
-            err_console.print(f"Loaded {len(types)} message type(s) from {p}")
-        except (OSError, ValueError) as e:
-            err_console.print(f"Can't load decoders from {p}: {e}")
-            raise typer.Exit(1)
-        # Recorded so the terminal commands in timeout_risk hints load the same
-        # definitions (and so share this server's cache keys).
-        prior = _os.environ.get(ENV_VAR, "").strip()
-        _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, str(Path(p).resolve())) if x)
-    from resurrector.agent.server import run as run_server
+    # A Python decoder file runs here, before the stdio transport exists: its prints go to stderr.
+    with quiet_stdout():
+        load_env_decoders()  # before --decoders joins the variable below, so nothing loads twice
+        for p in decoders or []:
+            try:
+                types = load_decoders(p)
+                err_console.print(f"Loaded {len(types)} message type(s) from {p}")
+            except (OSError, ValueError) as e:
+                err_console.print(f"Can't load decoders from {p}: {e}")
+                raise typer.Exit(1)
+            # Recorded so the terminal commands in timeout_risk hints load the same
+            # definitions (and so share this server's cache keys).
+            prior = _os.environ.get(ENV_VAR, "").strip()
+            _os.environ[ENV_VAR] = _os.pathsep.join(x for x in (prior, str(Path(p).resolve())) if x)
 
     print(f"resurrector mcp {__version__} ({'http' if http else 'stdio'})", file=_sys.stderr)
     run_server(str(out) if out else None, http=http, port=port)
