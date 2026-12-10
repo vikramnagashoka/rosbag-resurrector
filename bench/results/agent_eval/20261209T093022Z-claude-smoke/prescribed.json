@@ -1,0 +1,44 @@
+{
+ "t01_drops-a1-claude-r1": [
+  {
+   "tool": "bag_summary",
+   "args": {
+    "bag": "~/agent-eval-ws/8966c5926559/bags/robot_run.mcap"
+   }
+  },
+  {
+   "tool": "health_check",
+   "args": {
+    "bag": "~/agent-eval-ws/8966c5926559/bags/robot_run.mcap"
+   }
+  }
+ ],
+ "t01_drops-a2-claude-r1": [
+  {
+   "tool": "bag_summary",
+   "args": {
+    "bag": "~/agent-eval-ws/0b9c22947f72/bags/robot_run.mcap"
+   }
+  },
+  {
+   "tool": "health_check",
+   "args": {
+    "bag": "~/agent-eval-ws/0b9c22947f72/bags/robot_run.mcap"
+   }
+  }
+ ],
+ "t01_drops-a3-claude-r1": [
+  {
+   "tool": "bag_summary",
+   "args": {
+    "bag": "~/agent-eval-ws/26fadb302220/bags/robot_run.mcap"
+   }
+  },
+  {
+   "tool": "health_check",
+   "args": {
+    "bag": "~/agent-eval-ws/26fadb302220/bags/robot_run.mcap"
+   }
+  }
+ ]
+}
