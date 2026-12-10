@@ -75,6 +75,12 @@ scripts reuse it.
 | 25 | `25_concatenate_bags.py` | `concatenate_bags` N-bag stream | Three synth bags treated as one; time mode sorts by start_time, index mode preserves caller order; `to_polars()` spans all bags; topic missing in some bags is silently handled |
 | 26 | `26_bag_qc_fleet.py` | Bag-side QC tool — single + fleet | Synthetic 5-bag fleet with a deliberate rate anomaly (10Hz IMU vs 200Hz cluster) + a missing /tf topic. Fleet checks fire (rate_anomaly, topic_set_divergence, coverage_overlap). JSON output suitable for CI gating |
 
+### v0.10.0 features
+
+| # | Script | Feature | What you'll see |
+|---|--------|---------|-----------------|
+| 27 | `27_agent_tools.py` | Agent tools from Python and over MCP | `bag_summary`, `health_check`, `topic_stats`, `read_series` and `find_events` through `resurrector.agent.tools.call`, each with its size against the 24 KB budget; a capped list with its total and hint; a `bad_expression` error as data; the 13 tools and 5 skill prompts over `mcp.Client`, in-process and against `resurrector mcp` over stdio |
+
 The v0.6 3D Complete bundle (Three.js renderer + URDF + Marker rendering + camera overlay) is dashboard-only — there's no standalone Python script demo. Run `resurrector dashboard` and visit any bag's Scene tab to see it in action.
 
 ## Why these exist

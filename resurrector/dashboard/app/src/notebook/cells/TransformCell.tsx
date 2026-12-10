@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
 import { extractSeries } from './series'
+import { Tabs, type TabItem } from '../Tabs'
 
 // `transform` cell body — the notebook home for the classic Transform editor.
 // Apply a math op (derivative / integral / MA / low-pass / scale / abs /
@@ -19,6 +20,11 @@ const OP_LABELS: Record<TransformOp, string> = {
   shift: 'Shift (lag/lead)',
 }
 const OPS = Object.keys(OP_LABELS) as TransformOp[]
+
+const MODE_TABS: TabItem<'common' | 'expression'>[] = [
+  { id: 'common', label: 'Common' },
+  { id: 'expression', label: 'Expression' },
+]
 
 const DERIVED_COLOR = '#5a57d6'
 
@@ -130,13 +136,15 @@ export default function TransformCell({
 
   return (
     <div className="nb-transform">
-      <div className="nb-tf-tabs">
-        <button className={`nb-tf-tab${mode === 'common' ? ' active' : ''}`}
-          onClick={() => { setMode('common'); onPatch({ expression: undefined }) }}>Common</button>
-        <button className={`nb-tf-tab${mode === 'expression' ? ' active' : ''}`}
-          onClick={() => setMode('expression')}>Expression</button>
-      </div>
-
+      <Tabs
+        label="Transform mode"
+        tabs={MODE_TABS}
+        selected={mode}
+        onSelect={m => {
+          setMode(m)
+          if (m === 'common') onPatch({ expression: undefined })
+        }}
+      >
       {mode === 'common' ? (
         <div className="nb-tf-controls">
           <label className="nb-tf-field">
@@ -197,6 +205,7 @@ export default function TransformCell({
           </div>
         </div>
       )}
+      </Tabs>
 
       <div className="nb-tf-preview">
         {error ? (

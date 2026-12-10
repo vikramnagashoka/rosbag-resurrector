@@ -1,5 +1,7 @@
 # RosBag Resurrector
 
+<!-- mcp-name: io.github.vikramnagashoka/rosbag-resurrector -->
+
 **Stop letting your rosbag data rot. Analyze it.**
 
 <h3 align="center">Semantic search — describe the moment, find the frames</h3>
@@ -92,6 +94,87 @@ make -C packaging ubuntu   # on Linux; needs sudo gem install fpm
 ```
 
 The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
+
+## Use with your agent
+
+Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) tools that read your bags directly: summaries, health checks, field statistics, event search, time-aligned tables, camera frames and ML exports. Every result is bounded in size, so the agent can work on a bag far bigger than its context.
+
+Pick one, in your project folder:
+
+```bash
+# MCP server + five skills, for the hosts this folder shows signs of (or --for claude,codex,cursor,vscode)
+resurrector agent install
+```
+
+```text
+# Claude Code plugin, typed into Claude Code (MCP server + skills; needs uv)
+/plugin marketplace add vikramnagashoka/rosbag-resurrector
+/plugin install resurrector@rosbag-resurrector
+```
+
+```bash
+# Skills only, for any host that reads Agent Skills (they call the resurrector command)
+npx skills add vikramnagashoka/rosbag-resurrector
+```
+
+Then restart the agent (Claude Code: approve the `resurrector` server when it asks; Codex: trust the project first; Cursor and VS Code: reload the window) and ask it something like "check the health of run_042.mcap". The dashboard's Help page has the same commands per host, with copy buttons.
+
+| Tool | What it returns |
+|---|---|
+| `find_bags` | Bags under a folder: duration, start time, size, topic count |
+| `bag_summary` | One bag's topics (type, count, rate, decodable), duration, start and end, size |
+| `health_check` | Score 0-100 and the problems: dropped messages, gaps, rate drops, out-of-order times |
+| `topic_stats` | Per-field count, min, max, mean, std and nulls for one topic, plus its rate and gaps |
+| `read_series` | Fields of one topic over a time window, downsampled to `max_points` (default 500) |
+| `find_events` | Time intervals where a Polars condition on one topic holds |
+| `explain_window` | Which topics were active or silent in a window, and the health issues that overlap it |
+| `get_frame` | The camera frame nearest a time, saved as a JPEG (attached as an image over MCP) |
+| `sync_topics` | Two or more topics time-aligned into one Parquet file, with match rates and a preview |
+| `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS |
+| `compare_bags` | Topics added or removed between two bags, and count, rate and duration changes |
+| `run_qc` | Pass or fail for one bag or a folder, optionally against a contract |
+| `load_definitions` | Loads a folder of `.msg` files so undecodable topics can be read |
+
+The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages`, `-python`) tell the agent which tools to chain for incident triage, building a training set, gating CI on bag quality, custom message types, and writing bounded-memory Python against `BagFrame`.
+
+### What gets installed
+
+`resurrector agent install` writes, for each host:
+
+| Host | MCP server entry | Skills |
+|---|---|---|
+| Claude Code | `.mcp.json` | `.claude/skills/` |
+| Codex | `.codex/config.toml`, between `# >>> resurrector >>>` markers | `.agents/skills/` |
+| Cursor | `.cursor/mcp.json` | `.agents/skills/` |
+| VS Code Copilot | `.mcp.json` (shared with Claude Code) | `.github/skills/` |
+
+- The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
+- The tools read bags under your home folder, the temp folder and the project folder. Add others with `--allow /path/to/bags`.
+- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out` (or `--out`). `RESURRECTOR_OUT` overrides all of these.
+- Skills are copied with a `.resurrector-managed` marker. A skill you edited is never overwritten without `--force`.
+- `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.
+- The server entries (`.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`) and the installed skills hold absolute paths from your machine, so don't commit them; teammates run `agent install` themselves. Install lists the files it wrote; add them and `resurrector_out/` to `.gitignore`.
+
+Host notes:
+
+- **Codex** reads `.codex/config.toml` only in projects you trust; in an untrusted folder use `--user`. Its default tool timeout is 60 s, so `agent install` writes `tool_timeout_sec = 900` (raised for big bags found in the folder, or set with `--tool-timeout`) and `startup_timeout_sec = 30`. It also writes `default_tools_approval_mode = "approve"`, so every tool runs without asking, `export` included (it writes only under the output folder): a tool set to ask always fails under `codex exec`. To have `export` ask first in the Codex app, add this table to `.codex/config.toml`; reinstalls keep it:
+
+  ```toml
+  [mcp_servers.resurrector.tools.export]
+  approval_mode = "prompt"
+  ```
+- **Claude Code**: the startup timeout is `MCP_TIMEOUT` (ms, default 30000) and the tool timeout `MCP_TOOL_TIMEOUT`. The plugin starts the server with `uvx --from rosbag-resurrector==<version>`, so `uv` must be on the PATH Claude Code sees.
+- **VS Code Copilot** reads the server from `.mcp.json` at the workspace root (checked in VS Code 1.148). If it doesn't appear, update VS Code.
+- **Cursor** documents no MCP timeout settings.
+- `npx skills add` installs the skills only. They fall back to `resurrector tool NAME`, which prints the same JSON as the MCP tool, so `rosbag-resurrector` must be installed and on PATH.
+
+### Bounded output, and other rules the tools follow
+
+- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A trimmed list says `truncated: true` with the total and the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- Times in arguments are seconds from the bag's first message. Every result names its bag, topic and time window.
+- A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
+- Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.
+- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP on 127.0.0.1). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
 
 ## First 10 minutes
 
@@ -233,7 +316,7 @@ Run `resurrector doctor` any time to see which extras are active.
 
 ## Try every feature in 30 seconds
 
-The repo ships with **25 standalone exploration scripts** under [examples/](https://github.com/vikramnagashoka/rosbag-resurrector/tree/main/examples) — one per major feature. They use a synthetic sample bag (auto-generated on first run) so you don't need your own data:
+The repo ships with **26 standalone exploration scripts** under [examples/](https://github.com/vikramnagashoka/rosbag-resurrector/tree/main/examples) — one per major feature. They use a synthetic sample bag (auto-generated on first run) so you don't need your own data:
 
 ```bash
 python examples/01_bag_frame_basics.py        # the pandas-like API
@@ -255,7 +338,7 @@ Each script:
 - Auto-skips with install instructions when an optional extra (CLIP, OpenCV, etc.) isn't installed
 - Has a one-line "what this is and why" header so you can decide whether to keep reading
 
-Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 25 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or a CLIP backend, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
+Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 26 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or a CLIP backend, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
 
 ## Features
 
