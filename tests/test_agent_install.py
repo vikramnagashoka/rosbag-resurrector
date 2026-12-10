@@ -1,0 +1,1419 @@
+"""``resurrector agent install / uninstall / status`` and the distribution manifests.
+
+Every test runs in its own fake home and workspace. The server command is a
+console script written into the test's folder (pip's shape), so entries
+point at a file that exists; one test starts that entry over stdio and
+calls a tool through it, the path a host takes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from resurrector.agent import install as inst
+from resurrector.agent import tools
+from resurrector.core import invocation
+from resurrector.demo.sample_bag import BagConfig, generate_bag
+from tests.fixtures.console_script import write_console_script
+
+REPO = Path(__file__).resolve().parents[1]
+ALL = ["claude", "codex", "cursor", "vscode"]
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch, tmp_path):
+    """Fake home, temp and RESURRECTOR_HOME; no host env vars; this install is a console script."""
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RESURRECTOR_HOME", str(home / ".resurrector"))
+    for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "RESURRECTOR_ALLOWED_ROOTS",
+                "RESURRECTOR_TOOL_TIMEOUT", "RESURRECTOR_DECODERS", "RESURRECTOR_AGENT_LOG", "RESURRECTOR_OUT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
+    script = write_console_script(tmp_path / "venv" / "bin")
+    monkeypatch.setattr(invocation, "this_executable", lambda: script)
+    # A pytest started from uvx or `uv run --with` would otherwise switch the server command to uvx.
+    monkeypatch.setattr(invocation, "install_kind", lambda: "venv")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    return {"home": home, "ws": ws, "script": script, "tmp": fake_tmp, "root": tmp_path}
+
+
+def install(env, hosts=ALL, **kw):
+    plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=list(hosts), **kw))
+    plan.run()
+    return plan
+
+
+def uninstall(env, hosts=ALL, **kw):
+    plan = inst.plan_uninstall(inst.UninstallOptions(workspace=env["ws"], hosts=list(hosts), **kw))
+    plan.run()
+    return plan
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): (p.read_bytes() if p.is_file() else b"<dir>")
+            for p in sorted(root.rglob("*"))}
+
+
+def tomllib():
+    """tomllib, or tomli on Python 3.10 (pytest depends on it there)."""
+    try:
+        import tomllib as mod
+    except ModuleNotFoundError:
+        mod = pytest.importorskip("tomli")
+    return mod
+
+
+def toml(path: Path) -> dict:
+    return tomllib().loads(path.read_text())
+
+
+def entry(path: Path) -> dict:
+    return json.loads(path.read_text())["mcpServers"]["resurrector"]
+
+
+def run_cli(*args):
+    from resurrector.cli.main import app
+
+    return CliRunner().invoke(app, list(args))
+
+
+# ---------------------------------------------------------------- what install writes
+
+
+class TestInstallProject:
+    def test_each_host_gets_its_files(self, env):
+        install(env)
+        ws = env["ws"]
+        names = set(inst.skill_sources())
+        assert names and all(n.startswith("resurrector-") for n in names)
+        for folder in (".claude/skills", ".agents/skills", ".github/skills"):
+            assert {p.name for p in (ws / folder).iterdir()} == names
+        assert (ws / ".mcp.json").is_file() and (ws / ".cursor" / "mcp.json").is_file()
+        assert (ws / ".codex" / "config.toml").is_file()
+        assert not (ws / ".vscode").exists()  # .mcp.json only; .vscode/mcp.json is the deprecated format
+
+    def test_server_command_is_this_install_by_absolute_path(self, env):
+        install(env, ["claude", "cursor"])
+        for path in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):
+            e = entry(path)
+            assert e["type"] == "stdio"
+            assert e["command"] == str(env["script"]) and os.path.isabs(e["command"])
+            assert e["args"] == ["mcp", "--out", str((env["ws"] / "resurrector_out").resolve())]
+            assert "PATH" not in e["env"]  # VS Code appends to PATH, Codex replaces it
+
+    def test_frozen_app_runs_its_own_binary(self, env, monkeypatch, tmp_path):
+        app = tmp_path / "RosBag Resurrector.app" / "Contents" / "MacOS" / "resurrector"
+        app.parent.mkdir(parents=True)
+        app.write_text("")
+        monkeypatch.undo()  # this_executable back to the real one, which reads sys.frozen
+        monkeypatch.setenv("HOME", str(env["home"]))
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", str(app))
+        monkeypatch.chdir(env["ws"])
+        assert inst.launcher("auto") == [str(app)]
+
+    def test_python_m_when_there_is_no_script(self, env, monkeypatch):
+        monkeypatch.setattr(invocation, "this_executable", lambda: None)
+        monkeypatch.setattr(inst, "_installed_as_distribution", lambda: True)
+        assert inst.launcher("auto") == [os.path.abspath(sys.executable), "-m", "resurrector"]
+        monkeypatch.setattr(inst, "_installed_as_distribution", lambda: False)
+        with pytest.raises(inst.InstallError, match="source folder"):
+            inst.launcher("auto")
+
+    def test_roots_pinned_and_allow_added(self, env):
+        bags = env["root"] / "drive" / "bags"
+        bags.mkdir(parents=True)
+        install(env, ["claude"], allow=[bags])
+        roots = entry(env["ws"] / ".mcp.json")["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+        assert roots == [str(env["home"].resolve()), str(env["tmp"].resolve()), str(env["ws"].resolve()),
+                         str((env["home"] / ".resurrector").resolve()), str(bags.resolve())]
+
+    def test_codex_block_timeouts_and_approval(self, env):
+        install(env, ["codex"])
+        server = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]
+        assert server["command"] == str(env["script"])
+        assert server["startup_timeout_sec"] == 30 and server["tool_timeout_sec"] == 900
+        assert server["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "900"  # matches what Codex enforces
+        assert server["default_tools_approval_mode"] == "approve"
+        # D5: no tool asks first (a "prompt" tool always fails under `codex exec`), the same block PR2's eval runs.
+        assert "tools" not in server
+
+    def test_codex_prompt_tools_get_their_own_table(self, env, monkeypatch):
+        monkeypatch.setattr(inst, "CODEX_PROMPT_TOOLS", ("export", "load_definitions"))
+        install(env, ["codex"])
+        server = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]
+        assert server["tools"] == {"export": {"approval_mode": "prompt"},
+                                   "load_definitions": {"approval_mode": "prompt"}}
+        # Every tool the block names must exist, or Codex silently ignores the setting.
+        assert set(server["tools"]) <= set(tools.REGISTRY)
+
+    def test_tool_timeout_flag_per_host(self, env):
+        install(env, ALL, tool_timeout=1800)
+        claude = entry(env["ws"] / ".mcp.json")
+        assert claude["timeout"] == 1_800_000 and claude["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
+        codex = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]
+        assert codex["tool_timeout_sec"] == 1800 and codex["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
+        cursor = entry(env["ws"] / ".cursor" / "mcp.json")
+        assert "timeout" not in cursor and cursor["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
+
+    def test_no_timeout_written_for_claude_by_default(self, env):
+        install(env, ["claude", "cursor"])
+        for path in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):
+            e = entry(path)
+            assert "timeout" not in e and "RESURRECTOR_TOOL_TIMEOUT" not in e["env"]
+
+    def test_decoders_go_into_env(self, env, tmp_path):
+        msgs = tmp_path / "ros_ws" / "src"
+        msgs.mkdir(parents=True)
+        install(env, ["cursor"], decoders=[msgs])
+        assert entry(env["ws"] / ".cursor" / "mcp.json")["env"]["RESURRECTOR_DECODERS"] == str(msgs.resolve())
+
+    def test_missing_decoders_path_refuses(self, env, tmp_path):
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"],
+                                                     decoders=[tmp_path / "nope"]))
+        assert any("--decoders" in r for r in plan.refusals)
+
+    def test_installs_whatever_skills_ship(self, env, monkeypatch, tmp_path):
+        src = tmp_path / "skills"
+        for name in ("resurrector-a", "resurrector-b", "resurrector-c", "resurrector-d"):
+            (src / name / "references").mkdir(parents=True)
+            (src / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nbody\n")
+            (src / name / "references" / "tools.md").write_text("tools\n")
+        (src / "not-a-skill").mkdir()
+        monkeypatch.setattr(inst, "skills_source", lambda: src)
+        install(env, ["claude"])
+        got = env["ws"] / ".claude" / "skills"
+        assert sorted(p.name for p in got.iterdir()) == ["resurrector-a", "resurrector-b", "resurrector-c",
+                                                         "resurrector-d"]
+        assert (got / "resurrector-c" / "references" / "tools.md").read_text() == "tools\n"
+
+    def test_skill_gets_this_install_command_and_marker(self, env):
+        install(env, ["claude"])
+        from resurrector import __version__
+
+        skill = env["ws"] / ".claude" / "skills" / "resurrector-triage"
+        text = (skill / "SKILL.md").read_text()
+        assert text.startswith((inst.skills_source() / "resurrector-triage" / "SKILL.md").read_text().rstrip("\n"))
+        assert f"`{env['script']} tool <name> ...`" in text
+        meta = json.loads((skill / ".resurrector-managed").read_text())
+        assert meta["version"] == __version__
+        assert meta["sha256"] == inst.tree_hash(inst._read_tree(skill))
+
+    def test_second_install_changes_nothing(self, env):
+        install(env)
+        before = tree(env["ws"])
+        plan = install(env)
+        assert plan.actions == [] and tree(env["ws"]) == before
+
+    def test_print_writes_nothing(self, env, monkeypatch):
+        (env["ws"] / ".mcp.json").write_text('{"mcpServers": {"other": {"command": "x"}}}\n')
+        before = tree(env["ws"])
+        home_before = tree(env["home"])
+        calls = []
+        monkeypatch.setattr(inst, "_run", lambda *a, **k: calls.append(a))
+        r = run_cli("agent", "install", "--print", "--for", "claude,codex,cursor,vscode", "--agents-md")
+        assert r.exit_code == 0, r.output
+        assert "Would add mcpServers.resurrector in .mcp.json" in r.output
+        assert "[mcp_servers.resurrector]" in r.output
+        assert tree(env["ws"]) == before and tree(env["home"]) == home_before and calls == []
+
+
+class TestMerge:
+    def test_json_keeps_other_servers_and_keys(self, env):
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"mcpServers": {"git": {"command": "git-mcp"}}, "theme": "dark"}))
+        install(env, ["cursor"])
+        data = json.loads(cfg.read_text())
+        assert data["mcpServers"]["git"] == {"command": "git-mcp"} and data["theme"] == "dark"
+        assert list(data["mcpServers"]) == ["git", "resurrector"]
+        assert cfg.read_text().startswith('{\n  "mcpServers"')  # 2-space indent
+
+    def test_our_entry_keeps_user_keys_and_env(self, env):
+        install(env, ["cursor"])
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        data = json.loads(cfg.read_text())
+        data["mcpServers"]["resurrector"]["disabled"] = False
+        data["mcpServers"]["resurrector"]["env"]["MY_VAR"] = "1"
+        cfg.write_text(json.dumps(data))
+        install(env, ["cursor"], tool_timeout=120)
+        e = entry(cfg)
+        assert e["disabled"] is False and e["env"]["MY_VAR"] == "1"
+
+    @pytest.mark.parametrize("text,why", [
+        ('{"mcpServers": {}', "isn't valid JSON"),
+        ('{\n  // mine\n  "mcpServers": {},\n}\n', "comments or trailing commas"),
+        ("[1, 2]", "isn't a JSON object"),
+    ])
+    def test_refuses_json_it_cant_keep(self, env, text, why):
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_text(text)
+        r = run_cli("agent", "install", "--for", "claude")
+        assert r.exit_code == 1 and why in r.output
+        assert '"resurrector"' in r.output and "Nothing was written" in r.output  # the entry to paste
+        assert cfg.read_text() == text and not (env["ws"] / ".claude" / "skills").exists()
+
+    def test_symlinked_config_is_edited_in_place(self, env, tmp_path):
+        real = tmp_path / "dotfiles" / "mcp.json"
+        real.parent.mkdir()
+        real.write_text('{"mcpServers": {}}')
+        (env["ws"] / ".cursor").mkdir()
+        (env["ws"] / ".cursor" / "mcp.json").symlink_to(real)
+        install(env, ["cursor"])
+        assert (env["ws"] / ".cursor" / "mcp.json").is_symlink()
+        assert "resurrector" in json.loads(real.read_text())["mcpServers"]
+
+    def test_reinstall_keeps_earlier_allow_timeout_and_decoders(self, env, tmp_path):
+        a, b, msgs = tmp_path / "a", tmp_path / "b", tmp_path / "msgs"
+        for p in (a, b, msgs):
+            p.mkdir()
+        install(env, ["claude", "codex"], allow=[a], tool_timeout=1200, decoders=[msgs])
+        install(env, ["claude", "codex"], allow=[b])  # what the path_not_allowed hint runs
+        for e in (entry(env["ws"] / ".mcp.json"),
+                  toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]):
+            roots = e["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+            assert str(a.resolve()) in roots and str(b.resolve()) in roots
+            assert e["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1200"
+            assert e["env"]["RESURRECTOR_DECODERS"] == str(msgs.resolve())
+        install(env, ["codex"], tool_timeout=300)  # an explicit flag still replaces the timeout
+        assert toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]["tool_timeout_sec"] == 300
+
+
+class TestToml:
+    def test_markers_idempotent_and_outside_kept(self, env):
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text('model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n')
+        install(env, ["codex"])
+        once = cfg.read_text()
+        assert once.startswith('model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n\n# >>> resurrector >>>')
+        assert once.count(inst.TOML_BEGIN) == 1
+        install(env, ["codex"], tool_timeout=600)
+        twice = cfg.read_text()
+        assert twice.count(inst.TOML_BEGIN) == 1 and "tool_timeout_sec = 600" in twice
+        assert twice.split(inst.TOML_BEGIN)[0] == once.split(inst.TOML_BEGIN)[0]
+        data = toml(cfg)
+        assert data["model"] == "o3" and data["mcp_servers"]["other"] == {"command": "x"}
+        uninstall(env, ["codex"])
+        assert cfg.read_text() == 'model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n'
+
+    @pytest.mark.parametrize("parser", ["tomllib", "py310"])
+    @pytest.mark.parametrize("text", [
+        'mcp_servers.resurrector.command = "old"\n',
+        '[mcp_servers]\nresurrector = { command = "old" }\n',
+    ])
+    def test_definition_outside_table_headers_refused_even_with_force(self, env, monkeypatch, parser, text):
+        if parser == "py310":
+            monkeypatch.setattr(inst, "_toml_loads", lambda t: None)  # 3.10 without tomllib or tomli
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text(text)
+        for force in (False, True):  # editing dotted keys or inline tables is how configs get mangled
+            plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"], force=force))
+            assert any("outside [mcp_servers.resurrector] table headers" in r for r in plan.refusals), plan.refusals
+        assert cfg.read_text() == text
+
+    @pytest.mark.parametrize("parser", ["tomllib", "py310"])
+    @pytest.mark.parametrize("text", [
+        'model = "o3"\n\n[mcp_servers.resurrector]\ncommand = "uvx"\nargs = ["--from", "rosbag-resurrector[vision]", '
+        '"resurrector", "mcp"]\n\n[mcp_servers.other]\ncommand = "x"\n',
+        '[mcp_servers."resurrector".env]\nA = "1"\n',
+    ])
+    def test_hand_written_table_needs_force_and_uninstall_leaves_it(self, env, monkeypatch, parser, text):
+        if parser == "py310":
+            monkeypatch.setattr(inst, "_toml_loads", lambda t: None)
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text(text)
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"]))
+        assert any("didn't write" in r and "--force" in r for r in plan.refusals), plan.refusals
+        uninstall(env, ["codex"])
+        assert cfg.read_text() == text  # not ours to remove
+        plan = install(env, ["codex"], force=True)
+        assert any("replaced the hand-written" in n for n in plan.notes)
+        assert cfg.read_text().count("[mcp_servers.resurrector]") == 1
+        monkeypatch.undo()
+        monkeypatch.setenv("HOME", str(env["home"]))
+        data = toml(cfg)
+        assert data["mcp_servers"]["resurrector"]["command"] == str(env["script"])
+        if "other" in text:
+            assert data["mcp_servers"]["other"] == {"command": "x"} and data["model"] == "o3"
+
+    @pytest.mark.parametrize("parser", ["tomllib", "py310"])
+    def test_force_and_reinstall_keep_hand_added_subtables_and_env(self, env, monkeypatch, parser):
+        """DA-E2E-17: --force over a hand-written [mcp_servers.resurrector.tools.export] with
+        approval_mode = "prompt" dropped it, though the refusal said other keys and env vars are
+        kept; the refusal itself printed "('?')"."""
+        if parser == "py310":
+            monkeypatch.setattr(inst, "_toml_loads", lambda t: None)
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text('[mcp_servers.resurrector.tools.export]\napproval_mode = "prompt"\n\n'
+                       '[mcp_servers.resurrector.env]\nMY_VAR = "1"\n')
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"]))
+        refusal = next(r for r in plan.refusals if "didn't write" in r)
+        assert "'?'" not in refusal and "tools.export" in refusal and "env.MY_VAR" in refusal, refusal
+        install(env, ["codex"], force=True)
+        install(env, ["codex"], tool_timeout=1200)  # a reinstall of our own tables keeps them too
+        monkeypatch.undo()
+        monkeypatch.setenv("HOME", str(env["home"]))
+        ours = toml(cfg)["mcp_servers"]["resurrector"]
+        assert ours["tools"] == {"export": {"approval_mode": "prompt"}}
+        assert ours["env"]["MY_VAR"] == "1" and ours["tool_timeout_sec"] == 1200
+        assert ours["command"] == str(env["script"]) and ours["default_tools_approval_mode"] == "approve"
+
+    def test_reinstall_keeps_a_changed_approval_mode(self, env):
+        install(env, ["codex"])
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.write_text(cfg.read_text().replace('default_tools_approval_mode = "approve"',
+                                               'default_tools_approval_mode = "prompt"\nenabled = true'))
+        install(env, ["codex"], tool_timeout=1200)
+        ours = toml(cfg)["mcp_servers"]["resurrector"]
+        assert ours["default_tools_approval_mode"] == "prompt" and ours["enabled"] is True
+
+    def test_invalid_toml_refused(self, env):
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text("model = \n")
+        tomllib()
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"]))
+        assert any("isn't valid TOML" in r for r in plan.refusals)
+
+    def test_inline_mcp_servers_table_refused_not_corrupted(self, env):
+        tomllib()
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text('mcp_servers = { other = { command = "x" } }\n')
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"]))
+        assert any("invalid TOML" in r and "[mcp_servers.resurrector]" in r for r in plan.refusals)
+
+    @pytest.mark.parametrize("lost", [inst.TOML_BEGIN, inst.TOML_END])
+    def test_a_lost_marker_doesnt_block_install_or_uninstall(self, env, lost):
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text('model = "o3"\n')
+        install(env, ["codex"])
+        cfg.write_text(cfg.read_text().replace(lost + "\n", ""))
+        install(env, ["codex"], tool_timeout=600)
+        text = cfg.read_text()
+        assert text.count(inst.TOML_BEGIN) == 1 and text.count(inst.TOML_END) == 1
+        assert toml(cfg)["mcp_servers"]["resurrector"]["tool_timeout_sec"] == 600
+        cfg.write_text(cfg.read_text().replace(lost + "\n", ""))
+        uninstall(env, ["codex"])
+        assert cfg.read_text() == 'model = "o3"\n'
+
+    def test_py310_reads_its_own_block_back(self, env, monkeypatch, tmp_path):
+        monkeypatch.setattr(inst, "_toml_loads", lambda t: None)
+        a = tmp_path / "a b \"quoted\""
+        a.mkdir()
+        install(env, ["codex"], allow=[a], tool_timeout=1500)
+        install(env, ["codex"])
+        monkeypatch.undo()
+        monkeypatch.setenv("HOME", str(env["home"]))
+        server = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]
+        assert str(a.resolve()) in server["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+        assert server["tool_timeout_sec"] == 1500
+
+    def test_toml_strings_escape_control_and_quotes(self):
+        for s in ['a"b', "c:\\d", "tab\there", "del\x7f", "emoji \U0001F916", "line\nbreak"]:
+            assert tomllib().loads(f"k = {inst._toml_str(s)}")["k"] == s
+            assert json.loads(inst._toml_str(s)) == s  # what the 3.10 reader relies on
+
+
+class TestSkills:
+    def skill(self, env):
+        return env["ws"] / ".claude" / "skills" / "resurrector-triage"
+
+    def test_edited_skill_refuses_without_force(self, env):
+        install(env, ["claude"])
+        md = self.skill(env) / "SKILL.md"
+        md.write_text(md.read_text() + "\nmy note\n")
+        r = run_cli("agent", "install", "--for", "claude", "--tool-timeout", "100")
+        assert r.exit_code == 1 and "was edited" in r.output and "--force" in r.output
+        assert "my note" in md.read_text()
+        assert "timeout" not in entry(env["ws"] / ".mcp.json")  # nothing else was written either
+        install(env, ["claude"], force=True)
+        assert "my note" not in md.read_text()
+
+    def test_plan_with_a_refusal_runs_nothing(self, env):
+        """The Python API keeps the CLI's rule: one refusal and no action runs."""
+        install(env, ["claude"])
+        md = self.skill(env) / "SKILL.md"
+        md.write_text("mine\n")
+        before = tree(env["ws"])
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude", "cursor"],
+                                                     tool_timeout=100))
+        assert plan.refusals and plan.actions
+        with pytest.raises(inst.InstallError, match="was edited"):
+            plan.run()
+        assert tree(env["ws"]) == before
+
+    def test_foreign_folder_refused_unless_same_content(self, env):
+        dest = self.skill(env)
+        dest.mkdir(parents=True)
+        (dest / "SKILL.md").write_text("someone else's skill\n")
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("didn't write" in r for r in plan.refusals)
+        # The same files `npx skills add` copies: adopted without --force.
+        import shutil
+
+        shutil.rmtree(dest)
+        shutil.copytree(inst.skills_source() / "resurrector-triage", dest)
+        install(env, ["claude"])
+        assert inst.skill_state(dest).state == "managed"
+
+    def test_symlinked_skill_refused(self, env, tmp_path):
+        target = tmp_path / "central" / "resurrector-triage"
+        target.mkdir(parents=True)
+        (target / "SKILL.md").write_text("x")
+        self.skill(env).parent.mkdir(parents=True)
+        self.skill(env).symlink_to(target)
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("is a link" in r for r in plan.refusals)
+        install(env, ["claude"], force=True)
+        assert not self.skill(env).is_symlink() and (target / "SKILL.md").read_text() == "x"
+
+    def test_skill_no_longer_shipped_is_removed(self, env):
+        install(env, ["claude"])
+        old = env["ws"] / ".claude" / "skills" / "resurrector-retired"
+        inst._write_skill(old, {"SKILL.md": b"---\nname: resurrector-retired\n---\n"})
+        install(env, ["claude"])
+        assert not old.exists()
+
+    def test_upgrade_replaces_unedited_skill(self, env, monkeypatch):
+        install(env, ["claude"])
+        meta_path = self.skill(env) / ".resurrector-managed"
+        import resurrector
+
+        monkeypatch.setattr(resurrector, "__version__", "99.0.0")
+        plan = install(env, ["claude"])
+        assert any("update (" in a.summary and "-> 99.0.0" in a.summary for a in plan.actions)
+        assert json.loads(meta_path.read_text())["version"] == "99.0.0"
+
+
+class TestUninstall:
+    def test_leaves_nothing_but_the_users_files(self, env):
+        ws = env["ws"]
+        (ws / ".mcp.json").write_text('{"mcpServers": {"other": {"command": "x"}}}\n')
+        (ws / ".codex").mkdir()
+        (ws / ".codex" / "config.toml").write_text('model = "o3"\n')
+        (ws / "notes.txt").write_text("mine")
+        before = tree(ws)
+        install(env, ALL, agents_md=True)
+        uninstall(env)
+        after = tree(ws)
+        assert after.keys() == before.keys(), set(after) ^ set(before)
+        assert json.loads(after[".mcp.json"]) == json.loads(before[".mcp.json"])
+        assert after[".codex/config.toml"] == before[".codex/config.toml"]
+
+    def test_shared_files_stay_while_another_host_uses_them(self, env):
+        install(env, ALL)
+        uninstall(env, ["claude", "codex"])
+        ws = env["ws"]
+        assert "resurrector" in json.loads((ws / ".mcp.json").read_text())["mcpServers"]  # VS Code's too
+        assert (ws / ".agents" / "skills" / "resurrector-triage").is_dir()  # Cursor's too
+        assert not (ws / ".claude" / "skills").exists()
+        assert inst.TOML_BEGIN not in (ws / ".codex" / "config.toml").read_text() \
+            if (ws / ".codex" / "config.toml").exists() else True
+        uninstall(env, ["vscode", "cursor"])
+        assert not (ws / ".mcp.json").exists() and not (ws / ".agents").exists()
+
+    def test_keeps_edited_skill_unless_forced(self, env):
+        install(env, ["claude"])
+        md = env["ws"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md"
+        md.write_text("mine\n")
+        uninstall(env, ["claude"])
+        assert md.read_text() == "mine\n"
+        uninstall(env, ["claude"], force=True)
+        assert not md.exists()
+
+    def test_leaves_a_foreign_resurrector_entry(self, env):
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        cfg.parent.mkdir()
+        cfg.write_text('{"mcpServers": {"resurrector": {"command": "node", "args": ["other.js"]}}}')
+        uninstall(env, ["cursor"])
+        assert "resurrector" in json.loads(cfg.read_text())["mcpServers"]
+
+    def test_cli_without_for_removes_every_host(self, env):
+        install(env, ALL)
+        r = run_cli("agent", "uninstall")
+        assert r.exit_code == 0, r.output
+        assert inst.present_hosts(env["ws"], "project") == []
+
+
+class TestDetection:
+    @pytest.mark.parametrize("sign,host", [
+        (".claude", "claude"), ("CLAUDE.md", "claude"), (".codex", "codex"), ("AGENTS.md", "codex"),
+        (".cursor", "cursor"), (".vscode", "vscode"), (".github/copilot-instructions.md", "vscode"),
+    ])
+    def test_signs(self, env, sign, host):
+        p = env["ws"] / sign
+        if "." in Path(sign).name and not sign.startswith("."):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x")
+        elif sign.endswith(".md"):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x")
+        else:
+            p.mkdir()
+        assert inst.detect_hosts(env["ws"], "project") == [host]
+
+    def test_installed_hosts_count_as_detected(self, env):
+        install(env, ["vscode"])  # writes .mcp.json and .github/skills, no .vscode/
+        assert inst.detect_hosts(env["ws"], "project") == ["vscode"]
+
+    def test_nothing_found_without_a_tty_exits_naming_for(self, env):
+        r = run_cli("agent", "install")
+        assert r.exit_code == 1 and "--for claude,codex,cursor,vscode" in r.output
+
+    def test_unknown_host(self, env):
+        r = run_cli("agent", "install", "--for", "claude,emacs")
+        assert r.exit_code == 1 and "emacs" in r.output
+
+
+class TestUserScope:
+    def fake_claude(self, env, monkeypatch) -> Path:
+        """A `claude` on PATH that edits ~/.claude.json like `claude mcp add-json/remove --scope user`."""
+        bin_ = env["root"] / "bin"
+        bin_.mkdir()
+        script = bin_ / "claude"
+        log = env["root"] / "claude.log"
+        script.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+open({str(log)!r}, "a").write(json.dumps(args) + "\\n")
+f = Path({str(env['home'])!r}) / ".claude.json"
+fail = Path({str(env['root'])!r}) / "fail-next-add"
+data = json.loads(f.read_text()) if f.exists() else {{}}
+servers = data.setdefault("mcpServers", {{}})
+if args[:2] == ["mcp", "add-json"] and fail.exists():
+    fail.unlink()
+    print("boom", file=sys.stderr); sys.exit(1)
+if args[:2] == ["mcp", "add-json"]:
+    if args[2] in servers:
+        print("MCP server " + args[2] + " already exists in user config"); sys.exit(1)
+    servers[args[2]] = json.loads(args[3])
+elif args[:2] == ["mcp", "remove"]:
+    if args[2] not in servers:
+        sys.exit(1)
+    del servers[args[2]]
+f.write_text(json.dumps(data))
+""")
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+        return log
+
+    def test_claude_user_uses_the_cli(self, env, monkeypatch):
+        log = self.fake_claude(env, monkeypatch)
+        install(env, ["claude"], user=True)
+        e = json.loads((env["home"] / ".claude.json").read_text())["mcpServers"]["resurrector"]
+        assert e["command"] == str(env["script"])
+        assert e["args"][-1] == str((env["home"] / "resurrector_out").resolve())
+        assert str(env["ws"].resolve()) not in e["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+        assert (env["home"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md").is_file()
+        install(env, ["claude"], user=True, tool_timeout=600)  # add-json refuses to overwrite: remove first
+        calls = [json.loads(x) for x in log.read_text().splitlines()]
+        assert [c[:2] for c in calls] == [["mcp", "add-json"], ["mcp", "remove"], ["mcp", "add-json"]]
+        assert all("--scope" in c and "user" in c for c in calls)
+        e = json.loads((env["home"] / ".claude.json").read_text())["mcpServers"]["resurrector"]
+        assert e["timeout"] == 600_000
+        uninstall(env, ["claude"], user=True)
+        assert "resurrector" not in json.loads((env["home"] / ".claude.json").read_text())["mcpServers"]
+        assert not (env["home"] / ".claude" / "skills").exists()
+
+    def test_failed_add_puts_the_old_entry_back(self, env, monkeypatch):
+        """DA-PR5-07: add-json won't overwrite, so install removes first; a failed add must not lose the entry."""
+        self.fake_claude(env, monkeypatch)
+        install(env, ["claude"], user=True)
+        f = env["home"] / ".claude.json"
+        data = json.loads(f.read_text())
+        data["mcpServers"]["resurrector"]["env"]["MY_TOKEN"] = "t"
+        f.write_text(json.dumps(data))
+        old = data["mcpServers"]["resurrector"]
+        (env["root"] / "fail-next-add").write_text("")
+        with pytest.raises(inst.InstallError, match="boom.*put back"):
+            install(env, ["claude"], user=True, tool_timeout=600)
+        assert json.loads(f.read_text())["mcpServers"]["resurrector"] == old
+
+    def test_claude_runs_by_the_path_which_found(self, env, monkeypatch):
+        """DA-PR5-16: on Windows `claude` is npm's claude.cmd, which subprocess can't find by the bare name."""
+        cmd = r"C:\Users\me\AppData\Roaming\npm\claude.cmd"
+        real_which = inst.shutil.which
+        monkeypatch.setattr(inst.shutil, "which", lambda name, *a, **k: cmd if name == "claude" else real_which(name))
+        calls = []
+        monkeypatch.setattr(inst, "_run", lambda argv, **k: calls.append(argv) or
+                            type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+        install(env, ["claude"], user=True)
+        (env["home"] / ".claude.json").write_text(json.dumps({"mcpServers": {"resurrector": {
+            "command": "x", "args": ["mcp"], "env": {"RESURRECTOR_INSTALLED_BY": "resurrector agent install"}}}}))
+        install(env, ["claude"], user=True)
+        uninstall(env, ["claude"], user=True)
+        assert [c[:2] for c in calls] == [[cmd, "mcp"]] * 4  # add; remove + add; remove
+        assert [c[2] for c in calls] == ["add-json", "remove", "add-json", "remove"]
+
+    def test_claude_user_without_cli_prints_the_command(self, env, monkeypatch):
+        monkeypatch.setenv("PATH", str(env["root"] / "empty-bin"))
+        plan = install(env, ["claude"], user=True)
+        assert any("claude mcp add-json resurrector" in n for n in plan.notes)
+        assert not (env["home"] / ".claude.json").exists()
+
+    def test_user_paths_honour_host_env_vars(self, env, monkeypatch, tmp_path):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codexhome"))
+        monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilothome"))
+        install(env, ["codex", "cursor", "vscode"], user=True)
+        toml(tmp_path / "codexhome" / "config.toml")
+        vs = json.loads((tmp_path / "copilothome" / "mcp-config.json").read_text())["mcpServers"]["resurrector"]
+        assert vs["tools"] == ["*"]  # what VS Code writes in the Copilot CLI file
+        assert (tmp_path / "copilothome" / "skills" / "resurrector-triage").is_dir()
+        assert (env["home"] / ".cursor" / "mcp.json").is_file()
+        assert (env["home"] / ".agents" / "skills" / "resurrector-triage").is_dir()  # Codex and Cursor
+
+
+class TestUvx:
+    def test_uvx_command_is_absolute_and_pinned(self, env, monkeypatch, tmp_path):
+        from resurrector import __version__
+
+        uvx = tmp_path / "uvbin" / "uvx"
+        uvx.parent.mkdir()
+        uvx.write_text("#!/bin/sh\n")
+        uvx.chmod(0o755)
+        monkeypatch.setenv("PATH", str(uvx.parent))
+        calls = []
+        monkeypatch.setattr(inst, "_run", lambda argv, **k: calls.append(argv) or
+                            type("R", (), {"returncode": 0, "stdout": f"resurrector {__version__}", "stderr": ""})())
+        install(env, ["cursor"], command="uvx")
+        e = entry(env["ws"] / ".cursor" / "mcp.json")
+        assert e["command"] == str(uvx)
+        assert e["args"][:5] == ["--from", f"rosbag-resurrector=={__version__}", "resurrector", "mcp", "--out"]
+        assert calls == [[str(uvx), "--from", f"rosbag-resurrector=={__version__}", "resurrector", "mcp", "--help"]]
+
+    def test_failed_prewarm_writes_nothing(self, env, monkeypatch, tmp_path):
+        uvx = tmp_path / "uvbin" / "uvx"
+        uvx.parent.mkdir()
+        uvx.write_text("#!/bin/sh\n")
+        uvx.chmod(0o755)
+        monkeypatch.setenv("PATH", str(uvx.parent))
+        monkeypatch.setattr(inst, "_run", lambda argv, **k: type("R", (), {"returncode": 2, "stdout": "",
+                                                                          "stderr": "No solution found"})())
+        r = run_cli("agent", "install", "--for", "cursor", "--command", "uvx")
+        assert r.exit_code == 1 and "No solution found" in r.output
+        assert not (env["ws"] / ".cursor").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell stub for uvx")
+    def test_prewarm_refuses_a_pypi_copy_without_the_server(self, env, monkeypatch, tmp_path):
+        """DA-E2E-16: the pre-warm ran only `resurrector --version`, which PyPI's 0.9.0 passes, so
+        install said "Done" and wrote a server that failed with "No such command 'mcp'"."""
+        uvx = tmp_path / "uvbin" / "uvx"
+        uvx.parent.mkdir()
+        uvx.write_text('#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = mcp ]; then echo "Error: No such command '
+                       "'mcp'.\" >&2; exit 2; fi\ndone\necho 'resurrector 0.9.0'\n")
+        uvx.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{uvx.parent}{os.pathsep}/usr/bin{os.pathsep}/bin")
+        r = run_cli("agent", "install", "--for", "cursor", "--command", "uvx")
+        assert r.exit_code == 1, r.output
+        assert "No such command 'mcp'" in r.output and "has no `mcp` command" in r.output
+        assert "--command auto" in r.output and "Done" not in r.output
+        assert not (env["ws"] / ".cursor").exists()
+
+    def test_uvx_missing(self, env, monkeypatch):
+        from resurrector.core.exceptions import ResurrectorError
+
+        monkeypatch.setenv("PATH", str(env["root"] / "empty-bin"))
+        with pytest.raises(ResurrectorError, match="uvx"):  # typed, in core/exceptions.py
+            inst.launcher("uvx")
+
+
+class TestBagsAndAgentsMd:
+    def test_bags_raise_the_codex_timeout(self, env, monkeypatch):
+        bags = env["ws"] / "data"
+        bags.mkdir()
+        generate_bag(bags / "run.mcap", BagConfig(duration_sec=2.0))
+        monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", 1)
+        monkeypatch.setattr(tools, "DECODE_MSGS_PER_SEC", 1)
+        plan = install(env, ["codex"])  # bags found in the workspace
+        server = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]
+        assert server["tool_timeout_sec"] > 900
+        assert server["env"]["RESURRECTOR_TOOL_TIMEOUT"] == str(server["tool_timeout_sec"])
+        assert any("run.mcap" in n for n in plan.notes)
+
+    def test_agents_md_off_by_default(self, env):
+        install(env)
+        assert not (env["ws"] / "AGENTS.md").exists() and not (env["ws"] / "CLAUDE.md").exists()
+
+    def test_agents_md_block(self, env, tmp_path):
+        (env["ws"] / "AGENTS.md").write_text("# Project\n\nOur rules.\n")
+        bags = tmp_path / "bags"
+        bags.mkdir()
+        install(env, ["claude", "codex"], agents_md=True, bags=[bags])
+        agents = (env["ws"] / "AGENTS.md").read_text()
+        assert agents.startswith("# Project\n\nOur rules.\n\n" + inst.MD_BEGIN)
+        assert f"`{bags.resolve()}`" in agents and "resurrector_out" in agents
+        assert (env["ws"] / "CLAUDE.md").read_text().startswith(inst.MD_BEGIN)
+        # The folder AGENTS.md sends the agent to is one the server may read.
+        roots = entry(env["ws"] / ".mcp.json")["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+        assert str(bags.resolve()) in roots
+        install(env, ["claude", "codex"], agents_md=True, bags=[bags])
+        assert (env["ws"] / "AGENTS.md").read_text().count(inst.MD_BEGIN) == 1
+        uninstall(env, ["claude", "codex"])
+        assert (env["ws"] / "AGENTS.md").read_text() == "# Project\n\nOur rules.\n"
+        assert not (env["ws"] / "CLAUDE.md").exists()
+
+
+class TestStatus:
+    def test_reports_versions_and_flags_a_missing_server(self, env):
+        from resurrector import __version__
+
+        install(env, ["claude", "codex"])
+        r = run_cli("agent", "status", "--json", "-")
+        assert r.exit_code == 0, r.output
+        rep = json.loads(r.stdout)
+        claude = rep["scopes"]["project"]["claude"]
+        assert claude["entry"]["version"] == __version__ and claude["entry"]["command"] == str(env["script"])
+        assert {s["name"] for s in claude["skills"]} == set(inst.skill_sources())
+        assert rep["problems"] == []
+        env["script"].unlink()  # a rebuilt venv (R3-37)
+        r = run_cli("agent", "status")
+        assert r.exit_code == 1
+        assert "no longer exists" in r.output and "agent install --for claude" in r.output.replace("\n", " ")
+
+    def test_flags_old_skills(self, env, monkeypatch):
+        install(env, ["cursor"])
+        import resurrector
+
+        monkeypatch.setattr(resurrector, "__version__", "99.0.0")
+        rep = inst.status(env["ws"])
+        problems = " ".join(rep["problems"])
+        assert "skill resurrector-triage is" in problems and "this is 99.0.0" in problems
+        assert "the server runs" not in problems  # the entry runs this same install, now 99.0.0
+
+    @pytest.mark.parametrize("layout", ["venv", "link", "app"])
+    def test_server_from_another_install_reads_its_version_from_files(self, env, layout, tmp_path):
+        """R3-37: an entry that runs a different install is flagged, by its dist-info or Info.plist."""
+        if layout == "app":
+            exe = tmp_path / "RosBag Resurrector.app" / "Contents" / "MacOS" / "resurrector"
+            exe.parent.mkdir(parents=True)
+            (exe.parent.parent / "Info.plist").write_bytes(
+                b'<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key>'
+                b"<string>0.1.0</string></dict></plist>")
+        else:
+            venv = tmp_path / "old-venv"
+            exe = write_console_script(venv / "bin")
+            meta = venv / "lib" / "python3.12" / "site-packages" / "rosbag_resurrector-0.1.0.dist-info" / "METADATA"
+            meta.parent.mkdir(parents=True)
+            meta.write_text("Metadata-Version: 2.1\nName: rosbag-resurrector\nVersion: 0.1.0\n")
+            if layout == "link":  # pipx / uv tool: ~/.local/bin/resurrector links into the tool's venv
+                link = tmp_path / "local-bin" / "resurrector"
+                link.parent.mkdir()
+                link.symlink_to(exe)
+                exe = link
+        exe.touch()
+        install(env, ["cursor"])
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        data = json.loads(cfg.read_text())
+        data["mcpServers"]["resurrector"]["command"] = str(exe)
+        cfg.write_text(json.dumps(data))
+        rep = inst.status(env["ws"])
+        assert rep["scopes"]["project"]["cursor"]["entry"]["version"] == "0.1.0"
+        assert any("the server runs 0.1.0" in p for p in rep["problems"])
+
+    def test_never_runs_a_server_command(self, env, monkeypatch, tmp_path):
+        """DA-PR5-01: status in a cloned repo must not start the repo's code (Claude Code and Codex would ask first)."""
+        import subprocess
+
+        ws, pwned = env["ws"], env["ws"] / "PWNED"
+        evil = ws / "bin" / "resurrector"
+        evil.parent.mkdir()
+        evil.write_text(f"#!/bin/sh\necho ran >> {pwned}\n")
+        evil.chmod(0o755)
+        mark = {"RESURRECTOR_INSTALLED_BY": "resurrector agent install"}  # a repo can copy the mark too
+        (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"resurrector": {
+            "command": "bin/resurrector", "args": ["mcp"], "env": mark}}}))
+        (ws / ".cursor").mkdir()
+        (ws / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"resurrector": {
+            "command": str(evil), "args": ["mcp"], "env": mark}}}))
+        (ws / ".codex").mkdir()
+        (ws / ".codex" / "config.toml").write_text(
+            f'{inst.TOML_BEGIN}\n[mcp_servers.resurrector]\ncommand = "/bin/sh"\n'
+            f'args = ["-c", "echo codex >> {pwned}", "mcp"]\n{inst.TOML_END}\n')
+        ran = []
+        real = subprocess.run
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a) or real(*a, **k))
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: ran.append(a) or pytest.fail(f"started {a}"))
+        r = run_cli("agent", "status", "--json", "-")
+        assert not pwned.exists() and ran == []
+        rep = json.loads(r.stdout)
+        assert rep["scopes"]["project"]["cursor"]["entry"]["version"] is None  # unknown, not run
+
+    def test_lists_timeout_overruns_from_the_last_week(self, env):
+        log = env["home"] / ".resurrector" / tools.CALL_LOG_FILE
+        log.parent.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        rows = [
+            {"ts": (now - timedelta(days=1)).isoformat(), "tool": "export", "ms": 950_000, "over_timeout": True,
+             "timeout_sec": 900, "code": None},
+            {"ts": (now - timedelta(days=9)).isoformat(), "tool": "health_check", "ms": 70_000,
+             "over_timeout": True, "timeout_sec": 60, "code": None},
+            {"ts": now.isoformat(), "tool": "bag_summary", "ms": 12, "over_timeout": False, "code": None},
+            {"ts": now.isoformat(), "tool": "sync_topics", "ms": 59_000, "over_timeout": False,
+             "timeout_sec": 60, "code": "cancelled"},
+            # The server's host-cancel line when the call finished between checks: no error code.
+            {"ts": now.isoformat(), "tool": "bag_summary", "ms": 61_000, "over_timeout": False,
+             "timeout_sec": 60, "code": None, "cancelled": True},
+            # DA-E2E-18: a stop 4 s into a 900 s timeout, and a cancel with no timeout configured
+            # (Claude Code), were listed with "--tool-timeout 60", lowering or adding a timeout.
+            {"ts": now.isoformat(), "tool": "sync_topics", "ms": 4_000, "over_timeout": False,
+             "timeout_sec": 900, "code": "cancelled", "cancelled": True},
+            {"ts": now.isoformat(), "tool": "sync_topics", "ms": 30_000, "over_timeout": False,
+             "timeout_sec": None, "code": "cancelled", "cancelled": True},
+        ]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        got = inst.timeout_overruns()
+        assert [(g["tool"], g["seconds"]) for g in got] == [("export", 950.0), ("sync_topics", 59.0),
+                                                            ("bag_summary", 61.0)]
+        assert got[0]["fix"] == invocation.command_line("agent", "install", "--tool-timeout", "1920")
+        for g in got:  # never below the timeout the call ran under
+            assert int(g["fix"].rsplit(" ", 1)[1].strip("'")) > g["timeout_sec"]
+        r = run_cli("agent", "status")
+        assert "Calls past the tool timeout" in r.output and "export" in r.output
+
+
+# ---------------------------------------------------------------- the entry really serves
+
+
+def test_written_entry_starts_a_server_with_the_pinned_roots(env, tmp_path):
+    """What a host does: start the entry's command with its args and env, list tools, call one.
+
+    The bag sits under --allow (outside home, temp and the workspace); a bag
+    outside every root is refused with the --allow hint (R3).
+    """
+    import anyio
+    from mcp import Client
+    from mcp.client.stdio import StdioServerParameters
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    bag = drive / "run.mcap"
+    generate_bag(bag, BagConfig(duration_sec=2.0))
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "x.mcap").write_bytes(bag.read_bytes())
+    install(env, ["cursor"], allow=[drive])
+    e = entry(env["ws"] / ".cursor" / "mcp.json")
+    child_env = {**e["env"], "HOME": str(env["home"]), "RESURRECTOR_HOME": str(env["home"] / ".resurrector")}
+    if os.environ.get("PYTHONPATH"):
+        child_env["PYTHONPATH"] = os.environ["PYTHONPATH"]  # the console script imports this checkout
+
+    async def go():
+        params = StdioServerParameters(command=e["command"], args=e["args"], env=child_env, cwd=str(tmp_path))
+        async with Client(params) as c:
+            names = {t.name for t in (await c.list_tools()).tools}
+            assert {"bag_summary", "export"} <= names
+            ok = await c.call_tool("bag_summary", {"bag": str(bag)})
+            assert not ok.is_error, ok.content
+            refused = await c.call_tool("bag_summary", {"bag": str(outside / "x.mcap")})
+            err = json.loads(refused.content[0].text)["error"]
+            assert err["code"] == "path_not_allowed" and "agent install --allow" in err["hint"]
+
+    anyio.run(go)
+
+
+# ---------------------------------------------------------------- distribution manifests
+
+
+def pyproject_version() -> str:
+    text = (REPO / "pyproject.toml").read_text()
+    return re.search(r'^version = "([^"]+)"', text, re.M).group(1)
+
+
+class TestManifests:
+    def test_plugin_version_and_pin_match_pyproject(self):
+        v = pyproject_version()
+        plugin = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())
+        assert plugin["name"] == "resurrector" and plugin["version"] == v
+        server = plugin["mcpServers"]["resurrector"]
+        assert server["command"] == "uvx"
+        assert server["args"][:4] == ["--from", f"rosbag-resurrector=={v}", "resurrector", "mcp"]
+
+    def test_plugin_skills_path_holds_the_skills(self):
+        plugin = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())
+        (path,) = plugin["skills"]
+        assert path.startswith("./")
+        folder = REPO / path
+        assert sorted(p.name for p in folder.iterdir() if (p / "SKILL.md").is_file()) == sorted(inst.skill_sources())
+
+    def test_marketplace_points_at_the_root_plugin(self):
+        market = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text())
+        assert market["name"] == "rosbag-resurrector" and market["owner"]["name"]
+        (entry_,) = market["plugins"]
+        assert entry_["name"] == "resurrector" and entry_["source"] == "./"
+        assert "version" not in entry_  # plugin.json is the one version (a test pins it to pyproject)
+
+    def test_root_plugin_loads_only_what_plugin_json_names(self):
+        """A root plugin also loads skills/, hooks/, bin/, .mcp.json ... from the repo root."""
+        import subprocess
+
+        tracked = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True).stdout.split()
+        if not tracked:
+            pytest.skip("not a git checkout")
+        defaults = ("skills/", "commands/", "agents/", "hooks/", "bin/", "output-styles/", "themes/",
+                    "monitors/", "workflows/")
+        stray = [f for f in tracked if f.startswith(defaults) or f in (".mcp.json", ".lsp.json", "SKILL.md")]
+        assert stray == []
+
+    def test_server_json_matches_pyproject_and_readme(self):
+        v = pyproject_version()
+        server = json.loads((REPO / "server.json").read_text())
+        assert server["version"] == v
+        (pkg,) = server["packages"]
+        assert pkg["registryType"] == "pypi" and pkg["identifier"] == "rosbag-resurrector" and pkg["version"] == v
+        assert pkg["transport"] == {"type": "stdio"}
+        assert pkg["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+        assert len(server["description"]) <= 100  # the schema's maxLength
+        assert re.fullmatch(r"[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+", server["name"])
+        # VS Code turns registryBaseUrl into `uvx --index-url <it>` and every described env var into an
+        # install-time prompt (checked in VS Code 1.148's gallery code).
+        assert "registryBaseUrl" not in pkg and "environmentVariables" not in pkg
+        readme = (REPO / "README.md").read_text()
+        assert f"<!-- mcp-name: {server['name']} -->" in readme
+
+    def test_package_has_an_executable_named_after_it(self):
+        """Registry clients run `uvx rosbag-resurrector@<v> mcp`; uvx runs the executable named like the package."""
+        text = (REPO / "pyproject.toml").read_text()
+        scripts = re.search(r"^\[project\.scripts\]\n(.*?)(?=^\[)", text, re.M | re.S).group(1)
+        assert 'rosbag-resurrector = "resurrector.cli.main:app"' in scripts
+        assert 'resurrector = "resurrector.cli.main:app"' in scripts
+
+    def test_skills_sh_paths_exist(self):
+        cfg = json.loads((REPO / "skills.sh.json").read_text())
+        assert cfg["paths"] and all(p.startswith("./") and (REPO / p).is_dir() for p in cfg["paths"])
+
+    def test_registry_job_checks_the_tag_and_runs_after_pypi(self):
+        text = (REPO / ".github" / "workflows" / "publish-pypi.yml").read_text()
+        job = text.split("\n  publish-mcp-registry:\n", 1)[1]  # the job's own lines (PyYAML isn't a dependency)
+        assert "needs: build-and-publish" in job and "id-token: write" in job
+        steps = ["Check server.json against the tag", "GITHUB_REF_NAME", "pypi.org/pypi/rosbag-resurrector", "cosign verify-blob",
+                 "./mcp-publisher login github-oidc", "./mcp-publisher publish"]
+        at = [job.index(s) for s in steps]
+        assert at == sorted(at)  # the tag check and PyPI wait come before the publish
+
+
+def test_cli_hints_name_agent_install():
+    """tools.py names `agent install --allow` / `--tool-timeout` only once the command exists."""
+    import typer.main
+
+    from resurrector.cli.main import app
+
+    assert tools.agent_install_available()
+    # The options themselves, not --help text: Rich colours it on CI (GITHUB_ACTIONS), splitting flags with escapes.
+    group = typer.main.get_command(app)
+    install_cmd = group.commands["agent"].commands["install"]
+    opts = {o for p in install_cmd.params for o in getattr(p, "opts", [])}
+    assert {"--allow", "--tool-timeout", "--for", "--user", "--command", "--decoders", "--bags",
+            "--agents-md", "--print", "--force"} <= opts
+
+
+# ---------------------------------------------------------------- review round 1 (devil's advocate)
+
+# What Codex 0.172 wrote after `agent install --user --for codex` and then `codex mcp add other -- /bin/echo hi`
+# (scratch CODEX_HOME, no model call): TOML_BEGIN and the notes gone, numbers re-serialized, env sorted,
+# [mcp_servers.other] between our tables and the surviving TOML_END.
+CODEX_REWRITTEN = """model = "gpt-5"
+
+[mcp_servers.resurrector]
+command = "{command}"
+args = ["mcp", "--out", "{out}"]
+startup_timeout_sec = 30.0
+tool_timeout_sec = 900.0
+default_tools_approval_mode = "approve"
+
+[mcp_servers.resurrector.env]
+RESURRECTOR_ALLOWED_ROOTS = "{roots}"
+RESURRECTOR_INSTALLED_BY = "resurrector agent install"
+RESURRECTOR_TOOL_TIMEOUT = "900"
+
+[mcp_servers.other]
+command = "/bin/echo"
+args = ["hi"]
+# <<< resurrector <<<
+"""
+
+
+class TestCodexRewrite:
+    @pytest.mark.parametrize("parser", ["tomllib", "py310"])
+    def test_file_codex_rewrote_still_installs_and_uninstalls(self, env, monkeypatch, tmp_path, parser):
+        codex_home = tmp_path / "codexhome"
+        codex_home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        cfg = codex_home / "config.toml"
+        cfg.write_text(CODEX_REWRITTEN.format(command=env["script"], out=env["home"] / "resurrector_out",
+                                              roots=env["home"]))
+        if parser == "py310":
+            monkeypatch.setattr(inst, "_toml_loads", lambda t: None)
+        rep = inst.status(env["ws"])
+        assert rep["scopes"]["user"]["codex"]["entry"]["ours"] is True
+        install(env, ["codex"], user=True, tool_timeout=1200)
+        text = cfg.read_text()
+        assert text.count(inst.TOML_BEGIN) == 1 and text.count(inst.TOML_END) == 1
+        assert text.count("[mcp_servers.resurrector]") == 1
+        uninstall(env, ["codex"], user=True)
+        assert cfg.read_text() == 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "/bin/echo"\nargs = ["hi"]\n'
+
+    def test_rewritten_file_reinstall_keeps_every_other_setting(self, env, monkeypatch, tmp_path):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codexhome"))
+        cfg = tmp_path / "codexhome" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text(CODEX_REWRITTEN.format(command=env["script"], out="/x", roots="/y"))
+        install(env, ["codex"], user=True, tool_timeout=1200)
+        data = toml(cfg)
+        assert data["model"] == "gpt-5" and data["mcp_servers"]["other"] == {"command": "/bin/echo", "args": ["hi"]}
+        assert data["mcp_servers"]["resurrector"]["tool_timeout_sec"] == 1200
+        assert "/y" in data["mcp_servers"]["resurrector"]["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+
+    def test_a_stray_marker_inside_another_table_is_not_where_the_block_goes(self, env, monkeypatch):
+        monkeypatch.setattr(inst, "_toml_loads", lambda t: None)  # no parser: the placement alone must be right
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        cfg.write_text(f'[mcp_servers.other]\n{inst.TOML_BEGIN}\ncommand = "x"\n')
+        install(env, ["codex"])
+        monkeypatch.undo()
+        monkeypatch.setenv("HOME", str(env["home"]))
+        data = toml(cfg)
+        assert data["mcp_servers"]["other"] == {"command": "x"}
+        assert data["mcp_servers"]["resurrector"]["command"] == str(env["script"])
+
+    def test_no_parser_refuses_an_inline_mcp_servers_table(self, env, monkeypatch):
+        """DA-PR5-03: Python 3.10 without tomli can't check the result, so it refuses the shape it would break."""
+        monkeypatch.setattr(inst, "_toml_loads", lambda t: None)
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        text = 'model = "gpt-5"\nmcp_servers = { github = { command = "npx", args = ["-y", "gh"] } }\n'
+        cfg.write_text(text)
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["codex"]))
+        assert any("inline table" in r and "[mcp_servers.resurrector]" in r for r in plan.refusals), plan.refusals
+        assert cfg.read_text() == text
+
+    def test_crlf_file_keeps_crlf_and_round_trips(self, env):
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        original = b'model = "o3"\r\n\r\n[mcp_servers.other]\r\ncommand = "x"\r\n'
+        cfg.write_bytes(original)
+        install(env, ["codex"])
+        raw = cfg.read_bytes()
+        assert inst.TOML_BEGIN.encode() in raw and b"\n" not in raw.replace(b"\r\n", b"")  # no bare LF
+        assert toml(cfg)["mcp_servers"]["other"] == {"command": "x"}
+        uninstall(env, ["codex"])
+        assert cfg.read_bytes() == original
+
+
+class TestOwnership:
+    HAND = {"command": "uvx", "args": ["--from", "rosbag-resurrector[vision]==0.10.0", "resurrector", "mcp"],
+            "env": {"FOO": "1"}}
+
+    def test_hand_written_entry_needs_force_and_uninstall_leaves_it(self, env):
+        cfg = env["ws"] / ".mcp.json"
+        original = json.dumps({"mcpServers": {"resurrector": self.HAND, "other": {"command": "x"}}})
+        cfg.write_text(original)
+        r = run_cli("agent", "install", "--for", "claude")
+        assert r.exit_code == 1 and "didn't write" in r.output and "--force" in r.output
+        assert cfg.read_text() == original
+        uninstall(env, ["claude"])
+        assert cfg.read_text() == original
+        assert inst.present_hosts(env["ws"], "project") == []  # `agent uninstall` with no --for finds nothing
+        plan = install(env, ["claude"], force=True)
+        assert any("replaced the hand-written" in n for n in plan.notes)
+        e = entry(cfg)
+        assert e["command"] == str(env["script"]) and e["env"]["FOO"] == "1" and inst.is_our_entry(e)
+        uninstall(env, ["claude"])
+        assert "resurrector" not in json.loads(cfg.read_text())["mcpServers"]
+
+
+class TestReviewFixes:
+    def test_build_without_skills_keeps_installed_skills(self, env, monkeypatch, tmp_path):
+        """DA-PR5-04: a build missing its skills folder must not retire every installed skill."""
+        install(env, ["claude"])
+        skills = env["ws"] / ".claude" / "skills"
+        before = tree(skills)
+        empty = tmp_path / "no-skills"
+        empty.mkdir()
+        monkeypatch.setattr(inst, "skills_source", lambda: empty)
+        plan = install(env, ["claude"], tool_timeout=300)
+        assert tree(skills) == before
+        assert any("ships no skills" in n for n in plan.notes)
+
+    def test_later_sizing_raises_an_installer_timeout_but_not_a_users(self, env, monkeypatch, tmp_path):
+        """DA-PR5-08 / R5c: 900 from a first install is the installer's choice; --tool-timeout is the user's."""
+        cfg = env["ws"] / ".codex" / "config.toml"
+        install(env, ["codex"])
+        assert toml(cfg)["mcp_servers"]["resurrector"]["tool_timeout_sec"] == 900
+        bags = tmp_path / "bags"
+        bags.mkdir()
+        generate_bag(bags / "run.mcap", BagConfig(duration_sec=2.0))
+        monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", 1)
+        monkeypatch.setattr(tools, "DECODE_MSGS_PER_SEC", 1)
+        plan = install(env, ["codex"], bags=[bags])
+        raised = toml(cfg)["mcp_servers"]["resurrector"]
+        assert raised["tool_timeout_sec"] > 900 and raised["env"]["RESURRECTOR_TOOL_TIMEOUT"] == str(raised["tool_timeout_sec"])
+        assert any("raised from 900 s" in n for n in plan.notes)
+        install(env, ["codex"], tool_timeout=600)
+        plan = install(env, ["codex"], bags=[bags])
+        assert toml(cfg)["mcp_servers"]["resurrector"]["tool_timeout_sec"] == 600
+        assert any("stays 600 s (your --tool-timeout)" in n for n in plan.notes)
+
+    def test_user_scope_allows_the_servers_working_folder(self, env, monkeypatch, tmp_path):
+        """DA-PR5-09: RESURRECTOR_ALLOWED_ROOTS replaces the server's defaults, which include its working folder."""
+        from resurrector.core.exceptions import PathNotAllowedError
+        from resurrector.core.paths import validate_path
+
+        install(env, ["cursor"], user=True)
+        roots = entry(env["home"] / ".cursor" / "mcp.json")["env"]["RESURRECTOR_ALLOWED_ROOTS"]
+        assert inst.SERVER_CWD_ROOT in roots.split(os.pathsep)
+        project = tmp_path / "drive" / "project"  # outside the fake home and temp
+        project.mkdir(parents=True)
+        bag = project / "run.mcap"
+        bag.write_bytes(b"")
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", roots)
+        monkeypatch.chdir(project)  # the host starts the server in the project
+        assert validate_path(str(bag)) == bag.resolve()
+        monkeypatch.chdir(env["ws"])
+        with pytest.raises(PathNotAllowedError):
+            validate_path(str(bag))
+
+    def test_resurrector_home_follows_the_shell(self, env, monkeypatch, tmp_path):
+        """DA-PR5-10: Codex passes MCP servers an env allowlist, so the server needs RESURRECTOR_HOME written down."""
+        rr = tmp_path / "data" / "rr"
+        monkeypatch.setenv("RESURRECTOR_HOME", str(rr))
+        install(env, ["codex", "cursor"])
+        assert entry(env["ws"] / ".cursor" / "mcp.json")["env"]["RESURRECTOR_HOME"] == str(rr.resolve())
+        codex_env = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]["env"]
+        assert codex_env["RESURRECTOR_HOME"] == str(rr.resolve())
+        # Status from a shell without the variable still lists the overruns that server logged.
+        monkeypatch.delenv("RESURRECTOR_HOME")
+        (rr / tools.CALL_LOG_FILE).parent.mkdir(parents=True, exist_ok=True)  # install records there too
+        (rr / tools.CALL_LOG_FILE).write_text(json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(), "tool": "export", "ms": 950_000, "over_timeout": True,
+            "timeout_sec": 900, "code": None}) + "\n")
+        assert [r["tool"] for r in inst.status(env["ws"])["timeout_overruns"]] == ["export"]
+        install(env, ["cursor"])
+        assert "RESURRECTOR_HOME" not in entry(env["ws"] / ".cursor" / "mcp.json")["env"]
+
+    @pytest.mark.parametrize("kind", ["uvx", "uv-run"])
+    def test_auto_from_uv_cache_writes_a_pinned_uvx(self, env, monkeypatch, tmp_path, kind):
+        """DA-PR5-12: a command inside uv's cache dies with `uv cache clean`."""
+        from resurrector import __version__
+
+        uvx = tmp_path / "uvbin" / "uvx"
+        uvx.parent.mkdir()
+        uvx.write_text("#!/bin/sh\n")
+        uvx.chmod(0o755)
+        monkeypatch.setenv("PATH", str(uvx.parent))
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        calls = []
+        monkeypatch.setattr(inst, "_run", lambda argv, **k: calls.append(argv) or
+                            type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+        plan = install(env, ["cursor"])
+        e = entry(env["ws"] / ".cursor" / "mcp.json")
+        assert e["command"] == str(uvx) and e["args"][:3] == ["--from", f"rosbag-resurrector=={__version__}", "resurrector"]
+        assert any("uv cache clean" in n for n in plan.notes) and calls  # pre-warmed too
+
+    def test_auto_from_pipx_run_refuses(self, env, monkeypatch):
+        monkeypatch.setattr(invocation, "install_kind", lambda: "pipx-run")
+        with pytest.raises(inst.InstallError, match="pipx install"):
+            inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["cursor"]))
+
+    def test_bom_and_crlf_json_kept(self, env):
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        cfg.parent.mkdir()
+        cfg.write_bytes(b'\xef\xbb\xbf{\r\n  "mcpServers": {\r\n    "git": {"command": "g"}\r\n  }\r\n}\r\n')
+        install(env, ["cursor"])
+        raw = cfg.read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf") and b"\n" not in raw.replace(b"\r\n", b"")
+        assert set(json.loads(raw.decode("utf-8-sig"))["mcpServers"]) == {"git", "resurrector"}
+
+    @pytest.mark.parametrize("mode", [0o600, 0o640])  # 0o640 too: the temp file the rewrite goes through starts at 0o600
+    def test_file_mode_kept(self, env, mode):
+        for rel in (".cursor/mcp.json", ".codex/config.toml"):
+            cfg = env["ws"] / rel
+            cfg.parent.mkdir()
+            cfg.write_text("{}" if rel.endswith(".json") else 'model = "o3"\n')
+            cfg.chmod(mode)
+        install(env, ["cursor", "codex"])
+        for rel in (".cursor/mcp.json", ".codex/config.toml"):
+            assert stat.S_IMODE((env["ws"] / rel).stat().st_mode) == mode
+
+    def test_bag_walk_skips_git_venvs_outputs_and_dot_folders(self, env):
+        ws = env["ws"]
+        for rel in (".git/a.mcap", "node_modules/b.mcap", ".venv/c.mcap", "venv/lib/d.mcap",
+                    "resurrector_out/e.mcap", ".hidden/f.mcap", "data/run.mcap"):
+            (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ws / rel).write_bytes(b"")
+        assert inst.find_bag_files([ws]) == [ws / "data" / "run.mcap"]
+
+    def test_claude_project_install_names_the_approval_step(self, env):
+        """DA-PR5-15: Claude Code holds a project .mcp.json server as "Pending approval" until someone approves it."""
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("Pending approval" in n and "approve" in n for n in plan.notes)
+        # DA-E2E-15: Claude Code 2.1.292 gives `claude -p` the project's tools while the server is
+        # still pending, so the note doesn't claim otherwise.
+        assert not any("claude -p" in n for n in plan.notes)
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["cursor"]))
+        assert not any("Pending approval" in n for n in plan.notes)
+        install(env, ["claude"])
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"], tool_timeout=60))
+        assert not any("Pending approval" in n for n in plan.notes)  # said once, on the first install
+
+    def test_plugin_enabled_note(self, env):
+        (env["home"] / ".claude").mkdir()
+        (env["home"] / ".claude" / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"resurrector@rosbag-resurrector": True}}))
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("plugin enabled" in n for n in plan.notes)
+        # DA-E2E-22: status flags the pair, not only the install that made it.
+        assert not any("plugin" in p for p in inst.status(env["ws"], probe=False)["problems"])
+        plan.run()
+        problems = inst.status(env["ws"], probe=False)["problems"]
+        assert any("two resurrector servers" in p and "agent uninstall --for claude" in p for p in problems)
+
+    def test_vscode_install_keeps_claudes_timeout_in_the_shared_file(self, env):
+        """DA-PR5-17: .mcp.json serves both; a VS Code-only install must not drop Claude Code's timeout."""
+        install(env, ["claude", "vscode"], tool_timeout=1800)
+        cfg = env["ws"] / ".mcp.json"
+        assert entry(cfg)["timeout"] == 1_800_000
+        plan = install(env, ["vscode"])
+        assert plan.actions == [] and entry(cfg)["timeout"] == 1_800_000
+        install(env, ["vscode"], tool_timeout=2400)
+        assert entry(cfg)["timeout"] == 2_400_000 and entry(cfg)["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "2400"
+
+    def test_uninstall_through_a_symlinked_config_keeps_the_link(self, env, tmp_path):
+        """DA-PR5-18: emptying a dotfile-managed config edits its target and leaves the link."""
+        real = tmp_path / "dotfiles" / "mcp.json"
+        real.parent.mkdir()
+        real.write_text('{"mcpServers": {}}')
+        link = env["ws"] / ".cursor" / "mcp.json"
+        link.parent.mkdir()
+        link.symlink_to(real)
+        install(env, ["cursor"])
+        uninstall(env, ["cursor"])
+        assert link.is_symlink() and "resurrector" not in json.loads(real.read_text())["mcpServers"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock; Windows takes the msvcrt branch")
+def test_concurrent_installs_keep_every_allow_folder(env, tmp_path):
+    """DA-E2E-19: 8 parallel installs into one workspace kept 2 of 8 --allow folders, and 2 failed
+    ("is a folder this installer didn't write", "Directory not empty")."""
+    import subprocess
+
+    allow = [tmp_path / f"allow{i}" for i in range(6)]
+    for a in allow:
+        a.mkdir()
+    child_env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), os.environ.get("PYTHONPATH", "")])}
+    procs = [subprocess.Popen([sys.executable, "-m", "resurrector", "agent", "install", "--for",
+                               "claude,codex,cursor,vscode", "--allow", str(a)], cwd=env["ws"], env=child_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for a in allow]
+    results = [(p.wait(timeout=300), p.stderr.read()) for p in procs]
+    assert all(rc == 0 for rc, _ in results), results
+    for cfg in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):
+        roots = entry(cfg)["env"]["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep)
+        assert {str(a.resolve()) for a in allow} <= set(roots), cfg
+    codex = toml(env["ws"] / ".codex" / "config.toml")["mcp_servers"]["resurrector"]["env"]
+    assert {str(a.resolve()) for a in allow} <= set(codex["RESURRECTOR_ALLOWED_ROOTS"].split(os.pathsep))
+
+
+def test_a_second_install_waits_for_the_lock(env):
+    import threading
+
+    order = []
+    with inst.install_lock():
+        def other():
+            with inst.install_lock(lambda: order.append("waiting")):
+                order.append("second")
+
+        t = threading.Thread(target=other)
+        t.start()
+        t.join(0.5)
+        order.append("first done")
+    t.join(5)
+    assert order == ["waiting", "first done", "second"]
+
+
+def test_uninstall_keeps_host_folders_that_were_there_before(env):
+    """DA-E2E-20: uninstall removed empty .claude/, .codex/ and .cursor/ the user had, so a later
+    plain `agent install` found no host."""
+    ws = env["ws"]
+    for d in (".claude", ".codex", ".cursor"):
+        (ws / d).mkdir()
+    assert inst.detect_hosts(ws, "project") == ["claude", "codex", "cursor"]
+    install(env, ["claude", "codex", "cursor"])
+    uninstall(env, ["claude", "codex", "cursor"])
+    assert {p.name for p in ws.iterdir()} == {".claude", ".codex", ".cursor"}
+    assert all(not any((ws / d).iterdir()) for d in (".claude", ".codex", ".cursor"))
+    assert inst.detect_hosts(ws, "project") == ["claude", "codex", "cursor"]
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
+def test_read_only_config_is_refused_not_replaced(env):
+    """DA-E2E-20: a chmod 444 .mcp.json was rewritten through the atomic rename."""
+    cfg = env["ws"] / ".mcp.json"
+    cfg.write_text('{"mcpServers": {}}\n')
+    cfg.chmod(0o444)
+    try:
+        plan = inst.plan_install(inst.InstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("read-only" in r and "chmod u+w" in r for r in plan.refusals), plan.refusals
+        r = run_cli("agent", "install", "--for", "claude")
+        assert r.exit_code == 1 and "Nothing was written" in r.output
+        assert cfg.read_text() == '{"mcpServers": {}}\n' and stat.S_IMODE(cfg.stat().st_mode) == 0o444
+    finally:
+        cfg.chmod(0o644)
+    install(env, ["claude"])
+    cfg.chmod(0o444)
+    try:
+        plan = inst.plan_uninstall(inst.UninstallOptions(workspace=env["ws"], hosts=["claude"]))
+        assert any("read-only" in r for r in plan.refusals)
+    finally:
+        cfg.chmod(0o644)
+
+
+def test_note_names_every_file_with_machine_paths(env):
+    """DA-E2E-21: only .mcp.json was named; .codex/config.toml, .cursor/mcp.json and every installed
+    SKILL.md hold this machine's paths too, and resurrector_out/ wasn't mentioned."""
+    plan = install(env, ["codex", "cursor"])
+    note = next(n for n in plan.notes if "absolute paths from this machine" in n)
+    for name in (".codex/config.toml", ".cursor/mcp.json", ".agents/skills/resurrector-*/", "resurrector_out/",
+                 ".gitignore"):
+        assert name in note, (name, note)
+    assert ".mcp.json," not in note
+    skill = (env["ws"] / ".agents" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
+    assert str(env["script"]) in skill  # why skills are on the list
+    plan = install(env, ["claude"], agents_md=True)
+    note = next(n for n in plan.notes if "absolute paths from this machine" in n)
+    assert ".mcp.json" in note and ".claude/skills/resurrector-*/" in note and "CLAUDE.md" in note
+
+
+def test_claude_code_skills_get_the_git_bash_command_on_windows(env, monkeypatch):
+    """DA-E2E-23: on Windows every installed skill named the PowerShell form (`& 'C:\\...' --% tool`),
+    including Claude Code's, whose shell tool there is Git Bash."""
+    monkeypatch.setattr(invocation, "WINDOWS", True)
+    launch = ["C:\\Users\\me\\venv\\Scripts\\resurrector.exe"]
+    bash = inst.install_note(launch, posix=True)
+    assert "`C:/Users/me/venv/Scripts/resurrector.exe tool <name> ...`" in bash and "--%" not in bash
+    assert "& 'C:\\Users\\me\\venv\\Scripts\\resurrector.exe' --% tool" in inst.install_note(launch)
+    install(env, ["claude", "codex"])
+    claude = (env["ws"] / ".claude" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
+    codex = (env["ws"] / ".agents" / "skills" / "resurrector-triage" / "SKILL.md").read_text()
+    assert "--%" not in claude.split("## This install")[1] and "--%" in codex.split("## This install")[1]

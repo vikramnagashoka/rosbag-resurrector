@@ -109,6 +109,10 @@ watch = ["watchdog>=4.0.0"]
 
 [project.scripts]
 resurrector = "resurrector.cli.main:app"
+# The same CLI under the package's name: MCP Registry clients start a PyPI
+# server as `uvx rosbag-resurrector@<version> mcp`, and uvx runs the
+# executable named after the package.
+rosbag-resurrector = "resurrector.cli.main:app"
 
 [tool.setuptools.packages.find]
 include = ["resurrector*"]

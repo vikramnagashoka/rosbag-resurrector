@@ -1,0 +1,28 @@
+{
+  "name": "resurrector",
+  "displayName": "RosBag Resurrector",
+  "version": "0.9.0",
+  "description": "Bag tools and skills for ROS 2 recordings (MCAP): health checks, events, time-aligned tables, camera frames and LeRobot/RLDS exports, with bounded output.",
+  "author": {
+    "name": "RosBag Resurrector Contributors",
+    "url": "https://github.com/vikramnagashoka/rosbag-resurrector"
+  },
+  "homepage": "https://github.com/vikramnagashoka/rosbag-resurrector#readme",
+  "repository": "https://github.com/vikramnagashoka/rosbag-resurrector",
+  "license": "MIT",
+  "keywords": ["ros", "ros2", "rosbag", "mcap", "robotics", "lerobot", "mcp"],
+  "skills": ["./resurrector/agent/skills/"],
+  "mcpServers": {
+    "resurrector": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "rosbag-resurrector==0.9.0",
+        "resurrector",
+        "mcp",
+        "--out",
+        "${CLAUDE_PROJECT_DIR}/resurrector_out"
+      ]
+    }
+  }
+}
