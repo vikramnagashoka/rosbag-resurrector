@@ -663,7 +663,6 @@ def qc(
 
         # Anomaly ranking (only populated with --anomalies)
         if report.anomaly_ranking:
-            from rich.markup import escape as rich_escape
             console.print("\n[bold]Most suspicious bags[/bold] [dim](relative outliers)[/dim]")
             ranked = [r for r in report.anomaly_ranking if r["score"] > 0]
             if not ranked:
@@ -681,8 +680,6 @@ def qc(
             )
 
         # Fleet issues
-        from rich.markup import escape as rich_escape
-
         if report.fleet_issues:
             console.print("\n[bold]Cross-bag findings[/bold]")
             for issue in report.fleet_issues:
