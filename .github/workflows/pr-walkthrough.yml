@@ -1,0 +1,140 @@
+name: PR walkthrough
+
+# Runs the walkthrough specs a PR adds or changes
+# (resurrector/dashboard/app/e2e/walkthrough/, see its README) with video on,
+# and posts the videos as one PR comment that each push updates. With the
+# DROPBOX_APP_KEY / DROPBOX_REFRESH_TOKEN secrets the comment shows a GIF and
+# links the mp4 (scripts/pr_evidence.py dropbox-login sets them); without
+# them it links the run's artifact.
+#
+# No `edited` trigger: a body edit changes no code. pr-evidence.yml checks the
+# body; ci.yml's e2e job runs every walkthrough, without video, on each push.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-walkthrough-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  walkthrough:
+    name: Walkthrough videos
+    # Pinned for the same reason as ci.yml's e2e job (Playwright's Chromium
+    # doesn't install on ubuntu 26.04 yet).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # The PR's own commit, the one the video's badge names, not the merge
+      # with main; no token left in .git/config while PR code runs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Walkthrough specs this PR adds or changes
+        id: specs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate \
+            --jq '.[] | select(.status != "removed") | .filename' > "$RUNNER_TEMP/files.txt"
+          python3 scripts/pr_evidence.py specs --files-from "$RUNNER_TEMP/files.txt" > "$RUNNER_TEMP/specs.txt"
+          cat "$RUNNER_TEMP/specs.txt"
+          echo "count=$(grep -c . "$RUNNER_TEMP/specs.txt" || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.12
+        if: steps.specs.outputs.count != '0'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package + dev extras
+        if: steps.specs.outputs.count != '0'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Set up Node 20
+        if: steps.specs.outputs.count != '0'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: resurrector/dashboard/app/package-lock.json
+
+      - name: Install frontend deps + build
+        if: steps.specs.outputs.count != '0'
+        working-directory: resurrector/dashboard/app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cache Playwright browsers
+        if: steps.specs.outputs.count != '0'
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
+
+      - name: Install Playwright Chromium
+        if: steps.specs.outputs.count != '0' && steps.playwright-cache.outputs.cache-hit != 'true'
+        working-directory: resurrector/dashboard/app
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright system deps (cached browser)
+        if: steps.specs.outputs.count != '0' && steps.playwright-cache.outputs.cache-hit == 'true'
+        working-directory: resurrector/dashboard/app
+        run: npx playwright install-deps chromium
+
+      - name: Install ffmpeg
+        if: steps.specs.outputs.count != '0'
+        run: command -v ffmpeg || (sudo apt-get update -q && sudo apt-get install -y -q ffmpeg)
+
+      - name: Run the walkthroughs
+        if: steps.specs.outputs.count != '0'
+        working-directory: resurrector/dashboard/app
+        env:
+          RR_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mapfile -t specs < "$RUNNER_TEMP/specs.txt"
+          npx playwright test --project=walkthrough "${specs[@]}"
+
+      - name: Upload the videos
+        id: artifact
+        # Also when a walkthrough failed (its video shows where), never for a
+        # run a newer push cancelled.
+        if: ${{ !cancelled() && steps.specs.outputs.count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough-videos
+          path: resurrector/dashboard/app/walkthrough-videos/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Post the videos on the PR
+        if: ${{ !cancelled() && steps.specs.outputs.count != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          python3 scripts/pr_evidence.py publish \
+            --videos resurrector/dashboard/app/walkthrough-videos \
+            --specs-from "$RUNNER_TEMP/specs.txt" \
+            --sha "$SHA" --pr "$PR" --repo "$GITHUB_REPOSITORY" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --artifact-url "$ARTIFACT_URL"

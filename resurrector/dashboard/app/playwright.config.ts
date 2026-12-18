@@ -10,8 +10,14 @@ import { defineConfig, devices } from '@playwright/test'
 //
 // Run:  bun --bun run e2e
 // Update screenshot baselines:  bun --bun run e2e -- --update-snapshots
+// Walkthroughs record video unless RR_WALKTHROUGH_VIDEO=0 (ci.yml's e2e job
+// runs them as plain regression tests).
+const recordWalkthroughs = process.env.RR_WALKTHROUGH_VIDEO !== '0'
+
 export default defineConfig({
   testDir: './e2e',
+  // Empties walkthrough-videos/ so a run's comment shows only this run's clips.
+  globalSetup: './e2e/walkthrough/clear-videos.ts',
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
@@ -47,7 +53,23 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
+      testIgnore: /walkthrough\//,
       use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } },
+    },
+    {
+      // PR evidence (e2e/walkthrough/README.md): video on, slowed so a
+      // reviewer can follow it. pr-walkthrough.yml posts the videos of the
+      // walkthroughs a PR changes; ci.yml's e2e job runs all of them without
+      // video as regression tests.
+      name: 'walkthrough',
+      testDir: './e2e/walkthrough',
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1280, height: 800 },
+        video: recordWalkthroughs ? { mode: 'on', size: { width: 1280, height: 800 } } : 'off',
+        launchOptions: { slowMo: recordWalkthroughs ? 150 : 0 },
+        actionTimeout: 10_000,
+      },
     },
   ],
 })

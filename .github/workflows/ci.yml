@@ -351,6 +351,10 @@ jobs:
 
       - name: Run behavioural e2e suite
         working-directory: resurrector/dashboard/app
+        env:
+          # Walkthroughs run here as regression tests, without video
+          # (pr-walkthrough.yml records the ones a PR changes).
+          RR_WALKTHROUGH_VIDEO: "0"
         run: npm run e2e:behavioural
 
       - name: Upload Playwright report on failure
