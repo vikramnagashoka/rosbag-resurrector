@@ -1,4 +1,5 @@
 import { execSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { test as base, expect } from '@playwright/test'
@@ -9,14 +10,20 @@ import { test as base, expect } from '@playwright/test'
 //
 // The overlay lives in a closed shadow root, so locators never match the
 // caption or badge text and the app's own layout is untouched.
+//
+// RR_WALKTHROUGH_VIDEO=0 (ci.yml's e2e job) runs walkthroughs as plain
+// regression tests: no video, no slow motion, no caption pauses.
 
-const CAPTION_PAUSE_MS = 1_200
+const RECORD = process.env.RR_WALKTHROUGH_VIDEO !== '0'
+const VIDEO_DIR_NAME = 'walkthrough-videos' // clear-videos.ts empties it
+const CAPTION_PAUSE_MS = RECORD ? 1_200 : 0
 
 function commitLabel(): string {
   if (process.env.RR_COMMIT_SHA) return process.env.RR_COMMIT_SHA.slice(0, 12)
   try {
     const sha = execSync('git rev-parse --short=12 HEAD', { encoding: 'utf8' }).trim()
-    const dirty = execSync('git status --porcelain', { encoding: 'utf8' }).trim() !== ''
+    // Tracked changes only: untracked scratch folders don't change what the video shows.
+    const dirty = execSync('git status --porcelain --untracked-files=no', { encoding: 'utf8' }).trim() !== ''
     return dirty ? `${sha}-dirty` : sha
   } catch {
     return 'unknown commit'
@@ -25,8 +32,12 @@ function commitLabel(): string {
 
 const COMMIT = commitLabel()
 
-function slug(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60)
+// Readable and unique: two titles that share their first 60 characters still
+// get their own files.
+function clipStem(file: string, title: string): string {
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60)
+  const hash = createHash('sha1').update(`${file}\n${title}`).digest('hex').slice(0, 8)
+  return `${basename(file, '.spec.ts')}--${slug}-${hash}`
 }
 
 // Runs in the page before any app script, on every navigation.
@@ -89,9 +100,9 @@ export const test = base.extend<WalkthroughFixtures>({
     await page.close()
     if (!video) return
     const configDir = testInfo.config.configFile ? dirname(testInfo.config.configFile) : process.cwd()
-    const outDir = process.env.RR_WALKTHROUGH_DIR ?? join(configDir, 'walkthrough-videos')
+    const outDir = join(configDir, VIDEO_DIR_NAME)
     mkdirSync(outDir, { recursive: true })
-    const stem = `${basename(testInfo.file, '.spec.ts')}--${slug(testInfo.title)}`
+    const stem = clipStem(testInfo.file, testInfo.title)
     await video.saveAs(join(outDir, `${stem}.webm`))
     writeFileSync(
       join(outDir, `${stem}.json`),

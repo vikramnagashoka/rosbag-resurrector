@@ -6,7 +6,7 @@
 
 <!-- Show that it works. Match the evidence to the change:
 - Dashboard: a walkthrough spec in resurrector/dashboard/app/e2e/walkthrough/
-  (see e2e/walkthrough/README.md). CI records it and posts the video on this PR.
+  (see its README.md). CI records it and posts the video on this PR.
   No walkthrough only with a reason, on its own line:
   Walkthrough: none, because <reason>
 - CLI: the command and its output.

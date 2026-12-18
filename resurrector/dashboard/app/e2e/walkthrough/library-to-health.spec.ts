@@ -23,9 +23,12 @@ test('open a bag from the Library, run a health report, plot a signal', async ({
   await expect(page.getByRole('img', { name: /Health score/ })).toBeVisible({ timeout: 10_000 })
   await expect(page.getByText(/topics checked/)).toBeVisible()
 
-  await caption('Plot a signal from the same bag')
+  // The demo bag's only numeric topic is /lidar/points, whose fields are
+  // per-scan sizes: the lines are flat, and the caption says so.
+  await caption('Plot a topic: /lidar/points, whose per-scan sizes stay constant in this demo bag')
   await page.getByRole('button', { name: /Plot signal/ }).click()
   await expect(page.locator('.nb-chart')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByText('bf["/lidar/points"].plot()')).toBeVisible()
   await expect(page.locator('.nb-chart polyline')).not.toHaveCount(0)
 
   // The failure path: /tf holds only nested transform arrays.
@@ -33,5 +36,5 @@ test('open a bag from the Library, run a health report, plot a signal', async ({
   await page.locator('.nb-cell-select').selectOption('/tf')
   await expect(page.getByText('No numeric series to plot on /tf.')).toBeVisible({ timeout: 10_000 })
 
-  await caption('Done: health and a plot from one bag, no code written')
+  await caption('Done: a health report and a plot from one bag, no code written')
 })

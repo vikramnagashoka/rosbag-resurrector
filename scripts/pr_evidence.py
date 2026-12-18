@@ -4,23 +4,25 @@
 The rule (.github/pull_request_template.md has the sections to fill in):
 
 - Every PR body has an ``## Evidence`` and a ``## Devil's advocate`` section
-  with something in them beyond the template's comments.
+  with something in them beyond the template's comments and placeholders.
 - A PR that changes the dashboard's source also adds or changes a walkthrough
   spec in ``resurrector/dashboard/app/e2e/walkthrough/``, or says why not with
   a line in its Evidence section: ``Walkthrough: none, because <reason>``.
 
-CI (.github/workflows/pr-evidence.yml) checks the rule on every PR event,
-including body edits, runs the PR's walkthrough specs with video on, and posts
-the videos as one PR comment that each push updates. With Dropbox configured
-(``dropbox-login``), the comment shows a GIF and links the full mp4; without
-it, it links the run's artifact.
+CI checks the rule on every PR event, body edits included
+(.github/workflows/pr-evidence.yml), and runs the walkthrough specs a PR
+changes with video on, posting the videos as one PR comment that each push
+updates (.github/workflows/pr-walkthrough.yml). With Dropbox configured
+(``dropbox-login``) the comment shows a GIF and links the mp4; without it, it
+links the run's artifact.
 
 Standard library only: CI runs it before installing anything, and a local
 pre-PR hook runs it with whatever python3 is on PATH.
 
 Commands:
   check          the rule, on a PR body and its changed files
-  check-command  the body half of the rule, on a ``gh pr create`` command line
+  specs          the walkthrough specs a PR changes, as Playwright arguments
+  check-command  the body half of the rule, on a shell command that may create a PR
   publish        webm to mp4 + GIF, upload to Dropbox if configured, post the comment
   dropbox-login  one-time sign-in; stores the refresh token as a repo secret through gh
 """
@@ -46,22 +48,28 @@ from pathlib import Path
 
 REQUIRED_SECTIONS = ("Evidence", "Devil's advocate")
 UI_SOURCE = ("resurrector/dashboard/app/src/", "resurrector/dashboard/app/index.html")
-WALKTHROUGH_DIR = "resurrector/dashboard/app/e2e/walkthrough/"
-# One line: [ \t] rather than \s, so a bare "because" can't borrow the next line as its reason.
-OPT_OUT = re.compile(r"^[ \t]*[-*]?[ \t]*walkthrough:[ \t]*none,?[ \t]+because[ \t]+\S.{4,}",
-                     re.IGNORECASE | re.MULTILINE)
+APP_DIR = "resurrector/dashboard/app/"
+WALKTHROUGH_DIR = APP_DIR + "e2e/walkthrough/"
+# CI hands spec paths to Playwright, which reads them as regexes: names stay plain.
+WALKTHROUGH_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*\.spec\.ts$")
 COMMENT_MARKER = "<!-- rr-walkthrough-evidence -->"
-GH_PR_CREATE = re.compile(r"\bgh\s+pr\s+create\b")
+# Only this account's comments are ours to update; anyone can post the marker.
+BOT_LOGIN = "github-actions[bot]"
 
 # Dropbox caps a single upload request at 150 MB; walkthrough clips are a few MB.
 DROPBOX_UPLOAD_LIMIT = 150 * 1024 * 1024
-# A GIF bigger than this is dropped from the comment (the mp4 link stays):
-# GitHub's image proxy won't fetch very large images.
-GIF_MAX_BYTES = 8 * 1024 * 1024
+# GitHub serves PR images through its image proxy; open-source camo's default
+# limit is 5 MB, so a bigger GIF is dropped from the comment (the mp4 stays).
+GIF_MAX_BYTES = 5 * 1024 * 1024
 GIF_STEPS = ((800, 6), (560, 4))
 
-_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+# An unclosed <!-- hides the rest of the body on GitHub, so it hides it here too.
+_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _HEADING = re.compile(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
+_FENCE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$", re.DOTALL | re.MULTILINE)
+_LINE_DECOR = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:[-*+][ \t]+|\d+[.)][ \t]+)?(?:\[[ xX]\][ \t]+)?")
+_PLACEHOLDER = re.compile(r"^(?:todo|tbd|tba|n/?a|wip|none yet|\.\.\.|-|<[^>]*>)[.!]?$", re.IGNORECASE)
+_OPT_OUT = re.compile(r"^walkthrough:\s*none,?\s+because\s+(?P<reason>.+)$", re.IGNORECASE)
 
 
 class EvidenceError(Exception):
@@ -85,17 +93,39 @@ def sections(body: str) -> dict[str, str]:
     return out
 
 
-def check_body(body: str) -> list[str]:
-    """Problems with a PR body: a required section missing or left as the template."""
+def _plain(line: str) -> str:
+    """A markdown line without quote, list and checkbox markers or emphasis."""
+    return _LINE_DECOR.sub("", line).replace("*", "").replace("`", "").replace("_", " ").strip()
+
+
+def _is_placeholder_only(text: str) -> bool:
+    lines = [_plain(line) for line in text.splitlines()]
+    return all(not line or _PLACEHOLDER.match(line) for line in lines)
+
+
+def check_body(body: str | None) -> list[str]:
+    """Problems with a PR body: a required section missing, empty, or only a placeholder."""
     found = sections(body or "")
     problems = []
     for name in REQUIRED_SECTIONS:
         key = _norm(name)
         if key not in found:
             problems.append(f'The PR body has no "## {name}" section.')
-        elif not found[key]:
-            problems.append(f'The "## {name}" section is empty (the template\'s comments don\'t count).')
+        elif _is_placeholder_only(found[key]):
+            problems.append(f'The "## {name}" section is empty, or only a placeholder like TODO '
+                            "(the template's comments don't count).")
     return problems
+
+
+def opted_out(evidence: str) -> bool:
+    """A ``Walkthrough: none, because <reason>`` line, outside code fences, with a real reason."""
+    for line in _FENCE.sub("", evidence).splitlines():
+        m = _OPT_OUT.match(_plain(line))
+        if m:
+            reason = m.group("reason").strip()
+            if len(reason) >= 5 and not _PLACEHOLDER.match(reason) and "<" not in reason:
+                return True
+    return False
 
 
 def is_ui_source(path: str) -> bool:
@@ -106,13 +136,23 @@ def is_walkthrough_spec(path: str) -> bool:
     return path.startswith(WALKTHROUGH_DIR) and path.endswith(".spec.ts")
 
 
-def check_pr(body: str, files: list[str]) -> list[str]:
+def walkthrough_specs(files: list[str]) -> list[str]:
+    """The changed walkthrough specs, relative to the dashboard app (Playwright's root)."""
+    return [f[len(APP_DIR):] for f in files if is_walkthrough_spec(f)]
+
+
+def check_pr(body: str | None, files: list[str]) -> list[str]:
     """The whole rule: the body's sections, plus a walkthrough when the dashboard changed."""
     problems = check_body(body)
+    specs = [f for f in files if is_walkthrough_spec(f)]
+    for spec in specs:
+        if not WALKTHROUGH_NAME.match(Path(spec).name):
+            problems.append(f"Rename {spec}: walkthrough specs use lowercase letters, digits and dashes "
+                            "(CI passes their paths to Playwright as patterns).")
     ui = [f for f in files if is_ui_source(f)]
-    if ui and not any(is_walkthrough_spec(f) for f in files):
+    if ui and not specs:
         evidence = sections(body or "").get(_norm("Evidence"), "")
-        if not OPT_OUT.search(evidence):
+        if not opted_out(evidence):
             shown = ", ".join(ui[:3]) + (f" and {len(ui) - 3} more" if len(ui) > 3 else "")
             problems.append(
                 f"This PR changes the dashboard ({shown}) but no walkthrough spec in "
@@ -122,32 +162,119 @@ def check_pr(body: str, files: list[str]) -> list[str]:
     return problems
 
 
-def body_from_command(command: str, cwd: str | None = None) -> str | None:
-    """The PR body a ``gh pr create`` command line would send, or None when it isn't one.
+# ------------------------------------------------- PR creation on a command line
 
-    ``--body-file``/``-F`` with a readable file gives that file. Otherwise the
-    whole command line stands in for the body: it holds ``--body "..."`` and
-    heredoc bodies verbatim, and with ``--fill`` it holds no sections at all.
+# Bodies of heredocs (<<EOF ... EOF), split out before tokenizing: their text
+# is data, never a command, and an apostrophe in it would unbalance shlex.
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)",
+                      re.DOTALL)
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WRAPPERS = {"command", "exec", "env", "time", "nohup", "sudo", "!"}
+_BOUNDARY = set(";&|()\n")
+_BODY_FLAGS = ("--body", "-b")
+_FILE_FLAGS = ("--body-file", "-F")
+
+
+@dataclass
+class PRBody:
+    """What a ``gh pr create`` call would send: ``text``, or None when it can't be told."""
+
+    text: str | None
+    why_unknown: str = ""
+
+
+def _split_heredocs(command: str) -> tuple[str, list[str]]:
+    bodies: list[str] = []
+
+    def keep_opener(m: re.Match) -> str:
+        bodies.append(m.group(4))
+        return f"<<{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}"
+
+    return _HEREDOC.sub(keep_opener, command), bodies
+
+
+def _tokens(text: str) -> list[str]:
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    return list(lex)
+
+
+def _is_boundary(token: str) -> bool:
+    return bool(token) and all(c in _BOUNDARY for c in token)
+
+
+def _flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
+    for i, arg in enumerate(args):
+        if arg in names and i + 1 < len(args):
+            return args[i + 1]
+        for name in names:
+            if name.startswith("--") and arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+
+def pr_create_bodies(command: str, cwd: str | None = None) -> list[PRBody]:
+    """One entry per ``gh pr create`` (or ``gh pr new``) the command runs.
+
+    Only a real invocation counts: the words at a command's start (after
+    ``;``, ``&&``, ``|``, a newline or ``(``, past ``VAR=x`` and ``command``),
+    not inside quotes, a commit message or a heredoc. ``--help`` and ``--web``
+    don't create a PR from this body, so they don't count either. A body the
+    command line doesn't show (stdin, a ``$VAR``, a file that can't be read) is
+    unknown: CI's Evidence check judges that one.
     """
-    if not GH_PR_CREATE.search(command):
-        return None
+    stripped, heredocs = _split_heredocs(command)
     try:
-        words = shlex.split(command, posix=True)
+        tokens = _tokens(stripped)
     except ValueError:
-        words = command.split()
-    for i, word in enumerate(words):
-        path = None
-        if word in ("--body-file", "-F") and i + 1 < len(words):
-            path = words[i + 1]
-        elif word.startswith("--body-file="):
-            path = word.split("=", 1)[1]
-        if path and path != "-":
-            p = Path(path) if os.path.isabs(path) else Path(cwd or ".") / path
-            try:
-                return p.read_text(encoding="utf-8")
-            except OSError:
-                return command
-    return command
+        return []  # unbalanced quotes: gh would fail anyway, and CI is the gate
+    here = Path(cwd or ".")
+    found: list[PRBody] = []
+    for i, tok in enumerate(tokens):
+        if tok == "cd" and (i == 0 or _is_boundary(tokens[i - 1])) and i + 1 < len(tokens):
+            target = os.path.expanduser(tokens[i + 1])
+            here = here / target if not os.path.isabs(target) else Path(target)
+            continue
+        if tokens[i:i + 2] != ["gh", "pr"] or i + 2 >= len(tokens) or tokens[i + 2] not in ("create", "new"):
+            continue
+        j = i - 1
+        while j >= 0 and (_ASSIGNMENT.match(tokens[j]) or tokens[j] in _WRAPPERS):
+            j -= 1
+        if j >= 0 and not _is_boundary(tokens[j]):
+            continue
+        end = i + 3
+        while end < len(tokens) and not _is_boundary(tokens[end]):
+            end += 1
+        args = tokens[i + 3:end]
+        if any(a in ("--help", "-h", "--web", "-w") for a in args):
+            continue
+        found.append(_body_of(args, heredocs, here))
+    return found
+
+
+def _body_of(args: list[str], heredocs: list[str], here: Path) -> PRBody:
+    body = _flag_value(args, _BODY_FLAGS)
+    if body is not None:
+        if "$" not in body:
+            return PRBody(body)
+        if "<<" in body and heredocs:
+            return PRBody("\n".join(heredocs))  # --body "$(cat <<'EOF' ... EOF)"
+        return PRBody(None, "the body comes from a shell variable or command")
+    path = _flag_value(args, _FILE_FLAGS)
+    if path is not None:
+        if path == "-":
+            return PRBody("\n".join(heredocs)) if heredocs else PRBody(None, "the body comes from stdin")
+        path = os.path.expanduser(path.replace("${PWD}", str(here)).replace("$PWD", str(here)))
+        if "$" in path:
+            return PRBody(None, "the body file's path holds a shell variable")
+        p = Path(path) if os.path.isabs(path) else here / path
+        try:
+            return PRBody(p.read_text(encoding="utf-8"))
+        except OSError as e:
+            return PRBody(None, f"can't read {p}: {e.strerror}")
+    # --fill takes commit messages; neither sends the template's sections.
+    return PRBody("")
 
 
 # ------------------------------------------------------- video conversion
@@ -163,7 +290,7 @@ def _run(cmd: list[str]) -> None:
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-5:])
-        raise EvidenceError(f"{Path(cmd[0]).name} failed ({proc.returncode}):\n{tail}")
+        raise EvidenceError(f"{Path(cmd[0]).name} failed ({proc.returncode}): {tail}")
 
 
 def to_mp4(src: Path, dest: Path) -> Path:
@@ -282,23 +409,37 @@ class Clip:
     title: str
     status: str
     webm: Path
+    retry: int = 0
     mp4_url: str | None = None
     gif_url: str | None = None
+    error: str | None = None
 
 
-def collect(videos: Path, specs: list[str] | None) -> list[Clip]:
+def collect(videos: Path, specs: list[str] | None, notes: list[str] | None = None) -> list[Clip]:
     """The clips the walkthrough fixture saved, limited to ``specs`` when given."""
     clips = []
     for meta_path in sorted(videos.glob("*.json")):
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            if notes is not None:
+                notes.append(f"Skipped {meta_path.name}: unreadable ({e}).")
+            continue
         webm = meta_path.with_suffix(".webm")
         if not webm.exists():
             continue
         spec = meta.get("spec", "")
         if specs and not (spec and any(s.endswith(spec) for s in specs)):
             continue
-        clips.append(Clip(meta_path.stem, spec, meta.get("title", meta_path.stem), meta.get("status", "unknown"), webm))
+        clips.append(Clip(meta_path.stem, spec, meta.get("title", meta_path.stem), meta.get("status", "unknown"),
+                          webm, retry=int(meta.get("retry") or 0)))
     return clips
+
+
+def _status(c: Clip) -> str:
+    if c.status == "passed" and c.retry:
+        return f"**FLAKY**: passed on retry {c.retry}"
+    return "passed" if c.status == "passed" else f"**{c.status.upper()}**"
 
 
 def render_comment(clips: list[Clip], sha: str, artifact_url: str | None, run_url: str | None,
@@ -308,12 +449,13 @@ def render_comment(clips: list[Clip], sha: str, artifact_url: str | None, run_ur
     if not clips:
         lines.append("No walkthrough video was recorded.")
     for c in clips:
-        mark = "passed" if c.status == "passed" else f"**{c.status.upper()}**"
-        lines.append(f"**{c.title}** (`{c.spec}`): {mark}")
+        lines.append(f"**{c.title}** (`{c.spec}`): {_status(c)}")
         if c.gif_url:
             lines.append(f"![{c.title}]({c.gif_url})")
         if c.mp4_url:
             lines.append(f"[Full video (mp4)]({c.mp4_url})")
+        if c.error:
+            lines.append(f"Couldn't convert this clip: {c.error}")
         lines.append("")
     where = f"[run artifact]({artifact_url})" if artifact_url else (f"[run]({run_url})" if run_url else "run artifact")
     if dropbox == "used":
@@ -334,30 +476,43 @@ def _gh(args: list[str], payload: dict | None = None) -> str:
     return proc.stdout
 
 
-def post_comment(repo: str, pr: int, body: str) -> str:
-    """Create the evidence comment, or update it in place if a run already posted one."""
-    listing = _gh(["api", f"repos/{repo}/issues/{pr}/comments", "--paginate",
-                   "--jq", f'.[] | select(.body | startswith("{COMMENT_MARKER}")) | .id'])
-    ids = [line for line in listing.split() if line.strip()]
-    if ids:
-        _gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{ids[0]}", "--input", "-"], {"body": body})
+def _ours(comment: dict) -> bool:
+    return comment.get("login") == BOT_LOGIN and str(comment.get("head", "")).startswith(COMMENT_MARKER)
+
+
+def post_comment(repo: str, pr: int, body: str, gh=_gh) -> str:
+    """Create the evidence comment, or update the one this bot posted before.
+
+    A comment someone else posted with the marker is left alone: updating it
+    would hand them the evidence to edit, and GitHub refuses it anyway.
+    """
+    listing = gh(["api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--jq",
+                  '.[] | {id: .id, login: .user.login, head: ((.body // "")[0:80])} | @json'])
+    ours = [c for c in (json.loads(line) for line in listing.splitlines() if line.strip()) if _ours(c)]
+    if ours:
+        gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{ours[0]['id']}", "--input", "-"], {"body": body})
         return "updated"
-    _gh(["api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "--input", "-"], {"body": body})
+    gh(["api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "--input", "-"], {"body": body})
     return "posted"
 
 
 def publish(args: argparse.Namespace) -> int:
     videos = Path(args.videos)
-    specs = [s.strip() for s in Path(args.specs_from).read_text().splitlines() if s.strip()] if args.specs_from else None
-    clips = collect(videos, specs) if videos.is_dir() else []
+    specs = _read_lines(args.specs_from) if args.specs_from else None
+    notes: list[str] = []
+    clips = collect(videos, specs, notes) if videos.is_dir() else []
     box = Dropbox.from_env()
     dropbox_state = "used" if box else "missing"
-    notes: list[str] = []
     out = videos / "converted"
     out.mkdir(parents=True, exist_ok=True)
     for c in clips:
-        mp4 = to_mp4(c.webm, out / f"{c.stem}.mp4")
-        gif = to_gif(c.webm, out / f"{c.stem}.gif")
+        # One bad clip (a run killed mid-recording) mustn't cost the others their video.
+        try:
+            mp4 = to_mp4(c.webm, out / f"{c.stem}.mp4")
+            gif = to_gif(c.webm, out / f"{c.stem}.gif")
+        except EvidenceError as e:
+            c.error = str(e)
+            continue
         if gif is None:
             notes.append(f"{c.title}: the GIF preview was over {GIF_MAX_BYTES // 2**20} MB, so only the mp4 is linked.")
         if box:
@@ -400,7 +555,7 @@ def _pkce() -> tuple[str, str]:
 
 
 def dropbox_login(args: argparse.Namespace) -> int:
-    """PKCE sign-in, so the app secret never leaves dropbox.com; the token goes straight to gh."""
+    """PKCE sign-in, so no app secret is needed; the token goes straight to gh."""
     verifier, challenge = _pkce()
     url = _AUTHORIZE_URL + "?" + urllib.parse.urlencode({
         "client_id": args.app_key, "response_type": "code", "token_access_type": "offline",
@@ -439,8 +594,24 @@ def dropbox_login(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------- cli
 
-def _read_files(path: str) -> list[str]:
+def _read_lines(path: str) -> list[str]:
     return [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _check_command(hook: bool) -> int:
+    if hook:
+        event = json.load(sys.stdin)
+        command = (event.get("tool_input") or {}).get("command", "")
+        bodies = pr_create_bodies(command, event.get("cwd"))
+    else:
+        bodies = pr_create_bodies(sys.stdin.read(), os.getcwd())
+    problems = [p for b in bodies if b.text is not None for p in check_body(b.text)]
+    if not problems:
+        return 0  # silent: a hook runs on every shell command
+    print("Blocked by the repo's PR rule (scripts/pr_evidence.py):\n- " + "\n- ".join(dict.fromkeys(problems))
+          + "\nFill in .github/pull_request_template.md's sections in a file and pass it with --body-file.",
+          file=sys.stderr)
+    return 2 if hook else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -449,9 +620,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check", help="the rule, on a PR body and its changed files")
     p.add_argument("--body-file", required=True)
-    p.add_argument("--files-from", help="changed file paths, one per line")
+    p.add_argument("--files-from", help="changed file paths, one per line (deleted files left out)")
 
-    p = sub.add_parser("check-command", help="the body half of the rule, on a gh pr create command line")
+    p = sub.add_parser("specs", help="the walkthrough specs a PR changes, relative to the dashboard app")
+    p.add_argument("--files-from", required=True)
+
+    p = sub.add_parser("check-command", help="the body half of the rule, on a shell command (stdin)")
     p.add_argument("--hook", action="store_true",
                    help="read a Claude Code PreToolUse event on stdin; exit 2 with the reasons to block")
 
@@ -473,35 +647,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "check":
             body = Path(args.body_file).read_text(encoding="utf-8")
-            files = _read_files(args.files_from) if args.files_from else []
+            files = _read_lines(args.files_from) if args.files_from else []
             problems = check_pr(body, files)
-        elif args.cmd == "check-command":
-            if args.hook:
-                event = json.load(sys.stdin)
-                command = (event.get("tool_input") or {}).get("command", "")
-                body = body_from_command(command, event.get("cwd"))
-            else:
-                body = body_from_command(sys.stdin.read())
-            if body is None:
-                return 0  # not a gh pr create; the hook stays silent on every other command
-            problems = check_body(body)
-            if problems and args.hook:
-                print("Blocked by the repo's PR rule (scripts/pr_evidence.py):\n- " + "\n- ".join(problems)
-                      + "\nFill in .github/pull_request_template.md's sections, then create the PR again.",
-                      file=sys.stderr)
-                return 2
-        elif args.cmd == "publish":
+            if problems:
+                print("The PR doesn't meet the repo's PR rule:\n- " + "\n- ".join(problems), file=sys.stderr)
+                return 1
+            print("PR rule: OK.")
+            return 0
+        if args.cmd == "specs":
+            print("\n".join(walkthrough_specs(_read_lines(args.files_from))))
+            return 0
+        if args.cmd == "check-command":
+            return _check_command(args.hook)
+        if args.cmd == "publish":
             return publish(args)
-        else:
-            return dropbox_login(args)
+        return dropbox_login(args)
     except EvidenceError as e:
         print(f"pr_evidence: {e}", file=sys.stderr)
         return 1
-    if problems:
-        print("The PR doesn't meet the repo's PR rule:\n- " + "\n- ".join(problems), file=sys.stderr)
-        return 1
-    print("PR rule: OK.")
-    return 0
 
 
 if __name__ == "__main__":

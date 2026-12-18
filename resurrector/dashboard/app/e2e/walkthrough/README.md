@@ -2,9 +2,10 @@
 
 A walkthrough is a Playwright spec that shows a reviewer a change working in
 the real dashboard. CI runs the walkthrough specs a PR adds or changes with
-video on and posts the videos as one comment on the PR (see
-`scripts/pr_evidence.py` and `.github/workflows/pr-evidence.yml`). They also
-run with the rest of the e2e suite, so each one stays a regression test.
+video on and posts the videos as one comment on the PR
+(`.github/workflows/pr-walkthrough.yml`, `scripts/pr_evidence.py`). Every
+walkthrough also runs in CI's e2e job on each push, without video
+(`RR_WALKTHROUGH_VIDEO=0`), so each one stays a regression test.
 
 A PR that changes `resurrector/dashboard/app/src/` adds or changes a
 walkthrough here, or says in its Evidence section:
@@ -12,6 +13,9 @@ walkthrough here, or says in its Evidence section:
 
 ## Writing one
 
+- Name the file in lowercase letters, digits and dashes (`help-card.spec.ts`):
+  CI passes spec paths to Playwright as patterns, and the Evidence check
+  refuses other names.
 - Import `test` and `expect` from `./fixtures`, not from `@playwright/test`.
   The fixture stamps the commit on every page, adds the caption bar, and
   saves the video when the test ends.
@@ -34,12 +38,14 @@ bun --bun run e2e:walkthrough            # all walkthroughs, with video
 bun --bun run e2e:walkthrough -- e2e/walkthrough/library-to-health.spec.ts
 ```
 
-Videos land in `walkthrough-videos/` (gitignored): one `.webm` and one
-`.json` per test. To make the files the PR comment would show:
+Each run empties `walkthrough-videos/` (gitignored) and saves one `.webm`
+and one `.json` per test. To make the files the PR comment would show:
 
 ```bash
-python ../../../scripts/pr_evidence.py publish --videos walkthrough-videos --sha "$(git rev-parse HEAD)"
+python3 ../../../scripts/pr_evidence.py publish --videos walkthrough-videos --sha "$(git rev-parse HEAD)"
 ```
 
 That converts each clip to `walkthrough-videos/converted/*.mp4` and `*.gif`
 and prints the comment instead of posting it.
+
+`RR_WALKTHROUGH_VIDEO=0` runs them fast, without video, as CI's e2e job does.
