@@ -47,7 +47,22 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
+      testIgnore: /walkthrough\//,
       use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } },
+    },
+    {
+      // PR evidence (e2e/walkthrough/README.md): video on, slowed so a
+      // reviewer can follow it. CI posts the videos of the walkthroughs a PR
+      // changes; the full e2e run keeps every walkthrough as a regression test.
+      name: 'walkthrough',
+      testDir: './e2e/walkthrough',
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1280, height: 800 },
+        video: { mode: 'on', size: { width: 1280, height: 800 } },
+        launchOptions: { slowMo: 150 },
+        actionTimeout: 10_000,
+      },
     },
   ],
 })

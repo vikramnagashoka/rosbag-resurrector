@@ -1,0 +1,158 @@
+name: PR evidence
+
+# The repo's PR rule (scripts/pr_evidence.py has the details):
+# - every PR body has an Evidence and a Devil's advocate section, filled in;
+# - a PR that changes the dashboard's source adds or changes a walkthrough
+#   spec in resurrector/dashboard/app/e2e/walkthrough/, or says why not;
+# - the walkthrough specs a PR adds or changes run here with video on, and the
+#   videos go on the PR as one comment that each push updates.
+#
+# Separate from ci.yml so that editing the PR body re-runs the check without
+# re-running the whole test matrix.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+concurrency:
+  # Body edits and pushes cancel only their own kind: an edit mustn't cancel
+  # a running video job.
+  group: pr-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && 'body' || 'code' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Evidence check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: List the PR's changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --paginate --jq '.[] | select(.status != "removed") | .filename' > "$RUNNER_TEMP/files.txt"
+          wc -l < "$RUNNER_TEMP/files.txt"
+
+      - name: Check the PR against the rule
+        env:
+          # Through env, never interpolated into the script: the body is user text.
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/body.md"
+          python3 scripts/pr_evidence.py check --body-file "$RUNNER_TEMP/body.md" --files-from "$RUNNER_TEMP/files.txt"
+
+  walkthrough:
+    name: Walkthrough videos
+    # A body edit changes no code, so there is nothing new to record.
+    if: github.event.action != 'edited'
+    # Pinned for the same reason as ci.yml's e2e job (Playwright's Chromium
+    # doesn't install on ubuntu 26.04 yet).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Walkthrough specs this PR adds or changes
+        id: specs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --paginate --jq '.[] | select(.status != "removed") | .filename' \
+            | grep -E '^resurrector/dashboard/app/e2e/walkthrough/.+\.spec\.ts$' > "$RUNNER_TEMP/specs.txt" || true
+          cat "$RUNNER_TEMP/specs.txt"
+          echo "count=$(grep -c . "$RUNNER_TEMP/specs.txt" || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.12
+        if: steps.specs.outputs.count != '0'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package + dev extras
+        if: steps.specs.outputs.count != '0'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Set up Node 20
+        if: steps.specs.outputs.count != '0'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: resurrector/dashboard/app/package-lock.json
+
+      - name: Install frontend deps + build
+        if: steps.specs.outputs.count != '0'
+        working-directory: resurrector/dashboard/app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cache Playwright browsers
+        if: steps.specs.outputs.count != '0'
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
+
+      - name: Install Playwright Chromium
+        if: steps.specs.outputs.count != '0' && steps.playwright-cache.outputs.cache-hit != 'true'
+        working-directory: resurrector/dashboard/app
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright system deps (cached browser)
+        if: steps.specs.outputs.count != '0' && steps.playwright-cache.outputs.cache-hit == 'true'
+        working-directory: resurrector/dashboard/app
+        run: npx playwright install-deps chromium
+
+      - name: Install ffmpeg
+        if: steps.specs.outputs.count != '0'
+        run: command -v ffmpeg || (sudo apt-get update -q && sudo apt-get install -y -q ffmpeg)
+
+      - name: Run the walkthroughs
+        if: steps.specs.outputs.count != '0'
+        working-directory: resurrector/dashboard/app
+        env:
+          RR_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mapfile -t specs < <(sed 's#^resurrector/dashboard/app/##' "$RUNNER_TEMP/specs.txt")
+          npx playwright test --project=walkthrough "${specs[@]}"
+
+      - name: Upload the videos
+        id: artifact
+        if: always() && steps.specs.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough-videos
+          path: resurrector/dashboard/app/walkthrough-videos/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Post the videos on the PR
+        # Also when a walkthrough failed: its video shows where.
+        if: always() && steps.specs.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+        run: |
+          python3 scripts/pr_evidence.py publish \
+            --videos resurrector/dashboard/app/walkthrough-videos \
+            --specs-from "$RUNNER_TEMP/specs.txt" \
+            --sha "${{ github.event.pull_request.head.sha }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            --repo "${{ github.repository }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --artifact-url "${{ steps.artifact.outputs.artifact-url }}"

@@ -13,6 +13,7 @@
     "e2e:ui": "playwright test --ui",
     "e2e:behavioural": "playwright test e2e/smoke.spec.ts e2e/interactions.spec.ts",
     "e2e:visual": "playwright test e2e/visual.spec.ts",
+    "e2e:walkthrough": "playwright test --project=walkthrough",
     "e2e:update-snapshots": "playwright test --update-snapshots"
   },
   "dependencies": {
