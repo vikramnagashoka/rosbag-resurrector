@@ -8,9 +8,13 @@ name: PR walkthrough publish
 # runs workflow_run workflows from the default branch only, and this one
 # checks out main, installs nothing, and reads the recording's artifact as
 # untrusted data: publish checks every name, size and file header, shows
-# titles only as code spans, and posts only on the PR whose head is the
-# recorded commit. No secrets: the workflow's own token does the uploads.
-# Fork PRs get their videos posted the same way.
+# titles only as code spans, and finds the PR from this event (the commit,
+# its repo and branch), never from the artifact. No secrets: the workflow's
+# own token does the uploads.
+#
+# Files go on the pre-release only for PRs by the repo's owner, members and
+# collaborators, or PRs a maintainer labels `walkthrough-ok` (then re-run the
+# recording). Anyone else's PR gets a comment linking the run artifact.
 
 on:
   workflow_run:
@@ -34,6 +38,7 @@ jobs:
       github.event.workflow_run.conclusion != 'cancelled' &&
       github.event.workflow_run.conclusion != 'skipped'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       actions: read          # the recording run's artifact
       contents: write        # files on the walkthroughs pre-release
@@ -52,12 +57,13 @@ jobs:
         run: |
           set -euo pipefail
           # No artifact: the PR changed no walkthrough, or the run failed before recording.
-          n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
-                --jq '[.artifacts[] | select(.name == "walkthrough" and (.expired | not))] | length')
-          echo "count=$n" >> "$GITHUB_OUTPUT"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                 --jq '[.artifacts[] | select(.name == "walkthrough" and (.expired | not))] | first | .id // empty')
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts/$id" >> "$GITHUB_OUTPUT"
 
       - name: Download the recording's videos
-        if: steps.find.outputs.count != '0'
+        if: steps.find.outputs.id != ''
         uses: actions/download-artifact@v4
         with:
           name: walkthrough
@@ -67,13 +73,18 @@ jobs:
           path: ${{ runner.temp }}/walkthrough
 
       - name: Publish the videos on the PR
-        if: steps.find.outputs.count != '0'
+        if: steps.find.outputs.id != ''
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
-        run: |
-          python3 scripts/pr_evidence.py publish --dir "$RUNNER_TEMP/walkthrough" \
-            --repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" --head-repo "$HEAD_REPO" \
-            --run-url "$RUN_URL"
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          ARTIFACT_URL: ${{ steps.find.outputs.url }}
+        # -I: only the standard library and main's script, nothing from the environment.
+        run: >-
+          python3 -I scripts/pr_evidence.py publish --dir "$RUNNER_TEMP/walkthrough"
+          --repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" --head-repo "$HEAD_REPO"
+          --head-branch "$HEAD_BRANCH" --run-url "$RUN_URL" --artifact-url "$ARTIFACT_URL"
+          --conclusion "$CONCLUSION"

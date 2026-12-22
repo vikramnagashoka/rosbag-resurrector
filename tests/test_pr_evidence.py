@@ -58,7 +58,7 @@ class TestBody:
 
     def test_curly_apostrophe_case_and_crlf_still_match(self):
         # GitHub's web editor sends CRLF, and editors turn ' into a curly quote.
-        body = FILLED.replace("## Devil's advocate", "## devil’s Advocate").replace("\n", "\r\n")
+        body = FILLED.replace("## Devil's advocate", "## devil\u2019s Advocate").replace("\n", "\r\n")
         assert pe.check_body(body) == []
 
     def test_a_level_three_heading_is_not_the_section(self):
@@ -333,13 +333,15 @@ class TestPrepare:
         (tmp_path / "v").mkdir()
         TestCollect.clip(tmp_path / "v", STEM, spec="e2e/walkthrough/library-to-health.spec.ts")
         assert self._prepare(tmp_path / "v", tmp_path / "out") == 0
-        pr, clips, notes = pe.load_manifest(tmp_path / "out")
-        assert (pr, notes) == (49, [])
+        clips, notes = pe.load_manifest(tmp_path / "out")
+        assert notes == []
         (c,) = clips
         assert (c.stem, c.spec, c.mp4, c.gif, c.converted) == (
             STEM, "e2e/walkthrough/library-to-health.spec.ts", f"{STEM}.mp4", f"{STEM}.gif", True)
         assert pe._file_problem(tmp_path / "out" / c.gif, "gif") is None
         assert pe._file_problem(tmp_path / "out" / c.mp4, "mp4") is None
+        # Kept for a human reading the artifact; publish never reads it.
+        assert json.loads((tmp_path / "out" / pe.MANIFEST).read_text())["pr"] == 49
 
     def test_one_broken_clip_keeps_the_others(self, tmp_path, capsys):
         # Would catch: a run killed mid-recording losing every clip's video (DA-EV-05).
@@ -347,7 +349,7 @@ class TestPrepare:
         TestCollect.clip(tmp_path / "v", "a--good-1a2b3c4d")
         TestCollect.clip(tmp_path / "v", "b--truncated-1a2b3c4d")
         assert self._prepare(tmp_path / "v", tmp_path / "out") == 0
-        _, clips, _ = pe.load_manifest(tmp_path / "out")
+        clips, _ = pe.load_manifest(tmp_path / "out")
         assert [(c.stem, c.converted, c.mp4) for c in clips] == [
             ("a--good-1a2b3c4d", True, "a--good-1a2b3c4d.mp4"), ("b--truncated-1a2b3c4d", False, None)]
         assert "moov atom" in capsys.readouterr().err
@@ -356,7 +358,7 @@ class TestPrepare:
         (tmp_path / "v").mkdir()
         TestCollect.clip(tmp_path / "v", "a--huge-1a2b3c4d")
         self._prepare(tmp_path / "v", tmp_path / "out")
-        _, (c,), _ = pe.load_manifest(tmp_path / "out")
+        (c,), _ = pe.load_manifest(tmp_path / "out")
         assert c.mp4 and c.gif is None
         assert "over 5 MB, so only the mp4" in pe.render_comment([c], SHA, "o/r", None, [])
 
@@ -364,11 +366,10 @@ class TestPrepare:
 class TestManifest:
     """The prepared folder comes from a PR's run: every field is hostile until checked."""
 
-    @pytest.mark.parametrize("pr", [None, "49", True, 0, -3, 4.9])
-    def test_no_usable_pr_number_publishes_nothing(self, tmp_path, pr):
-        _prepared(tmp_path, pr=pr)
-        with pytest.raises(pe.EvidenceError, match="no PR number"):
-            pe.load_manifest(tmp_path)
+    @pytest.mark.parametrize("content", ["", "[]", '{"clips": "x"}', '"just a string"'])
+    def test_an_unusable_manifest_yields_no_clips(self, tmp_path, content):
+        (tmp_path / pe.MANIFEST).write_text(content or "null")
+        assert pe.load_manifest(tmp_path) == ([], [])
 
     def test_bad_fields_are_dropped_not_passed_on(self, tmp_path):
         # Would catch: a path, a status or a retry count from the PR's run
@@ -379,25 +380,29 @@ class TestManifest:
                         mp4="../secret.mp4", gif=f"{STEM}.gif", converted="no"),
             "not a dict",
         ])
-        _, (c,), notes = pe.load_manifest(tmp_path)
+        (c,), notes = pe.load_manifest(tmp_path)
         assert (c.spec, c.status, c.retry, c.mp4, c.gif, c.converted) == ("", "unknown", 0, None, f"{STEM}.gif", True)
         assert notes == ["Clip 1 had no valid name, so it was skipped.", "Clip 3 had no valid name, so it was skipped."]
 
     def test_more_clips_than_the_cap_are_cut_with_a_note(self, tmp_path):
         stems = [f"a--clip-{i:08x}" for i in range(pe.MAX_CLIPS + 3)]
         _prepared(tmp_path, clips=[_clip_entry(stem=s) for s in stems])
-        _, clips, notes = pe.load_manifest(tmp_path)
+        clips, notes = pe.load_manifest(tmp_path)
         assert len(clips) == pe.MAX_CLIPS and notes == [f"Only the first {pe.MAX_CLIPS} of {len(stems)} clips are shown."]
 
-    def test_a_huge_or_linked_manifest_is_not_read(self, tmp_path, monkeypatch):
+    def test_a_huge_linked_or_missing_manifest_is_not_read(self, tmp_path, monkeypatch):
         _prepared(tmp_path / "big")
         monkeypatch.setattr(pe, "MANIFEST_MAX_BYTES", 10)
         with pytest.raises(pe.EvidenceError, match="not reading it"):
             pe.load_manifest(tmp_path / "big")
         (tmp_path / "link").mkdir()
         (tmp_path / "link" / pe.MANIFEST).symlink_to(tmp_path / "big" / pe.MANIFEST)
-        with pytest.raises(pe.EvidenceError, match="missing"):
+        with pytest.raises(pe.EvidenceError, match="made no manifest"):
             pe.load_manifest(tmp_path / "link")
+        (tmp_path / "bad").mkdir()
+        (tmp_path / "bad" / pe.MANIFEST).write_bytes(b"\xff\xfe{")
+        with pytest.raises(pe.EvidenceError, match="isn't JSON"):
+            pe.load_manifest(tmp_path / "bad")
 
     @pytest.mark.parametrize("kind, data, problem", [
         ("gif", b"<html><script>", "isn't a GIF"),
@@ -421,7 +426,7 @@ class TestManifest:
 class TestComment:
     def test_comment_marks_failures_flakes_and_shows_the_gif(self):
         ok = pe.Clip("a-00000000", "e2e/walkthrough/a.spec.ts", "opens a bag", "passed", mp4="a.mp4", gif="a.gif",
-                     mp4_url="https://x/a.mp4", gif_url="https://x/a.gif")
+                     mp4_url="https://x/a.mp4", gif_url="https://x/a.gif", mp4_bytes=3 * 2**20 + 2**19)
         bad = pe.Clip("b-00000000", "e2e/walkthrough/b.spec.ts", "plots", "timedOut", converted=False)
         flaky = pe.Clip("c-00000000", "", "exports", "passed", retry=1, mp4="c.mp4", gif="c.gif",
                         mp4_url="https://x/c.mp4", gif_url="https://x/c.gif")
@@ -430,7 +435,7 @@ class TestComment:
         assert "**`opens a bag`** in `e2e/walkthrough/a.spec.ts`: passed" in body
         assert "**TIMEDOUT**" in body and "couldn't be converted" in body
         assert "**`exports`**: **FLAKY**: passed on retry 1" in body
-        assert "![a-00000000](https://x/a.gif)" in body and "[Full video (mp4)](https://x/a.mp4)" in body
+        assert "![a-00000000](https://x/a.gif)" in body and "[Full video (mp4, 3.5 MB, downloads)](https://x/a.mp4)" in body
         assert "[recording run](https://run)" in body and "https://github.com/o/r/releases/tag/walkthroughs" in body
 
     @pytest.mark.parametrize("title", [
@@ -439,7 +444,7 @@ class TestComment:
         "<img src=x onerror=alert(1)> <details open>",
         "a ``` fence `tick`",
         "line one\n## Not a heading\r\n<!-- -->",
-        "right‮to left",
+        "right\u202eto left",
     ])
     def test_a_title_from_the_pr_renders_as_plain_text(self, title):
         # Would catch: a PR's test title pinging people, linking, loading a
@@ -447,7 +452,7 @@ class TestComment:
         c = pe.Clip(STEM, "", title, "passed")
         line = pe.render_comment([c], SHA, "o/r", None, []).splitlines()[3]
         span = line[len("**`"):line.index("`**")]
-        assert line.startswith("**`") and "`" not in span and "\n" not in span and "‮" not in span
+        assert line.startswith("**`") and "`" not in span and "\n" not in span and "\u202e" not in span
 
     def test_a_long_or_empty_title_is_capped_or_replaced_by_the_name(self):
         assert len(pe._code("x" * 5000)) == pe.TITLE_CAP + 2
@@ -486,18 +491,25 @@ class TestPostComment:
         assert not any("PATCH" in a for a, _ in gh.calls)
 
 
-class _ReleaseGh:
-    """Stands in for gh in publish: the PR, the pre-release, uploads, deletes, the comment."""
+PR49 = {"number": 49, "sha": SHA, "repo": "o/r", "author": "OWNER", "labels": []}
+ARTIFACT = "https://github.com/o/r/actions/runs/1/artifacts/2"
 
-    def __init__(self, head=None, release=True, assets=None, fail_upload=()):
-        self.head = head or {"sha": SHA, "repo": "o/r", "state": "open"}
+
+class _ReleaseGh:
+    """Stands in for gh in publish: the PR lookup, its files, the pre-release, uploads, deletes, the comment."""
+
+    def __init__(self, prs=None, release=True, assets=None, fail_upload=(), files=()):
+        self.prs = [PR49] if prs is None else prs
         self.release, self.assets, self.fail_upload = release, dict(assets or {}), set(fail_upload)
-        self.calls, self.uploaded, self.deleted, self.comment = [], [], [], None
+        self.files = list(files)
+        self.calls, self.uploaded, self.deleted, self.comments = [], [], [], {}
 
     def __call__(self, args, payload=None):
         self.calls.append(args)
-        if args[0] == "api" and "/pulls/" in args[1]:
-            return json.dumps(self.head)
+        if args[:3] == ["api", "-X", "GET"] and args[3].endswith("/pulls"):
+            return "".join(json.dumps(p) + "\n" for p in self.prs)
+        if args[0] == "api" and args[1].endswith("/files"):
+            return "".join(f + "\n" for f in self.files)
         if args[0] == "api" and "/releases/tags/" in args[1]:
             if not self.release:
                 raise pe.EvidenceError("gh api repos/o/r/releases/tags/walkthroughs failed: gh: Not Found (HTTP 404)")
@@ -519,20 +531,30 @@ class _ReleaseGh:
         if "--paginate" in args:  # the PR's comments
             return ""
         if args[:3] == ["api", "-X", "POST"]:
-            self.comment = payload["body"]
+            self.comments[int(args[3].split("/")[-2])] = payload["body"]
             return "{}"
         raise AssertionError(f"unexpected gh call: {args}")
+
+    @property
+    def comment(self):
+        return self.comments.get(49)
 
 
 class TestPublish:
     @pytest.fixture(autouse=True)
-    def _no_summary(self, monkeypatch):
+    def _in_actions(self, monkeypatch):
         monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
 
     @staticmethod
-    def run(folder, gh, head_sha=SHA, head_repo="o/r"):
-        return pe.publish(SimpleNamespace(dir=str(folder), repo="o/r", head_sha=head_sha, head_repo=head_repo,
-                                          run_url="https://run"), gh=gh)
+    def args(folder, **kw):
+        base = dict(dir=str(folder), repo="o/r", head_sha=SHA, head_repo="o/r", head_branch="feature",
+                    run_url="https://run", artifact_url=ARTIFACT, conclusion="success", yes=False)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def run(self, folder, gh, **kw):
+        return pe.publish(self.args(folder, **kw), gh=gh)
 
     def test_uploads_both_files_and_links_them(self, tmp_path):
         gh = _ReleaseGh()
@@ -540,7 +562,41 @@ class TestPublish:
         gif, mp4 = f"pr49-0123456-{STEM}.gif", f"pr49-0123456-{STEM}.mp4"
         assert gh.uploaded == [(gif, GIF[:6]), (mp4, MP4[:6])]
         assert f"![{STEM}](https://github.com/o/r/releases/download/walkthroughs/{gif})" in gh.comment
-        assert f"(https://github.com/o/r/releases/download/walkthroughs/{mp4})" in gh.comment
+        assert f"[Full video (mp4, 1 KB, downloads)](https://github.com/o/r/releases/download/walkthroughs/{mp4})" in gh.comment
+        assert "(result: success)" in gh.comment
+
+    def test_the_pr_is_found_from_the_event_and_the_manifests_number_is_ignored(self, tmp_path):
+        # Would catch: a fork PR's run writing another PR's number into its
+        # manifest and getting its video posted on that PR.
+        gh = _ReleaseGh()
+        self.run(_prepared(tmp_path, pr=7), gh)
+        (lookup,) = [a for a in gh.calls if a[:3] == ["api", "-X", "GET"]]
+        assert lookup[3] == "repos/o/r/pulls" and "head=o:feature" in lookup and "state=open" in lookup
+        assert list(gh.comments) == [49] and all(n.startswith("pr49-") for n, _ in gh.uploaded)
+
+    @pytest.mark.parametrize("pr", [
+        dict(PR49, sha="f" * 40),          # a newer push
+        dict(PR49, repo="someone/r"),      # the same commit and branch name, from another repo
+    ])
+    def test_only_a_pr_whose_head_was_recorded_gets_the_videos(self, tmp_path, pr):
+        gh = _ReleaseGh(prs=[pr])
+        assert self.run(_prepared(tmp_path), gh) == 0
+        assert gh.uploaded == [] and gh.comments == {} and gh.deleted == []
+
+    @pytest.mark.parametrize("author", ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "NONE"])
+    def test_outside_authors_get_the_artifact_link_and_no_files(self, tmp_path, author):
+        # Would catch: anyone's fork PR putting files on this repo's release (DA-PUB-01).
+        gh = _ReleaseGh(prs=[dict(PR49, author=author)])
+        self.run(_prepared(tmp_path), gh)
+        assert gh.uploaded == [] and gh.deleted == []
+        assert not any("release" in " ".join(a) for a in gh.calls)
+        assert f"[run artifact]({ARTIFACT})" in gh.comment and "walkthrough-ok" in gh.comment
+        assert "releases/download" not in gh.comment
+
+    def test_a_maintainers_label_lets_an_outside_pr_through(self, tmp_path):
+        gh = _ReleaseGh(prs=[dict(PR49, author="CONTRIBUTOR", labels=["bug", pe.APPROVE_LABEL])])
+        self.run(_prepared(tmp_path), gh)
+        assert len(gh.uploaded) == 2
 
     def test_the_pre_release_is_made_on_first_use(self, tmp_path):
         gh = _ReleaseGh(release=False)
@@ -548,18 +604,6 @@ class TestPublish:
         (create,) = [a for a in gh.calls if a[:2] == ["release", "create"]]
         assert create[2] == "walkthroughs" and "--prerelease" in create and "--latest=false" in create
         assert not pe.RELEASE_TAG.startswith("v")  # build-packages.yml and publish-pypi.yml run on v* tags
-
-    @pytest.mark.parametrize("head", [
-        {"sha": "f" * 40, "repo": "o/r", "state": "open"},              # a newer push
-        {"sha": SHA, "repo": "someone/fork", "state": "open"},          # the commit, from another repo
-        {"sha": SHA, "repo": "o/r", "state": "closed"},
-    ])
-    def test_only_the_pr_whose_head_was_recorded_gets_the_videos(self, tmp_path, head):
-        # Would catch: a fork PR's run writing another PR's number into its
-        # manifest and getting its video posted on that PR.
-        gh = _ReleaseGh(head=head)
-        assert self.run(_prepared(tmp_path), gh) == 0
-        assert gh.uploaded == [] and gh.comment is None and gh.deleted == []
 
     def test_files_that_fail_the_checks_are_not_uploaded(self, tmp_path):
         folder = _prepared(tmp_path)
@@ -578,22 +622,68 @@ class TestPublish:
         order = [" ".join(a[:3]) for a in gh.calls]
         assert order.index("api -X POST") < order.index("api -X DELETE")
 
+    def test_when_nothing_uploads_the_old_files_stay(self, tmp_path):
+        # Would catch: every upload failing and the PR losing its last working video too (DA-PUB-02).
+        gh = _ReleaseGh(assets={"pr49-fffffff-old.gif": 5},
+                        fail_upload={f"pr49-0123456-{STEM}.gif", f"pr49-0123456-{STEM}.mp4"})
+        assert self.run(_prepared(tmp_path), gh) == 0
+        assert gh.deleted == [] and f"Uploading the gif failed; it's in the [run artifact]({ARTIFACT})" in gh.comment
+
     def test_a_rerun_of_the_same_commit_replaces_its_files(self, tmp_path):
         gif = f"pr49-0123456-{STEM}.gif"
         gh = _ReleaseGh(assets={gif: 9})
         self.run(_prepared(tmp_path), gh)
         assert gh.deleted == [9] and gif in [n for n, _ in gh.uploaded]
 
-    def test_a_failed_upload_keeps_the_rest_and_says_so(self, tmp_path):
-        gh = _ReleaseGh(fail_upload={f"pr49-0123456-{STEM}.gif"})
-        assert self.run(_prepared(tmp_path), gh) == 0
-        assert [n for n, _ in gh.uploaded] == [f"pr49-0123456-{STEM}.mp4"]
-        assert "Uploading the gif failed" in gh.comment and "[Full video (mp4)]" in gh.comment
+    def test_near_the_release_cap_the_oldest_other_prs_files_go_first(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pe, "ASSET_BUDGET", 3)
+        gh = _ReleaseGh(assets={"pr49-fffffff-old.gif": 1, "pr2-fffffff-b.gif": 3, "pr1-fffffff-a.gif": 2,
+                                "pr3-fffffff-c.gif": 4})
+        self.run(_prepared(tmp_path), gh)
+        # 4 files + 2 new - 3 = 3 over: pr1, pr2 and pr3, oldest first. This PR's
+        # old file is the oldest of all but stays until the comment has moved off it.
+        assert gh.deleted == [2, 3, 4, 1]
 
-    @pytest.mark.parametrize("head_sha, head_repo", [("0123456", "o/r"), (SHA, "o/r; rm -rf /")])
-    def test_arguments_from_the_event_are_checked(self, tmp_path, head_sha, head_repo):
-        with pytest.raises(pe.EvidenceError, match="full commit SHA"):
-            self.run(_prepared(tmp_path), _ReleaseGh(), head_sha=head_sha, head_repo=head_repo)
+    def test_a_pr_that_changes_the_recording_says_so(self, tmp_path):
+        # Would catch: a PR that edits the fixture or the workflow reporting its
+        # own "passed" as if CI had judged it (DA-PUB-06).
+        gh = _ReleaseGh(files=["README.md", "resurrector/dashboard/app/e2e/walkthrough/fixtures.ts"])
+        self.run(_prepared(tmp_path), gh, conclusion="<b>made up</b>")
+        assert "This PR changes how the videos are recorded (`resurrector/dashboard/app/e2e/walkthrough/fixtures.ts`)" in gh.comment
+        assert "made up" not in gh.comment and "(result:" not in gh.comment
+
+    def test_a_broken_manifest_is_a_warning_not_a_red_x_on_main(self, tmp_path, capsys):
+        # Would catch: a fork PR failing main's publish run on purpose (DA-PUB-05).
+        gh = _ReleaseGh()
+        assert self.run(tmp_path, gh) == 0
+        assert "::warning::Nothing published" in capsys.readouterr().out and gh.calls == []
+
+    def test_outside_actions_it_writes_only_with_yes(self, tmp_path, monkeypatch):
+        # Would catch: a local run writing to the real repo by accident (how the
+        # devil's advocate's probe ended up on #49).
+        monkeypatch.delenv("GITHUB_ACTIONS")
+        gh = _ReleaseGh()
+        with pytest.raises(pe.EvidenceError, match="--yes"):
+            self.run(_prepared(tmp_path), gh)
+        assert gh.calls == []
+        assert self.run(_prepared(tmp_path), gh, yes=True) == 0 and gh.uploaded
+
+    def test_gh_is_looked_up_when_called(self, tmp_path, monkeypatch):
+        # Would catch: a default argument binding the real gh at import, so a
+        # test that swaps pe._gh still writes to GitHub.
+        gh = _ReleaseGh()
+        monkeypatch.setattr(pe, "_gh", gh)
+        assert pe.main(["publish", "--dir", str(_prepared(tmp_path)), "--repo", "o/r", "--head-sha", SHA,
+                        "--head-repo", "o/r", "--head-branch", "feature"]) == 0
+        assert gh.uploaded and gh.comment
+
+    @pytest.mark.parametrize("kw", [
+        dict(head_sha="0123456"), dict(head_repo="o/r; rm -rf /"), dict(head_branch=""),
+        dict(head_branch="a\nb"), dict(artifact_url="https://evil.example/x"),
+    ])
+    def test_arguments_from_the_event_are_checked(self, tmp_path, kw):
+        with pytest.raises(pe.EvidenceError):
+            self.run(_prepared(tmp_path), _ReleaseGh(), **kw)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
@@ -653,6 +743,7 @@ class TestWorkflows:
         _, wf, job = self.load("pr-walkthrough.yml")
         assert wf["permissions"] == {"contents": "read"}
         assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+        assert job["timeout-minutes"] <= 30
         assert "secrets." not in (ROOT / ".github" / "workflows" / "pr-walkthrough.yml").read_text()
 
     def test_the_recording_records_the_prs_own_commit_and_keeps_no_token(self):
@@ -666,33 +757,48 @@ class TestWorkflows:
         for name in ("Prepare the videos", "Upload the videos"):
             assert "!cancelled()" in steps[name]["if"] and "always()" not in steps[name]["if"]
         assert "pr_evidence.py prepare" in steps["Prepare the videos"]["run"]
-        _, _, job = self.load("pr-walkthrough-publish.yml")
-        assert "'cancelled'" in job["if"] and "'pull_request'" in job["if"]
+        assert steps["Upload the videos"]["with"]["overwrite"] is True  # a re-run replaces the artifact
 
     def test_publish_follows_the_recording_by_name(self):
         # Would catch: renaming either side and the videos silently never posting.
         rec_steps, rec, _ = self.load("pr-walkthrough.yml")
         pub_steps, pub, _ = self.load("pr-walkthrough-publish.yml")
-        assert pub[True]["workflow_run"]["workflows"] == [rec["name"]]
+        assert pub[True] == {"workflow_run": {"workflows": [rec["name"]], "types": ["completed"]}}
         artifact = rec_steps["Upload the videos"]["with"]["name"]
         assert pub_steps["Download the recording's videos"]["with"]["name"] == artifact
         assert f'select(.name == "{artifact}"' in pub_steps["Find the recording's videos"]["run"]
 
     def test_publish_runs_mains_code_only(self):
-        # Would catch: the job that can write checking out the PR, installing
-        # its dependencies, or unpacking its files over main's script.
+        # Would catch: the job that can write checking out the PR, running a
+        # script from the artifact, installing anything, or unpacking the
+        # artifact over main's files (DA-PUB-03 found the looser version of
+        # this test passing with each of those).
         steps, wf, job = self.load("pr-walkthrough-publish.yml")
         assert wf["permissions"] == {}
         assert job["permissions"] == {"actions": "read", "contents": "write", "pull-requests": "write"}
-        (checkout,) = [s for s in steps.values() if str(s.get("uses", "")).startswith("actions/checkout")]
+        assert job["timeout-minutes"] <= 10
+        assert job["if"] == ("github.event.workflow_run.event == 'pull_request' && "
+                             "github.event.workflow_run.conclusion != 'cancelled' && "
+                             "github.event.workflow_run.conclusion != 'skipped'")
+        uses = [s["uses"] for s in steps.values() if "uses" in s]
+        assert uses == ["actions/checkout@v4", "actions/download-artifact@v4"]
+        (checkout,) = [s for s in steps.values() if s.get("uses") == "actions/checkout@v4"]
         assert checkout["with"] == {"ref": "${{ github.event.repository.default_branch }}", "persist-credentials": False}
-        run = self.runs(steps)
-        for word in ("npm", "npx", "pip", "playwright", "bun", "make"):
-            assert not re.search(rf"\b{word}\b", run), word
-        assert steps["Download the recording's videos"]["with"]["path"].startswith("${{ runner.temp }}")
+        download = steps["Download the recording's videos"]["with"]
+        assert download["path"] == "${{ runner.temp }}/walkthrough"
+        assert download["run-id"] == "${{ github.event.workflow_run.id }}"
         publish = steps["Publish the videos on the PR"]
-        assert "pr_evidence.py publish" in publish["run"]
+        assert publish["run"] == (
+            'python3 -I scripts/pr_evidence.py publish --dir "$RUNNER_TEMP/walkthrough" '
+            '--repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" --head-repo "$HEAD_REPO" '
+            '--head-branch "$HEAD_BRANCH" --run-url "$RUN_URL" --artifact-url "$ARTIFACT_URL" '
+            '--conclusion "$CONCLUSION"')
         assert publish["env"]["HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+        assert publish["env"]["HEAD_REPO"] == "${{ github.event.workflow_run.head_repository.full_name }}"
+        assert publish["env"]["HEAD_BRANCH"] == "${{ github.event.workflow_run.head_branch }}"
+        run = self.runs(steps)
+        for word in ("npm", "npx", "pip", "playwright", "bun", "make", "PYTHONPATH"):
+            assert not re.search(rf"\b{word}\b", run), word
         assert "secrets." not in (ROOT / ".github" / "workflows" / "pr-walkthrough-publish.yml").read_text()
 
     @pytest.mark.parametrize("name", ["pr-walkthrough.yml", "pr-walkthrough-publish.yml", "pr-evidence.yml"])
@@ -707,3 +813,7 @@ class TestWorkflows:
         config = (ROOT / "resurrector" / "dashboard" / "app" / "playwright.config.ts").read_text()
         assert pe.WALKTHROUGH_DIR.startswith(pe.APP_DIR)
         assert f"testDir: './{pe.WALKTHROUGH_DIR[len(pe.APP_DIR):].rstrip('/')}'" in config
+
+    def test_the_recording_files_named_in_the_comment_exist(self):
+        for path in pe.RECORDING_FILES:
+            assert (ROOT / path).is_file(), path

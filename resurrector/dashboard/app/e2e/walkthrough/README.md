@@ -15,12 +15,36 @@ can't write anything:
    no secrets.
 2. `.github/workflows/pr-walkthrough-publish.yml` runs after it from main's
    code. `pr_evidence.py publish` checks the artifact as untrusted data,
-   uploads the files to the `walkthroughs` pre-release with the workflow's
-   own token, and posts or updates the comment. Each push replaces that PR's
-   files. GitHub only runs this one from the default branch, so a change to
-   it takes effect once it's merged.
+   finds the PR from the event (never from the artifact), uploads the files
+   to the `walkthroughs` pre-release with the workflow's own token, and posts
+   or updates the comment. Each push that records a walkthrough replaces
+   that PR's files. GitHub only runs this one from the default branch, so a
+   change to it takes effect once it's merged.
 
-Fork PRs get videos the same way. No secrets are involved anywhere.
+No secrets are involved anywhere. Who gets files on the pre-release:
+
+- PRs by the repo's owner, members and collaborators.
+- Anyone else's PR once a maintainer adds the `walkthrough-ok` label and
+  re-runs the "PR walkthrough" run. Until then the comment links the run
+  artifact (GitHub sign-in needed), so an outside PR can't host files on
+  this repo.
+
+What to expect:
+
+- The GIF plays in the comment. The mp4 link downloads the file: GitHub
+  serves release files as downloads.
+- The GIF has to fit 5 MB. The template walkthrough runs about 106 KB a
+  second at 800 px, so about 45 s fits, or about 2 minutes at the 560 px
+  fallback; a busier screen fits less. Past that the comment links only the
+  mp4. Keep a walkthrough to one user goal and it fits.
+- A comment for a PR that changes the recording itself (this workflow,
+  `fixtures.ts`, `playwright.config.ts`, `package.json`, the script) says
+  so: that PR's own code wrote its pass/fail.
+- The pre-release shows on the Releases page and doesn't change which
+  release is Latest or what release notes compare against. GitHub caps a
+  release at 1000 files; publish deletes the oldest other PRs' files to stay
+  under 900. If the repo ever turns on immutable releases, deletes stop
+  working.
 
 A PR that changes `resurrector/dashboard/app/src/` adds or changes a
 walkthrough here, or says in its Evidence section:

@@ -34,6 +34,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -65,11 +66,26 @@ GIF_STEPS = ((800, 6), (560, 4))
 RELEASE_TAG = "walkthroughs"
 MANIFEST = "manifest.json"
 # Limits on what a PR's run can make publish upload: the prepared folder is
-# written by the PR's code, so publish trusts nothing in it.
-MAX_CLIPS = 10
-MP4_MAX_BYTES = 50 * 1024 * 1024
+# written by the PR's code, so publish trusts nothing in it. The template
+# walkthrough (8 s) makes a 106 KB mp4 and an 850 KB GIF.
+MAX_CLIPS = 8
+MP4_MAX_BYTES = 10 * 1024 * 1024
 MANIFEST_MAX_BYTES = 256 * 1024
 TITLE_CAP = 200
+# GitHub caps a release at 1000 files; publish deletes the oldest other PRs'
+# files to stay under this.
+ASSET_BUDGET = 900
+# Only these authors' PRs, or PRs a maintainer labels, get files on the
+# pre-release; anyone else's videos stay in the run artifact.
+TRUSTED_AUTHORS = ("OWNER", "MEMBER", "COLLABORATOR")
+APPROVE_LABEL = "walkthrough-ok"
+# A PR that changes these writes its own pass/fail and video: the comment says so.
+RECORDING_FILES = (
+    ".github/workflows/pr-walkthrough.yml", "scripts/pr_evidence.py",
+    APP_DIR + "playwright.config.ts", APP_DIR + "package.json", APP_DIR + "package-lock.json",
+    WALKTHROUGH_DIR + "fixtures.ts", WALKTHROUGH_DIR + "clear-videos.ts",
+)
+_CONCLUSIONS = ("success", "failure", "neutral", "timed_out", "action_required", "startup_failure", "stale")
 # fixtures.ts clipStem(): <spec name>--<title slug>-<8 hex>.
 _STEM = re.compile(r"^[a-z0-9][a-z0-9-]{0,180}-[0-9a-f]{8}$")
 _SPEC_PATH = re.compile(r"^e2e/walkthrough/[a-z0-9][a-z0-9-]*\.spec\.ts$")
@@ -77,7 +93,7 @@ _STATUSES = ("passed", "failed", "timedOut", "skipped", "interrupted")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Control characters, line breaks and bidi overrides: none belongs in a title.
-_UNPRINTABLE = re.compile("[\x00-\x1f\x7f  ‎‏‪-‮⁦-⁩]+")
+_UNPRINTABLE = re.compile("[\x00-\x1f\x7f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
 
 # An unclosed <!-- hides the rest of the body on GitHub, so it hides it here too.
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
@@ -95,7 +111,7 @@ class EvidenceError(Exception):
 # ---------------------------------------------------------------- the rule
 
 def _norm(heading: str) -> str:
-    return heading.strip().replace("’", "'").casefold()
+    return heading.strip().replace("\u2019", "'").casefold()
 
 
 def sections(body: str) -> dict[str, str]:
@@ -344,6 +360,7 @@ class Clip:
     converted: bool = True
     mp4_url: str | None = None
     gif_url: str | None = None
+    mp4_bytes: int = 0
     # Publish's own words for what went wrong, never text from the folder.
     problems: list[str] = field(default_factory=list)
 
@@ -403,8 +420,8 @@ def prepare(args: argparse.Namespace) -> int:
 
 RELEASE_NOTES = (
     "Walkthrough videos for this repo's PRs, uploaded by .github/workflows/pr-walkthrough-publish.yml. "
-    "Each PR's evidence comment links its own files, and each push replaces that PR's files. "
-    "Not a software release."
+    "Each PR's evidence comment links its own files, and each push that records a walkthrough replaces "
+    "that PR's files. Not a software release."
 )
 
 
@@ -415,11 +432,12 @@ def _code(text: object) -> str:
     return f"`{s[:TITLE_CAP].strip()}`" if s else ""
 
 
-def load_manifest(folder: Path) -> tuple[int, list[Clip], list[str]]:
-    """The PR number, clips and notes from a prepared folder, checked field by field.
+def load_manifest(folder: Path) -> tuple[list[Clip], list[str]]:
+    """The clips and notes from a prepared folder, checked field by field.
 
     A PR's code wrote the folder: a field that fails its check is dropped or
-    replaced, never passed on. Raises when there's no usable PR number.
+    replaced, never passed on. Its PR number isn't read at all; publish finds
+    the PR from the workflow_run event. Raises when the manifest is unusable.
     """
     path = folder / MANIFEST
     if path.is_symlink() or not path.is_file():
@@ -430,10 +448,7 @@ def load_manifest(folder: Path) -> tuple[int, list[Clip], list[str]]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as e:  # UnicodeDecodeError is a ValueError
         raise EvidenceError(f"{path} isn't JSON: {e}") from None
-    pr = data.get("pr") if isinstance(data, dict) else None
-    if type(pr) is not int or pr <= 0:
-        raise EvidenceError(f"{path} has no PR number.")
-    raw = data.get("clips")
+    raw = data.get("clips") if isinstance(data, dict) else None
     raw = raw if isinstance(raw, list) else []
     notes = []
     if len(raw) > MAX_CLIPS:
@@ -456,7 +471,7 @@ def load_manifest(folder: Path) -> tuple[int, list[Clip], list[str]]:
             gif=f"{stem}.gif" if item.get("gif") == f"{stem}.gif" else None,
             converted=item.get("converted") is not False,
         ))
-    return pr, clips, notes
+    return clips, notes
 
 
 def _file_problem(path: Path, kind: str) -> str | None:
@@ -483,13 +498,27 @@ def _status(c: Clip) -> str:
     return "passed" if c.status == "passed" else f"**{c.status.upper()}**"
 
 
+def _size(n: int) -> str:
+    return f"{n / 2**20:.1f} MB" if n >= 2**20 else f"{max(1, round(n / 1024))} KB"
+
+
 def asset_url(repo: str, name: str) -> str:
     return f"https://github.com/{repo}/releases/download/{RELEASE_TAG}/{name}"
 
 
-def render_comment(clips: list[Clip], sha: str, repo: str, run_url: str | None, notes: list[str]) -> str:
-    """The PR comment. Titles come from the PR's code, so they appear only as code spans."""
+def render_comment(clips: list[Clip], sha: str, repo: str, run_url: str | None, notes: list[str],
+                   artifact_url: str | None = None, conclusion: str | None = None, held: bool = False) -> str:
+    """The PR comment. Titles come from the PR's code, so they appear only as code spans.
+
+    ``held``: the PR's author is outside the project and no maintainer has
+    approved it, so the videos stay in the run artifact.
+    """
+    artifact = f"[run artifact]({artifact_url})" if artifact_url else "run artifact"
     lines = [COMMENT_MARKER, f"### Walkthrough videos for {sha[:7]}", ""]
+    if held:
+        lines += [f"This PR is from outside the project, so its videos aren't posted here until a maintainer "
+                  f"adds the `{APPROVE_LABEL}` label and re-runs the recording. They're in the {artifact} "
+                  "(GitHub sign-in needed).", ""]
     if not clips:
         lines.append("No walkthrough video was recorded.")
     for c in clips:
@@ -498,19 +527,20 @@ def render_comment(clips: list[Clip], sha: str, repo: str, run_url: str | None, 
         if c.gif_url:
             lines.append(f"![{c.stem}]({c.gif_url})")
         if c.mp4_url:
-            lines.append(f"[Full video (mp4)]({c.mp4_url})")
+            lines.append(f"[Full video (mp4, {_size(c.mp4_bytes)}, downloads)]({c.mp4_url})")
         if not c.converted:
             lines.append("Part of this clip couldn't be converted; the recording run's log says why.")
-        elif c.mp4 and not c.gif:
+        elif c.mp4 and not c.gif and not held:
             lines.append(f"The GIF preview was over {GIF_MAX_BYTES // 2**20} MB, so only the mp4 is linked.")
         lines.extend(c.problems)
-        if not (c.gif_url or c.mp4_url or c.problems) and c.converted:
+        if not (held or c.gif_url or c.mp4_url or c.problems) and c.converted:
             lines.append("No video for this clip.")
         lines.append("")
     run = f"[recording run]({run_url})" if run_url else "recording run"
-    lines.append(f"Recorded by the {run}. The files are on the "
+    result = f" (result: {conclusion})" if conclusion in _CONCLUSIONS else ""
+    lines.append(f"Recorded by the {run}{result}. The files are on the "
                  f"[`{RELEASE_TAG}` pre-release](https://github.com/{repo}/releases/tag/{RELEASE_TAG}); "
-                 "each push replaces this PR's files.")
+                 "each push that records a walkthrough replaces this PR's files.")
     lines.extend(f"Note: {n}" for n in notes)
     return "\n".join(lines).rstrip() + "\n"
 
@@ -527,12 +557,13 @@ def _ours(comment: dict) -> bool:
     return comment.get("login") == BOT_LOGIN and str(comment.get("head", "")).startswith(COMMENT_MARKER)
 
 
-def post_comment(repo: str, pr: int, body: str, gh=_gh) -> str:
+def post_comment(repo: str, pr: int, body: str, gh=None) -> str:
     """Create the evidence comment, or update the one this bot posted before.
 
     A comment someone else posted with the marker is left alone: updating it
     would hand them the evidence to edit, and GitHub refuses it anyway.
     """
+    gh = gh or _gh
     listing = gh(["api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--jq",
                   '.[] | {id: .id, login: .user.login, head: ((.body // "")[0:80])} | @json'])
     ours = [c for c in (json.loads(line) for line in listing.splitlines() if line.strip()) if _ours(c)]
@@ -543,8 +574,25 @@ def post_comment(repo: str, pr: int, body: str, gh=_gh) -> str:
     return "posted"
 
 
-def release_assets(repo: str, gh=_gh) -> dict[str, int]:
+def find_prs(repo: str, head_repo: str, head_branch: str, head_sha: str, gh=None) -> list[dict]:
+    """Open PRs whose head is the recorded commit, found from the event's fields.
+
+    The prepared folder's own PR number is never used: a PR's run can write
+    any number there.
+    """
+    gh = gh or _gh
+    owner = head_repo.split("/", 1)[0]
+    listing = gh(["api", "-X", "GET", f"repos/{repo}/pulls", "-f", f"head={owner}:{head_branch}",
+                  "-f", "state=open", "--jq",
+                  ".[] | {number, sha: .head.sha, repo: .head.repo.full_name, "
+                  "author: .author_association, labels: [.labels[].name]} | @json"])
+    prs = [json.loads(line) for line in listing.splitlines() if line.strip()]
+    return [p for p in prs if p.get("sha") == head_sha and p.get("repo") == head_repo]
+
+
+def release_assets(repo: str, gh=None) -> dict[str, int]:
     """The pre-release's assets, name to id; makes the pre-release on first use."""
+    gh = gh or _gh
     lookup = ["api", f"repos/{repo}/releases/tags/{RELEASE_TAG}", "--jq", ".id"]
     try:
         release_id = gh(lookup).strip()
@@ -567,6 +615,26 @@ def release_assets(repo: str, gh=_gh) -> dict[str, int]:
     return assets
 
 
+def _delete_asset(repo: str, asset_id: int, gh) -> bool:
+    try:
+        gh(["api", "-X", "DELETE", f"repos/{repo}/releases/assets/{asset_id}"])
+        return True
+    except EvidenceError as e:
+        print(f"::warning::Couldn't delete release file {asset_id}: {e}")
+        return False
+
+
+def _make_room(repo: str, assets: dict[str, int], prefix: str, needed: int, gh) -> None:
+    """Delete the oldest other PRs' files when this upload would pass ASSET_BUDGET."""
+    over = len(assets) + needed - ASSET_BUDGET
+    if over <= 0:
+        return
+    for asset_id, name in sorted((i, n) for n, i in assets.items() if not n.startswith(prefix))[:over]:
+        print(f"::notice::The {RELEASE_TAG} pre-release is near GitHub's 1000-file cap; deleting its oldest file, {name}.")
+        if _delete_asset(repo, asset_id, gh):
+            del assets[name]
+
+
 def _summary(body: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
@@ -574,59 +642,82 @@ def _summary(body: str) -> None:
             fh.write(body.replace(COMMENT_MARKER, "") + "\n")
 
 
-def publish(args: argparse.Namespace, gh=_gh) -> int:
-    """Upload a prepared folder's videos and post the comment. Runs main's code only."""
-    if not (_SHA.match(args.head_sha) and _REPO.match(args.repo) and _REPO.match(args.head_repo)):
-        raise EvidenceError("--head-sha takes a full commit SHA; --repo and --head-repo take owner/name.")
-    folder = Path(args.dir)
-    pr, clips, notes = load_manifest(folder)
-    live = json.loads(gh(["api", f"repos/{args.repo}/pulls/{pr}", "--jq",
-                          "{sha: .head.sha, repo: .head.repo.full_name, state: .state}"]))
-    if (live.get("sha"), live.get("repo")) != (args.head_sha, args.head_repo):
-        # Any PR's run can write any number into the manifest: only the PR
-        # whose head is the recorded commit gets these videos.
-        print(f"PR #{pr}'s head isn't {args.head_repo}@{args.head_sha[:7]} (a newer push, or a manifest "
-              "naming another PR), so nothing was published.")
-        return 0
-    if live.get("state") != "open":
-        print(f"PR #{pr} is {live.get('state')}, so nothing was published.")
-        return 0
-    assets = release_assets(args.repo, gh)
-    prefix = f"pr{pr}-"
-    kept: set[str] = set()
-    with tempfile.TemporaryDirectory() as stage:
-        for c in clips:
-            for kind in ("gif", "mp4"):
-                name = getattr(c, kind)
-                if not name:
-                    continue
-                problem = _file_problem(folder / name, kind)
-                if problem:
-                    c.problems.append(f"The {kind} failed publish's checks ({problem}), so it isn't shown.")
-                    continue
-                asset = f"{prefix}{args.head_sha[:7]}-{name}"
-                staged = Path(stage) / asset
-                shutil.copyfile(folder / name, staged)
-                try:
-                    if asset in assets:  # a re-run of the same commit
-                        gh(["api", "-X", "DELETE", f"repos/{args.repo}/releases/assets/{assets[asset]}"])
-                    gh(["release", "upload", RELEASE_TAG, str(staged), "--repo", args.repo])
-                except EvidenceError as e:
-                    print(f"Uploading {asset} failed: {e}", file=sys.stderr)
-                    c.problems.append(f"Uploading the {kind} failed; the recording run's artifact has it.")
-                    continue
-                setattr(c, f"{kind}_url", asset_url(args.repo, asset))
-                kept.add(asset)
-    body = render_comment(clips, args.head_sha, args.repo, args.run_url, notes)
+def _publish_pr(args: argparse.Namespace, pr: dict, clips: list[Clip], notes: list[str], gh) -> None:
+    number = pr["number"]
+    files = gh(["api", f"repos/{args.repo}/pulls/{number}/files", "--paginate", "--jq", ".[].filename"]).splitlines()
+    touched = [f for f in RECORDING_FILES if f in files]
+    if touched:
+        notes.append("This PR changes how the videos are recorded (" + ", ".join(f"`{f}`" for f in touched)
+                     + "), so the videos and their pass/fail come from the PR's own recording code.")
+    held = pr.get("author") not in TRUSTED_AUTHORS and APPROVE_LABEL not in (pr.get("labels") or [])
+    artifact = f"[run artifact]({args.artifact_url})" if args.artifact_url else "run artifact"
+    prefix, kept = f"pr{number}-", set()
+    assets: dict[str, int] = {}
+    if not held:
+        assets = release_assets(args.repo, gh)
+        _make_room(args.repo, assets, prefix, sum(1 for c in clips for k in ("gif", "mp4") if getattr(c, k)), gh)
+        with tempfile.TemporaryDirectory() as stage:
+            for c in clips:
+                for kind in ("gif", "mp4"):
+                    name = getattr(c, kind)
+                    if not name:
+                        continue
+                    problem = _file_problem(Path(args.dir) / name, kind)
+                    if problem:
+                        c.problems.append(f"The {kind} failed publish's checks ({problem}), so it isn't shown.")
+                        continue
+                    asset = f"{prefix}{args.head_sha[:7]}-{name}"
+                    staged = Path(stage) / asset
+                    shutil.copyfile(Path(args.dir) / name, staged)
+                    try:
+                        if asset in assets:  # a re-run of the same commit
+                            gh(["api", "-X", "DELETE", f"repos/{args.repo}/releases/assets/{assets[asset]}"])
+                        gh(["release", "upload", RELEASE_TAG, str(staged), "--repo", args.repo])
+                    except EvidenceError as e:
+                        print(f"::warning::Uploading {asset} failed: {e}")
+                        c.problems.append(f"Uploading the {kind} failed; it's in the {artifact}.")
+                        continue
+                    setattr(c, f"{kind}_url", asset_url(args.repo, asset))
+                    if kind == "mp4":
+                        c.mp4_bytes = staged.stat().st_size
+                    kept.add(asset)
+    body = render_comment(clips, args.head_sha, args.repo, args.run_url, notes, args.artifact_url,
+                          args.conclusion, held)
     _summary(body)
-    print(f"Evidence comment {post_comment(args.repo, pr, body, gh)} on #{pr}.")
-    # Only now that the comment links the new files do this PR's older ones go.
-    for name, asset_id in assets.items():
-        if name.startswith(prefix) and name not in kept:
-            try:
-                gh(["api", "-X", "DELETE", f"repos/{args.repo}/releases/assets/{asset_id}"])
-            except EvidenceError as e:
-                print(f"Couldn't delete the old {name}: {e}", file=sys.stderr)
+    print(f"Evidence comment {post_comment(args.repo, number, body, gh)} on #{number}.")
+    # Only once the comment links new files do this PR's older ones go; when
+    # nothing new went up, the old ones stay.
+    if kept:
+        for name, asset_id in assets.items():
+            if name.startswith(prefix) and name not in kept:
+                _delete_asset(args.repo, asset_id, gh)
+
+
+def publish(args: argparse.Namespace, gh=None) -> int:
+    """Upload a prepared folder's videos and post the comment. Runs main's code only."""
+    gh = gh or _gh
+    if os.environ.get("GITHUB_ACTIONS") != "true" and not args.yes:
+        raise EvidenceError("publish uploads to this repo's walkthroughs pre-release and comments on PRs; "
+                            "pr-walkthrough-publish.yml runs it. To run it by hand anyway, pass --yes.")
+    if not (_SHA.match(args.head_sha) and _REPO.match(args.repo) and _REPO.match(args.head_repo)
+            and args.head_branch and "\n" not in args.head_branch):
+        raise EvidenceError("--head-sha takes a full commit SHA, --repo and --head-repo owner/name, "
+                            "--head-branch a branch name.")
+    if args.artifact_url and not args.artifact_url.startswith(f"https://github.com/{args.repo}/"):
+        raise EvidenceError("--artifact-url must be a link into this repo.")
+    try:
+        clips, notes = load_manifest(Path(args.dir))
+    except EvidenceError as e:
+        # The PR's run wrote the folder: a broken one isn't this repo's failure.
+        print(f"::warning::Nothing published: {e}")
+        return 0
+    prs = find_prs(args.repo, args.head_repo, args.head_branch, args.head_sha, gh)
+    if not prs:
+        print(f"No open PR has {args.head_repo}@{args.head_sha[:7]} as its head (a newer push, or closed), "
+              "so nothing was published.")
+        return 0
+    for pr in prs:
+        _publish_pr(args, pr, copy.deepcopy(clips), list(notes), gh)
     return 0
 
 
@@ -679,7 +770,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", required=True, help="owner/name of this repo")
     p.add_argument("--head-sha", required=True, help="the recorded commit, from the workflow_run event")
     p.add_argument("--head-repo", required=True, help="owner/name that commit came from, from the event")
+    p.add_argument("--head-branch", required=True, help="the branch that commit is on, from the event")
     p.add_argument("--run-url", help="the recording run, linked from the comment")
+    p.add_argument("--artifact-url", help="the recording's artifact, linked when the files can't be posted")
+    p.add_argument("--conclusion", help="the recording run's result, from the event")
+    p.add_argument("--yes", action="store_true", help="write to GitHub from outside GitHub Actions")
 
     args = parser.parse_args(argv)
     try:

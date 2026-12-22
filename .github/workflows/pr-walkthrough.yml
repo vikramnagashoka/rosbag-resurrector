@@ -30,6 +30,8 @@ jobs:
     # Pinned for the same reason as ci.yml's e2e job (Playwright's Chromium
     # doesn't install on ubuntu 26.04 yet).
     runs-on: ubuntu-24.04
+    # A PR's code runs here: it gets a runner for this long, not the 6 h default.
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: read  # the PR's changed files
@@ -134,3 +136,4 @@ jobs:
           path: ${{ runner.temp }}/walkthrough/
           retention-days: 30
           if-no-files-found: warn
+          overwrite: true  # a re-run replaces the first attempt's artifact
