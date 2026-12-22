@@ -1,0 +1,79 @@
+name: PR walkthrough publish
+
+# Posts the videos pr-walkthrough.yml recorded: uploads each clip's GIF and
+# mp4 to the `walkthroughs` pre-release and posts one comment on the PR that
+# each push updates (scripts/pr_evidence.py publish).
+#
+# This is the half that can write, so it never runs the PR's code. GitHub
+# runs workflow_run workflows from the default branch only, and this one
+# checks out main, installs nothing, and reads the recording's artifact as
+# untrusted data: publish checks every name, size and file header, shows
+# titles only as code spans, and posts only on the PR whose head is the
+# recorded commit. No secrets: the workflow's own token does the uploads.
+# Fork PRs get their videos posted the same way.
+
+on:
+  workflow_run:
+    workflows: ["PR walkthrough"]  # pr-walkthrough.yml's name
+    types: [completed]
+
+concurrency:
+  # One publish at a time per PR branch, in order; a stale one finds the PR
+  # has moved on and publishes nothing.
+  group: pr-walkthrough-publish-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish walkthrough videos
+    # A cancelled recording was replaced by a newer push.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      github.event.workflow_run.conclusion != 'skipped'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read          # the recording run's artifact
+      contents: write        # files on the walkthroughs pre-release
+      pull-requests: write   # the evidence comment
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Find the recording's videos
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # No artifact: the PR changed no walkthrough, or the run failed before recording.
+          n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                --jq '[.artifacts[] | select(.name == "walkthrough" and (.expired | not))] | length')
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+
+      - name: Download the recording's videos
+        if: steps.find.outputs.count != '0'
+        uses: actions/download-artifact@v4
+        with:
+          name: walkthrough
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          # Outside the checkout, so nothing in it can stand in for main's files.
+          path: ${{ runner.temp }}/walkthrough
+
+      - name: Publish the videos on the PR
+        if: steps.find.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          python3 scripts/pr_evidence.py publish --dir "$RUNNER_TEMP/walkthrough" \
+            --repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" --head-repo "$HEAD_REPO" \
+            --run-url "$RUN_URL"

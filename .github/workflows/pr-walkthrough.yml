@@ -1,11 +1,14 @@
 name: PR walkthrough
 
-# Runs the walkthrough specs a PR adds or changes
+# Records the walkthrough specs a PR adds or changes
 # (resurrector/dashboard/app/e2e/walkthrough/, see its README) with video on,
-# and posts the videos as one PR comment that each push updates. With the
-# DROPBOX_APP_KEY / DROPBOX_REFRESH_TOKEN secrets the comment shows a GIF and
-# links the mp4 (scripts/pr_evidence.py dropbox-login sets them); without
-# them it links the run's artifact.
+# and uploads an mp4, a GIF and a manifest per clip as the `walkthrough`
+# artifact. pr-walkthrough-publish.yml then posts them on the PR.
+#
+# Two workflows because this job runs the PR's code and npm's dependency
+# tree: it gets a read-only token and no secrets, fork PRs included. The
+# publish workflow, which can write, runs only main's code. Its trigger names
+# this workflow, so keep the `name:` above in step with it.
 #
 # No `edited` trigger: a body edit changes no code. pr-evidence.yml checks the
 # body; ci.yml's e2e job runs every walkthrough, without video, on each push.
@@ -29,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read  # the PR's changed files
     steps:
       # The PR's own commit, the one the video's badge names, not the merge
       # with main; no token left in .git/config while PR code runs.
@@ -110,31 +113,24 @@ jobs:
           mapfile -t specs < "$RUNNER_TEMP/specs.txt"
           npx playwright test --project=walkthrough "${specs[@]}"
 
-      - name: Upload the videos
-        id: artifact
+      - name: Prepare the videos
         # Also when a walkthrough failed (its video shows where), never for a
         # run a newer push cancelled.
         if: ${{ !cancelled() && steps.specs.outputs.count != '0' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: walkthrough-videos
-          path: resurrector/dashboard/app/walkthrough-videos/
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Post the videos on the PR
-        if: ${{ !cancelled() && steps.specs.outputs.count != '0' }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
-          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha }}
-          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
         run: |
-          python3 scripts/pr_evidence.py publish \
+          python3 scripts/pr_evidence.py prepare \
             --videos resurrector/dashboard/app/walkthrough-videos \
             --specs-from "$RUNNER_TEMP/specs.txt" \
-            --sha "$SHA" --pr "$PR" --repo "$GITHUB_REPOSITORY" \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            --artifact-url "$ARTIFACT_URL"
+            --pr "$PR" --sha "$SHA" --out "$RUNNER_TEMP/walkthrough"
+
+      - name: Upload the videos
+        if: ${{ !cancelled() && steps.specs.outputs.count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough  # pr-walkthrough-publish.yml downloads it by this name
+          path: ${{ runner.temp }}/walkthrough/
+          retention-days: 30
+          if-no-files-found: warn
