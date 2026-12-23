@@ -14,8 +14,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 import typer
+from rich.console import Console
+from rich.markup import escape
 
+from resurrector.core.exceptions import ConversionError, UnreadableBagError
 from resurrector.core.paths import user_path
+
+err_console = Console(stderr=True, soft_wrap=True)
 
 
 def _expanded(value: Any) -> Any:
@@ -27,7 +32,9 @@ def _expanded(value: Any) -> Any:
 
 
 class App(typer.Typer):
-    """``typer.Typer`` whose commands get their ``Path`` values with ``~`` expanded."""
+    """``typer.Typer`` whose commands get their ``Path`` values with ``~``
+    expanded, and answer a bag that turns out to be damaged while it's read
+    with one line on stderr and exit 1."""
 
     def command(self, *args: Any, **kwargs: Any) -> Callable[[Callable], Callable]:
         register = super().command(*args, **kwargs)
@@ -35,7 +42,11 @@ class App(typer.Typer):
         def decorate(fn: Callable) -> Callable:
             @functools.wraps(fn)  # Typer reads the options from fn's signature
             def run(*a: Any, **kw: Any) -> Any:
-                return fn(*a, **{name: _expanded(value) for name, value in kw.items()})
+                try:
+                    return fn(*a, **{name: _expanded(value) for name, value in kw.items()})
+                except (UnreadableBagError, ConversionError) as e:
+                    err_console.print(f"[red]{escape(str(e))}[/red]")
+                    raise typer.Exit(1)
 
             register(run)
             return fn

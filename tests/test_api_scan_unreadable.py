@@ -45,7 +45,7 @@ def client(tmp_path, monkeypatch):
 
 def _locked_error(errors, folder):
     [error] = [e for e in errors if e["file"] == str(folder / "locked.mcap")]
-    assert "Permission denied" in error["error"]
+    assert error["error"] == "permission denied"  # the CLI's words
     return error
 
 

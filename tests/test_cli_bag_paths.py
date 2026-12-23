@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from tests.fixtures.cli_logging import restored_logging
 
 # Each command with the arguments it needs besides the bag path.
 COMMANDS = {
@@ -23,6 +24,12 @@ COMMANDS = {
     "export-frames": ["-t", "/camera/rgb", "-o", "{out}"],
     "report": ["-o", "{out}.md"],
 }
+
+
+@pytest.fixture(autouse=True)
+def _logging():
+    with restored_logging():
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +46,7 @@ def _bad_paths(tmp_path, good_bag):
         "missing": (tmp_path / "missing.mcap", "Bag file not found"),
         "not-mcap": (notes, "Can't read"),
         "cut-off": (cut, "Can't read"),
-        "wrong-format": (tmp_path, "Unsupported file format"),
+        "folder": (tmp_path, "is a folder with 2 bags in it: cut.mcap, notes.mcap"),
     }
 
 
@@ -48,9 +55,9 @@ def _run(*args):
 
 
 @pytest.mark.parametrize("command", list(COMMANDS))
-@pytest.mark.parametrize("case", ["missing", "not-mcap", "cut-off", "wrong-format"])
+@pytest.mark.parametrize("case", ["missing", "not-mcap", "cut-off", "folder"])
 def test_bad_bag_path_is_one_line(command, case, tmp_path, good_bag):
-    if command == "health" and case == "wrong-format":
+    if command == "health" and case == "folder":
         pytest.skip("health scans a directory; covered below")
     path, text = _bad_paths(tmp_path, good_bag)[case]
     extra = [a.format(out=tmp_path / "out") for a in COMMANDS[command]]
@@ -112,3 +119,36 @@ def test_split_ros2_mcap_directory_names_its_files(tmp_path, good_bag):
     result = _run("info", bag_dir)
     assert result.exit_code == 1, result.output
     assert "split into 2 MCAP files" in result.stderr, result.stderr
+
+
+def _ros2_folder(root, *files, storage="mcap"):
+    folder = root / "trip"
+    folder.mkdir()
+    (folder / "metadata.yaml").write_text(f"rosbag2_bagfile_information:\n  storage_identifier: {storage}\n")
+    for name in files:
+        (folder / name).write_bytes(b"\x28\xb5\x2f\xfd")
+    return folder
+
+
+def test_a_compressed_recording_says_how_to_decompress_it(tmp_path, good_bag):
+    """Would have caught: "Unsupported file format: '.zstd'"."""
+    folder = _ros2_folder(tmp_path, "trip_0.mcap.zstd")
+    shard = folder / "trip_0.mcap.zstd"
+    for path in (folder, shard):
+        result = _run("info", path)
+        assert result.exit_code == 1 and f"zstd -d {shard}" in result.stderr, result.stderr
+    (folder / "metadata.yaml").unlink()
+    (folder / "good.mcap").write_bytes(good_bag.read_bytes())
+    result = _run("scan", folder, "--db", tmp_path / "index.db")
+    assert "Indexed 1 of 2" in result.stdout and f"zstd -d {shard}" in result.stderr
+
+
+def test_a_split_recording_and_an_empty_folder_say_what_they_are(tmp_path, good_bag):
+    folder = _ros2_folder(tmp_path)
+    assert "has a metadata.yaml, but no recording beside it" in _run("info", folder).stderr
+    for i in range(3):
+        (folder / f"trip_{i}.mcap").write_bytes(good_bag.read_bytes())
+    assert "trip is split into 3 MCAP files (trip_0.mcap, trip_1.mcap, trip_2.mcap); open one" in _run(
+        "info", folder).stderr
+    (tmp_path / "nothing").mkdir()
+    assert "nothing is a folder with no bags in it" in _run("info", tmp_path / "nothing").stderr
