@@ -2,7 +2,7 @@
 
 Produces a new MCAP (or other format) containing only the messages
 inside [start_sec, end_sec] for the selected topics. Used by the
-dashboard's brush-to-trim UX and the new ``resurrector trim`` CLI.
+dashboard's brush-to-trim UX.
 
 For MCAP output the original schemas, channels, and message bytes are
 preserved byte-for-byte — this is critical because the trimmed file
@@ -19,7 +19,8 @@ import logging
 import os
 from pathlib import Path
 
-from resurrector.core.export import refuse_to_overwrite_source
+from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
+from resurrector.core.export import first_missing_dir, refuse_to_overwrite_source, remove_empty_dirs
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
@@ -52,11 +53,14 @@ def trim_to_mcap(
             the last message is included.
         topics: Optional allowlist. If None, every topic is preserved.
 
-    The output appears only once it is complete. Raises ValueError when it
-    is the source bag itself.
-
     Returns:
-        The output path.
+        The output path. The file appears there only once it is complete.
+
+    Raises:
+        ValueError: The output is the source bag itself, or the range is
+            empty.
+        TopicNotFoundError: One of ``topics`` isn't in the bag.
+        EmptyExportError: No message in the range, so no file is written.
     """
     from mcap.reader import make_reader
     from mcap.writer import Writer
@@ -72,9 +76,13 @@ def trim_to_mcap(
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
     refuse_to_overwrite_source(output, source, parser.path)
+    metadata = parser.get_metadata()
+    known = [t.name for t in metadata.topics]
+    if missing := [t for t in topics or [] if t not in known]:
+        raise TopicNotFoundError(missing, known, source)
+    created = first_missing_dir(output.parent)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(f".{output.name}.partial")
-    metadata = parser.get_metadata()
     bag_start_ns = metadata.start_time_ns
     target_start_ns = bag_start_ns + round(start_sec * 1e9)
     target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
@@ -143,9 +151,12 @@ def trim_to_mcap(
                 written += 1
 
             writer.finish()
+        if not written:
+            raise EmptyExportError(list(topics or known), source)
         os.replace(partial, output)
     finally:
         partial.unlink(missing_ok=True)
+        remove_empty_dirs(output.parent, created)
 
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",
@@ -205,14 +216,14 @@ def trim_to_format(
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
     output_dir = user_path(output_path)
-    if output_dir.suffix:
+    named_a_file = bool(output_dir.suffix)
+    if named_a_file:
         # Caller passed a file path; we need a directory for the multi-topic
         # exporter. Use the parent and let it write per-topic files.
         output_dir = output_dir.parent
-    Exporter().export(
-        bag_frame=sliced,
-        topics=topics,
-        format=format,
-        output_dir=str(output_dir),
+    # The folder of a named file holds other things too, so it isn't
+    # treated as one export's own.
+    Exporter()._export(
+        sliced, topics, format, output_dir, tracked=not named_a_file, sync=False, downsample_hz=None,
     )
     return output_dir
