@@ -147,14 +147,26 @@ def test_a_stream_that_cant_print_a_character(tmp_path, encoding, command):
     assert "ft->.mcap" in out and "Traceback" not in p.stderr.decode(encoding)
 
 
-def test_help_keeps_each_example_on_its_line():
-    # Would catch: a command's examples run together into one paragraph.
-    out = _run("tag", "--help", columns="120").stdout
-    lines = [line.strip(" │") for line in out.splitlines()]
-    assert "resurrector tag bag.mcap --remove task          # remove all task tags" in lines
-    lines = [line.strip(" │") for line in _run("qc", "--help", columns="120").stdout.splitlines()]
-    assert "resurrector qc experiment.mcap" in lines
-    assert "resurrector qc /data/campaign --json campaign_qc.json --fail-on-error" in lines
+def _commands(typer_app, *path):
+    """``(("dataset", "create"), function)`` for every command."""
+    for c in typer_app.registered_commands:
+        yield (*path, c.name or c.callback.__name__.replace("_", "-")), c.callback
+    for g in typer_app.registered_groups:
+        yield from _commands(g.typer_instance, *path, g.name or g.typer_instance.info.name)
+
+
+@pytest.mark.parametrize("path,fn", [pytest.param(p, f, id=" ".join(p)) for p, f in _commands(app)])
+def test_help_keeps_each_example_on_its_line(path, fn):
+    # Would catch: a command's examples run together into one paragraph, and
+    # "tag:KEY:VALUE" printed with a picture of a key in it.
+    r = _run(*path, "--help", columns="200")
+    assert r.exit_code == 0, r.output
+    lines = [line.strip(" │") for line in r.stdout.splitlines()]
+    for example in (line.strip() for line in fn.__doc__.splitlines()):
+        if example.startswith("resurrector "):
+            assert example in lines
+    assert not re.search("Examples?: resurrector", r.stdout)
+    assert not [c for c in r.stdout if ord(c) >= 0x1F000]
 
 
 class TestErrors:

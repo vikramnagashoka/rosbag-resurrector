@@ -1733,13 +1733,13 @@ def report(
           resurrector report run.mcap -o incident.html
 
       A specific bad window, with a baseline diff:
-          resurrector report run.mcap -s 12 -e 18 --baseline good.mcap -o incident.html
+          resurrector report run.mcap -s 1 -e 4 --baseline good.mcap -o incident.html
 
       Markdown for a GitHub issue:
-          resurrector report run.mcap -s 12 -e 18 -o incident.md
+          resurrector report run.mcap -s 1 -e 4 -o incident.md
 
       The findings as JSON on stdout (the report file is still written):
-          resurrector report run.mcap -s 12 -e 18 -o incident.html --json -
+          resurrector report run.mcap -s 1 -e 4 -o incident.html --json -
     """
     from resurrector.core.report import generate_incident_report
 
@@ -1940,7 +1940,7 @@ def tag(
     """Add or remove tags on an indexed bag for later filtering / organization.
 
     Tags are key:value pairs. `resurrector list --tag KEY:VALUE` finds the
-    bags that have one, and so does `search("tag:KEY:VALUE")` in Python.
+    bags that have one, and so does `search("tag:task:grasp")` in Python.
     Without --add or --remove, just shows the bag's current tags.
 
     The bag must already be in the index (`resurrector scan` first).
@@ -3680,14 +3680,6 @@ def _listify(fn, flags: dict) -> dict:
 @app.command(
     "tool",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-    epilog=(
-        "Examples:\n\n"
-        "  resurrector tool --list\n\n"
-        "  resurrector tool bag_summary --bag run.mcap\n\n"
-        "  resurrector tool read_series --bag run.mcap --topic /imu/data "
-        "--fields linear_acceleration.x --start 10 --end 12\n\n"
-        "  resurrector tool sync_topics --args '{\"bag\": \"run.mcap\", \"topics\": [\"/a\", \"/b\"]}'"
-    ),
 )
 def tool_cmd(
     ctx: typer.Context,
@@ -3702,6 +3694,15 @@ def tool_cmd(
     The same tools and results as `resurrector mcp`, for agents (and scripts)
     without an MCP connection. Exit code 0 on success, 1 for a tool error
     (the JSON has error.code and a hint), 2 for an internal error.
+
+    Examples:
+      resurrector tool --list
+
+      resurrector tool bag_summary --bag run.mcap
+
+      resurrector tool read_series --bag run.mcap --topic /imu/data --fields linear_acceleration.x --start 1 --end 2
+
+      resurrector tool sync_topics --args '{"bag": "run.mcap", "topics": ["/a", "/b"]}'
     """
     import inspect as _inspect
     import sys as _sys
