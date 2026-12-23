@@ -2,7 +2,7 @@
 
 *How RosBag Resurrector is built, and why it's built that way. A five-minute
 read covering the system shape, the decisions that carry load, and what I'd do
-differently. Last updated for v0.9.0 (November 2026).*
+differently. Last updated for v0.10.0 (December 2026).*
 
 ## The problem and its constraints
 
@@ -19,7 +19,9 @@ Three constraints shaped everything:
    OOM on a real bag.
 2. **No ROS install.** The audience includes ML engineers who have never
    sourced a ROS workspace. Everything must work from `pip install` — parsing
-   CDR bytes directly rather than shelling out to ROS tooling.
+   CDR bytes directly rather than shelling out to ROS tooling. Two things
+   can't: a SQLite recording (`.db3`) is converted to MCAP once by `ros2 bag
+   convert`, and live bridging needs `rclpy`, which only a ROS 2 install has.
 3. **Single-user, localhost.** This is a developer workbench, not a team SaaS.
    The security model is bind-to-127.0.0.1 plus path validation — deliberately
    not auth/RBAC/multi-tenancy, which would be a different project.
@@ -132,8 +134,8 @@ existing indexes upgraded transparently.
 ### 4. Optional heaviness behind capability gates
 
 The heavy dependencies — CLIP/torch for semantic search, TensorFlow for RLDS,
-LeRobot (torch, Python 3.12+) for LeRobot export, `rclpy` for live bridging —
-live behind pip extras. The architecture-level
+LeRobot (torch, Python 3.12+) for LeRobot export — live behind pip extras, and
+`rclpy` for live bridging comes from a sourced ROS 2. The architecture-level
 piece is a **runtime capability registry**: one module probes what's importable
 and every surface (CLI `doctor`, dashboard cells, export dialog) renders the
 same honest state — available, or a copy-pasteable install command. The search
@@ -231,10 +233,11 @@ corrupts the dashboard's index.
 
 ## What I'd do differently
 
-- **Long operations are still request-bound.** Scans and exports run inside
-  HTTP requests; a truly massive job wants the async job system that keeps
-  getting deferred. It's the next structural change.
-- **`dashboard/api.py` is a ~1,500-line monolith.** Splitting it is cosmetic
+- **Most long operations are still request-bound.** The API can scan in a
+  background job (`POST /api/jobs/scan`), but the dashboard's own scans and
+  exports run inside HTTP requests. Moving them to jobs is the next
+  structural change.
+- **`dashboard/api.py` is a ~3,300-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
 - **The query sandbox is per-topic.** Free-form Polars expressions operate on
