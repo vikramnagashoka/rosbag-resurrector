@@ -37,6 +37,7 @@ import logging
 from pathlib import Path
 from typing import IO
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import TopicInfo
 
 logger = logging.getLogger("resurrector.bridge.recorder")
@@ -72,7 +73,7 @@ class BridgeRecorder:
         topic_info: list[TopicInfo],
         sequence_per_topic: bool = False,
     ):
-        self._output_path = Path(output_path)
+        self._output_path = user_path(output_path)
         self._topic_info_by_name: dict[str, TopicInfo] = {
             t.name: t for t in topic_info
         }

@@ -35,7 +35,7 @@ def proc_rss_mb() -> float:
 
 
 def main() -> None:
-    header("08 — Lazy Polars filter pushdown")
+    header("18 — Lazy Polars filter pushdown")
     bag_path = ensure_sample_bag()
 
     bf = BagFrame(bag_path)

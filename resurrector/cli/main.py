@@ -12,11 +12,12 @@ import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
 
+from resurrector.cli.app import App
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.core.export import TENSORFLOW_WHERE
 
-app = typer.Typer(
+app = App(
     name="resurrector",
     help="RosBag Resurrector — Stop letting your rosbag data rot.",
     add_completion=False,
@@ -1033,20 +1034,21 @@ def export(
     try:
         while True:
             try:
-                result_path = bf.export(
-                    topics=topics,
-                    format=format,
-                    output=str(output),
-                    sync=do_sync,
-                    sync_method=sync_method,
-                    downsample_hz=downsample,
-                    preset=preset,
-                    split=split_dict,
-                    split_strategy=split_strategy,
-                    task=task,
-                    action_topics=action_topic,
-                    skip_undecodable=skip,
-                )
+                with undecodable.own_note():
+                    result_path = bf.export(
+                        topics=topics,
+                        format=format,
+                        output=str(output),
+                        sync=do_sync,
+                        sync_method=sync_method,
+                        downsample_hz=downsample,
+                        preset=preset,
+                        split=split_dict,
+                        split_strategy=split_strategy,
+                        task=task,
+                        action_topics=action_topic,
+                        skip_undecodable=skip,
+                    )
                 break
             except UndecodableTopicError as e:
                 if skip:
@@ -1593,7 +1595,7 @@ def report(
 
 
 # Bag Contracts — versioned 'what a good run looks like' spec, enforced in CI.
-contract_app = typer.Typer(help="Author + enforce bag contracts (CI-friendly).")
+contract_app = App(help="Author + enforce bag contracts (CI-friendly).")
 app.add_typer(contract_app, name="contract")
 
 
@@ -2049,7 +2051,7 @@ app.add_typer(agent_app, name="agent")
 
 # --- Dataset commands ---
 
-dataset_app = typer.Typer(help="Manage reproducible datasets.")
+dataset_app = App(help="Manage reproducible datasets.")
 app.add_typer(dataset_app, name="dataset")
 
 
@@ -2743,7 +2745,7 @@ def search_frames_cmd(
 
 # --- Bridge commands ---
 
-bridge_app = typer.Typer(help="Resurrector Bridge — stream bag data over WebSocket.")
+bridge_app = App(help="Resurrector Bridge — stream bag data over WebSocket.")
 app.add_typer(bridge_app, name="bridge")
 
 

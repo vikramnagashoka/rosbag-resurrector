@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from resurrector.core.paths import user_path
+
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
 _DEFAULT_TOLERANCE = 0.10
@@ -308,7 +310,7 @@ def capture_baseline(bag_path: str | Path, specs: list[MetricSpec]) -> dict[str,
 
 def load_specs(path: str | Path) -> list[MetricSpec]:
     """Load a metric-spec file (JSON list of {name, direction, tolerance})."""
-    data = json.loads(Path(path).read_text())
+    data = json.loads(user_path(path).read_text())
     if isinstance(data, dict) and "metrics" in data:
         data = data["metrics"]
     if not isinstance(data, list):

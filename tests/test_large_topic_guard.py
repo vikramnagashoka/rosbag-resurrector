@@ -51,6 +51,7 @@ class TestLargeTopicError:
         # And the human-readable message should mention the alternatives.
         assert "iter_chunks" in str(exc.value)
         assert "materialize_ipc_cache" in str(exc.value)
+        assert "time_slice" in str(exc.value) and "force=True" in str(exc.value)
 
     def test_to_polars_succeeds_with_force(self, small_bag, low_threshold):
         bf = BagFrame(small_bag)

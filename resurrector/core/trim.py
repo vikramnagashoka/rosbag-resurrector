@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 
 from resurrector.core.export import refuse_to_overwrite_source
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -47,7 +48,8 @@ def trim_to_mcap(
         output_path: Destination .mcap path.
         start_sec: Inclusive start, in seconds from the source's
             ``start_time_ns``.
-        end_sec: Exclusive end, same reference.
+        end_sec: Exclusive end, same reference. At the bag's end or past it,
+            the last message is included.
         topics: Optional allowlist. If None, every topic is preserved.
 
     The output appears only once it is complete. Raises ValueError when it
@@ -64,8 +66,8 @@ def trim_to_mcap(
             f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
         )
 
-    source = Path(source_path)
-    output = Path(output_path)
+    source = user_path(source_path)
+    output = user_path(output_path)
 
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
@@ -74,8 +76,10 @@ def trim_to_mcap(
     partial = output.with_name(f".{output.name}.partial")
     metadata = parser.get_metadata()
     bag_start_ns = metadata.start_time_ns
-    target_start_ns = bag_start_ns + int(start_sec * 1e9)
-    target_end_ns = bag_start_ns + int(end_sec * 1e9)
+    target_start_ns = bag_start_ns + round(start_sec * 1e9)
+    target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
+    if target_end_ns >= metadata.end_time_ns:
+        target_end_ns = None  # as BagFrame.time_slice, which the other formats use
 
     topic_filter = set(topics) if topics else None
     written = 0
@@ -200,7 +204,7 @@ def trim_to_format(
 
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
-    output_dir = Path(output_path)
+    output_dir = user_path(output_path)
     if output_dir.suffix:
         # Caller passed a file path; we need a directory for the multi-topic
         # exporter. Use the parent and let it write per-topic files.

@@ -15,6 +15,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from resurrector.core.paths import user_path
+
 logger = logging.getLogger("resurrector.ingest.convert")
 
 
@@ -28,6 +30,7 @@ def needs_conversion(path: Path) -> bool:
     Accepts either single files (``.bag``, ``.db3``) or directories
     that look like ROS 2 bag directories (containing ``metadata.yaml``).
     """
+    path = user_path(path)
     if path.is_dir():
         from resurrector.ingest.scanner import is_ros2_bag_directory
         return is_ros2_bag_directory(path)
@@ -63,6 +66,7 @@ def convert_to_mcap(path: Path, output: Path | None = None) -> Path:
         ConversionError: If the converter is missing or fails.
         FileNotFoundError: If ``path`` doesn't exist.
     """
+    path = user_path(path)
     if not path.exists():
         raise FileNotFoundError(f"Source bag not found: {path}")
 
