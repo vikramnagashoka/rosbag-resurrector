@@ -371,8 +371,10 @@ async def get_bag_health(bag_id: int) -> dict[str, Any]:
             raise HTTPException(404, "Bag not found")
 
         from resurrector.core.bag_frame import BagFrame
+        from resurrector.ingest.health_check import Severity
         bf = BagFrame(bag["path"])
         report = bf.health_report()
+        rank = list(Severity)  # mildest first
 
         return {
             "score": report.score,
@@ -386,11 +388,12 @@ async def get_bag_health(bag_id: int) -> dict[str, Any]:
                     "end_time": i.end_time_sec,
                     "details": i.details,
                 }
-                for i in report.issues
+                # Most severe first: the health cell shows the first few.
+                for i in sorted(report.issues, key=lambda i: -rank.index(i.severity))
             ],
             "recommendations": report.recommendations,
             "topic_scores": {
-                k: {"score": v.score, "issue_count": len(v.issues)}
+                k: {"score": v.score, "issue_count": len(v.issues), "empty": v.empty}
                 for k, v in report.topic_scores.items()
             },
             # Per-check breakdown (the 5 health dimensions). report.results

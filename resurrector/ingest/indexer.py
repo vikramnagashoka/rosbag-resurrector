@@ -221,8 +221,8 @@ class BagIndex:
         with self._lock:
             self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
 
-    def update_topic_health(self, bag_id: int, topic_name: str, score: int):
-        """Update the health score for a specific topic."""
+    def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
+        """Update the health score for a specific topic (None: it recorded no messages)."""
         with self._lock:
             self.conn.execute(
                 "UPDATE topics SET health_score = ? WHERE bag_id = ? AND name = ?",
