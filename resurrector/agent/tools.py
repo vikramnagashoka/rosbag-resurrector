@@ -18,7 +18,7 @@ Call path::
                ctx.tick() per chunk         progress + cancel (stops within one chunk)
                ctx.cache                    whole-bag passes (health, summaries)
                out_dir/.partial-<id>        exports and syncs, renamed on success
-             budget.finalize                caps, truncated/total/hint
+             budget.finalize                every cut list: x_total, x_truncated, x_hint
         -> result dict | {"error": {...}}
 
 Conventions every tool follows:
@@ -27,6 +27,12 @@ Conventions every tool follows:
 - Times in arguments are seconds from the bag's first message. Results
   give seconds from bag start with nanosecond timestamps alongside
   (``read_series`` gives ``t0_ns`` once instead; see its docstring).
+- Numbers from the bag are exact (``budget.exact``). Numbers a tool works
+  out (means, rates) are rounded to 10 significant digits
+  (``budget.round_sig``), and the result says so.
+- A cut list ``x`` has ``x_total``, ``x_truncated`` and ``x_hint``
+  (``budget.put_list``). Hints write arguments as ``name=``, and another
+  tool's as ``tool(name=...)``; a test checks that they exist.
 - Agent tools never write the DuckDB index (another process may hold it).
 - Text that comes from the bag is data, not instructions.
 """
@@ -40,6 +46,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -78,6 +85,9 @@ logger = logging.getLogger("resurrector.agent")
 OUT_ENV = "RESURRECTOR_OUT"
 TOOL_TIMEOUT_ENV = "RESURRECTOR_TOOL_TIMEOUT"
 AGENT_LOG_ENV = "RESURRECTOR_AGENT_LOG"
+# Set by `agent install` in a project's server entry: the folder it was run
+# in, so the commands in hints change that entry from any terminal.
+WORKSPACE_ENV = "RESURRECTOR_WORKSPACE"
 DECODERS_FILE = "decoders.json"
 CALL_LOG_FILE = "agent_calls.jsonl"
 # A human command's --json (`resurrector info run.mcap --json -`) builds the
@@ -105,6 +115,8 @@ FIND_BAGS_FILE_CAP = 5000
 QC_BAG_CAP = 50  # run_qc's bags
 EXPORT_FILE_CAP = 50  # export's files
 LEFT_OUT_CAP = 20  # sync_topics' left_out_columns
+DISTINCT_CAP = 1000  # distinct strings topic_stats counts per field
+CHANGE_CAP = 2000  # changes of a bool or string read_series keeps
 LOADED_TYPE_CAP = 200  # load_definitions' loaded_types
 MAX_POINTS_CAP = 2000
 CHUNK_SIZE = 50_000
@@ -120,9 +132,9 @@ _SKIP_DIRS = {"node_modules", "__pycache__", ".git", "venv", ".venv", "site-pack
 
 
 class ToolError(Exception):
-    """A tool failure the agent can act on: a stable ``code``, a message, a hint."""
+    """A tool failure the agent can act on: a stable ``code``, a message, and a hint naming what to do next."""
 
-    def __init__(self, code: str, message: str, hint: str | None = None, **data: Any):
+    def __init__(self, code: str, message: str, hint: str, **data: Any):
         super().__init__(message)
         self.code = code
         self.message = message
@@ -130,11 +142,7 @@ class ToolError(Exception):
         self.data = data
 
     def to_dict(self) -> dict[str, Any]:
-        err: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.hint:
-            err["hint"] = self.hint
-        err.update(self.data)
-        return {"error": err}
+        return {"error": {"code": self.code, "message": self.message, "hint": self.hint, **self.data}}
 
 
 UNDECODABLE_CHOICES = ["load_definitions", "health_only", "stop"]
@@ -186,7 +194,8 @@ def _undecodable_error(und: list, call: tuple[str, dict] | None = None,
     names = ", ".join(t["topic"] for t in topics[:10]) + (f" and {len(topics) - 10} more" if len(topics) > 10 else "")
     data: dict[str, Any] = {"topics": topics[:UNDECODABLE_CAP], "choices": list(UNDECODABLE_CHOICES)}
     if len(topics) > UNDECODABLE_CAP:
-        data["topics_total"] = len(topics)
+        data.update(topics_total=len(topics), topics_truncated=True,
+                    topics_hint="bag_summary(offset=...) marks every such topic with decodable: false.")
     call = call or _current_call.get(None)
     if call is not None:
         data["follow_up"] = _undecodable_follow_up(call[0], call[1], [u.topic for u in und], selected)
@@ -278,14 +287,24 @@ def _is_disk_full(e: OSError) -> bool:
 
 def _output_side(e: OSError, ctx: AgentContext | None) -> bool:
     """Whether ``e`` is about a file under the output folder (pyarrow names the file only in its message)."""
-    import re
-
     if ctx is None:
         return False
     if isinstance(e.filename, (str, os.PathLike)):
         target = Path(e.filename).resolve()
         return target == ctx.out_dir or ctx.out_dir in target.parents
     return re.search(re.escape(str(ctx.out_dir)) + r"(?![^/\\'\"\s])", str(e)) is not None
+
+
+def _out_hint(folder: str) -> str:
+    """How to move the output folder to ``folder`` ("one on another disk")."""
+    ctx = _current.get(None)
+    if ctx is None or ctx.surface != "mcp":
+        return f"Pass --out with a folder {folder}, or set {OUT_ENV}."
+    if _agent_installed() and agent_install_available():
+        # That entry passes --out, which wins over RESURRECTOR_OUT.
+        return f"Run `{_install_again('--out')} <dir>` with a folder {folder}, then restart the agent."
+    return (f"Start the server with --out <dir>, a folder {folder} ({OUT_ENV} works too when the server's "
+            f"command has no --out), then restart the agent.")
 
 
 def _os_error(e: OSError) -> ToolError:
@@ -300,8 +319,7 @@ def _os_error(e: OSError) -> ToolError:
         where = str(e.filename) if e.filename and not out_side else f"the output folder {ctx.out_dir}"
         hint = "Free space on that disk (old exports under the output folder are safe to delete), then retry."
         if where.startswith("the output folder"):
-            hint += (" Or point the server's --out (or RESURRECTOR_OUT) at another disk, then restart the agent."
-                     if ctx.surface == "mcp" else " Or pass --out with a folder on another disk.")
+            hint += " " + _out_hint("on another disk")
         return ToolError("tool_failed", f"The disk that holds {where} is full: {why}.", hint=hint)
     if ctx is not None and out_side:
         if isinstance(e, FileNotFoundError):
@@ -309,13 +327,24 @@ def _os_error(e: OSError) -> ToolError:
                                             f"the call: {why}.",
                              hint="Something removed the output folder while the call ran. Retry; the folder is "
                                   "created again.")
-        how = ("Point the server's --out (or RESURRECTOR_OUT) at a folder you can write, then restart the agent."
-               if ctx.surface == "mcp" else "Pass --out with a folder you can write, or set RESURRECTOR_OUT.")
-        return ToolError("tool_failed", f"Can't write to the output folder {ctx.out_dir}: {why}.", hint=how)
+        return ToolError("tool_failed", f"Can't write to the output folder {ctx.out_dir}: {why}.",
+                         hint=_out_hint("you can write"))
     where = f": {e.filename}" if e.filename else ""
     hint = ("Check that this user can read the file and its folder."
             if e.errno in (errno.EACCES, errno.EPERM) else "The system refused this file operation; the message says why.")
     return ToolError("tool_failed", f"{type(e).__name__}: {why}{where}", hint=hint)
+
+
+_NO_PATH_HINT = "Check the path. find_bags(path=...) lists the bags under a folder."
+
+
+def _arguments_hint() -> str:
+    """Where the running tool's arguments are described."""
+    name = _current_call.get(("", {}))[0]
+    ctx = _current.get(None)
+    if ctx is not None and ctx.surface == "mcp":
+        return f"The {name} tool's description and input schema say what each argument takes."
+    return f"`{command_line('tool', name, '--describe')}` lists the arguments."
 
 
 def _map_exception(e: BaseException) -> dict[str, Any]:
@@ -354,7 +383,8 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
     if isinstance(e, LeRobotFrameShapeError):
         # Its fix is a `demo -o <bag>` command: name this install, not a bare
         # `resurrector` the agent's shell may not have on PATH.
-        return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg))).to_dict()
+        return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg)),
+                         hint="Export without that camera topic (topics=[...]), or fix it as the message says.").to_dict()
     if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
         return ToolError(
             "tool_failed",
@@ -365,7 +395,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
                  "be rebuilt with the mcap CLI (`mcap recover <bag> -o <fixed.mcap>`); then use the rebuilt copy.",
         ).to_dict()
     if isinstance(e, (ResurrectorError, ValueError)):
-        return ToolError("tool_failed", str(e)).to_dict()
+        return ToolError("tool_failed", str(e), hint=_arguments_hint()).to_dict()
     if isinstance(e, OSError):
         return _os_error(e).to_dict()
     logger.error("internal error in agent tool:\n%s", "".join(traceback.format_exception(e)))
@@ -399,7 +429,8 @@ class AgentContext:
     def tick(self, done: float | None = None, total: float | None = None, message: str | None = None) -> None:
         """Called once per chunk by long tools: stops a cancelled call, reports progress."""
         if self.cancel is not None and self.cancel.is_set():
-            raise ToolError("cancelled", "The call was cancelled before it finished.")
+            raise ToolError("cancelled", "The call was cancelled before it finished.",
+                            hint="Nothing was left half-written. Make the call again if it is still needed.")
         if self.progress is not None:
             self.progress(done, total, message)
 
@@ -546,6 +577,7 @@ class ToolSpec:
     fn: Callable[..., dict[str, Any]]
     read_only: bool
     long_running: bool
+    trim_hint: budget.TrimHint = None  # how to get the rest of a list the output budget cut
 
     @property
     def description(self) -> str:
@@ -559,9 +591,9 @@ class ToolSpec:
 REGISTRY: dict[str, ToolSpec] = {}
 
 
-def _tool(read_only: bool = True, long_running: bool = False):
+def _tool(read_only: bool = True, long_running: bool = False, trim_hint: budget.TrimHint = None):
     def deco(fn):
-        REGISTRY[fn.__name__] = ToolSpec(fn.__name__, fn, read_only, long_running)
+        REGISTRY[fn.__name__] = ToolSpec(fn.__name__, fn, read_only, long_running, trim_hint)
         return fn
     return deco
 
@@ -593,12 +625,12 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr):
                 result = pydantic.validate_call(spec.fn)(**args)
-            result = budget.finalize(result)
+            result = budget.finalize(result, hint=spec.trim_hint)
         except ToolError as e:
             result = e.to_dict()
         except pydantic.ValidationError as e:
             result = ToolError("invalid_arguments", _validation_message(e),
-                               hint=f"`{command_line('tool', name, '--describe')}` lists the arguments.").to_dict()
+                               hint=_arguments_hint()).to_dict()
         except Exception as e:  # noqa: BLE001 - every failure becomes a coded error
             result = _map_exception(e)
         finally:
@@ -668,11 +700,13 @@ def _log_call(ctx: AgentContext, name: str, args: dict, result: dict, seconds: f
     line = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "surface": ctx.surface,
+        # The `agent install` flags that name this server's entry, for `agent status`'s fix.
+        **({"install": which} if ctx.surface == "mcp" and (which := _install_flags()) else {}),
         "tool": name,
         "args": args,
         "ok": err is None,
         "code": err.get("code") if err else None,
-        "truncated": bool(result.get("truncated")) if isinstance(result, dict) else False,
+        "truncated": any(result[k] is True for k in result if k == "truncated" or k.endswith("_truncated")),
         "bytes": len(json.dumps(result, default=str)),
         "ms": round(seconds * 1000, 1),
         "cache_hits": cache_hits,
@@ -747,14 +781,20 @@ def _iso(ns: int) -> str:
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).isoformat()
 
 
-def _rel(abs_sec: float | None, t0_ns: int) -> float | None:
-    if abs_sec is None:
-        return None
-    return round(abs_sec - t0_ns / 1e9, 6)
+def _sec(ns: int) -> float:
+    """A time or length in seconds; exact to the nanosecond up to about 50 days."""
+    return round(int(ns) / 1e9, 9)
 
 
 def _window(bf: BagFrame, start: float | None, end: float | None) -> tuple[float, float, int, int]:
-    """Clamp a seconds-from-start window to the bag; returns (start_s, end_s, start_ns, end_ns)."""
+    """Clamp a seconds-from-start window to the bag; returns (start_s, end_s, start_ns, stop_ns).
+
+    ``start`` is included and ``end`` isn't, except at the bag's end (see
+    :func:`~resurrector.core.copilot.window_ns`): ``stop_ns`` is the first
+    nanosecond past the window.
+    """
+    from resurrector.core.copilot import window_ns
+
     meta = bf.metadata
     dur = meta.duration_sec
     s = 0.0 if start is None else float(start)
@@ -770,18 +810,23 @@ def _window(bf: BagFrame, start: float | None, end: float | None) -> tuple[float
         raise ToolError("invalid_arguments", f"start ({s} s) is after the bag ends ({dur:.3f} s).",
                         hint="Times are seconds from the bag's first message, not wall-clock time.")
     if e < s:
-        raise ToolError("invalid_arguments", f"end ({e}) is before start ({s}).")
+        raise ToolError("invalid_arguments", f"end ({e}) is before start ({s}).",
+                        hint=f"Swap them, or leave end out for the rest of the bag (it ends at {dur:.3f} s).")
     e = min(e, dur)
-    t0 = meta.start_time_ns
-    return s, e, t0 + int(round(s * 1e9)), t0 + int(round(e * 1e9))
+    s_ns, stop_ns = window_ns(meta, s, e)
+    if stop_ns <= s_ns:
+        raise ToolError("invalid_arguments", f"The window {s}-{e} s is empty: a message at end isn't in it.",
+                        hint="Pass an end after start, e.g. start=T, end=T+0.1.")
+    return s, e, s_ns, stop_ns
 
 
 def _topic_info(bf: BagFrame, topic: str):
     for t in bf.topics:
         if t.name == topic:
             return t
-    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.",
-                    hint="bag_summary lists the topics.", topics=bf.topic_names[:50])
+    data: dict[str, Any] = {}
+    budget.put_list(data, "topics", bf.topic_names, 50, "bag_summary(offset=...) lists every topic.")
+    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.", hint="bag_summary lists the topics.", **data)
 
 
 def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
@@ -805,8 +850,7 @@ def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str]
     shorter window. The refusal names a timeout to set, how to set it, and
     the terminal command that makes the same call with no tool timeout.
     """
-    ctx = _ctx()
-    if not ctx.tool_timeout_sec:
+    if not _ctx().tool_timeout_sec:
         return
     fraction = max(0.0, min(1.0, fraction))
     meta = bf.metadata
@@ -815,7 +859,15 @@ def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str]
         wanted = set(topics if topics is not None else bf.topic_names)
         decoded = sum(t.message_count for t in meta.topics if t.name in wanted)
         estimate += decoded * fraction / DECODE_MSGS_PER_SEC
-    if estimate <= TIMEOUT_RISK_FRACTION * ctx.tool_timeout_sec:
+    _refuse_slow(estimate, kind, {"bag": str(bf.path)}, windowed)
+
+
+def _refuse_slow(estimate: float, kind: str, resolved: dict[str, str], windowed: bool = False) -> None:
+    """The ``timeout_risk`` error when a call of about ``estimate`` seconds won't
+    finish in time (see :func:`_preflight`). ``resolved`` is the call's bag or
+    folder as an absolute path: the terminal runs from another folder."""
+    ctx = _ctx()
+    if not ctx.tool_timeout_sec or estimate <= TIMEOUT_RISK_FRACTION * ctx.tool_timeout_sec:
         return
     need = suggest_timeout(estimate)
     hint = _raise_timeout_hint(need)
@@ -825,12 +877,12 @@ def _preflight(bf: BagFrame, kind: str, fraction: float = 1.0, topics: list[str]
     name, args = _current_call.get((None, {}))
     if kind == "scan":
         # A terminal run fills the shared health cache; this call then returns at once.
-        command = _shell_command("health_check", {"bag": str(bf.path)})
+        command = (_shell_command("health_check", resolved) if "bag" in resolved
+                   else _shell_command(name, {**args, **resolved}))
         hint += (f" Or run `{command}` in a terminal, where no tool timeout applies; the result is "
                  f"cached, so this call then returns at once.")
     elif name:
-        # The terminal runs from another folder: name the bag as this call resolved it.
-        command = _shell_command(name, {**args, "bag": str(bf.path)} if "bag" in args else args)
+        command = _shell_command(name, {**args, **{k: v for k, v in resolved.items() if k in args}})
         hint += f" Or run `{command}` in a terminal, where no tool timeout applies."
     data: dict[str, Any] = {"estimate_sec": round(estimate, 1), "timeout_sec": ctx.tool_timeout_sec,
                             "suggested_timeout_sec": need}
@@ -862,17 +914,27 @@ def agent_install_available() -> bool:
     return "agent" in names
 
 
-def _install_again(*flags: str) -> str:
-    """The ``agent install`` command that changes the entry this server was started from.
+def _install_flags() -> list[str]:
+    """The ``agent install`` flags that name the entry this server was started from.
 
-    Only a ``--user`` entry has ``.`` among its roots. Without ``--user``
-    the command would add a second, project-only entry and leave this
-    server's as it was.
+    A project's entry names its folder (:data:`WORKSPACE_ENV`), so the
+    command works from any terminal; without it, one run in the home folder
+    would set up a second copy there. Only a ``--user`` entry has ``.``
+    among its roots.
     """
     from resurrector.agent.install import SERVER_CWD_ROOT
 
-    user = SERVER_CWD_ROOT in os.environ.get(ALLOWED_ROOTS_ENV, "").split(os.pathsep)
-    return command_line("agent", "install", *(["--user"] if user and _agent_installed() else []), *flags)
+    if not _agent_installed():
+        return []
+    if SERVER_CWD_ROOT in os.environ.get(ALLOWED_ROOTS_ENV, "").split(os.pathsep):
+        return ["--user"]
+    workspace = os.environ.get(WORKSPACE_ENV, "").strip()
+    return ["--workspace", workspace] if workspace else []
+
+
+def _install_again(*flags: str) -> str:
+    """The ``agent install`` command that changes the entry this server was started from."""
+    return command_line("agent", "install", *_install_flags(), *flags)
 
 
 def _agent_installed() -> bool:
@@ -944,35 +1006,175 @@ def _shell_command(name: str, args: dict[str, Any]) -> str:
     return shell_line(argv, _shell_env())
 
 
-def _numeric_columns(df) -> list[str]:
+# Every result gives these another way: the message times, and the header's.
+_TIME_COLUMNS = {"timestamp_ns", "header.stamp_sec", "header.stamp_nsec"}
+
+
+def _kind(dtype) -> str:
+    """``number``, ``bool``, ``string`` or ``other``, for a column's Polars type."""
     import polars as pl
 
-    skip = {"timestamp_ns", "header.stamp_sec", "header.stamp_nsec"}
-    return [c for c, t in zip(df.columns, df.dtypes) if c not in skip and t.is_numeric() and t != pl.Boolean]
+    if dtype == pl.Boolean:
+        return "bool"
+    if dtype == pl.Utf8:
+        return "string"
+    # Null: no value in this chunk, so its type isn't known yet.
+    return "number" if dtype.is_numeric() or dtype == pl.Null else "other"
 
 
-def _health(bf: BagFrame) -> dict[str, Any]:
-    """The bag's health report, from the cache or one streaming pass (then cached)."""
+def _declared_types(info, columns: list[str]) -> dict[str, str]:
+    """``{column: "float32"}`` and so on, from the topic's message definition.
+
+    A column the definition doesn't name (a decoder of its own, a
+    definition in another format) is left out.
+    """
+    from resurrector.ingest.ros2msg import UnsupportedSchema, normalize_type_name, parse_definitions
+
+    try:
+        defs = parse_definitions(info.message_type, info.schema_data)
+        root = normalize_type_name(info.message_type)
+    except UnsupportedSchema:
+        return {}
+    found = {}
+    for column in columns:
+        base = root
+        for part in column.split("."):
+            if part.isdigit():  # an element of a list
+                continue
+            base = next((f.base for f in defs.get(base, ()) if f.name == part), "")
+        if base and base not in defs:
+            found[column] = base
+    return found
+
+
+def _left_out(bf: BagFrame, topic: str) -> dict[str, str]:
+    """What this topic's tables leave out, and what each field holds (from its first messages)."""
+    return _view(bf, topic, None, None).left_out_fields()
+
+
+def _note_left_out(out: dict[str, Any], left: dict[str, Any]) -> None:
+    """Add ``fields_left_out`` for the data the tables don't carry (not the covariances)."""
+    left = {k: v for k, v in left.items() if not k.endswith("covariance")}
+    if left:
+        out["fields_left_out"] = {k: budget.clip(v) for k, v in list(left.items())[:20]}
+        out["fields_left_out_note"] = _LEFT_OUT_NOTE
+
+
+_ITER_MESSAGES = "for m in BagFrame(bag)[topic].iter_messages(): m.data[...]"
+_LEFT_OUT_NOTE = f"Not in any table. Read them in Python: {_ITER_MESSAGES}"
+
+
+def _no_field(bf: BagFrame, info, missing: list[str], chunk) -> ToolError:
+    """The error for names that aren't columns: the topic's fields with their types, and what
+    no table holds. ``chunk`` is some of the topic's rows."""
+    columns = [c for c in chunk.columns if c != "timestamp_ns"]
+    declared = _declared_types(info, columns)
+    left = _left_out(bf, info.name)
+    data: dict[str, Any] = {}
+    budget.put_list(data, "fields", [{"field": c, "type": declared.get(c) or _kind(chunk.schema[c])} for c in columns],
+                    FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")
+    if left:
+        data["fields_left_out"] = {k: budget.clip(v) for k, v in list(left.items())[:20]}
+    held = [f for f in missing if f in left]
+    names = ", ".join(repr(budget.clip(f)) for f in missing[:10])
+    if held:
+        return ToolError(
+            "not_found", f"{info.name} has {names}, but no table holds it: {budget.clip(left[held[0]])}.",
+            hint=f"Only numbers, strings, bools and numeric lists of up to 128 values are columns. "
+                 f"Read it in Python: {_ITER_MESSAGES}", **data)
+    if not columns:
+        return ToolError(
+            "not_found", f"{info.name} ({info.message_type}) has no field that is a plain number, bool or string.",
+            hint=f"Read its messages in Python: {_ITER_MESSAGES}. fields_left_out says what they hold.", **data)
+    return ToolError("not_found", f"No field {names} on {info.name}.",
+                     hint="`fields` lists the ones it has. Nested fields are written with dots (twist.linear.x), "
+                          "list elements by number (position.0).", **data)
+
+
+@contextlib.contextmanager
+def _count_failures(seen: dict[str, list] | None = None):
+    """Collect what fails to decode while the block reads: ``{type: [count, first error]}``."""
+    from resurrector.ingest.parser import DECODE_FAILURES
+
+    seen = {} if seen is None else seen
+    token = DECODE_FAILURES.set(seen)
+    try:
+        yield seen
+    finally:
+        DECODE_FAILURES.reset(token)
+
+
+def _counting(chunks, seen: dict[str, list]):
+    """``chunks``, with what fails to decode while each is read added to ``seen``."""
+    while True:
+        with _count_failures(seen):
+            chunk = next(chunks, None)
+        if chunk is None:
+            return
+        yield chunk
+
+
+def _single_columns(bf: BagFrame, columns: list[str], names: dict[str, str]) -> set[str]:
+    """The synced columns that hold a float32 field. ``names`` is each topic's column prefix."""
+    found = set()
+    for topic, prefix in names.items():
+        fields = [c[len(prefix) + 2:] for c in columns if topic_of_column(c, names) == topic]
+        declared = _declared_types(_topic_info(bf, topic), fields)
+        found |= {f"{prefix}__{f}" for f, t in declared.items() if t == "float32"}
+    return found
+
+
+def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
+    """Add ``decode_failures`` when messages in the window didn't decode; their fields are null."""
+    if seen:
+        out["decode_failures"] = {t: {"messages": n, "first_error": budget.clip(error)}
+                                  for t, (n, error) in seen.items()}
+
+
+def _typical_interval_ns(bf: BagFrame, info) -> float | None:
+    """The topic's median interval over the whole bag, which health_check judges gaps by too:
+    from every message of a small topic, else from a sample of the message index."""
+    from resurrector.ingest.health_check import EXACT_MESSAGES
+
+    middle = 0.0
+    if 2 <= info.message_count <= EXACT_MESSAGES:
+        import statistics
+
+        times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name]))
+        middle = float(statistics.median(b - a for a, b in zip(times, times[1:])))
+    elif info.message_count > EXACT_MESSAGES:
+        middle = bf._parser.typical_timing().get(info.name, (0.0, 0.0))[0]
+    if middle > 0:
+        return middle
+    return 1e9 / info.frequency_hz if info.frequency_hz else None
+
+
+def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
+    """The bag's health report, from the cache or one streaming pass (then cached).
+    ``on_progress`` replaces this bag's own progress, for a call over several bags
+    (which has checked the time they all take)."""
     ctx = _ctx()
     key = ctx.cache.key("health", bf.path)
     cached = ctx.cache.get(key)
     if cached is not None:
         return cached
-    _preflight(bf, "scan")
-    total = bf.metadata.message_count or None
-    ctx.tick(0, total, "health")  # the pass ticks every 100,000 messages; say it started
-    rep = bf.health_report(progress=lambda n: ctx.tick(n, total, "health"))
+    if on_progress is None:
+        _preflight(bf, "scan")
+        total = bf.metadata.message_count or None
+        ctx.tick(0, total, "health")  # the pass ticks every 100,000 messages; say it started
+
+        def on_progress(n: int) -> None:
+            ctx.tick(n, total, "health")
+    rep = bf.health_report(progress=on_progress)
     t0 = bf.metadata.start_time_ns
     issues = []
     for i in rep.issues:
         sev = i.severity.value if hasattr(i.severity, "value") else str(i.severity)
-        item = {"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,
-                "start_sec": _rel(i.start_time_sec, t0), "end_sec": _rel(i.end_time_sec, t0)}
-        if i.start_time_sec is not None:
-            item["start_ns"] = int(round(i.start_time_sec * 1e9))
-        if i.end_time_sec is not None:
-            item["end_ns"] = int(round(i.end_time_sec * 1e9))
-        issues.append(item)
+        a, b = i.start_time_ns, i.end_time_ns
+        issues.append({"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,
+                       "start_sec": None if a is None else _sec(a - t0),
+                       "end_sec": None if b is None else _sec(b - t0),
+                       **({} if a is None else {"start_ns": a}), **({} if b is None else {"end_ns": b})})
     issues.sort(key=lambda x: (_SEVERITY_ORDER.get(x["severity"], 9), x["start_sec"] if x["start_sec"] is not None else -1))
     value = {
         "score": rep.score,
@@ -995,14 +1197,16 @@ def _summary(bf: BagFrame) -> dict[str, Any]:
     und = {u.topic: u.reason for u in bf.undecodable_topics()}
     topics = [{
         "topic": t.name, "type": t.message_type, "count": t.message_count,
-        "rate_hz": round(t.frequency_hz, 3) if t.frequency_hz else None,
+        "rate_hz": budget.round_sig(t.frequency_hz) if t.frequency_hz else None,
         "decodable": t.name not in und,
     } for t in meta.topics]
+    # A bag with no messages has no times; 0 would read as 1970.
+    a, b = (meta.start_time_ns, meta.end_time_ns) if meta.message_count else (None, None)
     value = {
         "format": meta.format,
-        "start_ns": meta.start_time_ns, "end_ns": meta.end_time_ns,
-        "start_utc": _iso(meta.start_time_ns), "end_utc": _iso(meta.end_time_ns),
-        "duration_sec": round(meta.duration_sec, 6),
+        "start_ns": a, "end_ns": b,
+        "start_utc": None if a is None else _iso(a), "end_utc": None if b is None else _iso(b),
+        "duration_sec": 0.0 if a is None else _sec(b - a),
         "message_count": meta.message_count,
         "size_bytes": bf.path.stat().st_size,
         "topics": topics,
@@ -1082,7 +1286,8 @@ def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: s
         left.append({"topic": t, "type": mt})
     if not left:
         return {}
-    kept, meta = budget.cap_list(left, TOPIC_CAP, hint="")
+    out: dict[str, Any] = {}
+    budget.put_list(out, "payload_left_out", left, TOPIC_CAP, "bag_summary(offset=...) gives every topic's type.")
     images = format != "lerobot" and any(x["type"] != "sensor_msgs/msg/PointCloud2" for x in left)
     clouds = any(x["type"] == "sensor_msgs/msg/PointCloud2" for x in left)
     parts = [f"The {format} files hold each message's header and sizes for these topics, not the "
@@ -1093,7 +1298,7 @@ def _payload_note(bf: BagFrame, topics: list[str] | None, format: str, preset: s
     if clouds:
         parts.append("No export format writes point cloud points; decode them in Python with "
                      "resurrector.core.scene.decode_pointcloud2_xyz.")
-    return {"payload_left_out": kept, "payload_left_out_total": meta["total"], "payload_note": " ".join(parts)}
+    return {**out, "payload_note": " ".join(parts)}
 
 
 def _stamp() -> str:
@@ -1107,19 +1312,58 @@ def _slug(text: str) -> str:
 # ---------------------------------------------------------------- tools
 
 
-@_tool(read_only=True, long_running=True)
+# find_bags' filters: {key: what its value looks like}.
+_BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:task:pick",
+                "after": "after:2026-01-01", "before": "before:2026-02-01"}
+
+
+def _split_query(query: str) -> tuple[list[str], list[str], list[str]]:
+    """find_bags' query as ``(topics, plain text, index filters)``; a filter that
+    can't be read is an error, not a listing of every bag."""
+    from resurrector.ingest.indexer import _parse_date_to_ns
+
+    topics, text, index = [], [], []
+    for term in query.split():
+        key, colon, value = term.partition(":")
+        if not colon or "/" in key or "\\" in key or len(key) == 1:  # a path (C:\... too)
+            text.append(term)
+            continue
+        key = "topic" if key == "has_topic" else key
+        problem = None
+        if key not in _BAG_FILTERS:
+            problem = f"Unknown filter {key!r} in {term!r}."
+        elif not value:
+            problem = f"{term!r} has no value."
+        elif key == "health" and not re.fullmatch(r"(>=|<=|>|<|=?)\d+", value):
+            problem = f"Can't read {term!r}: a score is a whole number from 0 to 100."
+        elif key in ("after", "before"):
+            try:
+                _parse_date_to_ns(value)
+            except ValueError as e:
+                problem = str(e)
+        if problem:
+            raise ToolError("invalid_arguments", problem,
+                            hint=f"Filters: {', '.join(_BAG_FILTERS.values())}. Any other word matches the path.")
+        (topics if key == "topic" else index).append(value if key == "topic" else term)
+    return topics, text, index
+
+
+@_tool(read_only=True, long_running=True, trim_hint="Pass a narrower path= or query= for the rest.")
 def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict[str, Any]:
     """List bag files under a folder, with duration, start time, size and topic count.
 
     Start here when you don't know which bag to look at. ``path`` defaults to
-    the working folder. ``query`` filters with the index's terms
-    (``topic:/imu/data``, ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``,
-    plain text matches the path); ``topic:`` and plain text always work, the
-    rest need the index and are skipped (and reported) when another process
-    holds it. Walks at most 5,000 files per call. Returns bag paths to pass
-    to the other tools. Health scores appear once health_check has run on a bag.
+    the working folder. ``query`` filters with ``topic:/imu/data``,
+    ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
+    plain text, which matches the path. ``topic:`` and plain text always work.
+    The others read the index that ``resurrector scan`` fills: ``not_in_index``
+    counts the bags it can't answer for, and all of them are skipped (and
+    reported) when the index is missing or held by another process. Walks at
+    most 5,000 files per call. Returns bag paths to pass to the other tools.
+    Health scores appear once health_check has run on a bag.
     """
     ctx = _ctx()
+    topic_terms, text_terms, index_terms = _split_query(query)
     limit = max(1, min(int(limit), 200))
     if not path and working_folder() is None:
         # path_not_allowed here would suggest allowing "/".
@@ -1128,7 +1372,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
                         allowed_roots=[str(r) for r in resolve_allowed_roots()])
     root = _resolve(path or os.getcwd())
     if not root.exists():
-        raise ToolError("not_found", f"No such folder: {root}")
+        raise ToolError("not_found", f"No such folder: {root}", hint=_NO_PATH_HINT)
     files: list[Path] = []
     scanned_all = True
     walked = 0  # files and folders under root seen (R11's cap), so a walk of / or $HOME stops
@@ -1152,11 +1396,9 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             if not scanned_all:
                 break
 
-    terms = query.split()
-    topic_terms = [t[len("topic:"):] for t in terms if t.startswith("topic:")]
-    text_terms = [t for t in terms if ":" not in t]
-    index_terms = [t for t in terms if ":" in t and not t.startswith("topic:")]
-    index_paths: set[str] | None = None
+    index_paths: set[str] | None = None  # the bags that match the index filters
+    indexed: set[str] = set()
+    not_in_index = 0
     skipped: list[str] = []
     if index_terms:
         try:
@@ -1164,7 +1406,11 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
 
             idx = BagIndex(read_only=True)
             try:
-                index_paths = {str(Path(r["path"]).resolve()) for r in idx.search(" ".join(index_terms))}
+                index_paths = {str(Path(r["path"]).resolve())
+                               for r in idx.search(" ".join(index_terms), limit=None)}
+                with idx._lock:
+                    indexed = {str(Path(r[0]).resolve())
+                               for r in idx.conn.execute("SELECT path FROM bags").fetchall()}
             finally:
                 idx.close()
         except Exception as e:  # noqa: BLE001 - locked, missing or old index
@@ -1176,7 +1422,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         ctx.tick(walked + i, walked + len(files), "find_bags")  # progress goes on from the walk's count
         if text_terms and not all(t.lower() in str(f).lower() for t in text_terms):
             continue
-        if index_paths is not None and str(f.resolve()) not in index_paths:
+        if index_paths is not None and (where := str(f.resolve())) not in index_paths:
+            not_in_index += where not in indexed
             continue
         entry: dict[str, Any] = {"path": str(f), "format": f.suffix.lstrip(".")}
         try:
@@ -1205,50 +1452,87 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             entry["note"] = "Not MCAP: open it with BagFrame or the dashboard to convert it first."
         bags.append(entry)
 
-    kept, meta = budget.cap_list(bags, limit, hint="Raise limit (max 200), or narrow path or query.")
-    result: dict[str, Any] = {"root": str(root), "bags": kept, **meta}
+    result: dict[str, Any] = {"root": str(root)}
+    budget.put_list(result, "bags", bags, limit, reserve=1500, hint=lambda n: (
+        f"Pass limit={min(len(bags), 200)} for more, or a narrower path= or query=."
+        if n == limit < 200 else "Pass a narrower path= or query= for the rest."))
     if not scanned_all:
         result["scan_truncated"] = True
         result["scanned_entries"] = walked
         result["scan_hint"] = (f"Stopped after {FIND_BAGS_FILE_CAP} files and folders, so bags further down "
-                               f"may be missing; pass a narrower path.")
+                               f"may be missing; pass a narrower path=.")
     if skipped:
         result["filters_skipped"] = skipped
-        result["filters_note"] = "These filters need the bag index, which is missing or held by another process."
+        result["filters_note"] = (f"These filters need the bag index, which is missing or held by another process, "
+                                  f"so they were not applied. `{command_line('scan', str(root))}` in a terminal "
+                                  f"fills it.")
+    if not_in_index:
+        result["not_in_index"] = not_in_index
+        result["not_in_index_hint"] = (
+            f"The index has never seen {not_in_index} of the bags under this folder, so {' '.join(index_terms)} "
+            f"left them out. `{command_line('scan', str(root))}` in a terminal adds them.")
     return result
 
 
-def _every_topic_hint(bag: Path) -> str:
-    """How to get past :data:`TOPIC_CAP` topics: no tool takes more, a file does."""
-    return (f"`{command_line('health', str(bag), '--json', 'health.json')}` in a terminal writes every topic "
-            f"and recommendation to a file.")
+def _next_page(key: str, kept: int, result: dict[str, Any]) -> str:
+    """The hint for ``key``, a list that ``offset`` pages through: the entries after the ``kept`` shown."""
+    offset = int(result.get("offset") or 0) + kept
+    ctx = _current.get(None)
+    if ctx is None or ctx.surface == COMMAND_SURFACE:  # `resurrector info --json` takes no offset
+        command = command_line("tool", "bag_summary", "--bag", str(result.get("bag")), "--offset", str(offset))
+        return f"`{command}` lists the next ones."
+    return f"Pass offset={offset} for the next ones."
 
 
-@_tool(read_only=True)
-def bag_summary(bag: str) -> dict[str, Any]:
+def _page(offset: int) -> int:
+    if offset < 0:
+        raise ToolError("invalid_arguments", f"offset is {offset}; it can't be negative.",
+                        hint="offset is how many entries to skip: 0 for the first page.")
+    return int(offset)
+
+
+def topics_hint(key: str, kept: int, result: dict[str, Any]) -> str | None:
+    """bag_summary's hint for a list the output budget cut."""
+    return _next_page(key, kept, result) if key == "topics" else None
+
+
+@_tool(read_only=True, trim_hint=topics_hint)
+def bag_summary(bag: str, offset: int = 0) -> dict[str, Any]:
     """Summarize one bag: topics (type, count, rate, decodable), duration, start and end, size.
 
     Reads only the bag's summary, not message payloads, so it is fast on any
     size. Lists topics that can't be decoded and why. Includes the health
     score if health_check has already run on this bag. Times: start_utc and
-    end_utc are wall-clock; every other time in these tools is seconds from
-    the first message.
+    end_utc are wall-clock (null for a bag with no messages); every other
+    time in these tools is seconds from the first message. Lists up to 200
+    topics that fit in the result; ``offset`` skips that many to reach the rest.
     """
     bf = _open_bag(bag)
     s = _summary(bf)
-    topics, meta = budget.cap_list(s["topics"], TOPIC_CAP, hint=_every_topic_hint(bf.path))
-    out = {"bag": str(bf.path), **{k: v for k, v in s.items() if k != "topics"}, "topics": topics,
-           "topics_total": meta["total"]}
-    if meta.get("truncated"):
-        out["topics_truncated"], out["topics_hint"] = True, meta["hint"]
+    offset = _page(offset)
+    out: dict[str, Any] = {"bag": str(bf.path), **{k: v for k, v in s.items() if k not in ("topics", "undecodable")}}
     score = _cached_health_score(bf.path)
     out["health_score"] = score
     if score is None:
         out["health_hint"] = "Run health_check for the 0-100 score and issues."
+    budget.put_list(out, "undecodable", s["undecodable"], UNDECODABLE_CAP,
+                    "In bag order. topics marks every one with decodable: false; offset=... reaches the later ones.")
+    if offset:
+        out["offset"] = offset
+    budget.put_list(out, "topics", s["topics"][offset:], TOPIC_CAP, lambda n: _next_page("topics", n, out),
+                    reserve=400)
+    out["topics_total"] = len(s["topics"])
     return out
 
 
-@_tool(read_only=True, long_running=True)
+def _about(recommendation: str, topics: set[str]) -> bool:
+    """Whether a health recommendation is, or may be, about one of ``topics``."""
+    if not re.match(r"Topics? /?\S", recommendation) or re.match(r"Topics? .* and \d+ more\b", recommendation):
+        return True  # it names no topic, or not all of them
+    return any(re.search(rf"(?<![\w/]){re.escape(t)}(?![\w/])", recommendation) for t in topics)
+
+
+@_tool(read_only=True, long_running=True, trim_hint="Pass topics=[...] for the ones you need.")
 def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     """Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
@@ -1263,41 +1547,155 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     for t in topics or []:
         _topic_info(bf, t)
     h = _health(bf)
-    issues = h["issues"]
-    scores = h["topic_scores"]
+    issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
         issues = [i for i in issues if i["topic"] in wanted]
         scores = {t: s for t, s in scores.items() if t in wanted}
-    kept, meta = budget.cap_list(issues, ISSUE_CAP,
-                                 hint="Pass topics=[...] for one topic's issues, or explain_window for a time range.")
+        recs = [r for r in recs if _about(r, wanted)]
+    out: dict[str, Any] = {"bag": str(bf.path), "score": h["score"]}
     # A robot stack can have 1,000 topics; scores come in bag order, like bag_summary's topics.
-    score_items, smeta = budget.cap_list(list(scores.items()), TOPIC_CAP, hint="")
-    recs, rmeta = budget.cap_list(h["recommendations"], 10, hint=_every_topic_hint(bf.path))
-    out = {"bag": str(bf.path), "score": h["score"], "topic_scores": dict(score_items),
-           "topic_scores_total": smeta["total"],
-           "issues": kept, "issues_total": meta["total"],
-           **({"issues_truncated": True, "hint": meta["hint"]} if meta.get("truncated") else {}),
-           "recommendations": recs, "recommendations_total": rmeta["total"]}
-    if rmeta.get("truncated"):
-        out["recommendations_truncated"], out["recommendations_hint"] = True, rmeta["hint"]
-    if smeta.get("truncated"):
-        out["topic_scores_truncated"] = True
-        out["topic_scores_hint"] = (f"Scores for the first {TOPIC_CAP} topics. Pass topics=[...] for others; "
-                                    f"issues covers every topic, worst first.")
+    budget.put_list(out, "topic_scores", scores, TOPIC_CAP,
+                    "In bag order. Pass topics=[...] for others; issues covers every topic, worst first.")
+    budget.put_list(out, "issues", issues, ISSUE_CAP,
+                    "Most severe first. Pass topics=[...] for one topic's, or explain_window(start=..., end=...) "
+                    "for a time range.")
+    budget.put_list(out, "recommendations", recs, 10, "Pass topics=[...] for the ones about those topics.")
     return out
 
 
-@_tool(read_only=True, long_running=True)
+class _Numbers:
+    """Running count, exact min and max, mean and spread of one numeric field, chunk by chunk."""
+
+    kind = "number"
+
+    def __init__(self) -> None:
+        self.n = self.nulls = self.inf = 0
+        self.lo = self.hi = None
+        self.base: int | None = None  # subtracted from ints first: a float can't hold 2**53 + 1
+        self.mean = self.m2 = 0.0
+
+    def add(self, values) -> None:
+        import numpy as np
+
+        if values.dtype.is_integer():
+            self.nulls += values.null_count()
+            values = values.drop_nulls()
+            if not len(values):
+                return
+            lo, hi = int(values.min()), int(values.max())
+            self.base = lo if self.base is None else self.base
+            arr = values.to_numpy()
+            if arr.dtype.kind in "iu" and max(abs(lo - self.base), abs(hi - self.base)) < 2 ** 62:
+                # Subtracting modulo 2**64 is exact while the difference fits an int64.
+                x = (arr.astype(np.uint64, copy=False) - np.uint64(self.base % 2 ** 64)).astype(np.int64)
+                x = x.astype(np.float64)
+            else:
+                x = arr.astype(np.float64) - float(self.base)
+        else:
+            import polars as pl
+
+            x = values.cast(pl.Float64, strict=False).to_numpy()  # nulls as NaN
+            missing, infinite = np.isnan(x), np.isinf(x)
+            self.nulls += int(missing.sum())
+            self.inf += int(infinite.sum())
+            x = x[~(missing | infinite)]
+            if not len(x):
+                return
+            lo, hi = float(x.min()), float(x.max())
+            self.base = 0 if self.base is None else self.base
+            x = x - float(self.base)
+        self.lo = lo if self.lo is None else min(self.lo, lo)
+        self.hi = hi if self.hi is None else max(self.hi, hi)
+        n, mean = len(x), float(x.mean())
+        with np.errstate(over="ignore"):
+            m2 = float(((x - mean) ** 2).sum())
+        total, delta = self.n + n, mean - self.mean
+        self.m2 += m2 + delta * delta * self.n * n / total
+        self.mean += delta * n / total
+        self.n = total
+
+    def result(self, single: bool) -> dict[str, Any]:
+        mean = std = None
+        if self.n:
+            # A float can't hold the mean of ints this large (nanosecond stamps); a whole number can.
+            mean = self.base + (self.mean if abs(self.base) < 2 ** 53 else round(self.mean))
+            std = math.sqrt(self.m2 / self.n)
+        return {"count": self.n, "min": budget.exact(self.lo, single), "max": budget.exact(self.hi, single),
+                "mean": budget.round_sig(mean, 15), "std": budget.round_sig(std, 15),
+                "nulls": self.nulls, **({"inf": self.inf} if self.inf else {})}
+
+
+class _Values:
+    """The values of one bool or string field, how often each came, and how often it changed."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.n = self.nulls = self.changes = 0
+        self.counts: dict[Any, int] = {}
+        self.more = False  # values past DISTINCT_CAP
+        self.last = None
+
+    def add(self, values) -> None:
+        import polars as pl
+
+        self.nulls += values.null_count()
+        values = values.drop_nulls().alias("value")
+        if not len(values):
+            return
+        self.n += len(values)
+        self.changes += int((values != values.shift(1)).sum() or 0)
+        self.changes += self.last is not None and values[0] != self.last
+        self.last = values[-1]
+        # First seen first (value_counts has no order), so a repeat call gives the same answer.
+        seen = values.to_frame().group_by("value", maintain_order=True).agg(pl.len().alias("n"))
+        for value, n in seen.iter_rows():
+            if isinstance(value, str) and len(value) > budget.STRING_CAP:
+                import hashlib
+
+                value = (budget.clip(value), hashlib.sha1(value.encode()).hexdigest())  # bounded memory
+            if value in self.counts:
+                self.counts[value] += n
+            elif len(self.counts) < DISTINCT_CAP:
+                self.counts[value] = n
+            else:
+                self.more = True
+
+    def result(self, single: bool) -> dict[str, Any]:
+        tail = {"changes": self.changes, "nulls": self.nulls}
+        if self.kind == "bool":
+            return {"type": "bool", "count": self.n, "true": self.counts.get(True, 0),
+                    "false": self.counts.get(False, 0), **tail}
+        common = sorted(self.counts.items(), key=lambda kv: -kv[1])
+        out: dict[str, Any] = {"type": "string", "count": self.n, "distinct": len(common)}
+        if self.more:
+            out["distinct_note"] = f"More than {DISTINCT_CAP:,}; top counts only the first {DISTINCT_CAP:,} seen."
+        budget.put_list(out, "top", [{"value": v[0] if isinstance(v, tuple) else v, "count": n} for v, n in common],
+                        5, "The most common. read_series(fields=[...]) gives the values in order.")
+        del out["top_total"]  # distinct
+        if "top_truncated" in out:
+            out["top_total"] = len(common)
+        return {**out, **tail}
+
+
+@_tool(read_only=True, long_running=True, trim_hint="Pass fields=[...] for the ones you need.")
 def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                 start: float | None = None, end: float | None = None) -> dict[str, Any]:
-    """Per-field count, min, max, mean, std and nulls for one topic, plus its rate and gaps.
+    """Per-field statistics for one topic, plus its rate and gaps.
 
+    Numbers get count, min, max, mean, std and nulls (null or NaN); ``inf``
+    counts infinite values, which the rest leave out. Min and max are exact;
+    mean and std are rounded to 15 significant digits and rates to 10.
+    Bools get how many were true and false, strings how many distinct
+    values and the most common ones; both say how often the value changed
+    (read_series lists each change, find_events the times a value held).
     Streams the topic in chunks, so memory stays flat on any bag size. A gap
-    is an interval longer than twice the topic's expected period; the five
-    largest are listed. ``start``/``end`` are seconds from the bag's first
-    message. ``fields`` defaults to every numeric field (up to 100).
-    ``rate_hz`` is null under 2 messages or for a 0 s window.
+    is an interval longer than twice the topic's typical (median) one; the
+    five largest are listed. ``start``/``end`` are seconds from the bag's
+    first message; one at ``start`` is in the window, one at ``end`` isn't
+    (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
+    ``other_fields`` names the rest. ``rate_hz`` is the average between the
+    first and last message, null under 2 messages.
     """
     import numpy as np
 
@@ -1305,208 +1703,314 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
     _check_decodable(bf, [topic])
-    s, e, s_ns, e_ns = _window(bf, start, end)
+    s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
-    expected = (1.0 / info.frequency_hz) if info.frequency_hz else None
-    gap_ns = int(expected * 2.0 * 1e9) if expected else None
+    interval = _typical_interval_ns(bf, info)
+    gap_ns = int(interval * 2.0) if interval else None
 
     count = 0
+    first_ts: int | None = None
     prev_ts: int | None = None
     gap_count = 0
     largest: list[tuple[int, int, int]] = []  # (duration_ns, start_ns, end_ns) min-heap of size 5
-    stats: dict[str, list[float]] = {}         # field -> [n, mean, M2, min, max, nulls]
-    cols: list[str] | None = None
-    for chunk in _view(bf, topic, s_ns, e_ns + 1).iter_chunks(CHUNK_SIZE):
-        ctx.tick(count, info.message_count, "topic_stats")
-        if chunk.height == 0:
-            continue
-        ts = chunk["timestamp_ns"].to_numpy()
-        count += len(ts)
-        if gap_ns:
-            seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
-            d = np.diff(seq)
-            big = np.nonzero(d > gap_ns)[0]
-            gap_count += len(big)
-            for k in big:
-                item = (int(d[k]), int(seq[k]), int(seq[k + 1]))
-                if len(largest) < 5:
-                    heapq.heappush(largest, item)
-                elif item > largest[0]:
-                    heapq.heapreplace(largest, item)
-        prev_ts = int(ts[-1])
-        if cols is None:
-            available = _numeric_columns(chunk)
-            if fields:
-                missing = [f for f in fields if f not in chunk.columns]
-                if missing:
-                    raise ToolError("not_found", f"No field(s) {missing} on {topic}.",
-                                    hint="Numeric fields include: " + ", ".join(available[:30]))
-                cols = [f for f in fields if f in available]
-            else:
-                cols = available
-            cols = cols[:FIELD_CAP]
-        for c in cols:
-            if c not in chunk.columns:
+    stats: dict[str, _Numbers | _Values] = {}
+    with _count_failures() as failures:
+        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+            ctx.tick(count, info.message_count, "topic_stats")
+            if chunk.height == 0:
                 continue
-            series = chunk[c].cast(float, strict=False)
-            nulls = int(series.null_count() + series.is_nan().sum())
-            vals = series.drop_nulls().drop_nans().to_numpy()
-            st = stats.setdefault(c, [0, 0.0, 0.0, math.inf, -math.inf, 0])
-            st[5] += nulls
-            if len(vals) == 0:
-                continue
-            n_b, mean_b = len(vals), float(vals.mean())
-            m2_b = float(((vals - mean_b) ** 2).sum())
-            n_a, mean_a, m2_a = st[0], st[1], st[2]
-            n = n_a + n_b
-            delta = mean_b - mean_a
-            st[1] = mean_a + delta * n_b / n
-            st[2] = m2_a + m2_b + delta * delta * n_a * n_b / n
-            st[0] = n
-            st[3] = min(st[3], float(vals.min()))
-            st[4] = max(st[4], float(vals.max()))
-    field_stats = {
-        c: {"count": int(st[0]), "min": budget.round_sig(st[3]) if st[0] else None,
-            "max": budget.round_sig(st[4]) if st[0] else None,
-            "mean": budget.round_sig(st[1]) if st[0] else None,
-            "std": budget.round_sig(math.sqrt(st[2] / st[0])) if st[0] else None,
-            "nulls": int(st[5])}
-        for c, st in stats.items()
-    }
-    return {
+            ts = chunk["timestamp_ns"].to_numpy()
+            if first_ts is None:
+                first_ts = int(ts[0])
+                if fields and (missing := [f for f in fields if f not in chunk.columns]):
+                    raise _no_field(bf, info, missing, chunk)
+            count += len(ts)
+            if gap_ns:
+                seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
+                d = np.diff(seq)
+                big = np.nonzero(d > gap_ns)[0]
+                gap_count += len(big)
+                for k in big:
+                    item = (int(d[k]), int(seq[k]), int(seq[k + 1]))
+                    if len(largest) < 5:
+                        heapq.heappush(largest, item)
+                    elif item > largest[0]:
+                        heapq.heapreplace(largest, item)
+            prev_ts = int(ts[-1])
+            for c in fields or chunk.columns:  # a field can start in a later chunk
+                if c not in chunk.columns or (not fields and c in _TIME_COLUMNS):
+                    continue
+                kind = _kind(chunk.schema[c])
+                if kind == "other":
+                    continue
+                have = stats.get(c)
+                if have is None or (have.n == 0 and have.kind != kind):  # only nulls so far: now its type shows
+                    stats[c] = _Numbers() if kind == "number" else _Values(kind)
+                    stats[c].nulls = have.nulls if have else 0
+                if stats[c].kind == kind or chunk[c].null_count() == chunk.height:
+                    stats[c].add(chunk[c])
+
+    span = prev_ts - first_ts if count else 0
+    out: dict[str, Any] = {
         "bag": str(bf.path), "topic": topic,
         "window": {"start_sec": s, "end_sec": e},
-        # No rate from under 2 messages or a 0 s window (a one-message bag
-        # gave 1e9 Hz), the same rule as the bag's own frequency_hz.
-        "count": count, "rate_hz": round(count / (e - s), 3) if count >= 2 and e > s else None,
-        "expected_rate_hz": round(info.frequency_hz, 3) if info.frequency_hz else None,
-        "gaps": {
-            "count": gap_count,
-            "threshold_sec": round(expected * 2.0, 6) if expected else None,
-            "largest": [{"start_sec": round((a - t0) / 1e9, 6), "end_sec": round((b - t0) / 1e9, 6),
-                         "duration_sec": round(d / 1e9, 6), "start_ns": a, "end_ns": b}
-                        for d, a, b in sorted(largest, reverse=True)],
-        },
-        "fields": field_stats,
+        "count": count,
+        "rate_hz": budget.round_sig((count - 1) * 1e9 / span) if span > 0 else None,
+        "expected_rate_hz": budget.round_sig(1e9 / interval) if interval else None,
+        "first_sec": _sec(first_ts - t0) if count else None, "last_sec": _sec(prev_ts - t0) if count else None,
+        "precision_note": "min, max and times are exact; mean and std are rounded to 15 significant digits, rates to 10.",
     }
-
-
-def _envelope(chunks, cols: list[str], start_ns: int, end_ns: int, buckets: int, ctx, t0_ns: int) -> dict[str, list]:
-    """Per-bucket count, start, end, and per-field min and max, in one streaming pass."""
-    import numpy as np
-
-    width = max((end_ns - start_ns) / buckets, 1.0)
-    counts = np.zeros(buckets, dtype=np.int64)
-    mins = {c: np.full(buckets, np.inf) for c in cols}
-    maxs = {c: np.full(buckets, -np.inf) for c in cols}
-    for chunk in chunks:
-        ctx.tick(message="read_series")
-        if chunk.height == 0:
-            continue
-        ts = chunk["timestamp_ns"].to_numpy()
-        idx = np.clip(((ts - start_ns) / width).astype(np.int64), 0, buckets - 1)
-        np.add.at(counts, idx, 1)
-        for c in cols:
-            if c not in chunk.columns:
-                continue
-            v = chunk[c].cast(float, strict=False).fill_null(np.nan).to_numpy()
-            ok = ~np.isnan(v)
-            np.minimum.at(mins[c], idx[ok], v[ok])
-            np.maximum.at(maxs[c], idx[ok], v[ok])
-    keep = np.nonzero(counts > 0)[0]
-    out: dict[str, list] = {
-        "t_start_sec": [round((start_ns + k * width - t0_ns) / 1e9, 6) for k in keep],
-        "t_end_sec": [round((start_ns + (k + 1) * width - t0_ns) / 1e9, 6) for k in keep],
-        "count": [int(counts[k]) for k in keep],
-    }
-    for c in cols:
-        out[f"{c}.min"] = [budget.round_sig(float(mins[c][k])) if np.isfinite(mins[c][k]) else None for k in keep]
-        out[f"{c}.max"] = [budget.round_sig(float(maxs[c][k])) if np.isfinite(maxs[c][k]) else None for k in keep]
+    gaps: dict[str, Any] = {"count": gap_count, "threshold_sec": budget.round_sig(gap_ns / 1e9) if gap_ns else None}
+    gaps["largest"] = [{"start_sec": _sec(a - t0), "end_sec": _sec(b - t0), "duration_sec": _sec(d),
+                        "start_ns": a, "end_ns": b} for d, a, b in sorted(largest, reverse=True)]
+    if gap_count > len(largest):
+        gaps.update(largest_total=gap_count, largest_truncated=True,
+                    largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
+    out["gaps"] = gaps
+    _note_failures(out, failures)
+    _note_left_out(out, _left_out(bf, topic))
+    single = {c for c, t in _declared_types(info, list(stats)).items() if t == "float32"}
+    if not stats:
+        out["fields"] = {}
+        out["fields_note"] = (f"{topic} has no field that is a plain number, bool or string, so there is nothing to "
+                              f"compute here." if count else "No messages in this window.")
+        return out
+    results = {c: st.result(c in single) for c, st in stats.items()}
+    more = "Pass fields=[...] with names from other_fields for the rest."
+    kept = budget.put_list(out, "fields", results, FIELD_CAP, more, reserve=200)
+    if kept < len(results):
+        names = list(results)
+        room = min(6000, len(json.dumps(names[kept:])))
+        kept = budget.put_list(out, "fields", results, FIELD_CAP, more, reserve=room + 1200)
+        budget.put_list(out, "other_fields", names[kept:], None,
+                        "In the order of the message definition. Pass fields=[...] for any of them.", reserve=200)
     return out
 
 
-@_tool(read_only=True, long_running=True)
+def _bucket_width(span_ns: int, buckets: int) -> int:
+    """A bucket length in ns that makes at most ``buckets`` of ``span_ns``, rounded up to two
+    digits, so the bucket times are short numbers."""
+    width = max(1, -(-span_ns // buckets))
+    step = 10 ** max(0, len(str(width)) - 2)
+    return -(-width // step) * step
+
+
+class _Summary:
+    """What read_series returns when the samples don't fit, built in one pass over the chunks:
+    numeric fields as exact min and max per time bucket, bools and strings as their changes."""
+
+    def __init__(self, numbers: list[str], values: list[str], start_ns: int, end_ns: int, buckets: int):
+        self.numbers, self.values = numbers, values
+        self.start_ns = start_ns
+        self.span = end_ns - start_ns
+        self.width = _bucket_width(self.span, buckets)
+        self.last_bucket = max(0, -(-self.span // self.width) - 1)
+        self.buckets: dict[int, list] = {}  # number -> [count, [(min, max) per field]]
+        self.changes: list[tuple[int, str, Any]] = []  # (time, field, new value), up to CHANGE_CAP
+        self.changes_total = 0
+        self._now: dict[str, Any] = {}
+
+    def add(self, chunk) -> None:
+        import numpy as np
+        import polars as pl
+
+        if self.numbers:
+            ts = chunk["timestamp_ns"].to_numpy()
+            at = np.minimum((ts - self.start_ns) // self.width, self.last_bucket)
+            have = [c for c in self.numbers if c in chunk.columns]
+            frame = chunk.select(
+                pl.Series("bucket", at),
+                *[(pl.when(pl.col(c).is_finite()).then(pl.col(c)) if chunk.schema[c].is_float() else pl.col(c))
+                  .alias(f"f{i}") for i, c in enumerate(have)])
+            merged = frame.group_by("bucket").agg(
+                pl.len().alias("n"), *[pl.col(f"f{i}").min().alias(f"lo{i}") for i in range(len(have))],
+                *[pl.col(f"f{i}").max().alias(f"hi{i}") for i in range(len(have))])
+            for bucket, n, *ends in merged.iter_rows():
+                found = dict(zip(have, zip(ends, ends[len(have):])))
+                row = [n, [found.get(c, (None, None)) for c in self.numbers]]
+                mine = self.buckets.get(bucket)
+                self.buckets[bucket] = row if mine is None else _join(mine, row)
+        fresh = []
+        for c in self.values:
+            if c not in chunk.columns:
+                continue
+            had, before = c in self._now, self._now.get(c)
+            col = chunk[c]
+            different = (~col.eq_missing(col.shift(1))).to_numpy().copy()
+            different[0] = not had or col[0] != before
+            where = np.nonzero(different)[0]
+            self.changes_total += len(where)
+            for k in where[:CHANGE_CAP + 1]:
+                fresh.append((int(chunk["timestamp_ns"][int(k)]), c, col[int(k)]))
+            self._now[c] = col[-1]
+        if fresh and len(self.changes) <= CHANGE_CAP:
+            fresh.sort(key=lambda x: x[0])
+            self.changes = (self.changes + fresh)[:CHANGE_CAP + 1]
+
+    def columns(self, single: set[str], t0: int, join: int = 1) -> dict[str, list]:
+        """The buckets as columns, ``join`` neighbours made one."""
+        rows: dict[int, list] = {}
+        for bucket in sorted(self.buckets):
+            to = bucket // join
+            rows[to] = _join(rows[to], self.buckets[bucket]) if to in rows else self.buckets[bucket]
+        width = self.width * join
+        out: dict[str, list] = {
+            "t_start_sec": [_sec(self.start_ns - t0 + k * width) for k in rows],
+            "t_end_sec": [_sec(self.start_ns - t0 + min((k + 1) * width, self.span)) for k in rows],
+            "count": [r[0] for r in rows.values()],
+        }
+        for i, c in enumerate(self.numbers):
+            out[f"{c}.min"] = [budget.exact(r[1][i][0], c in single) for r in rows.values()]
+            out[f"{c}.max"] = [budget.exact(r[1][i][1], c in single) for r in rows.values()]
+        return out
+
+
+def _join(a: list, b: list) -> list:
+    """Two buckets' ``[count, [(min, max)]]`` as one."""
+    def pick(x, y, best):
+        return y if x is None else x if y is None else best(x, y)
+
+    return [a[0] + b[0], [(pick(p[0], q[0], min), pick(p[1], q[1], max)) for p, q in zip(a[1], b[1])]]
+
+
+@_tool(read_only=True, long_running=True, trim_hint="Pass a shorter start=/end=, or fewer fields=[...].")
 def read_series(bag: str, topic: str, fields: list[str], start: float | None = None,
                 end: float | None = None, max_points: int = 500) -> dict[str, Any]:
     """Read fields of one topic over a time window, as columns ready to inspect or plot.
 
     When the window holds at most ``max_points`` messages (default 500, max
-    2000, lowered to fit the output budget) you get every raw sample
-    (``kind: "samples"``). Above that you get a labelled min/max envelope
+    2000) and they fit in the result, you get every sample
+    (``kind: "samples"``): numbers, bools and strings, exactly as recorded.
+    Otherwise numbers come as a labelled min/max envelope
     (``kind: "minmax_envelope"``): per time bucket its start, end, message
-    count and each field's min and max. Narrow start/end to get raw samples.
+    count and each field's exact min and max. Bools and strings come as
+    ``changes``: the value at the start of the window, then each new value
+    with its time (``kind: "changes"`` when there are no numbers). Narrow
+    start/end to get every sample. A message at ``start`` is in the window,
+    one at ``end`` isn't (unless the bag ends there).
     Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
-    first message; ``t_ns = t0_ns + t_sec * 1e9`` to the microsecond.
-    String fields are skipped.
+    first message; ``t_ns = t0_ns + round(t_sec * 1e9)`` is the message's
+    exact time. ``not_finite`` counts NaN and infinite samples, which show
+    as null. Strings are cut to 200 characters.
     """
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
     _check_decodable(bf, [topic])
     if not fields:
-        raise ToolError("invalid_arguments", "Pass at least one field.", hint="topic_stats lists numeric fields.")
-    s, e, s_ns, e_ns = _window(bf, start, end)
+        raise ToolError("invalid_arguments", "Pass at least one field.", hint="topic_stats lists the fields.")
+    fields = list(dict.fromkeys(fields))
+    s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     max_points = max(1, min(int(max_points), MAX_POINTS_CAP))
-    avail_budget = budget.max_bytes() - 2048
-    row_cap = max(1, min(max_points, avail_budget // (11 + 10 * len(fields))))
 
     if start is None and end is None:
         n = info.message_count
     else:
-        n = sum(1 for _ in bf._parser.iter_sizes(topics=[topic], start_time_ns=s_ns, end_time_ns=e_ns + 1))
+        n = sum(1 for _ in bf._parser.iter_sizes(topics=[topic], start_time_ns=s_ns, end_time_ns=stop_ns))
+    out: dict[str, Any] = {
+        "bag": str(bf.path), "topic": topic, "window": {"start_sec": s, "end_sec": e},
+        "t0_ns": t0, "time_note": "t_ns = t0_ns + round(t_sec * 1e9), exact",
+        "messages_in_window": n}
 
-    view = _view(bf, topic, s_ns, e_ns + 1)
-    chunks = view.iter_chunks(CHUNK_SIZE)
-    first = None
-    for first in chunks:
-        if first.height:
-            break
-    header = {"bag": str(bf.path), "topic": topic, "window": {"start_sec": s, "end_sec": e},
-              "t0_ns": t0, "time_note": "t_ns = t0_ns + t_sec * 1e9 (microsecond precision)",
-              "messages_in_window": n}
-    if first is None or first.height == 0:
-        return {**header, "kind": "samples", "columns": {"t_sec": [], **{f: [] for f in fields}}}
-    missing = [f for f in fields if f not in first.columns]
-    if missing:
-        raise ToolError("not_found", f"No field(s) {missing} on {topic}.",
-                        hint="Numeric fields include: " + ", ".join(_numeric_columns(first)[:30]))
-    numeric = set(_numeric_columns(first))
-    cols = [f for f in fields if f in numeric]
-    skipped = [f for f in fields if f not in numeric]
-    if not cols:
-        raise ToolError("invalid_arguments", f"None of {fields} are numeric.",
-                        hint="Series carry numbers only; bag text is data. topic_stats lists numeric fields.")
+    keep = n <= max_points
+    held: list = []
+    last = None
+    summary: _Summary | None = None
+    kinds: dict[str, str] = {}
+    single: set[str] = set()
+    nan, inf = dict.fromkeys(fields, 0), dict.fromkeys(fields, 0)
 
-    def all_chunks():
-        yield first
-        yield from chunks
+    def summarize() -> _Summary:
+        return _Summary([f for f in fields if kinds[f] == "number"], [f for f in fields if kinds[f] != "number"],
+                        s_ns, min(stop_ns, bf.metadata.end_time_ns), max(1, max_points // 2))
 
-    if n <= row_cap:
-        out: dict[str, list] = {"t_sec": [], **{c: [] for c in cols}}
-        for chunk in all_chunks():
+    with _count_failures() as failures:
+        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
             ctx.tick(message="read_series")
             if chunk.height == 0:
                 continue
-            out["t_sec"].extend(round((t - t0) / 1e9, 6) for t in chunk["timestamp_ns"].to_list())
-            for c in cols:
-                vals = chunk[c].cast(float, strict=False).to_list() if c in chunk.columns else [None] * chunk.height
-                out[c].extend(budget.round_sig(v) if v is not None else None for v in vals)
-        result = {**header, "kind": "samples", "columns": out}
+            last = chunk
+            if not kinds:
+                missing = [f for f in fields if f not in chunk.columns or _kind(chunk.schema[f]) == "other"]
+                if missing:
+                    raise _no_field(bf, info, missing, chunk)
+                kinds = {f: _kind(chunk.schema[f]) for f in fields}
+                single = {c for c, t in _declared_types(info, fields).items() if t == "float32"}
+            for f in fields:
+                if f in chunk.columns and chunk.schema[f].is_float():
+                    nan[f] += int(chunk[f].is_nan().sum() or 0)
+                    inf[f] += int(chunk[f].is_infinite().sum() or 0)
+            if keep:
+                held.append(chunk.select([c for c in dict.fromkeys(["timestamp_ns", *fields]) if c in chunk.columns]))
+            else:
+                summary = summary or summarize()
+                summary.add(chunk)
+    _note_failures(out, failures)
+    if not kinds:
+        return {**out, "kind": "samples", "columns": {"t_sec": [], **{f: [] for f in fields}}}
+    if odd := {f: {k: v for k, v in (("nan", nan[f]), ("inf", inf[f])) if v} for f in fields if nan[f] or inf[f]}:
+        out["not_finite"] = odd
+
+    def values(f: str, chunks) -> list:
+        return [budget.clip(v) if isinstance(v, str) else budget.exact(v, f in single)
+                for c in chunks for v in (c[f].to_list() if f in c.columns else [None] * c.height)]
+
+    def times(chunks) -> list[float]:
+        return [_sec(t - t0) for c in chunks for t in c["timestamp_ns"].to_list()]
+
+    size, room = budget._size, budget.max_bytes() - 600  # the hint below
+    if keep:
+        full = {**out, "kind": "samples", "columns": {"t_sec": times(held), **{f: values(f, held) for f in fields}}}
+        if size(full) <= room:
+            return full
+        per_row = (size(full) - size(out)) / n
+        summary = summarize()
+        for chunk in held:
+            summary.add(chunk)
     else:
-        buckets = max(1, min(max_points // 2, avail_budget // (33 + 20 * len(cols))))
-        env = _envelope(all_chunks(), cols, s_ns, e_ns + 1, buckets, ctx, t0)
-        result = {**header, "kind": "minmax_envelope",
-                  "bucket_sec": round((e - s) / buckets, 6), "buckets": len(env["count"]),
-                  "columns": env,
-                  "hint": f"{n} messages in the window, more than {row_cap}: narrow start/end for raw samples."}
-    if skipped:
-        result["skipped_fields"] = skipped
-    return result
+        some = [last.head(200)]  # enough to say how many rows would fit
+        rows = {"t_sec": times(some), **{f: values(f, some) for f in fields}}
+        per_row = size(rows) / some[0].height
+    fits = max(1, int((room - size(out)) / per_row))
+
+    numbers = summary.numbers
+    out["kind"] = "minmax_envelope" if numbers else "changes"
+    if keep:
+        out["truncated"] = True  # max_points allowed every sample; the output budget didn't
+    if summary.values:
+        rows = [{"t_sec": _sec(t - t0), "field": f, "value": budget.clip(v) if isinstance(v, str) else v}
+                for t, f, v in summary.changes]
+        budget.put_list(
+            out, "changes", rows, 100 if numbers else CHANGE_CAP,
+            lambda k: f"Pass start={rows[max(k - 1, 0)]['t_sec']} for the changes after the last one listed.",
+            reserve=budget.max_bytes() // 2 if numbers else 600)
+        out["changes_total"] = summary.changes_total
+    if numbers:
+        join = 1
+        while True:
+            columns = summary.columns(single, t0, join)
+            spare = room - size({**out, "bucket_sec": 0.123456789, "buckets": len(columns["count"])})
+            if (used := size(columns)) <= spare:
+                break
+            if len(columns["count"]) == 1:
+                raise ToolError("invalid_arguments", f"{len(numbers)} fields don't fit in one result.",
+                                hint="Pass fewer fields=[...] per call.")
+            join = max(join + 1, math.ceil(join * used / max(spare, 1) * 0.98))
+        out.update(bucket_sec=_sec(summary.width * join), buckets=len(columns["count"]), columns=columns)
+    what = "Each bucket has the exact min and max." if numbers else "Only changes are listed."
+    if n <= min(fits, MAX_POINTS_CAP):
+        out["hint"] = f"{what} Pass max_points={n} for every sample."
+    else:
+        most = min(fits, MAX_POINTS_CAP)
+        out["hint"] = (f"{what} For every sample, pass a start=/end= that holds up to about {most} of the "
+                       f"{n} messages" + (f", with max_points={most}" if most > max_points else "")
+                       + (", or fewer fields." if len(fields) > 1 else "."))
+    return out
 
 
 # Row-wise building blocks for find_events. Anything that looks across rows
@@ -1525,17 +2029,146 @@ _ROW_WISE_METHODS = {
 }
 
 
-def _compile_row_wise(where: str):
+_COMPARE_METHODS = {"eq", "ne", "lt", "le", "gt", "ge", "is_between", "is_in"}
+_WORDS = {"true": True, "false": False, "null": None, "none": None}
+_WHERE_HINT = 'Examples: twist.linear.x > 2.0 and data == true, or pl.col("position.0").abs() > 1.5.'
+
+
+def _plain_fields(where: str):
+    """``where`` parsed, with plain field names as Polars columns.
+
+    ``data == true``, ``twist.linear.x > 2 and not estop`` and
+    ``position[0] < 1`` become ``pl.col("data") == True`` and so on, with
+    ``&``, ``|`` and ``~`` for ``and``, ``or`` and ``not`` (which Polars
+    expressions can't take) and chained comparisons split in two.
+    """
+    import ast
+
+    def field_of(node) -> str | None:
+        """The dotted name of a chain such as ``a.b[0].c`` that doesn't start at ``pl``."""
+        if isinstance(node, ast.Name):
+            return None if node.id == "pl" or node.id.lower() in _WORDS else node.id
+        if isinstance(node, ast.Attribute):
+            base = field_of(node.value)
+            return base and f"{base}.{node.attr}"
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and type(node.slice.value) is int:
+            base = field_of(node.value)
+            return base and f"{base}.{node.slice.value}"
+        return None
+
+    class Rewrite(ast.NodeTransformer):
+        def visit(self, node):
+            name = field_of(node)
+            if name is not None:
+                return ast.parse(f"pl.col({name!r})", mode="eval").body
+            return super().visit(node)
+
+        def visit_Name(self, node):
+            return ast.Constant(_WORDS[node.id.lower()]) if node.id.lower() in _WORDS else node
+
+        def visit_Call(self, node):
+            # In `speed.abs()` the field is speed: abs is the method.
+            if isinstance(node.func, ast.Attribute):
+                node.func.value = self.visit(node.func.value)
+            else:
+                node.func = self.visit(node.func)
+            node.args = [self.visit(x) for x in node.args]
+            node.keywords = [ast.keyword(k.arg, self.visit(k.value)) for k in node.keywords]
+            return node
+
+        def visit_BoolOp(self, node):
+            parts = [self.visit(v) for v in node.values]
+            op = ast.BitAnd() if isinstance(node.op, ast.And) else ast.BitOr()
+            out = parts[0]
+            for part in parts[1:]:
+                out = ast.BinOp(out, op, part)
+            return out
+
+        def visit_UnaryOp(self, node):
+            node.operand = self.visit(node.operand)
+            return ast.UnaryOp(ast.Invert(), node.operand) if isinstance(node.op, ast.Not) else node
+
+        def visit_Compare(self, node):
+            sides = [self.visit(x) for x in (node.left, *node.comparators)]
+            pairs = []
+            for op, left, right in zip(node.ops, sides, sides[1:]):
+                null = isinstance(right, ast.Constant) and right.value is None
+                if null and isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                    method = "is_null" if isinstance(op, (ast.Eq, ast.Is)) else "is_not_null"
+                    pairs.append(ast.Call(ast.Attribute(left, method, ast.Load()), [], []))
+                elif isinstance(op, (ast.In, ast.NotIn)):
+                    among = ast.Call(ast.Attribute(left, "is_in", ast.Load()), [right], [])
+                    pairs.append(among if isinstance(op, ast.In) else ast.UnaryOp(ast.Invert(), among))
+                else:
+                    op = {ast.Is: ast.Eq, ast.IsNot: ast.NotEq}.get(type(op), type(op))()
+                    pairs.append(ast.Compare(left, [op], [right]))
+            out = pairs[0]
+            for pair in pairs[1:]:
+                out = ast.BinOp(out, ast.BitAnd(), pair)
+            return out
+
+    try:
+        tree = ast.parse(where.strip(), mode="eval")
+    except SyntaxError as e:
+        raise ToolError("bad_expression", f"`where` isn't a valid expression: {e.msg}.", hint=_WHERE_HINT) from e
+    return ast.fix_missing_locations(Rewrite().visit(tree))
+
+
+class _NoNaN:
+    """Makes NaN count as no value in comparisons, and counts the messages that had one.
+
+    Polars orders NaN above every number, so ``x > 0.9`` would hold for it.
+    :meth:`wrap` goes around each side of a comparison and turns NaN to
+    null, which matches nothing, whichever arithmetic it came from.
+    ``pl.col("x").is_nan()`` is not a comparison and still finds NaN.
+    """
+
+    def __init__(self) -> None:
+        self.found: list = []  # one mask per compared value of the current chunk
+
+    def wrap(self, side):
+        import polars as pl
+
+        if not isinstance(side, pl.Expr):
+            return side
+
+        def clean(values):
+            if not values.dtype.is_float():
+                return values
+            nan = values.is_nan().fill_null(False)
+            if nan.any():
+                self.found.append(nan)
+                return values.fill_nan(None)
+            return values
+
+        return side.map_batches(clean)
+
+    def rows(self, height: int) -> int:
+        """How many of the chunk's messages had a NaN in a comparison; resets for the next chunk."""
+        masks, self.found = [m for m in self.found if len(m) == height], []
+        if not masks:
+            return 0
+        some = masks[0]
+        for m in masks[1:]:
+            some = some | m
+        return int(some.sum())
+
+
+def _compile_row_wise(where: str, nan: _NoNaN):
+    """The checked expression for ``where``, and the fields it names."""
     import ast
 
     import polars as pl
 
     from resurrector.core.transforms import validate_polars_expression
 
+    if not where.strip():
+        raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
     try:
-        tree = validate_polars_expression(where)
+        tree = validate_polars_expression(ast.unparse(_plain_fields(where)))
     except ValueError as e:
-        raise ToolError("bad_expression", str(e), hint='Example: pl.col("speed") > 2.0') from e
+        raise ToolError("bad_expression", str(e), hint=_WHERE_HINT) from e
+    names: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id == "pl":
@@ -1549,24 +2182,57 @@ def _compile_row_wise(where: str):
                     f"expression runs one chunk at a time, so its answer would be wrong at chunk edges.",
                     hint="Use row-wise comparisons and math, or export the topic and compute it there.",
                 )
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "col"
+                and isinstance(node.func.value, ast.Name)):
+            names += [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                      and not a.value.startswith("^") and a.value != "*"]
+
+    def wrapped(node):
+        return ast.Call(ast.Name("_no_nan", ast.Load()), [node], [])
+
+    class Wrap(ast.NodeTransformer):
+        def visit_Compare(self, node):
+            self.generic_visit(node)
+            return ast.Compare(wrapped(node.left), node.ops, [wrapped(c) for c in node.comparators])
+
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _COMPARE_METHODS:
+                node.func.value = wrapped(node.func.value)
+                node.args = [wrapped(a) for a in node.args]
+            return node
+
+    tree = ast.fix_missing_locations(Wrap().visit(tree))
     try:
-        return eval(compile(tree, "<where>", "eval"), {"__builtins__": {}, "pl": pl}, {})  # noqa: S307 - sandboxed AST
+        expr = eval(compile(tree, "<where>", "eval"),  # noqa: S307 - sandboxed AST
+                    {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap}, {})
     except Exception as e:  # noqa: BLE001
-        raise ToolError("bad_expression", f"{type(e).__name__}: {e}") from e
+        raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e
+    if not isinstance(expr, pl.Expr):
+        raise ToolError("bad_expression", "`where` names no field, so it is the same for every message.",
+                        hint=_WHERE_HINT)
+    return expr, list(dict.fromkeys(names))
 
 
-@_tool(read_only=True, long_running=True)
+@_tool(read_only=True, long_running=True, trim_hint=lambda key, kept, result: (
+    _later_events(result["events"][-1]["end_sec"]) if key == "events" and result["events"] else None))
 def find_events(bag: str, topic: str, where: str, start: float | None = None, end: float | None = None,
                 min_duration_ms: float = 0.0, limit: int = 50) -> dict[str, Any]:
     """Find the time intervals where a condition on one topic holds.
 
-    ``where`` is a row-wise Polars expression over the topic's fields, e.g.
+    ``where`` compares fields: ``twist.linear.x > 2.0``, ``data == true``,
+    ``data == "ESTOP"``, ``position[0] > 1 and not enabled``. The same as a
+    row-wise Polars expression works too, and has functions:
     ``pl.col("twist.linear.x") > 2.0`` or
     ``(pl.col("orientation.z").abs() > 0.5) & pl.col("status").is_not_null()``.
     Methods that look across rows (rolling, shift, diff, cum_*, mean, over)
-    are rejected. Consecutive matching messages form one interval, also across
+    are rejected. NaN never matches a comparison; ``nan_messages_skipped``
+    counts the messages that had one, and ``pl.col("x").is_nan()`` finds
+    them. Consecutive matching messages form one interval, also across
     chunk boundaries; intervals shorter than ``min_duration_ms`` are dropped.
     Returns start/end seconds from the bag's first message and message counts.
+    A message at ``start`` is in the window, one at ``end`` isn't (unless the
+    bag ends there).
     """
     import numpy as np
     import polars as pl
@@ -1575,8 +2241,9 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
     _check_decodable(bf, [topic])
-    expr = _compile_row_wise(where)
-    s, e, s_ns, e_ns = _window(bf, start, end)
+    nan = _NoNaN()
+    expr, names = _compile_row_wise(where, nan)
+    s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
@@ -1595,54 +2262,79 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
             total += 1
             if len(events) < limit:
                 events.append({
-                    "start_sec": round((open_start - t0) / 1e9, 6), "end_sec": round((open_last - t0) / 1e9, 6),
-                    "duration_sec": round((open_last - open_start) / 1e9, 6), "messages": open_count,
+                    "start_sec": _sec(open_start - t0), "end_sec": _sec(open_last - t0),
+                    "duration_sec": _sec(open_last - open_start), "messages": open_count,
                     "start_ns": open_start, "end_ns": open_last,
                 })
         open_start = open_last = None
         open_count = 0
 
-    seen = 0
-    for chunk in _view(bf, topic, s_ns, e_ns + 1).iter_chunks(CHUNK_SIZE):
-        ctx.tick(seen, info.message_count, "find_events")
-        if chunk.height == 0:
-            continue
-        seen += chunk.height
-        try:
-            mask_s = chunk.select(expr.alias("_m")).to_series()
-        except Exception as ex:  # noqa: BLE001
-            raise ToolError("bad_expression", f"{type(ex).__name__}: {ex}",
-                            hint="Check field names with topic_stats.") from ex
-        if mask_s.dtype != pl.Boolean:
-            raise ToolError("bad_expression", f"`where` must be true/false per row, got {mask_s.dtype}.",
-                            hint='Compare against a value, e.g. pl.col("x") > 1.0')
-        m = mask_s.fill_null(False).to_numpy().astype(np.int8)
-        ts = chunk["timestamp_ns"].to_numpy()
-        edges = np.diff(np.concatenate([[0], m, [0]]))
-        starts = np.nonzero(edges == 1)[0]
-        ends = np.nonzero(edges == -1)[0] - 1
-        if open_start is not None and (len(starts) == 0 or starts[0] != 0):
-            close()  # the open interval ended at the previous chunk's last row
-        for a, b in zip(starts, ends):
-            if a == 0 and open_start is not None:
-                open_last = int(ts[b])
-                open_count += int(b - a + 1)
-            else:
-                close()
-                open_start, open_last, open_count = int(ts[a]), int(ts[b]), int(b - a + 1)
-            if b != len(m) - 1:
-                close()
+    seen = skipped = 0
+    with _count_failures() as failures:
+        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+            ctx.tick(seen, info.message_count, "find_events")
+            if chunk.height == 0:
+                continue
+            if missing := [n for n in names if n not in chunk.columns]:
+                if not seen:
+                    raise _no_field(bf, info, missing, chunk)
+                # A field with no value in this whole chunk has no column in it.
+                chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
+            seen += chunk.height
+            try:
+                mask_s = chunk.select(expr.alias("_m")).to_series()
+            except Exception as ex:  # noqa: BLE001
+                types = ", ".join(f"{n} is {_kind(chunk.schema[n])}" for n in names[:10])
+                raise ToolError("bad_expression", f"{type(ex).__name__}: {str(ex).split(chr(10))[0]}",
+                                hint=f"{types}. Text needs quotes; bools compare to true or false."
+                                if types else _WHERE_HINT) from ex
+            skipped += nan.rows(chunk.height)
+            if mask_s.dtype == pl.Null:
+                mask_s = mask_s.cast(pl.Boolean)
+            if mask_s.dtype != pl.Boolean:
+                raise ToolError("bad_expression", f"`where` must be true/false per row, got {mask_s.dtype}.",
+                                hint="Compare against a value, e.g. x > 1.0.")
+            m = mask_s.fill_null(False).to_numpy().astype(np.int8)
+            ts = chunk["timestamp_ns"].to_numpy()
+            edges = np.diff(np.concatenate([[0], m, [0]]))
+            starts = np.nonzero(edges == 1)[0]
+            ends = np.nonzero(edges == -1)[0] - 1
+            if open_start is not None and (len(starts) == 0 or starts[0] != 0):
+                close()  # the open interval ended at the previous chunk's last row
+            for a, b in zip(starts, ends):
+                if a == 0 and open_start is not None:
+                    open_last = int(ts[b])
+                    open_count += int(b - a + 1)
+                else:
+                    close()
+                    open_start, open_last, open_count = int(ts[a]), int(ts[b]), int(b - a + 1)
+                if b != len(m) - 1:
+                    close()
     close()
-    out = {"bag": str(bf.path), "topic": topic, "where": where, "window": {"start_sec": s, "end_sec": e},
-           "events": events, "total": total}
-    if total > len(events):
-        out["events_truncated"] = True
-        out["hint"] = "Raise limit (max 200), narrow start/end, or raise min_duration_ms."
+    out: dict[str, Any] = {"bag": str(bf.path), "topic": topic, "where": where,
+                           "window": {"start_sec": s, "end_sec": e}}
+    if skipped:
+        out["nan_messages_skipped"] = skipped
+        out["nan_note"] = "NaN matches no comparison. pl.col(\"x\").is_nan() finds those messages."
+    _note_failures(out, failures)
+    budget.put_list(out, "events", events, None, lambda n: (
+        _later_events(events[n - 1]["end_sec"]) if n else "Pass a shorter start=/end=."), reserve=600)
+    if total > len(out["events"]):
+        out.update(events_total=total, events_truncated=True)
+        if len(out["events"]) == limit < 200:
+            out["events_hint"] = (f"Pass limit={min(total, 200)}, or a longer min_duration_ms=. "
+                                  + _later_events(events[-1]["end_sec"]))
+        elif "events_hint" not in out:
+            out["events_hint"] = _later_events(events[-1]["end_sec"])
     return out
 
 
-@_tool(read_only=True, long_running=True)
-def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
+def _later_events(end_sec: float) -> str:
+    return f"Pass start={_sec(round(end_sec * 1e9) + 1)} for the intervals after the last one listed."
+
+
+@_tool(read_only=True, long_running=True, trim_hint="Pass topics=[...] for the ones you need, or a shorter start=/end=.")
+def explain_window(bag: str, start: float, end: float, topics: list[str] | None = None) -> dict[str, Any]:
     """Explain a time window: which topics were active, which went silent, and overlapping health issues.
 
     Use it around an event ("why did the robot stop at 222 s?"): pass a
@@ -1650,16 +2342,25 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
     without decoding, and lists health issues whose time range overlaps it.
     Uses the cached health report (one full pass per bag, then instant).
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
-    has its full count in ``*_total`` and says how to get the rest.
+    has its full count in ``*_total`` and says how to get the rest. Pass
+    ``topics`` to look at only those (bag_summary names them all). A message
+    at ``start`` is in the window, one at ``end`` isn't (unless the bag ends
+    there).
     """
     from resurrector.core.copilot import window_activity
 
     bf = _open_bag(bag)
+    for t in topics or []:
+        _topic_info(bf, t)
     s, e, _, _ = _window(bf, start, end)
     if e <= s:  # clamped to the bag's end: a 0 s window has no rates
         raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
                         hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)
+    overall = {t.name: t.frequency_hz for t in bf.metadata.topics}
+    for t in active:
+        t["rate_in_window_hz"] = budget.round_sig(t["count_in_window"] / win_dur)
+        t["overall_rate_hz"] = budget.round_sig(overall[t["topic"]]) if overall[t["topic"]] else None
     active_names = {t["topic"] for t in active}
     silent = [t.name for t in bf.metadata.topics if t.message_count > 0 and t.name not in active_names]
     h = _health(bf)
@@ -1671,31 +2372,28 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
             continue
         a = a if a is not None else s
         b = b if b is not None else e
-        if not (b < s or a > e):
+        if b >= s and (a < e or e >= bf.metadata.duration_sec):  # end isn't in the window, except the bag's
             overlapping.append(i)
-    # No counts in these hints: budget.finalize can cut a list further.
-    # Narrowing the window can't shorten the topic lists when every topic runs throughout.
-    one_topic = "bag_summary names the topics; topic_stats with this start and end covers any one that decodes."
-    topics_kept, tmeta = budget.cap_list(active, 30, hint=f"Busiest first. {one_topic}")
-    silent_kept, smeta = budget.cap_list(silent, 50, hint=f"In bag order. {one_topic}")
-    # health_check can't stand in here: its own cap may stop before this window.
-    issues_kept, imeta = budget.cap_list(
-        overlapping, 30, hint="Most severe first, then earliest. Narrow start/end to see the rest.")
-    out = {
-        "bag": str(bf.path), "window": {"start_sec": round(s, 6), "end_sec": round(e, 6),
-                                         "duration_sec": round(win_dur, 6)},
+    if topics:
+        wanted = set(topics)
+        active = [t for t in active if t["topic"] in wanted]
+        silent = [t for t in silent if t in wanted]
+        # An issue with no topic is about the whole recording.
+        overlapping = [i for i in overlapping if i["topic"] is None or i["topic"] in wanted]
+        total = sum(t["count_in_window"] for t in active)
+    out: dict[str, Any] = {
+        "bag": str(bf.path), "window": {"start_sec": _sec(round(s * 1e9)), "end_sec": _sec(round(e * 1e9)),
+                                        "duration_sec": _sec(round(win_dur * 1e9))},
         "messages_in_window": total,
-        "active_topics": topics_kept, "active_topics_total": tmeta["total"],
-        "silent_topics": silent_kept, "silent_topics_total": smeta["total"],
-        "health_issues": issues_kept, "health_issues_total": imeta["total"],
-        "health_score": h["score"],
     }
-    if tmeta.get("truncated"):
-        out["active_topics_truncated"], out["active_topics_hint"] = True, tmeta["hint"]
-    if smeta.get("truncated"):
-        out["silent_topics_truncated"], out["silent_topics_hint"] = True, smeta["hint"]
-    if imeta.get("truncated"):
-        out["health_issues_truncated"], out["health_issues_hint"] = True, imeta["hint"]
+    # A shorter window can't shorten the topic lists when every topic runs throughout.
+    rest = "Pass topics=[...] for others; bag_summary names them all."
+    budget.put_list(out, "active_topics", active, 30, f"Busiest first. {rest}")
+    budget.put_list(out, "silent_topics", silent, 50, f"In bag order. {rest}")
+    # health_check can't stand in here: its own cap may stop before this window.
+    budget.put_list(out, "health_issues", overlapping, 30,
+                    "Most severe first, then earliest. Pass a shorter start=/end=, or topics=[...], for the rest.")
+    out["health_score"] = h["score"]
     return out
 
 
@@ -1721,13 +2419,13 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     if info.message_type not in _IMAGE_TYPES:
         raise ToolError("invalid_arguments", f"{topic} is {info.message_type}, not an image topic.",
                         hint="bag_summary shows each topic's type; image topics are sensor_msgs/Image or CompressedImage.")
-    s, _, t_ns, _ = _window(bf, time_sec, time_sec)
+    s, _, t_ns, _ = _window(bf, time_sec, None)
     w_ns = int(max(0.0, float(window_sec)) * 1e9)
     arr, frame_ns = read_nearest_frame(bf.path, topic, t_ns, w_ns)
     if arr is None and frame_ns is not None:
         raise ToolError("tool_failed", f"The frame on {topic} nearest {time_sec} s is damaged and doesn't decode.",
                         hint="Ask for a slightly different time_sec to get the frame next to it.",
-                        frame_time_sec=_rel(frame_ns / 1e9, bf.metadata.start_time_ns))
+                        frame_time_sec=_sec(frame_ns - bf.metadata.start_time_ns))
     if arr is None:
         raise ToolError("not_found", f"No frame on {topic} within {window_sec} s of {time_sec} s.",
                         hint="Pass a larger window_sec, or check the topic's gaps with topic_stats.",
@@ -1764,8 +2462,8 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     ctx.frame_jpeg = buf.getvalue()
     return {
         "bag": str(bf.path), "topic": topic, "requested_sec": float(time_sec),
-        "frame_sec": round((frame_ns - t0) / 1e9, 6), "frame_ns": int(frame_ns),
-        "offset_ms": round((frame_ns - t_ns) / 1e6, 3),
+        "frame_sec": _sec(frame_ns - t0), "frame_ns": int(frame_ns),
+        "offset_ms": round((frame_ns - t_ns) / 1e6, 6),
         "path": str(path), "width": img.width, "height": img.height,
     }
 
@@ -1778,17 +2476,21 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 
     ``method``: ``nearest`` (default), ``interpolate`` or ``sample_and_hold``.
     ``anchor`` is the topic whose timestamps define the rows (default: the
-    highest-rate topic). ``tolerance_ms`` is the largest time difference
-    that still counts as a match: 50 for ``nearest`` when you leave it out,
+    one with the most messages in the window); the result names the one
+    used. A message at ``start`` is in the window, one at ``end`` isn't
+    (unless the bag ends there). ``tolerance_ms`` is the largest time
+    difference that still counts as a match: 50 for ``nearest`` when you leave it out,
     no limit for the other two; set it and held samples older than it, and
     interpolation across longer gaps, come out as NaN. Writes the table in
     chunks.
     Returns the Parquet path, row count, ``match_rate`` (the share of rows
-    where each topic has a value; NaN isn't one), and a five-row preview.
+    where each topic has a value; NaN isn't one), and a preview: the first
+    five rows, up to 12 columns.
     Columns are ``<topic>__<field>``, with ``/`` in the topic as ``_``;
     ``column_prefixes`` says which is which when two topics would share one.
-    ``left_out_columns`` lists fields that started too late in a large
-    topic for the table to hold.
+    ``fields_left_out`` names data that is never a column (long lists,
+    names, nested messages); ``left_out_columns`` lists fields that started
+    too late in a large topic for the table to hold.
     """
     import polars as pl
     import pyarrow.parquet as pq
@@ -1797,37 +2499,43 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 
     ctx = _ctx()
     bf = _open_bag(bag)
+    topics = list(dict.fromkeys(topics))
     if len(topics) < 2:
-        raise ToolError("invalid_arguments", "Pass at least two topics to sync.")
+        raise ToolError("invalid_arguments", "Pass at least two different topics to sync.",
+                        hint="bag_summary lists the topics; read_series reads one topic alone.")
     if method not in ("nearest", "interpolate", "sample_and_hold"):
         raise ToolError("invalid_arguments", f"Unknown method {method!r}.",
                         hint="Use nearest, interpolate or sample_and_hold.")
     try:
         tolerance_ms = sync_module.effective_tolerance_ms(method, tolerance_ms)
     except ValueError as err:
-        raise ToolError("invalid_arguments", f"{err}.") from None
+        raise ToolError("invalid_arguments", f"{err}.",
+                        hint="Pass tolerance_ms= in milliseconds, or leave it out for the method's own.") from None
     for t in topics:
         _topic_info(bf, t)
     if anchor is not None and anchor not in topics:
-        raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.")
+        raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.",
+                        hint="Add it to topics=[...], or leave anchor out for the fastest topic.")
     _check_decodable(bf, topics)
-    s, e, s_ns, e_ns = _window(bf, start, end)
+    s, e, s_ns, stop_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=topics, windowed=True)
     windowed = start is not None or end is not None
-    views = {t: (_view(bf, t, s_ns, e_ns + 1) if windowed else bf[t]) for t in topics}
+    views = {t: (_view(bf, t, s_ns, stop_ns) if windowed else bf[t]) for t in topics}
     names = safe_names(topics, quiet=True)
     # A topic with no messages in the window has no values in the table; say which.
     if windowed:
         empty = [t for t in topics if next(iter(bf._parser.iter_sizes(
-            topics=[t], start_time_ns=s_ns, end_time_ns=e_ns + 1)), None) is None]
+            topics=[t], start_time_ns=s_ns, end_time_ns=stop_ns)), None) is None]
     else:
         empty = [t for t in topics if _topic_info(bf, t).message_count == 0]
     if anchor in empty:
         raise ToolError("invalid_arguments", f"The anchor {anchor} has no messages in the window, so there are "
                                              f"no rows to align to.",
-                        hint="Pass another anchor, or none (the fastest topic), or a window where it publishes.",
+                        hint="Pass another anchor=, or none, or a window where it publishes.",
                         no_messages=empty)
+    if anchor is None:  # the sync's own rule, applied here so the result can name the topic
+        anchor = max(views, key=lambda t: views[t].message_count)
 
     partial = _partial_dir()
     out_file = partial / "synced.parquet"
@@ -1839,11 +2547,13 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     has_value: dict[str, pl.Expr] | None = None
     left_out: dict[str, dict[str, Any]] = {}
     preview: list[dict[str, Any]] = []
+    columns_total = 0
+    chunks = sync_module.iter_synchronize(views, method=method, tolerance_ms=tolerance_ms, anchor=anchor,
+                                          chunk_size=sync_module.SYNC_CHUNK_SIZE, late_columns="add")
+    failures: dict[str, list] = {}
     try:
         try:
-            for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=tolerance_ms,
-                                                      anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE,
-                                                      late_columns="add"):
+            for chunk in _counting(chunks, failures):
                 ctx.tick(rows, None, "sync_topics")
                 if writer is not None and len(chunk.columns) > len(writer.schema.names):
                     # Parquet can't gain a column: keep the file's, name the rest.
@@ -1852,8 +2562,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                             continue
                         first = chunk[c].is_not_null().arg_max()
                         if first is not None and chunk[c][first] is not None:
-                            left_out[c] = {"column": c, "starts_sec": round(
-                                (chunk["timestamp_ns"][first] - bf.metadata.start_time_ns) / 1e9, 3)}
+                            left_out[c] = {"column": c, "starts_sec": _sec(
+                                chunk["timestamp_ns"][first] - bf.metadata.start_time_ns)}
                     chunk = chunk.select(writer.schema.names)
                 if has_value is None:
                     columns: dict[str, list[str]] = {t: [] for t in topics}
@@ -1873,9 +2583,11 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                 for pfx, n in counts.items():
                     matched[pfx] = matched.get(pfx, 0) + int(n)
                 if not preview:
+                    columns_total = len(chunk.columns)
                     show = chunk.columns[:12]
-                    preview = [{k: budget.round_sig(v) for k, v in row.items()}
-                               for row in chunk.select(show).head(5).to_dicts()]
+                    single = _single_columns(bf, show, names)
+                    preview = [{k: budget.clip(v) if isinstance(v, str) else budget.exact(v, k in single)
+                                for k, v in row.items()} for row in chunk.select(show).head(5).to_dicts()]
                 table = chunk.to_arrow()
                 if writer is None:
                     writer = pq.ParquetWriter(out_file, table.schema)
@@ -1896,9 +2608,17 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": tolerance_ms,
         "anchor": anchor, "window": {"start_sec": s, "end_sec": e},
         "path": str(final / "synced.parquet"), "rows": rows,
-        "match_rate": {p: round(n / rows, 4) for p, n in matched.items()},
-        "preview": preview,
+        "match_rate": {p: budget.round_sig(n / rows) for p, n in matched.items()},
+        "preview": preview, "columns_total": columns_total,
     }
+    if columns_total > 12:
+        out["preview_note"] = f"The preview has the first 12 of {columns_total} columns; the file has them all."
+    _note_failures(out, failures)
+    held = [{"topic": t, "field": k, "holds": v} for t in topics for k, v in _left_out(bf, t).items()
+            if not k.endswith("covariance")]
+    if held:
+        budget.put_list(out, "fields_left_out", held, 20, "topic_stats(topic=...) lists each topic's.")
+        out["fields_left_out_note"] = _LEFT_OUT_NOTE
     if any(name != safe_name(t) for t, name in names.items()):
         out["column_prefixes"] = {t: f"{name}__" for t, name in names.items()}
     if empty:
@@ -1910,15 +2630,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
             else f"the columns of {', '.join(kept_columns)} have no values (NaN or null) and the others have no columns."
         )
     if left_out:
-        out["left_out_columns"], meta = budget.cap_list(
-            sorted(left_out.values(), key=lambda c: c["starts_sec"]), LEFT_OUT_CAP,
-            hint=f"The {LEFT_OUT_CAP} that start first are listed. A sync from the last starts_sec has the "
-                 f"rest as columns, or lists them here.")
-        out["left_out_total"] = meta["total"]
-        if meta.get("truncated"):
-            out["left_out_truncated"] = True
-            out["left_out_hint"] = meta["hint"]
-        out["left_out_note"] = (
+        budget.put_list(out, "left_out_columns", sorted(left_out.values(), key=lambda c: c["starts_sec"]),
+                        LEFT_OUT_CAP, "The ones that start first. Pass start=<the last starts_sec here>: that sync "
+                                      "has the rest as columns, or lists them here.")
+        out["left_out_columns_note"] = (
             f"The table does not have these fields. Its columns are set from each topic's first "
             f"{sync_module.SCHEMA_ROWS:,} messages, and these start later. To get them, sync a window that "
             f"starts near starts_sec."
@@ -1926,7 +2641,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     return out
 
 
-@_tool(read_only=False, long_running=True)
+@_tool(read_only=False, long_running=True, trim_hint="The folder at path holds them all.")
 def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
            preset: str | None = None, skip_undecodable: bool = False) -> dict[str, Any]:
     """Export topics to ML-ready files: parquet, csv, hdf5, numpy, zarr, lerobot or rlds.
@@ -1945,7 +2660,7 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
     try:
         check_format(format)
     except ValueError as e:
-        raise ToolError("invalid_arguments", str(e)) from e
+        raise ToolError("invalid_arguments", str(e), hint="Pass one of those as format.") from e
     missing = dependency_error(format)
     if missing is not None:
         plain = ", ".join(f for f in EXPORT_FORMATS if dependency_error(f) is None)
@@ -1957,8 +2672,9 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
     _preflight(bf, "decode", topics=topics)
     partial = _partial_dir()
     try:
-        bf.export(topics=topics, format=format, output=str(partial), preset=preset,
-                  skip_undecodable=skip_undecodable)
+        with _count_failures() as failures:
+            bf.export(topics=topics, format=format, output=str(partial), preset=preset,
+                      skip_undecodable=skip_undecodable)
         ctx.tick(message="export written")  # a cancel here still leaves only the .partial folder
         final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")
     except BaseException as e:
@@ -1971,78 +2687,177 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
             size = p.stat().st_size
             total_bytes += size
             files.append({"file": str(p.relative_to(final)), "bytes": size})
-    kept, meta = budget.cap_list(files, EXPORT_FILE_CAP, hint="The folder holds the rest.")
-    return {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
-            "files_total": meta["total"], "bytes": total_bytes, **_payload_note(bf, topics, format, preset)}
+    out = {"bag": str(bf.path), "format": format, "path": str(final)}
+    budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
+    _note_failures(out, failures)
+    return {**out, "bytes": total_bytes, **_payload_note(bf, topics, format, preset)}
 
 
-@_tool(read_only=True)
-def compare_bags(a: str, b: str) -> dict[str, Any]:
+@_tool(read_only=True, trim_hint=_next_page)
+def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
     """Compare two bags: topics added or removed, and count, rate and duration changes.
 
     Use it for "what changed between the good run and the bad run". Reads
-    summaries only, so it is fast on any size.
+    summaries only, so it is fast on any size. Each list holds up to 100
+    entries; ``offset`` skips that many in every list to reach the rest.
     """
     from resurrector.core.bag_diff import diff_bags
 
     pa, pb = _resolve(a), _resolve(b)
     for p in (pa, pb):
         if not p.exists():
-            raise ToolError("not_found", f"No bag at {p}.")
-    d = diff_bags(pa, pb).to_dict()
-    for k, v in list(d.items()):
-        if isinstance(v, list) and len(v) > 100:
-            d[k], meta = budget.cap_list(v, 100, hint=(
-                f"For the full list, run `{command_line('diff', str(pa), str(pb), '--json', 'diff.json')}` "
-                f"in a terminal."))
-            d[f"{k}_total"] = meta["total"]
-    return {"a": str(pa), "b": str(pb), **d}
+            raise ToolError("not_found", f"No bag at {p}.", hint="find_bags lists the bags under a folder.")
+    offset = _page(offset)
+    diff = diff_bags(pa, pb)
+    out: dict[str, Any] = {"a": str(pa), "b": str(pb), **({"offset": offset} if offset else {})}
+    # A third of the budget each, so one long list leaves room for the others.
+    leave = {"topics_added": budget.max_bytes() * 2 // 3, "topics_removed": budget.max_bytes() // 3}
+    for k, v in diff.to_dict().items():
+        if isinstance(v, list):
+            budget.put_list(out, k, v[offset:], 100, lambda n: _next_page(k, n, out), reserve=leave.get(k, 1200))
+            out[f"{k}_total"] = len(v)
+        else:
+            out[k] = _sec(round(getattr(diff, k) * 1e9)) if k.startswith("duration_") else v
+    return out
 
 
-@_tool(read_only=True, long_running=True)
-def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
+@_tool(read_only=True, long_running=True, trim_hint=lambda key, kept, result: (
+    "Pass path=<this bag> for more." if key in ("issues", "contract_violations")
+    else None if key == "reasons" else _next_page(key, kept, result)))
+def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str, Any]:
     """Quality-check one bag or every bag under a folder; optionally check them against a contract.
 
-    Returns pass/fail and issues per bag (up to 50 bags). ``contract`` is a
-    contract file (``resurrector contract init`` writes one from a good bag);
-    with it each bag also gets its violations (missing topics, rates out of
-    range).
+    ``passed`` is the answer and ``reasons`` says why not: a bag that can't
+    be read or has no messages, a health issue of severity error, a topic
+    whose type differs between the bags, or a broken contract. Warnings
+    are listed and don't fail. ``contract`` is a contract file
+    (``resurrector contract init`` writes one from a good bag); every bag
+    is checked against it for missing topics and rates out of range.
+    Lists up to 50 bags, failing ones first; ``offset`` skips that many to
+    reach the rest. Health results are cached, so a repeat is quick.
     """
+    from types import SimpleNamespace
+
+    from resurrector.core.contract import check_contract, load_contract
+    from resurrector.core.exceptions import ContractError
+    from resurrector.core.qc import bag_files
     from resurrector.core.qc import run_qc as _run_qc
 
     ctx = _ctx()
     p = _resolve(path)
     if not p.exists():
-        raise ToolError("not_found", f"No such file or folder: {p}")
-    ctx.tick(message="run_qc")
-    report = _run_qc([p]).to_dict()
-    bags = report.get("bags") or report.get("results") or []
-    kept, meta = budget.cap_list(bags, QC_BAG_CAP, hint="Pass a narrower folder.")
-    out = {"path": str(p), **{k: v for k, v in report.items() if k not in ("bags", "results")},
-           "bags": kept, "bags_total": meta["total"]}
+        raise ToolError("not_found", f"No such file or folder: {p}", hint=_NO_PATH_HINT)
+    offset = _page(offset)
+    rules = None
     if contract:
-        from resurrector.core.contract import check_contract, load_contract
-        from resurrector.core.exceptions import ContractError
-
+        rules_file = _resolve(contract)
+        init = f"{command_line('contract', 'init')} <good bag> -o {quote_arg(str(rules_file))}"
+        if not rules_file.is_file():
+            raise ToolError("not_found", f"No contract at {rules_file}.",
+                            hint=f"`{init}` writes one from a bag that is known to be good.")
         try:
-            c = load_contract(_resolve(contract))
-        except (ContractError, RuntimeError) as e:  # RuntimeError: a .yaml contract without pyyaml
-            raise ToolError("invalid_arguments", str(e),
-                            hint="Fix the contract file; `resurrector contract init` writes a valid one.") from None
-        checks = []
-        for entry in kept:
-            bag_path = entry.get("path") or entry.get("bag_path")
-            if not bag_path:
-                continue
+            rules = load_contract(rules_file)
+        except ContractError as e:
+            raise ToolError("invalid_arguments", str(e), hint=f"Fix the file, or write a new one with `{init}`.") from None
+        except RuntimeError as e:  # a .yaml contract without pyyaml
+            command = invocation.package_install_command("pyyaml")
+            raise ToolError("missing_extra", str(e),
+                            hint=f"Run this in a terminal, then retry: {command}" if command else
+                            "Save the contract as .json, with the same keys.",
+                            **({"install_command": command} if command else {})) from None
+
+    files = bag_files([p])
+    sizes: dict[Path, int] = {}
+    unread = 0  # messages in bags whose health isn't cached: what this call has to read
+    for f in files:
+        ctx.tick(message="run_qc")
+        try:
+            sizes[f] = _summary(_AgentBagFrame(f))["message_count"]
+            unread += sizes[f] if _cached_health_score(f) is None else 0
+        except ToolError:
+            raise
+        except Exception:  # noqa: BLE001 - the check itself reports a bag it can't read
+            sizes[f] = 0
+    _refuse_slow(unread / SCAN_MSGS_PER_SEC, "scan", {"path": str(p)})
+
+    every, done = max(1, sum(sizes.values())), 0
+
+    def checked(bag: Path, i: int) -> None:
+        nonlocal done
+        done = sum(sizes[f] for f in files[:i])
+        ctx.tick(done, every, f"bag {i + 1} of {len(files)}")
+
+    def health(bf: BagFrame):
+        report = _health(bf, on_progress=lambda n: ctx.tick(done + n, every, bf.path.name))
+        return SimpleNamespace(score=report["score"], issues=[
+            SimpleNamespace(severity=i["severity"], check_name=i["check"], topic=i["topic"], message=i["message"])
+            for i in report["issues"]])
+
+    report = _run_qc(files, progress=checked, health=health)
+    ctx.tick(every, every, "run_qc")  # a cancel in the last bag: run_qc took it for a bag it can't read
+    many = len(files) > 1
+    rows = []
+    for result in report.bags:
+        row = result.to_dict()
+        issues = sorted(row.pop("issues"), key=lambda i: _SEVERITY_ORDER.get(i["severity"], 9))
+        errors = [i for i in issues if i["severity"] == "error"]
+        entry: dict[str, Any] = {"passed": not errors, **row, "errors": len(errors)}
+        budget.put_list(entry, "issues", [{k: v for k, v in i.items() if k != "bag"} for i in issues],
+                        5 if many else ISSUE_CAP,
+                        "Most severe first. Pass path=<this bag> for more, or health_check(topics=[...]).")
+        if rules is not None:
             ctx.tick(message="contract")
-            r = check_contract(bag_path, c).to_dict()
-            checks.append({"bag": bag_path, **r})
-        out["contract"] = str(_resolve(contract))
-        out["contract_results"] = checks
+            broken = check_contract(result.bag_path, rules).violations
+            entry["passed"] = entry["passed"] and not broken
+            budget.put_list(entry, "contract_violations", [
+                {"code": v.code, "topic": v.topic, "message": v.message} for v in broken], 10 if many else ISSUE_CAP,
+                "Pass path=<this bag> for more.")
+        rows.append(entry)
+    rows.sort(key=lambda r: r["passed"])  # stable: failing first, then as found
+
+    failed = [r for r in rows if not r["passed"]]
+    with_errors = [r for r in rows if r["errors"]]
+    broken = [r for r in rows if r.get("contract_violations")]
+    fleet = [i.to_dict() for i in report.fleet_issues]
+    drift = [i for i in fleet if i["severity"] == "error"]
+
+    def some(bags: list[dict]) -> str:
+        return ", ".join(Path(r["bag_path"]).name for r in bags[:5]) + (f" and {len(bags) - 5} more" if len(bags) > 5 else "")
+
+    reasons = []
+    if not files:
+        reasons.append(f"There is no .mcap bag under {p}, so nothing was checked.")
+    if with_errors:
+        first = next(i for i in with_errors[0]["issues"] if i["severity"] == "error")
+        reasons.append(f"{len(with_errors)} of {len(rows)} bags have errors: {some(with_errors)}. "
+                       f"The first: {budget.clip(first['message'])}")
+    if broken:
+        reasons.append(f"{len(broken)} of {len(rows)} bags break the contract: {some(broken)}. "
+                       f"The first: {budget.clip(broken[0]['contract_violations'][0]['message'])}")
+    if drift:
+        reasons.append(f"{len(drift)} difference{'s'[:len(drift) > 1]} between the bags count as errors. "
+                       f"The first: {drift[0]['topic']}: {budget.clip(drift[0]['message'])}")
+    out: dict[str, Any] = {
+        "path": str(p), "passed": not reasons, "reasons": reasons,
+        "summary": {"n_bags": report.n_bags, "failed": len(failed), "n_errors": report.n_errors,
+                    "n_warnings": report.n_warnings,
+                    **({"contract_failed": len(broken)} if rules is not None else {})},
+    }
+    if rules is not None:
+        out["contract"] = str(rules_file)
+    if offset:
+        out["offset"] = offset
+    fleet.sort(key=lambda i: _SEVERITY_ORDER.get(i["severity"], 9))
+    budget.put_list(out, "fleet_issues", fleet[offset:], 30, lambda n: "Differences between the bags, most severe "
+                    f"first. {_next_page('fleet_issues', n, out)}", reserve=budget.max_bytes() // 2)
+    out["fleet_issues_total"] = len(fleet)
+    budget.put_list(out, "bags", rows[offset:], QC_BAG_CAP,
+                    lambda n: f"Failing bags come first. {_next_page('bags', n, out)}", reserve=300)
+    out["bags_total"] = len(rows)
     return out
 
 
-@_tool(read_only=False)
+@_tool(read_only=False, trim_hint="Every type is loaded; pass path= with one package's folder to list only its types.")
 def load_definitions(path: str) -> dict[str, Any]:
     """Load .msg message definitions so topics that couldn't be decoded can be read.
 
@@ -2058,7 +2873,8 @@ def load_definitions(path: str) -> dict[str, Any]:
     ctx = _ctx()
     p = _resolve(path, validate_definitions_path)
     if not p.exists():
-        raise ToolError("not_found", f"No such file or folder: {p}")
+        raise ToolError("not_found", f"No such file or folder: {p}",
+                        hint="Look for <package>/msg/<Type>.msg in the workspace, or ask the user for the folder.")
     if p.suffix == ".py":
         raise ToolError(
             "invalid_arguments",
@@ -2066,12 +2882,13 @@ def load_definitions(path: str) -> dict[str, Any]:
             hint="Point at a folder of .msg files, or start the server with --decoders <file.py> yourself.",
         )
     if not (p.is_dir() or p.suffix == ".msg"):
-        raise ToolError("invalid_arguments", f"{p.name} is neither a folder nor a .msg file.")
+        raise ToolError("invalid_arguments", f"{p.name} is neither a folder nor a .msg file.",
+                        hint="Pass the folder that holds the package's msg/ folder, e.g. ~/ros2_ws/src.")
     try:
         types = load_decoders(p)
     except ValueError as e:
         raise ToolError("not_found", str(e), hint="Look for <package>/msg/<Type>.msg under your workspace.") from e
     _record_decoder_path(ctx, p)
-    kept, meta = budget.cap_list(types, LOADED_TYPE_CAP, hint="All of them are loaded; only the list is cut.")
-    return {"path": str(p), "loaded_types": kept, "loaded_total": meta["total"],
-            "next": "Retry the call that reported undecodable_topics."}
+    out: dict[str, Any] = {"path": str(p)}
+    budget.put_list(out, "loaded_types", types, LOADED_TYPE_CAP, REGISTRY["load_definitions"].trim_hint)
+    return {**out, "next": "Retry the call that reported undecodable_topics."}

@@ -9,8 +9,15 @@ lists first (topics 200, issues 50, events 50, series rows derived from
 the budget). :func:`finalize` is the last guard: it measures the result as
 it is sent (``json.dumps`` defaults, so non-ASCII text counts as its
 ``\\uXXXX`` escapes), halves the biggest list or topic mapping until it
-fits, then lists nested inside entries, and records every trim so the
-agent knows there is more and which argument gets it.
+fits, then lists nested inside entries.
+
+Every cut list ``x``, whoever cut it, has ``x_total`` (how many there are),
+``x_truncated: true`` and ``x_hint``, which names the argument of that tool
+(or the other tool) that gets the rest. :func:`put_list` writes the three.
+
+Numbers from the bag are never shortened to save bytes (:func:`exact`);
+a result that would not fit has fewer rows. Numbers the tools work out
+(means, rates) keep at least 10 significant digits.
 
 Anything bigger than a preview (synced tables, exports, frames) goes to a
 file under the output folder; the result carries the path.
@@ -22,7 +29,7 @@ import copy
 import json
 import math
 import os
-from typing import Any
+from typing import Any, Callable, Union
 
 DEFAULT_MAX_BYTES = 24 * 1024
 MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
@@ -31,8 +38,7 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 # and can be long; anything over this is cut. Paths and our own hints are
 # exempt, since cutting them breaks the follow-up call.
 STRING_CAP = 200
-_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
-                       "payload_note"}  # export: our text plus the bag path
+_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason"}
 
 
 def max_bytes() -> int:
@@ -60,8 +66,64 @@ def cap_list(items: list, cap: int, hint: str) -> tuple[list, dict[str, Any]]:
     return items, meta
 
 
-def round_sig(x: Any, digits: int = 6) -> Any:
-    """Round a float to ``digits`` significant digits; pass everything else through.
+def put_list(result: dict[str, Any], key: str, items: list | dict, cap: int | None,
+             hint: str | Callable[[int], str], reserve: int | None = None) -> int:
+    """Set ``result[key]`` to the first ``items`` (a list, or a mapping's entries) with its count.
+
+    At most ``cap`` of them (None: no cap). With ``reserve``, also no more
+    than fit the byte budget next to what ``result`` holds already, leaving
+    ``reserve`` bytes for what comes after. ``<key>_total`` is always set;
+    a cut list also gets ``<key>_truncated`` and ``<key>_hint``. ``hint``
+    may be a function of the number kept, for hints such as
+    ``offset=<the next one>``. Returns the number kept.
+    """
+    pairs = [{k: v} for k, v in items.items()] if isinstance(items, dict) else items
+    total = len(pairs)
+    kept = total if cap is None else min(total, cap)
+
+    def text(n: int) -> str:
+        return hint(n) if callable(hint) else hint
+
+    if reserve is not None:
+        cut = {f"{key}_truncated": True, f"{key}_hint": text(kept)}
+        used = _size(clip_strings({**result, key: [], f"{key}_total": total, **cut}))
+        room = max_bytes() - reserve
+        for n, item in enumerate(pairs[:kept]):
+            used += _size(clip_strings(item)) + 2  # ", " (a mapping's braces are its margin)
+            if used > room:
+                kept = n
+                break
+    result[key] = dict(list(items.items())[:kept]) if isinstance(items, dict) else items[:kept]
+    result[f"{key}_total"] = total
+    if kept < total:
+        result[f"{key}_truncated"] = True
+        result[f"{key}_hint"] = text(kept)
+    return kept
+
+
+def exact(x: Any, single: bool = False) -> Any:
+    """A value from the bag as JSON shows it: ints as they are, floats as the
+    shortest text that reads back as the same number, NaN and infinities as None.
+
+    ``single``: the field is a float32, which rows carry as the float64
+    nearest to it. 0.1 is then written 0.1, not 0.10000000149011612.
+    """
+    if isinstance(x, bool) or not isinstance(x, float):
+        return x
+    if not math.isfinite(x):
+        return None
+    if single:
+        import numpy as np
+
+        with np.errstate(over="ignore"):
+            f = np.float32(x)
+        if float(f) == x:  # else a decoder of its own computed the value
+            return float(str(f))
+    return x
+
+
+def round_sig(x: Any, digits: int = 10) -> Any:
+    """Round a computed float (a mean, a rate) to ``digits`` significant digits; pass everything else through.
 
     NaN and infinities become ``None`` so the result stays valid JSON.
     """
@@ -74,14 +136,17 @@ def round_sig(x: Any, digits: int = 6) -> Any:
     return round(x, digits - 1 - int(math.floor(math.log10(abs(x)))))
 
 
+def clip(text: str) -> str:
+    """``text`` cut to :data:`STRING_CAP` characters."""
+    return text if len(text) <= STRING_CAP else text[: STRING_CAP - 3] + "..."
+
+
 def clip_strings(obj: Any, key: str | None = None) -> Any:
     """Cut long strings to :data:`STRING_CAP` characters, recursively."""
     if isinstance(obj, str):
-        if key is not None and (key in _EXEMPT_STRING_KEYS or key.endswith(("_path", "_command", "_hint"))):
+        if key is not None and (key in _EXEMPT_STRING_KEYS or key.endswith(("_path", "_command", "_hint", "_note"))):
             return obj
-        if len(obj) > STRING_CAP:
-            return obj[: STRING_CAP - 3] + "..."
-        return obj
+        return clip(obj)
     if isinstance(obj, dict):
         return {k: clip_strings(v, k) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -147,16 +212,23 @@ def _nested(obj: Any, path: tuple = ()) -> list[tuple[tuple, Any]]:
     return out
 
 
-_TRIM_HINT = ("Output was trimmed to fit the agent budget. Narrow the time window or the "
-              "field list, or use export to get everything in a file.")
+# When a tool gives no hint of its own (see TrimHint).
+_TRIM_HINT = "Output was trimmed to fit the agent budget."
+
+# A tool's words for how to get the rest of a list :func:`finalize` cut: the
+# text, or a function of the list's name, the number kept and the result.
+# None keeps the hint the tool wrote for its own cap.
+TrimHint = Union[str, Callable[[str, int, dict], Union[str, None]], None]
 
 
-def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
-    """Make ``result`` fit the byte budget; record any trim in ``result["budget"]``.
+def finalize(result: dict[str, Any], budget: int | None = None, hint: TrimHint = None) -> dict[str, Any]:
+    """Make ``result`` fit the byte budget; record any trim.
 
-    The record counts toward the budget. A result finalized before (the MCP
-    server adds fields to a finished result) keeps its earlier trims, each
-    with the list's original ``total``.
+    A cut list ``x`` gets ``x_total``, ``x_truncated`` and ``x_hint`` beside
+    it (see the module docstring), and ``result["budget"]["trimmed"]`` counts
+    what this pass cut. The records count toward the budget. A result
+    finalized before (the MCP server adds fields to a finished result)
+    keeps its earlier trims, each with the list's original ``total``.
     """
     budget = budget or max_bytes()
     result = clip_strings(result)
@@ -171,6 +243,14 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
         return {**result, "truncated": True,
                 "budget": {"max_bytes": budget, "trimmed": trimmed, "hint": _TRIM_HINT}}
 
+    def mark(parent: dict[str, Any], key: str, before: int) -> None:
+        """The three fields that say ``parent[key]`` was cut and how to get the rest."""
+        parent.setdefault(f"{key}_total", before)
+        parent[f"{key}_truncated"] = True
+        own = hint(key, _length(parent[key]), result) if callable(hint) else hint
+        if own or f"{key}_hint" not in parent:
+            parent[f"{key}_hint"] = own or _TRIM_HINT
+
     while _size(with_record()) > budget:
         cands = _candidates(result)
         if not cands:
@@ -179,6 +259,7 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
         info = trimmed.setdefault(key, {"total": _length(value)})
         result[key] = _halve(value)
         info["kept"] = _length(result[key])
+        mark(result, key, _length(value))
     # Still over with every top-level list down to one item: one entry holds
     # a long list of its own (a QC bag's issues). Halve the biggest nested one.
     while _size(with_record()) > budget:
@@ -193,6 +274,8 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
         info = trimmed.setdefault(label, {"total": _length(value)})
         parent[path[-1]] = _halve(value)
         info["kept"] = _length(parent[path[-1]])
+        if isinstance(parent, dict) and not _is_columns(parent):
+            mark(parent, path[-1], _length(value))
     return with_record(force=_size(result) > budget)
 
 

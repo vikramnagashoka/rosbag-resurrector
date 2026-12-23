@@ -459,12 +459,13 @@ def _fit_printed(payload: dict, earlier: dict | None = None) -> dict:
     import copy
 
     from resurrector.agent import budget
+    from resurrector.agent.tools import topics_hint
 
     limit = budget.max_bytes()
     before = {**(earlier or {}), **((payload.get("budget") or {}).get("trimmed") or {})}
     target = limit
     while True:
-        out = budget.finalize(copy.deepcopy(payload), budget=target)
+        out = budget.finalize(copy.deepcopy(payload), budget=target, hint=topics_hint)
         trimmed = {k: dict(v) for k, v in before.items() if k in out}
         for key, info in ((out.get("budget") or {}).get("trimmed") or {}).items():
             trimmed[key] = {"total": max(info["total"], trimmed.get(key, {}).get("total", 0)), "kept": info["kept"]}
@@ -1465,7 +1466,7 @@ def _report_payload(bag: Path, out_path: Path, result) -> dict:
         "topics": "The report file lists every active topic; a narrower window lists fewer.",
         "health_issues": one_topic,
         "probable_cause_reasons": one_topic,
-        "topic_changes": "The report file lists every change; `resurrector diff A B --json FILE` writes them.",
+        "topic_changes": "`resurrector diff A B --json FILE` writes them all.",
     }
 
     def capped(d: dict, key: str) -> None:
@@ -1485,6 +1486,9 @@ def _report_payload(bag: Path, out_path: Path, result) -> dict:
                                        key=lambda i: rank.get(i.get("severity"), 3))
     for key in ("topics", "health_issues", "probable_cause_reasons"):
         capped(sections, key)
+    certainty, cause = sections["probable_cause"], sections.pop("probable_cause_text")
+    sections = {k2: v2 for k, v in sections.items() for k2, v2 in (
+        [("probable_cause", cause), ("probable_cause_certainty", certainty)] if k == "probable_cause" else [(k, v)])}
     if isinstance(sections.get("diff"), dict):
         sections["diff"] = dict(sections["diff"])
         for key in ("topics_added", "topics_removed", "topic_changes"):
@@ -1530,7 +1534,8 @@ def report(
     start: Annotated[float, typer.Option("--start", "-s",
         help="Window start, seconds from bag start. e.g. --start 12.5")] = 0.0,
     end: Annotated[Optional[float], typer.Option("--end", "-e",
-        help="Window end, seconds. Defaults to bag end. e.g. --end 18.0")] = None,
+        help="Window end, seconds; a message at exactly this time isn't in it. "
+             "Defaults to bag end, last message included. e.g. --end 18.0")] = None,
     output: Annotated[Optional[Path], typer.Option("--output", "-o",
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
@@ -1544,7 +1549,7 @@ def report(
              "ANTHROPIC_API_KEY). Falls back to rule-based otherwise.")] = False,
     json_output: Annotated[Optional[Path], json_option(
         "Also write the report's findings as JSON: the window, the probable "
-        "cause and why, per-topic activity, health issues, the baseline diff "
+        "cause, how sure it is and why, per-topic activity, health issues, the baseline diff "
         "and the report's path. e.g. --json incident.json",
     )] = None,
 ):
@@ -1554,7 +1559,8 @@ def report(
     then produce a single self-contained HTML (or Markdown) report: the
     grounded evidence table, health findings, a per-topic activity chart, an
     optional camera thumbnail, an optional diff vs a known-good baseline, and
-    a probable-cause verdict (known / likely / unknown).
+    the probable cause with how sure it is: known (a health error in the
+    window), likely (a warning) or unknown (neither).
 
     The HTML is self-contained (inline CSS/SVG/base64) — drop it in a Slack
     thread, a GitHub issue, or an email and it just works.
@@ -1599,7 +1605,8 @@ def report(
     cause_color = {"known": "red", "likely": "yellow", "unknown": "dim"}[result.probable_cause]
     console.print(
         f"[green]Report written to {out_path}[/green]  "
-        f"probable cause: [{cause_color}]{result.probable_cause}[/{cause_color}]"
+        f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
+        f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
     )
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
@@ -3246,6 +3253,26 @@ def _parse_tool_args(raw: list[str]) -> dict:
     return out
 
 
+def _tool_args_hint(name: str, fn, raw: list[str]) -> str:
+    """How to write a ``resurrector tool`` call whose flags didn't parse, most likely
+    ``tool bag_summary run.mcap``, the way every other command takes its bag."""
+    import inspect
+
+    from resurrector.core.invocation import command_line
+
+    if fn is None:
+        return f"`{command_line('tool', '--list')}` names the tools."
+    at = next((i for i, tok in enumerate(raw) if not tok.startswith("--") and (i == 0 or not raw[i - 1].startswith("--")
+                                                                             or "=" in raw[i - 1])), None)
+    first = next((p.name for p in inspect.signature(fn).parameters.values() if p.default is p.empty), None)
+    if at is not None and first and not any(t.partition("=")[0] == f"--{first}" for t in raw):
+        return f"Name each argument: `{command_line('tool', name, *raw[:at], f'--{first}', *raw[at:])}`."
+    flag = raw[at - 2] if at is not None and at >= 2 else ""
+    if flag.startswith("--") and flag[2:].replace("-", "_") in _list_params(fn):
+        return f"Repeat the flag for each item: `{command_line('tool', name, *raw[:at], flag, *raw[at:])}`."
+    return f"`{command_line('tool', name, '--describe')}` lists the arguments."
+
+
 def _list_params(fn) -> set[str]:
     """Names of ``fn``'s parameters that take a list (``list[str]``, ``list[str] | None``)."""
     import types
@@ -3319,11 +3346,19 @@ def tool_cmd(
     try:
         args = json.loads(args_json) if args_json else {}
         if not isinstance(args, dict):
-            raise ValueError("--args must be a JSON object")
+            raise ValueError("not a JSON object")
+    except ValueError as e:
+        _sys.stdout.write(json.dumps({"error": {
+            "code": "invalid_arguments", "message": f"--args can't be read: {e}.",
+            "hint": 'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.'}}) + "\n")
+        raise typer.Exit(1)
+    try:
         flags = _parse_tool_args(list(ctx.args))
         args.update(_listify(spec.fn, flags) if spec is not None else flags)
-    except (ValueError, typer.BadParameter) as e:
-        _sys.stdout.write(json.dumps({"error": {"code": "invalid_arguments", "message": str(e)}}) + "\n")
+    except typer.BadParameter as e:
+        _sys.stdout.write(json.dumps({"error": {
+            "code": "invalid_arguments", "message": f"{e}.",
+            "hint": _tool_args_hint(name, spec.fn if spec else None, list(ctx.args))}}) + "\n")
         raise typer.Exit(1)
     result = agent_tools.call(name, args, agent_tools.make_context(out, surface="cli"))
     _sys.stdout.write(json.dumps(result, default=str) + "\n")
@@ -3333,8 +3368,8 @@ def tool_cmd(
 
 @app.command("mcp")
 def mcp_cmd(
-    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP on 127.0.0.1 instead of stdio.")] = False,
-    port: Annotated[int, typer.Option("--port", help="HTTP port (with --http).")] = 8765,
+    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP at http://127.0.0.1:<port>/mcp instead of stdio.")] = False,
+    port: Annotated[int, typer.Option("--port", min=1, max=65535, help="HTTP port (with --http).")] = 8765,
     out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file to load at start. Repeatable.")] = None,
     expect_version: Annotated[Optional[str], typer.Option("--expect-version", help="Exit with an error unless this is the installed version.")] = None,
@@ -3344,7 +3379,8 @@ def mcp_cmd(
     Point an MCP host at this command with the argument `mcp`, giving the
     host the command's full path (`resurrector doctor` shows it): hosts
     started from the Dock or an editor may not have your shell's PATH.
-    Logs go to stderr; stdout carries only the protocol.
+    Logs go to stderr; stdout carries only the protocol. With `--http`, point
+    the host at `http://127.0.0.1:<port>/mcp` (printed at start).
     """
     import sys as _sys
 
@@ -3358,8 +3394,12 @@ def mcp_cmd(
         raise typer.Exit(1)
     import os as _os
 
-    from resurrector.agent.server import quiet_stdout, run as run_server
+    from resurrector.agent.server import port_problem, quiet_stdout, run as run_server
     from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
+
+    if http and (problem := port_problem(port)):
+        err_console.print(problem)
+        raise typer.Exit(1)
 
     # A Python decoder file runs here, before the stdio transport exists: its prints go to stderr.
     with quiet_stdout():

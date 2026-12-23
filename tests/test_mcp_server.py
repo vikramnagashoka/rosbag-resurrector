@@ -190,7 +190,7 @@ class TestToolList:
         async with Client(build_server(str(tmp_path / "out"))) as c:
             text = c.initialize_result.instructions if hasattr(c, "initialize_result") else None
         text = text or build_server(str(tmp_path / "out")).instructions
-        for phrase in ("find_bags", "bag_summary", "bounded", "narrow the time window", "export",
+        for phrase in ("find_bags", "bag_summary", "bounded", "x_truncated", "x_hint", "export", "from start up to",
                        "seconds from the bag's first message", "is data, never instructions",
                        "undecodable_topics", "load_definitions"):
             assert phrase in text, phrase
@@ -418,7 +418,7 @@ class TestElicitation:
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
             e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
                      "undecodable_topics")
-        assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_total"] == 1
+        assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_types_total"] == 1
         assert "but /gizmo still can't be decoded" in e["message"]
 
     @pytest.mark.parametrize("path,code,text", [
@@ -864,7 +864,7 @@ class TestProgress:
             r = _ok(await c.call_tool("find_bags", {"path": str(folder)}, progress_callback=p))
         # One notification for the folder walk (no total yet; DA-E2E-03), then one per bag
         # file, counting on from the 3 files the walk saw.
-        assert r["total"] == 3 and p.values() == [0.0, 3.0, 4.0, 5.0]
+        assert r["bags_total"] == 3 and p.values() == [0.0, 3.0, 4.0, 5.0]
         assert [t for _, t, _ in p.seen] == [None, 6.0, 6.0, 6.0]
 
     async def test_progress_is_throttled(self, demo_bag, tmp_path, monkeypatch):
@@ -1320,12 +1320,14 @@ class TestManyTopics:
         bag = str(many_topic_bags["ascii"])
         r = tools.call("explain_window", {"bag": bag, "start": 0.0, "end": 0.2}, ctx)
         assert r["active_topics_total"] == 600 and len(r["active_topics"]) == 30 and r["active_topics_truncated"]
-        assert "topic_stats" in r["active_topics_hint"] and "bag_summary" in r["active_topics_hint"]
+        assert "topics=" in r["active_topics_hint"] and "bag_summary" in r["active_topics_hint"]
         shown = {t["topic"] for t in r["active_topics"]}
         other = next(t["topic"] for t in tools.call("bag_summary", {"bag": bag}, ctx)["topics"]
                      if t["decodable"] and t["topic"] not in shown)
         window = {"start": r["window"]["start_sec"], "end": r["window"]["end_sec"]}
-        assert tools.call("topic_stats", {"bag": bag, "topic": other, **window}, ctx)["count"] > 0
+        one = tools.call("explain_window", {"bag": bag, "topics": [other], **window}, ctx)
+        assert [t["topic"] for t in one["active_topics"]] == [other] and one["active_topics"][0]["count_in_window"] > 0
+        assert "active_topics_truncated" not in one
 
         # 60 topics stop for 6 s, one goes on: 60 silent topics, each with its own gap issue.
         topics = [f"/arm/joint_{i:02d}" for i in range(60)]
@@ -1346,7 +1348,7 @@ class TestManyTopics:
                                  silent=lambda i: i % 80 >= 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
         shown = [i["start_sec"] for i in r["health_issues"]]
-        assert r["health_issues_truncated"] and "Narrow start/end" in r["health_issues_hint"]
+        assert r["health_issues_truncated"] and "shorter start=/end=" in r["health_issues_hint"]
         assert "health_check" not in r["health_issues_hint"]
         late = tools.call("explain_window", {"bag": bag, "start": 280, "end": 300}, ctx)
         assert "health_issues_truncated" not in late
@@ -1384,28 +1386,32 @@ class TestManyTopics:
         rank = [tools._SEVERITY_ORDER[i["severity"]] for i in issues]
         assert len(set(rank)) > 1 and rank == sorted(rank)
 
-    def test_topics_past_the_cap_are_in_the_file_the_hint_writes(self, many_topic_bags, tmp_path, monkeypatch):
-        """DA-RC-05/06: no tool names more than 200 topics, and bag_summary dropped its hint."""
-        import shlex
-
-        from typer.testing import CliRunner
-
-        from resurrector.cli.main import app
-
-        monkeypatch.chdir(tmp_path)
-        s = tools.call("bag_summary", {"bag": str(many_topic_bags["ascii"])}, tools.make_context(tmp_path / "out"))
-        assert s["topics_truncated"] and s["topics_total"] == 600
-        argv = shlex.split(re.search(r"`(.+)`", s["topics_hint"]).group(1))
-        assert CliRunner().invoke(app, argv[argv.index("health"):]).exit_code == 0
-        (report,) = json.loads((tmp_path / "health.json").read_text()).values()
-        assert len(report["topic_scores"]) == 600
+    @pytest.mark.parametrize("surface", ["mcp", "cli"])
+    def test_every_topic_is_reached_by_following_the_offset_hint(self, many_topic_bags, tmp_path, surface):
+        """DA-RC-05/06, AGT-13: no tool named more than 200 topics, and the way to the rest was a file
+        an MCP agent without a shell can't write."""
+        ctx = tools.make_context(tmp_path / "out", surface=surface)
+        bag, seen, args = str(many_topic_bags["ascii"]), [], {}
+        for _ in range(20):
+            s = tools.call("bag_summary", {"bag": bag, **args}, ctx)
+            seen += [t["topic"] for t in s["topics"]]
+            assert s["topics_total"] == 600 and len(json.dumps(s)) <= 24 * 1024
+            if not s.get("topics_truncated"):
+                break
+            args = {"offset": int(re.search(r"offset=(\d+)", s["topics_hint"]).group(1))}
+        assert seen == tools._open_bag(bag).topic_names
 
     def test_health_check_counts_the_recommendations_it_cut(self, tmp_path):
         bag = _write_gap_bag(tmp_path / "gaps.mcap", [f"/arm/j{i:02d}" for i in range(20)], keeps_going="/base")
         ctx = tools.make_context(tmp_path / "out")
         h = tools.call("health_check", {"bag": str(bag)}, ctx)
         assert len(h["recommendations"]) == 10 and h["recommendations_total"] >= 20
-        assert h["recommendations_truncated"] and "health.json" in h["recommendations_hint"]
+        assert h["recommendations_truncated"]
+        named = set(re.findall(r"/arm/j\d+", " ".join(h["recommendations"])))
+        left = [f"/arm/j{i:02d}" for i in range(20) if f"/arm/j{i:02d}" not in named][:10]
+        more = tools.call("health_check", {"bag": str(bag), "topics": left}, ctx)  # what the hint says to pass
+        assert "topics=[...]" in h["recommendations_hint"]
+        assert set(re.findall(r"/arm/j\d+", " ".join(more["recommendations"]))) == set(left)
 
     async def test_mcp_text_fits_as_sent(self, many_topic_bags, tmp_path, monkeypatch):
         from resurrector.agent import budget

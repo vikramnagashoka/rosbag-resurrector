@@ -10,10 +10,11 @@ Usage::
     python chunked_template.py run.mcap /imu/data --fields linear_acceleration.x --start 10 --end 20
 
 ``--start``/``--end`` are seconds from the bag's first message, the time
-base the agent tools use; both ends are included. Output: count, rate
-(null under 2 messages), and per numeric field its count, min, max, mean,
-std and nulls: the same numbers as the ``topic_stats`` tool, which also
-refuses the same windows and unknown fields (exit 1, reason on stderr).
+base the agent tools use; a message at ``--end`` isn't in the window (unless
+the bag ends there). Output: count, rate (null under 2 messages), and per
+numeric field its count, min, max, mean, std, nulls and infinite values:
+the same numbers as the ``topic_stats`` tool, which also refuses the same
+windows and unknown fields (exit 1, reason on stderr).
 """
 
 from __future__ import annotations
@@ -35,14 +36,22 @@ class Running:
     """Count, min, max, mean and variance of one field, merged chunk by chunk (Chan/Welford)."""
 
     def __init__(self) -> None:
-        self.n, self.mean, self.m2, self.lo, self.hi, self.nulls = 0, 0.0, 0.0, math.inf, -math.inf, 0
+        self.n, self.mean, self.m2, self.nulls, self.inf = 0, 0.0, 0.0, 0, 0
+        self.lo = self.hi = None  # as recorded: an integer field's stay integers
 
     def add(self, values: pl.Series) -> None:
-        values = values.cast(pl.Float64, strict=False)
-        self.nulls += int(values.null_count() + values.is_nan().sum())
-        values = values.drop_nulls().drop_nans()
+        self.nulls += values.null_count()
+        values = values.drop_nulls()
+        if values.dtype.is_float():
+            self.nulls += int(values.is_nan().sum())
+            self.inf += int(values.is_infinite().sum())
+            values = values.filter(values.is_finite())
         if values.len() == 0:
             return
+        lo, hi = values.min(), values.max()
+        self.lo = lo if self.lo is None else min(self.lo, lo)
+        self.hi = hi if self.hi is None else max(self.hi, hi)
+        values = values.cast(pl.Float64)
         n_b, mean_b = values.len(), float(values.mean())
         m2_b = float(((values - mean_b) ** 2).sum())
         n = self.n + n_b
@@ -50,14 +59,11 @@ class Running:
         self.mean += delta * n_b / n
         self.m2 += m2_b + delta * delta * self.n * n_b / n
         self.n = n
-        self.lo = min(self.lo, float(values.min()))
-        self.hi = max(self.hi, float(values.max()))
 
     def result(self) -> dict:
-        if not self.n:
-            return {"count": 0, "min": None, "max": None, "mean": None, "std": None, "nulls": self.nulls}
-        return {"count": self.n, "min": self.lo, "max": self.hi, "mean": self.mean,
-                "std": math.sqrt(self.m2 / self.n), "nulls": self.nulls}
+        out = {"count": self.n, "min": self.lo, "max": self.hi, "mean": self.mean if self.n else None,
+               "std": math.sqrt(self.m2 / self.n) if self.n else None, "nulls": self.nulls}
+        return {**out, "inf": self.inf} if self.inf else out
 
 
 def fail(message: str) -> int:
@@ -88,35 +94,28 @@ def main(argv: list[str] | None = None) -> int:
     if end < start:
         return fail(f"end ({end}) is before start ({start}).")
     end = min(end, dur)
-
-    # The window in nanoseconds, both ends included. time_slice is [start, end),
-    # so slice a little wider and filter each chunk exactly.
-    t0 = bf.metadata.start_time_ns
-    lo = t0 + round(start * 1e9) if args.start is not None else None
-    hi = t0 + round(end * 1e9) if args.end is not None else None
-    windowed = lo is not None or hi is not None
-    view = bf.time_slice(start, end + 1e-6)[args.topic] if windowed else bf[args.topic]
+    if start == end < dur:
+        return fail(f"The window {start}-{end} s is empty: a message at end isn't in it.")
+    view = bf.time_slice(start, end if end < dur else None)[args.topic]  # reads only that part of the file
 
     stats: dict[str, Running] = {}
-    count = 0
+    count, first, last = 0, None, None
     fields = None
     try:
         for chunk in view.iter_chunks(chunk_size=args.chunk_size):
-            if lo is not None:
-                chunk = chunk.filter(pl.col("timestamp_ns") >= lo)
-            if hi is not None:
-                chunk = chunk.filter(pl.col("timestamp_ns") <= hi)
             if chunk.height == 0:
                 continue
             count += chunk.height
+            first = chunk["timestamp_ns"][0] if first is None else first
+            last = chunk["timestamp_ns"][-1]
             if fields is None:  # from the first chunk, as topic_stats does
                 numeric = [c for c, t in chunk.schema.items()
                            if c not in SKIP and t.is_numeric() and t != pl.Boolean]
-                missing = [f for f in args.fields or [] if f not in chunk.columns]
+                missing = [f for f in args.fields or [] if f not in numeric]
                 if missing:
-                    return fail(f"No field(s) {missing} on {args.topic}. Numeric fields include: "
+                    return fail(f"No numeric field(s) {missing} on {args.topic}. Numeric fields include: "
                                 + ", ".join(numeric[:30]))
-                fields = [f for f in args.fields if f in numeric] if args.fields else numeric
+                fields = args.fields or numeric
             for col in fields:
                 if col in chunk.columns:  # a field can be missing from some chunks
                     stats.setdefault(col, Running()).add(chunk[col])
@@ -126,8 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "bag": str(bf.path), "topic": args.topic,
         "window": {"start_sec": start, "end_sec": end},
-        # No rate from under 2 messages or a 0 s window.
-        "count": count, "rate_hz": round(count / (end - start), 3) if count >= 2 and end > start else None,
+        # The average between the first and last message; none from fewer than two.
+        "count": count, "rate_hz": (count - 1) / ((last - first) / 1e9) if count >= 2 and last > first else None,
         "fields": {name: r.result() for name, r in stats.items()},
     }, indent=2))
     return 0
