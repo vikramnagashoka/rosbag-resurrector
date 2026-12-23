@@ -530,6 +530,15 @@ def test_launcher_prefers_an_activated_venv_over_the_dev_venv(tmp_path, stub_log
 
 
 @needs_bash
+def test_launcher_takes_its_port_from_rr_e2e_port(tmp_path, stub_log):
+    """Would catch: two checkouts' e2e runs on one machine fighting for port 8967."""
+    ci_bin = _fake_install(tmp_path / "ci-python" / "bin")
+    result = _run_launcher(tmp_path, stub_log, tmp_path / "home", [ci_bin], RR_E2E_PORT="9369")
+    assert result.returncode == 0, result.stderr
+    assert " dashboard --port 9369 " in _launcher_calls(stub_log)[-1]
+
+
+@needs_bash
 @pytest.mark.parametrize("released", ["other-package", "no-python"])
 def test_launcher_skips_an_install_of_other_code(tmp_path, stub_log, released):
     """Would catch: e2e running a released resurrector on PATH (pipx, or the

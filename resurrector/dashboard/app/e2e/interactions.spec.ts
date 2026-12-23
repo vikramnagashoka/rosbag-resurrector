@@ -1811,10 +1811,10 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText('resurrector agent install --for claude')
   })
 
-  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser }) => {
+  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser, baseURL }) => {
     // Would catch: the pick lost on reload, or a blocked localStorage
     // (private window, policy) throwing and blanking the Help page.
-    const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const ctx = await browser.newContext({ baseURL })
     const page = await ctx.newPage()
     await page.goto('/n/help')
     await card(page).getByRole('tab', { name: 'Codex' }).click()
@@ -1824,7 +1824,7 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page)).toContainText('only in projects you trust')
     await ctx.close()
 
-    const blocked = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const blocked = await browser.newContext({ baseURL })
     await blocked.addInitScript(() => {
       Object.defineProperty(window, 'localStorage', {
         configurable: true,

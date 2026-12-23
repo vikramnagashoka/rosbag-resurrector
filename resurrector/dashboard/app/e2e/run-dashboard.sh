@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot a hermetic dashboard for Playwright. Creates a temp data dir
 # with a synthetic bag (the scene demo) pre-indexed, then runs the
-# dashboard on port 8967, separate from the dev instance on 8080.
+# dashboard on port 8967 (or RR_E2E_PORT), separate from the dev instance on
+# 8080.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
@@ -142,7 +143,7 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 # with SIGTERM (webServer.gracefulShutdown in playwright.config.ts); bash
 # runs a trap only once the command it waits on returns, and `wait` returns
 # on the signal.
-"${RESURRECTOR_CMD}" dashboard --port 8967 --db "${E2E_ROOT}/index.db" &
+"${RESURRECTOR_CMD}" dashboard --port "${RR_E2E_PORT:-8967}" --db "${E2E_ROOT}/index.db" &
 DASHBOARD_PID=$!
 status=0
 wait "${DASHBOARD_PID}" || status=$?
