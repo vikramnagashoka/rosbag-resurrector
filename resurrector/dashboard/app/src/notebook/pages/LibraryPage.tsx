@@ -24,13 +24,19 @@ function tier(score: number | null): 'good' | 'warn' | 'bad' {
 export default function LibraryPage() {
   const [bags, setBags] = useState<Bag[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
   const [scanBusy, setScanBusy] = useState(false)
   const [scanMsg, setScanMsg] = useState<string | null>(null)
   const nav = useNavigate()
 
   async function refresh() {
-    try { setBags(await api.listBags()) } catch { /* leave empty */ } finally { setLoading(false) }
+    try {
+      setBags(await api.listBags())
+      setLoadError(null)
+    } catch (err) {
+      setLoadError(err instanceof ApiError ? err.message : String(err))
+    } finally { setLoading(false) }
   }
   useEffect(() => { refresh() }, [])
 
@@ -69,9 +75,12 @@ export default function LibraryPage() {
         {scanMsg && <span className="nb-lib-scan-msg">{scanMsg}</span>}
       </form>
 
+      {loadError && (
+        <div className="nb-panel nb-panel-empty" role="alert">Couldn’t read the library. {loadError}</div>
+      )}
       {loading ? (
         <div className="nb-panel nb-panel-empty">Loading…</div>
-      ) : bags.length === 0 ? (
+      ) : bags.length === 0 ? (loadError ? null :
         <div className="nb-panel nb-panel-empty">No indexed bags yet. Scan a folder above to import some.</div>
       ) : (
         <div className="nb-lib-grid">

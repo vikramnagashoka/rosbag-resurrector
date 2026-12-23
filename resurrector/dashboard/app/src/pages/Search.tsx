@@ -1,22 +1,42 @@
 import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { api, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
+import { Link, useSearchParams } from 'react-router-dom'
+import { api, ClipHit, FrameHit, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
 import { useCliCommand } from '../lib/cliCommand'
+import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
+
+const DEFAULTS = { pause: 2, topK: 20, minSimilarity: 0.15 }
+
+// The search lives in the URL, so Back from a result shows the results again.
+function searchFromUrl(params: URLSearchParams) {
+  const number = (key: string, fallback: number) => {
+    const value = params.get(key)
+    return value && Number.isFinite(Number(value)) ? Number(value) : fallback
+  }
+  return {
+    query: params.get('q') ?? '',
+    clips: params.get('clips') === '1',
+    pause: number('pause', DEFAULTS.pause),
+    topK: number('k', DEFAULTS.topK),
+    minSimilarity: number('min', DEFAULTS.minSimilarity),
+  }
+}
 
 export default function Search() {
-  const [query, setQuery] = useState('')
-  const [clips, setClips] = useState(false)
-  const [clipDuration, setClipDuration] = useState(5)
-  const [minSimilarity, setMinSimilarity] = useState(0.15)
-  const [topK, setTopK] = useState(20)
+  const [params, setParams] = useSearchParams()
+  const url = params.toString()
+  const [form, setForm] = useState(() => searchFromUrl(params))
+  // Counts submits: pressing Search again with nothing changed searches again.
+  const [submits, setSubmits] = useState(0)
   const [result, setResult] = useState<FrameSearchResult | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [status, setStatus] = useState<SearchIndexStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const visionCap = useCapability('vision')
   const toast = useErrorToast()
+  const slow = useSlow(loading)
 
   useEffect(() => {
     let cancelled = false
@@ -26,29 +46,50 @@ export default function Search() {
     return () => { cancelled = true }
   }, [])
 
-  async function runSearch(e: React.FormEvent) {
-    e.preventDefault()
-    if (!query.trim()) return
-    setLoading(true)
+  useEffect(() => {
+    const search = searchFromUrl(params)
+    setForm(search)
     setResult(null)
-    const r = await runWithToast(
+    setError(null)
+    if (!search.query.trim()) return
+    let cancelled = false
+    setLoading(true)
+    runWithToast(
       toast,
       () =>
-        api.searchFrames(query, {
-          topK,
-          clips,
-          clipDuration,
-          minSimilarity,
+        api.searchFrames(search.query, {
+          topK: search.topK,
+          clips: search.clips,
+          clipDuration: search.pause,
+          minSimilarity: search.minSimilarity,
         }),
-      { errorPrefix: 'Search' },
-    )
-    if (r) setResult(r)
-    setLoading(false)
+      { errorPrefix: 'Search', onError: message => { if (!cancelled) setError(message) } },
+    ).then(r => {
+      if (cancelled) return
+      setResult(r)
+      setLoading(false)
+    })
+    return () => { cancelled = true; setLoading(false) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, submits])
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!form.query.trim()) return
+    const next: Record<string, string> = { q: form.query }
+    if (form.clips) {
+      next.clips = '1'
+      if (form.pause !== DEFAULTS.pause) next.pause = String(form.pause)
+    }
+    if (form.topK !== DEFAULTS.topK) next.k = String(form.topK)
+    if (form.minSimilarity !== DEFAULTS.minSimilarity) next.min = String(form.minSimilarity)
+    setParams(next, { replace: new URLSearchParams(next).toString() === url })
+    setSubmits(n => n + 1)
   }
 
+  const set = (change: Partial<typeof form>) => setForm(f => ({ ...f, ...change }))
   const noIndexedBags = status !== null && status.indexed_bags.length === 0
-  const hasUnindexed = status !== null && status.unindexed_bags.length > 0
-  const searchDisabled = loading || !query.trim() || noIndexedBags
+  const searchDisabled = loading || !form.query.trim() || noIndexedBags
 
   return (
     <div>
@@ -68,10 +109,7 @@ export default function Search() {
       )}
 
       {status && status.vision_available && noIndexedBags && (
-        <EmptyIndexBanner
-          unindexed={status.unindexed_bags}
-          hasUnindexed={hasUnindexed}
-        />
+        <EmptyIndexBanner unindexed={status.unindexed_bags} />
       )}
 
       {statusError && (
@@ -81,12 +119,13 @@ export default function Search() {
         </div>
       )}
 
-      <form onSubmit={runSearch} style={{ marginBottom: 24 }}>
+      <form onSubmit={submit} style={{ marginBottom: 24 }}>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <input
-            value={query}
-            onChange={e => setQuery(e.target.value)}
+            value={form.query}
+            onChange={e => set({ query: e.target.value })}
             placeholder="robot dropping object, gripper collision with table, bright outdoor scene..."
+            aria-label="What to look for"
             autoFocus
             disabled={noIndexedBags}
             style={{
@@ -120,20 +159,20 @@ export default function Search() {
 
         <div style={{ display: 'flex', gap: 16, alignItems: 'center', fontSize: 13, color: '#8b949e' }}>
           <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-            <input type="checkbox" checked={clips} onChange={e => setClips(e.target.checked)} />
+            <input type="checkbox" checked={form.clips} onChange={e => set({ clips: e.target.checked })} />
             Return clips instead of single frames
           </label>
-          {clips && (
-            <label>
-              Clip duration:{' '}
+          {form.clips && (
+            <label title="A clip ends when nothing matches for longer than this.">
+              Longest pause in a clip:{' '}
               <input
                 type="number"
-                value={clipDuration}
-                onChange={e => setClipDuration(Number(e.target.value))}
-                min={1}
+                value={form.pause}
+                onChange={e => set({ pause: Number(e.target.value) })}
+                min={0}
                 max={30}
                 step={0.5}
-                style={{ width: 60, background: '#0d1117', border: '1px solid #30363d', color: '#e1e4e8', padding: 4, borderRadius: 4 }}
+                style={numberStyle}
               />
               s
             </label>
@@ -142,29 +181,41 @@ export default function Search() {
             Top K:{' '}
             <input
               type="number"
-              value={topK}
-              onChange={e => setTopK(Number(e.target.value))}
+              value={form.topK}
+              onChange={e => set({ topK: Number(e.target.value) })}
               min={1}
               max={100}
-              style={{ width: 60, background: '#0d1117', border: '1px solid #30363d', color: '#e1e4e8', padding: 4, borderRadius: 4 }}
+              style={numberStyle}
             />
           </label>
           <label>
             Min similarity:{' '}
             <input
               type="number"
-              value={minSimilarity}
-              onChange={e => setMinSimilarity(Number(e.target.value))}
+              value={form.minSimilarity}
+              onChange={e => set({ minSimilarity: Number(e.target.value) })}
               min={0}
               max={1}
-              step={0.05}
-              style={{ width: 60, background: '#0d1117', border: '1px solid #30363d', color: '#e1e4e8', padding: 4, borderRadius: 4 }}
+              step={0.01}
+              style={numberStyle}
             />
           </label>
         </div>
       </form>
 
-      {!result && !loading && !noIndexedBags && status?.vision_available && (
+      {slow && (
+        <p style={{ color: '#8b949e', fontSize: 13, marginBottom: 16 }}>{FIRST_SEARCH_NOTE}</p>
+      )}
+
+      {/* The toast announces it to screen readers; this copy stays. */}
+      {error && (
+        <div style={bannerStyle('#3a1a1a', '#f85149')}>
+          <strong>The search didn't run.</strong>
+          <div style={{ marginTop: 8, fontSize: 13 }}>{error}</div>
+        </div>
+      )}
+
+      {!result && !error && !loading && !noIndexedBags && status?.vision_available && (
         <div style={bannerStyle('#161b22', '#8b949e')}>
           Enter a query above to search your indexed frames.
           {status.indexed_bags.length > 0 && (
@@ -186,83 +237,92 @@ export default function Search() {
         </div>
       )}
 
-      {result && result.results.length > 0 && result.mode === 'frames' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
-          {result.results.map((r: any, i: number) => (
-            <Link
-              key={i}
-              to={`/classic/bag/${r.bag_id}`}
-              style={{ textDecoration: 'none', color: 'inherit' }}
-            >
-              <div
-                style={{
-                  background: '#161b22',
-                  border: '1px solid #30363d',
-                  borderRadius: 8,
-                  overflow: 'hidden',
-                }}
-              >
-                <img
-                  src={api.frameUrl(r.bag_id, r.topic, r.frame_index, 240)}
-                  alt=""
-                  style={{
-                    width: '100%',
-                    aspectRatio: '4/3',
-                    objectFit: 'cover',
-                    display: 'block',
-                  }}
-                />
-                <div style={{ padding: 8, fontSize: 12 }}>
-                  <div style={{ color: '#58a6ff', marginBottom: 2 }}>
-                    {r.topic} · frame {r.frame_index}
-                  </div>
-                  <div style={{ color: '#8b949e' }}>
-                    t={r.timestamp_sec?.toFixed(2)}s · sim={r.similarity?.toFixed(3)}
-                  </div>
-                </div>
-              </div>
-            </Link>
-          ))}
-        </div>
+      {result && result.results.length > 0 && (
+        <>
+          <p role="status" style={{ color: '#8b949e', fontSize: 13, marginBottom: 12 }}>
+            {matchCount(result.results.length, result.total, result.mode === 'clips' ? 'clip' : 'frame')}
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12, marginBottom: 24 }}>
+            {result.mode === 'frames'
+              ? result.results.map((r, i) => <FrameCard key={i} hit={r} />)
+              : result.results.map((r, i) => <ClipCard key={i} hit={r} />)}
+          </div>
+        </>
       )}
 
-      {result && result.results.length > 0 && result.mode === 'clips' && (
-        <div>
-          {result.results.map((r: any, i: number) => (
-            <Link
-              key={i}
-              to={`/classic/bag/${r.bag_id}`}
-              style={{ textDecoration: 'none', color: 'inherit' }}
-            >
-              <div
-                style={{
-                  background: '#161b22',
-                  border: '1px solid #30363d',
-                  borderRadius: 8,
-                  padding: 12,
-                  marginBottom: 8,
-                  display: 'flex',
-                  gap: 12,
-                }}
-              >
-                <div style={{ flex: 1 }}>
-                  <div style={{ color: '#58a6ff', fontSize: 13, fontWeight: 500 }}>
-                    {r.topic}
-                  </div>
-                  <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
-                    {r.start_timestamp_sec?.toFixed(2)}s → {r.end_timestamp_sec?.toFixed(2)}s
-                    ({r.duration_sec?.toFixed(1)}s, {r.frame_count} frames)
-                  </div>
-                  <div style={{ color: '#8b949e', fontSize: 12 }}>
-                    peak sim: {r.peak_similarity?.toFixed(3)} · avg: {r.avg_similarity?.toFixed(3)}
-                  </div>
-                </div>
-              </div>
-            </Link>
-          ))}
-        </div>
+      {status?.vision_available && !noIndexedBags && status.unindexed_bags.length > 0 && (
+        <details style={{ color: '#8b949e', fontSize: 13 }}>
+          <summary style={{ cursor: 'pointer' }}>
+            {status.unindexed_bags.length} bag{status.unindexed_bags.length === 1 ? ' has' : 's have'} cameras
+            this search can't see yet. Index {status.unindexed_bags.length === 1 ? 'it' : 'them'}
+          </summary>
+          <UnindexedList bags={status.unindexed_bags} />
+        </details>
       )}
     </div>
+  )
+}
+
+const numberStyle: React.CSSProperties = {
+  width: 60, background: '#0d1117', border: '1px solid #30363d', color: '#e1e4e8', padding: 4, borderRadius: 4,
+}
+
+function FrameCard({ hit }: { hit: FrameHit }) {
+  return (
+    <ResultCard hit={hit} frame={hit.frame_index}>
+      <div title={recordedText(hit.timestamp_sec)}>
+        {secondsText(hit.offset_sec)} · similarity {hit.similarity.toFixed(3)}
+      </div>
+    </ResultCard>
+  )
+}
+
+function ClipCard({ hit }: { hit: ClipHit }) {
+  return (
+    <ResultCard hit={hit} frame={hit.peak_frame_index}>
+      <div title={recordedText(hit.start_timestamp_sec)}>
+        {secondsText(hit.start_offset_sec, 1)} to {secondsText(hit.end_offset_sec, 1)} ({secondsText(hit.duration_sec, 1)},{' '}
+        {hit.frame_count} frame{hit.frame_count === 1 ? '' : 's'})
+      </div>
+      <div>similarity {hit.avg_similarity.toFixed(3)}, best {hit.peak_similarity.toFixed(3)}</div>
+    </ResultCard>
+  )
+}
+
+// A thumbnail that opens its frame in the Explorer.
+function ResultCard({ hit, frame, children }: { hit: FrameHit | ClipHit; frame: number; children: React.ReactNode }) {
+  return (
+    <Link
+      to={frameLink(hit.bag_id, hit.topic, frame)}
+      style={{
+        textDecoration: 'none',
+        color: 'inherit',
+        background: '#161b22',
+        border: '1px solid #30363d',
+        borderRadius: 8,
+        overflow: 'hidden',
+      }}
+    >
+      <img
+        src={api.frameUrl(hit.bag_id, hit.topic, frame, 240)}
+        alt=""
+        style={{
+          width: '100%',
+          aspectRatio: '4/3',
+          objectFit: 'cover',
+          display: 'block',
+        }}
+      />
+      <div style={{ padding: 8, fontSize: 12, color: '#8b949e' }}>
+        <div title={hit.bag_path} style={{ color: '#e1e4e8', fontWeight: 500, marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {hit.bag_name}
+        </div>
+        <div title={hit.topic} style={{ color: '#58a6ff', marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {hit.topic}
+        </div>
+        {children}
+      </div>
+    </Link>
   )
 }
 
@@ -278,11 +338,8 @@ function bannerStyle(background: string, color: string): React.CSSProperties {
   }
 }
 
-function EmptyIndexBanner({
-  unindexed, hasUnindexed,
-}: { unindexed: SearchIndexBagEntry[]; hasUnindexed: boolean }) {
-  const cli = useCliCommand()
-  if (!hasUnindexed) {
+function EmptyIndexBanner({ unindexed }: { unindexed: SearchIndexBagEntry[] }) {
+  if (unindexed.length === 0) {
     return (
       <div style={bannerStyle('#161b22', '#8b949e')}>
         <strong>No bags with image topics yet.</strong>
@@ -301,41 +358,48 @@ function EmptyIndexBanner({
       <div style={{ marginTop: 8, fontSize: 13, color: '#e1e4e8' }}>
         {unindexed.length} bag{unindexed.length === 1 ? '' : 's'} with image topics
         haven't been indexed yet. Run the command below for one (or pass the
-        whole folder). The first run downloads the CLIP model (~600 MB); later
-        bags are fast.
+        whole folder). The first run downloads the CLIP model (~600 MB).
       </div>
-      <div style={{
-        marginTop: 12,
-        maxHeight: 280,
-        overflowY: 'auto',
-        background: '#0d1117',
-        border: '1px solid #30363d',
-        borderRadius: 6,
-      }}>
-        {unindexed.map(b => (
-          <div
-            key={b.bag_id}
-            style={{
-              padding: '8px 12px',
-              borderBottom: '1px solid #21262d',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-            }}
-          >
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ color: '#58a6ff', fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {b.name}
-              </div>
-              <div style={{ color: '#8b949e', fontSize: 11, fontFamily: 'monospace' }}>
-                {b.image_topics.join(', ')}
-              </div>
+      <UnindexedList bags={unindexed} />
+    </div>
+  )
+}
+
+// Each bag with the cameras index-frames hasn't covered and the command that does.
+function UnindexedList({ bags }: { bags: SearchIndexBagEntry[] }) {
+  const cli = useCliCommand()
+  return (
+    <div style={{
+      marginTop: 12,
+      maxHeight: 280,
+      overflowY: 'auto',
+      background: '#0d1117',
+      border: '1px solid #30363d',
+      borderRadius: 6,
+    }}>
+      {bags.map(b => (
+        <div
+          key={b.bag_id}
+          style={{
+            padding: '8px 12px',
+            borderBottom: '1px solid #21262d',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ color: '#58a6ff', fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {b.name}
             </div>
-            <CopyButton text={cli('index-frames', b.path)} />
+            <div style={{ color: '#8b949e', fontSize: 11, fontFamily: 'monospace' }}>
+              {b.missing_topics.join(', ')}
+            </div>
           </div>
-        ))}
-      </div>
+          <CopyButton text={cli('index-frames', b.path)} />
+        </div>
+      ))}
     </div>
   )
 }

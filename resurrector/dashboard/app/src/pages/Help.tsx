@@ -211,8 +211,8 @@ export default function Help() {
                   what you're looking for; results return ranked thumbnails.
                 </td>
                 <td style={tdStyle}>
-                  "Find that one moment in the recording I half-remember." Requires{' '}
-                  <Code>[vision]</Code> extra and an <Code>index-frames</Code> run first.
+                  "Find that one moment in the recording I half-remember." With the{' '}
+                  <Code>[vision]</Code> extra: <Code>scan</Code>, then <Code>index-frames</Code>.
                 </td>
               </tr>
               <tr>
@@ -301,7 +301,7 @@ export default function Help() {
                 ['resurrector quicklook bag.mcap', 'Compact terminal overview with sparklines'],
                 ['resurrector health bag.mcap', '0–100 quality score + per-topic breakdown'],
                 ['resurrector export bag.mcap -t /imu/data -f parquet -o ./out', 'Export topics'],
-                ['resurrector index-frames bag.mcap', 'Build CLIP embeddings (one-time)'],
+                ['resurrector index-frames bag.mcap', 'After scan: make camera frames searchable (one-time)'],
                 ['resurrector search-frames "robot arm" --save ./hits', 'Natural-language frame search'],
                 ['resurrector dashboard', 'Launch this dashboard'],
                 ['resurrector bridge playback bag.mcap', 'PlotJuggler-compatible WebSocket bridge'],

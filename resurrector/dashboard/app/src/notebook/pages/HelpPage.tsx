@@ -22,7 +22,7 @@ const CLI: [string, string][] = [
   ['resurrector info bag.mcap', 'Detailed summary of one bag'],
   ['resurrector health bag.mcap', '0–100 quality score + per-topic breakdown'],
   ['resurrector export bag.mcap -t /imu/data -f parquet -o ./out', 'Export topics'],
-  ['resurrector index-frames bag.mcap', 'Build CLIP embeddings (one-time)'],
+  ['resurrector index-frames bag.mcap', 'After scan: make camera frames searchable'],
   ['resurrector dashboard', 'Launch this dashboard'],
   ['resurrector bridge playback bag.mcap', 'PlotJuggler-compatible WebSocket bridge'],
 ]
