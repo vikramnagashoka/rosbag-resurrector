@@ -1,0 +1,29 @@
+// Synced rows on screen: names, exact timestamps, notes.
+
+import React from 'react'
+import { afterEach, expect, it } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import SyncTable from './SyncTable'
+
+afterEach(cleanup)
+
+it('keeps column names and nanoseconds, and marks what is missing', () => {
+  // Would catch: 1700000000123456789 shown as ...456800, ramp__data shown as
+  // ramp..data, columns past the 12th left out, and no word about held rows.
+  const extra = Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`arm__position.${i}`, 0.1 + 0.2]))
+  render(
+    <SyncTable resp={{
+      columns: ['timestamp_ns', 'late_ramp__data', ...Object.keys(extra)],
+      data: [{ timestamp_ns: 1700000000123456800, late_ramp__data: null, ...extra }],
+      total: 900, downsampled: false, t_sec: [0.123456789],
+      exact: { timestamp_ns: ['1700000000123456789'] },
+      notes: ['/late_ramp starts at 8 s.'],
+    } as unknown as React.ComponentProps<typeof SyncTable>['resp']} />)
+  expect(screen.getByText('1700000000123456789')).toBeTruthy()
+  expect(screen.getByRole('columnheader', { name: 'late_ramp__data' })).toBeTruthy()
+  expect(screen.getAllByText('0.3')).toHaveLength(14)
+  expect(screen.getByText('—')).toBeTruthy()
+  expect(screen.getByText('0.123s')).toBeTruthy()
+  expect(screen.getByText(/First 1 of 900 rows, 16 columns/)).toBeTruthy()
+  expect(screen.getByText('/late_ramp starts at 8 s.')).toBeTruthy()
+})

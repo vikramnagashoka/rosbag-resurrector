@@ -25,6 +25,7 @@ export function bagFields(b: Bag) {
   const score = b.health_score ?? 0
   return {
     bag: basename(b.path),
+    bagPath: b.path,
     bagId: b.id,
     health: score,
     tier: tierForScore(score),

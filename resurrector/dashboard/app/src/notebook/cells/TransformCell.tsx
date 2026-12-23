@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
-import { extractSeries } from './series'
+import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
+import { OP_PARAM } from '../types'
+import LineChart from './LineChart'
 import { Tabs, type TabItem } from '../Tabs'
 
 // `transform` cell body — the notebook home for the classic Transform editor.
@@ -34,22 +36,19 @@ interface Props {
   op?: string
   column?: string
   expression?: string
+  params?: Record<string, number>   // the op's numbers: factor, window, alpha, periods
   onRuntime?: (ms: number) => void
-  onPatch: (patch: { op?: string; column?: string; expression?: string }) => void
+  onPatch: (patch: {
+    op?: string; column?: string; expression?: string; params?: Record<string, number>
+  }) => void
 }
 
 export default function TransformCell({
-  bagId, topic, op, column, expression, onRuntime, onPatch,
+  bagId, topic, op, column, expression, params, onRuntime, onPatch,
 }: Props) {
   const [mode, setMode] = useState<'common' | 'expression'>(expression ? 'expression' : 'common')
   const [columns, setColumns] = useState<string[] | null>(null)
   const [colErr, setColErr] = useState<string | null>(null)
-
-  // Op-specific params (kept local — they don't need to survive collapse).
-  const [scaleFactor, setScaleFactor] = useState(1.0)
-  const [maWindow, setMaWindow] = useState(5)
-  const [lpAlpha, setLpAlpha] = useState(0.1)
-  const [shiftPeriods, setShiftPeriods] = useState(1)
 
   const [expr, setExpr] = useState(expression ?? '')
   const [preview, setPreview] = useState<TransformPreviewResponse | null>(null)
@@ -57,23 +56,28 @@ export default function TransformCell({
   const [error, setError] = useState<string | null>(null)
 
   const curOp = (op as TransformOp) ?? 'derivative'
+  const param = OP_PARAM[curOp]
+  const paramValue = param ? params?.[param.name] ?? param.initial : 0
 
-  // Discover the topic's numeric columns (same extraction the plot cell uses).
+  // The topic's numeric columns, signals first. It opens on one whose values
+  // change, not on header.stamp_sec.
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null); setColErr(null)
-    // max_points floor is 3 on the topic-data endpoint; we only need the
-    // column names, so ask for the minimum.
-    api.getTopicData(bagId, topic, { maxPoints: 3 })
+    setColumns(null); setColErr(null); setPreview(null); setError(null)
+    api.getTopicSeries(bagId, topic, { maxPoints: 200 })
       .then(r => {
         if (cancelled) return
-        const cols = extractSeries(r).map(s => s.label)
+        const lines = signalsFirst(toLines(r.series))
+        const cols = lines.map(l => l.label)
+        const first = defaultColumn(lines)
         setColumns(cols)
-        // Seed a column if none chosen yet.
-        if (!column && cols.length) onPatch({ column: cols[0] })
-        if (!op) onPatch({ op: 'derivative' })
-        if (!expr && cols.length) setExpr(`pl.col("${cols[0]}") * 2`)
+        onPatch({
+          op: op ?? 'derivative',
+          // Another topic's column doesn't exist here.
+          column: column && cols.includes(column) ? column : first,
+        })
+        if (!expr && first) setExpr(`pl.col("${first}") * 2`)
       })
       .catch(e => { if (!cancelled) setColErr(String(e?.message ?? e)) })
     return () => { cancelled = true }
@@ -82,55 +86,40 @@ export default function TransformCell({
 
   const body = useMemo(() => {
     if (mode === 'expression') {
-      return { bag_id: bagId!, topic: topic!, expression: expr, max_points: 400 }
+      return { bag_id: bagId!, topic: topic!, expression: expr, max_points: 800 }
     }
-    const params: Record<string, number> = {}
-    if (curOp === 'scale') params.factor = scaleFactor
-    if (curOp === 'moving_average') params.window = maWindow
-    if (curOp === 'low_pass') params.alpha = lpAlpha
-    if (curOp === 'shift') params.periods = shiftPeriods
-    return { bag_id: bagId!, topic: topic!, op: curOp, column: column ?? '', params, max_points: 400 }
-  }, [mode, bagId, topic, expr, curOp, column, scaleFactor, maWindow, lpAlpha, shiftPeriods])
+    return {
+      bag_id: bagId!, topic: topic!, op: curOp, column: column ?? '',
+      params: param ? { [param.name]: paramValue } : {}, max_points: 800,
+    }
+  }, [mode, bagId, topic, expr, curOp, column, param, paramValue])
 
   // Debounced live preview.
   const timer = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (bagId == null || !topic) return
-    if (mode === 'common' && !column) return
+    // Wait for the columns: a column picked on the last topic isn't one here.
+    if (mode === 'common' && (!column || !columns?.includes(column))) return
     if (mode === 'expression' && !expr.trim()) return
     window.clearTimeout(timer.current)
+    let cancelled = false   // a slow answer to older controls must not win
     timer.current = window.setTimeout(() => {
       setLoading(true); setError(null)
       const t0 = performance.now()
       api.previewTransform(body)
-        .then(r => { setPreview(r); onRuntime?.(performance.now() - t0) })
-        .catch(e => { setError(String(e?.message ?? e)); setPreview(null) })
-        .finally(() => setLoading(false))
+        .then(r => { if (!cancelled) { setPreview(r); onRuntime?.(performance.now() - t0) } })
+        .catch(e => { if (!cancelled) { setError(String(e?.message ?? e)); setPreview(null) } })
+        .finally(() => { if (!cancelled) setLoading(false) })
     }, 300)
-    return () => window.clearTimeout(timer.current)
+    return () => { cancelled = true; window.clearTimeout(timer.current) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [body])
+  }, [body, columns])
 
-  // Inline single-series chart from the preview data.
-  const chart = useMemo(() => {
-    if (!preview || !preview.data.length) return null
-    const key = preview.label
-    const pts = preview.data.map(r => ({ t: Number(r.timestamp_ns), v: Number(r[key]) }))
-      .filter(p => Number.isFinite(p.v))
-    if (!pts.length) return null
-    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity
-    for (const p of pts) {
-      tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t)
-      vMin = Math.min(vMin, p.v); vMax = Math.max(vMax, p.v)
-    }
-    const tSpan = tMax - tMin || 1
-    const vSpan = vMax - vMin || 1
-    const x = (t: number) => ((t - tMin) / tSpan) * 1000
-    const y = (v: number) => 10 + (1 - (v - vMin) / vSpan) * 180
-    const points = pts.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ')
-    const spanSec = tSpan / 1e9
-    return { points, spanSec, vMin, vMax }
-  }, [preview])
+  const lines = useMemo(
+    () => (preview ? [{ ...resultLine(preview), color: DERIVED_COLOR }] : []),
+    [preview],
+  )
+  const hasValues = lines.some(l => l.v.some(v => v !== null))
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
 
@@ -142,7 +131,7 @@ export default function TransformCell({
         selected={mode}
         onSelect={m => {
           setMode(m)
-          if (m === 'common') onPatch({ expression: undefined })
+          onPatch({ expression: m === 'common' ? undefined : expr })
         }}
       >
       {mode === 'common' ? (
@@ -156,38 +145,19 @@ export default function TransformCell({
           <label className="nb-tf-field">
             <span>Column</span>
             <select value={column ?? ''} onChange={e => onPatch({ column: e.target.value })}>
-              {colErr && <option value="">— error —</option>}
+              {colErr && <option value="">couldn’t load</option>}
               {columns == null && <option value="">loading…</option>}
               {columns?.length === 0 && <option value="">no numeric columns</option>}
               {columns?.map(c => <option key={c} value={c}>{c}</option>)}
             </select>
           </label>
-          {curOp === 'scale' && (
+          {param && (
             <label className="nb-tf-field nb-tf-param">
-              <span>Factor</span>
-              <input type="number" step={0.1} value={scaleFactor}
-                onChange={e => setScaleFactor(Number(e.target.value))} />
-            </label>
-          )}
-          {curOp === 'moving_average' && (
-            <label className="nb-tf-field nb-tf-param">
-              <span>Window</span>
-              <input type="number" min={1} value={maWindow}
-                onChange={e => setMaWindow(Math.max(1, Number(e.target.value)))} />
-            </label>
-          )}
-          {curOp === 'low_pass' && (
-            <label className="nb-tf-field nb-tf-param">
-              <span>Alpha</span>
-              <input type="number" step={0.05} min={0.01} max={1} value={lpAlpha}
-                onChange={e => setLpAlpha(Number(e.target.value))} />
-            </label>
-          )}
-          {curOp === 'shift' && (
-            <label className="nb-tf-field nb-tf-param">
-              <span>Periods</span>
-              <input type="number" step={1} value={shiftPeriods}
-                onChange={e => setShiftPeriods(Number(e.target.value))} />
+              <span>{param.label}</span>
+              <input
+                type="number" step={param.step} min={param.min} max={param.max} value={paramValue}
+                onChange={e => onPatch({ params: { ...params, [param.name]: Number(e.target.value) } })}
+              />
             </label>
           )}
         </div>
@@ -208,30 +178,23 @@ export default function TransformCell({
       </Tabs>
 
       <div className="nb-tf-preview">
-        {error ? (
-          <div className="nb-cell-loading">{error}</div>
-        ) : chart ? (
+        {error || colErr ? (
+          <div className="nb-cell-loading" role="alert">{error ?? colErr}</div>
+        ) : preview && preview.scalar !== undefined ? (
+          <div className="nb-query-scalar">{preview.label} = {String(preview.scalar ?? 'no value')}</div>
+        ) : preview && !hasValues ? (
+          <div className="nb-cell-loading">The result holds no values: every message is missing one, or gives NaN.</div>
+        ) : preview ? (
           <>
             <div className="nb-tf-legend">
               <span className="nb-legend-swatch" style={{ background: DERIVED_COLOR }} />
-              {preview!.label}
+              {preview.label}
               <span className="nb-plot-meta">
-                {preview!.total.toLocaleString()} msgs · ↓{preview!.data.length}
-                {loading && ' · updating…'}
+                {drawnLine(preview.total, preview.downsampled, lines)}
+                {loading && ', updating…'}
               </span>
             </div>
-            <div className="nb-chart-wrap">
-              <svg className="nb-chart" viewBox="0 0 1000 200" preserveAspectRatio="none">
-                {[50, 100, 150].map(gy => (
-                  <line key={gy} x1="0" x2="1000" y1={gy} y2={gy} stroke="#f0ebe1" strokeWidth="1" />
-                ))}
-                <polyline points={chart.points} fill="none" stroke={DERIVED_COLOR}
-                  strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-              </svg>
-              <div className="nb-chart-xaxis">
-                {[0, 0.25, 0.5, 0.75, 1].map((f, i) => <span key={i}>{(chart.spanSec * f).toFixed(1)}s</span>)}
-              </div>
-            </div>
+            <LineChart lines={lines} />
           </>
         ) : (
           <div className="nb-cell-loading">{loading ? 'Computing transform…' : 'Adjust the controls to preview.'}</div>

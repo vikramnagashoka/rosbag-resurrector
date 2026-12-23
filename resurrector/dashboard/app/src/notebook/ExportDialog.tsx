@@ -3,6 +3,7 @@ import { api, Capability, ExportPreset } from '../api'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportFailure from '../components/ExportFailure'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useDialog } from '../lib/useDialog'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -51,6 +52,7 @@ export default function ExportDialog({
   undecodableTopics?: string[]
   onClose: () => void
 }) {
+  const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
@@ -127,7 +129,7 @@ export default function ExportDialog({
 
   return (
     <div className="nb-modal-backdrop" onClick={onClose}>
-      <div className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
 
         {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
