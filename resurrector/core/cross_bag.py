@@ -146,10 +146,10 @@ def difference_of_bags(
         ValueError: A bag doesn't have the topic or the column.
     """
     sides = []
-    for path, offset in zip((bag_a, bag_b), offsets_sec):
+    for path, offset, name in zip((bag_a, bag_b), offsets_sec, unique_labels([bag_a, bag_b])):
         view, start, _ = _open_topic(user_path(path), topic)
         # On one axis: nanoseconds from the bag's start, shifted by its offset.
-        sides.append((view, start - round(offset * 1e9), Path(path).name))
+        sides.append((view, start - round(offset * 1e9), name))
     flip = sides[0][0].message_count < sides[1][0].message_count
     if flip:
         sides.reverse()
@@ -158,7 +158,8 @@ def difference_of_bags(
 
     def chunks(view, zero: int, name: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         for chunk in view.iter_chunks(chunk_size=50_000):
-            if chunk.height and column in chunk.columns:
+            kind = chunk.schema.get(column)
+            if chunk.height and kind is not None and (kind.is_numeric() or kind == pl.Boolean):
                 has_column.add(name)
                 v = chunk[column].cast(pl.Float64, strict=False).to_numpy()
                 yield chunk["timestamp_ns"].to_numpy() - zero, np.where(np.isfinite(v), v, np.nan)

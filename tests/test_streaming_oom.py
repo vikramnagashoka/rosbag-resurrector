@@ -931,6 +931,43 @@ def test_chunked_template_bounded(agent_bags):
 
 
 # ---------------------------------------------------------------------------
+# Compare runs' difference: two bags read side by side
+# ---------------------------------------------------------------------------
+
+_DIFFERENCE_CHILD = """
+import json, resource, sys
+from resurrector import BagFrame
+from resurrector.core.cross_bag import difference_of_bags
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+for _ in BagFrame(sys.argv[1]).time_slice(0, 0.01)["/imu/data"].iter_chunks():
+    pass
+before = peak_bytes()
+t, v = difference_of_bags(sys.argv[1], sys.argv[1], "/imu/data", "linear_acceleration.x")
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "points": len(t), "largest": float(abs(v).max())}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_difference_of_bags_bounded(agent_bags):
+    """One chunk of each bag in memory, not two whole topics."""
+    runs = {}
+    for label, path in agent_bags.items():
+        proc = subprocess.run([sys.executable, "-c", _DIFFERENCE_CHILD, str(path)],
+                              capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        runs[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert runs[label]["points"] <= 2000 and runs[label]["largest"] == 0.0
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    print(f"difference_of_bags: {small:.0f} MB on 100 s, {big:.0f} MB on 800 s")
+    assert big < 300, f"peak RSS delta {big:.1f} MB > 300 MB on the 8x bag"
+    assert big - small < 40, f"peak RSS grew from {small:.1f} to {big:.1f} MB with the bag"
+
+
+# ---------------------------------------------------------------------------
 # index-frames: one batch of frames and embeddings in memory
 # ---------------------------------------------------------------------------
 

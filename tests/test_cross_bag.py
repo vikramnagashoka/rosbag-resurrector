@@ -9,12 +9,13 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+from mcap_ros2.writer import Writer
 
 from resurrector.core.cross_bag import (
     _interpolated, align_bags_by_offset, difference_of_bags, unique_labels,
 )
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
-from tests.fixtures.run_bags import write_run
+from tests.fixtures.run_bags import T0, write_run
 
 
 @pytest.fixture
@@ -175,7 +176,20 @@ class TestDifferenceOfBags:
 
     def test_names_the_bag_without_the_field(self, tmp_dir):
         a = write_run(tmp_dir / "a.mcap", self._wave(10))
-        with pytest.raises(ValueError, match="a.mcap.*'nope'"):
+        with pytest.raises(ValueError, match="'a'.*'nope'"):
             difference_of_bags(a, a, "/signal", "nope")
         with pytest.raises(ValueError, match="does not contain topic '/nope'"):
             difference_of_bags(a, a, "/nope", "data")
+        # Would catch: two bags called run.mcap taken for one, so the field
+        # only one of them has gave no error and an empty difference.
+        full = write_run(tmp_dir / "run_a" / "run.mcap", self._wave(10))
+        text = tmp_dir / "run_b" / "run.mcap"
+        text.parent.mkdir()
+        with open(text, "wb") as f:
+            writer = Writer(f)
+            schema = writer.register_msgdef("std_msgs/msg/String", "string data")
+            for i in range(10):
+                writer.write_message("/signal", schema, {"data": "x"}, T0 + i, T0 + i)
+            writer.finish()
+        with pytest.raises(ValueError, match="'run_b/run' has no numbers"):
+            difference_of_bags(full, text, "/signal", "data")
