@@ -1070,9 +1070,10 @@ def _declared_types(info, columns: list[str]) -> dict[str, str]:
     return found
 
 
-def _left_out(bf: BagFrame, topic: str) -> dict[str, str]:
-    """What this topic's tables leave out, and what each field holds (from its first messages)."""
-    return _view(bf, topic, None, None).left_out_fields()
+def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int) -> dict[str, str]:
+    """What this topic's tables leave out, and what each field holds, from its first messages in
+    the window (elsewhere the bag may be damaged)."""
+    return _view(bf, topic, s_ns, stop_ns).left_out_fields()
 
 
 def _note_left_out(out: dict[str, Any], left: dict[str, Any]) -> None:
@@ -1087,12 +1088,12 @@ _ITER_MESSAGES = "for m in BagFrame(bag)[topic].iter_messages(): m.data[...]"
 _LEFT_OUT_NOTE = f"Not in any table. Read them in Python: {_ITER_MESSAGES}"
 
 
-def _no_field(bf: BagFrame, info, missing: list[str], chunk) -> ToolError:
+def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns: int) -> ToolError:
     """The error for names that aren't columns: the topic's fields with their types, and what
     no table holds. ``chunk`` is some of the topic's rows."""
     columns = [c for c in chunk.columns if c != "timestamp_ns"]
     declared = _declared_types(info, columns)
-    left = _left_out(bf, info.name)
+    left = _left_out(bf, info.name, s_ns, stop_ns)
     data: dict[str, Any] = {}
     budget.put_list(data, "fields", [{"field": c, "type": declared.get(c) or _kind(chunk.schema[c])} for c in columns],
                     FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")
@@ -1159,13 +1160,16 @@ def _typical_interval_ns(bf: BagFrame, info) -> float | None:
     from every message of a small topic, else from a sample of the message index."""
     from resurrector.ingest.health_check import EXACT_MESSAGES
 
-    middle = 0.0
-    if 2 <= info.message_count <= EXACT_MESSAGES:
+    middle, exact = 0.0, info.message_count <= EXACT_MESSAGES
+    if 2 <= info.message_count and exact:
         import statistics
 
-        times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name]))
-        middle = float(statistics.median(b - a for a, b in zip(times, times[1:])))
-    elif info.message_count > EXACT_MESSAGES:
+        try:
+            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name]))
+            middle = float(statistics.median(b - a for a, b in zip(times, times[1:])))
+        except DamagedBagError:  # perhaps outside the caller's window, which then still reads
+            exact = False
+    if not exact:
         middle = bf._parser.typical_timing().get(info.name, (0.0, 0.0))[0]
     if middle > 0:
         return middle
@@ -1765,7 +1769,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
             if first_ts is None:
                 first_ts = int(ts[0])
                 if fields and (missing := [f for f in fields if f not in chunk.columns]):
-                    raise _no_field(bf, info, missing, chunk)
+                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
             count += len(ts)
             if gap_ns:
                 seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
@@ -1810,7 +1814,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
     _note_failures(out, failures)
-    _note_left_out(out, _left_out(bf, topic))
+    _note_left_out(out, _left_out(bf, topic, s_ns, stop_ns))
     single = {c for c, t in _declared_types(info, list(stats)).items() if t == "float32"}
     if not stats:
         out["fields"] = {}
@@ -1982,7 +1986,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
             if not kinds:
                 missing = [f for f in fields if f not in chunk.columns or _kind(chunk.schema[f]) == "other"]
                 if missing:
-                    raise _no_field(bf, info, missing, chunk)
+                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
                 kinds = {f: _kind(chunk.schema[f]) for f in fields}
                 single = {c for c, t in _declared_types(info, fields).items() if t == "float32"}
             for f in fields:
@@ -2323,7 +2327,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
                 continue
             if missing := [n for n in names if n not in chunk.columns]:
                 if not seen:
-                    raise _no_field(bf, info, missing, chunk)
+                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
                 # A field with no value in this whole chunk has no column in it.
                 chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
             seen += chunk.height
@@ -2386,7 +2390,8 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     Use it around an event ("why did the robot stop at 222 s?"): pass a
     window a few seconds either side. Counts messages per topic in the window
     without decoding, and lists health issues whose time range overlaps it.
-    Uses the cached health report (one full pass per bag, then instant).
+    Uses the cached health report (one full pass per bag, then instant);
+    on a bag with a damaged part elsewhere, ``health_note`` replaces it.
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
     has its full count in ``*_total`` and says how to get the rest. Pass
     ``topics`` to look at only those (bag_summary names them all). A message
@@ -2409,7 +2414,11 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
         t["overall_rate_hz"] = budget.round_sig(overall[t["topic"]]) if overall[t["topic"]] else None
     active_names = {t["topic"] for t in active}
     silent = [t.name for t in bf.metadata.topics if t.message_count > 0 and t.name not in active_names]
-    h = _health(bf)
+    unchecked = None
+    try:
+        h = _health(bf)
+    except UnreadableBagError as x:  # it reads the whole bag; this window was read above
+        h, unchecked = {"issues": [], "score": None}, x
     overlapping = []
     for i in h["issues"]:
         a, b = i.get("start_sec"), i.get("end_sec")
@@ -2436,6 +2445,9 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     rest = "Pass topics=[...] for others; bag_summary names them all."
     budget.put_list(out, "active_topics", active, 30, f"Busiest first. {rest}")
     budget.put_list(out, "silent_topics", silent, 50, f"In bag order. {rest}")
+    if unchecked is not None:
+        out["health_note"] = f"Health wasn't checked: that takes the whole bag, and {bag_problem(unchecked)}"
+        return out
     # health_check can't stand in here: its own cap may stop before this window.
     budget.put_list(out, "health_issues", overlapping, 30,
                     "Most severe first, then earliest. Pass a shorter start=/end=, or topics=[...], for the rest.")
@@ -2660,7 +2672,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if columns_total > 12:
         out["preview_note"] = f"The preview has the first 12 of {columns_total} columns; the file has them all."
     _note_failures(out, failures)
-    held = [{"topic": t, "field": k, "holds": v} for t in topics for k, v in _left_out(bf, t).items()
+    held = [{"topic": t, "field": k, "holds": v} for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()
             if not k.endswith("covariance")]
     if held:
         budget.put_list(out, "fields_left_out", held, 20, "topic_stats(topic=...) lists each topic's.")

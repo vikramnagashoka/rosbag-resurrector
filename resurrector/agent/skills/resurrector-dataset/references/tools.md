@@ -193,7 +193,8 @@ Explain a time window: which topics were active, which went silent, and overlapp
 Use it around an event ("why did the robot stop at 222 s?"): pass a
 window a few seconds either side. Counts messages per topic in the window
 without decoding, and lists health issues whose time range overlaps it.
-Uses the cached health report (one full pass per bag, then instant).
+Uses the cached health report (one full pass per bag, then instant);
+on a bag with a damaged part elsewhere, ``health_note`` replaces it.
 Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
 has its full count in ``*_total`` and says how to get the rest. Pass
 ``topics`` to look at only those (bag_summary names them all). A message
