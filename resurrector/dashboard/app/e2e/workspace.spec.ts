@@ -294,6 +294,12 @@ test.describe('classic Explorer', () => {
     expect(Math.abs(a - 10)).toBeLessThan(0.1)
     expect(Math.abs(b - 12)).toBeLessThan(0.1)
 
+    // The line is drawn at those seconds, not from 0 again.
+    const drawn = () => page.locator('div:not([role=region]) > .js-plotly-plot')
+      .evaluate((el: any) => [el.data[0].x[0], el.data[0].x.at(-1)] as number[])
+    await expect.poll(async () => Math.abs((await drawn())[0] - a)).toBeLessThan(0.05)
+    expect(Math.abs((await drawn())[1] - b)).toBeLessThan(0.05)
+
     const again = page.waitForResponse(r => /topics\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
     await dragOver(page, plotArea(page), 0.25, 0.75)
     const { series } = await (await again).json()
@@ -451,7 +457,7 @@ test.describe('classic Explorer', () => {
     await expect(page.getByRole('button', { name: /msgs$/ })).toHaveCount(10)   // 29 and 290 to 298
   })
 
-  test('the Sync tab shows every column and why it can’t align', async ({ page }) => {
+  test('the Sync tab shows every column and says which rows it shows', async ({ page }) => {
     // Would catch: 12 columns and 50 rows shown as if that were all.
     await page.goto(`/classic/bag/${bag.id}`)
     await topicRow(page, '/ramp').click()
