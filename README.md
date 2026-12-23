@@ -18,9 +18,9 @@ A pandas-like data analysis tool for **ROS 2 (MCAP)** bag files — with automat
 
 **No ROS installation required.** Works on Linux, macOS, and Windows with just `pip install`.
 
-> "We have terabytes of rosbag data and no good way to work with it after recording. Every time someone wants to analyze something, they write throwaway scripts to convert to CSV. Most bags never get analyzed at all."
+> "Whenever analyzing rosbags, I seem to be writing some one time off pre-processing scripts and end up converting data into jpg / csv files. Sometimes I never get to analyze data for this additional step, and end up with a graveyard of soon-to-be-analyzed rosbags."
 >
-> — [The Rosbag Graveyard](https://discourse.ros.org/), a shared frustration across the robotics community
+> — [The rosbag graveyard](https://discourse.openrobotics.org/t/the-rosbag-graveyard/35866), ROS Discourse, January 2024
 
 ## Install
 
@@ -316,6 +316,8 @@ pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (i
 pip install 'rosbag-resurrector[watch]'         # auto-index new bags as they appear
 pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
+pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
+pip install 'rosbag-resurrector[publish]'       # publish a dataset to the Hugging Face Hub
 pip install 'rosbag-resurrector[ros1]'          # ROS 1 .bag support via rosbags
 ```
 
@@ -391,6 +393,19 @@ config = HealthConfig(
 )
 report = bf.health_report(config=config)
 ```
+
+### Explain a time window
+
+What happened between 12 s and 18 s? In the dashboard, drag across a plot and press **✦ Explain**. From a terminal, `report` writes the same answer to a file you can share, with the evidence behind it:
+
+```bash
+resurrector report run.mcap --start 12 --end 18 -o incident.html
+resurrector report run.mcap --start 12 --end 18 --baseline good_run.mcap -o incident.html
+```
+
+The answer states only facts read from the bag: how many messages each topic sent in the window against its usual rate, which topics went silent, and the health issues that overlap it. The base install builds it from a template, on your machine.
+
+For a written explanation by a Claude model, install the `[copilot]` extra and set `ANTHROPIC_API_KEY`. The dashboard's Explain then uses it, and `report` does with `--llm`. That sends those facts to Anthropic's API: topic names and types, message counts and rates, the health issues and the bag's file name. It sends no messages, images or other bag contents.
 
 ### Pandas-Like API
 
@@ -477,7 +492,7 @@ resurrector search-frames "robot arm reaching" --save ./results
 Frames are matched by a CLIP model that runs on your machine; nothing is sent anywhere. The model (about 600 MB) downloads on first use, and works offline after that.
 
 - **What gets indexed:** every camera in the bag, or the one you name with `--topic`. `index-frames` looks at 5 frames per second (`--sample-hz`) and leaves out a frame that looks the same as the last one, but indexes at least one per second. A small object that enters a still scene counts as a change.
-- **What a result says:** the bag, the camera, and the time in seconds from the start of the bag, as `trim` and the plots use. `--clips` joins matching frames into one result per moment; a pause longer than `--clip-duration` (2 s by default) starts a new clip.
+- **What a result says:** the bag, the camera, and the time in seconds from the start of the bag, as in the plots, `time_slice` and `report`. `--clips` joins matching frames into one result per moment; a pause longer than `--clip-duration` (2 s by default) starts a new clip.
 - **Rebuilding an index:** `resurrector index-frames <bag-or-folder> --force`. Do this once for bags indexed before v0.10.0: they have one camera each, and few frames from a camera that doesn't move. Searches keep working on the old embeddings until the new ones are ready.
 
 **Python API:**
@@ -778,6 +793,21 @@ resurrector info experiment.mcap
 resurrector health experiment.mcap
 resurrector health /path/to/bags/ --format json --output report.json
 
+# Quality gate for CI: exits 1 on an error-level problem, or ranks a folder's outliers
+resurrector qc experiment.mcap --fail-on-error
+resurrector qc /path/to/bags/ --anomalies --json qc.json
+
+# A bag contract: write one from a good bag, then check others against it
+resurrector contract init good_run.mcap
+resurrector contract check experiment.mcap --fail-on-violation
+
+# Metrics against a baseline: capture it once, then gate on regressions
+resurrector benchmark good_run.mcap --metrics metrics.json --baseline baseline.json --update-baseline
+resurrector benchmark experiment.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
+
+# Explain a time window in a report you can share (.html or .md)
+resurrector report experiment.mcap --start 12 --end 18 -o incident.html
+
 # List indexed bags with filtering
 resurrector list --after 2025-01-01 --has-topic /camera/rgb --min-health 70
 
@@ -806,13 +836,35 @@ resurrector dataset add-version my-dataset 1.0 \
 resurrector dataset export my-dataset 1.0 --output ./datasets
 resurrector dataset list
 
+# Publish an exported dataset to the Hugging Face Hub ([publish] extra); --dry-run only writes its card
+resurrector publish ./datasets/my-dataset/1.0 --repo-id your-name/my-dataset --dry-run
+
+# Camera frames: export them, or make them searchable and search ([vision] extra)
+resurrector export-frames experiment.mcap --topic /camera/rgb --output ./frames
+resurrector index-frames experiment.mcap
+resurrector search-frames "robot arm reaching"
+
 # Launch web dashboard
 resurrector dashboard --port 8080
 
 # Bridge — stream bag data over WebSocket
 resurrector bridge playback experiment.mcap --speed 2.0 --loop --port 9090
 resurrector bridge live --topic /imu/data --port 9090
+
+# Coding agents: install the MCP server and skills, see what's installed, remove it
+resurrector agent install
+resurrector agent status
+resurrector agent uninstall
+# Run one agent tool yourself, or start the server by hand
+resurrector tool bag_summary --bag experiment.mcap
+resurrector mcp
+
+# Check the install, and make a sample bag
+resurrector doctor
+resurrector demo
 ```
+
+Every command has `--help` with its options and examples.
 
 ## Where Resurrector fits
 
@@ -820,13 +872,13 @@ resurrector bridge live --topic /imu/data --port 9090
 - **Health checks built in.** Catch dropped messages, rate drops, and gaps without writing a custom validator. Configurable thresholds.
 - **Multi-stream sync.** `bf.sync(["/imu", "/joint_states"], method="nearest")` returns one aligned DataFrame.
 - **ML-ready export.** Parquet, HDF5, CSV, Zarr, NumPy, plus first-class **LeRobot** and **RLDS** writers for Hugging Face / OpenX-style training pipelines.
-- **Cross-bag overlay.** Compare the same topic across multiple bags on one chart — the kind of "did the new firmware change the gait?" workflow nobody else handles cleanly.
+- **Cross-bag overlay.** Compare the same topic across multiple bags on one chart — the "did the new firmware change the gait?" question, with a per-bag time offset, the difference between two runs and statistics for each.
 - **Memory bounds you can trust.** See [Performance contract](#performance-contract).
 - **PlotJuggler-compatible WebSocket bridge.** When the ad-hoc analysis is done, hand the data straight to PlotJuggler for live plotting.
 
 For interactive 3D scene viewing, TF tree visualization, marker rendering, and live ROS connection, **use Foxglove**. For super-fast OpenGL time-series plotting with millions of points, **use PlotJuggler**. For pure-Python rosbag1/rosbag2 read+write with custom message types, **use [rosbags](https://pypi.org/project/rosbags/)**.
 
-A more honest comparison, narrowed to what Resurrector is built for:
+How they compare on what Resurrector is built for (checked December 2026). Everything in the Resurrector column runs on your machine, free, without an account:
 
 | Capability | Resurrector | Foxglove | PlotJuggler | rosbags |
 |---|---|---|---|---|
@@ -834,9 +886,9 @@ A more honest comparison, narrowed to what Resurrector is built for:
 | Built-in health checks (dropped msgs, rate drops, gaps) | Yes | No | No | No |
 | Multi-stream timestamp sync | Yes (3 methods) | Visual only | Visual only | No |
 | ML-export to LeRobot / RLDS | Yes | No | No | No |
-| Cross-bag overlay (same topic, multiple bags) | Yes | No | No | No |
-| Semantic frame search (CLIP) | Yes | No | No | No |
-| Versioned dataset bundles | Yes | No | No | No |
+| Cross-bag overlay (same topic, multiple bags) | Yes | Yes | Yes | No |
+| Semantic frame search | Yes, on your machine | Beta, on hosted sites | No | No |
+| Versioned datasets | Yes, local files | Yes, hosted | No | No |
 | Bounded-memory streaming (per the [contract](#performance-contract)) | Yes | N/A | N/A | Partial |
 
 ## Supported Formats
@@ -906,7 +958,7 @@ That rule applies to: dashboard plotting, sync, health checks, density, cross-ba
 
 Two formats are explicit exceptions: **NumPy `.npz`** is bounded by total converted-array size and hard-capped at 1 M rows (use Parquet for larger topics — clear `LargeTopicError` is raised). The eager **`bf["/topic"].to_polars()`** path materializes the full topic and refuses topics > 1 M messages unless the user passes `force=True`.
 
-The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 120,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
+The contract is verified by [tests/test_streaming_oom.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/tests/test_streaming_oom.py), which builds synthetic bags of 32,500 to 960,000 messages and checks each workflow's peak RSS against a fixed budget. Run it locally with `pytest -m slow`; CI runs it on every push in the `memory-regression` job.
 
 ### Tuning the bounds
 
@@ -942,11 +994,8 @@ git clone https://github.com/vikramnagashoka/rosbag-resurrector.git
 cd rosbag-resurrector
 pip install -e ".[dev]"
 
-# Generate test bags
-python tests/fixtures/generate_test_bags.py
-
-# Run tests (about 1,950; the slow memory-regression tier runs with -m slow)
-pytest tests/ -v
+# Run tests (4,000+; they build their own bags). The slow memory tests run with -m slow
+pytest tests/
 
 # Build dashboard frontend
 cd resurrector/dashboard/app

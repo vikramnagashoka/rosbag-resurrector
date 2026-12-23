@@ -2680,7 +2680,7 @@ def search_frames_cmd(
     Backed by CLIP embeddings stored in the DuckDB index. The query is
     embedded once, then compared against every frame embedding via cosine
     similarity. Results are ranked by similarity and printed as a table.
-    Times are seconds from the start of the bag, as `trim` takes them.
+    Times are seconds from the start of the bag, as `report` takes them.
 
     Preconditions:
       1. `pip install 'rosbag-resurrector[vision]'` to install the CLIP
