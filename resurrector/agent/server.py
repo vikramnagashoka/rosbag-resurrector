@@ -920,6 +920,11 @@ def _can_listen(port: int) -> OSError | None:
     """None when 127.0.0.1:``port`` is free, else what binding it raised."""
     import socket
 
+    # Not only a bind: with SO_REUSEADDR macOS lets 127.0.0.1:8765 be bound next to another program's 0.0.0.0:8765.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return OSError(errno.EADDRINUSE, "Address already in use")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         if os.name != "nt":  # as the server binds: a port that only just closed is free (Windows means share it)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

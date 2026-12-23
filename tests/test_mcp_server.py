@@ -1711,21 +1711,22 @@ class TestHttpAddress:
     second copy ended in a traceback."""
 
     @staticmethod
-    def taken():
+    def taken(host="127.0.0.1"):
         import socket
 
         s = socket.socket()
-        s.bind(("127.0.0.1", 0))
+        s.bind((host, 0))
         s.listen()
         return s, s.getsockname()[1]
 
-    def test_a_port_in_use_is_named_with_a_free_one(self):
+    @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+    def test_a_port_in_use_is_named_with_a_free_one(self, host):
         from typer.testing import CliRunner
 
         from resurrector.agent.server import port_problem
         from resurrector.cli.main import app
 
-        s, port = self.taken()
+        s, port = self.taken(host)
         try:
             said = port_problem(port)
             assert said.startswith(f"Port {port} is in use. Try --port ")
