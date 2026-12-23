@@ -26,8 +26,8 @@ def search(
       ``health:<N``                    Health score strictly less than N
       ``health:>=N`` / ``health:<=N``  Inclusive variants
       ``tag:<key>:<value>``            Has this exact tag
-      ``after:YYYY-MM-DD``             Recorded on or after this date
-      ``before:YYYY-MM-DD``            Recorded on or before this date
+      ``after:YYYY-MM-DD``             Recorded on or after this date (UTC)
+      ``before:YYYY-MM-DD``            Recorded before this date (UTC)
       ``<plain text>``                 Substring match against the file path
       ===============================  ===========================================
 
@@ -38,7 +38,11 @@ def search(
 
     Returns:
         List of bag dicts (each has ``id``, ``path``, ``health_score``,
-        ``duration_sec``, ``recorded_at``, etc.). Empty list if no matches.
+        ``duration_sec``, ``start_time_ns``, ``topics``, etc.), at most 100,
+        newest first. Empty list if no matches.
+
+    Raises:
+        ValueError: A term can't be read, such as ``health:high``.
 
     Example::
 

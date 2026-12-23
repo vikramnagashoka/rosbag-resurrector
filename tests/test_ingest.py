@@ -282,6 +282,22 @@ class TestIndexer:
         assert len(results) == 0
         index.close()
 
+    def test_search_by_health(self, tmp_dir, healthy_bag):
+        # Would have caught: health:>=80, the search() docstring's own example, raising
+        # "invalid literal for int(): '=80'".
+        index = BagIndex(tmp_dir / "test.db")
+        bag_id = index.upsert_bag(scan_path(healthy_bag)[0], parse_bag(healthy_bag).get_metadata())
+        index.update_health_score(bag_id, 80)
+        found = {q: len(index.search(f"health:{q}")) for q in
+                 (">=80", ">80", ">79", "<=80", "<80", "80", "=80", "81")}
+        assert found == {">=80": 1, ">80": 0, ">79": 1, "<=80": 1, "<80": 0, "80": 1, "=80": 1, "81": 0}
+        for bad in ("health:high", "health:", "health:>", "health:>80;DROP"):
+            with pytest.raises(ValueError, match="Can't read .* such as health:>80"):
+                index.search(bad)
+        with pytest.raises(ValueError, match="Write it as 2025-01-31"):
+            index.search("after:yesterday")
+        index.close()
+
     def test_list_bags(self, tmp_dir, healthy_bag, short_bag):
         index = BagIndex(tmp_dir / "test.db")
         for bag_path in [healthy_bag, short_bag]:
