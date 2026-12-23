@@ -82,7 +82,7 @@ class TestSelfCommand:
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "executable", str(exe))
         link = tmp_path / "resurrector"
-        monkeypatch.setattr(invocation, "FROZEN_LINK", link)
+        monkeypatch.setattr(invocation, "DEB_COMMAND", link)
         assert invocation.self_command() == [str(exe)]
         link.symlink_to(exe)
         assert invocation.self_command() == [str(link)] and invocation.this_executable() == link

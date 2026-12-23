@@ -42,7 +42,7 @@ from pathlib import Path
 
 COMMAND = "resurrector"
 DIST = "rosbag-resurrector"
-FROZEN_LINK = Path("/usr/bin/resurrector")  # made by packaging/ubuntu/build_deb.sh
+DEB_COMMAND = Path("/usr/bin/resurrector")  # made by packaging/ubuntu/build_deb.sh
 
 # PowerShell on Windows (the default terminal there), POSIX sh elsewhere.
 WINDOWS = os.name == "nt"
@@ -79,7 +79,7 @@ def _frozen_executable() -> Path:
     the path that survives an upgrade which moves the files behind it."""
     exe = Path(sys.executable)
     try:
-        return FROZEN_LINK if FROZEN_LINK.is_symlink() and FROZEN_LINK.samefile(exe) else exe
+        return DEB_COMMAND if DEB_COMMAND.is_symlink() and DEB_COMMAND.samefile(exe) else exe
     except OSError:  # a broken link
         return exe
 
