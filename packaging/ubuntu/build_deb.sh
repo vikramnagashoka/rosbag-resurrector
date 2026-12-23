@@ -1,9 +1,9 @@
 #!/bin/bash
 # Create an Ubuntu .deb package from the PyInstaller output.
 #
-# Prerequisites:
-#   sudo apt-get install ruby-dev build-essential
-#   sudo gem install fpm
+# Prerequisites, besides the ones for the build itself (see ../Makefile):
+#   sudo apt install ruby && sudo gem install fpm
+#   python must be the one PyInstaller is installed in (libc_needed.py uses it)
 #
 # Usage:
 #   bash packaging/ubuntu/build_deb.sh [version]   # default: pyproject.toml's
@@ -37,13 +37,19 @@ chmod +x "$DIST_DIR/resurrector"
 # Stage the command at /usr/bin: Debian packages must not install files under
 # /usr/local (Policy 9.1.2). Releases up to 0.9.0 used /usr/local/bin; dpkg
 # removes that file when this package upgrades one of them, because the new
-# version no longer ships it (Policy 6.6).
+# version no longer ships it (Policy 6.6). postinst.sh keeps the folder.
 STAGING="$DIST_DIR/deb-staging"
 rm -rf "$STAGING"
 mkdir -p "$STAGING/usr/bin"
 cp "$DIST_DIR/resurrector" "$STAGING/usr/bin/resurrector"
 
-DEB="$DIST_DIR/rosbag-resurrector_${VERSION}_amd64.deb"
+# PyInstaller builds for the machine it runs on, so the package is for that
+# machine's architecture and for its glibc or newer.
+ARCH="$(dpkg --print-architecture)"
+LIBC="$(python "$SCRIPT_DIR/libc_needed.py" "$DIST_DIR/resurrector")"
+echo "Architecture: $ARCH, needs glibc $LIBC or newer"
+
+DEB="$DIST_DIR/rosbag-resurrector_${VERSION}_${ARCH}.deb"
 # fpm refuses to overwrite its output, so a rebuild would stop here.
 rm -f "$DEB"
 
@@ -57,8 +63,8 @@ fpm \
     --url "https://github.com/vikramnagashoka/rosbag-resurrector" \
     --maintainer "RosBag Resurrector Contributors" \
     --license "MIT" \
-    --architecture amd64 \
-    --depends "libc6 >= 2.17" \
+    --architecture "$ARCH" \
+    --depends "libc6 >= $LIBC" \
     --after-install "$SCRIPT_DIR/postinst.sh" \
     --category "science" \
     -p "$DEB" \
