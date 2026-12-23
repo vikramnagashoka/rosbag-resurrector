@@ -286,3 +286,17 @@ class TestTransformPreview:
         detail = r.json()["detail"]
         assert says in detail
         assert "Error:" not in detail and "\n" not in detail
+
+
+@pytest.mark.asyncio
+async def test_sync_says_where_values_are_held(client, known):
+    # Would catch: 8 s of a topic's first value, repeated before it was ever
+    # recorded, shown like measurements; or the note on rows left blank.
+    url = f"/api/bags/{known[1]}/sync"
+    for method in ("nearest", "interpolate", "sample_and_hold"):
+        body = (await client.get(url, params={
+            "topics": "/ramp,/late_ramp", "method": method, "limit": 10_000})).json()
+        held = [row for row, t in zip(body["data"], body["t_sec"])
+                if t < 7.9 and row["late_ramp__data"] is not None]
+        assert bool(held) == (
+            "Rows before /late_ramp starts (8.00 s) show its first value." in body["notes"]), method

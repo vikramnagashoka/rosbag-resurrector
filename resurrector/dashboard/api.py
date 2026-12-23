@@ -40,7 +40,7 @@ from resurrector.core.paths import (
     resurrector_home, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
-from resurrector.dashboard.series import bag_seconds, exact_integers, series_json
+from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, series_json
 
 app = FastAPI(
     title="RosBag Resurrector",
@@ -805,6 +805,8 @@ async def get_synced_data(
     the first ``limit`` rows for inspection. ``t_sec`` has each row's time
     in seconds from the bag's start, and ``exact`` the integer columns too
     long for a JavaScript number (nanosecond timestamps), as text.
+    ``notes`` says where a topic's first or last value fills rows outside
+    the time it was recorded.
     """
     index = _get_index()
     try:
@@ -819,6 +821,7 @@ async def get_synced_data(
         df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
 
         total = df.height
+        notes = held_value_notes(df, bf, topic_list, tolerance_ms)
         df = df.head(limit)
 
         return {
@@ -829,6 +832,7 @@ async def get_synced_data(
             "data": df.to_dicts(),
             "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
             "exact": exact_integers(df),
+            "notes": notes,
         }
     finally:
         index.close()

@@ -51,3 +51,34 @@ def exact_integers(df: pl.DataFrame) -> dict[str, list[str | None]]:
         if s.len() and max(abs(s.max() or 0), abs(s.min() or 0)) > JS_SAFE_INTEGER:
             out[col] = [None if v is None else str(v) for v in s.to_list()]
     return out
+
+
+def held_value_notes(
+    df: pl.DataFrame, bf: Any, topics: list[str], tolerance_ms: float | None = None,
+) -> list[str]:
+    """Where a synced table repeats a topic's first or last value outside the
+    time the topic was recorded, one sentence each.
+
+    Interpolation and sample-and-hold can fill those rows, and a held value
+    looks just like a measured one. A value within the match tolerance of
+    the topic's own time is a match, not a held one.
+    """
+    near = int((50.0 if tolerance_ms is None else tolerance_ms) * 1e6)
+    start_ns = int(bf.metadata.start_time_ns or 0)
+    notes = []
+    for info in bf.topics:
+        if info.name not in topics or info.first_time_ns is None or info.last_time_ns is None:
+            continue
+        prefix = info.name.lstrip("/").replace("/", "_") + "__"
+        columns = [c for c in df.columns if c.startswith(prefix)]
+        for rows, when, says in (
+            (df.filter(pl.col("timestamp_ns") < info.first_time_ns - near), info.first_time_ns,
+             "Rows before {topic} starts ({sec:.2f} s) show its first value."),
+            (df.filter(pl.col("timestamp_ns") > info.last_time_ns + near), info.last_time_ns,
+             "Rows after {topic} ends ({sec:.2f} s) show its last value."),
+        ):
+            if rows.height and any(rows[c].fill_nan(None).null_count() < rows.height
+                                   if rows.schema[c].is_float() else rows[c].null_count() < rows.height
+                                   for c in columns):
+                notes.append(says.format(topic=info.name, sec=bag_seconds(int(when), start_ns)))
+    return notes
