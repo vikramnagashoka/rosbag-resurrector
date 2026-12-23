@@ -1,0 +1,367 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { knownBag } from './knownBag'
+
+// What the dashboard says when something is wrong (a bag that isn't there, an
+// old address, a stopped dashboard, no internet, a file in the way), and the
+// pages that list and compare many bags. Against the real backend except
+// where a test says otherwise.
+
+let bag: { id: number; root: string }
+test.beforeAll(async ({ request }) => { bag = await knownBag(request) })
+
+interface Indexed { id: number; path: string; label: string; missing: boolean }
+const listBags = async (request: APIRequestContext): Promise<Indexed[]> => (await request.get('/api/bags')).json()
+
+// Copies of the known bag, indexed, under a folder of their own. A test that
+// adds bags takes them out again: other specs count the list.
+async function addBags(request: APIRequestContext, folder: string, files: string[]): Promise<Indexed[]> {
+  for (const file of files) {
+    const path = join(bag.root, folder, file)
+    mkdirSync(join(path, '..'), { recursive: true })
+    copyFileSync(join(bag.root, 'known_values.fixture'), path)
+  }
+  const scan = await request.post('/api/scan', { params: { path: join(bag.root, folder) } })
+  expect(scan.ok(), await scan.text()).toBe(true)
+  const bags = await listBags(request)
+  return files.map(file => bags.find(b => b.path.endsWith(`/${folder}/${file}`))!)
+}
+
+async function removeBags(request: APIRequestContext, folder: string) {
+  for (const b of await listBags(request)) {
+    if (b.path.includes(`/${folder}/`)) await request.delete(`/api/bags/${b.id}`)
+  }
+  rmSync(join(bag.root, folder), { recursive: true, force: true })
+}
+
+const width = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth)
+
+test.describe('A bag that can’t be opened', () => {
+  for (const [path, why] of [
+    ['/classic/bag/99999', 'Bag 99999 isn\'t in the index.'],
+    ['/classic/bag/abc', '“abc” isn\'t a bag.'],
+    ['/classic/bag/99999/health', 'Bag 99999 isn\'t in the index.'],
+  ]) {
+    test(`${path} says so and leads to the Library`, async ({ page }) => {
+      // Would catch: "Loading..." for ever, with the reason in a toast that
+      // is gone after 8 seconds, or raw validation JSON for /bag/abc.
+      await page.goto(path)
+      const problem = page.getByRole('alert')
+      await expect(problem).toContainText(why)
+      await expect(problem).toHaveCount(1)  // the page's own requests don't each add a toast
+      await expect(page.getByText('Loading')).toHaveCount(0)
+      await problem.getByRole('link', { name: 'Go to the Library' }).click()
+      await expect(page).toHaveURL(/\/classic$/)
+    })
+  }
+
+  test('a deleted file is marked in both Libraries, named on its page, and can be removed', async ({ page, request }) => {
+    // Would catch: "Internal Server Error" on every view of a bag whose file
+    // was moved, a list that doesn't say which, and no way to take it out.
+    const [gone] = await addBags(request, 'moved', ['gone.mcap'])
+    rmSync(gone.path)
+    try {
+      await page.goto('/classic')
+      const row = page.getByRole('link', { name: /gone\.mcap/ })
+      await expect(row).toContainText('File missing: it isn\'t at')
+      await row.click()
+      await expect(page.getByRole('alert')).toContainText('gone.mcap: file missing')
+      await expect(page.getByRole('alert')).toContainText(gone.path)
+
+      await page.goto('/n/library')
+      await expect(page.locator('.nb-lib-card', { hasText: 'gone.mcap' })).toContainText('File missing')
+      page.once('dialog', d => d.accept())
+      await page.getByRole('button', { name: 'Remove gone.mcap from the library' }).click()
+      await expect(page.locator('.nb-lib-card', { hasText: 'gone.mcap' })).toHaveCount(0)
+      expect((await listBags(request)).map(b => b.id)).not.toContain(gone.id)
+    } finally {
+      await removeBags(request, 'moved')
+    }
+  })
+})
+
+test.describe('Addresses', () => {
+  test('the ones from before /classic still work, their query kept', async ({ page }) => {
+    // Would catch: a blank white page for /bag/1, which old bookmarks and
+    // examples/15 open.
+    for (const [from, to] of [
+      [`/bag/${bag.id}?topic=/ramp`, `/classic/bag/${bag.id}?topic=/ramp`],
+      ['/compare-runs', '/classic/compare-runs'],
+      ['/search', '/classic/search'],
+      ['/library', '/n/library'],
+      ['/help', '/n/help'],
+    ]) {
+      await page.goto(from)
+      await expect(page).toHaveURL(new RegExp(`${to.replace(/[?]/g, '\\?')}$`))
+    }
+  })
+
+  test('one that no page has says so, with links', async ({ page }) => {
+    for (const path of ['/nope', '/classic/nope', '/n/library/nope']) {
+      await page.goto(path)
+      await expect(page.getByRole('heading', { name: 'There\'s no page at this address' })).toBeVisible()
+      await expect(page.getByRole('link', { name: 'Classic pages' })).toBeVisible()
+    }
+  })
+})
+
+test('a stopped dashboard: the page stays, says so, and recovers', async ({ page, context }) => {
+  // Would catch: clicking Library with the dashboard stopped leaving an
+  // empty window, with the notebook gone.
+  await page.goto('/')
+  await expect(page.locator('.nb-list-item').first()).toBeVisible()
+  await page.waitForTimeout(2_500)  // the rail's pages load in the background after 1.5 s
+  await context.setOffline(true)
+  await page.locator('.nb-railnav').getByRole('link', { name: 'Library' }).click()
+  await expect(page.getByText(/The dashboard isn't running\. Start it again with resurrector dashboard/).first()).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('.nb-rail')).toBeVisible()
+
+  // A page whose script never arrived: the frame stays, with a way back.
+  await page.locator('.nb-railnav').getByRole('link', { name: 'Classic pages' }).click()
+  await page.getByRole('link', { name: 'Compare runs' }).click()
+  await expect(page.getByRole('heading', { name: 'This page didn\'t load' })).toBeVisible()
+  await context.setOffline(false)
+  await page.getByRole('button', { name: 'Reload' }).click()
+  await expect(page.getByRole('heading', { name: 'Compare runs' })).toBeVisible()
+})
+
+test('nothing is loaded from the internet', async ({ page, baseURL }) => {
+  // Would catch: a font, script or style from another host. On a robot
+  // network, where such requests hang instead of failing, the Google Fonts
+  // link kept every page white for 75 seconds.
+  const outside = new Set<string>()
+  await page.route(url => !url.href.startsWith(baseURL!), route => {
+    outside.add(route.request().url())
+    return route.abort()
+  })
+  // Not /docs and /redoc: they ask a CDN, and list the endpoints without it
+  // (resurrector/dashboard/docs_page.py).
+  for (const path of [
+    '/', `/n/nb-bag-${bag.id}`, '/n/library', '/n/datasets', '/n/bridge', '/n/help',
+    '/classic', `/classic/bag/${bag.id}?topic=/ramp`, '/classic/compare-runs', '/classic/search', '/classic/help',
+  ]) {
+    await page.goto(path)
+    await page.waitForLoadState('networkidle')
+  }
+  expect([...outside]).toEqual([])
+  await page.goto('/')
+  expect(await page.evaluate(async () => (await document.fonts.load('13px Geist')).length)).toBeGreaterThan(0)
+})
+
+test.describe('Scanning a folder', () => {
+  test('shows which bag it is on, stops, and says how many it indexed', async ({ page, request }) => {
+    // Would catch: "Scanning…" with no end in sight and no way to stop, and
+    // pages that don't answer while a scan runs.
+    const files = Array.from({ length: 40 }, (_, i) => `rec_${String(i).padStart(2, '0')}.mcap`)
+    const folder = join(bag.root, 'long-scan')
+    mkdirSync(folder, { recursive: true })
+    for (const f of files) copyFileSync(join(bag.root, 'known_values.fixture'), join(folder, f))
+    try {
+      await page.goto('/classic')
+      await page.getByRole('button', { name: '+ Scan folder' }).click()
+      await page.getByPlaceholder(/^\/path\/to\/bags/).fill(folder)
+      await page.getByRole('button', { name: 'Scan', exact: true }).click()
+      await expect(page.getByText(/Reading \d+ of 40: rec_\d\d\.mcap/)).toBeVisible()
+      // Another page answers meanwhile.
+      expect((await request.get('/api/bags')).ok()).toBe(true)
+      await page.getByRole('button', { name: 'Stop' }).click()
+      const said = page.getByText(/Stopped\. Indexed \d+ of 40 bags\./)
+      await expect(said).toBeVisible({ timeout: 15_000 })
+      const indexed = Number((await said.textContent())!.match(/Indexed (\d+)/)![1])
+      expect(indexed).toBeLessThan(40)
+      expect((await listBags(request)).filter(b => b.path.includes('/long-scan/'))).toHaveLength(indexed)
+    } finally {
+      await removeBags(request, 'long-scan')
+    }
+  })
+})
+
+test.describe('An export that would replace a file', () => {
+  const MINE = 'not an export'
+
+  test('asks first, in both export dialogs', async ({ page, request }) => {
+    // Would catch: another bag's export, or a file of your own, replaced
+    // without a word; and an error with no way to go on.
+    const other = (await listBags(request)).find(b => b.path.endsWith('/scene_demo.mcap'))!
+    for (const url of ['/classic/bag/', '/n/nb-bag-']) {
+      const out = join(bag.root, `taken${url.replace(/\W/g, '')}`)
+      const r = await request.post(`/api/bags/${other.id}/export`, {
+        params: { topics: '/lidar/points', format: 'csv', output_dir: out },
+      })
+      expect(r.ok(), await r.text()).toBe(true)
+      const before = readFileSync(join(out, '.resurrector-export.json'), 'utf8')
+
+      await page.goto(url + bag.id)
+      await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+      const dialog = page.getByRole('dialog', { name: 'Export data' })
+      await dialog.locator('select:has(option[value="csv"])').selectOption('csv')
+      for (const box of await dialog.getByRole('checkbox', { name: /^\// }).all()) await box.uncheck()
+      await dialog.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+      await dialog.getByLabel('Output directory').fill(out)
+      await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+      const failure = dialog.getByTestId('export-failure')
+      await expect(failure).toContainText('scene_demo.mcap')
+      expect(readFileSync(join(out, '.resurrector-export.json'), 'utf8')).toBe(before)
+
+      await failure.getByRole('button', { name: 'Overwrite' }).click()
+      await expect(dialog.getByTestId('export-result')).toContainText('taken')
+      await expect(failure).toHaveCount(0)
+      expect(readFileSync(join(out, '.resurrector-export.json'), 'utf8')).not.toBe(before)
+
+      // The same bag again is what an export folder is for: no question.
+      await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+      await expect(dialog.getByTestId('export-result')).toContainText('taken')
+      await expect(failure).toHaveCount(0)
+    }
+  })
+
+  test('the trim popover writes the file named, after asking', async ({ page }) => {
+    // Would catch: "late.csv" made a folder, or a file of your own at that
+    // path replaced.
+    const file = join(bag.root, 'clips', 'late.csv')
+    mkdirSync(join(bag.root, 'clips'), { recursive: true })
+    writeFileSync(file, MINE)
+    await page.goto(`/classic/bag/${bag.id}?topic=/late_ramp`)
+    await page.getByRole('button', { name: 'Trim manually…' }).click()
+    const popover = page.getByRole('dialog', { name: 'Trim and export' })
+    await popover.getByLabel('Format').selectOption('csv')
+    // One topic is one file; two are a folder, and the path says which.
+    await popover.getByLabel('Output file').fill(file)
+    await popover.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+    await expect(popover.getByLabel('Output folder (one file per topic)')).toHaveValue(join(bag.root, 'clips', 'late'))
+    await popover.getByRole('checkbox', { name: '/ramp', exact: true }).uncheck()
+    await expect(popover.getByLabel('Output file')).toHaveValue(file)
+
+    await popover.getByRole('button', { name: 'Export', exact: true }).click()
+    await expect(popover.getByTestId('export-failure')).toContainText('late.csv')
+    expect(readFileSync(file, 'utf8')).toBe(MINE)
+    await popover.getByRole('button', { name: 'Overwrite' }).click()
+    await expect(popover.getByText(/^✓ .*late\.csv/)).toBeVisible()
+    expect(readFileSync(file, 'utf8')).toContain('timestamp')
+  })
+
+  for (const path of ['/classic/datasets', '/n/datasets']) {
+    test(`${path}: a new version shows on focus, and the keyboard reaches everything`, async ({ page, request }) => {
+      // Would catch: "No versions yet" after running the command the page
+      // gives; cards and delete buttons Tab skips; and a version export that
+      // replaces files with no question.
+      const name = `e2e-fail-${path.includes('classic') ? 'classic' : 'notebook'}`
+      await request.delete(`/api/datasets/${name}`)
+      expect((await request.post('/api/datasets', { data: { name, description: '' } })).ok()).toBe(true)
+      const known = (await listBags(request)).find(b => b.id === bag.id)!
+      const out = join(bag.root, 'versions', name)
+      try {
+        await page.goto(path)
+        const open = page.getByRole('button', { name: new RegExp(`^${name}`) })
+        await open.focus()
+        await page.keyboard.press('Enter')
+        await expect(page.getByText('No versions yet')).toBeVisible()
+        await page.keyboard.press('Tab')
+        await expect(page.getByRole('button', { name: `Delete ${name}`, exact: true })).toBeFocused()
+
+        // As the add-version command does, in a terminal.
+        async function addVersion(format: string) {
+          const added = await request.post(`/api/datasets/${name}/versions`, {
+            data: { version: '1.0', bag_refs: [{ path: known.path }], topics: ['/ramp'], export_format: format },
+          })
+          expect(added.ok(), await added.text()).toBe(true)
+          await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+          await expect(page.getByText(format, { exact: true })).toBeVisible()
+        }
+        const wrote = (file: string) => existsSync(join(out, name, '1.0', file))
+        await addVersion('csv')
+        const go = page.getByRole('button', { name: `Export ${name} 1.0` })
+        await page.getByLabel(/^Export output dir/).fill(out)
+        await go.click()
+        await expect(page.getByTestId('export-result')).toContainText(name)
+        expect(wrote('ramp.csv')).toBe(true)
+
+        // Made again in another format, it would leave the old table beside the new one.
+        await request.delete(`/api/datasets/${name}/versions/1.0`)
+        await addVersion('parquet')
+        await go.click()
+        await expect(page.getByTestId('export-failure')).toContainText('ramp.csv')
+        expect(wrote('ramp.parquet')).toBe(false)
+        await page.getByRole('button', { name: 'Overwrite' }).click()
+        await expect(page.getByTestId('export-result')).toContainText(name)
+        expect([wrote('ramp.csv'), wrote('ramp.parquet')]).toEqual([false, true])
+      } finally {
+        await request.delete(`/api/datasets/${name}`)
+      }
+    })
+  }
+})
+
+test.describe('Many bags', () => {
+  test('two runs of one file name: a line, a count and a name each', async ({ page, request }) => {
+    // Would catch: run_a/run.mcap and run_b/run.mcap drawn and averaged as
+    // one bag, n and mean of the points drawn instead of the messages, and a
+    // difference that isn't 0 between identical recordings.
+    await addBags(request, 'runs', ['run_a/run.mcap', 'run_b/run.mcap'])
+    try {
+      await page.goto('/classic/compare-runs')
+      await page.getByRole('button', { name: 'run_a/run.mcap' }).click()
+      await page.getByRole('button', { name: 'run_b/run.mcap' }).click()
+      await page.getByLabel('Topic').selectOption('/spiky')
+      const row = (name: string) => page.getByRole('row', { name: new RegExp(name) })
+      for (const name of ['run_a/run.mcap', 'run_b/run.mcap']) {
+        await expect(row(name)).toContainText('10,001')
+        await expect(row(name)).toContainText('2.500e+0')
+      }
+      const asked = page.waitForResponse(r => r.url().endsWith('/api/compare/topics') && !!r.request().postDataJSON().diff)
+      await page.getByLabel('Show diff (B − A)').check()
+      const { diff } = await (await asked).json() as { diff: { v: number[] } }
+      expect(new Set(diff.v)).toEqual(new Set([0]))
+      await expect(page.locator('.js-plotly-plot .legendtext')).toHaveText([
+        'run_a/run.mcap', 'run_b/run.mcap', 'run_b/run.mcap − run_a/run.mcap'])
+
+      await page.goto('/classic/compare')
+      await page.getByLabel('First bag').selectOption({ label: 'run_a/run.mcap' })
+      await page.getByLabel('Second bag').selectOption({ label: 'run_b/run.mcap' })
+      await expect(page.getByRole('columnheader', { name: 'run_a/run.mcap', exact: true })).toBeVisible()
+    } finally {
+      await removeBags(request, 'runs')
+    }
+  })
+
+  test('a library of 500 draws the rows in view, and scrolls to the last', async ({ page, request }) => {
+    // The list is made up: 500 real bags take a minute to index. Would
+    // catch: only the first 50 bags listed, or all 500 rows in the page.
+    const [first] = await listBags(request)
+    await page.route(/\/api\/bags(\?.*)?$/, route => route.fulfill({
+      json: Array.from({ length: 500 }, (_, i) => ({ ...first, id: 1000 + i, path: `/d/made_up_${i}.mcap`, label: `made_up_${i}.mcap`, missing: false })),
+    }))
+    await page.goto('/classic')
+    await expect(page.getByText('made_up_0.mcap')).toBeVisible()
+    expect(await page.getByRole('link', { name: /made_up_/ }).count()).toBeLessThan(40)
+    await page.getByRole('link', { name: /made_up_0/ }).hover()
+    await page.mouse.wheel(0, 100_000)
+    await expect(page.getByText('made_up_499.mcap')).toBeVisible()
+  })
+})
+
+test('no page scrolls sideways, at 1280 px or on a phone', async ({ page }) => {
+  // Would catch: the bookmarks pushed out of a laptop window by a camera
+  // picture, and a phone showing half of every classic page.
+  await page.goto(`/classic/bag/${bag.id}?topic=/cam_a`)
+  await expect(page.getByAltText('Frame 0')).toBeVisible()
+  expect(await width(page)).toBeLessThanOrEqual(1280)
+  const box = (await page.getByRole('heading', { name: 'Bookmarks' }).boundingBox())!
+  expect(box.x + box.width).toBeLessThan(1280)
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  for (const path of [
+    '/classic', `/classic/bag/${bag.id}?topic=/ramp`, `/classic/bag/${bag.id}?topic=/cam_a`, `/classic/bag/${bag.id}/health`,
+    '/classic/compare', '/classic/compare-runs', '/classic/search', '/classic/datasets', '/classic/bridge', '/classic/help',
+    '/classic/bag/99999', '/', '/n/library', '/n/datasets', '/n/bridge', '/n/help',
+  ]) {
+    await page.goto(path)
+    await page.waitForLoadState('networkidle')
+    expect(await width(page), path).toBeLessThanOrEqual(390)
+  }
+  // The notebook isn't squeezed beside its list of bags.
+  await page.goto(`/n/nb-bag-${bag.id}`)
+  expect((await page.locator('.nb-feed').boundingBox())!.width).toBeGreaterThan(350)
+})

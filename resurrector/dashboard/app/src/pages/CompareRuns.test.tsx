@@ -9,9 +9,9 @@ import { ErrorToastProvider } from '../ErrorToast'
 import Compare from './Compare'
 import CompareRuns from './CompareRuns'
 
-const plotted = vi.hoisted(() => ({ data: [] as any[] }))
+const plotted = vi.hoisted(() => ({ data: [] as any[], layout: {} as any }))
 vi.mock('react-plotly.js', () => ({
-  default: ({ data }: { data: any[] }) => { plotted.data = data; return <div data-testid="chart" /> },
+  default: (props: typeof plotted) => { Object.assign(plotted, props); return <div data-testid="chart" /> },
 }))
 
 const bag = (id: number, label: string, more: Partial<Bag> = {}): Bag => ({
@@ -92,6 +92,17 @@ it('asks the server for the difference, only of a column both have', async () =>
   await waitFor(() => expect(compare.mock.lastCall![0].diff).toBeUndefined())
   expect(screen.getByLabelText('Show diff (B − A)')).toHaveProperty('disabled', true)
   expect(rows()[1]).toEqual(['run_b/run', 'This bag has no such column'])
+})
+
+it('rounding is not a difference', async () => {
+  // Would catch: the difference's axis zoomed in on 1e-15, so two equal runs
+  // looked full of spikes.
+  await overlay()
+  const answer = await compare({ bag_ids: [1, 2], topic: '/signal' })
+  compare.mockResolvedValue({ ...answer, diff: { column: 'data', t: [0, 1], v: [4e-16, -8e-16] } })
+  fireEvent.click(await screen.findByLabelText('Show diff (B − A)'))
+  await waitFor(() => expect(plotted.data).toHaveLength(3))
+  expect(plotted.layout.yaxis2.range).toEqual([-0.06, 0.06])
 })
 
 it('offsets are asked for once, when applied', async () => {

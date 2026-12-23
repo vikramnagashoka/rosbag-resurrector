@@ -157,6 +157,7 @@ export default function TrimExportPopover({
     borderRadius: 12,
     padding: 20,
     width: 520,
+    maxWidth: 'calc(100vw - 16px)',
     maxHeight: '85vh',
     overflow: 'auto',
   }

@@ -30,6 +30,7 @@ const TRACE_COLORS = [
 ]
 const DIFF_COLOR = '#f0883e'
 const NO_LINE = { t: [], v: [] }
+const largest = (values: (number | null)[]) => values.reduce<number>((max, v) => Math.max(max, Math.abs(v ?? 0)), 0)
 const colorOf = (i: number) => TRACE_COLORS[i % TRACE_COLORS.length]
 
 const card: React.CSSProperties = {
@@ -280,6 +281,10 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
 
   const lines = resp.series.map(bag => bag[valueCol] ?? NO_LINE)
   const diffLine = diff && resp.diff?.column === diff ? resp.diff : null
+  // The difference's axis always shows 0. Rounding in the subtraction (1e-15)
+  // isn't a difference: zoomed in on, two equal runs looked wildly different.
+  const size = largest(lines.flatMap(l => l.v))
+  const equal = !!diffLine && size > 0 && largest(diffLine.v) < 1e-9 * size
   const traces = lines.map(({ t, v }, i) => ({
     type: 'scattergl' as const,
     mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,
@@ -367,6 +372,8 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
             overlaying: 'y',
             side: 'right',
             automargin: true,
+            rangemode: 'tozero',
+            range: equal ? [-size / 100, size / 100] : undefined,
             exponentformat: 'power',
           },
           legend: { orientation: 'h', y: -0.15 },

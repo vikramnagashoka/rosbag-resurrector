@@ -500,11 +500,11 @@ test.describe('classic Explorer', () => {
     expect(Math.abs(end - 18.8)).toBeLessThan(0.1)
 
     await page.getByLabel('Format').selectOption('csv')
-    await page.getByLabel('Output folder').fill(join(bag.root, 'trim-out'))
+    await page.getByLabel('Output file').fill(join(bag.root, 'trim-out', 'late.csv'))
     const trimmed = page.waitForRequest(/\/trim$/)
     await page.getByRole('button', { name: 'Export', exact: true }).last().click()
     expect((await trimmed).postDataJSON()).toMatchObject({ start_sec: start, end_sec: end, topics: ['/late_ramp'] })
-    await expect(page.getByText(/^✓ .*trim-out/)).toBeVisible()
+    await expect(page.getByText(/^✓ .*trim-out[/\\]late\.csv/)).toBeVisible()
   })
 
   test('a bookmark keeps its time through zoom, another topic and a reload', async ({ page }) => {

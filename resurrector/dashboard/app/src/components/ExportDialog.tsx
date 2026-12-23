@@ -125,6 +125,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     borderRadius: 12,
     padding: 24,
     width: 540,
+    maxWidth: 'calc(100vw - 16px)',
     maxHeight: '80vh',
     overflow: 'auto',
   }

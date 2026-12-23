@@ -142,6 +142,7 @@ export default function TransformEditor({
     borderRadius: 12,
     padding: 20,
     width: 640,
+    maxWidth: 'calc(100vw - 16px)',
     maxHeight: '85vh',
     overflow: 'auto',
   }
