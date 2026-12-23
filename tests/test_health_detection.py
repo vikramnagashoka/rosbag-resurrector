@@ -193,6 +193,11 @@ class TestWhatFailsAGate:
         assert self.errors(t[:300]) == []  # nor for the 98 of 398 it "lost" that way
         assert len(self.errors(silent(every(50, 30), 0.1, 2))) == 1  # it was running: an outage
 
+    def test_a_topic_that_never_reaches_the_rate_you_name(self):
+        """Would catch: a TypeError, as no interval was ever about the expected one."""
+        r = HealthChecker().run_all_checks({"/a": every(0.5, 40)}, None, T0, T0 + 40 * SEC, {"/a": 100.0})
+        assert len(r.errors) == 20 and "19 gaps, the longest 2.0s" in r.issues_by_check()[0].message
+
     def test_thresholds(self):
         ms = np.delete(every(1000, 20), slice(5000, 5005))
         assert len(self.errors(ms, gap_error_min_sec=0)) == 1

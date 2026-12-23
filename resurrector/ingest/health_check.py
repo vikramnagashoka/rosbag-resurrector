@@ -832,7 +832,7 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
             told = "none missing: the messages came late, all at once"
         severe = missing and (length >= outage_ns or missing >= too_many)
         # A node that sends a message or two before it gets going is late, not broken.
-        if severe and end <= state.steady_from and not state.runs_before:
+        if severe and not state.runs_before and state.steady_from is not None and end <= state.steady_from:
             severe = False
             late += missing
             told += ", before the topic reached its usual rate"
