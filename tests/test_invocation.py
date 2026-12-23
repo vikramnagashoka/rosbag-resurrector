@@ -73,6 +73,28 @@ class TestSelfCommand:
         assert invocation.self_command() == [sys.executable]
         assert invocation.this_executable() == Path(sys.executable)
 
+    @pytest.mark.parametrize("theirs", ["/opt/ros/jazzy/lib", None])
+    def test_programs_the_deb_starts_get_the_users_library_path(self, monkeypatch, theirs):
+        """Would catch: `ros2` and `mcap` started from the .deb loading its bundled, older
+        libstdc++ and stopping with "GLIBCXX_3.4.32 not found"."""
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        # What PyInstaller's launcher sets.
+        monkeypatch.setenv("LD_LIBRARY_PATH", f"/tmp/_MEI1:{theirs}" if theirs else "/tmp/_MEI1")
+        if theirs:
+            monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", theirs)
+        else:
+            monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+        invocation.restore_library_path()
+        assert os.environ.get("LD_LIBRARY_PATH") == theirs
+        assert "LD_LIBRARY_PATH_ORIG" not in os.environ
+
+    def test_a_pip_install_leaves_the_library_path_alone(self, monkeypatch):
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/ros/jazzy/lib")
+        invocation.restore_library_path()
+        assert os.environ["LD_LIBRARY_PATH"] == "/opt/ros/jazzy/lib"
+
     @pytest.mark.parametrize("argv0", ["/x/site-packages/pytest/__main__.py", "/x/resurrector/__main__.py", ""])
     def test_anything_else_runs_this_python_with_dash_m(self, monkeypatch, argv0):
         monkeypatch.setattr(sys, "argv", [argv0])

@@ -140,6 +140,7 @@ def test_restart_applies_only_where_the_command_adds_to_this_copy(monkeypatch, t
     caps = {name: cap.to_dict() for name, cap in get_capabilities().items()}
     for name in ("vision", "all_exports", "lerobot", "publish", "copilot"):
         assert caps[name]["restart_applies"] is restarts, (name, caps[name])
-    # Not Python extras: ROS 2 and the mcap CLI land outside any copy.
-    assert caps["bridge_live"]["restart_applies"] is True
+    # Not Python extras: ROS 2 and the mcap CLI land outside any copy. Only
+    # the desktop app can't use a ROS 2 that arrives.
+    assert caps["bridge_live"]["restart_applies"] is (kind != "frozen")
     assert caps["ros1_convert"]["restart_applies"] is True

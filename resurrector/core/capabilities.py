@@ -19,7 +19,6 @@ from __future__ import annotations
 import os
 import platform
 import shutil
-import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,7 +55,8 @@ FROZEN_ROS2_FIX = (
 def ros2_fix() -> dict[str, Any]:
     """How to get rclpy here: source an installed ROS 2, else install it.
     Not the [bridge-live] extra: pip can't install rclpy."""
-    if getattr(sys, "frozen", False):
+    from resurrector.core import invocation
+    if invocation.install_kind() == "frozen":
         return {"install_command": FROZEN_ROS2_FIX, "restart_applies": False}
     setup = ros2_setup_script()
     if setup is None:

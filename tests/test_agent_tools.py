@@ -939,7 +939,7 @@ class TestDispatch:
         ctx = tools.make_context(tmp_path / "out", surface="mcp")
         e = err(tools.call(raising(MissingExtraError("vision-lite", "Video export", "OpenCV")), {}, ctx),
                 "missing_extra")
-        cmd = "pipx install 'rosbag-resurrector[vision-lite]'"
+        cmd = "uv tool install 'rosbag-resurrector[vision-lite]'"
         assert e["install_command"] == cmd
         assert e["hint"] == (f"The desktop app can't load optional extras. Install Resurrector as a Python "
                              f"package with the extra (`{cmd}`), point the agent's MCP server at that copy's "
