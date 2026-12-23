@@ -12,8 +12,8 @@ import re
 import shlex
 from pathlib import Path
 
-import click
 import pytest
+import typer.core
 import typer.main
 
 from resurrector.agent import tools
@@ -23,6 +23,8 @@ REPO = Path(__file__).resolve().parents[1]
 DOCS = [REPO / "README.md", REPO / "ARCHITECTURE.md", REPO / "examples" / "README.md",
         *sorted((REPO / "resurrector" / "agent" / "skills").rglob("*.md"))]
 CLI = typer.main.get_command(app)
+# click's class under the typer installed: from 0.29 typer carries its own click.
+UsageError = typer.BadParameter.__base__
 
 
 def _join(lines: list[str]) -> list[str]:
@@ -44,7 +46,7 @@ def _doc_commands():
                     yield pytest.param(line, id=f"{path.relative_to(REPO)}: {line[:70]}")
 
 
-def _help_commands(command: click.Command = CLI, name: str = "resurrector"):
+def _help_commands(command: typer.core.TyperCommand = CLI, name: str = "resurrector"):
     for line in _join(f"{command.help or ''}\n{command.epilog or ''}".splitlines()):
         if line.startswith("resurrector ") and not line.endswith((".", ":", ",")):
             yield pytest.param(line, id=f"{name} --help: {line[:70]}")
@@ -53,22 +55,22 @@ def _help_commands(command: click.Command = CLI, name: str = "resurrector"):
 
 
 def parse(line: str) -> None:
-    """Parse one command line as the CLI would; raises click.UsageError."""
+    """Parse one command line as the CLI would; raises UsageError."""
     args = shlex.split(line, comments=True)[1:]
     for i, arg in enumerate(args):  # what follows is another command, or a file
         if arg in ("|", ">", "&&", "||", ";", "2>", ">>"):
             args = args[:i]
             break
-    command, root = CLI, click.Context(CLI, info_name="resurrector")
+    command, root = CLI, typer.Context(CLI, info_name="resurrector")
     ctx = root
-    while isinstance(command, click.Group) and args and not args[0].startswith("-"):
+    while isinstance(command, typer.core.TyperGroup) and args and not args[0].startswith("-"):
         _, child, args = command.resolve_command(ctx, args)
-        command, ctx = child, click.Context(child, info_name=child.name, parent=ctx)
+        command, ctx = child, typer.Context(child, info_name=child.name, parent=ctx)
     try:
         with command.make_context(command.name, args, parent=ctx.parent) as parsed:
             if command.name == "tool" and parsed.params.get("name"):
                 assert parsed.params["name"] in tools.REGISTRY, f"no agent tool {parsed.params['name']}"
-    except click.exceptions.Exit:  # --help and --version
+    except typer.Exit:  # --help and --version
         pass
     finally:
         root.close()  # `--json -` holds stdout back until the root context closes
@@ -79,14 +81,14 @@ def test_documented_command_parses(line, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     try:
         parse(line)
-    except click.UsageError as e:
+    except UsageError as e:
         pytest.fail(f"{line}\n{e.format_message()}")
 
 
 def test_the_check_sees_a_wrong_command():
     for line in ("resurrector trim run.mcap", "resurrector report run.mcap --begin 3",
                  "resurrector contract check", "resurrector report run.mcap --start soon"):
-        with pytest.raises(click.UsageError):
+        with pytest.raises(UsageError):
             parse(line)
 
 
@@ -96,7 +98,7 @@ def test_every_command_is_in_the_readme():
 
     def names(group, prefix=""):
         for name, child in group.commands.items():
-            if isinstance(child, click.Group):
+            if isinstance(child, typer.core.TyperGroup):
                 yield from names(child, f"{prefix}{name} ")
             elif not child.hidden:
                 yield prefix + name
