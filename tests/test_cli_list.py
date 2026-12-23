@@ -184,7 +184,7 @@ class TestTag:
         assert "run_042_0.mcap" in _run("list", "--tag", "x:y", "--db", db).stdout
         # The folder above it isn't a bag, so advice to scan it wouldn't help.
         r = _run("tag", folder.parent, "--add", "x:y", "--db", db)
-        assert r.exit_code == 1 and "is a folder, not a bag" in r.stderr
+        assert r.exit_code == 1 and "is a folder with 1 bag in it" in r.stderr
         # Split into two files: each is a bag of its own.
         generate_bag(folder / "run_042_1.mcap", BagConfig(duration_sec=0.3))
         r = _run("tag", folder, "--add", "x:z", "--db", db)

@@ -1959,14 +1959,11 @@ def tag(
             raise typer.BadParameter(f"{tag_str!r} has no key. Pass key or key:value.", param_hint="--remove")
 
     from resurrector.ingest.parser import resolve_bag_path
-    from resurrector.ingest.scanner import is_ros2_bag_directory
 
-    if path.is_dir() and not is_ros2_bag_directory(path):
-        raise _stop(f"{path} is a folder, not a bag. Tag the bags in it one at a time.")
     try:
         # A ROS 2 recording folder is indexed as the .mcap file inside it.
         in_index = resolve_bag_path(path).resolve()
-    except ValueError as e:  # split into several files, each a bag of its own
+    except ValueError as e:  # a plain folder, or one split into several files, each a bag of its own
         raise _stop(str(e))
     index = _open_index(db)
     bag = index.get_bag_by_path(in_index)

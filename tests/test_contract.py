@@ -291,15 +291,15 @@ def _cli(*args):
     return CliRunner().invoke(app, ["contract", *[str(a) for a in args]])
 
 
-def _latched(path: Path, seconds: int, qos: str = "") -> Path:
+def _latched(path: Path, seconds: int, qos: str = "", tf_static: list[int] | None = None) -> Path:
     """/imu/data at 50 Hz for ``seconds``; /tf_static 4 times at the start and
-    once at the end; /plan 12 times at the start and once at the end, with
+    once at the end, or at ``tf_static``; /plan 12 times at the start and once at the end, with
     ``qos`` as rosbag2 writes it; /mode 3 times."""
     from mcap.writer import Writer
 
     t0, end = 1_700_000_000_000_000_000, seconds * 1_000_000_000 - 20_000_000
     times = {"/imu/data": range(0, end + 1, 20_000_000),
-             "/tf_static": [0, 10**9, 2 * 10**9, 3 * 10**9, end],
+             "/tf_static": tf_static or [0, 10**9, 2 * 10**9, 3 * 10**9, end],
              "/plan": [*range(0, 12 * 10**8, 10**8), end],
              "/mode": [0, end // 2, end]}
     with open(path, "wb") as f:
@@ -328,6 +328,13 @@ class TestRatesInAContract:
         assert [t for t, tc in c.topics.items() if tc.min_rate_hz or tc.max_rate_hz] == ["/imu/data"]
         r = _cli("check", _latched(tmp_dir / "good60.mcap", 60, qos), "-c", contract, "--fail-on-violation")
         assert r.exit_code == 0, r.output
+
+    def test_tf_static_is_latched_whatever_the_bag_says(self, tmp_dir):
+        # Would catch: /tf_static getting a rate limit when 10 or more static
+        # broadcasters wrote to it and the channel carries no QoS.
+        times = [*range(0, 12 * 10**8, 10**8)]
+        c = infer_contract([_latched(tmp_dir / "a.mcap", 30, tf_static=times)])
+        assert "/tf_static" in c.topics and c.topics["/tf_static"].min_rate_hz is None
 
     def test_a_volatile_topic_with_enough_messages_has_a_rate(self, tmp_dir):
         # Control: durability 2 is volatile, the default for sensors.
