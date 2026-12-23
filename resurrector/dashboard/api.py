@@ -495,7 +495,7 @@ def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from resurrector.ingest.indexer import is_missing
 
     paths = index.bag_paths()
-    labels = dict(zip(paths, unique_labels(list(paths.values()))))
+    labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
     return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"])} for bag in bags]
 
 
@@ -3061,9 +3061,14 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
             raise _no_such_bag(bid)
     paths = [indexed[int(bid)] for bid in bag_ids]
     # The names the pages list the bags under, unless one was picked twice.
-    names = dict(zip(indexed, unique_labels(list(indexed.values()))))
+    names = dict(zip(indexed, unique_labels(list(indexed.values()), extension=True)))
     picked = [names[int(bid)] for bid in bag_ids]
-    resolved_labels = list(labels) if labels else picked if len(set(picked)) == len(picked) else unique_labels(paths)
+    if labels:
+        resolved_labels = list(labels)
+    elif len(set(picked)) == len(picked):
+        resolved_labels = picked
+    else:
+        resolved_labels = unique_labels(paths, extension=True)
 
     try:
         if layout == "series":

@@ -37,16 +37,17 @@ from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_fr
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
 
-def unique_labels(bag_paths: list[str | Path]) -> list[str]:
+def unique_labels(bag_paths: list[str | Path], extension: bool = False) -> list[str]:
     """A name for each bag that no other one has: the file's name without its
-    extension, with as many folders before it as it takes (``run_a/run``).
+    extension (with it for ``extension``), and as many folders before it as it
+    takes (``run_a/run``).
 
     Recordings often share a file name, and an overlay that calls two bags
     ``run`` draws and averages them as one.
     """
     paths = [Path(p) for p in bag_paths]
     bags = list(dict.fromkeys(paths))
-    names = [p.with_suffix("") if p.suffix.lower() in BAG_EXTENSIONS else p for p in bags]
+    names = [p.with_suffix("") if p.suffix.lower() in BAG_EXTENSIONS and not extension else p for p in bags]
     # run.bag and run.mcap in one folder keep their extensions.
     twins = Counter(names)
     parts = [(p if twins[name] > 1 else name).parts for name, p in zip(names, bags)]

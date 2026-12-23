@@ -75,14 +75,14 @@ def test_bags_with_one_file_name_have_labels_that_tell_them_apart(client, tmp_pa
     c = write_run(tmp_path / "alone.mcap", [(0, 9.0), (1, 9.0)])
     ids = _index(a, b, c)
     labels = {bag["id"]: bag["label"] for bag in client.get("/api/bags").json()}
-    assert [labels[i] for i in ids] == ["run_a/run", "run_b/run", "alone"]
-    assert client.get(f"/api/bags/{ids[0]}").json()["label"] == "run_a/run"
+    assert [labels[i] for i in ids] == ["run_a/run.mcap", "run_b/run.mcap", "alone.mcap"]
+    assert client.get(f"/api/bags/{ids[0]}").json()["label"] == "run_a/run.mcap"
     for body in ({}, {"layout": "series"}):
         r = client.post("/api/compare/topics", json={"bag_ids": ids[:2], "topic": "/signal", **body})
-        assert r.json()["labels"] == ["run_a/run", "run_b/run"]
+        assert r.json()["labels"] == ["run_a/run.mcap", "run_b/run.mcap"]
     # The same name as on the page even when it isn't needed to tell these two apart.
     r = client.post("/api/compare/topics", json={"bag_ids": [ids[0], ids[2]], "topic": "/signal"})
-    assert r.json()["labels"] == ["run_a/run", "alone"]
+    assert r.json()["labels"] == ["run_a/run.mcap", "alone.mcap"]
     r = client.post("/api/compare/topics", json={"bag_ids": [ids[2], ids[2]], "topic": "/signal"})
     assert len(set(r.json()["labels"])) == 2
 

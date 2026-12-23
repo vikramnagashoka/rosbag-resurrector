@@ -738,8 +738,6 @@ export const api = {
     request<TransformPreviewResponse>('POST', `/api/transforms/preview`, { body }),
 
   // Cross-bag overlay of one topic.
-  compareTopics: (body: CompareTopicsRequest) =>
-    request<CompareTopicsResponse>('POST', `/api/compare/topics`, { body }),
   compareTopicSeries: (body: CompareTopicsRequest) =>
     request<CompareSeriesResponse>('POST', `/api/compare/topics`, { body: { ...body, layout: 'series' } }),
 
@@ -822,16 +820,8 @@ export interface CompareTopicsRequest {
   max_points_per_bag?: number
 }
 
-export interface CompareTopicsResponse {
-  topic: string
-  bag_ids: number[]
-  labels: string[]
-  columns: string[]
-  data: Array<Record<string, unknown>>
-}
-
-// The same request with layout "series": per bag, each column's line in
-// seconds from that bag's start.
+// POST /compare/topics with layout "series": per bag, in the order asked for,
+// each column's line in seconds from that bag's start.
 export interface CompareSeriesResponse {
   topic: string
   bag_ids: number[]

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, Bag, CompareSeriesResponse } from '../../api'
+import { api, Bag, bagLabel, CompareSeriesResponse } from '../../api'
 import { fmtValue } from '../../lib/format'
 import { defaultColumn, isClockName, Line } from '../../lib/plotSeries'
 import LineChart from './LineChart'
@@ -10,8 +10,6 @@ import { SERIES_COLORS } from './series'
 // each bag becomes a line. Uses /api/compare/topics.
 
 const MAX_POINTS = 800
-
-function basename(p: string): string { return p.split(/[/\\]/).pop() || p }
 
 interface Props {
   topic?: string
@@ -88,13 +86,11 @@ export default function CompareCell({
     return { valueColumns: columns, valueCol: column && columns.includes(column) ? column : defaultColumn(lines) }
   }, [resp, column])
 
-  // One line per bag. Two runs often share a file name, so the bag's position
-  // keeps them apart.
+  // One line per bag; the server's labels tell two runs of one file name apart.
   const lines = useMemo(() => {
     if (!resp || !valueCol) return []
     return resp.series.map((bag, i) => ({
-      label: resp.labels.indexOf(resp.labels[i]) !== resp.labels.lastIndexOf(resp.labels[i])
-        ? `${resp.labels[i]} (${i + 1})` : resp.labels[i],
+      label: resp.labels[i],
       color: SERIES_COLORS[i % SERIES_COLORS.length],
       ...(bag[valueCol] ?? { t: [], v: [] }),
     }))
@@ -122,7 +118,7 @@ export default function CompareCell({
             aria-pressed={selected.includes(b.id)}
             title={b.path}
           >
-            {basename(b.path)}
+            {bagLabel(b)}
           </button>
         ))}
       </div>
@@ -155,7 +151,7 @@ export default function CompareCell({
         <div className="nb-cell-loading">Select at least two bags to overlay.</div>
       ) : without.length ? (
         <div className="nb-cell-loading">
-          {without.map(b => basename(b.path)).join(' and ')} {without.length === 1 ? 'has' : 'have'} no {topic}.
+          {without.map(bagLabel).join(' and ')} {without.length === 1 ? 'has' : 'have'} no {topic}.
           Pick another topic, or take {without.length === 1 ? 'that bag' : 'those bags'} out.
         </div>
       ) : error ? (

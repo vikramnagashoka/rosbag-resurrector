@@ -108,6 +108,8 @@ class TestUniqueLabels:
         assert unique_labels(["/d/rec_2024.01", "/d/rec_2024.02"]) == ["rec_2024.01", "rec_2024.02"]
         assert unique_labels(["/d/run.mcap", "/d/run.mcap"]) == ["run", "run (2)"]
         assert unique_labels([]) == []
+        assert unique_labels(["/d/run_a/run.mcap", "/d/run_b/run.mcap", "/d/other.bag"], extension=True) == [
+            "run_a/run.mcap", "run_b/run.mcap", "other.bag"]
 
     def test_overlay_keeps_two_bags_with_one_name_apart(self, tmp_dir):
         a = write_run(tmp_dir / "run_a" / "run.mcap", [(i / 10, 1.0) for i in range(10)])

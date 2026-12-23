@@ -1,0 +1,136 @@
+// Compare runs: one line and one row of statistics per bag, from what the
+// API measured. The charts are stubbed; what they're given is the test.
+
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { api, ApiError, type Bag, type FieldStats, type SeriesLine } from '../api'
+import { ErrorToastProvider } from '../ErrorToast'
+import Compare from './Compare'
+import CompareRuns from './CompareRuns'
+
+const plotted = vi.hoisted(() => ({ data: [] as any[] }))
+vi.mock('react-plotly.js', () => ({
+  default: ({ data }: { data: any[] }) => { plotted.data = data; return <div data-testid="chart" /> },
+}))
+
+const bag = (id: number, label: string, more: Partial<Bag> = {}): Bag => ({
+  id, label, path: `/data/${label}.mcap`, duration_sec: 10, size_bytes: 1000, message_count: 10, health_score: 95,
+  topics: [{ name: '/signal', message_type: 'std_msgs/msg/Float64', message_count: 10 }], tags: [], ...more,
+})
+
+const field = (name: string, count: number, mean: number, missing = 0): FieldStats =>
+  ({ name, count, missing, infinite: 0, min: mean - 1, mean, max: mean + 1, std: 0.5 })
+
+const compare = vi.fn<typeof api.compareTopicSeries>()
+
+beforeEach(() => {
+  vi.spyOn(api, 'listBags').mockResolvedValue([
+    bag(1, 'run_a/run'), bag(2, 'run_b/run'), bag(3, 'gone', { missing: true }),
+    bag(4, 'other', { topics: [{ name: '/odom', message_type: 'x', message_count: 1 }] }),
+  ])
+  compare.mockReset().mockImplementation(async body => ({
+    topic: body.topic, bag_ids: body.bag_ids, labels: ['run_a/run', 'run_b/run'],
+    series: [
+      { data: { t: [0, 1, 2, 3], v: [1, null, 1, 1] }, 'stamp.sec': { t: [0, 1], v: [5, 6] } },
+      { data: { t: [0, 1], v: [5, 6] } },
+    ] as Record<string, SeriesLine>[],
+    ...(body.diff && { diff: { column: body.diff, t: [0, 1], v: [4, null] } }),
+  }))
+  vi.spyOn(api, 'compareTopicSeries').mockImplementation(compare)
+  vi.spyOn(api, 'getTopicStats').mockImplementation(async id => ({
+    topic: '/signal', messages: 1000, first_sec: 0, last_sec: 10, left_out: {},
+    fields: id === 1 ? [field('data', 900, 5, 100), field('stamp.sec', 1000, 7)] : [field('data', 60_000, 9)],
+  }))
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+const open = (Page: () => JSX.Element | null) => render(
+  <MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
+
+async function overlay() {
+  open(CompareRuns)
+  fireEvent.click(await screen.findByRole('button', { name: 'run_a/run' }))
+  fireEvent.click(screen.getByRole('button', { name: 'run_b/run' }))
+  fireEvent.change(screen.getByLabelText('Topic'), { target: { value: '/signal' } })
+}
+const rows = () => screen.getAllByRole('row').slice(1).map(r => within(r).getAllByRole('cell').map(c => c.textContent))
+
+it('draws each bag as its own line, with a gap where a value is missing', async () => {
+  // Would catch: two bags called run.mcap drawn as one line, and a missing
+  // value drawn as 0.
+  await overlay()
+  await screen.findByTestId('chart')
+  expect(plotted.data.map(d => [d.name, d.y])).toEqual([
+    ['run_a/run', [1, null, 1, 1]], ['run_b/run', [5, 6]],
+  ])
+})
+
+it('counts every message with a value, not the points drawn', async () => {
+  // Would catch: n = 2,000 and the mean of the drawn lows and highs for a
+  // run of 60,000 messages.
+  await overlay()
+  await waitFor(() => expect(rows()).toEqual([
+    ['run_a/run', '900 of 1,000', '5.000e+0', '4.000e+0', '6.000e+0', '5.000e-1'],
+    ['run_b/run', '60,000', '9.000e+0', '8.000e+0', '1.000e+1', '5.000e-1'],
+  ]))
+})
+
+it('asks the server for the difference, only of a column both have', async () => {
+  // Would catch: a difference worked out from the drawn points, or a failed
+  // overlay because one of the two has no such column.
+  await overlay()
+  fireEvent.click(await screen.findByLabelText('Show diff (B − A)'))
+  await waitFor(() => expect(plotted.data[2]).toMatchObject({ name: 'run_b/run − run_a/run', x: [0, 1], y: [4, null] }))
+  expect(compare.mock.lastCall![0]).toMatchObject({ bag_ids: [1, 2], diff: 'data' })
+
+  fireEvent.change(screen.getByLabelText('Column:'), { target: { value: 'stamp.sec' } })
+  await waitFor(() => expect(compare.mock.lastCall![0].diff).toBeUndefined())
+  expect(screen.getByLabelText('Show diff (B − A)')).toHaveProperty('disabled', true)
+  expect(rows()[1]).toEqual(['run_b/run', 'This bag has no such column'])
+})
+
+it('offsets are asked for once, when applied', async () => {
+  await overlay()
+  await screen.findByTestId('chart')
+  fireEvent.change(screen.getByLabelText('Offset of run_b/run in seconds'), { target: { value: '1.5' } })
+  expect(compare).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Apply offsets' }))
+  await waitFor(() => expect(compare.mock.lastCall![0].offsets_sec).toEqual([0, 1.5]))
+})
+
+it('says why a bag can’t be read, and tries again', async () => {
+  // Would catch: "Click a bag chip + topic to load the overlay." once the
+  // toast with the reason was gone.
+  compare.mockRejectedValueOnce(new ApiError(404, "run.mcap isn't at /data/run.mcap any more.", ''))
+  await overlay()
+  expect((await screen.findByRole('alert')).textContent).toContain("run.mcap isn't at /data/run.mcap any more.")
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await screen.findByTestId('chart')
+})
+
+it('offers no bag whose file is gone, and names one without the topic', async () => {
+  await overlay()
+  expect(screen.getByRole('button', { name: 'gone (file missing)' })).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByRole('button', { name: 'other' }))
+  expect(await screen.findByText(/other has no \/signal/)).toBeTruthy()
+})
+
+it('Compare says why it has no bags to pick, and tells two of one name apart', async () => {
+  // Would catch: two empty dropdowns after the toast is gone, and two
+  // entries that both read run.mcap.
+  vi.mocked(api.listBags).mockRejectedValueOnce(new ApiError(503, 'The index is open in Python (PID 4242).', ''))
+  open(Compare)
+  expect((await screen.findByRole('alert')).textContent).toContain('The index is open in Python (PID 4242).')
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  const first = await screen.findByLabelText('First bag')
+  await waitFor(() => expect(within(first).getAllByRole('option').map(o => o.textContent))
+    .toEqual(['Select first bag...', 'run_a/run', 'run_b/run', 'gone', 'other']))
+  fireEvent.change(first, { target: { value: '1' } })
+  fireEvent.change(screen.getByLabelText('Second bag'), { target: { value: '2' } })
+  expect(screen.getByRole('columnheader', { name: 'Messages in run_b/run' })).toBeTruthy()
+})
