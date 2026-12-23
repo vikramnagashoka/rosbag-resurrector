@@ -30,6 +30,28 @@ from tests.fixtures.undecodable_bag import write_msg_folder, write_undecodable_b
 GIZMO_TYPE = "acme_msgs/msg/Gizmo"
 
 
+def write_two_joint_topics(path: Path, rows: int, velocity_from: int) -> Path:
+    """/a and /b, JointState at 100 Hz; /b's velocity is [] before message ``velocity_from``."""
+    from mcap.writer import Writer
+
+    from resurrector.demo.sample_bag import SCHEMAS, _encode_joint_state
+
+    name = "sensor_msgs/msg/JointState"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2")
+        sid = w.register_schema(name=name, encoding="ros2msg", data=SCHEMAS[name]["data"].encode())
+        ids = {t: w.register_channel(topic=t, message_encoding="cdr", schema_id=sid) for t in ("/a", "/b")}
+        for i in range(rows):
+            t = 1_700_000_000 * 10**9 + i * 10_000_000
+            for topic, cid in ids.items():
+                vel = [i * 2.0] if topic == "/b" and i >= velocity_from else []
+                w.add_message(cid, log_time=t, publish_time=t,
+                              data=_encode_joint_state(t // 10**9, t % 10**9, ["j"], [float(i)], vel, [0.0]))
+        w.finish()
+    return path
+
+
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
     """Own RESURRECTOR_HOME, no inherited agent env, no decoders leaking between tests."""
@@ -238,6 +260,49 @@ class TestFramesSyncExport:
         assert got.columns == expected.columns
         assert not list(ctx.out_dir.glob(".partial-*"))
         assert len(r["preview"]) == min(5, expected.height)
+        assert "left_out_columns" not in r
+
+    @pytest.mark.parametrize("engine", ["eager", "streaming"])
+    def test_sync_match_rate_counts_only_matched_rows(self, ctx, tmp_path, monkeypatch, engine):
+        """Would catch: match_rate 1.0 for a topic that covers half the
+        rows (unmatched numbers are NaN, which isn't null)."""
+        from resurrector.core import sync
+        from tests.fixtures.sync_fixtures import write_sync_fixture
+
+        if engine == "streaming":
+            monkeypatch.setattr(sync, "LARGE_TOPIC_THRESHOLD", 5)
+        t0 = 1_700_000_000 * 10**9
+        stamps = [t0 + i * 100_000_000 for i in range(20)]
+        bag = tmp_path / "half.mcap"
+        write_sync_fixture(bag, stamps, stamps[:10])
+        for method, rate in [("nearest", 0.5), ("sample_and_hold", 1.0)]:
+            r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/imu/data", "/joint_states"],
+                                              "anchor": "/imu/data", "method": method}, ctx))
+            assert r["match_rate"] == {"imu_data": 1.0, "joint_states": rate}, method
+
+    def test_sync_names_fields_the_table_left_out(self, ctx, tmp_path, monkeypatch):
+        """Would catch: a field that starts late missing from the Parquet
+        file with nothing about it in the result."""
+        import polars as pl
+
+        from resurrector.core import sync
+
+        monkeypatch.setattr(sync, "LARGE_TOPIC_THRESHOLD", 5)
+        monkeypatch.setattr(sync, "_MIN_READ_CHUNK", 1)
+        monkeypatch.setattr(sync, "SYNC_CHUNK_SIZE", 16)
+        monkeypatch.setattr(sync, "SCHEMA_ROWS", 32)
+        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
+        assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
+        assert r["left_out_total"] == 1
+        assert "sync a window" in r["left_out_note"]
+        got = pl.read_parquet(r["path"])
+        assert got.height == r["rows"] == 100 and "b__velocity.0" not in got.columns
+
+        again = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a",
+                                              "start": 0.7}, ctx))
+        assert "left_out_columns" not in again
+        assert "b__velocity.0" in pl.read_parquet(again["path"]).columns
 
     def test_export_folder_appears_only_when_complete(self, ctx, demo_bag):
         r = ok(tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data"]}, ctx))

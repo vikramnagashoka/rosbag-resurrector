@@ -423,12 +423,13 @@ class _ProbeView:
 
 
 @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
-def test_streaming_iter_synchronize_yields_before_reading_everything(method):
+def test_streaming_iter_synchronize_yields_before_reading_everything(method, monkeypatch):
     """The streaming engine must hand out output as it goes, not after
     reading the whole bag. Would catch: output rows accumulated into one
     list and converted at the end (the behaviour through 0.8.4)."""
     from resurrector.core.sync import iter_synchronize
 
+    monkeypatch.setattr("resurrector.core.sync.SCHEMA_ROWS", 10)
     anchor = _ProbeView("/anchor", n_chunks=50, rows=10, period_ns=10_000_000)
     other = _ProbeView("/other", n_chunks=50, rows=10, period_ns=10_000_000)
     it = iter_synchronize(
@@ -444,11 +445,13 @@ def test_streaming_iter_synchronize_yields_before_reading_everything(method):
     assert anchor.pulled == 50 and other.pulled == 50
 
 
-def test_streaming_warns_when_a_topic_gains_columns(caplog):
-    """The output schema comes from each topic's first chunk. A column
-    that only appears later can't be added, so say so instead of
-    dropping it silently."""
+def test_streaming_warns_when_a_topic_gains_columns(caplog, monkeypatch):
+    """The output schema comes from each topic's first SCHEMA_ROWS
+    messages. A column that only appears later can't be added, so say so
+    instead of dropping it silently."""
     from resurrector.core.sync import iter_synchronize
+
+    monkeypatch.setattr("resurrector.core.sync.SCHEMA_ROWS", 2)
 
     class GrowingView:
         name = "/grow"
@@ -467,7 +470,7 @@ def test_streaming_warns_when_a_topic_gains_columns(caplog):
 
     assert "grow__y" not in out.columns
     assert out["grow__x"].to_list() == [1.0, 2.0, 3.0, 4.0]
-    assert "/grow gained columns ['y']" in caplog.text
+    assert "/grow gained columns ['y'] after its first 2 messages" in caplog.text
 
 
 def test_iter_synchronize_rejects_bad_chunk_size(sync_fixtures_dir):
@@ -608,9 +611,15 @@ def test_streaming_equals_eager_exactly_on_fixtures(builder, method, sync_fixtur
 
 # ---------------------------------------------------------------------------
 # Schema drift: the streaming engine fixes each column's dtype from the
-# topic's first chunk. A later chunk that dtype can't hold raises
-# SyncSchemaDriftError instead of a raw polars error or silent truncation.
+# topic's first SCHEMA_ROWS messages. A later chunk that dtype can't hold
+# raises SyncSchemaDriftError instead of a raw polars error or silent
+# truncation.
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def schema_from_first_two_rows(monkeypatch):
+    monkeypatch.setattr("resurrector.core.sync.SCHEMA_ROWS", 2)
 
 
 def _anchor_view(n: int = 4) -> _ChunkedView:
@@ -619,7 +628,7 @@ def _anchor_view(n: int = 4) -> _ChunkedView:
     })])
 
 
-def test_drift_null_first_chunk_then_values_raises_typed_error():
+def test_drift_null_first_chunk_then_values_raises_typed_error(schema_from_first_two_rows):
     """Would catch: polars' ComputeError ("could not append value")
     escaping mid-sync when a column is all-null in the first chunk."""
     from resurrector.core.exceptions import SyncSchemaDriftError
@@ -640,7 +649,7 @@ def test_drift_null_first_chunk_then_values_raises_typed_error():
     assert "engine='eager'" in str(err)
 
 
-def test_drift_ints_then_floats_on_anchor_raises_instead_of_truncating():
+def test_drift_ints_then_floats_on_anchor_raises_instead_of_truncating(schema_from_first_two_rows):
     """Would catch: the anchor's Int64 column (fixed from its first
     chunk) silently truncating 2.5 to 2 in a later chunk."""
     from resurrector.core.exceptions import SyncSchemaDriftError
@@ -659,7 +668,7 @@ def test_drift_ints_then_floats_on_anchor_raises_instead_of_truncating():
     assert (exc.value.expected, exc.value.got) == ("Int64", "Float64")
 
 
-def test_drift_floats_then_ints_on_anchor_float_column_is_fine():
+def test_drift_floats_then_ints_on_anchor_float_column_is_fine(schema_from_first_two_rows):
     """An anchor column that starts Float64 holds later integer chunks
     exactly; no reason to stop the sync."""
     anchor = _ChunkedView("/anchor", [
@@ -675,7 +684,7 @@ def test_drift_floats_then_ints_on_anchor_float_column_is_fine():
     assert out["anchor__v"].to_list() == [0.5, 1.5, 2.0, 3.0]
 
 
-def test_drift_ints_then_floats_on_non_anchor_is_kept_exactly():
+def test_drift_ints_then_floats_on_non_anchor_is_kept_exactly(schema_from_first_two_rows):
     """A non-anchor numeric column is Float64 in the output whatever the
     input chunks hold, so int -> float drift there loses nothing."""
     other = _ChunkedView("/other", [
@@ -701,3 +710,173 @@ def test_drift_all_null_later_chunk_is_fine():
         anchor="/anchor", engine="streaming", tolerance_ms=1e-6,
     )
     assert out["other__label"].to_list() == ["a", "b", None, None]
+
+
+# ---------------------------------------------------------------------------
+# The schema window (SCHEMA_ROWS) is separate from the chunk size: columns
+# and dtypes don't change when the chunks get smaller.
+# ---------------------------------------------------------------------------
+
+
+def _late_views(rows: int = 25_000, late: int = 20_000) -> dict[str, _ChunkedView]:
+    """Two topics whose fields change at row ``late``, in the 10,000-row
+    chunks the engine reads by default: ``vel`` appears, ``n`` and the
+    anchor's ``v`` go from int to float, ``s`` from null to text, ``b``
+    from bool to int."""
+    def chunks(make):
+        out = []
+        for start in range(0, rows, 10_000):
+            r = range(start, min(start + 10_000, rows))
+            cut = max(r.start, min(late, r.stop))
+            before, after = range(r.start, cut), range(cut, r.stop)
+            out.append(pl.concat(
+                [make(part, is_late) for part, is_late in ((before, False), (after, True)) if len(part)],
+                how="diagonal_relaxed",
+            ))
+        return out
+
+    def anchor(r, is_late):
+        return pl.DataFrame({
+            "timestamp_ns": [i * 10 for i in r],
+            "v": [i + 0.5 for i in r] if is_late else list(r),
+        })
+
+    def other(r, is_late):
+        data = {
+            "timestamp_ns": [i * 10 for i in r],
+            "pos": [float(i) for i in r],
+            "n": [i + 0.25 for i in r] if is_late else list(r),
+            "s": [f"m{i}" for i in r] if is_late else [None] * len(r),
+            "b": [2] * len(r) if is_late else [True] * len(r),
+        }
+        if is_late:
+            data["vel"] = [i * 2.0 for i in r]
+        return pl.DataFrame(data)
+
+    return {"/anchor": _ChunkedView("/anchor", chunks(anchor)),
+            "/other": _ChunkedView("/other", chunks(other))}
+
+
+@pytest.mark.parametrize("method", ["nearest", "sample_and_hold"])
+def test_fields_that_change_after_the_first_chunk_equal_eager_at_default_sizes(method):
+    """Would catch: the columns taken from the first 10,000-row chunk. A
+    velocity that starts at message 20,000 then vanished from the synced
+    table, and an int column that turns float stopped the sync."""
+    from polars.testing import assert_frame_equal
+
+    from resurrector.core.sync import SCHEMA_ROWS, SYNC_CHUNK_SIZE
+
+    assert SYNC_CHUNK_SIZE < 20_000 < SCHEMA_ROWS  # or this tests nothing
+    kwargs = dict(method=method, tolerance_ms=1e-6, anchor="/anchor")
+    streaming = synchronize(_late_views(), engine="streaming", **kwargs)
+    assert streaming["other__vel"].is_not_nan().sum() == 5_000
+    assert_frame_equal(streaming, synchronize(_late_views(), engine="eager", **kwargs))
+
+
+def test_columns_do_not_depend_on_chunk_size():
+    """Same columns and values for a small chunk and for one as large as
+    the old default, interpolate included."""
+    from polars.testing import assert_frame_equal
+
+    from resurrector.core.sync import iter_synchronize
+
+    def run(chunk_size):
+        return pl.concat(list(iter_synchronize(
+            _late_views(), method="interpolate", anchor="/anchor", engine="streaming",
+            chunk_size=chunk_size,
+        )))
+
+    small = run(1_000)
+    assert "other__vel" in small.columns
+    assert_frame_equal(small, run(50_000))
+
+
+def test_late_columns_add_puts_a_late_field_in_later_chunks(schema_from_first_two_rows):
+    """late_columns="add": a chunk written before the field was read is as
+    it was, later ones gain the column at the end, null (not NaN) where it
+    has no value. Without it every chunk has the same columns."""
+    from resurrector.core.sync import iter_synchronize
+
+    def views():
+        return {
+            "/anchor": _anchor_view(8),
+            "/other": _ChunkedView("/other", [
+                pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
+                pl.DataFrame({"timestamp_ns": [20, 30], "x": [3, 4]}),
+                pl.DataFrame({"timestamp_ns": [40, 50], "x": [5, 6], "y": [None, 7], "z": [None, None]}),
+                pl.DataFrame({"timestamp_ns": [60], "x": [7], "y": [8.5]}),
+            ]),
+        }
+
+    kwargs = dict(anchor="/anchor", engine="streaming", tolerance_ms=1e-6, chunk_size=2)
+    base = ["timestamp_ns", "anchor__a", "other__x"]
+    chunks = list(iter_synchronize(views(), late_columns="add", **kwargs))
+    assert chunks[0].columns == base
+    assert [c.columns for c in chunks[2:]] == [[*base, "other__y"]] * 2  # z never has a value
+    assert chunks[2].schema["other__y"] == pl.Float64  # ints on a non-anchor topic, as ever
+    assert pl.concat(chunks, how="diagonal")["other__y"].to_list() == [None] * 5 + [7.0, 8.5, None]
+
+    dropped = list(iter_synchronize(views(), **kwargs))
+    assert [c.columns for c in dropped] == [base] * 4
+
+
+def test_late_column_that_changes_dtype_still_raises(schema_from_first_two_rows):
+    from resurrector.core.exceptions import SyncSchemaDriftError
+    from resurrector.core.sync import iter_synchronize
+
+    other = _ChunkedView("/other", [
+        pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [20], "x": [3], "y": ["text"]}),
+        pl.DataFrame({"timestamp_ns": [30], "x": [4], "y": [1.5]}),
+    ])
+    with pytest.raises(SyncSchemaDriftError) as exc:
+        list(iter_synchronize(
+            {"/anchor": _anchor_view(), "/other": other}, anchor="/anchor",
+            engine="streaming", tolerance_ms=1e-6, late_columns="add",
+        ))
+    assert (exc.value.column, exc.value.expected, exc.value.got) == ("y", "String", "Float64")
+
+
+def test_types_with_no_common_dtype_name_the_column():
+    """Inside the schema window too: a list, then a number. Would catch a
+    raw polars SchemaError that names neither topic nor column."""
+    from resurrector.core.exceptions import SyncSchemaDriftError
+
+    other = _ChunkedView("/other", [
+        pl.DataFrame({"timestamp_ns": [0], "ok": [1], "x": [[1, 2]]}),
+        pl.DataFrame({"timestamp_ns": [10], "ok": [1.5], "x": [3]}),
+    ])
+    with pytest.raises(SyncSchemaDriftError) as exc:
+        synchronize({"/anchor": _anchor_view(), "/other": other}, anchor="/anchor", engine="streaming")
+    assert (exc.value.topic_name, exc.value.column) == ("/other", "x")
+
+
+def test_iter_synchronize_rejects_unknown_late_columns():
+    from resurrector.core.sync import iter_synchronize
+
+    with pytest.raises(ValueError, match="late_columns"):
+        iter_synchronize({"/anchor": _anchor_view()}, late_columns="keep")
+
+
+def test_read_ahead_releases_each_frame_once_used():
+    """The frames read ahead for the schema must not stay in memory for
+    the whole sync."""
+    import gc
+    import weakref
+
+    from resurrector.core.sync import _read_ahead
+
+    refs = []
+
+    def chunks():
+        for i in range(4):
+            df = pl.DataFrame({"timestamp_ns": [i]})
+            refs.append(weakref.ref(df))
+            yield df
+
+    _, replay = _read_ahead(chunks(), "/t", 3)
+    assert len(refs) == 3
+    next(replay)
+    next(replay)
+    gc.collect()
+    assert refs[0]() is None

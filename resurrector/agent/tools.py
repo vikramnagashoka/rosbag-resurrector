@@ -98,6 +98,7 @@ FIELD_CAP = 100
 FIND_BAGS_FILE_CAP = 5000
 QC_BAG_CAP = 50  # run_qc's bags
 EXPORT_FILE_CAP = 50  # export's files
+LEFT_OUT_CAP = 20  # sync_topics' left_out_columns
 LOADED_TYPE_CAP = 200  # load_definitions' loaded_types
 MAX_POINTS_CAP = 2000
 CHUNK_SIZE = 50_000
@@ -1724,7 +1725,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     that still counts as a match. Writes the table in chunks.
     Returns the Parquet path, row count, the share of rows each topic
     matched, and a five-row preview. Columns are ``<topic>__<field>``.
+    ``left_out_columns`` lists fields that started too late in a large
+    topic for the table to hold.
     """
+    import polars as pl
     import pyarrow.parquet as pq
 
     from resurrector.core import sync as sync_module
@@ -1763,19 +1767,39 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     writer = None
     rows = 0
     matched: dict[str, int] = {}
-    prefix_col: dict[str, str] = {}
+    # Rows where a topic has any value. Not its first column's non-nulls:
+    # an unmatched number is NaN, and any one field can be missing.
+    has_value: dict[str, pl.Expr] = {}
+    left_out: dict[str, dict[str, Any]] = {}
     preview: list[dict[str, Any]] = []
     try:
         try:
             for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
-                                                      anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE):
+                                                      anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE,
+                                                      late_columns="add"):
                 ctx.tick(rows, None, "sync_topics")
-                if not prefix_col:
+                if writer is not None and len(chunk.columns) > len(writer.schema.names):
+                    # Parquet can't gain a column: keep the file's, name the rest.
                     for c in chunk.columns:
-                        if "__" in c:
-                            prefix_col.setdefault(c.split("__", 1)[0], c)
-                for pfx, col in prefix_col.items():
-                    matched[pfx] = matched.get(pfx, 0) + int(chunk[col].is_not_null().sum())
+                        if c in writer.schema.names or c in left_out:
+                            continue
+                        first = chunk[c].is_not_null().arg_max()
+                        if first is not None and chunk[c][first] is not None:
+                            left_out[c] = {"column": c, "starts_sec": round(
+                                (chunk["timestamp_ns"][first] - bf.metadata.start_time_ns) / 1e9, 3)}
+                    chunk = chunk.select(writer.schema.names)
+                if not has_value:
+                    for t in topics:
+                        pfx = t.lstrip("/").replace("/", "_")
+                        cols = [c for c in chunk.columns if c.startswith(f"{pfx}__")]
+                        if cols:
+                            has_value[pfx] = pl.any_horizontal([
+                                pl.col(c).is_not_null() & pl.col(c).is_not_nan()
+                                if chunk.schema[c].is_float() else pl.col(c).is_not_null()
+                                for c in cols
+                            ]).sum().alias(pfx)
+                for pfx, n in chunk.select(**has_value).row(0, named=True).items():
+                    matched[pfx] = matched.get(pfx, 0) + int(n)
                 if not preview:
                     show = chunk.columns[:12]
                     preview = [{k: budget.round_sig(v) for k, v in row.items()}
@@ -1806,6 +1830,15 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if empty:
         out["no_messages"] = empty
         out["no_messages_note"] = "These topics have no messages in the window, so the table has no columns for them."
+    if left_out:
+        out["left_out_columns"], meta = budget.cap_list(
+            list(left_out.values()), LEFT_OUT_CAP, hint="The rest start later in the bag.")
+        out["left_out_total"] = meta["total"]
+        out["left_out_note"] = (
+            f"The table does not have these fields. Its columns are set from each topic's first "
+            f"{sync_module.SCHEMA_ROWS:,} messages, and these start later. To get them, sync a window that "
+            f"starts near starts_sec."
+        )
     return out
 
 

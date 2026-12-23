@@ -305,10 +305,10 @@ class SyncSchemaDriftError(ResurrectorError):
     streaming sync.
 
     The streaming engine fixes every output column's dtype from the
-    topic's first chunk (so each output chunk fits one writer). A later
-    chunk whose values that dtype can't hold (an all-null first chunk
-    followed by values, floats after ints in an integer column, ...)
-    would otherwise fail inside polars or be silently truncated.
+    topic's first 50,000 messages (so each output chunk fits one writer).
+    Later values that dtype can't hold (values after nothing but nulls,
+    floats after ints in an integer column, ...) would otherwise fail
+    inside polars or be silently truncated.
     """
 
     def __init__(self, topic_name: str, column: str, expected: str, got: str):
@@ -318,8 +318,8 @@ class SyncSchemaDriftError(ResurrectorError):
         self.got = got
         super().__init__(
             f"Topic {topic_name!r} column {column!r} changed dtype mid-stream: "
-            f"{expected} in its first chunk, {got} later. The streaming sync "
-            f"engine fixes each column's dtype from the topic's first chunk "
+            f"{expected} at first, {got} later. The streaming sync "
+            f"engine fixes each column's dtype from the topic's first messages "
             f"and can't hold these values. Pass engine='eager' if the topics "
             f"fit in memory (it unifies dtypes across the whole topic), or "
             f"leave {topic_name!r} out of the sync."

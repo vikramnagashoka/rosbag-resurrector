@@ -41,12 +41,14 @@ from the differences below.
 
 Where the streaming engine differs from eager:
 
-- Dtypes come from each topic's first chunk, where eager unifies them
-  across the whole topic. A later chunk the output column can't hold
-  raises :class:`SyncSchemaDriftError` (an all-null first chunk then
-  values; ints then floats in an anchor Int64 column). Ints and floats
-  mix freely in a Float64 output column. A column that first appears
-  after a topic's first chunk is left out, with a warning.
+- Columns and dtypes come from each topic's first ``SCHEMA_ROWS``
+  messages (50,000, whatever the chunk size), where eager unifies them
+  across the whole topic. Later values the output column can't hold
+  raise :class:`SyncSchemaDriftError` (all null, then values; ints then
+  floats in an anchor Int64 column). Ints and floats mix freely in a
+  Float64 output column. A column that first appears later than that is
+  left out, with a warning, unless ``iter_synchronize`` is asked to add
+  it (``late_columns="add"``, which exports use).
 - A non-numeric non-anchor column with no match on any row keeps its
   dtype (all null); eager gives it the Null dtype.
 - Fixed-size Array columns keep their dtype, null where unmatched;
@@ -88,10 +90,9 @@ Failure modes are surfaced as typed exceptions:
 
 from __future__ import annotations
 
-import itertools
 import logging
 from collections import deque
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator
 
 import numpy as np
 import polars as pl
@@ -114,9 +115,17 @@ log = logging.getLogger("resurrector.core.sync")
 # Rows per chunk yielded by iter_synchronize, and per input chunk the
 # streaming engine reads. The streaming engine holds one input chunk per
 # topic plus one output chunk as Python row dicts, so its peak memory
-# follows this number: on four 1 kHz topics, 826 MB at 50K rows and
-# 198 MB at 10K, with no loss of speed down to 2K.
+# follows this number: four 1 kHz topics add 880 MB at 50K rows and
+# 215 MB at 10K, at the same speed.
 SYNC_CHUNK_SIZE = 10_000
+
+# Messages per topic the streaming engine reads before it fixes the
+# output's columns and dtypes. Separate from the chunk size: a JointState
+# whose velocity starts at message 20,000 must not lose it because the
+# chunks got smaller. The same number of rows an unsynced export takes its
+# columns from (export.CHUNK_SIZE). They wait as DataFrames, not as row
+# dicts, so this costs a few MB per topic.
+SCHEMA_ROWS = 50_000
 
 # Floor on the streaming engine's input chunk: a tiny output chunk
 # shouldn't turn every message into its own DataFrame.
@@ -213,16 +222,19 @@ def iter_synchronize(
     max_buffer_messages: int = 100_000,
     max_lateness_ms: float = 0.0,
     chunk_size: int = SYNC_CHUNK_SIZE,
+    late_columns: str = "drop",
 ) -> Iterator[pl.DataFrame]:
     """Synchronize topics, yielding the result in chunks of ``chunk_size`` rows.
 
     Same arguments and semantics as :func:`synchronize`; concatenating
     the chunks gives exactly its DataFrame. Every chunk has the same
-    schema (see the module docstring), and no chunk is empty.
+    schema (see the module docstring; ``late_columns="add"`` is the
+    exception), and no chunk is empty.
 
     Memory:
-        - streaming: one output chunk, one input chunk per topic, and
-          the per-topic lookahead buffers. Never the whole result.
+        - streaming: one output chunk, one input chunk per topic, the
+          per-topic lookahead buffers and, until they are used, each
+          topic's first ``SCHEMA_ROWS`` messages. Never the whole result.
         - eager: every input topic is materialized (eager only runs when
           they are all under ``LARGE_TOPIC_THRESHOLD``, or when asked
           for), but output is built one chunk at a time.
@@ -236,10 +248,17 @@ def iter_synchronize(
         chunk_size: Maximum rows per yielded DataFrame. The streaming
             engine also reads its inputs in chunks of this size (at
             least 1,000 rows).
+        late_columns: streaming-only. What to do with a column that
+            first appears after a topic's first ``SCHEMA_ROWS`` messages:
+              - ``"drop"`` (default): leave it out, with a warning, so
+                every chunk has the same schema.
+              - ``"add"``: later chunks gain it, after the other columns,
+                null (NaN is not filled in) where it has no value. For
+                writers that can add a column or report it.
 
     Raises:
-        ValueError: Unknown ``engine`` or ``method``, or
-            ``chunk_size < 1``. Raised by the call itself, before
+        ValueError: Unknown ``engine``, ``method`` or ``late_columns``,
+            or ``chunk_size < 1``. Raised by the call itself, before
             iteration.
         UndecodableTopicError: A topic's message type can't be decoded
             (also a ``ValueError``). Raised by the call itself.
@@ -256,6 +275,8 @@ def iter_synchronize(
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    if late_columns not in ("drop", "add"):
+        raise ValueError(f"Unknown late_columns: {late_columns!r}. Use 'drop' or 'add'.")
     undecodable = [
         UndecodableTopic(name, view.message_type, reason)
         for name, view in topic_views.items()
@@ -303,6 +324,7 @@ def iter_synchronize(
         max_buffer_messages=max_buffer_messages,
         max_lateness_ms=max_lateness_ms,
         chunk_size=chunk_size,
+        late_columns=late_columns,
     )
 
 
@@ -498,6 +520,7 @@ def _iter_streaming(
     max_buffer_messages: int,
     max_lateness_ms: float,
     chunk_size: int,
+    late_columns: str,
 ) -> Iterator[pl.DataFrame]:
     """Streaming sync — bounded-memory per-topic buffers."""
     if anchor is None:
@@ -517,6 +540,7 @@ def _iter_streaming(
         max_buffer_messages=max_buffer_messages,
         max_lateness_ns=int(max_lateness_ms * 1e6),
         chunk_size=chunk_size,
+        late_columns=late_columns,
     )
 
 
@@ -531,11 +555,14 @@ def _streaming_chunks(
     max_buffer_messages: int,
     max_lateness_ns: int,
     chunk_size: int,
+    late_columns: str,
 ) -> Iterator[pl.DataFrame]:
-    # Peek one input chunk per topic so the output schema is fixed
-    # before the first row is matched.
+    # Read ahead on each topic so the output schema is fixed before the
+    # first row is matched.
     sources = {
-        name: _peek_schema(view.iter_chunks(max(chunk_size, _MIN_READ_CHUNK)))
+        name: _read_ahead(
+            view.iter_chunks(max(chunk_size, _MIN_READ_CHUNK)), name, SCHEMA_ROWS,
+        )
         for name, view in topic_views.items()
     }
     schema, as_float = _streaming_schema(
@@ -546,12 +573,19 @@ def _streaming_chunks(
         topic_schema, chunks = sources[name]
         if topic_schema is not None:
             prefix = name.lstrip("/").replace("/", "_")
+
+            def add_column(col: str, dtype: pl.DataType) -> pl.DataType:
+                out = _output_dtype(dtype, name == anchor, method)
+                schema[f"{prefix}__{col}"] = out
+                return out
+
             chunks = _check_chunk_schemas(
                 chunks, name, topic_schema,
                 float_out={
                     col for col in topic_schema
                     if schema.get(f"{prefix}__{col}") == pl.Float64
                 },
+                add_column=add_column if late_columns == "add" else None,
             )
         return _rows_from_chunks(
             chunks, name,
@@ -588,15 +622,64 @@ def _streaming_chunks(
     yield from _row_chunks(rows, schema, as_float, chunk_size)
 
 
-def _peek_schema(
-    chunks: Iterator[pl.DataFrame],
+def _read_ahead(
+    chunks: Iterator[pl.DataFrame], topic_name: str, rows: int,
 ) -> tuple[pl.Schema | None, Iterator[pl.DataFrame]]:
-    """Return the first non-empty chunk's schema and an iterator that
-    still yields that chunk. ``(None, empty)`` for an empty topic."""
+    """Read a topic's first ``rows`` rows (whole chunks) and return the
+    schema that holds all of them, plus an iterator that still yields
+    every chunk, those rows cast to that schema. ``(None, empty)`` for an
+    empty topic.
+
+    The schema is the one a single DataFrame of those rows would have:
+    every column any of them has, ints and floats as Float64, an all-null
+    start typed by the values after it. The frames read ahead are
+    released one by one as they are consumed.
+    """
+    held: deque[pl.DataFrame] = deque()
+    schema: pl.Schema | None = None
+    seen = 0
     for chunk in chunks:
-        if chunk.height:
-            return chunk.schema, itertools.chain([chunk], chunks)
-    return None, iter(())
+        if chunk.height == 0:
+            continue
+        schema = chunk.schema if schema is None else _merge_schemas(
+            schema, chunk.schema, topic_name,
+        )
+        held.append(chunk)
+        seen += chunk.height
+        if seen >= rows:
+            break
+
+    def replay() -> Iterator[pl.DataFrame]:
+        while held:
+            chunk = held.popleft()
+            yield chunk.cast({
+                col: schema[col] for col, dtype in chunk.schema.items()
+                if dtype != schema[col]
+            })
+        yield from chunks
+
+    return schema, replay()
+
+
+def _merge_schemas(a: pl.Schema, b: pl.Schema, topic_name: str) -> pl.Schema:
+    """The columns of both, each with the dtype that holds both sides."""
+    if a == b:
+        return a
+    try:
+        return pl.concat(
+            [pl.DataFrame(schema=a), pl.DataFrame(schema=b)], how="diagonal_relaxed",
+        ).schema
+    except pl.exceptions.SchemaError:
+        # No common dtype (a list, then a number): name the column.
+        for col, dtype in b.items():
+            try:
+                pl.concat([pl.DataFrame(schema={col: a.get(col, dtype)}),
+                           pl.DataFrame(schema={col: dtype})], how="vertical_relaxed")
+            except pl.exceptions.SchemaError:
+                raise SyncSchemaDriftError(
+                    topic_name=topic_name, column=col, expected=str(a[col]), got=str(dtype),
+                ) from None
+        raise
 
 
 def _streaming_schema(
@@ -627,14 +710,20 @@ def _streaming_schema(
                     out[col] = dtype
                 continue
             out_col = f"{prefix}__{col}"
-            if name != anchor and (
-                dtype.is_integer() or dtype.is_float()
-                or (method == "interpolate" and dtype == pl.Boolean)
-            ):
-                dtype = pl.Float64
+            out[out_col] = _output_dtype(dtype, name == anchor, method)
+            if name != anchor and out[out_col] == pl.Float64:
                 as_float.append(out_col)
-            out[out_col] = dtype
     return out, as_float
+
+
+def _output_dtype(dtype: pl.DataType, is_anchor: bool, method: str) -> pl.DataType:
+    """A topic column's dtype in the output (see :func:`_streaming_schema`)."""
+    if not is_anchor and (
+        dtype.is_integer() or dtype.is_float()
+        or (method == "interpolate" and dtype == pl.Boolean)
+    ):
+        return pl.Float64()
+    return dtype
 
 
 def _check_chunk_schemas(
@@ -643,29 +732,43 @@ def _check_chunk_schemas(
     first: pl.Schema,
     *,
     float_out: set[str],
+    add_column: Callable[[str, pl.DataType], pl.DataType] | None = None,
 ) -> Iterator[pl.DataFrame]:
-    """Pass a topic's chunks through, checking each against its first.
+    """Pass a topic's chunks through, checking each against ``first``,
+    the schema of the rows read ahead.
 
-    The output dtype of every column was fixed from the first chunk, so
+    The output dtype of every column was fixed from those rows, so
     a later chunk must fit it: the same dtype, or all-null (Null), or,
     for a column whose output is Float64 (``float_out``: every
     non-anchor numeric column, and anchor columns that started as
     Float64), any integer or float dtype. Anything else would fail
     inside polars or be truncated, so it raises
-    :class:`SyncSchemaDriftError`. A column the first chunk didn't have
-    can't be added to the output; that is warned about once.
+    :class:`SyncSchemaDriftError`.
+
+    A column ``first`` doesn't have is passed to ``add_column(col,
+    dtype)``, which adds it to the output and returns its output dtype,
+    once it has a value. Without ``add_column`` it is left out, with one
+    warning per topic.
     """
+    known = dict(first)
+    float_out = set(float_out)
     warned = False
     for chunk in chunks:
         for col, dtype in chunk.schema.items():
-            expected = first.get(col)
+            expected = known.get(col)
             if expected is None:
-                if not warned:
+                if add_column is not None:
+                    if dtype != pl.Null:
+                        known[col] = dtype
+                        if add_column(col, dtype) == pl.Float64:
+                            float_out.add(col)
+                elif not warned:
                     log.warning(
-                        "Topic %s gained columns %s after its first chunk; "
-                        "the synced output's columns are fixed from the first "
-                        "chunk, so these are left out.",
-                        topic_name, [c for c in chunk.columns if c not in first],
+                        "Topic %s gained columns %s after its first %s messages; "
+                        "the synced output's columns are fixed from those, so "
+                        "these are left out.",
+                        topic_name, [c for c in chunk.columns if c not in known],
+                        f"{SCHEMA_ROWS:,}",
                     )
                     warned = True
                 continue
@@ -691,7 +794,8 @@ def _row_chunks(
     """Group merged row dicts into DataFrames of ``chunk_size`` rows.
 
     Missing keys (no match within tolerance) become nulls, then NaN in
-    the ``as_float`` columns.
+    the ``as_float`` columns. ``schema`` can gain columns while ``rows``
+    is read (``late_columns="add"``); each frame uses it as it is then.
     """
     nan = [pl.col(c).fill_null(float("nan")) for c in as_float]
     batch: list[dict] = []

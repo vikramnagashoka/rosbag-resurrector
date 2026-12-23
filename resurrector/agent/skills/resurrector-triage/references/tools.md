@@ -210,6 +210,8 @@ highest-rate topic); ``tolerance_ms`` is the largest time difference
 that still counts as a match. Writes the table in chunks.
 Returns the Parquet path, row count, the share of rows each topic
 matched, and a five-row preview. Columns are ``<topic>__<field>``.
+``left_out_columns`` lists fields that started too late in a large
+topic for the table to hold.
 
 | Argument | Type | Default |
 |---|---|---|
