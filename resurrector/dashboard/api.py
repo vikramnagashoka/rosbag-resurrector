@@ -2782,7 +2782,11 @@ async def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             column = payload.get("column")
             if not column:
                 raise HTTPException(400, "'column' is required for menu transforms")
-            result = apply_transform(df, str(column), str(payload["op"]), **(payload.get("params") or {}))
+            params = payload.get("params") or {}
+            if payload["op"] == "moving_average" and float(params.get("window", 5)) < 1:
+                # apply_transform would average over 1 and the cell still say 0.
+                raise ValueError("A moving average needs a window of 1 message or more.")
+            result = apply_transform(df, str(column), str(payload["op"]), **params)
             label = result.name
         elif "expression" in payload:
             result = apply_polars_expression(df, str(payload["expression"]), alias=label)

@@ -256,6 +256,12 @@ class TestTransformPreview:
         assert all(row["result"] == pytest.approx(2 * t) for t, row in zip(body["t_sec"], body["data"]))
         assert body["head"][1] == {"t_sec": 8.01, "result": pytest.approx(16.02)}
 
+    async def test_a_window_of_0_is_refused(self, client, known):
+        # Would catch: a cell whose command says window=0 drawing a window of 1.
+        r = await client.post("/api/transforms/preview", json={
+            "bag_id": known[1], "topic": "/ramp", "column": "data", "op": "moving_average", "params": {"window": 0}})
+        assert (r.status_code, r.json()["detail"]) == (400, "A moving average needs a window of 1 message or more.")
+
     async def test_missing_values_stay_missing(self, client, known):
         # Would catch: a column with one NaN previewed as nothing at all.
         r = await self._preview(client, known[1], 'pl.col("data") + 1', "/with_nan", max_points=100)
