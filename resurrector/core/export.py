@@ -1219,8 +1219,17 @@ def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
 
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
     """What an export's listing says about it. Bag names without folders:
-    the listing can end up on another machine."""
-    return {"format": format, "topics": list(topics), "bags": [Path(bag_label(bf)).name for bf in bags]}
+    the listing can end up on another machine. ``fingerprints`` tells apart
+    two bags of one name (``run_a/run.mcap``, ``run_b/run.mcap``); None for
+    concatenated bags."""
+    from resurrector.core.dataset import bag_stamp
+
+    bags = list(bags)
+    return {
+        "format": format, "topics": list(topics), "bags": [Path(bag_label(bf)).name for bf in bags],
+        "fingerprints": [bag_stamp(Path(bf.path))["fingerprint"] if getattr(bf, "path", None) else None
+                         for bf in bags],
+    }
 
 
 def topics_without_messages(bag_frame, topics: Sequence[str]) -> list[str]:

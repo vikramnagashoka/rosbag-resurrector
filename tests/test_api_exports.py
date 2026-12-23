@@ -116,3 +116,21 @@ def test_a_bag_that_is_gone_is_not_called_a_folder_problem(client, runs, tmp_pat
     export = client.post(f"/api/bags/{runs[0]}/export", params={"output_dir": str(tmp_path / "out")})
     for r in (export, _trim(client, runs[0], tmp_path / "x.csv")):
         assert r.status_code == 404 and r.json()["detail"].startswith("This bag's file is gone"), r.text
+
+
+def test_another_bag_of_the_same_name_is_another_bag(client, tmp_path):
+    # Would catch: run_b/run.mcap exported over run_a/run.mcap's files without
+    # asking, because the folder's record knew only the file name.
+    first, second = _index(*(write_run(tmp_path / f"run_{n}" / "run.mcap", [(i / 10, v + i) for i in range(20)])
+                             for n, v in (("a", 100.0), ("b", 200.0))))
+    out = tmp_path / "out"
+
+    def export(bag_id):
+        return client.post(f"/api/bags/{bag_id}/export", params={"topics": "/signal", "output_dir": str(out)})
+
+    assert export(first).status_code == 200
+    assert export(first).status_code == 200  # again: its own files
+    assert _in_use(export(second), "another run.mcap")
+    assert pl.read_parquet(out / "signal.parquet")["data"][0] == 100
+    # What tells them apart isn't where they are: the folder may be shared.
+    assert "run_a" not in (out / ".resurrector-export.json").read_text()

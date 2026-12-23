@@ -233,15 +233,19 @@ def _refuse_to_replace(
     would replace files the user hasn't asked it to: another bag's export
     (``bag``'s own is fine to do again; for a trim, none is), or files no
     export wrote."""
+    from resurrector.core.dataset import bag_stamp
     from resurrector.core.export import check_format, export_names
     from resurrector.core.output_folder import read_listing
 
     check_format(format)
     listing = read_listing(output)
     ways = "so nothing was written. Choose another output folder, or overwrite the old files."
-    others = [b for b in listing.get("bags", []) if bag is None or b != Path(bag).name]
-    if others:
-        raise _output_in_use(f"{output} holds an export of {', '.join(others[:3])}, {ways}")
+    held = listing.get("bags", [])
+    if held and (bag is None or listing.get("fingerprints") != [bag_stamp(Path(bag))["fingerprint"]]):
+        whose = ", ".join(held[:3])
+        if bag and held == [Path(bag).name]:
+            whose = f"another {whose}, or of this one before it changed"
+        raise _output_in_use(f"{output} holds an export of {whose}, {ways}")
     ours = {f.split("/")[0] for f in listing.get("files", {})}
     # LeRobot refuses a folder that holds anything else by itself.
     names = [] if format == "lerobot" else export_names(topics, format, sync)

@@ -381,7 +381,7 @@ class DatasetManager:
                     "topics": br.topics,
                     "start_time": br.start_time,
                     "end_time": br.end_time,
-                    **_bag_stamp(user_path(br.path)),
+                    **bag_stamp(user_path(br.path)),
                 }
                 for br in bag_refs
             ],
@@ -531,7 +531,7 @@ class DatasetManager:
         require_export_dependencies(export_format)
         for ref in config["bag_refs"]:
             path = Path(ref["path"])
-            if "fingerprint" in ref and path.exists() and _bag_stamp(path)["fingerprint"] != ref["fingerprint"]:
+            if "fingerprint" in ref and path.exists() and bag_stamp(path)["fingerprint"] != ref["fingerprint"]:
                 raise BagChangedError(ref["path"], dataset_name, version)
         episodes = _open_episodes(config, skip_undecodable)
 
@@ -783,7 +783,7 @@ _MANIFEST_WAIT_SEC = 5.0
 _RECORD_FILES = ("manifest.json", "dataset_config.json", "README.md")
 
 
-def _bag_stamp(path: Path) -> dict[str, Any]:
+def bag_stamp(path: Path) -> dict[str, Any]:
     """A bag's size and change-detection fingerprint, as the index computes
     them (:mod:`resurrector.ingest.scanner`): enough to tell that another
     recording took its place."""
