@@ -653,9 +653,12 @@ class BagFrame:
         path = user_path(path)
         if not path.exists():
             raise FileNotFoundError(f"Bag file not found: {path}")
-        self._path = resolve_bag_path(path)
+        path = resolve_bag_path(path)
+        self._open(path, parse_bag(path))
 
-        self._parser = parse_bag(self._path)
+    def _open(self, path: Path, parser: MCAPParser) -> None:
+        self._path = path
+        self._parser = parser
         self._metadata: BagMetadata | None = None
         self._health_report: BagHealthReport | None = None
 
@@ -1281,9 +1284,7 @@ class TimeslicedBagFrame(BagFrame):
     """
 
     def __init__(self, parent: BagFrame, start_sec: float | None, end_sec: float | None):
-        self._path, self._parser = parent._path, parent._parser
-        self._metadata: BagMetadata | None = None
-        self._health_report: BagHealthReport | None = None
+        self._open(parent._path, parent._parser)
         self._bag = parent._recorded
         self._counted: dict[str, TopicInfo] = {}
         # Times count from the parent's start and can't leave its range.

@@ -160,7 +160,7 @@ def test_a_bag_with_no_topics_is_still_true(tmp_path):
 
 def test_one_name_where_a_list_belongs(bf, tmp_path):
     # Would have caught: "Topic '/' not found", from reading the name letter by letter.
-    message = r"topics is a list of topic names, not one string: use topics=\['/imu/data'\]"
+    message = r"topics must be a list of topic names, not one string: pass \['/imu/data'\]"
     with pytest.raises(TypeError, match=message):
         bf.export("/imu/data", output=str(tmp_path / "out"))
     with pytest.raises(TypeError, match=message):

@@ -1127,7 +1127,7 @@ def check_topic_list(topics: Sequence[str] | None) -> None:
     """Raise TypeError for one name where a list of them belongs, which
     would otherwise be read as its letters."""
     if isinstance(topics, str):
-        raise TypeError(f"topics is a list of topic names, not one string: use topics=[{topics!r}].")
+        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
 
 
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
