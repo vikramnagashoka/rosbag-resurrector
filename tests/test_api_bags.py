@@ -236,3 +236,13 @@ def test_a_mistyped_api_path_is_not_a_page(client):
     for url in ("/api/typo", "/assets/index-old.js"):
         r = client.get(url)
         assert r.status_code == 404 and "<html" not in r.text, url
+
+
+def test_health_issues_are_timed_from_the_start_of_the_bag(client, tmp_path):
+    # Would catch: the Health page's "1700000005.00s", an epoch time where every other page counts from 0.
+    [bag] = _index(write_run(tmp_path / "gap.mcap", [(s / 10, s) for s in range(100) if not 50 <= s < 80]))
+    issues = [i for i in client.get(f"/api/bags/{bag}/health").json()["issues"] if i["start_time"] is not None]
+    gap = next(i for i in issues if i["topic"] == "/signal")
+    assert gap["start_sec"] == pytest.approx(4.9, abs=0.01)
+    assert gap["start_time"] == pytest.approx(T0 / 1e9 + 4.9, abs=0.01)
+    assert gap["end_sec"] is None or gap["end_sec"] == pytest.approx(8.0, abs=0.01)

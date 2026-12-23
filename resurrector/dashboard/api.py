@@ -212,12 +212,29 @@ def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Excepti
     if isinstance(e, BagNotFoundError) or (bag and e.filename and os.fsdecode(e.filename) == bag):
         return e
     if isinstance(e, EarlierExportError):
-        return HTTPException(409, f"{e.problem} Choose another output folder, or delete the old files first.")
+        return _output_in_use(f"{e.problem} Choose another output folder, or overwrite the old files.")
     if isinstance(e, FileExistsError) and e.errno is None:
         return HTTPException(409, str(e))  # LeRobot needs an empty folder
     if e.errno == errno.ENOSPC:
         return HTTPException(507, f"Can't write to {output}: the disk is full. Nothing was exported.")
     return HTTPException(400, f"Can't write to {output}: {e.strerror or e}. Choose another output folder.")
+
+
+def _output_in_use(message: str) -> HTTPException:
+    """409 for files an export would replace. The same request with
+    ``overwrite`` goes ahead; the pages offer that as a button."""
+    return HTTPException(409, {"kind": "output_in_use", "message": message})
+
+
+def _refuse_other_bags_export(output: Path, bag: str) -> None:
+    """Raise :func:`_output_in_use` if ``output`` holds another bag's export.
+    Its files have the same names, so the new ones would replace them."""
+    from resurrector.core.output_folder import read_listing
+
+    if others := [b for b in read_listing(output).get("bags", []) if b != Path(bag).name]:
+        raise _output_in_use(
+            f"{output} holds an export of {', '.join(others[:3])}, so nothing was written. "
+            f"Choose another output folder, or overwrite the old files.")
 
 
 def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
@@ -232,6 +249,29 @@ def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]
         "fields_left_out": [
             {"topic": t, "fields": list(fields)} for t in listing.get("topics", [])
             if t in topics_of and (fields := fields_left_out(topics_of[t], listing.get("format")))
+        ],
+    }
+
+
+def _trim_leftovers(
+    bag: str, output: Path, topics: list[str], format: str, start_sec: float, end_sec: float,
+) -> dict[str, Any]:
+    """:func:`_export_leftovers` for a trim, whose file has no listing beside it."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.export import fields_left_out, skipped_topics, topics_without_messages
+    from resurrector.ingest.parser import parse_bag
+
+    if format == "mcap":
+        # Asks the file: a latched topic's message can be from before the window.
+        held = {t.name for t in parse_bag(output).get_metadata().topics if t.message_count}
+        return {"skipped_topics": skipped_topics(t for t in topics if t not in held), "fields_left_out": []}
+    window = BagFrame(bag).time_slice(start_sec, end_sec)
+    empty = topics_without_messages(window, topics)
+    return {
+        "skipped_topics": skipped_topics(empty),
+        "fields_left_out": [
+            {"topic": t, "fields": list(fields)} for t in topics
+            if format != "mp4" and t not in empty and (fields := fields_left_out(window[t], format))
         ],
     }
 
@@ -1284,7 +1324,8 @@ def export_bag(
     ),
     overwrite: bool = Query(
         default=False,
-        description="Remove files an earlier export left there that this one doesn't write, instead of answering 409",
+        description="Replace another bag's export, and remove files an earlier one left there that this "
+                    "one doesn't write, instead of answering 409 (kind output_in_use)",
     ),
 ) -> dict[str, Any]:
     """Run a synchronous bag export. Returns the output path on completion,
@@ -1315,6 +1356,8 @@ def export_bag(
     from resurrector.core.bag_frame import BagFrame
     bf = BagFrame(bag["path"])
     topic_list = [t.strip() for t in topics.split(",")] if topics else None
+    if not overwrite:
+        _refuse_other_bags_export(output, bag["path"])
     try:
         output_path = bf.export(
             topics=topic_list,
@@ -2471,8 +2514,10 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         bag_path = payload.get("bag_path")
         if not bag_path:
             raise HTTPException(400, "'bag_path' is required for playback mode")
-        _validate_path(bag_path)
-        cmd.append(str(bag_path))
+        bag_file = _validate_path(bag_path)
+        if not bag_file.exists():
+            raise HTTPException(404, f"There's no bag at {bag_file}. Check the path, or pick a bag from the Library.")
+        cmd.append(str(bag_file))
         cmd.extend(["--speed", str(speed)])
         # No terminal to ask in: stream what can be decoded, with the
         # definitions this dashboard has loaded.
@@ -2722,12 +2767,21 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         "end_sec": 3.0,
         "topics": ["/imu/data", "/joint_states"],
         "format": "mcap" | "parquet" | "csv" | "hdf5" | "numpy" | "zarr" | "mp4",
-        "output_path": "/path/to/output"
+        "output_path": "/path/to/output",
+        "overwrite": false
       }
 
-    Columns that fail to serialize return 422 (see ``_export_error_handler``).
+    ``output_path`` is a file for mcap, mp4 and one topic of a table format
+    (``clip.csv``), else a folder that gets one file per topic. Returns it
+    as ``output``, with ``skipped_topics`` (no messages in the range) and
+    ``fields_left_out`` (see :func:`export_bag`).
+
+    409 (``output_in_use``) when the file is there already, or the folder
+    holds an export this one would replace or mix with; ``overwrite`` goes
+    ahead. Columns that fail to serialize return 422 (see
+    ``_export_error_handler``).
     """
-    from resurrector.core.trim import trim_to_format
+    from resurrector.core.trim import names_a_file, trim_to_format
 
     required = {"start_sec", "end_sec", "topics", "format", "output_path"}
     missing = required - set(payload)
@@ -2750,6 +2804,13 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     output_path = _output_folder(payload["output_path"])
 
     bag = _indexed_bag(bag_id)
+    overwrite = bool(payload.get("overwrite"))
+    if not overwrite:
+        if names_a_file(output_path, format_str):
+            if output_path.exists():
+                raise _output_in_use(f"{output_path} is there already. Choose another name, or overwrite it.")
+        else:
+            _refuse_other_bags_export(output_path, bag["path"])
 
     try:
         result_path = trim_to_format(
@@ -2759,6 +2820,7 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
             end_sec=end_sec,
             topics=topics_in,
             format=format_str,
+            overwrite=overwrite,
         )
     except UndecodableTopicError:
         raise  # 422, see _undecodable_handler
@@ -2774,6 +2836,7 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         "start_sec": start_sec,
         "end_sec": end_sec,
         "output": str(result_path),
+        **_trim_leftovers(bag["path"], result_path, topics_in, format_str, start_sec, end_sec),
     }
 
 

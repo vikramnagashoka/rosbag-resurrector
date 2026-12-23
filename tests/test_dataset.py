@@ -957,7 +957,8 @@ class TestDatasetExportRoute:
             "version": "1.0", "bag_refs": [{"path": str(client.root / "b.mcap")}], "topics": ["/joint_states"]})
         assert r.status_code == 200, r.text
         r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(out)})
-        assert r.status_code == 409 and "imu_data.parquet" in r.json()["detail"], r.text
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"]["kind"] == "output_in_use" and "imu_data.parquet" in r.json()["detail"]["message"]
         r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(out), "overwrite": True})
         assert r.status_code == 200, r.text
         assert [p.name for p in (out / "ds" / "1.0").glob("*.parquet")] == ["joint_states.parquet"]

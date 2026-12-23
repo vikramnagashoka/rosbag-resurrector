@@ -140,6 +140,29 @@ class TestTrimToFormat:
         )
         assert (out_dir / "imu_data.csv").exists()
 
+    @pytest.mark.parametrize("name", ["first.csv", "first.parquet", "first.npz", "first.h5", "first.hdf5", "first.zarr"])
+    def test_one_topic_goes_to_the_file_named(self, sample_bag, tmp_dir, name):
+        """Would catch: imu_data.csv in place of first.csv, so a second window overwrote the first."""
+        fmt = {"npz": "numpy", "h5": "hdf5"}.get(name.split(".")[1], name.split(".")[1])
+        if fmt == "zarr":
+            pytest.importorskip("zarr")
+        out = tmp_dir / "clips"
+        assert trim_to_format(sample_bag, out / name, 0.5, 1.5, ["/imu/data"], fmt) == out / name
+        assert [p.name for p in out.iterdir()] == [name]
+
+    def test_two_windows_of_a_topic_are_two_files(self, sample_bag, tmp_dir):
+        import polars as pl
+        for name, start in (("a.csv", 0), ("b.csv", 1)):
+            trim_to_format(sample_bag, tmp_dir / name, start, start + 1, ["/imu/data"], "csv")
+        a, b = (pl.read_csv(tmp_dir / n)["timestamp_ns"] for n in ("a.csv", "b.csv"))
+        assert a.max() < b.min()
+
+    def test_a_folder_name_with_a_dot_is_a_folder(self, sample_bag, tmp_dir):
+        """Would catch: trim_0.50-1.50s taken for a file, and its files put in the folder above."""
+        out = tmp_dir / "trim_0.50-1.50s"
+        assert trim_to_format(sample_bag, out, 0.5, 1.5, ["/imu/data", "/joint_states"], "csv") == out
+        assert sorted(p.name for p in out.glob("*.csv")) == ["imu_data.csv", "joint_states.csv"]
+
     def test_unsupported_format_raises(self, sample_bag, tmp_dir):
         with pytest.raises(ValueError, match="Unsupported"):
             trim_to_format(

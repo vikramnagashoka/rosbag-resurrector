@@ -236,6 +236,16 @@ def trim_to_mcap(
     return output
 
 
+def names_a_file(output_path: str | Path, format: str) -> bool:
+    """True if ``output_path`` is a file to write in ``format``, not a folder.
+
+    Only an export's own suffix makes it one: ``trim_10.00-12.50s`` is a
+    folder, whatever :attr:`~pathlib.Path.suffix` says."""
+    from resurrector.core.export import EXPORT_SUFFIXES
+
+    return format in ("mcap", "mp4") or Path(output_path).suffix.lower() in (*EXPORT_SUFFIXES, ".hdf5")
+
+
 def trim_to_format(
     source_path: str | Path,
     output_path: str | Path,
@@ -243,6 +253,7 @@ def trim_to_format(
     end_sec: float,
     topics: list[str],
     format: str,
+    overwrite: bool = False,
 ) -> Path:
     """Trim a bag and export the slice to any supported format.
 
@@ -250,6 +261,12 @@ def trim_to_format(
     keeps what latched topics published before the window. Every other
     format time-slices the BagFrame and runs the existing Exporter, so it
     holds the window's own rows only.
+
+    ``output_path`` is the file for ``mcap``, ``mp4`` and one topic of a
+    table format (``clip.csv``), replaced if it exists. A folder gets one
+    file per topic, as :meth:`Exporter.export` writes them, and
+    ``overwrite`` means what it does there. A file name with several topics
+    puts one file per topic beside it. Returns the file, or the folder.
     """
     if format not in SUPPORTED_FORMATS:
         raise ValueError(
@@ -288,14 +305,37 @@ def trim_to_format(
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
     output_dir = user_path(output_path)
-    named_a_file = bool(output_dir.suffix)
+    named_a_file = names_a_file(output_dir, format)
+    if named_a_file and len(set(topics)) == 1:
+        return _export_one_file(sliced, topics, format, output_dir)
     if named_a_file:
-        # Caller passed a file path; we need a directory for the multi-topic
-        # exporter. Use the parent and let it write per-topic files.
         output_dir = output_dir.parent
     # The folder of a named file holds other things too, so it isn't
     # treated as one export's own.
     Exporter()._export(
-        sliced, topics, format, output_dir, tracked=not named_a_file, sync=False, downsample_hz=None,
+        sliced, topics, format, output_dir, overwrite=overwrite, tracked=not named_a_file,
+        sync=False, downsample_hz=None,
     )
     return output_dir
+
+
+def _export_one_file(sliced, topics: list[str], format: str, output: Path) -> Path:
+    """One topic's table, in the file the caller named. The exporter names
+    files after topics, so two windows of one topic overwrote each other."""
+    from resurrector.core.export import Exporter, ExportError, check_export
+    from resurrector.core.output_folder import output_folder
+
+    topics = check_export(sliced, topics, format, None)
+    with output_folder(output.parent, [output.name], tracked=False) as folder:
+
+        def rename() -> Path:
+            [written] = folder.iterdir()
+            return written.rename(folder / output.name)
+
+        try:
+            Exporter()._write(sliced, topics, format, folder, name=output.name)
+        except ExportError as e:  # some columns failed; the file has the rest
+            e.__init__(e.failures, rename(), e.format)
+            raise
+        rename()
+    return output
