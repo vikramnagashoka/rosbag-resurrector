@@ -1,10 +1,10 @@
 import React, { useEffect, useId, useState } from 'react'
-import { api, ExportBagResponse, ExportPreset } from '../api'
+import { api, ExportPreset } from '../api'
 import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
-import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE, exportedMessage } from './ExportLeftovers'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 import { useDialog } from '../lib/useDialog'
+import { useExport, useExportFolder } from '../lib/useExport'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -56,11 +56,22 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
-  const [outputDir, setOutputDir] = useState('./export')
-  const [exporting, setExporting] = useState(false)
-  const [result, setResult] = useState<ExportBagResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const toast = useErrorToast()
+  const folder = useExportFolder(bagId)
+  const [typedDir, setTypedDir] = useState<string | null>(null)
+  const outputDir = typedDir ?? folder
+  const { run, exporting, result, problem } = useExport(
+    overwrite => api.exportBag(bagId, {
+      topics: selectedTopics, format, output_dir: outputDir,
+      ...syncAndRateParams(format, sync, downsampleHz),
+      // The preset fills in what isn't sent; the form's own values win.
+      preset: selectedPreset || undefined,
+      overwrite,
+    }),
+    {
+      outputOf: r => r.output_path, errorPrefix: 'Export failed',
+      form: [selectedTopics, format, outputDir, sync, downsampleHz, selectedPreset],
+    },
+  )
   const outputDirId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
@@ -96,34 +107,6 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     setSelectedTopics(prev =>
       prev.includes(topic) ? prev.filter(t => t !== topic) : [...prev, topic],
     )
-  }
-
-  async function handleExport() {
-    setExporting(true)
-    setResult(null)
-    setError(null)
-    const r = await runWithToast(
-      toast,
-      () =>
-        api.exportBag(bagId, {
-          topics: selectedTopics,
-          format,
-          output_dir: outputDir,
-          ...syncAndRateParams(format, sync, downsampleHz),
-          // Pass the preset only if user picked one AND hasn't overridden everything;
-          // backend uses preset to fill any unset values. Sending the preset
-          // even when manual is fine — user-supplied values still win.
-          preset: selectedPreset || undefined,
-        }),
-      // Kept in the dialog too (ExportFailure): a failed-columns error
-      // lists each column and what to do.
-      { errorPrefix: 'Export failed', onError: setError },
-    )
-    if (r) {
-      setResult(r)
-      toast.push('info', exportedMessage(r.output_path, r))
-    }
-    setExporting(false)
   }
 
   const overlayStyle: React.CSSProperties = {
@@ -255,7 +238,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             id={outputDirId}
             type="text"
             value={outputDir}
-            onChange={e => setOutputDir(e.target.value)}
+            onChange={e => setTypedDir(e.target.value)}
             style={fieldStyle}
           />
         </div>
@@ -373,8 +356,12 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
         )}
         {result && <ExportLeftovers result={result} style={CLASSIC_LEFTOVERS_STYLE} />}
 
-        {error && (
-          <ExportFailure message={`Export failed: ${error}`} style={CLASSIC_EXPORT_FAILURE_STYLE} />
+        {problem && (
+          <ExportFailure
+            message={`Export failed: ${problem.message}`}
+            onOverwrite={problem.inUse ? () => run(true) : undefined}
+            style={CLASSIC_EXPORT_FAILURE_STYLE}
+          />
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -392,7 +379,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             Close
           </button>
           <button
-            onClick={handleExport}
+            onClick={() => run()}
             disabled={!canExport}
             style={{
               background: canExport ? '#238636' : '#21262d',

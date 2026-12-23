@@ -20,6 +20,12 @@ export class ApiError extends Error {
   }
 }
 
+// A 409 about files an export would replace: the same request with
+// `overwrite` goes ahead.
+export function isOutputInUse(e: unknown): boolean {
+  return e instanceof ApiError && (e.detail as any)?.detail?.kind === 'output_in_use'
+}
+
 // Pulls a human-readable message out of whatever the server returned.
 // FastAPI default: {detail: "string"}. Our structured 4xx/5xx: {detail: {kind, message, ...}}.
 // A value FastAPI refuses: {detail: [{loc, msg}, ...]}.
@@ -543,6 +549,7 @@ export const api = {
       sync_method?: string
       downsample_hz?: number
       preset?: string
+      overwrite?: boolean
     },
   ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { body, query: {
     topics: body.topics.join(','),
@@ -552,6 +559,7 @@ export const api = {
     sync_method: body.sync_method,
     downsample_hz: body.downsample_hz,
     preset: body.preset,
+    overwrite: body.overwrite,
   } }),
   // v0.5.0 — list named export presets for the ExportDialog dropdown
   listExportPresets: () =>
@@ -687,11 +695,11 @@ export const api = {
     request<{ deleted: { name: string; version: string } }>(
       'DELETE', `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
     ),
-  exportDatasetVersion: (name: string, version: string, outputDir: string) =>
+  exportDatasetVersion: (name: string, version: string, outputDir: string, overwrite = false) =>
     request<{ output: string } & ExportLeftovers>(
       'POST',
       `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`,
-      { body: { output_dir: outputDir } },
+      { body: { output_dir: outputDir, overwrite } },
     ),
 
   // Bridge
@@ -724,6 +732,7 @@ export const api = {
       topics: string[]
       format: 'mcap' | 'parquet' | 'csv' | 'hdf5' | 'numpy' | 'zarr' | 'mp4'
       output_path: string
+      overwrite?: boolean
     },
   ) => request<TrimResponse>('POST', `/api/bags/${bagId}/trim`, { body }),
 

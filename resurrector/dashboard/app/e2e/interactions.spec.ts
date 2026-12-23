@@ -1630,7 +1630,7 @@ test.describe('Datasets page when columns fail to serialize', () => {
     await page.locator('.nb-ds-item', { hasText: name }).click()
     const exportButton = page
       .getByRole('row').filter({ has: page.getByRole('cell', { name: 'v1', exact: true }) })
-      .getByRole('button', { name: 'Export', exact: true })
+      .getByRole('button', { name: /^Export / })
     const inline = page.getByTestId('export-failure')
 
     await exportButton.click()
@@ -1685,23 +1685,23 @@ test.describe('Datasets page when columns fail to serialize', () => {
     const { name, other, text } = await datasetsWithFailingV1(page, request)
     await page.goto('/n/datasets')
     await page.locator('.nb-ds-item', { hasText: name }).click()
-    await versionRow(page, 'v1').getByRole('button', { name: 'Export', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Export / }).click()
     const inline = page.getByTestId('export-failure')
     await expect(inline).toHaveText(text)
 
     await page.locator('.nb-ds-item', { hasText: other }).click()
     await expect(page.locator('.nb-panel-title')).toHaveText(other)
     await expect(inline).toHaveText(text)
-    await versionRow(page, 'v1').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v1')).toHaveCount(0)
     await expect(inline).toHaveText(text)
 
     await page.locator('.nb-ds-item', { hasText: name }).click()
-    await versionRow(page, 'v2').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v2').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v2')).toHaveCount(0)
     await expect(inline).toHaveText(text)
 
-    await versionRow(page, 'v1').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v1')).toHaveCount(0)
     await expect(inline).toHaveCount(0)
   })
@@ -1713,21 +1713,20 @@ test.describe('Datasets page when columns fail to serialize', () => {
     // deleting another dataset clearing it.
     const { name, other, text } = await datasetsWithFailingV1(page, request)
     await page.goto('/classic/datasets')
-    // A list item's name; the ✕ that deletes the dataset sits next to it.
     const listName = (ds: string) => page.locator('strong', { hasText: new RegExp(`^${ds}$`) })
     await listName(name).click()
-    await versionRow(page, 'v1').getByRole('button', { name: 'Export', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Export / }).click()
     const inline = page.getByTestId('export-failure')
     await expect(inline).toHaveText(text)
 
     await listName(other).click()
     await expect(page.getByRole('heading', { name: other })).toBeVisible()
     await expect(inline).toHaveText(text)
-    await listName(other).locator('xpath=following-sibling::button').click()
+    await page.getByRole('button', { name: `Delete ${other}`, exact: true }).click()
     await expect(page.getByTestId('toast').filter({ hasText: `Deleted "${other}"` })).toHaveCount(1)
     await expect(inline).toHaveText(text)
 
-    await listName(name).locator('xpath=following-sibling::button').click()
+    await page.getByRole('button', { name: `Delete ${name}`, exact: true }).click()
     await expect(page.getByTestId('toast').filter({ hasText: `Deleted "${name}"` })).toHaveCount(1)
     await expect(inline).toHaveCount(0)
   })

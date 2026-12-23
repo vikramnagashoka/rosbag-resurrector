@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { api, ApiError, type Dataset } from './api'
+import { api, ApiError, type Bag, type Dataset } from './api'
 import { ErrorToastProvider, runWithToast, useErrorToast } from './ErrorToast'
 import TrimExportPopover from './components/TrimExportPopover'
 import ClassicDatasets from './pages/Datasets'
@@ -16,6 +16,9 @@ import {
 } from './exportPresetFixtures'
 
 const failure = (url: string) => new ApiError(422, EXPORT_COLUMN_FAILURES_BODY, `POST ${url} failed (422)`)
+
+const inUse = () => new ApiError(
+  409, { detail: { kind: 'output_in_use', message: '/data/x is there already. Choose another name, or overwrite it.' } }, '')
 
 let scrollIntoView: Mock<(arg?: boolean | ScrollIntoViewOptions) => void>
 
@@ -55,11 +58,11 @@ describe('trim popover', () => {
     return screen.getByRole('heading', { name: 'Trim & export' }).parentElement!
   }
 
-  function renderPopover() {
+  function renderPopover(topics = ['/joint_states'], checked = topics) {
     return render(
       <ErrorToastProvider>
         <TrimExportPopover
-          bagId={7} startSec={0} endSec={1} availableTopics={['/joint_states']} onClose={() => {}}
+          bagId={7} startSec={0} endSec={1} availableTopics={topics} defaultTopics={checked} onClose={() => {}}
         />
       </ErrorToastProvider>,
     )
@@ -96,27 +99,59 @@ describe('trim popover', () => {
     expect(trim).toHaveBeenCalledTimes(3)
   })
 
-  it('asks for a folder when the format writes a file per topic', async () => {
+  it('names a file for one topic and a folder for several', async () => {
     // Would catch: ./trimmed.csv typed, and imu_data.csv written loose in
-    // the folder around it, over a full export's file of that name. And a
-    // folder called run_1.5 losing its ".5".
+    // the folder around it, over a full export's file of that name; a label
+    // saying "folder" for one file; run_1.5 losing its ".5"; and a second
+    // window suggested under the first one's name.
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/tue/run_7.mcap', label: 'tue/run_7.mcap' } as Bag)
     const trim = vi.spyOn(api, 'trimRange').mockResolvedValue({ ...TRIM_RESPONSE, ...LEFT_OUT })
-    renderPopover()
-    const format = within(popover()).getByLabelText('Format')
-    const file = within(popover()).getByLabelText<HTMLInputElement>('Output file')
-    expect(file.value).toBe('./trimmed.mcap')
-    fireEvent.change(format, { target: { value: 'csv' } })
-    const folder = within(popover()).getByLabelText<HTMLInputElement>('Output folder (one file per topic)')
-    expect(folder.value).toBe('./trimmed')
-    fireEvent.change(format, { target: { value: 'mp4' } })
-    expect(file.value).toBe('./trimmed.mp4')
-    fireEvent.change(file, { target: { value: './run_1.5' } })
-    fireEvent.change(format, { target: { value: 'numpy' } })
-    expect(folder.value).toBe('./run_1.5')
+    renderPopover(['/joint_states', '/imu/data'], ['/imu/data'])
+    const box = within(popover())
+    const path = () => box.getByLabelText<HTMLInputElement>(/^Output/)
+    const label = () => path().labels![0].textContent
+    const format = (value: string) => fireEvent.change(box.getByLabelText('Format'), { target: { value } })
+
+    await waitFor(() => expect(path().value).toBe('./export/tue_run_7/trim_0.00-1.00s.mcap'))
+    expect(label()).toBe('Output file')
+    format('csv')
+    expect([label(), path().value]).toEqual(['Output file', './export/tue_run_7/imu_data_0.00-1.00s.csv'])
+    fireEvent.click(box.getByRole('checkbox', { name: '/joint_states' }))
+    expect([label(), path().value]).toEqual(
+      ['Output folder (one file per topic)', './export/tue_run_7/trim_0.00-1.00s'])
+
+    // A path of the user's own keeps its name, and gets the right ending.
+    fireEvent.change(path(), { target: { value: './run_1.5' } })
+    fireEvent.click(box.getByRole('checkbox', { name: '/joint_states' }))
+    expect(path().value).toBe('./run_1.5.csv')
+    format('numpy')
+    expect(path().value).toBe('./run_1.5.npz')
+    fireEvent.change(path(), { target: { value: './clip.csv' } })
+    fireEvent.blur(path())
+    expect(path().value).toBe('./clip.npz')
 
     fireEvent.click(exportButton())
-    expect(await within(popover()).findByTestId('export-leftovers')).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
-    expect(trim.mock.calls[0][1].output_path).toBe('./run_1.5')
+    expect(await box.findByTestId('export-leftovers')).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
+    expect(trim.mock.calls[0][1].output_path).toBe('./clip.npz')
+  })
+
+  it('asks before it replaces a file, and drops the question when the form changes', async () => {
+    // Would catch: no way on from "is there already" but another name; and
+    // Overwrite pressed after the path changed replacing another file.
+    const trim = vi.spyOn(api, 'trimRange').mockRejectedValue(inUse())
+    renderPopover()
+    fireEvent.click(exportButton())
+    fireEvent.click(await screen.findByRole('button', { name: 'Overwrite' }))
+    await waitFor(() => expect(trim.mock.calls.map(c => c[1].overwrite)).toEqual([false, true]))
+    await screen.findByRole('button', { name: 'Overwrite' })
+    fireEvent.change(within(popover()).getByLabelText('Output file'), { target: { value: './other.mcap' } })
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+
+    // A failure that overwriting can't fix has no such button.
+    trim.mockRejectedValue(failure('/api/bags/7/trim'))
+    fireEvent.click(exportButton())
+    await waitFor(() => expect(screen.getByTestId('export-failure')).toHaveTextContent('could not be written'))
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
   })
 
   it('announces a failure once when the popover was closed before it', async () => {
@@ -180,7 +215,7 @@ describe.each([
       .mockResolvedValueOnce({ output: '/data/datasets/pick-place/1.0', ...NOTHING_LEFT_OUT })
     renderPage()
     fireEvent.click(await screen.findByText('pick-place'))
-    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
     return screen.findByTestId('export-failure')
   }
 
@@ -192,7 +227,7 @@ describe.each([
     const inline = await failExport()
     expectShownOnce(inline, ERROR_TEXT, ERROR_TEXT)
 
-    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
     expect(await screen.findByTestId('export-result')).toHaveTextContent('Exported to /data/datasets/pick-place/1.0')
     expect(screen.queryByTestId('export-failure')).toBeNull()
     expect(api.exportDatasetVersion).toHaveBeenCalledTimes(2)
@@ -212,11 +247,52 @@ describe.each([
     })
     renderPage()
     fireEvent.click(await screen.findByText('pick-place'))
-    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
     expect(await screen.findByTestId('export-result')).toHaveTextContent('Exported to /data/datasets/pick-place/1.0')
     const left = screen.getByTestId('export-leftovers')
     expect(left).toHaveTextContent('No messages, so no data: /tf in 4 bags; /map in run_2.mcap.')
     expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
+  })
+
+  it('asks before it replaces another version, and does when told to', async () => {
+    // Would catch: a 409 with no way on from the page.
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    const send = vi.spyOn(api, 'exportDatasetVersion').mockRejectedValueOnce(inUse())
+      .mockResolvedValueOnce({ output: '/data/datasets/pick-place/1.0', ...NOTHING_LEFT_OUT })
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Export/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Overwrite' }))
+    expect(await screen.findByTestId('export-result')).toBeInTheDocument()
+    expect(send.mock.calls).toEqual([
+      ['pick-place', '1.0', './datasets', false], ['pick-place', '1.0', './datasets', true]])
+  })
+
+  it('shows a version added in a terminal when the page is back in front', async () => {
+    // Would catch: "No versions yet" after the command the page gives ran.
+    const list = vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [{ ...DATASET, versions: [] }] })
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    expect(await screen.findByText(/No versions yet/)).toBeInTheDocument()
+    list.mockResolvedValue({ datasets: [DATASET] })
+    fireEvent.focus(window)
+    expect(await screen.findByRole('button', { name: 'Export pick-place 1.0' })).toBeInTheDocument()
+  })
+
+  it('has a button to open and one to delete each dataset', async () => {
+    // Would catch: a card that only a mouse opens, a delete control inside
+    // another button, or one called "✕".
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET, OTHER] })
+    renderPage()
+    const open = await screen.findByRole('button', { name: /^stack-cups/ })
+    const remove = screen.getByRole('button', { name: 'Delete stack-cups' })
+    expect(open.contains(remove)).toBe(false)
+    fireEvent.click(open)
+    expect(open).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'New dataset' }))
+    const dialog = screen.getByRole('dialog', { name: 'New dataset' })
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('keeps the error on screen when another dataset is selected', async () => {
@@ -244,19 +320,19 @@ describe.each([
     )
     await failExport()
 
-    fireEvent.click(within(versionRow('2.0')).getByRole('button', { name: 'Delete' }))
+    fireEvent.click(within(versionRow('2.0')).getByRole('button', { name: /^Delete/ }))
     expect(await screen.findByText('Deleted pick-place@2.0')).toBeInTheDocument()
     expect(screen.getByTestId('export-failure').textContent).toBe(ERROR_TEXT)
 
     fireEvent.click(screen.getByText('stack-cups'))
     expect(await screen.findByRole('heading', { name: 'stack-cups' })).toBeInTheDocument()
-    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Delete' }))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Delete/ }))
     expect(await screen.findByText('Deleted stack-cups@1.0')).toBeInTheDocument()
     expect(screen.getByTestId('export-failure').textContent).toBe(ERROR_TEXT)
 
     fireEvent.click(screen.getByText('pick-place'))
     expect(await screen.findByRole('heading', { name: 'pick-place' })).toBeInTheDocument()
-    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Delete' }))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: /^Delete/ }))
     expect(await screen.findByText('Deleted pick-place@1.0')).toBeInTheDocument()
     expect(screen.queryByTestId('export-failure')).toBeNull()
     expect(deleteVersion).toHaveBeenCalledTimes(3)
@@ -270,9 +346,7 @@ describe.each([
       async name => ({ deleted: name }),
     )
     await failExport()
-    // The ✕ next to the dataset's name in the list.
-    const deleteButton = (name: string) =>
-      screen.getAllByText('✕').find(x => x.parentElement!.textContent === `${name}✕`)!
+    const deleteButton = (name: string) => screen.getByRole('button', { name: `Delete ${name}` })
 
     fireEvent.click(deleteButton('stack-cups'))
     expect(await screen.findByText('Deleted "stack-cups"')).toBeInTheDocument()
@@ -316,6 +390,6 @@ describe('error toast', () => {
     const toast = await screen.findByRole('alert')
     expect(toast).toHaveAttribute('data-testid', 'toast')
     expect(toast.textContent).toBe(`Export: ${EXPORT_COLUMN_FAILURES_MESSAGE}`)
-    expect(onError).toHaveBeenCalledWith(EXPORT_COLUMN_FAILURES_MESSAGE)
+    expect(onError).toHaveBeenCalledWith(EXPORT_COLUMN_FAILURES_MESSAGE, expect.any(ApiError))
   })
 })

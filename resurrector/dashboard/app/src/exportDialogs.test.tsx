@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { api, ApiError, type CapabilityMap } from './api'
+import { api, ApiError, type Bag, type CapabilityMap } from './api'
 import { ErrorToastProvider } from './ErrorToast'
 import ClassicExportDialog from './components/ExportDialog'
 import NotebookExportDialog from './notebook/ExportDialog'
@@ -132,6 +132,22 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     fireEvent.change(presets, { target: { value: 'training-tabular' } })
     screen.getAllByRole('checkbox', { name: /^\// }).forEach(c => fireEvent.click(c))
     expect(dialogBox()).toHaveTextContent('Choose at least one topic.')
+  })
+
+  it('writes to a folder of the bag’s own, and asks before it replaces another export', async () => {
+    // Would catch: two bags exported to ./export, the second replacing the
+    // first's joint_states.parquet; and a 409 with no way on.
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/run_7.mcap' } as Bag)
+    exportBag.mockRejectedValueOnce(new ApiError(
+      409, { detail: { kind: 'output_in_use', message: '/data/export holds an export of run_1.mcap.' } }, ''))
+    renderDialog(Dialog)
+    await waitFor(() => expect(screen.getByLabelText('Output directory')).toHaveValue('./export/run_7'))
+    fireEvent.click(exportButton())
+    fireEvent.click(await screen.findByRole('button', { name: 'Overwrite' }))
+    expect(await screen.findByTestId('export-result')).toBeInTheDocument()
+    expect(exportBag.mock.calls.map(([, body]) => [body.output_dir, body.overwrite])).toEqual(
+      [['./export/run_7', false], ['./export/run_7', true]])
+    expect(screen.queryByTestId('export-failure')).toBeNull()
   })
 
   it('announces a success once: the toast, not the dialog line too', async () => {

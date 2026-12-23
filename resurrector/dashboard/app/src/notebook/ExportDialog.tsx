@@ -1,10 +1,10 @@
 import React, { useEffect, useId, useState } from 'react'
-import { api, Capability, ExportBagResponse, ExportPreset } from '../api'
+import { api, Capability, ExportPreset } from '../api'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportFailure from '../components/ExportFailure'
-import ExportLeftovers, { exportedMessage } from '../components/ExportLeftovers'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import ExportLeftovers from '../components/ExportLeftovers'
 import { useDialog } from '../lib/useDialog'
+import { useExport, useExportFolder } from '../lib/useExport'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -56,11 +56,22 @@ export default function ExportDialog({
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState('')
-  const [outputDir, setOutputDir] = useState('./export')
-  const [exporting, setExporting] = useState(false)
-  const [result, setResult] = useState<ExportBagResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const toast = useErrorToast()
+  const folder = useExportFolder(bagId)
+  const [typedDir, setTypedDir] = useState<string | null>(null)
+  const outputDir = typedDir ?? folder
+  const { run, exporting, result, problem } = useExport(
+    overwrite => api.exportBag(bagId, {
+      topics: selectedTopics, format, output_dir: outputDir,
+      ...syncAndRateParams(format, sync, downsampleHz),
+      // The preset fills in what isn't sent; the form's own values win.
+      preset: selectedPreset || undefined,
+      overwrite,
+    }),
+    {
+      outputOf: r => r.output_path, errorPrefix: 'Export failed',
+      form: [selectedTopics, format, outputDir, sync, downsampleHz, selectedPreset],
+    },
+  )
   const presetId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
@@ -90,27 +101,6 @@ export default function ExportDialog({
 
   function toggleTopic(topic: string) {
     setSelectedTopics(prev => prev.includes(topic) ? prev.filter(t => t !== topic) : [...prev, topic])
-  }
-
-  async function handleExport() {
-    setExporting(true)
-    setResult(null)
-    setError(null)
-    const r = await runWithToast(
-      toast,
-      () => api.exportBag(bagId, {
-        topics: selectedTopics, format, output_dir: outputDir,
-        ...syncAndRateParams(format, sync, downsampleHz), preset: selectedPreset || undefined,
-      }),
-      // Kept in the dialog too (ExportFailure): a failed-columns error
-      // lists each column and what to do.
-      { errorPrefix: 'Export failed', onError: setError },
-    )
-    if (r) {
-      setResult(r)
-      toast.push('info', exportedMessage(r.output_path, r))
-    }
-    setExporting(false)
   }
 
   const presetMeta = selectedPreset ? presets.find(p => p.name === selectedPreset) : null
@@ -234,7 +224,7 @@ export default function ExportDialog({
 
         <label className="nb-modal-field">
           <span>Output directory</span>
-          <input value={outputDir} onChange={e => setOutputDir(e.target.value)} />
+          <input value={outputDir} onChange={e => setTypedDir(e.target.value)} />
         </label>
 
         <div className="nb-modal-field">
@@ -273,13 +263,19 @@ export default function ExportDialog({
         {/* No live role: the success toast is the copy that's announced. */}
         {result && <div className="nb-export-result" data-testid="export-result">Exported to {result.output_path}</div>}
         {result && <ExportLeftovers className="nb-export-left" result={result} />}
-        {error && <ExportFailure className="nb-export-error" message={`Export failed: ${error}`} />}
+        {problem && (
+          <ExportFailure
+            className="nb-export-error"
+            message={`Export failed: ${problem.message}`}
+            onOverwrite={problem.inUse ? () => run(true) : undefined}
+          />
+        )}
 
         <div className="nb-modal-actions">
           <button className="nb-btn" onClick={onClose}>Close</button>
           <button
             className="nb-btn nb-btn-accent"
-            onClick={handleExport}
+            onClick={() => run()}
             disabled={exporting || selectedTopics.length === 0 || rateErr !== null}
           >{exporting ? 'Exporting…' : 'Export'}</button>
         </div>
