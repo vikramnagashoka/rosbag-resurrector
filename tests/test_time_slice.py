@@ -48,6 +48,7 @@ def test_counts_and_rates_are_the_windows(bf):
     per_topic = {t.name: t.message_count for t in s.topics}
     assert per_topic == {n: s[n].to_polars().height for n in s.topic_names}
     assert s.message_count == sum(per_topic.values()) == s.metadata.message_count
+    assert "t=[0.05s, 0.075s]" in repr(bf.time_slice(0.05, 0.075))  # not 0.1s, 0.1s
     # The bag itself is unchanged.
     assert bf["/imu/data"].message_count == 1000 and "t=[" not in repr(bf["/imu/data"])
 

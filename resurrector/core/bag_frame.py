@@ -1370,7 +1370,7 @@ def _window_text(bag: BagMetadata, start_ns: int | None, end_ns: int | None) -> 
     """``t=[1.0s, 2.0s]``: a range in seconds from the start of the recording."""
     lo = 0.0 if start_ns is None else (start_ns - bag.start_time_ns) / 1e9
     hi = bag.duration_sec if end_ns is None else (end_ns - bag.start_time_ns) / 1e9
-    return f"t=[{lo:.1f}s, {hi:.1f}s]"
+    return f"t=[{round(lo, 3)}s, {round(hi, 3)}s]"
 
 
 # Three years: longer than any recording, far below any clock time in seconds.
