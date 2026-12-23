@@ -69,6 +69,17 @@ def damaged(rng: np.random.Generator) -> np.ndarray:
     return np.sort(t).astype(np.int64) + T0
 
 
+def test_a_size_step_between_two_blocks():
+    """Would catch: a changed camera setting taken for JPEGs drifting with the
+    scene, because no two messages of one block differ."""
+    config, state = HealthConfig(), TopicHealthState()
+    edge = EXACT_MESSAGES + BLOCK_MESSAGES
+    for i in range(edge + 200):
+        update_state(state, "/camera", T0 + i * 33_000_000, 150_000 if i < edge else 256_000, config)
+    r = HealthChecker(config).run_streaming({"/camera": state}, T0, T0 + (edge + 199) * 33_000_000)
+    assert [i.message[:33] for i in r.issues] == ["200 messages with abnormal size ("] and r.score < 100
+
+
 @pytest.mark.parametrize("seed", range(60))
 def test_block_edges_change_nothing(seed):
     """Would catch: a gap, a slow stretch or a flushed queue cut in two, lost or
