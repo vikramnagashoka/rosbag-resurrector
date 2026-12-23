@@ -406,7 +406,7 @@ resurrector report run.mcap --start 12 --end 18 --baseline good_run.mcap -o inci
 
 The answer states only facts read from the bag: how many messages each topic sent in the window against its usual rate, which topics went silent, and the health issues that overlap it. The base install builds it from a template, on your machine.
 
-For a written explanation by a Claude model, install the `[copilot]` extra and set `ANTHROPIC_API_KEY`. The dashboard's Explain then uses it, and `report` does with `--llm`. That sends those facts to Anthropic's API: topic names and types, message counts and rates, the health issues and the bag's file name. It sends no messages, images or other bag contents.
+For a written explanation by a Claude model, install the `[copilot]` extra and set `ANTHROPIC_API_KEY`. The dashboard's Explain and its report then use it, and `resurrector report` does with `--llm`; if the model can't answer, the rule-based summary comes with the reason. An AI summary sends those facts to Anthropic's API: topic names and types, message counts and rates, the health issues and the bag's file name. It sends no messages, images or other bag contents.
 
 ### Pandas-Like API
 
