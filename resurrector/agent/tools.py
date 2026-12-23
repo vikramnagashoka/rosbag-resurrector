@@ -52,7 +52,7 @@ from typing import Any, Callable
 
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
-from resurrector.core.bag_frame import BagFrame, TopicView
+from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
 from resurrector.core.exceptions import (
     LargeTopicError,
     LeRobotFrameShapeError,
@@ -1874,7 +1874,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                     show = chunk.columns[:12]
                     preview = [{k: budget.round_sig(v) for k, v in row.items()}
                                for row in chunk.select(show).head(5).to_dicts()]
-                table = chunk.to_arrow()
+                table = to_arrow(chunk)
                 if writer is None:
                     writer = pq.ParquetWriter(out_file, table.schema)
                 writer.write_table(table)
@@ -1925,22 +1925,28 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 
 
 @_tool(read_only=False, long_running=True)
-def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
+def export(bag: str, topics: list[str] | None = None, format: str | None = None,
            preset: str | None = None, skip_undecodable: bool = False) -> dict[str, Any]:
     """Export topics to ML-ready files: parquet, csv, hdf5, numpy, zarr, lerobot or rlds.
 
     Streams in chunks (memory stays flat). The output folder appears only
     when the export finishes, so a folder under its final name is always
-    complete. ``topics`` defaults to every topic. ``preset`` applies a named
-    export preset. Topics that can't be decoded stop the export unless
-    ``skip_undecodable`` is true. Returns the folder, the files written and
-    their sizes.
+    complete. ``topics`` defaults to every topic. ``preset`` sets the format,
+    sync, rate and topics together: lerobot, rlds, training-tabular (synced
+    Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
+    ``format`` defaults to the preset's, else parquet. Topics that can't be
+    decoded stop the export unless ``skip_undecodable`` is true. Returns the
+    folder, the files written and their sizes, and what they leave out:
+    ``skipped_topics`` have no messages, and ``fields_left_out`` are the
+    pixels, points and long arrays no table holds.
     """
-    from resurrector.core.export import EXPORT_FORMATS, check_format, dependency_error
+    from resurrector.core.export import EXPORT_FORMATS, check_format, dependency_error, fields_left_out, resolve_preset
+    from resurrector.core.output_folder import LISTING, read_listing
 
     ctx = _ctx()
     bf = _open_bag(bag)
     try:
+        format = resolve_preset(preset, format=format)["format"]
         check_format(format)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e)) from e
@@ -1965,13 +1971,26 @@ def export(bag: str, topics: list[str] | None = None, format: str = "parquet",
     files = []
     total_bytes = 0
     for p in sorted(final.rglob("*")):
-        if p.is_file():
+        if p.is_file() and p.name != LISTING:
             size = p.stat().st_size
             total_bytes += size
             files.append({"file": str(p.relative_to(final)), "bytes": size})
     kept, meta = budget.cap_list(files, EXPORT_FILE_CAP, hint="The folder holds the rest.")
-    return {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
-            "files_total": meta["total"], "bytes": total_bytes, **_payload_note(bf, topics, format, preset)}
+    out = {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
+           "files_total": meta["total"], "bytes": total_bytes}
+    listing = read_listing(final)
+    left = {
+        "skipped_topics": listing.get("skipped_topics", []),
+        "fields_left_out": [
+            {"topic": t, "fields": budget.cap_list(list(fields), LEFT_OUT_CAP, hint="")[0], "fields_total": len(fields)}
+            for t in listing.get("topics", []) if (fields := fields_left_out(bf[t], format))
+        ],
+    }
+    for key, entries in left.items():
+        if entries:
+            out[key], meta = budget.cap_list(entries, TOPIC_CAP, hint="")
+            out[f"{key}_total"] = meta["total"]
+    return {**out, **_payload_note(bf, topics, format, preset)}
 
 
 @_tool(read_only=True)

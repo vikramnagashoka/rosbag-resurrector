@@ -69,7 +69,7 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     if not _interactive():
         _print_problems(problems, err_console)
         how = "--decoders PATH (a folder of .msg files, or a Python file that calls register_decoder)"
-        tail = f" or --skip-undecodable to go on without {_them(problems)}," if can_skip else ","
+        tail = f" --skip-undecodable to go on without {_them(problems)}," if can_skip else ""
         err_console.print(
             f"Pass {how} to decode {_them(problems)},{tail} or set {ENV_VAR}=PATH "
             f"for every command."
