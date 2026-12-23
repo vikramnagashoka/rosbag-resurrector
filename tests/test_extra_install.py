@@ -649,7 +649,7 @@ class TestLibraryMessages:
         _blocked(monkeypatch, "anthropic")
         with pytest.raises(MissingExtraError) as ei:
             _llm_narrative({}, "model")
-        assert str(ei.value) == f"The copilot needs the anthropic SDK. Install with: {uv_tool('copilot')}"
+        assert str(ei.value) == f"The AI summary needs the anthropic SDK. Install with: {uv_tool('copilot')}"
 
     @pytest.mark.parametrize("python", [(3, 12), (3, 11)], ids=["py312", "py311"])
     def test_lerobot(self, uv_tool, monkeypatch, python):
