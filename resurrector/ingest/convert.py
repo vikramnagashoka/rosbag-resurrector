@@ -27,7 +27,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from resurrector.core.exceptions import ConversionError
+from resurrector.core.exceptions import BagNotFoundError, ConversionError
 from resurrector.core.paths import ROS_INSTALL_ROOT, user_path
 from resurrector.ingest.scanner import (
     CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_mtime_ns,
@@ -106,7 +106,7 @@ def converted_mcap(path: Path) -> Path:
     """
     path = user_path(path)
     if not path.exists():
-        raise FileNotFoundError(f"Source bag not found: {path}")
+        raise BagNotFoundError(path, "Source bag")
     copy = converted_path(path)
     with _CONVERTING:
         existing = converted_copy(path)
@@ -137,7 +137,7 @@ def convert_to_mcap(path: Path, output: Path | None = None) -> Path:
     """
     path = user_path(path)
     if not path.exists():
-        raise FileNotFoundError(f"Source bag not found: {path}")
+        raise BagNotFoundError(path, "Source bag")
     if path.is_file() and path.suffix.lower() == ".mcap":
         return path
     if not needs_conversion(path):

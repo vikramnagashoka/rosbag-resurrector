@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.exceptions import LargeTopicError, UndecodableTopic, UndecodableTopicError
+from resurrector.core.exceptions import BagNotFoundError, LargeTopicError, UndecodableTopic, UndecodableTopicError
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import (
     BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
@@ -654,7 +654,7 @@ class BagFrame:
         """
         path = user_path(path)
         if not path.exists():
-            raise FileNotFoundError(f"Bag file not found: {path}")
+            raise BagNotFoundError(path)
         path = resolve_bag_path(path)
         self._open(path, parse_bag(path))
 

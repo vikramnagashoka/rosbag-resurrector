@@ -222,3 +222,44 @@ class TestSearchEmbeddings:
             assert isinstance(results[0]["similarity"], float)
             # Cosine similarity is bounded; a real DOUBLE not a list
             assert -1.0 <= results[0]["similarity"] <= 1.0
+
+
+def test_opening_the_index_while_another_connection_writes(tmp_dir):
+    # Would catch: a CHECKPOINT on every open, which DuckDB refuses while
+    # another connection is writing, so the Library answered 500 during a scan.
+    writer = BagIndex(tmp_dir / "idx.db")
+    writer.conn.execute("INSERT INTO bags (id, path) VALUES (1, 'a.mcap')")
+    writer.conn.execute("BEGIN")
+    writer.conn.execute("UPDATE bags SET health_score = 90")
+    reader = BagIndex(tmp_dir / "idx.db")
+    assert [b["health_score"] for b in reader.list_bags()] == [None]
+    writer.conn.execute("COMMIT")
+    assert [b["health_score"] for b in reader.list_bags()] == [90]
+    reader.close()
+    writer.close()
+
+
+def test_the_index_is_open_only_to_write_a_bag(tmp_dir):
+    # Would catch: no other process able to use the index while a big bag is read.
+    from resurrector.ingest.indexer import index_bag
+
+    good = generate_bag(tmp_dir / "good.mcap", BagConfig(duration_sec=0.5))
+    damaged = tmp_dir / "damaged.mcap"
+    damaged.write_bytes(good.read_bytes()[:5000])
+    opened = []
+
+    def open_index() -> BagIndex:
+        opened.append(BagIndex(tmp_dir / "idx.db"))
+        return opened[-1]
+
+    found = {s.path.name: s for s in scan_dir(tmp_dir)}
+    with pytest.raises(Exception):
+        index_bag(open_index, found["damaged.mcap"])
+    assert not opened
+    bag_id, report = index_bag(open_index, found["good.mcap"])
+    assert len(opened) == 1
+    with pytest.raises(Exception, match="(?i)closed"):
+        opened[0].conn.execute("SELECT 1")
+    again = BagIndex(tmp_dir / "idx.db")
+    assert again.get_bag(bag_id)["health_score"] == report.score
+    again.close()

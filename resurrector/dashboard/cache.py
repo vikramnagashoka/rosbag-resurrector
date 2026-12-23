@@ -1,30 +1,60 @@
-"""In-memory LRU caches for dashboard responses.
+"""In-memory caches for dashboard responses.
 
-Two caches live here:
-
-- `topic_data_cache` — downsampled topic data keyed on
+- The topic cache: downsampled topic data and statistics, keyed on
   (bag_id, topic, start_sec, end_sec, max_points, bag_mtime).
   Invalidates automatically when the .mcap file's mtime changes,
   so a user editing the bag externally doesn't see stale plots.
 
-- `frame_build_locks` — per-(bag_id, topic) async lock registry.
-  Serializes lazy frame-offset index builds so a burst of 20
-  semantic-search thumbnails for the same bag doesn't trigger 20
-  concurrent MCAP scans.
+- ``density_cache``: the timeline ribbon's histograms, keyed on the bag's
+  mtime the same way. Each takes a full read of the bag.
+
+- ``get_frame_build_lock``: one lock per (bag_id, topic). Serializes lazy
+  frame-offset index builds so a burst of 20 semantic-search thumbnails
+  for the same bag doesn't trigger 20 concurrent MCAP scans.
+
+Requests run in worker threads, so all of it is safe to use from several.
 """
 
 from __future__ import annotations
 
-import asyncio
-from functools import lru_cache
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-# Keyed on (bag_id, topic, start_sec, end_sec, max_points, mtime_ns).
-# Value is the pre-serialized JSON-safe dict the endpoint returns.
-_TOPIC_DATA_CACHE: dict[tuple, dict[str, Any]] = {}
-_TOPIC_DATA_ORDER: list[tuple] = []
-_TOPIC_DATA_MAX = 64
+
+class _LruCache:
+    """The ``size`` responses used last."""
+
+    def __init__(self, size: int):
+        self._size = size
+        self._items: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> dict[str, Any] | None:
+        with self._lock:
+            if key in self._items:
+                self._items.move_to_end(key)
+            return self._items.get(key)
+
+    def set(self, key: tuple, value: dict[str, Any]) -> None:
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self._size:
+                self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+_topic_cache = _LruCache(64)
+density_cache = _LruCache(32)
+
+get_topic_cache = _topic_cache.get
+set_topic_cache = _topic_cache.set
+clear_topic_cache = _topic_cache.clear
 
 
 def topic_cache_key(
@@ -43,49 +73,11 @@ def topic_cache_key(
     return (bag_id, topic, start_sec, end_sec, max_points, mtime_ns)
 
 
-def get_topic_cache(key: tuple) -> dict[str, Any] | None:
-    v = _TOPIC_DATA_CACHE.get(key)
-    if v is not None:
-        # Refresh LRU position
-        try:
-            _TOPIC_DATA_ORDER.remove(key)
-        except ValueError:
-            pass
-        _TOPIC_DATA_ORDER.append(key)
-    return v
-
-
-def set_topic_cache(key: tuple, value: dict[str, Any]) -> None:
-    _TOPIC_DATA_CACHE[key] = value
-    try:
-        _TOPIC_DATA_ORDER.remove(key)
-    except ValueError:
-        pass
-    _TOPIC_DATA_ORDER.append(key)
-    while len(_TOPIC_DATA_ORDER) > _TOPIC_DATA_MAX:
-        evict = _TOPIC_DATA_ORDER.pop(0)
-        _TOPIC_DATA_CACHE.pop(evict, None)
-
-
-def clear_topic_cache() -> None:
-    _TOPIC_DATA_CACHE.clear()
-    _TOPIC_DATA_ORDER.clear()
-
-
-# Per-(bag_id, topic) async locks. The lock dict itself is protected by
-# a regular threading lock because we mutate it from both sync and async
-# entry points.
-import threading
 _FRAME_LOCK_DICT_LOCK = threading.Lock()
-_FRAME_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+_FRAME_LOCKS: dict[tuple[int, str], threading.Lock] = {}
 
 
-def get_frame_build_lock(bag_id: int, topic: str) -> asyncio.Lock:
-    """Return the asyncio.Lock scoped to (bag_id, topic), creating if needed."""
+def get_frame_build_lock(bag_id: int, topic: str) -> threading.Lock:
+    """The lock scoped to (bag_id, topic), created if needed."""
     with _FRAME_LOCK_DICT_LOCK:
-        key = (bag_id, topic)
-        lock = _FRAME_LOCKS.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            _FRAME_LOCKS[key] = lock
-        return lock
+        return _FRAME_LOCKS.setdefault((bag_id, topic), threading.Lock())

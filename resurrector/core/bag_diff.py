@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from resurrector.core.bag_text import rates_apart
+from resurrector.core.exceptions import BagNotFoundError
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
@@ -128,9 +129,9 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
     """
     bag_a, bag_b = user_path(bag_a), user_path(bag_b)
     if not bag_a.exists():
-        raise FileNotFoundError(f"Baseline bag not found: {bag_a}")
+        raise BagNotFoundError(bag_a, "Baseline bag")
     if not bag_b.exists():
-        raise FileNotFoundError(f"Candidate bag not found: {bag_b}")
+        raise BagNotFoundError(bag_b, "Candidate bag")
 
     meta_a = parse_bag(bag_a).get_metadata()
     meta_b = parse_bag(bag_b).get_metadata()

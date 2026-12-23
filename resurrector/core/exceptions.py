@@ -213,6 +213,14 @@ class EmptyExportError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+class BagNotFoundError(ResurrectorError, FileNotFoundError):
+    """There's no bag at ``path``: a wrong path, or one that was moved or deleted."""
+
+    def __init__(self, path: str | os.PathLike, what: str = "Bag file"):
+        self.path = path
+        super().__init__(f"{what} not found: {os.fspath(path)}")
+
+
 @dataclass(frozen=True)
 class UndecodableTopic:
     """A topic whose message type has no decoder, and why."""

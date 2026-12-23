@@ -27,7 +27,7 @@ def bag_seconds(times_ns: Any, start_ns: int) -> Any:
     return (times_ns - start_ns) / 1e9
 
 
-def _json_floats(values: np.ndarray) -> list[float | None]:
+def json_floats(values: np.ndarray) -> list[float | None]:
     """Finite numbers as they are, everything else ``None``: JSON has no NaN."""
     return [v if v - v == 0.0 else None for v in np.asarray(values, dtype=np.float64).tolist()]
 
@@ -38,7 +38,7 @@ def series_json(
     """:func:`resurrector.core.streaming.stream_series` output for a response:
     ``{column: {"t": seconds, "v": values}}``, ``None`` where the line has a gap."""
     return {
-        col: {"t": (bag_seconds(t, start_ns) + shift_sec).tolist(), "v": _json_floats(v)}
+        col: {"t": (bag_seconds(t, start_ns) + shift_sec).tolist(), "v": json_floats(v)}
         for col, (t, v) in series.items()
     }
 

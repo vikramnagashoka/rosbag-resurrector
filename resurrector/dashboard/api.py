@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +26,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
+from resurrector import __version__
 from resurrector.core import invocation
 from resurrector.core.exceptions import (
+    BagNotFoundError,
     ClipModelError,
     ConversionError,
     DatasetExistsError,
@@ -48,12 +51,12 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.dashboard.docs_page import add_docs
-from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, series_json
+from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, json_floats, series_json
 
 app = FastAPI(
     title="RosBag Resurrector",
     description="Interactive dashboard for rosbag analysis",
-    version="0.1.0",
+    version=__version__,
     docs_url=None, redoc_url=None,
 )
 add_docs(app)
@@ -160,8 +163,22 @@ def _vision_install() -> dict[str, str]:
     return {"install_command": cap.install_command, "install_note": cap.install_note}
 
 
+def _typed_path(raw: Any) -> str:
+    """A path as typed or pasted into a page's field, the way a shell reads it.
+
+    ``~`` and ``$HOME`` are the home folder, and spaces or one pair of quotes
+    around it (Finder and Explorer paste them) aren't part of it. Without this
+    ``~/out`` named a folder called ``~`` beside the dashboard. Other
+    variables stay as they are: the text comes back in error messages.
+    """
+    text = str(raw).strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1].strip()
+    return os.path.expanduser(re.sub(r"^\$(HOME|\{HOME\})(?=[/\\]|$)", "~", text))
+
+
 def _validate_path(path_str: str, validate=validate_path) -> Path:
-    """Validate a path is safe to operate on.
+    """Validate a path is safe to operate on (:func:`_typed_path` reads it).
 
     Rejects:
       - paths containing ``..`` traversal components, and
@@ -172,7 +189,7 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
     (os.pathsep-separated).
     """
     try:
-        return validate(path_str)
+        return validate(_typed_path(path_str))
     except PathNotAllowedError as e:
         # The message echoes the allowed roots so users don't have to
         # reverse-engineer them from the env var name.
@@ -203,20 +220,68 @@ def _get_index():
     return _open_index_db(BagIndex)
 
 
-@app.exception_handler(duckdb.IOException)
-async def _index_busy_handler(request: Request, exc: duckdb.IOException) -> JSONResponse:
-    """503 naming the process that has the index open. Without it every page
-    got "Internal Server Error" and looked like an empty library."""
+def _indexed_bag(bag_id: int) -> dict[str, Any]:
+    """One bag's record from the index; 404 when it holds none by that ID."""
+    index = _get_index()
+    try:
+        bag = index.get_bag(bag_id)
+    finally:
+        index.close()
+    if bag is None:
+        raise _no_such_bag(bag_id)
+    return bag
+
+
+def _no_such_bag(bag_id: int) -> HTTPException:
+    return HTTPException(404, f"Bag {bag_id} isn't in the index. The Library lists the bags that are.")
+
+
+def _index_problem(exc: duckdb.IOException) -> str:
+    """Why the index can't be opened, naming the process that has it."""
     from resurrector.ingest.indexer import index_holder
 
     holder = index_holder(exc)
     if holder is None:
-        raise exc
-    return JSONResponse(status_code=503, content={"detail": {
-        "kind": "index_busy",
-        "message": f"The index is open in {holder}, such as resurrector watch or a Python session. "
-                   f"Close that, or try again when it's done.",
-    }})
+        return f"Can't open the index: {str(exc).splitlines()[0]}"
+    return (f"The index is open in {holder}, such as resurrector watch or a Python session. "
+            f"Close that, or try again when it's done.")
+
+
+@app.exception_handler(duckdb.IOException)
+async def _index_busy_handler(request: Request, exc: duckdb.IOException) -> JSONResponse:
+    """503 naming the process that has the index open. Without it every page
+    got "Internal Server Error" and looked like an empty library."""
+    return JSONResponse(status_code=503, content={"detail": {"kind": "index_busy", "message": _index_problem(exc)}})
+
+
+def _file_problem(exc: OSError) -> str:
+    """What's wrong with a file, and what to do about it."""
+    if isinstance(exc, BagNotFoundError):
+        return (f"This bag's file is gone: {exc.path}. Put it back, or remove the bag in the Library. "
+                f"If you moved it, scan the folder it's in now.")
+    if not exc.strerror:
+        return str(exc)  # raised by our own code, in words
+    after = " Check its permissions." if isinstance(exc, PermissionError) else ""
+    return f"Can't open {os.fsdecode(exc.filename or 'a file')}: {exc.strerror.lower()}.{after}"
+
+
+@app.exception_handler(OSError)
+async def _file_problem_handler(request: Request, exc: OSError) -> JSONResponse:
+    """A bag that was moved or deleted, or a file this user can't open. Every
+    page said "Internal Server Error", and only the server's log why."""
+    status = {FileNotFoundError: 404, PermissionError: 403}
+    code = next((status[t] for t in type(exc).__mro__ if t in status), 500)
+    if code == 500:
+        logger.error("%s %s failed", request.method, request.url.path, exc_info=exc)
+    return JSONResponse(status_code=code, content={"detail": _file_problem(exc)})
+
+
+@app.exception_handler(Exception)
+async def _unexpected_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A bug: the traceback is in the server's log, and the page says so."""
+    return JSONResponse(status_code=500, content={"detail": (
+        f"Something went wrong in the dashboard ({type(exc).__name__}). "
+        f"The terminal it runs in shows the details.")})
 
 
 # --- API Routes ---
@@ -241,7 +306,7 @@ async def get_system_paths() -> dict[str, Any]:
 
 
 @app.get("/api/system/capabilities")
-async def get_system_capabilities() -> dict[str, Any]:
+def get_system_capabilities() -> dict[str, Any]:
     """Report the runtime state of every optional capability.
 
     The dashboard's Search / Bridge / Library / Export surfaces each
@@ -257,7 +322,7 @@ async def get_system_capabilities() -> dict[str, Any]:
 
 
 @app.post("/api/system/generate-demo-bag")
-async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """Generate a synthetic demo bag and index it.
 
     Mirrors the ``resurrector demo`` CLI but works for users running
@@ -278,7 +343,7 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
     if not name or any(c in name for c in r'\/:*?"<>|'):
         raise HTTPException(400, "name must be a simple filename without separators")
 
-    output = (Path.home() / ".resurrector" / f"{name}.mcap").resolve()
+    output = (resurrector_home() / f"{name}.mcap").resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
     # Inline-import so the heavy mcap.writer dep doesn't load eagerly
@@ -301,16 +366,12 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
     from resurrector.ingest.indexer import index_bag
     from resurrector.ingest.scanner import scan_path
 
-    index = _get_index()
-    try:
-        scanned_files = scan_path(output)
-        if not scanned_files:
-            raise HTTPException(500, "Generated bag was not scannable")
-        # With frame offsets, so the image viewer and the frame endpoint
-        # are O(1) when the user explores this bag.
-        bag_id, _ = index_bag(index, scanned_files[0], frame_offsets=True)
-    finally:
-        index.close()
+    scanned_files = scan_path(output)
+    if not scanned_files:
+        raise HTTPException(500, "Generated bag was not scannable")
+    # With frame offsets, so the image viewer and the frame endpoint
+    # are O(1) when the user explores this bag.
+    bag_id, _ = index_bag(_get_index, scanned_files[0], frame_offsets=True)
 
     return {
         "bag_id": bag_id,
@@ -321,49 +382,84 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
 
 def _search_or_400(index, query: str) -> list[dict[str, Any]]:
     try:
-        return index.search(query)
+        return index.search(query, limit=None)
     except ValueError as e:  # names the term it can't read and how to write it
         raise HTTPException(400, str(e))
 
 
+def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Bag records with what a list of them shows besides: ``label``, a name no
+    other indexed bag has, and ``missing``, whether the file is gone."""
+    from resurrector.core.cross_bag import unique_labels
+    from resurrector.ingest.indexer import is_missing
+
+    paths = index.bag_paths()
+    labels = dict(zip(paths, unique_labels(list(paths.values()))))
+    return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"])} for bag in bags]
+
+
 @app.get("/api/bags")
-async def list_bags(
+def list_bags(
+    response: Response,
     search: str | None = None,
     after: str | None = None,
     before: str | None = None,
     has_topic: str | None = None,
     min_health: int | None = None,
-    limit: int = Query(default=50, le=200),
+    limit: int | None = Query(default=None, ge=1, description="Return at most this many. Default: every match."),
     offset: int = Query(default=0, ge=0),
 ) -> list[dict[str, Any]]:
-    """List indexed bags. The Library page's primary data source.
+    """List indexed bags, newest first. The Library page's primary data source.
 
     Filters compose with AND. ``search`` (when set) overrides the others
-    and runs the full DSL described in ``GET /api/search``. Pagination
-    is via ``limit`` (max 200) and ``offset``.
+    and runs the full DSL described in ``GET /api/search``. ``limit`` and
+    ``offset`` page through the matches; the ``X-Total-Count`` header says
+    how many there are.
 
     Returns a list of bag records; each has ``id``, ``path``,
     ``health_score``, ``duration_sec``, ``recorded_at``, topic count,
-    and tags.
+    and tags, plus ``label`` (the file's name, with its folder when another
+    bag has the same one) and ``missing`` (the file was moved or deleted).
+    400 when a filter can't be read.
     """
     index = _get_index()
     try:
         if search:
-            return _search_or_400(index, search)
-        return index.list_bags(
-            after=after,
-            before=before,
-            has_topic=has_topic,
-            min_health=min_health,
-            limit=limit,
-            offset=offset,
-        )
+            found = _search_or_400(index, search)
+            total, bags = len(found), found[offset:offset + limit if limit else None]
+        else:
+            filters = {"after": after, "before": before, "has_topic": has_topic, "min_health": min_health}
+            try:
+                total = index.count_bags(**filters)
+                bags = index.list_bags(**filters, limit=limit, offset=offset)
+            except ValueError as e:  # a date it can't read
+                raise HTTPException(400, str(e))
+        response.headers["X-Total-Count"] = str(total)
+        return _for_page(index, bags)
     finally:
         index.close()
 
 
+@app.delete("/api/bags/{bag_id}")
+def remove_bag_api(bag_id: int) -> dict[str, Any]:
+    """Take a bag out of the index, with its tags and notes. Its file is not touched.
+
+    For a bag whose file is gone; scanning the folder of one that's still
+    there adds it again.
+    """
+    index = _get_index()
+    try:
+        bag = index.get_bag(bag_id)
+        if bag is None:
+            raise _no_such_bag(bag_id)
+        index.remove_bag(bag_id)
+    finally:
+        index.close()
+    return {"removed": bag["path"]}
+
+
 @app.get("/api/bags/{bag_id}")
-async def get_bag(bag_id: int) -> dict[str, Any]:
+def get_bag(bag_id: int) -> dict[str, Any]:
     """Return one indexed bag's metadata + topic list. 404 if no such bag.
 
     Used by the Explorer and Library pages to populate the bag's
@@ -374,8 +470,8 @@ async def get_bag(bag_id: int) -> dict[str, Any]:
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
-        return bag
+            raise _no_such_bag(bag_id)
+        return _for_page(index, [bag])[0]
     finally:
         index.close()
 
@@ -400,7 +496,7 @@ def _aggregate_checks(results: list[Any]) -> list[dict[str, Any]]:
 
 
 @app.get("/api/bags/{bag_id}/health")
-async def get_bag_health(bag_id: int) -> dict[str, Any]:
+def get_bag_health(bag_id: int) -> dict[str, Any]:
     """Run the full health report for one bag — score, issues, recommendations.
 
     Streams the bag once and returns the same data the CLI's
@@ -408,56 +504,50 @@ async def get_bag_health(bag_id: int) -> dict[str, Any]:
     page. Not cached server-side; the BagFrame in-instance cache makes
     the second call within a session free.
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(bag_id)
 
-        from resurrector.core.bag_frame import BagFrame
-        from resurrector.ingest.health_check import Severity
-        bf = BagFrame(bag["path"])
-        report = bf.health_report()
-        rank = list(Severity)  # mildest first
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.health_check import Severity
+    bf = BagFrame(bag["path"])
+    report = bf.health_report()
+    rank = list(Severity)  # mildest first
 
-        return {
-            "score": report.score,
-            "issues": [
-                {
-                    "check": i.check_name,
-                    "severity": i.severity.value,
-                    "message": i.message,
-                    "topic": i.topic,
-                    "start_time": i.start_time_sec,
-                    "end_time": i.end_time_sec,
-                    "details": i.details,
-                }
-                # Most severe first: the health cell shows the first few.
-                for i in sorted(report.issues, key=lambda i: -rank.index(i.severity))
-            ],
-            "recommendations": report.recommendations,
-            "topic_scores": {
-                k: {"score": v.score, "issue_count": len(v.issues), "empty": v.empty}
-                for k, v in report.topic_scores.items()
-            },
-            # Per-check breakdown (the 5 health dimensions). report.results
-            # is per-topic-per-check, so aggregate by check name: worst score
-            # across topics (the informative one — surfaces the failing
-            # dimension) + total issues for that dimension.
-            "checks": _aggregate_checks(report.results),
-            # Cheap aggregate counts so the UI doesn't recompute them.
-            "summary": {
-                "errors": len(report.errors),
-                "warnings": len(report.warnings),
-                "topics_checked": len(report.topic_scores),
-            },
-        }
-    finally:
-        index.close()
+    return {
+        "score": report.score,
+        "issues": [
+            {
+                "check": i.check_name,
+                "severity": i.severity.value,
+                "message": i.message,
+                "topic": i.topic,
+                "start_time": i.start_time_sec,
+                "end_time": i.end_time_sec,
+                "details": i.details,
+            }
+            # Most severe first: the health cell shows the first few.
+            for i in sorted(report.issues, key=lambda i: -rank.index(i.severity))
+        ],
+        "recommendations": report.recommendations,
+        "topic_scores": {
+            k: {"score": v.score, "issue_count": len(v.issues), "empty": v.empty}
+            for k, v in report.topic_scores.items()
+        },
+        # Per-check breakdown (the 5 health dimensions). report.results
+        # is per-topic-per-check, so aggregate by check name: worst score
+        # across topics (the informative one — surfaces the failing
+        # dimension) + total issues for that dimension.
+        "checks": _aggregate_checks(report.results),
+        # Cheap aggregate counts so the UI doesn't recompute them.
+        "summary": {
+            "errors": len(report.errors),
+            "warnings": len(report.warnings),
+            "topics_checked": len(report.topic_scores),
+        },
+    }
 
 
 @app.get("/api/diff")
-async def diff_bags_api(
+def diff_bags_api(
     bag_a_id: int = Query(description="Baseline bag id"),
     bag_b_id: int = Query(description="Candidate bag id"),
 ) -> dict[str, Any]:
@@ -472,9 +562,9 @@ async def diff_bags_api(
         bag_a = index.get_bag(bag_a_id)
         bag_b = index.get_bag(bag_b_id)
         if bag_a is None:
-            raise HTTPException(404, f"Bag {bag_a_id} not found")
+            raise _no_such_bag(bag_a_id)
         if bag_b is None:
-            raise HTTPException(404, f"Bag {bag_b_id} not found")
+            raise _no_such_bag(bag_b_id)
 
         from resurrector.core.bag_diff import diff_bags
         result = diff_bags(bag_a["path"], bag_b["path"])
@@ -501,21 +591,15 @@ def explain_time_range_api(
     LLM must not hold up the other pages.
     A window that ends before it starts, or lies outside the bag, is a 400.
     """
-    index = _get_index()
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.copilot import explain_time_range
     try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.copilot import explain_time_range
-        try:
-            result = explain_time_range(
-                bag["path"], start_sec, end_sec, use_llm=use_llm,
-            )
-        except InvalidTimeWindowError as e:
-            raise HTTPException(400, str(e))
-        return result.to_dict()
-    finally:
-        index.close()
+        result = explain_time_range(
+            bag["path"], start_sec, end_sec, use_llm=use_llm,
+        )
+    except InvalidTimeWindowError as e:
+        raise HTTPException(400, str(e))
+    return result.to_dict()
 
 
 @app.get("/api/bags/{bag_id}/report")
@@ -536,29 +620,23 @@ def incident_report_api(
     from starlette.responses import Response
     if fmt not in ("html", "md"):
         raise HTTPException(400, "fmt must be 'html' or 'md'")
-    index = _get_index()
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.report import generate_incident_report
     try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.report import generate_incident_report
-        try:
-            result = generate_incident_report(
-                bag["path"], start_sec, end_sec, fmt=fmt, use_llm=use_llm,
-            )
-        except InvalidTimeWindowError as e:
-            raise HTTPException(400, str(e))
-        media = "text/html" if fmt == "html" else "text/markdown"
-        window = result.sections["window"]
-        fname = (f"{Path(bag['path']).stem}_incident_"
-                 f"{window['start_sec']:g}-{window['end_sec']:g}s.{fmt}")
-        return Response(
-            content=result.content,
-            media_type=media,
-            headers={"Content-Disposition": _attachment(fname)},
+        result = generate_incident_report(
+            bag["path"], start_sec, end_sec, fmt=fmt, use_llm=use_llm,
         )
-    finally:
-        index.close()
+    except InvalidTimeWindowError as e:
+        raise HTTPException(400, str(e))
+    media = "text/html" if fmt == "html" else "text/markdown"
+    window = result.sections["window"]
+    fname = (f"{Path(bag['path']).stem}_incident_"
+             f"{window['start_sec']:g}-{window['end_sec']:g}s.{fmt}")
+    return Response(
+        content=result.content,
+        media_type=media,
+        headers={"Content-Disposition": _attachment(fname)},
+    )
 
 
 def _attachment(filename: str) -> str:
@@ -575,7 +653,7 @@ _THUMB_SUBROUTE = "/thumbnail"
 
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}")
-async def get_topic_data(
+def get_topic_data(
     bag_id: int,
     topic_name: str,
     start_sec: float | None = None,
@@ -624,14 +702,14 @@ async def get_topic_data(
     # Dispatch sub-routes before running the full topic-data query.
     m = _FRAME_SUBROUTE.match(topic_name)
     if m:
-        return await get_frame_image(
+        return get_frame_image(
             bag_id=bag_id,
             topic_name=m.group("topic"),
             frame_index=int(m.group("idx")),
             width=width,
         )
     if topic_name.endswith(_THUMB_SUBROUTE):
-        return await get_topic_thumbnail(
+        return get_topic_thumbnail(
             bag_id=bag_id,
             topic_name=topic_name.removesuffix(_THUMB_SUBROUTE),
         )
@@ -640,114 +718,108 @@ async def get_topic_data(
         get_topic_cache, set_topic_cache, topic_cache_key,
     )
 
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(bag_id)
 
-        from resurrector.core.bag_frame import BagFrame
-        topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
+    from resurrector.core.bag_frame import BagFrame
+    topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
 
-        if layout == "series" and max_points is None:
-            max_points = 1000
-        # Downsampled path: consult cache first.
-        if max_points is not None:
-            cache_key = topic_cache_key(
-                bag_id, topic_name, start_sec, end_sec, max_points, bag["path"],
-            ) + (layout,)
-            cached = get_topic_cache(cache_key)
-            if cached is not None:
-                # As a response: a plot is long lists of numbers, which
-                # FastAPI's encoder would walk one by one.
-                return JSONResponse(cached) if layout == "series" else cached
+    if layout == "series" and max_points is None:
+        max_points = 1000
+    # Downsampled path: consult cache first.
+    if max_points is not None:
+        cache_key = topic_cache_key(
+            bag_id, topic_name, start_sec, end_sec, max_points, bag["path"],
+        ) + (layout,)
+        cached = get_topic_cache(cache_key)
+        if cached is not None:
+            # As a response: a plot is long lists of numbers, which
+            # FastAPI's encoder would walk one by one.
+            return JSONResponse(cached) if layout == "series" else cached
 
-        bf = BagFrame(bag["path"])
-        view = _topic_view(bf, topic_name, start_sec, end_sec)
+    bf = BagFrame(bag["path"])
+    view = _topic_view(bf, topic_name, start_sec, end_sec)
 
-        # message_count counts headers at most (for a window), instead of
-        # materializing the topic just to count rows. This is the
-        # streaming hot path — never call view.to_polars() here.
-        total = view.message_count
+    # message_count counts headers at most (for a window), instead of
+    # materializing the topic just to count rows. This is the
+    # streaming hot path — never call view.to_polars() here.
+    total = view.message_count
 
-        bag_range = {
-            "bag_start_ns": int(bf.metadata.start_time_ns or 0),
-            "bag_end_ns": int(bf.metadata.end_time_ns or 0),
+    bag_range = {
+        "bag_start_ns": int(bf.metadata.start_time_ns or 0),
+        "bag_end_ns": int(bf.metadata.end_time_ns or 0),
+    }
+    if layout == "series":
+        from resurrector.core.streaming import series_of_view
+        response = {
+            "topic": topic_name,
+            "total": total,
+            "downsampled": total > max_points,
+            "max_points": max_points,
+            **_topic_extent(bf, topic_name),
+            "left_out": view.left_out_fields(),
+            "series": series_json(
+                series_of_view(view, max_points=max_points, **bag_range),
+                bag_range["bag_start_ns"],
+            ),
         }
-        if layout == "series":
-            from resurrector.core.streaming import series_of_view
-            response = {
-                "topic": topic_name,
-                "total": total,
-                "downsampled": total > max_points,
-                "max_points": max_points,
-                **_topic_extent(bf, topic_name),
-                "left_out": view.left_out_fields(),
-                "series": series_json(
-                    series_of_view(view, max_points=max_points, **bag_range),
-                    bag_range["bag_start_ns"],
-                ),
-            }
-            set_topic_cache(cache_key, response)
-            return JSONResponse(response)
-        if max_points is not None and total > max_points:
-            # Stream-aggregate to ~max_points via bucketed min/max. Memory
-            # bounded by num_buckets, NOT by topic size. Replaces the
-            # v0.3.x `view.to_polars(); downsample_dataframe(...)` path.
-            from resurrector.core.streaming import (
-                stream_bucketed_minmax_from_view,
-            )
-            df = stream_bucketed_minmax_from_view(
-                view, num_buckets=max(1, max_points // 2), **bag_range,
-            )
-            response = {
-                "topic": topic_name,
-                "total": total,
-                "downsampled": True,
-                "max_points": max_points,
-                "columns": df.columns,
-                "data": df.to_dicts(),
-            }
-            set_topic_cache(cache_key, response)
-            return response
-        else:
-            # Paginated mode — collect the requested page via iter_chunks
-            # so we never materialize beyond the page size. A plot whose
-            # messages all fit in max_points is one page.
-            if max_points is not None:
-                offset, limit = 0, max_points
-            collected: list[pl.DataFrame] = []
-            rows_collected = 0
-            rows_skipped = 0
-            for chunk in view.iter_chunks(chunk_size=max(1000, limit)):
-                if chunk.height == 0:
-                    continue
-                if rows_skipped + chunk.height <= offset:
-                    rows_skipped += chunk.height
-                    continue
-                # The page intersects this chunk — slice into it.
-                start_in_chunk = max(0, offset - rows_skipped)
-                take = min(chunk.height - start_in_chunk, limit - rows_collected)
-                collected.append(chunk.slice(start_in_chunk, take))
-                rows_collected += take
+        set_topic_cache(cache_key, response)
+        return JSONResponse(response)
+    if max_points is not None and total > max_points:
+        # Stream-aggregate to ~max_points via bucketed min/max. Memory
+        # bounded by num_buckets, NOT by topic size. Replaces the
+        # v0.3.x `view.to_polars(); downsample_dataframe(...)` path.
+        from resurrector.core.streaming import (
+            stream_bucketed_minmax_from_view,
+        )
+        df = stream_bucketed_minmax_from_view(
+            view, num_buckets=max(1, max_points // 2), **bag_range,
+        )
+        response = {
+            "topic": topic_name,
+            "total": total,
+            "downsampled": True,
+            "max_points": max_points,
+            "columns": df.columns,
+            "data": df.to_dicts(),
+        }
+        set_topic_cache(cache_key, response)
+        return response
+    else:
+        # Paginated mode — collect the requested page via iter_chunks
+        # so we never materialize beyond the page size. A plot whose
+        # messages all fit in max_points is one page.
+        if max_points is not None:
+            offset, limit = 0, max_points
+        collected: list[pl.DataFrame] = []
+        rows_collected = 0
+        rows_skipped = 0
+        for chunk in view.iter_chunks(chunk_size=max(1000, limit)):
+            if chunk.height == 0:
+                continue
+            if rows_skipped + chunk.height <= offset:
                 rows_skipped += chunk.height
-                if rows_collected >= limit:
-                    break
-            df = (
-                pl.concat(collected, how="diagonal_relaxed")
-                if collected else pl.DataFrame({"timestamp_ns": []})
-            )
-            return {
-                "topic": topic_name,
-                "total": total,
-                "offset": offset,
-                "limit": limit,
-                "downsampled": False,
-                "columns": df.columns,
-                "data": df.to_dicts(),
-            }
-    finally:
-        index.close()
+                continue
+            # The page intersects this chunk — slice into it.
+            start_in_chunk = max(0, offset - rows_skipped)
+            take = min(chunk.height - start_in_chunk, limit - rows_collected)
+            collected.append(chunk.slice(start_in_chunk, take))
+            rows_collected += take
+            rows_skipped += chunk.height
+            if rows_collected >= limit:
+                break
+        df = (
+            pl.concat(collected, how="diagonal_relaxed")
+            if collected else pl.DataFrame({"timestamp_ns": []})
+        )
+        return {
+            "topic": topic_name,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "downsampled": False,
+            "columns": df.columns,
+            "data": df.to_dicts(),
+        }
 
 
 def _topic_view(bf, topic: str, start_sec: float | None = None, end_sec: float | None = None):
@@ -797,13 +869,7 @@ def get_topic_stats(
         get_topic_cache, set_topic_cache, topic_cache_key,
     )
 
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-    finally:
-        index.close()
-    if bag is None:
-        raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(bag_id)
     cache_key = topic_cache_key(bag_id, topic, start_sec, end_sec, 0, bag["path"]) + ("stats",)
     cached = get_topic_cache(cache_key)
     if cached is not None:
@@ -836,7 +902,7 @@ def get_topic_stats(
 
 
 @app.get("/api/bags/{bag_id}/sync")
-async def get_synced_data(
+def get_synced_data(
     bag_id: int,
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
@@ -857,45 +923,39 @@ async def get_synced_data(
     outside the time it was recorded. An unknown method or negative
     tolerance is a 400, an unknown topic a 404.
     """
-    index = _get_index()
+    bag = _indexed_bag(bag_id)
+
+    topic_list = [t.strip() for t in topics.split(",") if t.strip()]
+    if not topic_list:
+        raise HTTPException(400, "Name at least one topic, separated by commas.")
+
+    from resurrector.core.bag_frame import BagFrame
+    bf = BagFrame(bag["path"])
     try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
+        df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
+    except (UndecodableTopicError, UnreadableBagError):
+        raise  # their own handlers name the topics, or the bag and what's wrong with it
+    except KeyError as e:
+        raise HTTPException(404, str(e.args[0]))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ResurrectorError as e:  # a full buffer, a type change mid-topic
+        raise HTTPException(422, str(e))
 
-        topic_list = [t.strip() for t in topics.split(",") if t.strip()]
-        if not topic_list:
-            raise HTTPException(400, "Name at least one topic, separated by commas.")
+    total = df.height
+    notes = held_value_notes(df, bf, topic_list, tolerance_ms)
+    df = df.head(limit)
 
-        from resurrector.core.bag_frame import BagFrame
-        bf = BagFrame(bag["path"])
-        try:
-            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
-        except (UndecodableTopicError, UnreadableBagError):
-            raise  # their own handlers name the topics, or the bag and what's wrong with it
-        except KeyError as e:
-            raise HTTPException(404, str(e.args[0]))
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        except ResurrectorError as e:  # a full buffer, a type change mid-topic
-            raise HTTPException(422, str(e))
-
-        total = df.height
-        notes = held_value_notes(df, bf, topic_list, tolerance_ms)
-        df = df.head(limit)
-
-        return {
-            "topics": topic_list,
-            "method": method,
-            "total": total,
-            "columns": df.columns,
-            "data": df.to_dicts(),
-            "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
-            "exact": exact_integers(df),
-            "notes": notes,
-        }
-    finally:
-        index.close()
+    return {
+        "topics": topic_list,
+        "method": method,
+        "total": total,
+        "columns": df.columns,
+        "data": df.to_dicts(),
+        "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
+        "exact": exact_integers(df),
+        "notes": notes,
+    }
 
 
 # The capability (GET /api/system/capabilities) behind each extra an export
@@ -1089,7 +1149,7 @@ async def _undecodable_handler(request: Request, exc: UndecodableTopicError) -> 
 
 
 @app.get("/api/bags/{bag_id}/decoders")
-async def bag_decoders(bag_id: int) -> dict[str, Any]:
+def bag_decoders(bag_id: int) -> dict[str, Any]:
     """Which of a bag's topics can't be decoded, and the decoder paths loaded.
 
     Opens the bag's summary (cheap, no messages). ``undecodable`` lists
@@ -1103,19 +1163,11 @@ async def bag_decoders(bag_id: int) -> dict[str, Any]:
     from resurrector.core.exceptions import bag_problem
     from resurrector.ingest.custom_decoders import loaded_paths
 
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-    finally:
-        index.close()
-    if bag is None:
-        raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(bag_id)
     try:
         bf = BagFrame(bag["path"])
         found = bf.undecodable_topics()
-    except FileNotFoundError:
-        raise HTTPException(404, f"Bag file is missing: {bag['path']}")
-    except (NotImplementedError, ValueError, OSError) as e:
+    except (NotImplementedError, ValueError) as e:
         # A .db3 without `ros2` to convert it, or a file cut off mid-write.
         raise HTTPException(422, f"Can't read {bag['path']}: {bag_problem(e)}")
     return {
@@ -1125,7 +1177,7 @@ async def bag_decoders(bag_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/decoders")
-async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """Load message definitions from a folder of ``.msg`` files on this machine.
 
     Body: ``{"path": "~/ros2_ws/src"}``. The path must be inside the
@@ -1144,8 +1196,7 @@ async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, 
     raw = str((payload or {}).get("path") or "").strip()
     if not raw:
         raise HTTPException(400, "'path' is required: a folder of .msg files")
-    expanded = os.path.expanduser(raw)
-    target = _validate_path(expanded, validate_definitions_path)
+    target = _validate_path(raw, validate_definitions_path)
     if target.suffix == ".py":
         raise HTTPException(
             400,
@@ -1167,7 +1218,7 @@ async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, 
 
 
 @app.post("/api/bags/{bag_id}/export")
-async def export_bag(
+def export_bag(
     bag_id: int,
     topics: str | None = Query(default=None, description="Comma-separated topics"),
     format: str | None = Query(default=None, description="Output format; overrides preset"),
@@ -1205,7 +1256,7 @@ async def export_bag(
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
 
         from resurrector.core.bag_frame import BagFrame
         bf = BagFrame(bag["path"])
@@ -1238,7 +1289,7 @@ async def export_bag(
 
 
 @app.get("/api/search")
-async def search_bags(q: str = Query(description="Search query")) -> list[dict[str, Any]]:
+def search_bags(q: str = Query(description="Search query")) -> list[dict[str, Any]]:
     """Filter the index with the search DSL — ``topic:``, ``health:>N``, etc.
 
     Same query syntax as the Python ``resurrector.search()`` API:
@@ -1256,7 +1307,7 @@ async def search_bags(q: str = Query(description="Search query")) -> list[dict[s
 
 
 @app.post("/api/scan")
-async def trigger_scan(
+def trigger_scan(
     path: str = Query(description="Directory path to scan"),
     stream: bool = Query(default=False, description="Stream progress via SSE"),
 ) -> Any:
@@ -1271,19 +1322,26 @@ async def trigger_scan(
     ``path`` is validated against ``RESURRECTOR_ALLOWED_ROOTS`` so the
     UI can't trigger scans outside trusted locations.
     """
-    scan_path_obj = _validate_path(path)
-    if not scan_path_obj.exists():
-        raise HTTPException(400, f"Path does not exist: {path}")
-
+    scan_path_obj = _scan_root(path)
     if stream:
+        # Starlette runs a plain generator in a worker thread.
         return StreamingResponse(
             _scan_stream(scan_path_obj),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # Non-streaming fallback
-    return await _scan_blocking(scan_path_obj)
+    return _scan_blocking(scan_path_obj)
+
+
+def _scan_root(path: str) -> Path:
+    """The file or folder to scan. Refused before the scan starts when it
+    isn't there, or when another process has the index open."""
+    root = _validate_path(path)
+    if not root.exists():
+        raise HTTPException(400, f"There's no file or folder {root}. Check the path.")
+    _get_index().close()
+    return root
 
 
 def _classify_scan_error(file_path: Path, exc: Exception) -> dict[str, Any]:
@@ -1298,7 +1356,8 @@ def _classify_scan_error(file_path: Path, exc: Exception) -> dict[str, Any]:
 
     missing = exc.missing if isinstance(exc, ConversionError) else None
     kind = {None: "unknown", "mcap": "ros1_convert_unavailable"}.get(missing, "ros2_convert_unavailable")
-    return {"file": str(file_path), "error": bag_problem(exc), "kind": kind}
+    problem = _index_problem(exc) if isinstance(exc, duckdb.IOException) else bag_problem(exc)
+    return {"file": str(file_path), "error": problem, "kind": kind}
 
 
 def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -1320,64 +1379,51 @@ def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
     return scan_path(scan_path_obj, on_error=on_error), skipped
 
 
-async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
-    """Blocking scan (original behavior)."""
+def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
+    """Index every bag under ``root``, one by one, telling what happens:
+    ``start``, ``reading`` before and ``indexed`` or ``error`` after each bag,
+    ``complete`` with the counts and every error. Stop asking and it stops
+    after the bag it's on.
+
+    Blocking, so it runs in a worker thread. The index is open only while a
+    bag is written, not while it's read.
+    """
     from resurrector.ingest.indexer import index_bag
 
-    files, errors = _scan_files(scan_path_obj)
-    skipped = len(errors)
-    index = _get_index()
+    files, errors = _scan_files(root)
+    total = len(files) + len(errors)
     indexed = 0
+    yield {"event": "start", "total": total}
+    for i, err in enumerate(list(errors), start=1):
+        yield {"event": "error", **err, "progress": i, "total": total}
+    for i, scanned in enumerate(files, start=len(errors) + 1):
+        at = {"file": str(scanned.path), "progress": i, "total": total}
+        yield {"event": "reading", **at}
+        try:
+            _, report = index_bag(_get_index, scanned)
+        except Exception as e:  # noqa: BLE001 - one bad bag doesn't end the scan
+            errors.append(_classify_scan_error(scanned.path, e))
+            yield {"event": "error", **errors[-1], "progress": i, "total": total}
+        else:
+            indexed += 1
+            yield {"event": "indexed", "health": report.score, **at}
+    yield {"event": "complete", "scanned": total, "indexed": indexed, "errors": errors}
 
-    try:
-        for scanned in files:
-            try:
-                index_bag(index, scanned)
-                indexed += 1
-            except Exception as e:
-                errors.append(_classify_scan_error(scanned.path, e))
-    finally:
-        index.close()
 
-    return {
-        "scanned": len(files) + skipped,
-        "indexed": indexed,
-        "errors": errors,
-    }
+def _scan_blocking(root: Path) -> dict[str, Any]:
+    """The whole scan: its counts and errors."""
+    *_, done = _scan_events(root)
+    return {k: done[k] for k in ("scanned", "indexed", "errors")}
 
 
-async def _scan_stream(scan_path_obj: Path):
-    """Stream scan progress as Server-Sent Events."""
-    from resurrector.ingest.indexer import index_bag
-
-    files, errors = _scan_files(scan_path_obj)
-    skipped = len(errors)
-    total = len(files) + skipped
-    index = _get_index()
-    indexed = 0
-
-    yield f"data: {json.dumps({'event': 'start', 'total': total})}\n\n"
-    for i, err in enumerate(errors):
-        yield f"data: {json.dumps({'event': 'error', 'file': Path(err['file']).name, 'error': err['error'], 'kind': err['kind'], 'progress': i + 1, 'total': total})}\n\n"
-
-    try:
-        for i, scanned in enumerate(files, start=skipped):
-            try:
-                _, report = index_bag(index, scanned)
-                indexed += 1
-
-                yield f"data: {json.dumps({'event': 'indexed', 'file': scanned.path.name, 'health': report.score, 'progress': i + 1, 'total': total})}\n\n"
-            except Exception as e:
-                err = _classify_scan_error(scanned.path, e)
-                errors.append(err)
-                yield f"data: {json.dumps({'event': 'error', 'file': scanned.path.name, 'error': err['error'], 'kind': err['kind'], 'progress': i + 1, 'total': total})}\n\n"
-
-            # Yield control to event loop so SSE messages flush
-            await asyncio.sleep(0)
-    finally:
-        index.close()
-
-    yield f"data: {json.dumps({'event': 'complete', 'scanned': total, 'indexed': indexed, 'errors': errors})}\n\n"
+def _scan_stream(root: Path) -> Iterator[str]:
+    """The scan's events as Server-Sent Events, with file names, not paths."""
+    for event in _scan_events(root):
+        if event["event"] == "reading":
+            continue
+        if "file" in event:
+            event = {**event, "file": Path(event["file"]).name}
+        yield f"data: {json.dumps(event)}\n\n"
 
 
 @app.post("/api/bags/upload")
@@ -1387,15 +1433,14 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     For the notebook "Import a new bag" flow: a browser can't hand the
     server a filesystem path, so it POSTs the raw file bytes (not
     multipart — avoids the python-multipart dependency). We stream the
-    body to ``~/.resurrector/uploads/<uuid>/<name>`` (under the home
-    allowed-root, so later frame/export path validation passes) in
-    bounded-memory chunks, then scan + index that one file.
+    body to ``<RESURRECTOR_HOME>/uploads/<uuid>/<name>`` (an allowed root,
+    so later frame/export path validation passes) in bounded-memory chunks,
+    then scan + index that one file.
 
     ``filename`` (query) carries the original name + extension so we can
     reject non-bag files up front and keep a human-readable path.
     """
-    from resurrector.ingest.indexer import index_bag
-    from resurrector.ingest.scanner import scan_path, BAG_EXTENSIONS
+    from resurrector.ingest.scanner import BAG_EXTENSIONS
     import uuid
 
     name = Path(filename).name
@@ -1413,7 +1458,7 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     # (always inside the allowed roots so later frame/export path validation
     # passes); override with RESURRECTOR_UPLOADS_DIR.
     uploads_base = Path(
-        os.environ.get("RESURRECTOR_UPLOADS_DIR", str(Path.home() / ".resurrector" / "uploads"))
+        os.environ.get("RESURRECTOR_UPLOADS_DIR") or resurrector_home() / "uploads"
     )
     dest_dir = (uploads_base / uuid.uuid4().hex).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1435,27 +1480,27 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
         shutil.rmtree(dest_dir, ignore_errors=True)
         raise HTTPException(400, "Empty upload — no bytes received")
 
-    scanned_files = scan_path(dest)
-    if not scanned_files:
-        shutil.rmtree(dest_dir, ignore_errors=True)
-        raise HTTPException(400, "Uploaded file is not a readable bag")
-
-    index = _get_index()
     try:
-        scanned = scanned_files[0]
-        try:
-            bag_id, _ = index_bag(index, scanned)
-        except Exception as e:
-            shutil.rmtree(dest_dir, ignore_errors=True)
-            err = _classify_scan_error(scanned.path, e)
-            raise HTTPException(422, err["error"])
-        bag = index.get_bag(bag_id)
-    finally:
-        index.close()
+        return await asyncio.to_thread(_index_upload, dest)
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
 
-    if bag is None:
-        raise HTTPException(500, "Bag indexed but could not be read back")
-    return bag
+
+def _index_upload(path: Path) -> dict[str, Any]:
+    from resurrector.ingest.indexer import index_bag
+    from resurrector.ingest.scanner import scan_path
+
+    scanned = scan_path(path)
+    if not scanned:
+        raise HTTPException(400, "Uploaded file is not a readable bag")
+    try:
+        bag_id, _ = index_bag(_get_index, scanned[0])
+    except duckdb.IOException:
+        raise  # another process has the index: nothing wrong with the bag
+    except Exception as e:
+        raise HTTPException(422, _classify_scan_error(scanned[0].path, e)["error"])
+    return _indexed_bag(bag_id)
 
 
 # ============================================================================
@@ -1463,46 +1508,39 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
 # ============================================================================
 
 
-def _scan_job_worker(scan_path_str: str):
-    """Build a synchronous scan worker for the job manager.
-
-    Returns a callable ``worker(progress)`` that scans + indexes a directory,
-    reporting per-bag progress. Runs on a background thread (the job pool),
-    so it must be fully synchronous — no asyncio here.
-    """
+def _scan_job_worker(root: Path):
+    """The scan as a job for the job manager: ``worker(progress)``, which
+    stops between two bags once the job is cancelled."""
     def worker(progress) -> dict[str, Any]:
-        from resurrector.ingest.indexer import index_bag
-
-        scan_path_obj = _validate_path(scan_path_str)
-        files, errors = _scan_files(scan_path_obj)
-        skipped = len(errors)
-        total = len(files) + skipped
-        index = _get_index()
-        indexed = 0
-        progress(0.0, f"scanning {total} file(s)")
-        try:
-            for i, scanned in enumerate(files, start=skipped):
-                try:
-                    index_bag(index, scanned)
-                    indexed += 1
-                except Exception as e:  # noqa: BLE001
-                    errors.append(_classify_scan_error(scanned.path, e))
-                frac = (i + 1) / total if total else 1.0
-                progress(frac, f"{i + 1}/{total} — {scanned.path.name}")
-        finally:
-            index.close()
-        return {"scanned": total, "indexed": indexed, "errors": errors}
+        progress(0.0, "looking for bags")
+        done = {"scanned": 0, "indexed": 0, "errors": []}
+        for event in _scan_events(root):
+            kind = event["event"]
+            if kind == "complete":
+                return {k: event[k] for k in done}
+            if kind == "reading":
+                i, total = event["progress"], event["total"]
+                if not progress((i - 1) / total, f"{i} of {total}: {Path(event['file']).name}"):
+                    break
+            elif kind != "start":
+                done["scanned"] = event["progress"]
+                if kind == "indexed":
+                    done["indexed"] += 1
+                else:
+                    done["errors"].append({k: event[k] for k in ("file", "error", "kind")})
+        return done
 
     return worker
 
 
 @app.post("/api/jobs/scan")
-async def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """Submit a directory scan as a background job. Returns ``{job_id}``.
 
-    The async alternative to ``POST /api/scan`` for TB-scale fleets where a
-    synchronous scan would time out the request. Poll ``GET /api/jobs/{id}``
-    for progress.
+    The alternative to ``POST /api/scan`` for folders that take minutes, and
+    what the classic Library's Scan button uses. Poll ``GET /api/jobs/{id}``
+    for progress; ``POST /api/jobs/{id}/cancel`` stops it after the bag it's
+    on, and its ``result`` then counts what was done until there.
     """
     from resurrector.core.jobs import get_job_manager
 
@@ -1510,14 +1548,8 @@ async def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, An
     path = payload.get("path")
     if not path:
         raise HTTPException(400, "'path' is required")
-    # Validate up front so a bad path fails the request, not silently the job.
-    scan_path_obj = _validate_path(path)
-    if not scan_path_obj.exists():
-        raise HTTPException(400, f"Path does not exist: {path}")
-
-    manager = get_job_manager()
-    job_id = manager.submit("scan", _scan_job_worker(path))
-    return {"job_id": job_id}
+    # Checked up front so a bad path fails the request, not silently the job.
+    return {"job_id": get_job_manager().submit("scan", _scan_job_worker(_scan_root(path)))}
 
 
 @app.get("/api/jobs")
@@ -1540,56 +1572,50 @@ async def get_job_api(job_id: str) -> dict[str, Any]:
 
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job_api(job_id: str) -> dict[str, Any]:
-    """Request cooperative cancellation of a job."""
+    """Ask a job to stop. A scan stops after the bag it's on; poll the job to see when."""
     from resurrector.core.jobs import get_job_manager
     ok = get_job_manager().cancel(job_id)
     if not ok:
-        raise HTTPException(409, "Job not cancellable (unknown or already finished)")
+        raise HTTPException(409, "That job isn't running. It may have finished already.")
     return {"cancelled": True, "job_id": job_id}
 
 
 @app.get("/api/bags/{bag_id}/timeline")
-async def get_timeline(bag_id: int) -> dict[str, Any]:
+def get_timeline(bag_id: int) -> dict[str, Any]:
     """Per-topic message density across the bag's duration. Backs the timeline strip.
 
     Returns one entry per topic with a binned count vector + start/end
     timestamps. Memory bounded by num_topics × num_bins, regardless of
     bag size — uses the streaming density compute, not message lists.
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(bag_id)
 
-        from resurrector.core.bag_frame import BagFrame
-        bf = BagFrame(bag["path"])
-        meta = bf.metadata
+    from resurrector.core.bag_frame import BagFrame
+    bf = BagFrame(bag["path"])
+    meta = bf.metadata
 
-        timeline_data = {
-            "start_time_ns": meta.start_time_ns,
-            "end_time_ns": meta.end_time_ns,
-            "duration_sec": meta.duration_sec,
-            "topics": [],
-        }
+    timeline_data = {
+        "start_time_ns": meta.start_time_ns,
+        "end_time_ns": meta.end_time_ns,
+        "duration_sec": meta.duration_sec,
+        "topics": [],
+    }
 
-        for topic in meta.topics:
-            timeline_data["topics"].append({
-                "name": topic.name,
-                "type": topic.message_type,
-                "count": topic.message_count,
-                "frequency_hz": topic.frequency_hz,
-            })
+    for topic in meta.topics:
+        timeline_data["topics"].append({
+            "name": topic.name,
+            "type": topic.message_type,
+            "count": topic.message_count,
+            "frequency_hz": topic.frequency_hz,
+        })
 
-        return timeline_data
-    finally:
-        index.close()
+    return timeline_data
 
 
 # --- Frame / Vision endpoints ---
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}/frame/{frame_index}")
-async def get_frame_image(
+def get_frame_image(
     bag_id: int,
     topic_name: str,
     frame_index: int,
@@ -1611,7 +1637,7 @@ async def get_frame_image(
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
 
         topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
 
@@ -1631,8 +1657,7 @@ async def get_frame_image(
 
         # Build offsets under a per-(bag, topic) lock so concurrent
         # requests for the same topic deduplicate the scan cost.
-        lock = get_frame_build_lock(bag_id, topic_name)
-        async with lock:
+        with get_frame_build_lock(bag_id, topic_name):
             ts = get_frame_timestamp(
                 index, bag_id, bag["path"], topic_name, frame_index,
             )
@@ -1669,14 +1694,14 @@ async def get_frame_image(
 
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}/thumbnail")
-async def get_topic_thumbnail(bag_id: int, topic_name: str) -> Any:
+def get_topic_thumbnail(bag_id: int, topic_name: str) -> Any:
     """Return the topic's first frame as a 320 px wide JPEG. For Library cards.
 
     Same as ``/frame/0?width=320``. No image is cached: each request
     decodes and resizes the frame again. Only the frame number to
     timestamp lookup is stored, in the index (see ``get_frame_image``).
     """
-    return await get_frame_image(bag_id, topic_name, frame_index=0, width=320)
+    return get_frame_image(bag_id, topic_name, frame_index=0, width=320)
 
 
 def _vision_missing(e: ImportError) -> HTTPException:
@@ -1794,7 +1819,7 @@ def _camera_topics(topics: list[dict[str, Any]]) -> list[str]:
 
 
 @app.get("/api/search/index-status")
-async def get_search_index_status() -> dict[str, Any]:
+def get_search_index_status() -> dict[str, Any]:
     """Cross-bag summary used by the Search page to render a useful empty
     state: which bags have CLIP embeddings, and which have image topics that
     ``index-frames`` hasn't covered. A bag with some cameras indexed and some
@@ -1842,7 +1867,7 @@ async def get_search_index_status() -> dict[str, Any]:
 
 
 @app.get("/api/bags/{bag_id}/frame-index-status")
-async def get_frame_index_status(bag_id: int) -> dict[str, Any]:
+def get_frame_index_status(bag_id: int) -> dict[str, Any]:
     """Report whether a bag has CLIP frame embeddings, and how many.
 
     Used by the notebook's search cell to decide whether to show "index this
@@ -1853,7 +1878,7 @@ async def get_frame_index_status(bag_id: int) -> dict[str, Any]:
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
 
         done = index.frame_embedding_counts().get(bag_id, {})
         return {
@@ -1873,7 +1898,7 @@ async def get_frame_index_status(bag_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/bags/{bag_id}/annotations")
-async def list_annotations_api(
+def list_annotations_api(
     bag_id: int,
     topic: str | None = Query(default=None),
 ) -> dict[str, Any]:
@@ -1887,7 +1912,7 @@ async def list_annotations_api(
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
         start = int(bag["start_time_ns"] or 0)
         return {"annotations": [
             {**a, "t_sec": bag_seconds(a["timestamp_ns"], start)}
@@ -1898,7 +1923,7 @@ async def list_annotations_api(
 
 
 @app.post("/api/bags/{bag_id}/annotations")
-async def create_annotation_api(
+def create_annotation_api(
     bag_id: int,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1926,7 +1951,7 @@ async def create_annotation_api(
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
         start = int(bag["start_time_ns"] or 0)
         if field == "t_sec":
             ts += start
@@ -1941,7 +1966,7 @@ async def create_annotation_api(
 
 
 @app.patch("/api/annotations/{annotation_id}")
-async def update_annotation_api(
+def update_annotation_api(
     annotation_id: int, payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Edit an existing annotation's text. Body: ``{text: str}``.
@@ -1961,7 +1986,7 @@ async def update_annotation_api(
 
 
 @app.delete("/api/annotations/{annotation_id}")
-async def delete_annotation_api(annotation_id: int) -> dict[str, Any]:
+def delete_annotation_api(annotation_id: int) -> dict[str, Any]:
     """Permanently remove one annotation by id. 404 if not found."""
     index = _get_index()
     try:
@@ -1983,7 +2008,7 @@ def _get_dataset_manager():
 
 
 @app.get("/api/datasets")
-async def list_datasets_api() -> dict[str, Any]:
+def list_datasets_api() -> dict[str, Any]:
     """List every dataset in the index, with version metadata. Backs the Datasets page.
 
     Returns a list of dicts: id, name, description, version count,
@@ -1998,7 +2023,7 @@ async def list_datasets_api() -> dict[str, Any]:
 
 
 @app.post("/api/datasets")
-async def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
+def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
     """Create an empty dataset container. Body: ``{name: str, description?: str}``.
 
     The dataset starts empty — add versions via the
@@ -2020,7 +2045,7 @@ async def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/datasets/{name}")
-async def get_dataset_api(name: str) -> dict[str, Any]:
+def get_dataset_api(name: str) -> dict[str, Any]:
     """Return a single dataset by name with its full version list. 404 if not found."""
     mgr = _get_dataset_manager()
     try:
@@ -2033,7 +2058,7 @@ async def get_dataset_api(name: str) -> dict[str, Any]:
 
 
 @app.delete("/api/datasets/{name}")
-async def delete_dataset_api(name: str) -> dict[str, Any]:
+def delete_dataset_api(name: str) -> dict[str, Any]:
     """Remove a dataset and every version from the index. Doesn't touch exported files.
 
     Idempotent — deleting a non-existent dataset returns 404.
@@ -2048,7 +2073,7 @@ async def delete_dataset_api(name: str) -> dict[str, Any]:
 
 
 @app.post("/api/datasets/{name}/versions")
-async def create_dataset_version_api(
+def create_dataset_version_api(
     name: str, payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Create a version of a dataset.
@@ -2118,7 +2143,7 @@ async def create_dataset_version_api(
 
 
 @app.post("/api/datasets/{name}/versions/{version}/export")
-async def export_dataset_version_api(
+def export_dataset_version_api(
     name: str, version: str, payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Materialize a dataset version. Body: ``{"output_dir": str}``.
@@ -2186,7 +2211,7 @@ async def export_dataset_version_api(
 
 
 @app.delete("/api/datasets/{name}/versions/{version}")
-async def delete_dataset_version_api(
+def delete_dataset_version_api(
     name: str, version: str,
 ) -> dict[str, Any]:
     """Drop one version from a dataset (the dataset itself stays). Files on disk are untouched."""
@@ -2560,6 +2585,14 @@ async def bridge_proxy(rest_path: str, request: Request) -> Any:
 
 
 @app.on_event("shutdown")
+def _stop_jobs_on_shutdown() -> None:
+    """End a running scan after the bag it's on. Python waits for the job
+    threads when it exits, so Ctrl+C waited for the whole folder."""
+    from resurrector.core.jobs import get_job_manager
+    get_job_manager().cancel_all()
+
+
+@app.on_event("shutdown")
 async def _cleanup_bridge_on_shutdown() -> None:
     """Kill the bridge subprocess when the dashboard shuts down.
 
@@ -2582,38 +2615,8 @@ async def _cleanup_bridge_on_shutdown() -> None:
 # ============================================================================
 
 
-# Density results are cached per (bag_id, mtime) since they're computed
-# from a full bag scan. Reuses the same in-memory LRU as topic data.
-_DENSITY_CACHE: dict[tuple, dict[str, Any]] = {}
-_DENSITY_ORDER: list[tuple] = []
-_DENSITY_MAX = 32
-
-
-def _density_cache_get(key: tuple) -> dict[str, Any] | None:
-    v = _DENSITY_CACHE.get(key)
-    if v is not None:
-        try:
-            _DENSITY_ORDER.remove(key)
-        except ValueError:
-            pass
-        _DENSITY_ORDER.append(key)
-    return v
-
-
-def _density_cache_set(key: tuple, value: dict[str, Any]) -> None:
-    _DENSITY_CACHE[key] = value
-    try:
-        _DENSITY_ORDER.remove(key)
-    except ValueError:
-        pass
-    _DENSITY_ORDER.append(key)
-    while len(_DENSITY_ORDER) > _DENSITY_MAX:
-        evict = _DENSITY_ORDER.pop(0)
-        _DENSITY_CACHE.pop(evict, None)
-
-
 @app.get("/api/bags/{bag_id}/density")
-async def get_bag_density_api(
+def get_bag_density_api(
     bag_id: int,
     bins: int = Query(default=200, ge=10, le=1000),
     topic: str | None = Query(default=None, description="Single topic; defaults to all"),
@@ -2623,37 +2626,29 @@ async def get_bag_density_api(
     Cached per (bag_id, bins, topic, bag mtime) so repeated dashboard
     visits hit RAM. Bag-file edits invalidate via the mtime component.
     """
+    from resurrector.dashboard.cache import density_cache
     from resurrector.ingest.density import compute_density
 
-    index = _get_index()
+    bag = _indexed_bag(bag_id)
+
     try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
+        mtime_ns = Path(bag["path"]).stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    cache_key = (bag_id, bins, topic, mtime_ns)
+    cached = density_cache.get(cache_key)
+    if cached is not None:
+        return cached
 
-        try:
-            mtime_ns = Path(bag["path"]).stat().st_mtime_ns
-        except OSError:
-            mtime_ns = -1
-        cache_key = (bag_id, bins, topic, mtime_ns)
-        cached = _density_cache_get(cache_key)
-        if cached is not None:
-            return cached
-
-        topics = [topic] if topic else None
-        try:
-            result = compute_density(bag["path"], topics=topics, bins=bins)
-        except FileNotFoundError as e:
-            raise HTTPException(404, str(e))
-        response = {"bag_id": bag_id, "bins": bins, "density": result}
-        _density_cache_set(cache_key, response)
-        return response
-    finally:
-        index.close()
+    topics = [topic] if topic else None
+    result = compute_density(bag["path"], topics=topics, bins=bins)
+    response = {"bag_id": bag_id, "bins": bins, "density": result}
+    density_cache.set(cache_key, response)
+    return response
 
 
 @app.post("/api/bags/{bag_id}/trim")
-async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     """Trim a time range from a bag and export to MCAP / Parquet / CSV / etc.
 
     Body:
@@ -2687,7 +2682,7 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "'topics' must contain at least one topic")
 
     format_str = str(payload["format"])
-    output_path = Path(str(payload["output_path"])).resolve()
+    output_path = Path(_typed_path(payload["output_path"])).resolve()
 
     # Validate output directory is within allowed roots so dashboard
     # users can't write to /etc.
@@ -2697,7 +2692,7 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
 
         try:
             result_path = trim_to_format(
@@ -2710,8 +2705,6 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
             )
         except ValueError as e:
             raise HTTPException(400, str(e))
-        except FileNotFoundError as e:
-            raise HTTPException(404, str(e))
         except ImportError as e:
             raise _capability_unavailable(e)
         return {
@@ -2726,7 +2719,7 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/transforms/preview")
-async def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
+def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     """Apply a transform to one topic column and return downsampled values.
 
     Body shape — two modes:
@@ -2761,13 +2754,7 @@ async def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     if max_points < 3:
         raise HTTPException(400, "max_points must be >= 3")
 
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-    finally:
-        index.close()
-    if bag is None:
-        raise HTTPException(404, "Bag not found")
+    bag = _indexed_bag(int(bag_id))
     bf = BagFrame(bag["path"])
     view = _topic_view(bf, str(topic))
     # Stateful transforms (derivative, integral, rolling) and free
@@ -2860,7 +2847,7 @@ def _dtype_words(dtype: pl.DataType) -> str:
 
 
 @app.post("/api/compare/topics")
-async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
+def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     """Cross-bag overlay: same topic on N bags, aligned by relative time.
 
     Body:
@@ -2868,18 +2855,23 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
         "bag_ids": [1, 2, 3],
         "topic": "/imu/data",
         "offsets_sec": [0.0, 1.5, 0.0],   // optional, defaults to zeros
-        "labels": ["a", "b", "c"],         // optional, defaults to bag stem
+        "labels": ["a", "b", "c"],         // optional, defaults to each bag's "label"
         "max_points_per_bag": 2000,         // optional
-        "layout": "rows"                    // optional: "rows" | "series"
+        "layout": "rows",                   // optional: "rows" | "series"
+        "diff": "linear_acceleration.x"     // optional, with two bags and "series"
       }
 
     Returns rows in long format with bag_label + relative_t_sec columns,
     ready for one Plotly trace per bag. ``layout: "series"`` returns
     ``series`` instead: per bag, in the order asked for, each numeric
     column's ``t`` (seconds from that bag's start, plus its offset) and
-    ``v``, with every point at the time it was recorded.
+    ``v``, with every point at the time it was recorded. ``diff`` adds
+    ``diff``: the second bag minus the first in that column, ``null`` where
+    either has no data.
     """
-    from resurrector.core.cross_bag import align_bags_by_offset, series_of_bags
+    from resurrector.core.cross_bag import (
+        align_bags_by_offset, difference_of_bags, series_of_bags, unique_labels,
+    )
 
     bag_ids = payload.get("bag_ids")
     topic = payload.get("topic")
@@ -2893,28 +2885,34 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     layout = payload.get("layout", "rows")
     if layout not in ("rows", "series"):
         raise HTTPException(400, "'layout' must be 'rows' or 'series'")
+    diff = payload.get("diff")
+    if diff and (len(bag_ids) != 2 or layout != "series"):
+        raise HTTPException(400, "'diff' compares two bags, with layout 'series'")
 
     index = _get_index()
     try:
-        paths: list[str] = []
-        resolved_labels: list[str] = []
-        for bid in bag_ids:
-            bag = index.get_bag(int(bid))
-            if bag is None:
-                raise HTTPException(404, f"Bag {bid} not found")
-            paths.append(bag["path"])
-            resolved_labels.append(Path(bag["path"]).stem)
-        if labels:
-            resolved_labels = list(labels)
+        indexed = index.bag_paths()
+    finally:
+        index.close()
+    for bid in bag_ids:
+        if int(bid) not in indexed:
+            raise _no_such_bag(bid)
+    paths = [indexed[int(bid)] for bid in bag_ids]
+    # The names the pages list the bags under, unless one was picked twice.
+    names = dict(zip(indexed, unique_labels(list(indexed.values()))))
+    picked = [names[int(bid)] for bid in bag_ids]
+    resolved_labels = list(labels) if labels else picked if len(set(picked)) == len(picked) else unique_labels(paths)
 
+    try:
         if layout == "series":
-            try:
-                bags = series_of_bags(paths, str(topic), offsets_sec, max_points_per_bag)
-            except UndecodableTopicError:
-                raise  # 422, see _undecodable_handler
-            except ValueError as e:
-                raise HTTPException(400, str(e))
+            bags = series_of_bags(paths, str(topic), offsets_sec, max_points_per_bag)
+            extra = {}
+            if diff:
+                t, v = difference_of_bags(
+                    *paths, str(topic), str(diff), tuple(offsets_sec or (0.0, 0.0)), max_points_per_bag)
+                extra["diff"] = {"column": diff, "t": t.tolist(), "v": json_floats(v)}
             return JSONResponse({
+                **extra,
                 "topic": topic,
                 "bag_ids": bag_ids,
                 "labels": resolved_labels,
@@ -2922,29 +2920,24 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
                     series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset in bags
                 ],
             })
-
-        try:
-            df = align_bags_by_offset(
-                paths,
-                topic=str(topic),
-                offsets_sec=offsets_sec,
-                labels=resolved_labels,
-                max_points_per_bag=max_points_per_bag,
-            )
-        except UndecodableTopicError:
-            raise  # 422, see _undecodable_handler
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-
-        return {
-            "topic": topic,
-            "bag_ids": bag_ids,
-            "labels": resolved_labels,
-            "columns": df.columns,
-            "data": df.to_dicts(),
-        }
-    finally:
-        index.close()
+        df = align_bags_by_offset(
+            paths,
+            topic=str(topic),
+            offsets_sec=offsets_sec,
+            labels=resolved_labels,
+            max_points_per_bag=max_points_per_bag,
+        )
+    except (UndecodableTopicError, UnreadableBagError):
+        raise  # their own handlers say which topic or bag, and why
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "topic": topic,
+        "bag_ids": bag_ids,
+        "labels": resolved_labels,
+        "columns": df.columns,
+        "data": df.to_dicts(),
+    }
 
 
 # Serve static frontend files
@@ -2987,7 +2980,7 @@ def _build_tf_tree(bag_path: str, time_ns: int | None = None):
 
 
 @app.get("/api/bags/{bag_id}/scene/tf-tree")
-async def get_scene_tf_tree(
+def get_scene_tf_tree(
     bag_id: int, time_ns: int | None = None,
 ) -> dict[str, Any]:
     """Resolve the TF tree at a given timestamp.
@@ -2999,24 +2992,18 @@ async def get_scene_tf_tree(
     scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
     empty tree (200 OK).
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.bag_frame import BagFrame
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.bag_frame import BagFrame
 
-        if time_ns is None:
-            bf = BagFrame(bag["path"])
-            time_ns = bf.metadata.end_time_ns
-        tree = _build_tf_tree(bag["path"], time_ns=time_ns)
-        return tree.to_dict(int(time_ns))
-    finally:
-        index.close()
+    if time_ns is None:
+        bf = BagFrame(bag["path"])
+        time_ns = bf.metadata.end_time_ns
+    tree = _build_tf_tree(bag["path"], time_ns=time_ns)
+    return tree.to_dict(int(time_ns))
 
 
 @app.get("/api/bags/{bag_id}/scene/pointcloud")
-async def get_scene_pointcloud(
+def get_scene_pointcloud(
     bag_id: int,
     topic: str = Query(..., description="PointCloud2 topic name, e.g. /lidar/points"),
     time_ns: int | None = None,
@@ -3030,99 +3017,87 @@ async def get_scene_pointcloud(
 
     Returns ``{frame_id, time_ns, n_points, points: [[x,y,z],...]}``.
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.bag_frame import BagFrame
-        from resurrector.core.scene import (
-            decode_pointcloud2_xyz, parse_pointcloud2_meta,
-        )
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.scene import (
+        decode_pointcloud2_xyz, parse_pointcloud2_meta,
+    )
 
-        bf = BagFrame(bag["path"])
-        if topic not in {ti.name for ti in bf.metadata.topics}:
-            raise HTTPException(404, f"Topic {topic!r} not found")
+    bf = BagFrame(bag["path"])
+    if topic not in {ti.name for ti in bf.metadata.topics}:
+        raise HTTPException(404, f"Topic {topic!r} not found")
 
-        chosen_msg = None
-        chosen_dt = None
-        for msg in bf._parser.read_messages(topics=[topic]):
-            if msg.raw_data is None:
-                continue
-            if time_ns is None:
-                chosen_msg = msg
-                break
-            dt = abs(msg.timestamp_ns - int(time_ns))
-            if chosen_dt is None or dt < chosen_dt:
-                chosen_msg = msg
-                chosen_dt = dt
-            if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
-                # Past target with a candidate already — stop scanning
-                break
-        if chosen_msg is None or chosen_msg.raw_data is None:
-            raise HTTPException(404, f"No PointCloud2 messages on {topic!r}")
-        meta = parse_pointcloud2_meta(chosen_msg.raw_data)
-        if meta is None:
-            raise HTTPException(500, "Failed to parse PointCloud2 metadata")
-        pts = decode_pointcloud2_xyz(
-            chosen_msg.raw_data, meta, max_points=max_points,
-        )
-        if pts is None:
-            return {
-                "frame_id": meta.frame_id,
-                "time_ns": chosen_msg.timestamp_ns,
-                "n_points": 0,
-                "points": [],
-                "warning": "No xyz float32 fields found — non-standard layout",
-            }
+    chosen_msg = None
+    chosen_dt = None
+    for msg in bf._parser.read_messages(topics=[topic]):
+        if msg.raw_data is None:
+            continue
+        if time_ns is None:
+            chosen_msg = msg
+            break
+        dt = abs(msg.timestamp_ns - int(time_ns))
+        if chosen_dt is None or dt < chosen_dt:
+            chosen_msg = msg
+            chosen_dt = dt
+        if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
+            # Past target with a candidate already — stop scanning
+            break
+    if chosen_msg is None or chosen_msg.raw_data is None:
+        raise HTTPException(404, f"No PointCloud2 messages on {topic!r}")
+    meta = parse_pointcloud2_meta(chosen_msg.raw_data)
+    if meta is None:
+        raise HTTPException(500, "Failed to parse PointCloud2 metadata")
+    pts = decode_pointcloud2_xyz(
+        chosen_msg.raw_data, meta, max_points=max_points,
+    )
+    if pts is None:
         return {
             "frame_id": meta.frame_id,
             "time_ns": chosen_msg.timestamp_ns,
-            "n_points": int(pts.shape[0]),
-            "points": pts.tolist(),
+            "n_points": 0,
+            "points": [],
+            "warning": "No xyz float32 fields found — non-standard layout",
         }
-    finally:
-        index.close()
+    return {
+        "frame_id": meta.frame_id,
+        "time_ns": chosen_msg.timestamp_ns,
+        "n_points": int(pts.shape[0]),
+        "points": pts.tolist(),
+    }
 
 
 @app.get("/api/bags/{bag_id}/scene/topics")
-async def list_scene_topics(bag_id: int) -> dict[str, Any]:
+def list_scene_topics(bag_id: int) -> dict[str, Any]:
     """Categorize bag topics by their relevance to the 3D scene viewer.
 
     Returns ``{tf, tf_static, pointclouds, images, markers}`` lists so
     the frontend can show only the topics the viewer can actually
     consume.
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        topics = bag.get("topics") or []
-        out: dict[str, list[str]] = {
-            "tf": [], "tf_static": [], "pointclouds": [],
-            "images": [], "markers": [],
-        }
-        for t in topics:
-            name = t["name"]
-            mtype = t.get("message_type", "")
-            if name == "/tf":
-                out["tf"].append(name)
-            elif name == "/tf_static":
-                out["tf_static"].append(name)
-            elif "PointCloud2" in mtype:
-                out["pointclouds"].append(name)
-            elif "Image" in mtype or "CompressedImage" in mtype:
-                out["images"].append(name)
-            elif "Marker" in mtype:
-                out["markers"].append(name)
-        return out
-    finally:
-        index.close()
+    bag = _indexed_bag(bag_id)
+    topics = bag.get("topics") or []
+    out: dict[str, list[str]] = {
+        "tf": [], "tf_static": [], "pointclouds": [],
+        "images": [], "markers": [],
+    }
+    for t in topics:
+        name = t["name"]
+        mtype = t.get("message_type", "")
+        if name == "/tf":
+            out["tf"].append(name)
+        elif name == "/tf_static":
+            out["tf_static"].append(name)
+        elif "PointCloud2" in mtype:
+            out["pointclouds"].append(name)
+        elif "Image" in mtype or "CompressedImage" in mtype:
+            out["images"].append(name)
+        elif "Marker" in mtype:
+            out["markers"].append(name)
+    return out
 
 
 @app.get("/api/bags/{bag_id}/scene/camera-frame-at")
-async def get_camera_frame_at(
+def get_camera_frame_at(
     bag_id: int,
     topic: str = Query(..., description="Image topic name"),
     time_ns: int | None = Query(default=None, description="Target timestamp ns"),
@@ -3151,7 +3126,7 @@ async def get_camera_frame_at(
     try:
         bag = index.get_bag(int(bag_id))
         if bag is None:
-            raise HTTPException(404, "Bag not found")
+            raise _no_such_bag(bag_id)
         topic_info = next(
             (t for t in bag.get("topics", []) if t["name"] == topic), None,
         )
@@ -3200,7 +3175,7 @@ async def get_camera_frame_at(
 
 
 @app.get("/api/bags/{bag_id}/scene/markers")
-async def get_scene_markers(
+def get_scene_markers(
     bag_id: int,
     topic: str = Query(..., description="Marker or MarkerArray topic name"),
     time_ns: int | None = None,
@@ -3213,57 +3188,51 @@ async def get_scene_markers(
 
     Returns ``{frame_id, time_ns, n_markers, markers: [...]}``.
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.bag_frame import BagFrame
-        from resurrector.core.scene import parse_marker, parse_marker_array
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.scene import parse_marker, parse_marker_array
 
-        bf = BagFrame(bag["path"])
-        topic_info = next(
-            (ti for ti in bf.metadata.topics if ti.name == topic), None,
-        )
-        if topic_info is None:
-            raise HTTPException(404, f"Topic {topic!r} not found")
-        is_array = "MarkerArray" in topic_info.message_type
+    bf = BagFrame(bag["path"])
+    topic_info = next(
+        (ti for ti in bf.metadata.topics if ti.name == topic), None,
+    )
+    if topic_info is None:
+        raise HTTPException(404, f"Topic {topic!r} not found")
+    is_array = "MarkerArray" in topic_info.message_type
 
-        chosen_msg = None
-        chosen_dt = None
-        for msg in bf._parser.read_messages(topics=[topic]):
-            if msg.raw_data is None:
-                continue
-            if time_ns is None:
-                chosen_msg = msg
-                break
-            dt = abs(msg.timestamp_ns - int(time_ns))
-            if chosen_dt is None or dt < chosen_dt:
-                chosen_msg = msg
-                chosen_dt = dt
-            if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
-                break
-        if chosen_msg is None or chosen_msg.raw_data is None:
-            raise HTTPException(404, f"No marker messages on {topic!r}")
+    chosen_msg = None
+    chosen_dt = None
+    for msg in bf._parser.read_messages(topics=[topic]):
+        if msg.raw_data is None:
+            continue
+        if time_ns is None:
+            chosen_msg = msg
+            break
+        dt = abs(msg.timestamp_ns - int(time_ns))
+        if chosen_dt is None or dt < chosen_dt:
+            chosen_msg = msg
+            chosen_dt = dt
+        if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
+            break
+    if chosen_msg is None or chosen_msg.raw_data is None:
+        raise HTTPException(404, f"No marker messages on {topic!r}")
 
-        if is_array:
-            markers = parse_marker_array(chosen_msg.raw_data)
-        else:
-            single = parse_marker(chosen_msg.raw_data)
-            markers = [single] if single is not None else []
+    if is_array:
+        markers = parse_marker_array(chosen_msg.raw_data)
+    else:
+        single = parse_marker(chosen_msg.raw_data)
+        markers = [single] if single is not None else []
 
-        return {
-            "topic": topic,
-            "time_ns": chosen_msg.timestamp_ns,
-            "n_markers": len(markers),
-            "markers": [m.to_dict() for m in markers],
-        }
-    finally:
-        index.close()
+    return {
+        "topic": topic,
+        "time_ns": chosen_msg.timestamp_ns,
+        "n_markers": len(markers),
+        "markers": [m.to_dict() for m in markers],
+    }
 
 
 @app.get("/api/scene/urdf")
-async def get_urdf_file(path: str) -> Any:
+def get_urdf_file(path: str) -> Any:
     """Serve a URDF file from a sandboxed location for the SceneViewer.
 
     Path validation: must resolve under one of the allowed roots
@@ -3299,7 +3268,7 @@ async def get_urdf_file(path: str) -> Any:
 
 
 @app.get("/api/bags/{bag_id}/scene/urdf-from-bag")
-async def get_urdf_from_bag(bag_id: int, topic: str = "/robot_description") -> Any:
+def get_urdf_from_bag(bag_id: int, topic: str = "/robot_description") -> Any:
     """Try to extract a URDF string from a bag's `/robot_description` topic.
 
     Many ROS 2 bags include the URDF as a string published to a latched
@@ -3310,42 +3279,36 @@ async def get_urdf_from_bag(bag_id: int, topic: str = "/robot_description") -> A
     Returns 404 if the topic isn't present or no message has the URDF
     payload (we look for ``<robot`` in the decoded string field).
     """
-    index = _get_index()
-    try:
-        bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        from resurrector.core.bag_frame import BagFrame
+    bag = _indexed_bag(bag_id)
+    from resurrector.core.bag_frame import BagFrame
 
-        bf = BagFrame(bag["path"])
-        if topic not in {ti.name for ti in bf.metadata.topics}:
-            raise HTTPException(
-                404,
-                f"Topic {topic!r} not found in bag (typical robot_description "
-                f"location is /robot_description)",
-            )
-        # Try to read the first message; std_msgs/String CDR is just a
-        # length-prefixed string after the 4-byte CDR header.
-        for msg in bf._parser.read_messages(topics=[topic]):
-            if msg.raw_data is None or len(msg.raw_data) < 8:
-                continue
-            import struct
-            try:
-                (n,) = struct.unpack_from("<I", msg.raw_data, 4)
-                payload = msg.raw_data[8:8 + n].decode("utf-8", errors="replace")
-            except (struct.error, UnicodeDecodeError):
-                continue
-            if "<robot" in payload:
-                return JSONResponse(
-                    content={"urdf": payload, "topic": topic},
-                    headers={"Cache-Control": "public, max-age=300"},
-                )
+    bf = BagFrame(bag["path"])
+    if topic not in {ti.name for ti in bf.metadata.topics}:
         raise HTTPException(
             404,
-            f"No URDF-like message found on {topic!r} (no <robot tag in payloads)",
+            f"Topic {topic!r} not found in bag (typical robot_description "
+            f"location is /robot_description)",
         )
-    finally:
-        index.close()
+    # Try to read the first message; std_msgs/String CDR is just a
+    # length-prefixed string after the 4-byte CDR header.
+    for msg in bf._parser.read_messages(topics=[topic]):
+        if msg.raw_data is None or len(msg.raw_data) < 8:
+            continue
+        import struct
+        try:
+            (n,) = struct.unpack_from("<I", msg.raw_data, 4)
+            payload = msg.raw_data[8:8 + n].decode("utf-8", errors="replace")
+        except (struct.error, UnicodeDecodeError):
+            continue
+        if "<robot" in payload:
+            return JSONResponse(
+                content={"urdf": payload, "topic": topic},
+                headers={"Cache-Control": "public, max-age=300"},
+            )
+    raise HTTPException(
+        404,
+        f"No URDF-like message found on {topic!r} (no <robot tag in payloads)",
+    )
 
 
 _static_dir = Path(__file__).parent / "static"
@@ -3363,7 +3326,9 @@ if _static_dir.exists():
             try:
                 return await super().get_response(path, scope)
             except _StarletteHTTPException as exc:
-                if exc.status_code == 404:
+                # A page for the browser's router. Not for a mistyped API path, or
+                # a script from before an upgrade: those need their error.
+                if exc.status_code == 404 and not scope["path"].startswith(("/api/", "/assets/")):
                     return await super().get_response("index.html", scope)
                 raise
 

@@ -30,7 +30,7 @@ from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from mcap.records import Channel
 
-from resurrector.core.exceptions import DecodeFailedError, UndecodableTopic, UnreadableBagError
+from resurrector.core.exceptions import BagNotFoundError, DecodeFailedError, UndecodableTopic, UnreadableBagError
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
@@ -246,7 +246,7 @@ class MCAPParser:
     def __init__(self, path: str | Path):
         self.path = user_path(path)
         if not self.path.exists():
-            raise FileNotFoundError(f"MCAP file not found: {self.path}")
+            raise BagNotFoundError(self.path, "MCAP file")
         self._bodies: dict[str, str] | None = None
 
     def _bag_bodies(self) -> dict[str, str]:

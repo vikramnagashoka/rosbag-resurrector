@@ -65,20 +65,37 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
         time.sleep(0.05)
 
 
-def index_bag(index: "BagIndex", scanned: ScannedFile, frame_offsets: bool = False) -> tuple[int, BagHealthReport]:
+def index_bag(
+    index: "BagIndex | Callable[[], BagIndex]", scanned: ScannedFile, frame_offsets: bool = False,
+) -> tuple[int, BagHealthReport]:
     """Read a scanned bag, health check included, and write it to ``index``.
 
     The bag is read to its end before anything is written, so one that turns
     out to be damaged raises and leaves the index as it was. Its image topics'
     frame offsets are cached too with ``frame_offsets``.
 
+    ``index`` may be a function that opens it: it's called once the bag is
+    read, and the index closed right after the write. Another process can't
+    use an index that's open, and reading a big bag takes minutes.
+
     Returns the bag's ID and its health report.
     """
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
 
     bf = BagFrame(scanned.path)
     report = bf.health_report()
+    if isinstance(index, BagIndex):
+        return _write_bag(index, scanned, bf, report, frame_offsets), report
+    opened = index()
+    try:
+        return _write_bag(opened, scanned, bf, report, frame_offsets), report
+    finally:
+        opened.close()
+
+
+def _write_bag(index: "BagIndex", scanned: ScannedFile, bf, report: BagHealthReport, frame_offsets: bool) -> int:
+    from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
+
     bag_id = index.upsert_bag(scanned, bf.metadata)
     index.update_health_score(bag_id, report.score)
     for topic, health in report.topic_scores.items():
@@ -86,7 +103,7 @@ def index_bag(index: "BagIndex", scanned: ScannedFile, frame_offsets: bool = Fal
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
-    return bag_id, report
+    return bag_id
 
 
 class BagIndex:
@@ -225,12 +242,14 @@ class BagIndex:
 
         # Apply any schema migrations (e.g. sha256 -> fingerprint rename
         # for users upgrading from v0.3.x).
-        apply_pending(self.conn)
-        # Write the schema into the file now. DuckDB 1.5 can't replay a WAL
-        # that creates the tables and then writes rows, so a first `scan` or
-        # `watch` killed before close() (Ctrl+C on watch, a closed terminal)
-        # left an index no command could open.
-        self.conn.execute("CHECKPOINT")
+        if apply_pending(self.conn):
+            # Write the new schema into the file now. DuckDB 1.5 can't replay a
+            # WAL that creates the tables and then writes rows, so a first `scan`
+            # or `watch` killed before close() (Ctrl+C on watch, a closed
+            # terminal) left an index no command could open. Not on every open:
+            # it fails while another connection of this process is writing, so
+            # the Library failed to load during a scan.
+            self.conn.execute("CHECKPOINT")
 
     def upsert_bag(self, scanned: ScannedFile, metadata: BagMetadata) -> int:
         """Insert or update a bag in the index. Returns the bag ID."""
@@ -533,6 +552,11 @@ class BagIndex:
         """Return total number of indexed bags."""
         with self._lock:
             return self.conn.execute("SELECT COUNT(*) FROM bags").fetchone()[0]
+
+    def bag_paths(self) -> dict[int, str]:
+        """Every indexed bag's path, by ID."""
+        with self._lock:
+            return dict(self.conn.execute("SELECT id, path FROM bags ORDER BY id").fetchall())
 
     def missing_bags(self) -> list[dict[str, Any]]:
         """Indexed bags whose file is gone (:func:`is_missing`), with what
