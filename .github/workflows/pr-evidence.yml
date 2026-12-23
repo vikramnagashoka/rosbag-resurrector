@@ -1,0 +1,47 @@
+name: PR evidence
+
+# The repo's PR rule (scripts/pr_evidence.py has the details):
+# - every PR body has an Evidence and a Devil's advocate section, filled in;
+# - a PR that changes the dashboard's source adds or changes a walkthrough
+#   spec in resurrector/dashboard/app/e2e/walkthrough/, or says why not.
+# pr-walkthrough.yml records those walkthroughs and posts the videos.
+#
+# Its own workflow so that editing the PR body re-runs only this check, not
+# the test matrix, and never re-records (or skips) the video job.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+concurrency:
+  group: pr-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    name: Evidence check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the PR's body and changed files
+        # At run time, not from the event: a re-run then checks the body as it
+        # is now, and a long body never meets the environment's size limit.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate \
+            --jq '.[] | select(.status != "removed") | .filename' > "$RUNNER_TEMP/files.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/files.txt") changed files"
+
+      - name: Check the PR against the rule
+        run: python3 scripts/pr_evidence.py check --body-file "$RUNNER_TEMP/body.md" --files-from "$RUNNER_TEMP/files.txt"

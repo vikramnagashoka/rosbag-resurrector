@@ -109,6 +109,7 @@ trimmed.mcap
 # Playwright e2e artifacts — traces, screenshots on failure, run reports
 resurrector/dashboard/app/test-results/
 resurrector/dashboard/app/playwright-report/
+resurrector/dashboard/app/walkthrough-videos/
 resurrector/dashboard/app/blob-report/
 resurrector/dashboard/app/.playwright-cache/
 
