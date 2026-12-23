@@ -454,10 +454,133 @@ def fake_lerobot(monkeypatch):
         @staticmethod
         def create(**kwargs):
             calls.create.append(kwargs)
+            Path(kwargs["root"]).mkdir(parents=True)  # as LeRobot does
             return _Dataset()
 
     monkeypatch.setattr(lerobot_export, "import_lerobot_dataset", lambda: _LeRobotDataset)
     return calls
+
+
+def _values_bag(path: Path, topics: dict[str, list[float]], fields: str = "x") -> Path:
+    """One float64 message of ``fields`` per time (seconds) for each topic."""
+    import struct
+
+    from mcap.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start("ros2", "test")
+        schema = w.register_schema("my_msgs/msg/V", "ros2msg", "\n".join(f"float64 {n}" for n in fields).encode())
+        channels = {t: w.register_channel(t, "cdr", schema) for t in topics}
+        for at, topic in sorted((at, t) for t, times in topics.items() for at in times):
+            ns = 1_700_000_000_000_000_000 + round(at * 1e9)
+            w.add_message(channels[topic], ns, b"\0\1\0\0" + struct.pack(f"<{len(fields)}d", *[at] * len(fields)), ns)
+        w.finish()
+    return path
+
+
+class TestEpisodeRange:
+    """A frame needs a value of every topic, so topics limit the episode."""
+
+    rate = [i / 30 for i in range(151)]  # 5 s
+
+    def _frames(self, tmp_dir, fake_lerobot, topics):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = _values_bag(tmp_dir / "b.mcap", topics)
+        export_lerobot([BagFrame(bag)], None, tmp_dir / "lr", fps=30)
+        return len(fake_lerobot.frames)
+
+    def test_a_latched_topic_does_not_end_it(self, tmp_dir, fake_lerobot, caplog):
+        """Would catch: a 5 s bag with one /map or /robot_description
+        message at its start exporting as a single frame."""
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/map": [0.0]}) == 151
+        assert "The episode covers" not in caplog.text
+
+    def test_a_topic_that_cuts_it_short_is_named(self, tmp_dir, fake_lerobot, caplog):
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/late": self.rate[90:]}) == 61
+        assert "The episode covers 2.0 s of the 5.0 s" in caplog.text and "/late starts at 3.0 s" in caplog.text
+
+    def test_topics_that_never_overlap(self, tmp_dir, fake_lerobot):
+        """Would catch: "No overlapping data", without saying which topics."""
+        with pytest.raises(ValueError, match=r"/late starts at 3.0 s, after /early stops at 1.0 s.*-t"):
+            self._frames(tmp_dir, fake_lerobot, {"/early": self.rate[:31], "/late": self.rate[90:]})
+        assert not fake_lerobot.create
+
+
+class TestSeveralBags:
+    times = [i / 30 for i in range(31)]
+
+    def test_bags_that_differ_are_refused_before_encoding(self, tmp_dir, fake_lerobot):
+        """Would catch: minutes of video encoding for the first bags, then
+        LeRobot's KeyError on the odd one out, with nothing to show."""
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        c = _values_bag(tmp_dir / "c.mcap", {"/arm": self.times, "/imu": self.times}, "xyz")
+        with pytest.raises(EpisodeMismatchError) as e:
+            export_lerobot([BagFrame(p) for p in (a, b, c)], None, tmp_dir / "lr")
+        text = str(e.value)
+        assert "c.mcap" in text and "also has z on /arm" in text and "b.mcap" not in text
+        assert not fake_lerobot.create and not (tmp_dir / "lr").exists()
+
+    def test_the_topics_they_share_are_suggested(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times})
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times[:0]})
+        with pytest.raises(EpisodeMismatchError, match=r"has no data on /imu(.|\n)*-t /arm"):
+            export_lerobot([BagFrame(a), BagFrame(b)], None, tmp_dir / "lr")
+
+    def test_image_sizes(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bags = [generate_bag(tmp_dir / f"{w}.mcap", BagConfig(duration_sec=0.5, image_width=w)) for w in (64, 80)]
+        with pytest.raises(EpisodeMismatchError, match="80x48 instead of 64x48"):
+            export_lerobot([BagFrame(b) for b in bags], ["/camera/rgb"], tmp_dir / "lr")
+        assert not fake_lerobot.create
+
+    def test_progress_and_a_quiet_encoder(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: a multi-bag export that says nothing for an hour but
+        20 SVT-AV1 lines per camera and bag."""
+        import os
+
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        monkeypatch.delenv("SVT_LOG", raising=False)
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bags = [_values_bag(tmp_dir / f"{n}.mcap", {"/arm": self.times}) for n in "ab"]
+        mgr = DatasetManager(tmp_dir / "idx.db")
+        seen = []
+        try:
+            mgr.create("ds")
+            mgr.create_version("ds", "1", [BagRef(path=str(b)) for b in bags], export_format="lerobot")
+            mgr.export_version("ds", "1", tmp_dir / "out",
+                               on_bag=lambda *a: seen.append((*a, os.environ.get("SVT_LOG"), len(fake_lerobot.frames))))
+        finally:
+            mgr.close()
+        assert seen == [(1, 2, "a.mcap", "1", 0), (2, 2, "b.mcap", "1", 31)]
+        assert "SVT_LOG" not in os.environ
+
+
+def test_stats_have_a_stable_order(tmp_dir):
+    """LeRobot writes meta/stats.json from a set. Would catch: another
+    manifest hash for the same dataset on every export."""
+    import json
+
+    from resurrector.core.lerobot_export import _sort_stats
+
+    (tmp_dir / "meta").mkdir()
+    texts = []
+    for order in (["b", "a"], ["a", "b"]):
+        (tmp_dir / "meta" / "stats.json").write_text(json.dumps({k: {"min": 0, "max": 1} for k in order}))
+        _sort_stats(tmp_dir)
+        texts.append((tmp_dir / "meta" / "stats.json").read_text())
+    assert texts[0] == texts[1] and json.loads(texts[0])["a"] == {"min": 0, "max": 1}
 
 
 class TestGuardsRunBeforeLeRobot:

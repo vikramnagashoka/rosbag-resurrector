@@ -679,3 +679,302 @@ class TestDashboardDatasetRoutes:
         # Would catch: a missing bag answered 409 Conflict.
         assert r.status_code == 400, r.text
         assert "Bag not found" in r.json()["detail"]
+
+
+class TestNames:
+    """A name is a folder of the export and a part of a dashboard address."""
+
+    @pytest.mark.parametrize("bad", ["a/b", "../evil", "..", ".", ".hidden", "a\\b", "", " x", "x ", "a" * 101, "a:b", "a\nb"])
+    def test_refused_when_it_is_made(self, mgr, healthy_bag, bad):
+        """Would catch: 'a/b' stored for good, since no route could open,
+        export or delete it; '../evil' exporting outside the output folder."""
+        from resurrector.core.exceptions import InvalidNameError
+
+        with pytest.raises(InvalidNameError, match="letters, digits"):
+            mgr.create(bad)
+        mgr.create("ok")
+        with pytest.raises(InvalidNameError, match="version name"):
+            mgr.create_version("ok", bad, [BagRef(path=str(healthy_bag))])
+        assert [d["name"] for d in mgr.list_datasets()] == ["ok"]
+
+    @pytest.mark.parametrize("good", ["pick-place", "Pick (v2)", "дані_1.0", "a+b@c, d'e"])
+    def test_ordinary_names_are_fine(self, mgr, healthy_bag, tmp_dir, good):
+        mgr.create(good)
+        mgr.create_version(good, "1.0", [BagRef(path=str(healthy_bag), topics=["/imu/data"])])
+        assert (mgr.export_version(good, "1.0", tmp_dir / "out") / "imu_data.parquet").exists()
+
+    def test_one_from_an_older_release_can_be_deleted(self, mgr, healthy_bag, tmp_dir):
+        from resurrector.core.exceptions import InvalidNameError
+
+        mgr.create("old")
+        mgr.create_version("old", "1.0", [BagRef(path=str(healthy_bag))])
+        mgr.conn.execute("UPDATE datasets SET name = '../old'")
+        with pytest.raises(InvalidNameError):
+            mgr.export_version("../old", "1.0", tmp_dir / "out")
+        assert not (tmp_dir / "old").exists()
+        assert mgr.delete_dataset("../old")
+        assert mgr.list_datasets() == []
+
+
+class TestTimeRanges:
+    @pytest.mark.parametrize("ref, rows", [
+        (dict(start_time=1.0), 200), (dict(end_time=0.5), 100), (dict(start_time=0, end_time=0.5), 100),
+        (dict(start_time="500ms", end_time="1s"), 100), (dict(), 400),
+    ])
+    def test_either_end_alone_counts(self, mgr, healthy_bag, tmp_dir, ref, rows):
+        """Would catch: a BagRef with only a start, only an end, or a start
+        of 0 exporting the whole bag."""
+        import polars as pl
+
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag), topics=["/imu/data"], **ref)])
+        out = mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert abs(pl.read_parquet(out / "imu_data.parquet").height - rows) <= 1
+
+
+class TestChangedBag:
+    def test_export_refuses_a_bag_that_is_not_the_one_recorded(self, mgr, healthy_bag, tmp_dir):
+        """Would catch: version 1.0 exporting other data than it did last
+        month, with a README that calls it reproducible."""
+        from resurrector.core.exceptions import BagChangedError
+
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))])
+        generate_bag(healthy_bag, BagConfig(duration_sec=1.0))
+        with pytest.raises(BagChangedError, match="healthy.mcap"):
+            mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert not (tmp_dir / "out").exists()
+        _forget_fingerprints(mgr)  # a version from before 0.10.0 has none
+        mgr.export_version("ds", "1.0", tmp_dir / "out")
+
+
+class TestDescription:
+    def test_the_datasets_own_reaches_the_readme_and_the_card(self, mgr, healthy_bag, tmp_dir):
+        """Would catch: `dataset create --desc "..."` going nowhere."""
+        from resurrector.core.publish import build_dataset_card
+
+        mgr.create("ds", description="Pick cubes in April.")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag), topics=["/imu/data"])])
+        mgr.create_version("ds", "2.0", [BagRef(path=str(healthy_bag), topics=["/imu/data"])],
+                           metadata=DatasetMetadata(description="Without the bad run."))
+        out = mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert "Pick cubes in April." in (out / "README.md").read_text(encoding="utf-8")
+        assert "Pick cubes in April." in build_dataset_card(out, "me/ds")
+        readme = (mgr.export_version("ds", "2.0", tmp_dir / "out") / "README.md").read_text(encoding="utf-8")
+        assert "Without the bad run." in readme and "April" not in readme
+
+
+class TestTaskAndAction:
+    def test_stored_and_used(self, mgr, healthy_bag, tmp_dir, monkeypatch):
+        """Would catch: frames labelled with the description instead of the
+        task, robot_type dropped, and no way to say what the action is."""
+        from resurrector.core import lerobot_export
+
+        seen = {}
+
+        def record(episodes, root, **kw):
+            seen.update(kw)
+            (root / "x.parquet").write_text("x")
+
+        monkeypatch.setattr(lerobot_export, "write_lerobot", record)
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag))], topics=["/imu/data"],
+                           action_topics=["/joint_states"], export_format="lerobot", downsample_hz=10,
+                           metadata=DatasetMetadata(description="April", task="pick up the cube", robot_type="ur5"))
+        mgr.export_version("ds", "1", tmp_dir / "out")
+        assert seen["task"] == "pick up the cube" and seen["robot_type"] == "ur5" and seen["fps"] == 10
+        assert seen["action_topics"] == ["/joint_states"]
+
+    def test_action_topics_of_a_table_are_said_to_do_nothing(self, mgr, healthy_bag, caplog):
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag))], action_topics=["/joint_states"])
+        assert "/joint_states does nothing here" in caplog.text
+
+    def test_a_version_from_before_action_topics_exports(self, mgr, healthy_bag, tmp_dir):
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag), topics=["/imu/data"])])
+        _edit_config(mgr, lambda c: c.pop("action_topics", None))
+        assert (mgr.export_version("ds", "1", tmp_dir / "out") / "imu_data.parquet").exists()
+
+
+class TestDelete:
+    def _run(self, db, *args, **kw):
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        return CliRunner().invoke(app, ["dataset", *args, "--db", str(db)], env={"COLUMNS": "300"}, **kw)
+
+    @pytest.fixture
+    def db(self, tmp_dir, healthy_bag):
+        db = tmp_dir / "cli.db"
+        assert self._run(db, "create", "ds").exit_code == 0
+        for v in ("1.0", "2.0"):
+            r = self._run(db, "add-version", "ds", v, "-b", str(healthy_bag), "-t", "/imu/data")
+            assert r.exit_code == 0, r.output
+        return db
+
+    def _versions(self, db):
+        m = DatasetManager(db)
+        try:
+            return {d["name"]: [v["version"] for v in d["versions"]] for d in m.list_datasets()}
+        finally:
+            m.close()
+
+    def test_a_version(self, db):
+        """Would catch: a bad version that stays in the index for good."""
+        r = self._run(db, "delete", "ds", "1.0", "--yes")
+        assert r.exit_code == 0 and "Deleted version '1.0' of dataset 'ds'" in r.output, r.output
+        assert self._versions(db) == {"ds": ["2.0"]}
+
+    def test_the_whole_dataset(self, db):
+        assert self._run(db, "delete", "ds", "-y").exit_code == 0
+        assert self._versions(db) == {}
+
+    def test_without_a_terminal_it_needs_yes(self, db):
+        r = self._run(db, "delete", "ds")
+        assert r.exit_code == 1 and "its 2 versions" in r.output and "--yes" in r.output, r.output
+        assert sorted(self._versions(db)["ds"]) == ["1.0", "2.0"]
+
+    @pytest.mark.parametrize("args", [("nope",), ("ds", "9")])
+    def test_unknown(self, db, args):
+        r = self._run(db, "delete", *args, "--yes")
+        assert r.exit_code == 1 and "doesn't exist" in r.output and "dataset list" in r.output
+
+    def test_add_version_refuses_an_unknown_topic(self, db, healthy_bag):
+        """Would catch: `add-version -t /nope` stored, and every export of
+        that version failing."""
+        r = self._run(db, "add-version", "ds", "3.0", "-b", str(healthy_bag), "-t", "/nope")
+        assert r.exit_code == 1 and "healthy.mcap has no /nope" in r.output, r.output
+        assert "3.0" not in self._versions(db)["ds"]
+
+
+def test_index_is_free_during_an_export(mgr, tmp_dir):
+    """Would catch: "the index is in use" from every other command for the
+    hours a LeRobot export can take. Another process opens the index for
+    writing while a bag is being written."""
+    import subprocess
+    import sys
+
+    bags = [generate_bag(tmp_dir / f"{n}.mcap", BagConfig(duration_sec=0.5)) for n in "ab"]
+    mgr.create("ds")
+    mgr.create_version("ds", "1.0", [BagRef(path=str(b)) for b in bags], topics=["/imu/data"])
+    seen = []
+
+    def other_process(i, n, name):
+        code = ("import sys, duckdb; c = duckdb.connect(sys.argv[1]); "
+                "c.execute(\"UPDATE datasets SET description = 'from elsewhere'\"); c.close()")
+        done = subprocess.run([sys.executable, "-c", code, str(mgr.db_path)], capture_output=True, text=True)
+        seen.append((i, n, name, done.returncode, done.stderr[-300:]))
+
+    out = mgr.export_version("ds", "1.0", tmp_dir / "out", on_bag=other_process)
+    assert seen == [(1, 2, "a.mcap", 0, ""), (2, 2, "b.mcap", 0, "")]
+    ds = mgr.get_dataset("ds")
+    assert ds["description"] == "from elsewhere"
+    # And the manifest still ends up in the index.
+    stored = mgr.conn.execute("SELECT manifest_json FROM dataset_versions").fetchone()[0]
+    assert json.loads(stored) == json.loads((out / "manifest.json").read_text())
+
+
+def test_export_is_whole_when_the_index_is_busy_at_the_end(mgr, healthy_bag, tmp_dir, monkeypatch, caplog):
+    import subprocess
+    import sys
+
+    from resurrector.core import dataset
+
+    monkeypatch.setattr(dataset, "_MANIFEST_WAIT_SEC", 0.2)
+    mgr.create("ds")
+    mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
+    code = "import sys, duckdb; c = duckdb.connect(sys.argv[1]); print('open', flush=True); sys.stdin.read()"
+    others = []
+
+    def hold(i, n, name):
+        p = subprocess.Popen([sys.executable, "-c", code, str(mgr.db_path)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdout.readline().strip() == "open"
+        others.append(p)
+
+    try:
+        out = mgr.export_version("ds", "1.0", tmp_dir / "out", on_bag=hold)
+    finally:
+        for p in others:
+            p.communicate("")
+    assert (out / "manifest.json").exists() and (out / "imu_data.parquet").exists()
+    assert "The export is complete" in caplog.text
+
+
+class TestDatasetExportRoute:
+    @pytest.fixture
+    def client(self, tmp_dir, healthy_bag, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        root = tmp_dir / "root"
+        root.mkdir()
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_dir / "index.db"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(root.resolve()))
+        monkeypatch.setenv("HOME", str(root.resolve()))
+        monkeypatch.setenv("USERPROFILE", str(root.resolve()))
+        shutil.copy(healthy_bag, root / "b.mcap")
+        from resurrector.dashboard.api import app
+        c = TestClient(app)
+        assert c.post("/api/datasets", json={"name": "ds"}).status_code == 200
+        r = c.post("/api/datasets/ds/versions", json={
+            "version": "1.0", "bag_refs": [{"path": str(root / "b.mcap")}], "topics": ["/imu/data", "/tf"]})
+        assert r.status_code == 200, r.text
+        c.root = root.resolve()
+        return c
+
+    def test_tilde_is_the_home_folder(self, client):
+        """Would catch: a folder literally named '~' in the server's start
+        folder. And a relative path in the answer, which nobody can find."""
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": "~/ds_out"})
+        assert r.status_code == 200, r.text
+        assert r.json()["output"] == str(client.root / "ds_out" / "ds" / "1.0")
+        assert (client.root / "ds_out" / "ds" / "1.0" / "imu_data.parquet").exists()
+        assert not Path("~").exists()
+        # The topic that has no messages is in the answer.
+        assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
+
+    def test_an_allowed_root_itself(self, client):
+        """Would catch: 403 "outside the allowed roots" for a folder in the
+        list it then prints."""
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root)})
+        assert r.status_code == 200, r.text
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root.parent)})
+        assert r.status_code == 403, r.text
+
+    @pytest.mark.parametrize("empty", ["", "  "])
+    def test_empty_output_folder(self, client, empty):
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": empty})
+        assert r.status_code == 400 and r.json()["detail"].startswith("Enter an output folder"), r.text
+
+    def test_another_versions_files_are_a_409_until_overwrite(self, client):
+        out = client.root / "o"
+        assert client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(out)}).status_code == 200
+        client.delete("/api/datasets/ds/versions/1.0")
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": "1.0", "bag_refs": [{"path": str(client.root / "b.mcap")}], "topics": ["/joint_states"]})
+        assert r.status_code == 200, r.text
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(out)})
+        assert r.status_code == 409 and "imu_data.parquet" in r.json()["detail"], r.text
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(out), "overwrite": True})
+        assert r.status_code == 200, r.text
+        assert [p.name for p in (out / "ds" / "1.0").glob("*.parquet")] == ["joint_states.parquet"]
+
+    def test_names_with_a_slash(self, client):
+        """Refused now; ones from an older release can be deleted (405 before)."""
+        r = client.post("/api/datasets", json={"name": "a/b"})
+        assert r.status_code == 400 and "letters, digits" in r.json()["detail"], r.text
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": "2/0", "bag_refs": [{"path": str(client.root / "b.mcap")}]})
+        assert r.status_code == 400, r.text
+        import os
+        m = DatasetManager(os.environ["RESURRECTOR_DB_PATH"])
+        m.conn.execute("UPDATE datasets SET name = 'a/b'")
+        m.conn.execute("UPDATE dataset_versions SET version = '2/0'")
+        m.close()
+        assert client.delete("/api/datasets/a%2Fb/versions/2%2F0").status_code == 200
+        assert client.get("/api/datasets").json()["datasets"][0]["versions"] == []
+        assert client.delete("/api/datasets/a%2Fb").status_code == 200
+        assert client.get("/api/datasets").json()["datasets"] == []
