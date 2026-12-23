@@ -312,10 +312,36 @@ class BagIndex:
         has_topic: str | None = None,
         min_health: int | None = None,
         tag_filter: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """List bags with optional filtering."""
+        """Bags that pass every filter given, newest first.
+
+        At most ``limit`` of them (None: all); :meth:`count_bags` with the
+        same filters says how many there are.
+        """
+        where, params = self._list_filters(after, before, has_topic, min_health, tag_filter)
+        return self._select_bags(where, params, limit, offset)
+
+    def count_bags(
+        self,
+        after: str | None = None,
+        before: str | None = None,
+        has_topic: str | None = None,
+        min_health: int | None = None,
+        tag_filter: str | None = None,
+    ) -> int:
+        """How many bags pass every filter given (:meth:`list_bags` without its limit)."""
+        where, params = self._list_filters(after, before, has_topic, min_health, tag_filter)
+        with self._lock:
+            return self.conn.execute(f"SELECT COUNT(*) FROM bags b WHERE {where}", params).fetchone()[0]
+
+    @staticmethod
+    def _list_filters(
+        after: str | None, before: str | None, has_topic: str | None,
+        min_health: int | None, tag_filter: str | None,
+    ) -> tuple[str, list[Any]]:
+        """The filters as a SQL condition on ``bags b`` and its parameters."""
         conditions = []
         params: list[Any] = []
 
@@ -323,7 +349,7 @@ class BagIndex:
             conditions.append("b.start_time_ns >= ?")
             params.append(_parse_date_to_ns(after))
         if before:
-            conditions.append("b.start_time_ns <= ?")
+            conditions.append("b.start_time_ns < ?")
             params.append(_parse_date_to_ns(before))
         if has_topic:
             conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
@@ -344,16 +370,20 @@ class BagIndex:
         # from the parameterized branches above; no user input is ever
         # interpolated into the SQL string itself. All values flow
         # through the `params` list. Treat `where` as trusted-by-construction.
-        where = " AND ".join(conditions) if conditions else "1=1"
-        params.extend([limit, offset])
+        return " AND ".join(conditions) if conditions else "1=1", params
 
+    def _select_bags(
+        self, where: str, params: list[Any], limit: int | None, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Bags matching ``where`` (built here, never user text), newest
+        first, each with its topics and tags."""
         with self._lock:
             rows = self.conn.execute(f"""
                 SELECT * FROM bags b
                 WHERE {where}
-                ORDER BY b.start_time_ns DESC
+                ORDER BY b.start_time_ns DESC, b.id
                 LIMIT ? OFFSET ?
-            """, params).fetchall()
+            """, [*params, _NO_LIMIT if limit is None else limit, offset]).fetchall()
 
             cols = [desc[0] for desc in self.conn.description]
             results = []
@@ -364,8 +394,9 @@ class BagIndex:
                 results.append(bag)
             return results
 
-    def search(self, query: str) -> list[dict[str, Any]]:
-        """Search bags using a simple query language.
+    def search(self, query: str, limit: int | None = 100) -> list[dict[str, Any]]:
+        """Search bags using a simple query language. Newest first, at most
+        ``limit`` of them (None: all).
 
         Supported syntax:
             - topic:/camera/rgb — has this topic
@@ -404,33 +435,35 @@ class BagIndex:
                 conditions.append("b.start_time_ns >= ?")
                 params.append(_parse_date_to_ns(token[6:]))
             elif token.startswith("before:"):
-                conditions.append("b.start_time_ns <= ?")
+                conditions.append("b.start_time_ns < ?")
                 params.append(_parse_date_to_ns(token[7:]))
             else:
                 conditions.append("b.path LIKE ?")
                 params.append(f"%{token}%")
 
-        # SAFETY: see list_bags — `conditions` is constructed from string
+        # SAFETY: see _list_filters — `conditions` is constructed from string
         # literals and a whitelisted operator; user input flows through `params`.
-        where = " AND ".join(conditions) if conditions else "1=1"
-        with self._lock:
-            rows = self.conn.execute(f"""
-                SELECT * FROM bags b WHERE {where} ORDER BY b.start_time_ns DESC LIMIT 100
-            """, params).fetchall()
-
-            cols = [desc[0] for desc in self.conn.description]
-            results = []
-            for row in rows:
-                bag = dict(zip(cols, row))
-                bag["topics"] = self._get_topics_locked(bag["id"])
-                bag["tags"] = self._get_tags_locked(bag["id"])
-                results.append(bag)
-            return results
+        return self._select_bags(" AND ".join(conditions) if conditions else "1=1", params, limit)
 
     def count(self) -> int:
         """Return total number of indexed bags."""
         with self._lock:
             return self.conn.execute("SELECT COUNT(*) FROM bags").fetchone()[0]
+
+    def missing_bags(self) -> list[dict[str, Any]]:
+        """Indexed bags whose file is gone (:func:`is_missing`), with what
+        :meth:`remove_bag` would delete along with each: ``id``, ``path`` and
+        the number of ``tags``, ``notes`` and ``embeddings``. Changes nothing."""
+        with self._lock:
+            rows = self.conn.execute("""
+                SELECT b.id, b.path,
+                       (SELECT COUNT(*) FROM tags t WHERE t.bag_id = b.id) AS tags,
+                       (SELECT COUNT(*) FROM annotations a WHERE a.bag_id = b.id) AS notes,
+                       (SELECT COUNT(*) FROM frame_embeddings f WHERE f.bag_id = b.id) AS embeddings
+                FROM bags b ORDER BY b.path
+            """).fetchall()
+            cols = [desc[0] for desc in self.conn.description]
+        return [dict(zip(cols, row)) for row in rows if is_missing(row[1])]
 
     def validate_paths(self) -> list[dict[str, Any]]:
         """Check all indexed bags for stale paths (file moved/deleted).
@@ -442,7 +475,7 @@ class BagIndex:
         with self._lock:
             rows = self.conn.execute("SELECT id, path FROM bags").fetchall()
             for bag_id, path_str in rows:
-                if not Path(path_str).exists():
+                if is_missing(path_str):
                     stale.append({"id": bag_id, "path": path_str})
                     self.conn.execute(
                         "UPDATE bags SET health_score = -1 WHERE id = ?", [bag_id]
@@ -457,8 +490,10 @@ class BagIndex:
         return len(stale)
 
     def remove_bag(self, bag_id: int):
-        """Remove a bag and its associated topics/tags/embeddings from the index."""
+        """Remove a bag and everything stored about it: topics, tags, notes, frame data."""
         with self._lock:
+            self.conn.execute("DELETE FROM annotations WHERE bag_id = ?", [bag_id])
+            self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM topics WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM tags WHERE bag_id = ?", [bag_id])
@@ -710,6 +745,21 @@ class BagIndex:
         """Close the database connection."""
         with self._lock:
             self.conn.close()
+
+
+_NO_LIMIT = 2**62  # a LIMIT that cuts nothing
+
+
+def is_missing(path: str | Path) -> bool:
+    """Whether the file at ``path`` is gone. One this user may not look at
+    isn't: it may well be there."""
+    try:
+        Path(path).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _parse_date_to_ns(date_str: str) -> int:
