@@ -253,7 +253,7 @@ def _missing_extra(e: MissingExtraError, alternative: str = "") -> ToolError:
                 f"then restart the agent" if mcp
                 else f"then run the tool with that copy's resurrector command ({where})")
         data["install_command"] = e.install_command
-        hint = (f"The desktop app can't load optional extras. Install Resurrector as a Python package "
+        hint = (f"{invocation.frozen_name()} can't load optional extras. Install Resurrector as a Python package "
                 f"with the extra (`{e.install_command}`), {then}.")
     else:
         data["install_command"] = e.install_command

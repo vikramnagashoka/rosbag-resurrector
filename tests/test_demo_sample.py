@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 from resurrector.cli.main import app
 from resurrector.core.bag_frame import BagFrame
 from resurrector.demo import sample_bag
-from resurrector.demo.sample_bag import BagConfig, generate_bag, stale_sample_reason
+from resurrector.demo.sample_bag import BagConfig, demo_config, generate_bag, stale_sample_reason
 
 
 def _placeholder_jpeg(*_args) -> bytes:
@@ -41,6 +41,22 @@ def placeholder_bag(tmp_path, monkeypatch):
 def _first_compressed_shape(path) -> tuple[int, ...]:
     _, frame = next(iter(BagFrame(path)["/camera/compressed"].iter_images()))
     return frame.shape
+
+
+class TestDemoBag:
+    def test_every_topic_has_messages_and_the_frames_connect(self, tmp_path):
+        """Would catch: a new user's first bag showing /tf as EMPTY, with no
+        frames in the 3D scene."""
+        from resurrector.dashboard.api import _build_tf_tree
+
+        bag = generate_bag(tmp_path / "demo.mcap", demo_config(2.0))
+        bf = BagFrame(bag)
+        assert {t.name: t.message_count for t in bf.topics}["/tf"] == 40
+        assert min(t.message_count for t in bf.topics) > 0
+        assert bf.health_report().issues == []
+        edges = {(e["parent_frame"], e["child_frame"]) for e in _build_tf_tree(str(bag)).to_dict(bf.metadata.end_time_ns)["edges"]}
+        assert edges >= {("world", "base_link"), ("base_link", "imu_link"), ("base_link", "laser_link"),
+                         ("base_link", "camera_rgb_optical_frame")}
 
 
 class TestGenerateBagOutput:

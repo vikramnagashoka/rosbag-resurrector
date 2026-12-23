@@ -59,7 +59,8 @@ def parse(line: str) -> None:
         if arg in ("|", ">", "&&", "||", ";", "2>", ">>"):
             args = args[:i]
             break
-    command, ctx = CLI, click.Context(CLI, info_name="resurrector")
+    command, root = CLI, click.Context(CLI, info_name="resurrector")
+    ctx = root
     while isinstance(command, click.Group) and args and not args[0].startswith("-"):
         _, child, args = command.resolve_command(ctx, args)
         command, ctx = child, click.Context(child, info_name=child.name, parent=ctx)
@@ -69,6 +70,8 @@ def parse(line: str) -> None:
                 assert parsed.params["name"] in tools.REGISTRY, f"no agent tool {parsed.params['name']}"
     except click.exceptions.Exit:  # --help and --version
         pass
+    finally:
+        root.close()  # `--json -` holds stdout back until the root context closes
 
 
 @pytest.mark.parametrize("line", [*_doc_commands(), *_help_commands()])

@@ -355,7 +355,7 @@ python examples/08_datasets_versioning.py     # versioned dataset collections
 python examples/09_plotjuggler_bridge.py      # WebSocket bridge for live viz
 ```
 
-Plus the v0.3.1 power features (`11_density_ribbon.py` through `18_polars_lazy_filter.py`) — bookmarks, math/transform editor, brush-to-trim export, cross-bag overlay, "Open in Jupyter", lazy Polars filter pushdown. Then `19_export_presets_and_splits.py` through `26_bag_qc_fleet.py` cover export presets and splits, multi-bag playback, recording while streaming, bridge events and filters, TF + point clouds, custom message decoders, bag concatenation, and fleet QC.
+Plus the v0.3.1 power features (`11_density_ribbon.py` through `18_polars_lazy_filter.py`) — bookmarks, math/transform editor, brush-to-trim export, cross-bag overlay, "Open in Jupyter", lazy Polars filter pushdown. Then `19_export_presets_and_splits.py` through `26_bag_qc_fleet.py` cover export presets and splits, multi-bag playback, recording while streaming, bridge events and filters, TF + point clouds, custom message decoders, bag concatenation, and fleet QC, and `27_agent_tools.py` calls the coding-agent tools from Python and over MCP.
 
 Each script:
 - Finishes in seconds: most in under 2, `01` in about 10 on first run (it generates the demo bag), `09` in about 11 (it streams for 10). `15` runs the dashboard until Ctrl+C.
