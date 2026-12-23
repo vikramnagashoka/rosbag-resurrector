@@ -16,17 +16,68 @@ skills off, so the skills an agent can call differ between arms only by
 Resurrector's (the design listed arm 1 without Skill; with it, arms 2 and 3
 could call bundled skills such as `dataviz` that arm 1 couldn't).
 
-Costs API money and runs locally only. CI runs the unit tests
-(`tests/test_agent_eval.py`), never a model.
+Real model runs cost API money and run locally only. CI exercises the
+graders and scripted workflows without contacting a model.
+
+## Robotics quick start
+
+Open [robotics/index.html](robotics/index.html) in a browser for the field
+report, checks, measured results and limitations. Use the source checkout
+that contains these tests. The development build used in the report
+still identified as 0.9.0 and the skills target 0.10.0. From the repo
+root in an activated Python environment on macOS or Linux, run the following.
+
+```bash
+python -m pip install -e ".[dev,ros1]"
+python -m pytest -q tests/test_robotics_workflows.py tests/test_robotics_agent_tasks.py \
+    tests/test_agent_interface_regressions.py tests/test_agent_grading_regressions.py
+python -m bench.agent_eval setup --set robotics --no-envs
+```
+
+The tests generate new MCAPs in temporary folders, run actual CLI and
+stdio MCP subprocesses, and grade the scripted answers against a separate
+MCAP reader. The `ros1` extra supplies `rosbags` for a second, optional
+decode of all three ROS 2 recordings. No ROS installation, dataset
+downloads, LeRobot or model credentials are needed for these checks.
+The last command keeps reusable bags in `$AGENT_EVAL_HOME/bags`
+(default `~/agent-eval-runs/bags`) and prints expected answers. Keep
+that output outside an agent's workspace.
+
+| Task | What a correct answer has to establish |
+|---|---|
+| t13 | Use log time and two qualifying samples to measure reverse response. |
+| t14 | Count forward commands and distinguish missing feedback from measured zero. |
+| t15 | Compare both wheels in the same message and resolve a tie with the sign intact. |
+| t16 | Apply an inclusive nearest match at nanosecond precision and deliver only matched rows in Parquet. |
+| t17 | Locate contact in a long force series and recover torque from that exact message. |
+
+The new [recording writers](robotics/recordings.py) use `mcap_ros2` directly.
+They share no encoders with Resurrector. The fleet tests also create a
+missing-IMU variant and an intentionally truncated copy. The 10-task
+pilot keeps its original prompts and bags. The 17-task `full` set includes
+the five robotics tasks.
+
+For the complete harness with isolated arm environments, use the prerequisites
+under [Run it](#run-it), including `uv` and the LeRobot dependencies.
+
+```bash
+python -m bench.agent_eval run --set robotics --dry-run --reps 1
+python -m bench.agent_eval run --set robotics --hosts codex --reps 1  # preview only
+```
+
+The dry run exercises ten CLI/MCP workflows and five oracle controls.
+The preview prints the planned real run count and exits 2. Only add
+`--yes` when you intend to spend model usage. Review claims in the
+prose against tool evidence separately from the final answer grades.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `tasks.yaml` | the tasks: prompt, ANSWER format, truth function, checker, prescribed registry calls with expected arguments. `sets: [pilot]` marks the design's 10 pilot tasks; `full` the ~25-task eval (2 drafts so far). |
+| `tasks.yaml` | Prompts, ANSWER formats, truth functions, checkers, prescribed calls and membership in the pilot, robotics and full sets. |
 | `truth.py` | expected answers computed from the bag files with `mcap` + `mcap-ros2-support`, never Resurrector; `crosscheck` re-reads real bags with `rosbags`. Cached by bag size and mtime. |
-| `checkers.py` | grades the ANSWER line: `fields` (exact, integer, number with abs/rel tolerance), `intervals`, `set`, `regex`, `utc_time`; and file checks: `parquet_sync`, `lerobot` (loads with `LeRobotDataset`). |
-| `bags.py` | the bags: generated (demo, drops, stall, camera gap), the sync and undecodable test fixtures, and bench/run.py's three real baseline bags. |
+| `checkers.py` | Grades complete numeric tokens, ordered intervals, fields, sets, patterns and UTC times. Parquet and LeRobot tasks require the reported count to match the saved artifact. |
+| `bags.py` | Generates the robotics recordings, demo and fault bags, builds the sync and custom fixtures and locates three real recordings. |
 | `arms.py` | the venvs, a fresh workspace per run, the agent's environment, and the `claude -p` / `codex exec` command lines. |
 | `runner.py` | the run loop, the memory and time watchdog, answer locking, scoring. |
 | `transcript.py` | parses Claude's stream-json and Codex's JSONL, and the call log. |
@@ -115,7 +166,7 @@ harness and `bench/run.py`.
   calls (`isolation_problems`).
 - **Tree under test:** `run` installs Resurrector from `--src` and stamps the
   venv with its commit and a hash of its uncommitted changes. `--no-build-envs`
-  refuses to run when the stamp doesn't match `--src` as it is now.
+  refuses a real run when the stamp doesn't match `--src` as it is now.
 - **Counting:** registry calls come from the call log (both surfaces). Off-registry
   commands (`resurrector export` and other human commands, Python scripts) and
   install attempts come from the transcript and are reported, never used by the
@@ -221,6 +272,11 @@ split and the current shape stays:
 
 How the rules read the calls:
 
+- Host or harness errors and flagged setup, isolation or leakage cases
+  remain visible in raw totals. Their calls cannot vote or contribute to
+  medians or truncation shares in the decision rules. The voting threshold
+  still uses the total number of runs. A repeated wrong argument value
+  counts once per run, even when applied to two topics.
 - An argument the agent left out counts as the tool's own default, read from
   the venv under test (`run.json` `tool_defaults`): leaving out `method` when
   the prescription says `nearest` and the default is `nearest` is a match.
@@ -241,8 +297,8 @@ it can use either.
 
 ## Known limits
 
-- Two of the ~25 full-eval tasks are drafted (`t11`, `t12`); the other ~13 and
-  the warm-cache repetition (design: 50 extra runs per host) come with step 9.
+- The original 25-task target and additional warm-cache runs in the spend
+  estimate are planning figures. The current full set has 17 tasks.
 - The dry run's fake agent writes Claude's transcript format only; the Codex
   parser is covered by unit tests and the Codex smoke.
 - The `lerobot` check needs the Resurrector venv (it has `lerobot`); without

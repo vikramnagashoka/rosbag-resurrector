@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Can an agent read a robot log? · Resurrector field report</title>
+<style>
+:root{--ink:#152f32;--muted:#486165;--page:#f8f8f3;--rule:#cfdbd7;--accent:#006953;--pale:#e0f2e8;--hot:#b23f16;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main,header,footer{width:min(1152px,92%);margin:auto}
+header,nav,.row,.legend{display:flex;align-items:center;gap:1.35rem;flex-wrap:wrap}
+header,.row{justify-content:space-between}header{padding:1.35rem 0;border-bottom:1px solid var(--ink)}
+nav a,.logo{color:var(--ink);text-decoration:none;font-weight:650;font-size:.9rem}
+.logo{display:flex;align-items:center;gap:9px;letter-spacing:-.03em;font-size:1.12rem}
+a{color:var(--accent);text-underline-offset:3px}nav a:hover,a:hover{color:var(--hot);text-decoration:underline}
+:focus-visible{outline:3px solid #d67921;outline-offset:4px}
+h1,h2,h3,p,figure{margin:0}h1,h2{font-family:Georgia,"Times New Roman",serif;font-weight:400;text-wrap:balance}
+h1{font-size:clamp(2.9rem,5.2vw,4.8rem);line-height:1;letter-spacing:-.052em;margin:18px 0 20px}
+h2{font-size:clamp(2rem,3.5vw,3.1rem);letter-spacing:-.045em;line-height:1.1;margin:9px 0 14px}
+h3{font-size:1.1rem;line-height:1.32;margin-bottom:.6rem}
+p{max-width:75ch;color:var(--muted)}strong{color:var(--ink)}p+p{margin-top:.8em}
+code,pre,.label,.id,.tag,td.num{font-family:var(--mono)}code{font-size:.89em;overflow-wrap:anywhere;color:var(--ink)}
+.label,.tag,.id{font-size:.75rem;font-weight:650;letter-spacing:.095em;text-transform:uppercase}
+.label{color:var(--accent)}.hero{display:grid;grid-template-columns:1.12fr 1fr;align-items:center;gap:6%;padding:3.8rem 0 3rem}
+.lead{font-size:1.11rem;max-width:54ch}
+figure{background:#102f32;color:white;padding:1.4rem 1.55rem;border-radius:12px}
+figure .label{color:#c2deda}figure svg{display:block;width:100%;margin:14px 0 8px}
+figcaption{font-size:.85rem;color:#d4e4df;border-top:1px solid #426064;margin-top:15px;padding-top:12px}
+.legend{font-size:.8rem;gap:1.1rem}.legend span:before{content:"";display:inline-block;width:18px;border-top:3px solid #75e3b9;vertical-align:middle;margin-right:6px}
+.legend span+span:before{border-top:3px dashed #ffb77d}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);border-block:1px solid var(--rule);padding:22px 0;gap:1.5rem}
+.stats div+div{border-left:1px solid var(--rule);padding-left:1.7rem}
+.stats b{display:block;font-size:2.1rem;letter-spacing:-.05em;color:var(--accent);font-variant-numeric:tabular-nums}
+.stats strong{font-size:1rem;display:block}.stats p,.small{font-size:.9rem}
+section{padding:3.1rem 0;border-bottom:1px solid var(--rule)}
+button{background:transparent;border:1px solid #819997;color:var(--ink);cursor:pointer;font:600 .85rem system-ui;padding:9px 15px;border-radius:6px}
+button:hover,button[aria-pressed=true]{background:var(--ink);color:white}
+.controls{display:none;gap:.45rem;flex-wrap:wrap}.js .controls{display:flex}
+.cases{margin-top:1.45rem;border-top:1px solid var(--ink)}
+details{border-bottom:1px solid var(--rule)}
+summary{list-style:none;display:grid;grid-template-columns:50px 1fr auto 24px;align-items:center;gap:.8rem;cursor:pointer;padding:1.18rem .55rem;font-weight:650;font-size:1.04rem}
+summary::-webkit-details-marker{display:none}summary:after{content:"+";color:var(--accent);font:1.6rem/1 var(--mono)}
+details[open] summary:after{content:"−"}summary:hover,details[open]{background:#eef3ee}
+.id{color:var(--hot)}.tag{color:#095c49;background:#daf0e4;padding:5px 9px;border-radius:4px;letter-spacing:.04em;font-size:.7rem}
+.body{display:grid;grid-template-columns:1fr 1fr;gap:1.7rem;padding:.15rem 2rem 1.75rem 4.5rem;font-size:.95rem}
+.body h3{font-size:.95rem}.body p+p{margin-top:.65rem}
+.note{margin-top:1.4rem;padding:1rem 1.2rem;border-left:4px solid #c65c2f;background:#f7eee3;font-size:.94rem}
+.note p{max-width:none;color:#50463e}
+table{width:100%;border-collapse:collapse;font-size:.93rem;margin-top:1.25rem;line-height:1.45}
+th,td{text-align:left;vertical-align:top;padding:13px 14px 13px 3px;border-bottom:1px solid var(--rule)}
+thead{border-top:1px solid var(--ink)}th{font-size:.84rem}td{color:var(--muted)}td.num{text-align:right;font-size:.84rem;white-space:nowrap;font-variant-numeric:tabular-nums}
+td:last-child,th:last-child{padding-right:3px}.findings th:first-child{width:19%}.findings th:nth-child(2){width:38%}
+.results th:nth-last-child(-n+3){text-align:right}.results td:last-child{color:var(--accent);font-weight:700}
+.scroll{overflow-x:auto}.grid{display:grid;grid-template-columns:1fr 1fr;gap:1.65rem;margin-top:1.5rem}
+pre{margin:14px 0 18px;font-size:.83rem;line-height:1.7;padding:1rem 1.2rem;overflow:auto;background:var(--ink);color:#e8fcf0;border-radius:7px}
+pre code{color:inherit;font-size:inherit}.grid>div{min-width:0}.grid p{font-size:.94rem}
+footer{padding:1.6rem 0 3rem;font-size:.82rem;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:830px){.hero,.body,.grid{grid-template-columns:1fr}.hero{gap:1.8rem;padding:2.2rem 0}.body{gap:1rem;padding:0 1rem 1.4rem}section{padding:2.4rem 0}.stats div+div{padding-left:1rem}.stats{gap:.8rem}.row{gap:.7rem}nav{gap:1rem}figure{padding:1.2rem}}
+@media(max-width:600px){body{font-size:15px}.stats{grid-template-columns:1fr;padding:16px 0}.stats div,.stats div+div{border:0;padding:0;display:grid;grid-template-columns:94px 1fr;align-items:center}.stats b{font-size:1.75rem;grid-row:span 2}.stats p{font-size:.82rem}summary{grid-template-columns:35px 1fr 18px;gap:.4rem;font-size:1rem}summary .tag{grid-column:2;justify-self:start}summary:after{grid-column:3;grid-row:1}.findings thead{display:none}.findings tr,.findings td,.findings th,.findings th:first-child,.findings th:nth-child(2){display:block;width:100%;border:0;padding:5px 0}.findings tr{border-top:1px solid var(--rule);padding:13px 0}.findings th{font-size:1rem}.findings td:last-child{color:var(--ink)}.results{min-width:650px}nav{gap:.9rem}nav a{font-size:.8rem}header{gap:.7rem}.lead{font-size:1rem}}
+@media print{body{background:white;font-size:10pt}main,header,footer{width:100%}nav,.js .controls,summary:after{display:none}.hero{padding:16px 0}h1{font-size:34pt}h2{font-size:23pt}section{padding:18px 0}figure,pre,.tag{print-color-adjust:exact;-webkit-print-color-adjust:exact}details,figure,tr,.stats{break-inside:avoid}pre{white-space:pre-wrap}a{color:inherit}.scroll{overflow:visible}.body{display:grid}table{font-size:9pt}}
+</style>
+</head>
+<body id="top">
+<header>
+<a class="logo" href="#top"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#006953"/><path d="M4 17h5l3-8 5 15 4-12 2 5h5" fill="none" stroke="white" stroke-width="2.1" stroke-linejoin="round"/></svg>RosBag Resurrector</a>
+<nav aria-label="Report sections"><a href="#cases">Field questions</a><a href="#findings">Fixes</a><a href="#results">Results</a><a href="#run">Reproduce</a></nav>
+</header>
+<main>
+<div class="hero">
+  <div>
+    <div class="label">Robotics field report &nbsp; / &nbsp; 23 Dec 2026</div>
+    <h1>Can an agent read a robot log?</h1>
+    <p class="lead">Four first-time agent sessions answered five questions on fresh ROS 2 recordings. The most consequential finding came from fleet QC. A missing sensor on the 51st recording could escape contract checks. The fix checks every bag.</p>
+  </div>
+  <figure>
+    <div class="row"><span class="label">Wrist contact · T17</span><span class="label">200 Hz</span></div>
+    <svg viewBox="0 0 450 180" role="img" aria-labelledby="trace-title trace-desc">
+      <title id="trace-title">Force and torque near wrist contact</title>
+      <desc id="trace-desc">The highest force magnitude occurs before peak torque. The dotted vertical line marks where to read both signals.</desc>
+      <path stroke="#325456" stroke-width="1" d="M16 30H434M16 68H434M16 106H434M16 144H434M16 30V144M120.5 30V144M225 30V144M329.5 30V144M434 30V144"/>
+      <path d="M225 30V144" stroke="#c7dfd8" stroke-dasharray="2 4"/>
+      <polyline points="16.00,144.00 29.06,143.85 42.12,143.70 55.19,143.55 68.25,143.40 81.31,143.25 94.38,143.11 107.44,142.96 120.50,142.75 133.56,142.23 146.62,140.59 159.69,135.73 172.75,124.09 185.81,102.52 198.88,72.92 211.94,45.45 225.00,34.00 238.06,45.23 251.12,72.49 264.19,101.87 277.25,123.22 290.31,134.65 303.38,139.29 316.44,140.72 329.50,141.02 342.56,141.03 355.62,140.97 368.69,140.91 381.75,140.85 394.81,140.80 407.88,140.75 420.94,140.70 434.00,140.67" stroke="#75e3b9" stroke-width="2.7" fill="none" stroke-linejoin="round"/>
+      <circle cx="225" cy="34.00" r="4.4" fill="#75e3b9" stroke="#102f32" stroke-width="1.5"/>
+      <polyline points="16.00,144.00 29.06,143.94 42.12,143.87 55.19,143.80 68.25,143.70 81.31,143.54 94.38,143.24 107.44,142.68 120.50,141.65 133.56,139.83 146.62,136.80 159.69,132.05 172.75,125.06 185.81,115.47 198.88,103.24 211.94,88.82 225.00,73.27 238.06,58.18 251.12,45.47 264.19,36.97 277.25,34.00 290.31,37.05 303.38,45.64 316.44,58.43 329.50,73.59 342.56,89.23 355.62,103.73 368.69,116.04 381.75,125.71 394.81,132.78 407.88,137.61 420.94,140.72 434.00,142.62" stroke="#ffb77d" stroke-width="2.7" fill="none" stroke-linejoin="round" stroke-dasharray="6 4"/>
+      <circle cx="225" cy="73.27" r="4.4" fill="#ffb77d" stroke="#102f32" stroke-width="1.5"/>
+      <g font-family="monospace" font-size="12" fill="#bfd6d1"><text x="16" y="166">−80 ms</text>
+      <text x="225" y="166" text-anchor="middle">Peak force</text>
+      <text x="434" y="166" text-anchor="end">+80 ms</text></g>
+    </svg>
+    <div class="legend"><span>|Force Z|</span><span>Torque Y</span></div>
+    <figcaption>160 ms of the new force recording, scaled separately. Read both values at the vertical line. The torque peak comes later.</figcaption>
+  </figure>
+</div>
+<div class="stats">
+  <div><b>5 / 5</b><strong>First-use answers passed</strong><p>Two CLI sessions and two MCP sessions.</p></div>
+  <div><b>10 / 10</b><strong>New scripted workflows passed</strong><p>Five questions through both interfaces.</p></div>
+  <div><b>12,044</b><strong>Messages cross-checked</strong><p>Two independent readers, three new bags.</p></div>
+</div>
+<section id="cases">
+  <div class="label">01 &nbsp; Field questions</div>
+  <div class="row"><h2>What would fool a good engineer?</h2><div class="controls"><button id="expand" aria-expanded="false" aria-controls="scenarios">Expand all</button></div></div>
+  <p>The <a href="recordings.py">recording generator</a> uses the ROS 2 MCAP writer directly. No Resurrector demo encoder or downloaded run supplies these signals. For each question, one reviewer built the test and another challenged it. Fresh agents saw a neutrally named bag, a question and a way to call the tools.</p>
+  <div class="cases" id="scenarios">
+    <details open><summary><span class="id">T13</span>When did reverse motion start?<span class="tag">Drive · CLI</span></summary>
+    <div class="body"><div><h3>Separate commands from feedback</h3><p>Use the first negative <code>/cmd_vel</code> command. At or after that command, require both wheel velocities to be strictly below −1 rad/s in two consecutive messages. Use the first of those two messages as the response.</p><p>Test pre-existing motion, one isolated spike, a reading exactly at threshold and different publication, sensor and log clocks.</p></div>
+    <div><h3>Acceptance and observed behavior</h3><p>Both log times must be within 0.5 ms and the delay within 0.5 ms. The agent checked raw samples against <code>find_events</code> and rejected the early spike. This measures recorded response delay. Sensor and logging delays contribute to this interval, so it cannot isolate actuator latency.</p></div></div></details>
+    <details><summary><span class="id">T14</span>Did the wheels really stay still?<span class="tag">Drive · CLI</span></summary>
+    <div class="body"><div><h3>Check what was actually measured</h3><p>Count positive commands and wheel reports in [0.6, 0.9) and [0.9, 1.2) seconds. A stop command tests direction filtering. A sample exactly on a boundary tests double counting.</p></div>
+    <div><h3>Exact counts and evidence labels</h3><p>All four counts and both labels must match. No feedback means unknown. A zero classification requires recorded samples with both values zero. The agent separated these cases, checked adjacent readings and excluded the upper endpoint.</p></div></div></details>
+    <details><summary><span class="id">T15</span>Which wheel pair differs most?<span class="tag">Drive · CLI</span></summary>
+    <div class="body"><div><h3>Keep the pair and its sign</h3><p>Subtract right wheel velocity from left within one JointState. Find the greatest magnitude. Two rows tie with opposite signs, so pick the earlier row.</p></div>
+    <div><h3>One timestamp and three signed numbers</h3><p>Allow 0.5 ms for the time and 0.01% relative error for each velocity and the difference. The same session answered T14 and T15. It found both tied samples and kept the earlier sign. Mixing two separate extrema fails.</p></div></div></details>
+    <details><summary><span class="id">T16</span>Which IMU rows belong in training?<span class="tag">Wrist · MCP</span></summary>
+    <div class="body"><div><h3>Match on integer log time</h3><p>For every joint sample, choose the nearest wrist IMU within 50 ms. Keep equality, favor the later IMU sample on a tie and reject a near miss only 1 ns beyond tolerance. Omit unmatched anchors.</p></div>
+    <div><h3>Reopen the artifact</h3><p>Require a numeric <code>imu_x</code> column in <code>answer/synced.parquet</code>, ordered values within 10⁻⁹ relative error and an exact reported row count. The agent inspected the full Parquet and checked the alignment against a separate raw export. A wrong value with the right count fails.</p></div></div></details>
+    <details><summary><span class="id">T17</span>What torque coincided with peak force?<span class="tag">Contact · MCP</span></summary>
+    <div class="body"><div><h3>Zoom in to a single message</h3><p>A minute of 200 Hz wrench data exceeds the raw sample budget. The script finds a candidate bucket in a min/max envelope and requests raw samples there. The agent independently used <code>topic_stats</code>, <code>find_events</code>, <code>read_series</code> and a full export.</p></div>
+    <div><h3>Reject an approximate bucket answer</h3><p>Allow 2 ms for a 5 ms sample period and 0.01% relative error on signed force and torque. Review found an early fixture put the peak too close to a bucket edge. The revised pulse defeats both endpoint guesses and the torque extrema at 120 and 500 points.</p></div></div></details>
+  </div>
+  <div class="note"><p><strong>What these passes establish.</strong> Each final answer was checked against independent message decoding. The four Codex sessions used separate workspaces with no answer key and direct tool access. They were instructed which interface to use. The first-use trial measures whether the tasks can be solved, with one attempt per final question. An earlier pilot of T17 used a different pulse position. A fresh agent solved the revised recording for the reported grade. It cannot estimate model reliability, autonomous tool discovery or the benefit over a shell-only agent.</p></div>
+</section>
+<section id="findings">
+  <div class="label">02 &nbsp; Findings and fixes</div>
+  <h2>Where the result could mislead</h2>
+  <p>Tests cover the output that an agent receives, the file an engineer gets and the grader that decides whether to pass it. Each row links to the relevant code, skills or regression checks in the checkout.</p>
+  <table class="findings">
+    <thead><tr><th>Check</th><th>Observed risk</th><th>What changed and how to verify it</th></tr></thead>
+    <tbody>
+    <tr><th scope="row"><a href="../../../tests/test_robotics_workflows.py">Fleet contract</a></th>
+    <td>The 50-bag display cap also limited contract evaluation. One missing IMU sorted last in a folder of 51 files escaped the gate even when ordinary QC had no errors.</td>
+    <td><code>run_qc</code> now checks all 51. Read <code>passed</code> and the checked and failed counts in <code>summary</code>. Failures appear first. Match preview entries by path. CLI and MCP each discovered the fleet, found one contract failure and confirmed the missing topic with <code>compare_bags</code>.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_robotics_workflows.py">Incomplete inputs</a></th>
+    <td>An empty directory could look healthy. A corrupt file beyond the preview could cause a hidden error. Long paths crowded the response.</td>
+    <td>Empty input fails. A warning-only bag passes. A truncated 51st file fails and appears first. A 2,048-byte stress test drops preview detail before sacrificing the verdict or counts. Narrow the folder to see details.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_agent_interface_regressions.py">Sparse fields</a></th>
+    <td>A velocity array first populated after a chunk boundary disappeared from statistics, series and events. Requesting a field twice could duplicate rows.</td>
+    <td>Tests force five-row chunks with only three populated samples out of twelve. Statistics count nine missing samples. Raw and envelope outputs stay aligned. Null predicates see both gaps. A constant true predicate spans every message.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_robotics_agent_tasks.py">Clock collisions</a></th>
+    <td>A custom payload named <code>timestamp_ns</code> could replace the recording clock. A payload named <code>t_sec</code> could append its values directly to the time axis.</td>
+    <td>Log time stays authoritative. The payload becomes <code>@timestamp_ns</code> in flattened rows. Read <code>field_aliases</code> for a conflicting series name. Verify embedded, registered and fallback decoders, integer values one ns apart, sample rate and event time.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_agent_interface_regressions.py">Rates and endpoints</a></th>
+    <td>Twelve 100 Hz samples occupy 0.11 s. Counting samples per window second yields 109.091. Float truncation could also lose a boundary sample.</td>
+    <td>Use <code>sample_rate_hz</code> for (N−1) divided by the observed span. <code>rate_hz</code> remains window density. Windows include both ends. For [a,b), request through b−1 ns or filter the exported integer <code>timestamp_ns</code> column. Raw series times are rounded to microseconds. Zero or one sample has no sample rate.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_robotics_agent_tasks.py">Sync preview</a></th>
+    <td>Rounding a sensor timestamp in the preview shifted it by 399 seconds. The Parquet clock was correct. The first twelve columns can omit the field of interest.</td>
+    <td>Compare preview and file timestamps directly. The preview keeps finite values, flags omitted columns and renders non-finite numbers as JSON null. In the file, check for NaN as well as null. Sync retains unmatched anchors.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_agent_interface_regressions.py">Alignment rules</a></th>
+    <td>Negative tolerances could return a table. Holding a value through a gap could look like a valid match. Topics <code>/imu/data</code> and <code>/imu_data</code> could overwrite each other.</td>
+    <td>The tool rejects invalid tolerances, duplicates and ambiguous match-rate keys. Only nearest enforces a maximum time distance. Both Python engines reject colliding columns and still accept distinct columns under a shared prefix.</td></tr>
+    <tr><th scope="row"><a href="../../../resurrector/agent/skills/resurrector-triage/SKILL.md">First-use friction</a></th>
+    <td>Both CLI sessions tried bracketed array indices and recovered from <code>not_found</code>. The MCP training session needed to inspect unmatched rows in a file. The contact session used a separate export to confirm full precision.</td>
+    <td>The tool descriptions and skills show <code>velocity.0</code> for the first joint. The dataset skill explains NaN handling. Series results disclose six significant digits for floating values and point to <code>export</code>.</td></tr>
+    <tr><th scope="row"><a href="../../../tests/test_agent_grading_regressions.py">False passes</a></th>
+    <td>A valid table paired with a wrong or missing reported count could pass. Numeric guesses, Boolean endpoints and reordered intervals could be accepted.</td>
+    <td>Require complete numeric tokens, ordered finite intervals and agreement between the reported and actual count. The LeRobot reader must load camera and state features at the requested FPS. A temporary offline cache prevents a host cache lock from failing a good export.</td></tr>
+    <tr><th scope="row"><a href="../analyze.py">Decision rules</a></th>
+    <td>One agent using the same wrong window on two topics could supply two votes. A topic suffix could count as a matching path.</td>
+    <td>Count each discrepancy once per run. Only file arguments allow relative paths. Host and harness failures, suspect leakage and setup or isolation flags stay in totals but supply no votes. The two-thirds threshold uses the original denominator.</td></tr>
+    </tbody>
+  </table>
+</section>
+<section id="results">
+  <div class="label">03 &nbsp; Results ledger</div>
+  <h2>Every question through both interfaces</h2>
+  <p>One scripted repetition per interface using real command processes and MCP over stdio. The final column reports the CLI and MCP grades together. The 17 oracle controls separately check the grading pipeline. The oracle supplies the expected answer and is excluded from the interface totals.</p>
+  <div class="row" style="margin-top:1.4rem">
+    <div class="controls" id="filters" role="group" aria-label="Filter questions">
+      <button data-filter="all" aria-pressed="true">All 17</button><button data-filter="fresh" aria-pressed="false">New recordings</button><button data-filter="pilot" aria-pressed="false">Earlier fixtures</button><button data-filter="real" aria-pressed="false">Real recordings</button>
+    </div>
+    <span class="small" id="shown" aria-live="polite"></span>
+  </div>
+  <div class="scroll" tabindex="0" role="region" aria-label="Scripted grades and elapsed seconds">
+    <table class="results">
+      <thead><tr><th>ID</th><th>Question and acceptance criterion</th><th>Calls per interface</th><th>CLI (s)</th><th>MCP (s)</th><th>Passed</th></tr></thead>
+      <tbody id="ledger">
+        <tr data-group="pilot"><th scope="row">T01</th><td>Dropped topic and gap span · median × 2.5, ±10 ms<br><code>bag_summary → health_check</code></td><td class="num">2</td><td class="num">0.6</td><td class="num">1.5</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T02</th><td>Joint speed above 2 · every interval in order, ±4 ms<br><code>topic_stats → find_events</code></td><td class="num">2</td><td class="num">0.8</td><td class="num">0.9</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T03</th><td>Stalled topic and last pre-stall message · ±0.5 s<br><code>bag_summary → health_check → find_events → explain_window → get_frame</code></td><td class="num">5</td><td class="num">1.6</td><td class="num">1.1</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T04</th><td>First camera gap · both neighboring frames, ±10 ms<br><code>bag_summary → health_check → get_frame</code></td><td class="num">3</td><td class="num">1.0</td><td class="num">0.9</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T05</th><td>Matched IMU values in Parquet · 50 ms inclusive, exact reported count<br><code>bag_summary → sync_topics</code></td><td class="num">2</td><td class="num">0.8</td><td class="num">1.0</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T06</th><td>LeRobot · 10 fps, camera and state, ±1 frame, exact reported count<br><code>bag_summary → export</code></td><td class="num">2</td><td class="num">6.1</td><td class="num">6.6</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T07</th><td>Load custom definitions and recover field mean · 0.01% relative<br><code>bag_summary → load_definitions → topic_stats</code></td><td class="num">3</td><td class="num">1.2</td><td class="num">1.2</td><td class="num">2 / 2</td></tr>
+        <tr data-group="real"><th scope="row">T08</th><td>Construction IMU · largest gap ±1 ms, start ±2 ms<br><code>bag_summary → topic_stats</code></td><td class="num">2</td><td class="num">4.2</td><td class="num">4.1</td><td class="num">2 / 2</td></tr>
+        <tr data-group="real"><th scope="row">T09</th><td>Grasp run · first joint extrema, 0.01% relative<br><code>bag_summary → topic_stats</code></td><td class="num">2</td><td class="num">1.8</td><td class="num">3.1</td><td class="num">2 / 2</td></tr>
+        <tr data-group="real"><th scope="row">T10</th><td>Teleoperation · both counts in [5, 12.5) s, exact<br><code>bag_summary → topic_stats → topic_stats</code></td><td class="num">3</td><td class="num">1.1</td><td class="num">1.4</td><td class="num">2 / 2</td></tr>
+        <tr data-group="pilot"><th scope="row">T11</th><td>IMU sample rate over its own span · 0.1% relative<br><code>topic_stats</code></td><td class="num">1</td><td class="num">0.5</td><td class="num">2.4</td><td class="num">2 / 2</td></tr>
+        <tr data-group="real"><th scope="row">T12</th><td>Teleoperation · first message UTC, ±1 s<br><code>bag_summary</code></td><td class="num">1</td><td class="num">0.7</td><td class="num">1.7</td><td class="num">2 / 2</td></tr>
+        <tr data-group="fresh"><th scope="row">T13</th><td>Reverse response · command, feedback and delay<br><code>bag_summary → read_series → read_series</code></td><td class="num">3</td><td class="num">2.0</td><td class="num">1.9</td><td class="num">2 / 2</td></tr>
+        <tr data-group="fresh"><th scope="row">T14</th><td>Stationary or unobserved · two windows<br><code>bag_summary → read_series → read_series</code></td><td class="num">3</td><td class="num">1.7</td><td class="num">2.7</td><td class="num">2 / 2</td></tr>
+        <tr data-group="fresh"><th scope="row">T15</th><td>Left minus right · earliest tie and signed values<br><code>topic_stats → read_series</code></td><td class="num">2</td><td class="num">1.9</td><td class="num">3.0</td><td class="num">2 / 2</td></tr>
+        <tr data-group="fresh"><th scope="row">T16</th><td>Wrist IMU · tie, 1 ns miss and matched Parquet<br><code>bag_summary → sync_topics</code></td><td class="num">2</td><td class="num">1.9</td><td class="num">2.5</td><td class="num">2 / 2</td></tr>
+        <tr data-group="fresh"><th scope="row">T17</th><td>Contact · paired force and torque from raw rows<br><code>bag_summary → read_series → read_series</code></td><td class="num">3</td><td class="num">2.0</td><td class="num">2.7</td><td class="num">2 / 2</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="small" style="margin-top:1rem">Each time is a single wall-clock observation with process startup and file work. Other tests ran concurrently. These times cannot rank interfaces. T06 also used a terminal export because the registry has no FPS argument. An MCP pass here includes that fallback.</p>
+  <div class="grid">
+    <div><h3>Evidence behind the grades</h3><p>The reference code reads MCAP log times and payloads independently of Resurrector. A second reader, <code>rosbags.AnyReader</code>, verified every type, log time and field of the 32 drive, 12 wrist and 12,000 contact messages. The older three real recordings total 19.65 GB. Both readers agreed on the selected windows for all four real-recording questions.</p></div>
+    <div><h3>What remains unproven</h3><p>The three new recordings are synthetic and deterministic. The 51-file fleet intentionally repeats a reference bag to isolate the preview cap. No physical robot, live ROS graph or hardware timing was tested. The grader checks the final answer and artifacts. A human still needs to inspect any claims of causation in the surrounding prose.</p></div>
+  </div>
+  <div class="note"><p><strong>Run record.</strong> <code>20261223T185224Z-dry-checked</code> ran on macOS arm64 with a Python 3.14.5 harness and Python 3.12 arm environments. The development checkout at <code>bbc26fe</code> includes PR #52 from main (<code>0b8078e</code>) and had pending documentation edits. It still reports version 0.9.0. All 82 registry calls succeeded. The largest logged JSON result was 10,400 bytes against a 24,576-byte default limit. All 17 grader controls passed. The first-use sessions preceded the final rebase and informed the tool hints. The table is the separate replay on the rebased code. Neither exercise used a paid external model benchmark. The model comparison, repeated trials and warm-cache study remain open.</p></div>
+</section>
+<section id="run">
+  <div class="label">04 &nbsp; Reproduce</div>
+  <h2>Start with fresh bags</h2>
+  <p>Run these from this branch on macOS or Linux in an activated Python environment. The first line installs dependencies from the checkout. The skills target 0.10.0. The first-use trials called the tools directly. The focused tests and recording generation run offline. The optional <code>ros1</code> extra supplies the second reader for ROS 2.</p>
+  <pre><code>python -m pip install -e ".[dev,ros1]"
+python -m pytest -q tests/test_robotics_workflows.py tests/test_robotics_agent_tasks.py \
+  tests/test_agent_interface_regressions.py tests/test_agent_grading_regressions.py
+python -m bench.agent_eval setup --set robotics --no-envs</code></pre>
+  <p>Setup writes three MCAPs under <code>~/agent-eval-runs/bags/</code> by default. It prints the expected answers. Keep that output away from the trial agent. Give the agent a fresh workspace with only the relevant bag renamed <code>robot_run.mcap</code>, its question and an empty <code>answer/</code> folder.</p>
+  <div class="grid">
+    <div><h3>Repeat the scripted checks</h3><p>The complete harness builds two Python 3.12 environments with <code>uv</code> and LeRobot. The full set also needs the three baseline recordings under <code>ROSDATA</code>. No host credentials are required for dry runs.</p>
+    <pre><code>python -m bench.agent_eval run --dry-run \
+  --set robotics --reps 1
+python -m bench.agent_eval setup --set full \
+  --no-envs --crosscheck
+python -m bench.agent_eval run --dry-run \
+  --set full --reps 1</code></pre>
+    <p>Inspect <code>runs.csv</code> for wrong answers, errors and isolation flags. Review <code>calls.csv</code> for retries and truncation. A finished session alone does not mean every check passed.</p></div>
+    <div><h3>Plan a model comparison</h3><p>Preview the run count first. Without <code>--yes</code>, the following command intentionally exits 2 before launching hosts. Adding that flag starts real model usage and may cost money.</p>
+    <pre><code>python -m bench.agent_eval run \
+  --set robotics --hosts codex \
+  --reps 3</code></pre>
+    <p>Use the same model for all three arms. Compare a shell baseline, CLI with skills and MCP with skills. Keep raw outcomes, review exclusions, compare correct answers, calls, time and cost, and check whether MCP was actually used. For incidents, require a bag, topic, time and a clear distinction between observation and inference.</p></div>
+  </div>
+  <p class="small" style="margin-top:1.6rem"><strong>Default test suite</strong> &nbsp; 3,198 passed · 100 skipped · 38 deselected &nbsp; <code>python -m pytest tests/ -q</code>. Optional dependencies and platform-specific tests can change these counts. The slow tier is separate.</p>
+</section>
+</main>
+<footer class="row"><span>Source files in this checkout &nbsp; <a href="../README.md">Harness</a> · <a href="../tasks.yaml">Prompts</a> · <a href="../truth.py">Ground truth</a> · <a href="../checkers.py">Grading</a> · <a href="../fake_agent.py">Scripts</a></span><a href="#top">Back to top ↑</a></footer>
+<script>
+document.documentElement.classList.add('js');
+const cases = [...document.querySelectorAll('#scenarios details')];
+const toggle = document.querySelector('#expand');
+function updateToggle() {
+  const expanded = cases.every(item => item.open);
+  toggle.textContent = expanded ? 'Collapse all' : 'Expand all';
+  toggle.setAttribute('aria-expanded', String(expanded));
+}
+cases.forEach(item => item.addEventListener('toggle', updateToggle));
+toggle.onclick = () => {
+  const open = !cases.every(item => item.open);
+  cases.forEach(item => item.open = open);
+  updateToggle();
+};
+const rows = [...document.querySelectorAll('#ledger tr')];
+const buttons = [...document.querySelectorAll('#filters button')];
+function show(group) {
+  buttons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.filter === group)));
+  rows.forEach(row => row.hidden = group !== 'all' && row.dataset.group !== group);
+  document.querySelector('#shown').textContent = rows.filter(row => !row.hidden).length + ' questions shown';
+}
+buttons.forEach(button => button.onclick = () => show(button.dataset.filter));
+show('all');
+let restore;
+window.addEventListener('beforeprint', () => {
+  const previous = cases.map(item => item.open);
+  const filter = buttons.find(b => b.getAttribute('aria-pressed') === 'true').dataset.filter;
+  restore = () => { cases.forEach((item,i) => item.open = previous[i]); show(filter); };
+  cases.forEach(item => item.open = true);
+  show('all');
+});
+window.addEventListener('afterprint', () => restore?.());
+</script>
+</body>
+</html>

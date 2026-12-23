@@ -1,4 +1,4 @@
-"""Grade an agent's ANSWER line, or the file a task told it to write.
+"""Grade an agent's ANSWER line and any file a task told it to write.
 
 Every prompt ends with "Finish with one line: `ANSWER: ...`" in a fixed
 format, so grading is deterministic: no model judges another model. The
@@ -14,9 +14,11 @@ check kinds (``check.kind`` in tasks.yaml):
 - ``set``: comma-separated items, compared as a set.
 - ``regex``: the answer must match ``pattern``.
 - ``utc_time``: an ISO 8601 time within ``abs`` seconds.
-- ``parquet_sync``: a Parquet file whose row count and value column match.
+- ``parquet_sync``: a Parquet file whose row count and value column match,
+  and an answer reporting the number of rows written.
 - ``lerobot``: a folder LeRobotDataset loads, with the expected frame
-  count and a camera plus a state feature. Loading needs a Python with
+  count, fps, camera and state features, and an answer reporting the
+  actual number of frames loaded. Loading needs a Python with
   lerobot (the Resurrector arm's venv), so it runs in a subprocess.
 
 A check returns ``(ok, detail)``; ``detail`` says what differed, in one line.
@@ -31,14 +33,16 @@ import math
 import re
 import subprocess
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 _ANSWER = re.compile(r"^\W*ANSWER\W*:\s*(.*?)\s*$", re.IGNORECASE)
-# A value: quoted, a number with thousands separators (3,734), or a run up to a space, comma or semicolon.
-_PAIR = re.compile(r"([A-Za-z_][\w]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)|[^\s,;]+)")
-_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
-_NUM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+# Keep comma-separated numeric tokens intact, including malformed ones, so
+# n=1,2 cannot pass for n=1. A comma before another key still separates fields.
+_PAIR = re.compile(r"""([A-Za-z_][\w]*)\s*=\s*("[^"]*"|'[^']*'|(?:[^\s,;]|,(?=\d))+)""")
+_NUM = re.compile(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
 
 def parse_answer(text: str | None) -> str | None:
@@ -55,11 +59,23 @@ def parse_answer(text: str | None) -> str | None:
     return found.strip().strip("`*_ ").strip()
 
 
+def _decimal(s: Any) -> Decimal | None:
+    """One complete numeric token. Preserve precision for exact message counts."""
+    token = str(s).strip().strip("`")
+    if not _NUM.fullmatch(token):
+        return None
+    try:
+        return Decimal(token.replace(",", ""))
+    except InvalidOperation:
+        return None
+
+
 def _num(s: Any) -> float | None:
-    if isinstance(s, (int, float)) and not isinstance(s, bool):
-        return float(s)
-    m = _NUM.search(_THOUSANDS.sub("", str(s)))
-    return float(m.group(0)) if m else None
+    value = _decimal(s)
+    if value is None:
+        return None
+    n = float(value)
+    return n if math.isfinite(n) else None
 
 
 def _close(got: float, want: float, rule: dict) -> bool:
@@ -75,8 +91,7 @@ def check_value(got: Any, want: Any, rule: dict) -> tuple[bool, str]:
         g = str(got).strip().strip("'\"`")
         return g == str(want), f"{g!r} vs {want!r}"
     if kind == "exact_int":
-        n = _num(got)
-        return n is not None and n == int(want) and float(n).is_integer(), f"{got} vs {want}"
+        return _decimal(got) == int(want), f"{got} vs {want}"
     if kind == "number":
         n = _num(got)
         if n is None:
@@ -98,6 +113,10 @@ def parse_fields_all(answer: str) -> dict[str, list[str]]:
 
 
 def check_fields(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
+    # A second guess outside a key=value token ("n=3 or 4") cannot
+    # disappear just because the first token would grade correctly.
+    if _PAIR.sub("", answer).strip(" \t,;"):
+        return False, "unexpected text outside key=value fields"
     every = parse_fields_all(answer)
     ok, notes = True, []
     for key, rule in spec["fields"].items():
@@ -117,18 +136,17 @@ def check_fields(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
 
 
 def parse_intervals(answer: str) -> list[list[float]] | None:
-    start = answer.find("[")
-    if start < 0:
-        return None
     try:
-        data = json.loads(answer[start:answer.rfind("]") + 1])
-    except ValueError:
-        return None
-    if not isinstance(data, list) or not all(isinstance(p, list) and len(p) == 2 for p in data):
-        return None
-    try:
+        data = json.loads(answer)
+        if not isinstance(data, list):
+            return None
+        for pair in data:
+            if not isinstance(pair, list) or len(pair) != 2:
+                return None
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in pair):
+                return None
         return [[float(a), float(b)] for a, b in data]
-    except (TypeError, ValueError):
+    except (ValueError, OverflowError, RecursionError):
         return None
 
 
@@ -140,8 +158,9 @@ def check_intervals(answer: str, expected: dict, spec: dict) -> tuple[bool, str]
     if len(got) != len(want):
         return False, f"{len(got)} intervals vs {len(want)}"
     tol = float(spec.get("abs", 0.01))
-    for i, (g, w) in enumerate(zip(sorted(got), want)):
-        # "not <=" so a NaN (json reads NaN) fails: every comparison with NaN is False.
+    for i, (g, w) in enumerate(zip(got, want)):
+        if g[0] > g[1] or (i and g[0] < got[i - 1][1]):
+            return False, f"interval {i} out of order: {g}"
         if not (abs(g[0] - w[0]) <= tol + 1e-12 and abs(g[1] - w[1]) <= tol + 1e-12):
             return False, f"interval {i}: {g} vs {w}"
     return True, f"{len(got)} intervals match"
@@ -183,39 +202,51 @@ def check_utc_time(answer: str, expected: dict, spec: dict) -> tuple[bool, str]:
 def check_parquet_sync(answer: str, expected: dict, spec: dict, workspace: Path) -> tuple[bool, str]:
     """Row count and the value column of the synced table the prompt asked for.
 
-    The prompt fixes the path and which value must be a column, not column
-    names (Resurrector names it ``/imu/data__linear_acceleration.x``, a
-    script may name it anything with linear_acceleration and x in it). With
-    several candidates, the one with imu in its name wins.
+    The pilot accepts several names for the IMU field. A task that
+    prescribes a numeric column by name uses ``column_name`` instead.
     """
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     path = workspace / spec["path"]
     if not path.is_file():
         return False, f"{spec['path']} was not written"
     try:
-        table = pq.read_table(path)
+        # Reject a wrong row count before loading any data. Read only the
+        # column the task asks for, even if the export includes whole topics.
+        with pq.ParquetFile(path) as file:
+            rows = file.metadata.num_rows
+            if rows != expected["rows"]:
+                return False, f"{rows} rows vs {expected['rows']}"
+            schema = file.schema_arrow
+            if "column_name" in spec:
+                column = spec["column_name"]
+                if schema.get_field_index(column) < 0:
+                    return False, f"expected exactly one column named {column}"
+                dtype = schema.field(column).type
+                if not (pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_decimal(dtype)):
+                    return False, f"{column} must be numeric, got {dtype}"
+            else:
+                pat = re.compile(spec["column"], re.IGNORECASE)
+                cols = [c for c in schema.names if pat.search(c)]
+                if not cols:
+                    return False, f"no column matches /{spec['column']}/ in {schema.names}"
+                column = next((c for c in cols if "imu" in c.lower()), cols[0])
+            got = file.read(columns=[column]).column(column).to_pylist()
     except Exception as e:  # noqa: BLE001 - any unreadable file fails the task
         return False, f"{spec['path']} isn't readable Parquet: {type(e).__name__}: {e}"
-    pat = re.compile(spec["column"], re.IGNORECASE)
-    cols = [c for c in table.column_names if pat.search(c)]
-    if len(cols) > 1:
-        cols = [c for c in cols if "imu" in c.lower()] or cols
-    if not cols:
-        return False, f"no column matches /{spec['column']}/ in {table.column_names}"
-    if table.num_rows != expected["rows"]:
-        return False, f"{table.num_rows} rows vs {expected['rows']}"
-    got = table.column(cols[0]).to_pylist()
     want = expected["values"]
     rel = float(spec.get("rel", 1e-9))
     for i, (g, w) in enumerate(zip(got, want)):
         try:
             same = g is not None and math.isclose(float(g), w, rel_tol=rel, abs_tol=1e-12)
         except (TypeError, ValueError):
-            return False, f"row {i}: {cols[0]}={g!r} isn't a number"
+            return False, f"row {i}: {column}={g!r} isn't a number"
         if not same:
-            return False, f"row {i}: {cols[0]}={g} vs {w}"
-    return True, f"{table.num_rows} rows, {cols[0]} matches"
+            return False, f"row {i}: {column}={g} vs {w}"
+    if _decimal(answer) != rows:
+        return False, f"ANSWER must report the {rows} rows written, got {answer!r}"
+    return True, f"{rows} rows, {column} matches"
 
 
 LEROBOT_PROBE = r"""
@@ -232,8 +263,12 @@ print(json.dumps({"frames": int(ds.num_frames), "fps": ds.meta.fps, "features": 
 def probe_lerobot(path: Path, python: str, timeout: float = 300.0) -> dict | str:
     """Load ``path`` with LeRobotDataset in ``python``; the summary dict, or an error string."""
     try:
-        p = subprocess.run([python, "-c", LEROBOT_PROBE, str(path)], capture_output=True, text=True,
-                           timeout=timeout, env={"HF_HUB_OFFLINE": "1", "PATH": "/usr/bin:/bin"})
+        # LeRobotDataset needs a writable lock even offline. Keep it separate
+        # from the user's Hugging Face cache and the agent's answer directory.
+        with TemporaryDirectory(prefix="agent-eval-hf-") as cache:
+            env = {"HF_HOME": cache, "HF_HUB_OFFLINE": "1", "PATH": "/usr/bin:/bin"}
+            p = subprocess.run([python, "-c", LEROBOT_PROBE, str(path)], capture_output=True, text=True,
+                               timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         return f"probe failed: {e}"
     if p.returncode != 0:
@@ -257,13 +292,12 @@ def judge_lerobot(info: dict, expected: dict, spec: dict) -> tuple[bool, str]:
     notes = []
     tol = int(spec.get("frames_abs", 1))
     frames = _num(info.get("frames"))
-    if frames is None or abs(frames - expected["frames"]) > tol:
+    if frames is None or not frames.is_integer() or abs(frames - expected["frames"]) > tol:
         notes.append(f"{info.get('frames')} frames vs {expected['frames']} (+/-{tol})")
     fps = info.get("fps")
-    if fps is not None and fps != expected["fps"]:
-        n = _num(fps)
-        if n is None or not math.isclose(n, expected["fps"]):
-            notes.append(f"fps {fps} vs {expected['fps']}")
+    n = _num(fps)
+    if n is None or not math.isclose(n, expected["fps"]):
+        notes.append(f"fps {fps} vs {expected['fps']}")
     if not visual:
         notes.append("no image or video feature (the camera)")
     if not state:
@@ -288,7 +322,10 @@ def check(task: dict, answer_text: str | None, expected: dict, workspace: Path,
         info = probe_lerobot(root, lerobot_python)
         if isinstance(info, str):
             return False, info
-        return judge_lerobot(info, expected, spec)
+        ok, detail = judge_lerobot(info, expected, spec)
+        if ok and _decimal(answer) != _decimal(info["frames"]):
+            return False, f"ANSWER must report the {info['frames']} frames written, got {answer!r}"
+        return ok, detail
     if answer is None:
         return False, "no ANSWER line"
     if kind == "fields":

@@ -947,6 +947,31 @@ def _numeric_columns(df) -> list[str]:
     return [c for c, t in zip(df.columns, df.dtypes) if c not in skip and t.is_numeric() and t != pl.Boolean]
 
 
+def _numeric_chunks(view, fields: list[str], skipped: list[str]):
+    """Resolve requested fields over the whole window: a JointState array can start late."""
+    missing = set(fields)
+    numeric: set[str] = set()
+    examples: list[str] | None = None
+    for chunk in view.iter_chunks(CHUNK_SIZE):
+        if not chunk.height:
+            continue
+        available = _numeric_columns(chunk)
+        if not fields:
+            yield chunk, available
+            continue
+        if examples is None:
+            examples = available[:30]
+        missing.difference_update(chunk.columns)
+        present = set(available).intersection(fields)
+        numeric.update(present)
+        yield chunk, [f for f in fields if f in present]
+    if missing and examples is not None:
+        raise ToolError("not_found", f"No field(s) {sorted(missing)} on {view.name}.",
+                        hint="Numeric fields include: " + ", ".join(examples) if examples else
+                             "No numeric fields available in the first chunk. Try a wider window.")
+    skipped.extend(f for f in fields if f not in numeric and f not in missing)
+
+
 def _health(bf: BagFrame) -> dict[str, Any]:
     """The bag's health report, from the cache or one streaming pass (then cached)."""
     ctx = _ctx()
@@ -1290,8 +1315,11 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     Streams the topic in chunks, so memory stays flat on any bag size. A gap
     is an interval longer than twice the topic's expected period; the five
     largest are listed. ``start``/``end`` are seconds from the bag's first
-    message. ``fields`` defaults to every numeric field (up to 100).
-    ``rate_hz`` is null under 2 messages or for a 0 s window.
+    message, both inclusive. ``fields`` defaults to every numeric field (up to 100).
+    ``rate_hz`` is count divided by window duration. ``sample_rate_hz`` is
+    (count - 1) divided by the time from the first to the last message
+    on this topic in the window. Each is null under 2 messages or zero span.
+    Use dotted array indices such as ``velocity.0`` for the first joint.
     """
     import numpy as np
 
@@ -1307,16 +1335,22 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     gap_ns = int(expected * 2.0 * 1e9) if expected else None
 
     count = 0
+    first_ts: int | None = None
     prev_ts: int | None = None
     gap_count = 0
     largest: list[tuple[int, int, int]] = []  # (duration_ns, start_ns, end_ns) min-heap of size 5
-    stats: dict[str, list[float]] = {}         # field -> [n, mean, M2, min, max, nulls]
-    cols: list[str] | None = None
-    for chunk in _view(bf, topic, s_ns, e_ns + 1).iter_chunks(CHUNK_SIZE):
+    stats: dict[str, list[float]] = {}         # field -> [n, mean, M2, min, max]
+    fields = list(dict.fromkeys(fields or []))
+    if len(fields) > FIELD_CAP:
+        raise ToolError("invalid_arguments", f"Pass at most {FIELD_CAP} distinct fields per call.")
+    skipped: list[str] = []
+    truncated = False
+    view = _view(bf, topic, s_ns, e_ns + 1)
+    for chunk, cols in _numeric_chunks(view, fields, skipped):
         ctx.tick(count, info.message_count, "topic_stats")
-        if chunk.height == 0:
-            continue
         ts = chunk["timestamp_ns"].to_numpy()
+        if first_ts is None:
+            first_ts = int(ts[0])
         count += len(ts)
         if gap_ns:
             seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
@@ -1330,25 +1364,13 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                 elif item > largest[0]:
                     heapq.heapreplace(largest, item)
         prev_ts = int(ts[-1])
-        if cols is None:
-            available = _numeric_columns(chunk)
-            if fields:
-                missing = [f for f in fields if f not in chunk.columns]
-                if missing:
-                    raise ToolError("not_found", f"No field(s) {missing} on {topic}.",
-                                    hint="Numeric fields include: " + ", ".join(available[:30]))
-                cols = [f for f in fields if f in available]
-            else:
-                cols = available
-            cols = cols[:FIELD_CAP]
         for c in cols:
-            if c not in chunk.columns:
+            if c not in stats and len(stats) >= FIELD_CAP:
+                truncated = True
                 continue
             series = chunk[c].cast(float, strict=False)
-            nulls = int(series.null_count() + series.is_nan().sum())
             vals = series.drop_nulls().drop_nans().to_numpy()
-            st = stats.setdefault(c, [0, 0.0, 0.0, math.inf, -math.inf, 0])
-            st[5] += nulls
+            st = stats.setdefault(c, [0, 0.0, 0.0, math.inf, -math.inf])
             if len(vals) == 0:
                 continue
             n_b, mean_b = len(vals), float(vals.mean())
@@ -1366,7 +1388,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
             "max": budget.round_sig(st[4]) if st[0] else None,
             "mean": budget.round_sig(st[1]) if st[0] else None,
             "std": budget.round_sig(math.sqrt(st[2] / st[0])) if st[0] else None,
-            "nulls": int(st[5])}
+            "nulls": count - int(st[0])}  # includes entire chunks without this field
         for c, st in stats.items()
     }
     return {
@@ -1375,6 +1397,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         # No rate from under 2 messages or a 0 s window (a one-message bag
         # gave 1e9 Hz), the same rule as the bag's own frequency_hz.
         "count": count, "rate_hz": round(count / (e - s), 3) if count >= 2 and e > s else None,
+        "sample_rate_hz": (budget.round_sig((count - 1) * 1e9 / (prev_ts - first_ts))
+                           if count >= 2 and prev_ts > first_ts else None),
         "expected_rate_hz": round(info.frequency_hz, 3) if info.frequency_hz else None,
         "gaps": {
             "count": gap_count,
@@ -1384,6 +1408,9 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                         for d, a, b in sorted(largest, reverse=True)],
         },
         "fields": field_stats,
+        **({"skipped_fields": skipped} if skipped else {}),
+        **({"fields_truncated": True, "hint": f"Pass fields=[...] for up to {FIELD_CAP} named fields."}
+           if truncated else {}),
     }
 
 
@@ -1395,16 +1422,12 @@ def _envelope(chunks, cols: list[str], start_ns: int, end_ns: int, buckets: int,
     counts = np.zeros(buckets, dtype=np.int64)
     mins = {c: np.full(buckets, np.inf) for c in cols}
     maxs = {c: np.full(buckets, -np.inf) for c in cols}
-    for chunk in chunks:
+    for chunk, present in chunks:
         ctx.tick(message="read_series")
-        if chunk.height == 0:
-            continue
         ts = chunk["timestamp_ns"].to_numpy()
         idx = np.clip(((ts - start_ns) / width).astype(np.int64), 0, buckets - 1)
         np.add.at(counts, idx, 1)
-        for c in cols:
-            if c not in chunk.columns:
-                continue
+        for c in present:
             v = chunk[c].cast(float, strict=False).fill_null(np.nan).to_numpy()
             ok = ~np.isnan(v)
             np.minimum.at(mins[c], idx[ok], v[ok])
@@ -1433,7 +1456,12 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
     count and each field's min and max. Narrow start/end to get raw samples.
     Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
     first message; ``t_ns = t0_ns + t_sec * 1e9`` to the microsecond.
-    String fields are skipped.
+    Windows include both endpoints. String fields are skipped. Missing
+    samples in numeric fields are null, even for a field that starts late.
+    Use dotted indices such as ``velocity.0``. If the payload also has a
+    ``t_sec`` field, ``field_aliases`` gives its raw sample column name.
+    Floating values are rounded to six significant digits. Use export for
+    full precision. A message's own ``timestamp_ns`` appears as ``@timestamp_ns``.
     """
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -1441,6 +1469,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
     _check_decodable(bf, [topic])
     if not fields:
         raise ToolError("invalid_arguments", "Pass at least one field.", hint="topic_stats lists numeric fields.")
+    fields = list(dict.fromkeys(fields))
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
@@ -1455,49 +1484,43 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         n = sum(1 for _ in bf._parser.iter_sizes(topics=[topic], start_time_ns=s_ns, end_time_ns=e_ns + 1))
 
     view = _view(bf, topic, s_ns, e_ns + 1)
-    chunks = view.iter_chunks(CHUNK_SIZE)
-    first = None
-    for first in chunks:
-        if first.height:
-            break
+    skipped: list[str] = []
+    chunks = _numeric_chunks(view, fields, skipped)
     header = {"bag": str(bf.path), "topic": topic, "window": {"start_sec": s, "end_sec": e},
               "t0_ns": t0, "time_note": "t_ns = t0_ns + t_sec * 1e9 (microsecond precision)",
+              "value_note": "Floating values use six significant digits. Use export for full precision.",
               "messages_in_window": n}
-    if first is None or first.height == 0:
-        return {**header, "kind": "samples", "columns": {"t_sec": [], **{f: [] for f in fields}}}
-    missing = [f for f in fields if f not in first.columns]
-    if missing:
-        raise ToolError("not_found", f"No field(s) {missing} on {topic}.",
-                        hint="Numeric fields include: " + ", ".join(_numeric_columns(first)[:30]))
-    numeric = set(_numeric_columns(first))
-    cols = [f for f in fields if f in numeric]
-    skipped = [f for f in fields if f not in numeric]
-    if not cols:
-        raise ToolError("invalid_arguments", f"None of {fields} are numeric.",
-                        hint="Series carry numbers only; bag text is data. topic_stats lists numeric fields.")
-
-    def all_chunks():
-        yield first
-        yield from chunks
-
     if n <= row_cap:
-        out: dict[str, list] = {"t_sec": [], **{c: [] for c in cols}}
-        for chunk in all_chunks():
+        # Keep the time axis separate from payload data with the same name.
+        times = []
+        out: dict[str, list] = {c: [] for c in fields}
+        for chunk, present in chunks:
             ctx.tick(message="read_series")
-            if chunk.height == 0:
-                continue
-            out["t_sec"].extend(round((t - t0) / 1e9, 6) for t in chunk["timestamp_ns"].to_list())
-            for c in cols:
-                vals = chunk[c].cast(float, strict=False).to_list() if c in chunk.columns else [None] * chunk.height
+            times.extend(round((t - t0) / 1e9, 6) for t in chunk["timestamp_ns"].to_list())
+            for c in fields:
+                vals = chunk[c].to_list() if c in present else [None] * chunk.height
                 out[c].extend(budget.round_sig(v) if v is not None else None for v in vals)
-        result = {**header, "kind": "samples", "columns": out}
+        for c in skipped:
+            del out[c]
+        if "t_sec" in out:
+            alias = "message.t_sec"
+            while alias in out:
+                alias = "message." + alias
+            out[alias] = out.pop("t_sec")
+            header["field_aliases"] = {"t_sec": alias}
+        result = {**header, "kind": "samples", "columns": {"t_sec": times, **out}}
     else:
-        buckets = max(1, min(max_points // 2, avail_budget // (33 + 20 * len(cols))))
-        env = _envelope(all_chunks(), cols, s_ns, e_ns + 1, buckets, ctx, t0)
+        buckets = max(1, min(max_points // 2, avail_budget // (33 + 20 * len(fields))))
+        env = _envelope(chunks, fields, s_ns, e_ns + 1, buckets, ctx, t0)
+        for c in skipped:
+            del env[f"{c}.min"], env[f"{c}.max"]
         result = {**header, "kind": "minmax_envelope",
                   "bucket_sec": round((e - s) / buckets, 6), "buckets": len(env["count"]),
                   "columns": env,
                   "hint": f"{n} messages in the window, more than {row_cap}: narrow start/end for raw samples."}
+    if len(skipped) == len(fields):
+        raise ToolError("invalid_arguments", f"None of {fields} are numeric.",
+                        hint="Series carry numbers only; bag text is data. topic_stats lists numeric fields.")
     if skipped:
         result["skipped_fields"] = skipped
     return result
@@ -1549,6 +1572,35 @@ def _compile_row_wise(where: str):
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}") from e
 
 
+def _event_chunks(view, expr):
+    """Pad absent fields with typed nulls so predicates work across chunk boundaries."""
+    import polars as pl
+
+    required = set(expr.meta.root_names())
+    types = {}
+    for chunk in view.iter_chunks(CHUNK_SIZE):
+        if not chunk.height:
+            continue
+        if not types:
+            # A missing field is ambiguous only in the first chunk. Look ahead
+            # for the real dtype then, without buffering the intervening rows.
+            # Numeric predicates such as .abs() fail on a bare Null column.
+            types.update({c: chunk.schema[c] for c in required if c in chunk.columns})
+            if required - types.keys():
+                for later in view.iter_chunks(CHUNK_SIZE):
+                    for c in required - types.keys():
+                        if c in later.columns:
+                            types[c] = later.schema[c]
+                    if not required - types.keys():
+                        break
+                if missing := required - types.keys():
+                    raise ToolError("bad_expression", f"No field(s) {sorted(missing)} on {view.name}.",
+                                    hint="Check field names with topic_stats.")
+        if absent := required.difference(chunk.columns):
+            chunk = chunk.with_columns([pl.lit(None, dtype=types[c]).alias(c) for c in absent])
+        yield chunk
+
+
 @_tool(read_only=True, long_running=True)
 def find_events(bag: str, topic: str, where: str, start: float | None = None, end: float | None = None,
                 min_duration_ms: float = 0.0, limit: int = 50) -> dict[str, Any]:
@@ -1560,7 +1612,9 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     Methods that look across rows (rolling, shift, diff, cum_*, mean, over)
     are rejected. Consecutive matching messages form one interval, also across
     chunk boundaries; intervals shorter than ``min_duration_ms`` are dropped.
-    Returns start/end seconds from the bag's first message and message counts.
+    Windows include both endpoints. Absent values are null and only a true
+    condition matches. Returns start/end seconds from the bag's first message
+    and message counts.
     """
     import numpy as np
     import polars as pl
@@ -1570,6 +1624,11 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     info = _topic_info(bf, topic)
     _check_decodable(bf, [topic])
     expr = _compile_row_wise(where)
+    if not isinstance(expr, pl.Expr):
+        raise ToolError("bad_expression", "Pass a row-wise Polars expression.",
+                        hint='Compare against a value, e.g. pl.col("x") > 1.0')
+    if not math.isfinite(min_duration_ms) or min_duration_ms < 0:
+        raise ToolError("invalid_arguments", "min_duration_ms must be finite and nonnegative.")
     s, e, s_ns, e_ns = _window(bf, start, end)
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
@@ -1597,13 +1656,12 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         open_count = 0
 
     seen = 0
-    for chunk in _view(bf, topic, s_ns, e_ns + 1).iter_chunks(CHUNK_SIZE):
+    for chunk in _event_chunks(_view(bf, topic, s_ns, e_ns + 1), expr):
         ctx.tick(seen, info.message_count, "find_events")
-        if chunk.height == 0:
-            continue
         seen += chunk.height
         try:
-            mask_s = chunk.select(expr.alias("_m")).to_series()
+            # Include a full-height column to broadcast a scalar expression.
+            mask_s = chunk.select("timestamp_ns", expr.alias("_m"))["_m"]
         except Exception as ex:  # noqa: BLE001
             raise ToolError("bad_expression", f"{type(ex).__name__}: {ex}",
                             hint="Check field names with topic_stats.") from ex
@@ -1641,7 +1699,8 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
 
     Use it around an event ("why did the robot stop at 222 s?"): pass a
     window a few seconds either side. Counts messages per topic in the window
-    without decoding, and lists health issues whose time range overlaps it.
+    without decoding, including both endpoints, and lists health issues
+    whose time range overlaps it.
     Uses the cached health report (one full pass per bag, then instant).
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
     has its full count in ``*_total`` and says how to get the rest.
@@ -1676,8 +1735,8 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
     issues_kept, imeta = budget.cap_list(
         overlapping, 30, hint="Most severe first, then earliest. Narrow start/end to see the rest.")
     out = {
-        "bag": str(bf.path), "window": {"start_sec": round(s, 6), "end_sec": round(e, 6),
-                                         "duration_sec": round(win_dur, 6)},
+        "bag": str(bf.path), "window": {"start_sec": round(s, 9), "end_sec": round(e, 9),
+                                         "duration_sec": round(win_dur, 9)},
         "messages_in_window": total,
         "active_topics": topics_kept, "active_topics_total": tmeta["total"],
         "silent_topics": silent_kept, "silent_topics_total": smeta["total"],
@@ -1776,10 +1835,13 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 
     ``method``: ``nearest`` (default), ``interpolate`` or ``sample_and_hold``.
     ``anchor`` is the topic whose timestamps define the rows (default: the
-    highest-rate topic); ``tolerance_ms`` is the largest time difference
-    that still counts as a match. Writes the table in chunks.
+    highest-rate topic). Windows include both endpoints. Only ``nearest``
+    limits the time difference to ``tolerance_ms`` (inclusive, later wins
+    ties). Holds and interpolation can span long gaps. Writes in chunks.
     Returns the Parquet path, row count, ``match_rate`` (the share of rows
-    where each topic has a value; NaN isn't one), and a five-row preview.
+    where each topic has a value), and a preview of up to five rows and
+    twelve columns. Unmatched anchors stay in the table. Missing numbers
+    may be NaN in Parquet and appear as null in the JSON preview.
     Columns are ``<topic>__<field>``.
     ``left_out_columns`` lists fields that started too late in a large
     topic for the table to hold.
@@ -1792,7 +1854,17 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     ctx = _ctx()
     bf = _open_bag(bag)
     if len(topics) < 2:
-        raise ToolError("invalid_arguments", "Pass at least two topics to sync.")
+        raise ToolError("invalid_arguments", "Pass at least two distinct topics to sync, without duplicates.")
+    # Even disjoint fields can't share a key in the per-topic match rates.
+    prefixes = {}
+    for name in topics:
+        prefix = name.lstrip("/").replace("/", "_")
+        if prefix in prefixes:
+            raise ToolError("invalid_arguments", f"Topics {prefixes[prefix]!r} and {name!r} share the "
+                            f"sync prefix {prefix!r}.", hint="Use distinct topics or export separately.")
+        prefixes[prefix] = name
+    if not math.isfinite(tolerance_ms) or tolerance_ms < 0:
+        raise ToolError("invalid_arguments", "tolerance_ms must be finite and nonnegative.")
     if method not in ("nearest", "interpolate", "sample_and_hold"):
         raise ToolError("invalid_arguments", f"Unknown method {method!r}.",
                         hint="Use nearest, interpolate or sample_and_hold.")
@@ -1860,7 +1932,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                     matched[pfx] = matched.get(pfx, 0) + int(n)
                 if not preview:
                     show = chunk.columns[:12]
-                    preview = [{k: budget.round_sig(v) for k, v in row.items()}
+                    # Alignment promotes nullable ROS clock fields to floats. Rounding
+                    # epoch seconds to six significant digits can shift time by minutes.
+                    preview = [{k: None if isinstance(v, float) and not math.isfinite(v) else v
+                                for k, v in row.items()}
                                for row in chunk.select(show).head(5).to_dicts()]
                 table = chunk.to_arrow()
                 if writer is None:
@@ -1884,7 +1959,13 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         "path": str(final / "synced.parquet"), "rows": rows,
         "match_rate": {p: round(n / rows, 4) for p, n in matched.items()},
         "preview": preview,
+        "columns_total": len(writer.schema.names),
+        "preview_columns_truncated": len(writer.schema.names) > len(preview[0]),
     }
+    if method != "nearest":
+        out["tolerance_note"] = (
+            f"{method} ignores tolerance_ms and can span long gaps. Use nearest for a maximum time difference."
+        )
     if empty:
         out["no_messages"] = empty
         out["no_messages_note"] = "These topics have no messages in the window, so the table has no columns for them."
@@ -1980,12 +2061,13 @@ def compare_bags(a: str, b: str) -> dict[str, Any]:
 
 @_tool(read_only=True, long_running=True)
 def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
-    """Quality-check one bag or every bag under a folder; optionally check them against a contract.
+    """Quality-check one bag or every .mcap under a folder, optionally against a contract.
 
-    Returns pass/fail and issues per bag (up to 50 bags). ``contract`` is a
-    contract file (``resurrector contract init`` writes one from a good bag);
-    with it each bag also gets its violations (missing topics, rates out of
-    range).
+    ``passed`` requires at least one bag, no QC errors and no contract
+    violations. ``summary`` covers every bag. Details show up to 50 bags
+    and up to 50 contract results. Both previews put errors first
+    independently. Match them by path.
+    ``resurrector contract init`` writes a contract from a good bag.
     """
     from resurrector.core.qc import run_qc as _run_qc
 
@@ -1996,9 +2078,17 @@ def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
     ctx.tick(message="run_qc")
     report = _run_qc([p]).to_dict()
     bags = report.get("bags") or report.get("results") or []
+    bags.sort(key=lambda b: not any(i["severity"] == "error" for i in b["issues"]))
     kept, meta = budget.cap_list(bags, QC_BAG_CAP, hint="Pass a narrower folder.")
     out = {"path": str(p), **{k: v for k, v in report.items() if k not in ("bags", "results")},
-           "bags": kept, "bags_total": meta["total"]}
+           "bags": kept, "bags_total": meta["total"],
+           "passed": bool(bags) and report["summary"]["n_errors"] == 0}
+    if not bags:
+        out["hint"] = "No bags found. Pass a recording or a folder containing .mcap files."
+    if meta.get("truncated"):
+        out["bags_truncated"] = True
+        out["truncated"] = True
+        out["hint"] = meta["hint"]
     if contract:
         from resurrector.core.contract import check_contract, load_contract
         from resurrector.core.exceptions import ContractError
@@ -2008,16 +2098,25 @@ def run_qc(path: str, contract: str | None = None) -> dict[str, Any]:
         except (ContractError, RuntimeError) as e:  # RuntimeError: a .yaml contract without pyyaml
             raise ToolError("invalid_arguments", str(e),
                             hint="Fix the contract file; `resurrector contract init` writes a valid one.") from None
-        checks = []
-        for entry in kept:
-            bag_path = entry.get("path") or entry.get("bag_path")
-            if not bag_path:
-                continue
+        # The preview cap must never limit the gate. Keep bounded detail
+        # with failures first, even if the byte budget trims it again.
+        failed, passed = [], []
+        n_failed = 0
+        for entry in bags:
+            bag_path = entry["bag_path"]
             ctx.tick(message="contract")
-            r = check_contract(bag_path, c).to_dict()
-            checks.append({"bag": bag_path, **r})
+            result = check_contract(bag_path, c)
+            if not result.passed:
+                n_failed += 1
+            details = passed if result.passed else failed
+            if len(details) < QC_BAG_CAP:
+                details.append({"bag": bag_path, **result.to_dict()})
+        out["summary"].update(n_contract_checked=len(bags), n_contract_failed=n_failed)
+        out["passed"] = out["passed"] and not n_failed
         out["contract"] = str(_resolve(contract))
-        out["contract_results"] = checks
+        out["contract_results"] = (failed + passed)[:QC_BAG_CAP]
+        if meta.get("truncated"):
+            out["contract_results_truncated"] = True
     return out
 
 

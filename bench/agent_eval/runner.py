@@ -53,7 +53,7 @@ from typing import Any
 import yaml
 
 from bench.agent_eval import REPO, RESULTS_DIR, TASKS_FILE, arms, checkers, runs_home, transcript, truth
-from bench.agent_eval.bags import all_bags
+from bench.agent_eval.bags import all_bags, build_robotics
 from bench.results_table import write_csv
 
 RSS_LIMIT_BYTES = 8 * 1024**3
@@ -652,7 +652,7 @@ def _run_session(set_name, task_ids, arm_list, reps, hosts, dry_run, hs, src, la
     if found and not dry_run:
         raise SystemExit("instruction files would apply to every run (R3-15); move them aside first: "
                          + ", ".join(str(p) for p in found))
-    bags = all_bags()
+    bags = build_robotics() if set_name == "robotics" else all_bags()
     missing = sorted({t["bag"] for t in tasks if bags[t["bag"]].problem})
     if missing:
         raise SystemExit(f"bags not available: {', '.join(missing)} (see bench/download_datasets.sh)")
@@ -745,8 +745,10 @@ def rescore(out_dir: Path, log=None, bags: dict | None = None) -> Path:
         by_id = {t["id"]: t for t in tasks}
         settings = meta.get("settings", {})
         hs = arms.HostSettings(**{k: v for k, v in settings.items() if k in vars(arms.HostSettings())})
+        if bags is None:
+            bags = build_robotics() if meta.get("set") == "robotics" else all_bags()
         s = Session(meta["run_id"], out_dir, runs_home() / "runs" / meta["run_id"], doc,
-                    bags if bags is not None else all_bags(), arms.existing_envs(), REPO, hs,
+                    bags, arms.existing_envs(), REPO, hs,
                     bool(meta.get("dry_run")), skills=meta.get("skills") or arms.skill_names(REPO))
         pres = s.record_root / "prescribed.json"
         if not pres.is_file():

@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from bench.agent_eval import REPO, runs_home
+from bench.agent_eval.robotics.recordings import write_arm_bag, write_contact_bag, write_drive_bag
 
 # Generated with sample_bag.generate_bag(BagConfig(**spec)). Times are
 # deliberately off the round seconds so an agent can't guess them.
@@ -40,8 +41,9 @@ SYNTHETIC: dict[str, dict] = {
                "gap_start_sec": 11.2, "gap_duration_sec": 1.7},
 }
 
-# Built by the test fixtures' own writers, so the eval and the tests agree on them.
-FIXTURES = ("sync_fast_vs_slow", "undecodable")
+# Small fixtures shared by the eval and its tests.
+ROBOTICS = {"drive": (write_drive_bag, 2), "arm_imu": (write_arm_bag, 1), "contact": (write_contact_bag, 2)}
+FIXTURES = ("sync_fast_vs_slow", "undecodable", *ROBOTICS)
 
 # Keys for the baseline suite of bench/run.py (relative to $ROSDATA).
 REAL: dict[str, str] = {
@@ -138,6 +140,21 @@ def _fixture_modules():
     return sync_fixtures, undecodable_bag
 
 
+def build_robotics(out: Path | None = None) -> dict[str, Bag]:
+    """Generate the standalone robotics set without the pilot bags or rosbags."""
+    out = out or bags_dir()
+    out.mkdir(parents=True, exist_ok=True)
+    generated = {}
+    for key, (writer, version) in ROBOTICS.items():
+        path = out / f"{key}.mcap"
+        spec = {"generator": writer.__name__, "version": version}
+        if not _spec_matches(path, spec):
+            writer(path)
+            _write_spec(path, spec)
+        generated[key] = Bag(key, path, "fixture", path.stat().st_size, spec=spec)
+    return generated
+
+
 def build_generated(out: Path | None = None) -> dict[str, Bag]:
     """Write the synthetic and fixture bags that are missing or out of date."""
     from resurrector.demo.sample_bag import BagConfig, generate_bag
@@ -174,6 +191,7 @@ def build_generated(out: Path | None = None) -> dict[str, Bag]:
         undecodable_bag.write_msg_folder(msg_dir)
         _write_spec(path, spec)
     bags["undecodable"] = Bag("undecodable", path, "fixture", path.stat().st_size, msg_dir=msg_dir, spec=spec)
+    bags.update(build_robotics(out))
     return bags
 
 

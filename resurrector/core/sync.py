@@ -144,6 +144,14 @@ SYNC_METHODS = ("nearest", "interpolate", "sample_and_hold")
 _METHODS = SYNC_METHODS  # the old private name
 
 
+def _sync_column(prefix: str, field: str, occupied: set | dict) -> str:
+    """Shared prefixes are fine if the actual output columns differ."""
+    column = f"{prefix}__{field}"
+    if column in occupied:
+        raise ValueError(f"Two topics would write the same sync column {column!r}. Export them separately.")
+    return column
+
+
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
@@ -166,10 +174,8 @@ def synchronize(
     Args:
         topic_views: dict mapping topic name -> TopicView.
         method: ``"nearest"`` | ``"interpolate"`` | ``"sample_and_hold"``.
-        tolerance_ms: max time difference between an anchor sample and
-            the matched non-anchor sample, in milliseconds. Used by
-            ``nearest`` for the lookahead window and by all methods for
-            "no match" detection.
+        tolerance_ms: maximum time difference for a ``nearest`` match,
+            in milliseconds. Holding and interpolation ignore this limit.
         anchor: topic name to use as the time reference. Defaults to
             the highest-frequency topic per the topic metadata.
         engine: ``"eager"`` (load everything, v0.3.x behavior),
@@ -370,6 +376,7 @@ def _iter_eager(
     ``engine="streaming"`` for large bags.
     """
     dfs: dict[str, pl.DataFrame] = {}
+    occupied: set[str] = set()
     for name, view in topic_views.items():
         # Eager engine MUST materialize. The LargeTopicError guard
         # would refuse big topics under the contract; pass force=True
@@ -383,7 +390,8 @@ def _iter_eager(
             if col == "timestamp_ns":
                 renamed[col] = col
             else:
-                renamed[col] = f"{safe_name}__{col}"
+                renamed[col] = _sync_column(safe_name, col, occupied)
+                occupied.add(renamed[col])
         dfs[name] = df.rename(renamed)
 
     if not dfs:
@@ -758,7 +766,7 @@ def _streaming_schema(
                 if name == anchor:
                     out[col] = dtype
                 continue
-            out_col = f"{prefix}__{col}"
+            out_col = _sync_column(prefix, col, out)
             out[out_col] = _output_dtype(dtype, name == anchor, method)
             if name != anchor and out[out_col] == pl.Float64:
                 as_float.append(out_col)

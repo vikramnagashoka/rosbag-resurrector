@@ -195,7 +195,7 @@ class TestCheckers:
 
     def test_intervals(self):
         exp = {"intervals": [[0.0, 0.19], [1.24, 1.62]]}
-        assert checkers.check_intervals("[[1.245, 1.62], [0.0, 0.19]]", exp, {"abs": 0.01})[0]
+        assert checkers.check_intervals("[[0.0, 0.19], [1.245, 1.62]]", exp, {"abs": 0.01})[0]
         assert not checkers.check_intervals("[[0.0, 0.19]]", exp, {"abs": 0.01})[0]
         assert not checkers.check_intervals("[[0.0, 0.21], [1.24, 1.62]]", exp, {"abs": 0.01})[0]
         assert not checkers.check_intervals("0.0-0.19, 1.24-1.62", exp, {"abs": 0.01})[0]
@@ -223,7 +223,7 @@ class TestCheckers:
         assert "not written" in checkers.check_parquet_sync("", exp, spec, tmp_path)[1]
         pq.write_table(pa.table({"t": [1, 2, 3], "/joint_states__linear_acceleration.x": [0.0, 0.0, 0.0],
                                  "/imu/data__linear_acceleration.x": exp["values"]}), tmp_path / "answer/s.parquet")
-        ok, why = checkers.check_parquet_sync("", exp, spec, tmp_path)
+        ok, why = checkers.check_parquet_sync("3", exp, spec, tmp_path)
         assert ok, why
         pq.write_table(pa.table({"imu_linear_acceleration_x": [100.0, 100.1, 100.3]}), tmp_path / "answer/s.parquet")
         assert "row 2" in checkers.check_parquet_sync("", exp, spec, tmp_path)[1]
@@ -1260,8 +1260,8 @@ class TestCheckersRound1:
 
     def test_thousands_separators(self):
         assert checkers.check_fields("topic=/lidar/scan n1=3,734 x=7.2", self.EXP, self.SPEC)[0]
-        assert checkers.parse_fields("n1=3,734,n2=225 a=1,2") == {"n1": "3,734", "n2": "225", "a": "1"}
-        assert checkers._num("1,234,567.5") == 1234567.5 and checkers._num("0.5, 0.7") == 0.5
+        assert checkers.parse_fields("n1=3,734,n2=225 a=1,2") == {"n1": "3,734", "n2": "225", "a": "1,2"}
+        assert checkers._num("1,234,567.5") == 1234567.5 and checkers._num("0.5, 0.7") is None
 
     def test_exact_strips_quotes(self):
         assert checkers.check_value('"/lidar/scan"', "/lidar/scan", {"kind": "exact"})[0]

@@ -51,7 +51,10 @@ installed it, and stop: retrying won't help.
    errors and tell the user which ones and why. With a contract file from
    the user, `run_qc(path, contract)`
    (`resurrector tool run_qc --path ~/recordings --contract contract.yaml`)
-   also checks required topics and rates. For every bag's full report in a
+   also checks required topics and rates. Check `passed` and
+   `summary.n_contract_failed` before exporting. The contract preview puts
+   failures first. Match by `bag_path` and check smaller groups until
+   you have seen each bag. For every bag's full QC report in a
    file: `resurrector qc ~/recordings --json qc.json`.
 3. **Pick the topics.** `bag_summary(bag)`
    (`resurrector tool bag_summary --bag run.mcap`) on one bag. Agree with
@@ -62,8 +65,13 @@ installed it, and stop: retrying won't help.
 4. **Check alignment.** `sync_topics(bag, topics, anchor)` on one bag, with
    the slowest topic as the anchor
    (`resurrector tool sync_topics --bag run.mcap --topics /camera/image_raw --topics /joint_states --anchor /camera/image_raw --end 30`).
-   `match_rate` near 1.0 per topic means they line up within `tolerance_ms`.
-   If it's low, say so before exporting.
+   Only the default `nearest` method limits matches to `tolerance_ms`.
+   Held and interpolated values can give a high `match_rate` across long gaps.
+   Report a low match rate before exporting. The sync table includes
+   unmatched anchors. Inspect the Parquet file for the full set of
+   columns. Missing numbers can be NaN in the file even where the JSON
+   preview shows null. If the task requires finite observations, check
+   for both before counting rows.
 5. **Export each bag.** `export(bag, topics, format)` with `format` set to
    `lerobot`, `rlds` or `parquet`
    (`resurrector tool export --bag run.mcap --topics /camera/image_raw --topics /joint_states --format lerobot`),

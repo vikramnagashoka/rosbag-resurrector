@@ -150,13 +150,14 @@ def _norm(v: Any) -> Any:
     return v
 
 
-def _same_path(got: Any, want: Any) -> bool:
-    """A relative path the agent passed names the same file as the prescribed absolute one."""
-    return isinstance(got, str) and isinstance(want, str) and want.endswith(got.lstrip("./")) and bool(got)
-
-
-def _same(got: Any, want: Any) -> bool:
-    return _norm(got) == _norm(want) or _same_path(got, want)
+def _same(arg: str, got: Any, want: Any) -> bool:
+    """A relative bag or definitions path may match. Never suffix-match ROS topic names."""
+    if _norm(got) == _norm(want):
+        return True
+    if arg not in ("bag", "path") or not isinstance(got, str) or not isinstance(want, str):
+        return False
+    path = Path(got)
+    return bool(path.parts) and not path.is_absolute() and Path(want).parts[-len(path.parts):] == path.parts
 
 
 MISSING = "<missing>"   # left out, and the tool has no default (the call can't have worked)
@@ -190,7 +191,7 @@ def match_calls(presc: list[dict], made: list[dict], defaults: dict[str, dict] |
                 continue
             got = _args(c)
             d = None if defaults is None else defaults.get(p["tool"], {})
-            score = sum(1 for k, want in args.items() if _same(_effective(got, k, d)[0], want))
+            score = sum(1 for k, want in args.items() if _same(k, _effective(got, k, d)[0], want))
             pairs.append((-score, not _ok(c), _i(c.get("seq", j)), i, j))
     used_p, used_c, out = set(), set(), []
     for _neg, _bad, _seq, i, j in sorted(pairs):
@@ -235,6 +236,9 @@ def rule_args(rows, calls, tasks, expanded: dict[str, list[dict]] | None = None,
             for k in names:
                 if any(c["tool"] == tool and k in _args(c) for c in made):
                     tried[(r["task"], tool, k)][arm] += 1
+        # The threshold counts runs, not calls. A t10 agent using a wrong
+        # window on both topics casts one vote for that window.
+        disagreements, omissions = set(), set()
         for p, c in match_calls(presc, made, defaults, skip):
             got_args = _args(c)
             d = None if defaults is None else defaults.get(p["tool"], {})
@@ -242,11 +246,15 @@ def rule_args(rows, calls, tasks, expanded: dict[str, list[dict]] | None = None,
                 if k in skip.get(p["tool"], []) or (isinstance(want, str) and "{" in want):
                     continue  # not an argument yet, or a placeholder not expanded
                 got, left_out = _effective(got_args, k, d)
-                if not _same(got, want):
-                    key = json.dumps(_norm(got), sort_keys=True)
-                    tally[(r["task"], p["tool"], k)][arm][key] += 1
+                if not _same(k, got, want):
+                    vote = (p["tool"], k, json.dumps(_norm(got), sort_keys=True))
+                    disagreements.add(vote)
                     if left_out:
-                        omitted[(r["task"], p["tool"], k)][key] += 1
+                        omissions.add(vote)
+        for tool, arg, value in disagreements:
+            tally[(r["task"], tool, arg)][arm][value] += 1
+        for tool, arg, value in omissions:
+            omitted[(r["task"], tool, arg)][value] += 1
     candidates = []
     for (task, tool, arg), arms_ in tally.items():
         for value in {v for c in arms_.values() for v in c}:
@@ -275,12 +283,24 @@ def _verdict(name: str, per_arm: dict) -> dict[str, Any]:
             "arms": per_arm}
 
 
+def _invalid_for_decisions(row: dict) -> bool:
+    """Setup and host failures do not measure how agents use the tools."""
+    return row.get("status") in ("host_error", "harness_error") or any(
+        row.get(key) for key in ("init_problems", "isolation_problems", "leak_suspects")
+    )
+
+
 def decision_rules(rows, calls, tasks, expanded=None, defaults=None) -> list[dict]:
     res_rows = [r for r in rows if str(r["arm"]) in ("2", "3")]
     if not res_rows:
         return []
-    return [rule_merge(rows, calls, tasks), rule_triage(rows, calls, tasks),
-            rule_read_series(rows, calls, tasks), rule_args(rows, calls, tasks, expanded, defaults)]
+    valid = [r for r in res_rows if not _invalid_for_decisions(r)]
+    slots = {r["slot"] for r in valid}
+    calls = [c for c in calls if c["slot"] in slots]
+    # Merge and argument votes come only from calls. Keep all rows in their
+    # denominator so invalidating a run cannot lower the two-thirds threshold.
+    return [rule_merge(res_rows, calls, tasks), rule_triage(valid, calls, tasks),
+            rule_read_series(valid, calls, tasks), rule_args(res_rows, calls, tasks, expanded, defaults)]
 
 
 # ---------------------------------------------------------------- summaries
@@ -472,6 +492,11 @@ def write_report(out_dir: Path, rows: list[dict], calls: list[dict], tasks: list
                   f"`agrees_with`): {', '.join(agree)}. A Resurrector-arm win there is partly by construction.\n")
     if rules:
         md.append("\n## Decision rules\n")
+        excluded = sum(_invalid_for_decisions(r) for r in rows if str(r["arm"]) in ("2", "3"))
+        if excluded:
+            md.append(f"Excluded {excluded} runs in arms 2 and 3 from decision evidence due to host or harness "
+                      "errors, setup or isolation problems, or suspected leaks. The tables above still include "
+                      "every run. The two-thirds voting threshold still uses the full run count.\n")
         md += [_rule_line(r) for r in rules]
         md.append("")
     flagged = [r for r in rows if r["init_problems"] or r["isolation_problems"] or r["leak_suspects"]
