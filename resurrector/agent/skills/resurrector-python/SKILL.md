@@ -101,7 +101,8 @@ project).
    `sync_topics` and `export` tools (`resurrector tool export --bag run.mcap --format parquet`)
    do the same without code.
 8. **Health in code.** `bf.health_report()` is one streaming pass; read
-   `.score`, `.issues` and `.topic_scores`.
+   `.score`, `.issues` and `.topic_scores`. For other thresholds pass
+   `config=HealthConfig(...)` (from `resurrector.ingest.health_check`).
 
 ## Pitfalls
 

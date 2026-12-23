@@ -59,7 +59,7 @@ tasks:
     answer: "topic=<topic name> start=<seconds> end=<seconds>"
     truth: {fn: drop_window, factor: 2.5}
     # 1.5x and 2.5x both clear the float margin; 2.5x was picked partly because
-    # health_check's time_gaps (2.0x the running mean interval) give the same
+    # health_check's time_gaps (messages missing by the median interval) give the same
     # span on this bag. NEEDS USER: keep, or pick the factor from the margin alone.
     agrees_with: health_check
     check:

@@ -344,33 +344,43 @@ Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-res
 
 ### Automatic Health Checks
 
-Every bag gets a quality score (0-100) detecting real-world problems:
+Every bag and every topic gets a quality score (0-100), and every point off has an issue that says why:
 
-- **Dropped messages** — catches the classic rosbag buffer overflow
-- **Time gaps** — detects sensor disconnects and recording interruptions
-- **Out-of-order timestamps** — flags clock sync issues
-- **Partial topics** — topics that don't span the full recording
+- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
+- **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
+- **Rate drops** — a stretch where a topic published more slowly
+- **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
+- **Partial topics** — topics that start late, end early or recorded no messages
 - **Message size anomalies** — sudden changes indicating corruption or config changes
 
 ```python
 report = bf.health_report()
-# Health Score: 87/100
-# /lidar/points has 47 gaps > 200ms
-# Recommendation: increase buffer size or reduce recording frequency
+print(f"Health score: {report.score}/100")
+for issue in report.issues:
+    print(issue.topic, issue.message)
+# Health score: 95/100
+# /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
+# /lidar/scan Gap of 500.0ms detected (~4 missing messages)
+# /lidar/scan Gap of 700.0ms detected (~6 missing messages)
+# /lidar/scan Gap of 400.0ms detected (~3 missing messages)
+# /lidar/scan About 15 of 94 messages missing (16.0%), in 2 short drops and 3 gaps. Typical interval: 100.0ms
+# /tf Recorded no messages
 ```
+
+"Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
 ```python
-from resurrector.ingest.health_check import HealthChecker, HealthConfig
+from resurrector.ingest.health_check import HealthConfig
 
 config = HealthConfig(
     rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%)
-    gap_multiplier=3.0,           # 3x expected period for gap detection (default: 2x)
+    gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
 )
-checker = HealthChecker(config)
+report = bf.health_report(config=config)
 ```
 
 ### Pandas-Like API
@@ -920,7 +930,7 @@ npm install && npm run build
 Contributions welcome! Key extension points:
 
 - **New export formats**: Add a method to `resurrector/core/export.py`
-- **New health checks**: Add a method to `resurrector/ingest/health_check.py`
+- **New health checks**: Add a `_..._result` function to `resurrector/ingest/health_check.py` and call it from `finalize_state`
 - **New transforms**: Add to `resurrector/core/transforms.py`
 - **New topic groups**: Add patterns to `resurrector/core/topic_groups.py`
 - **ROS1 support**: Implement a `ROS1Parser` in `resurrector/ingest/parser.py`
