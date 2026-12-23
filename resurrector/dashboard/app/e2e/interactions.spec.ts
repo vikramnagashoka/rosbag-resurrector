@@ -349,10 +349,10 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
 
-    // Stats — table with the sampled-points footer.
+    // Stats — the footer says how many messages the numbers come from.
     await page.getByRole('button', { name: /Statistics/ }).click()
     await expect(page.locator('.nb-table').first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(/sampled points/)).toBeVisible()
+    await expect(page.getByText(/^From all \d+ messages/)).toBeVisible()
 
     // Sync — aligned head() via /api/bags/:id/sync.
     await page.getByRole('button', { name: /Synchronize/ }).click()

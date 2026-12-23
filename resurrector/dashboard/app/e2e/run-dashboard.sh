@@ -135,6 +135,14 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 "${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/undecodable_bag.py" \
   "${E2E_ROOT}/undecodable_demo.mcap" "${E2E_ROOT}/ws/src"
 
+# The bag whose values say when they were recorded, for the specs that check
+# what a plot, a readout or a table shows (e2e/knownBag.ts). Not indexed
+# here, and not named like a bag, so a scan of this folder leaves the visual
+# baselines' bag list alone; the specs upload it. It starts in 2020, before
+# the others, so the scene demo stays the first bag.
+"${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/known_values_bag.py" \
+  "${E2E_ROOT}/known_values.fixture" 1600000000000000000
+
 # Pre-index so the Library page shows the bag immediately.
 "${RESURRECTOR_CMD}" scan "${E2E_ROOT}" --db "${E2E_ROOT}/index.db" >/dev/null 2>&1 || true
 

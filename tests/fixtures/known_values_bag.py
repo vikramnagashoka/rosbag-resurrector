@@ -18,7 +18,7 @@ data instead of against another code path:
 
 Run (the e2e launcher does)::
 
-    python tests/fixtures/known_values_bag.py OUT.mcap
+    python tests/fixtures/known_values_bag.py OUT.mcap [START_NS]
 """
 
 from __future__ import annotations
@@ -45,8 +45,7 @@ _JOINTS = ("std_msgs/Header header\nstring[] name\nfloat64[] position\nfloat64[]
 _IMAGE = "std_msgs/Header header\nstring format\nuint8[] data" + _HEADER
 
 
-def _header(t_ns: int) -> dict:
-    t = T0 + t_ns
+def _header(t: int) -> dict:
     return {"stamp": {"sec": t // 10**9, "nanosec": t % 10**9}, "frame_id": "base"}
 
 
@@ -62,7 +61,7 @@ def _jpeg(number: int) -> bytes:
     return out.getvalue()
 
 
-def write_known_values_bag(path: Path) -> Path:
+def write_known_values_bag(path: Path, t0: int = T0) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     events: list[tuple[int, str, str, dict]] = []
@@ -80,17 +79,17 @@ def write_known_values_bag(path: Path) -> Path:
         t = i * 100_000_000
         joints = 2 if i < 50 else 3
         events.append((t, "/joints_grow", "joints", {
-            "header": _header(t), "name": [f"joint_{k}" for k in range(joints)],
+            "header": _header(t0 + t), "name": [f"joint_{k}" for k in range(joints)],
             "position": [k + t / 1e9 for k in range(joints)], "velocity": [], "effort": [],
         }))
         events.append((t, "/wide", "list", {"data": [float(k) for k in range(200)]}))
     for i in range(DURATION_SEC * 3):
         t = i * 333_000_000
         frame = b"not a jpeg" if i == BAD_FRAME else _jpeg(i)
-        events.append((t, "/cam_a", "image", {"header": _header(t), "format": "jpeg", "data": frame}))
+        events.append((t, "/cam_a", "image", {"header": _header(t0 + t), "format": "jpeg", "data": frame}))
     for i in range(DURATION_SEC):
         t = i * 1_000_000_000
-        events.append((t, "/cam_b", "image", {"header": _header(t), "format": "jpeg", "data": _jpeg(100 + i)}))
+        events.append((t, "/cam_b", "image", {"header": _header(t0 + t), "format": "jpeg", "data": _jpeg(100 + i)}))
     events.sort(key=lambda e: e[0])
 
     with open(path, "wb") as f:
@@ -102,10 +101,10 @@ def write_known_values_bag(path: Path) -> Path:
             "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", _IMAGE),
         }
         for t, topic, schema, msg in events:
-            w.write_message(topic, schemas[schema], msg, log_time=T0 + t, publish_time=T0 + t)
+            w.write_message(topic, schemas[schema], msg, log_time=t0 + t, publish_time=t0 + t)
         w.finish()
     return path
 
 
 if __name__ == "__main__":
-    print(write_known_values_bag(Path(sys.argv[1])))
+    print(write_known_values_bag(Path(sys.argv[1]), *map(int, sys.argv[2:3])))
