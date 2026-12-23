@@ -13,6 +13,7 @@ import struct
 import threading
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -732,10 +733,18 @@ def _decode_with(
         return _decode_failure(msg_type, data, exc, failures)
 
 
+# Set by a caller that has to report failures itself (an agent never sees the
+# log): ``{message type: [count, first error]}``, filled as messages are read.
+DECODE_FAILURES: ContextVar[dict[str, list]] = ContextVar("resurrector_decode_failures")
+
+
 def _decode_failure(
     msg_type: str, data: bytes, exc: Exception, failures: "_FailureLog | None" = None,
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
+    seen = DECODE_FAILURES.get(None)
+    if seen is not None:
+        seen.setdefault(msg_type, [0, str(exc)])[0] += 1
     if failures is None or failures.first(msg_type):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     if isinstance(exc, (CDRParseError, CDRDecodeError)):

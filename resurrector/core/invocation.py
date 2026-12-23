@@ -443,6 +443,17 @@ def extra_install_command(*extras: str, python: str | None = None) -> str:
     return extra_install(*extras, python=python).command
 
 
+def package_install_command(package: str) -> str | None:
+    """The command that adds another package to this install, or None when nothing
+    added would last (a temporary copy, the desktop app)."""
+    kind = install_kind()
+    if kind == "frozen" or kind in TEMPORARY_KINDS:
+        return None
+    if kind == "pipx":
+        return shell_line(["pipx", "inject", _install_prefix().name, package])
+    return shell_line(_pip_argv(package, kind))
+
+
 def pip_install_command(*extras: str) -> str:
     """``pip install '<pkg>[extras]'``, for a new environment (not this install)."""
     req = _requirement(extras)

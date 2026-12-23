@@ -364,8 +364,9 @@ class BagIndex:
                 results.append(bag)
             return results
 
-    def search(self, query: str) -> list[dict[str, Any]]:
-        """Search bags using a simple query language.
+    def search(self, query: str, limit: int | None = 100) -> list[dict[str, Any]]:
+        """Search bags using a simple query language. Newest first, at most
+        ``limit`` of them (None: all).
 
         Supported syntax:
             - topic:/camera/rgb — has this topic
@@ -415,8 +416,8 @@ class BagIndex:
         where = " AND ".join(conditions) if conditions else "1=1"
         with self._lock:
             rows = self.conn.execute(f"""
-                SELECT * FROM bags b WHERE {where} ORDER BY b.start_time_ns DESC LIMIT 100
-            """, params).fetchall()
+                SELECT * FROM bags b WHERE {where} ORDER BY b.start_time_ns DESC LIMIT ?
+            """, [*params, 2**62 if limit is None else limit]).fetchall()
 
             cols = [desc[0] for desc in self.conn.description]
             results = []

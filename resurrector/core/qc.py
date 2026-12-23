@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
@@ -127,8 +127,13 @@ class QCReport:
 # ---------------------------------------------------------------------------
 
 
-def qc_single_bag(bag_path: str | Path) -> BagQCResult:
-    """Run QC on one bag. Wraps health_report + adds bag-level checks."""
+def qc_single_bag(
+    bag_path: str | Path, health: Callable[[BagFrame], Any] | None = None,
+) -> BagQCResult:
+    """Run QC on one bag. Wraps health_report + adds bag-level checks.
+
+    ``health``: see :func:`run_qc`.
+    """
     bag_path = user_path(bag_path)
     if not bag_path.exists():
         # Encode the missing-file as an issue rather than raising — fleet
@@ -152,7 +157,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
 
     try:
         bf = BagFrame(bag_path)
-        report = bf.health_report()
+        report = bf.health_report() if health is None else health(bf)
         meta = bf.metadata
     except Exception as e:
         return BagQCResult(
@@ -369,9 +374,20 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     return issues
 
 
+def bag_files(bags: list[str | Path]) -> list[Path]:
+    """The files :func:`run_qc` checks: ``bags``, with each folder's .mcap files in its place."""
+    files: list[Path] = []
+    for b in bags:
+        p = user_path(b)
+        files.extend(sorted(p.rglob("*.mcap")) if p.is_dir() else [p])
+    return files
+
+
 def run_qc(
     bags: list[str | Path],
     detect_anomalies: bool = False,
+    progress: Callable[[Path, int], None] | None = None,
+    health: Callable[[BagFrame], Any] | None = None,
 ) -> QCReport:
     """Run bag-side QC across N bags.
 
@@ -382,6 +398,12 @@ def run_qc(
             cross-bag outlier pass (``resurrector.core.anomaly``) and
             attach its issues + ranked "most suspicious bag" list. No-op
             for fewer than 3 bags.
+        progress: Called with each bag's path and position before it is
+            checked. An exception it raises stops the run.
+        health: Called instead of ``BagFrame.health_report()``, for a
+            caller with a cached report or progress of its own. Returns
+            an object with ``score`` and ``issues``. An exception it raises
+            counts as a bag that can't be read.
 
     Returns:
         :class:`QCReport` with per-bag results + fleet-level findings.
@@ -390,17 +412,14 @@ def run_qc(
     `bag_missing`/`bag_unreadable` issues so a partial fleet still yields
     a useful report.
     """
-    # Resolve directories to lists of bag paths
-    resolved: list[Path] = []
-    for b in bags:
-        p = user_path(b)
-        if p.is_dir():
-            resolved.extend(sorted(p.rglob("*.mcap")))
-        else:
-            resolved.append(p)
+    resolved = bag_files(bags)
 
     # Per-bag QC
-    bag_results = [qc_single_bag(p) for p in resolved]
+    bag_results = []
+    for i, p in enumerate(resolved):
+        if progress is not None:
+            progress(p, i)
+        bag_results.append(qc_single_bag(p, health))
 
     # Cross-bag QC — only on bags that opened cleanly
     bag_metas: list[tuple[str, Any]] = []

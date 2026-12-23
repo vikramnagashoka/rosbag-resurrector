@@ -41,7 +41,12 @@ class Severity(Enum):
 
 @dataclass
 class HealthIssue:
-    """A single quality issue detected in a bag or topic."""
+    """A single quality issue detected in a bag or topic.
+
+    ``start_time_ns``/``end_time_ns`` are the messages' own times. A float
+    of today's epoch seconds is off by up to 120 ns, so it can't be turned
+    back into them.
+    """
     check_name: str
     severity: Severity
     message: str
@@ -49,6 +54,15 @@ class HealthIssue:
     start_time_sec: float | None = None
     end_time_sec: float | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    start_time_ns: int | None = None
+    end_time_ns: int | None = None
+
+
+def _span_of(start_ns: int, end_ns: int) -> dict[str, Any]:
+    """An issue's time fields: epoch seconds, and the exact nanoseconds."""
+    start_ns, end_ns = int(start_ns), int(end_ns)
+    return {"start_time_sec": start_ns / 1e9, "end_time_sec": end_ns / 1e9,
+            "start_time_ns": start_ns, "end_time_ns": end_ns}
 
 
 @dataclass
@@ -685,7 +699,7 @@ def _rate_result(
                 config.completeness_threshold * (bag_end_ns - bag_start_ns)):
             message += f" All messages are between {late:.1f}s and {early:.1f}s."
         issue = HealthIssue(check, Severity.INFO, message, topic=topic,
-                            start_time_sec=at / 1e9, end_time_sec=(at + longest) / 1e9)
+                            **_span_of(at, at + longest))
         return _result(check, 100, [issue], irregular=True)
 
     expected = 1e9 / state.interval_ns
@@ -695,8 +709,7 @@ def _rate_result(
         message=(f"Message rate dropped to {n / (length / 1e9):.1f}Hz "
                  f"(expected ~{expected:.1f}Hz) for {length / 1e6:.0f}ms"),
         topic=topic,
-        start_time_sec=start / 1e9,
-        end_time_sec=end / 1e9,
+        **_span_of(start, end),
         details={"actual_hz": n / (length / 1e9), "expected_hz": expected},
     ) for length, start, end, n in state.slow.listed()]
     span = state.last_ts - state.first_ts
@@ -705,7 +718,7 @@ def _rate_result(
             check, Severity.WARNING,
             f"The rate dropped {state.slow.count} times, for {_percent(state.slow_ns, span)} of the time; "
             f"the {len(issues)} longest are listed",
-            topic=topic, start_time_sec=state.slow.first / 1e9, end_time_sec=state.slow.last / 1e9,
+            topic=topic, **_span_of(state.slow.first, state.slow.last),
             details={"count": state.slow.count, "expected_hz": expected},
         ))
     score = max(0.0, 100 * (1 - _RATE_COST * state.slow_ns / span)) if span else 100.0
@@ -726,8 +739,7 @@ def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, floa
             severity=Severity.ERROR if severe else Severity.WARNING,
             message=f"Gap of {length / 1e6:.1f}ms detected ({told})",
             topic=topic,
-            start_time_sec=start / 1e9,
-            end_time_sec=end / 1e9,
+            **_span_of(start, end),
             details={"gap_duration_ms": length / 1e6, "estimated_missing": missing},
         ))
     lost = state.missing / (state.missing + state.count) if state.missing else 0.0
@@ -748,8 +760,7 @@ def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, floa
                      f"({_percent(state.missing, state.missing + state.count)}), in {' and '.join(places)}. "
                      f"Typical interval: {_ms(state.interval_ns)}"),
             topic=topic,
-            start_time_sec=min(p.first for p in parts) / 1e9,
-            end_time_sec=max(p.last for p in parts) / 1e9,
+            **_span_of(min(p.first for p in parts), max(p.last for p in parts)),
             details={"missing": state.missing, "missing_percent": 100 * lost,
                      "drops": state.drops.count, "gaps": state.gaps.count},
         ))
@@ -764,8 +775,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
         severity=Severity.ERROR,
         message=f"Out-of-order timestamp: jumped backwards by {jump / 1e6:.1f}ms",
         topic=topic,
-        start_time_sec=start / 1e9,
-        end_time_sec=end / 1e9,
+        **_span_of(start, end),
         details={"jump_ms": -jump / 1e6},
     ) for jump, start, end in state.log_back.listed()]
     bad = state.log_back.count
@@ -773,7 +783,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
         issues.append(HealthIssue(
             check, Severity.ERROR,
             f"Log time jumped backwards {bad} times; the {len(issues)} largest jumps are listed",
-            topic=topic, start_time_sec=state.log_back.first / 1e9, end_time_sec=state.log_back.last / 1e9,
+            topic=topic, **_span_of(state.log_back.first, state.log_back.last),
             details={"count": bad},
         ))
     n = state.stamp_back.count
@@ -787,7 +797,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
             bad = max(bad, n)  # a message stored too late steps back in both: one fault
         issues.append(HealthIssue(
             check, Severity.INFO if many else Severity.WARNING, message, topic=topic,
-            start_time_sec=state.stamp_back.first / 1e9, end_time_sec=state.stamp_back.last / 1e9,
+            **_span_of(state.stamp_back.first, state.stamp_back.last),
             details={"count": n, "jump_ms": -largest / 1e6},
         ))
     return _result(check, 100 * (1 - _ORDER_COST * bad / max(state.count - 1, 1)), issues)
@@ -819,8 +829,7 @@ def _completeness_result(
             severity=severity,
             message=f"Topic starts {delay / 1e9:.1f}s after {part} start",
             topic=topic,
-            start_time_sec=bag_start_ns / 1e9,
-            end_time_sec=state.first_ts / 1e9,
+            **_span_of(bag_start_ns, state.first_ts),
             details={"delay_sec": delay / 1e9},
         ))
     if early > tolerance and not state.runs_after:
@@ -831,8 +840,7 @@ def _completeness_result(
             message=(f"Topic ends {early / 1e9:.1f}s before {part} end"
                      + (f". With {state.count} messages, that may be all it had to send" if unsure else "")),
             topic=topic,
-            start_time_sec=state.last_ts / 1e9,
-            end_time_sec=bag_end_ns / 1e9,
+            **_span_of(state.last_ts, bag_end_ns),
             details={"early_sec": early / 1e9},
         ))
     return _result(check, 100 if unsure else 100 * (1 - uncovered / bag_ns), issues)
@@ -860,8 +868,7 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
         severity=severity,
         message=message,
         topic=topic,
-        start_time_sec=state.size_off_span[0] / 1e9,
-        end_time_sec=state.size_off_span[1] / 1e9,
+        **_span_of(state.size_off_span[0], state.size_off_span[1]),
         details={
             "anomaly_count": state.size_off,
             "median_size": state.typical_size,
@@ -897,8 +904,7 @@ def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) 
                 severity=Severity.WARNING,
                 message=(f"Clock jump of {length / 1e9:.2f}s, or a pause in the recording: "
                          f"every topic is silent for that long"),
-                start_time_sec=start / 1e9,
-                end_time_sec=end / 1e9,
+                **_span_of(start, end),
                 details={"jump_sec": length / 1e9},
             ))
     return issues
