@@ -90,7 +90,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   (`dataset_info.json`, `features.json`, `.tfrecord` shards) that
   `tensorflow_datasets` opens. Bags with different topics, fields or image
   sizes are refused before a LeRobot export starts encoding.
-- **Dataset licence**: empty unless you set one, in the dataset's metadata
+- **Dataset license**: empty unless you set one, in the dataset's metadata
   and in `publish`.
 - **`--downsample`** keeps a topic's last message, so row counts can grow by
   one.
