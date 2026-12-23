@@ -131,6 +131,27 @@ test.describe('notebook: what was recorded', () => {
     await expect(cell).toContainText('Not plotted: data (200 numbers).', { timeout: 10_000 })
   })
 
+  test('compare starts with a bag that has the topic, and says which others don’t', async ({ page, request }) => {
+    // Would catch: a new Compare cell opening on "Bag '...' does not contain
+    // topic '...'", and a topic list that offers what the bags don't share.
+    const bags = await (await request.get('/api/bags')).json() as { id: number; path: string }[]
+    const paths = ['/undecodable_demo.mcap', '/known_values.mcap', '/scene_run_b.mcap', '/scene_demo.mcap']
+    const ids = paths.map(p => bags.find(b => b.path.endsWith(p))!.id)
+    // Bags without the topic first in the list, as in a library of mixed recordings.
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const all = await (await route.fetch()).json() as { id: number }[]
+      await route.fulfill({ json: ids.map(id => all.find(b => b.id === id)) })
+    })
+    await page.goto(`/n/nb-bag-${ids[3]}`)
+    await page.locator('.nb-chip', { hasText: 'Compare bags' }).click()
+    const cell = page.locator('.nb-compare')
+    await expect(cell.locator('.nb-cmp-bagchip.on')).toHaveText(['scene_run_b.mcap', 'scene_demo.mcap'])
+    await expect(cell.locator('.nb-chart polyline')).toHaveCount(2, { timeout: 15_000 })
+    await cell.getByRole('button', { name: 'known_values.mcap' }).click()
+    await expect(cell).toContainText('known_values.mcap has no /lidar/points.')
+    await expect(cell.getByRole('option', { name: '/ramp (in 1 of 3 bags)' })).toHaveAttribute('disabled')
+  })
+
   test('sync shows exact timestamps and the column names of bf.sync', async ({ page }) => {
     // Would catch: nanoseconds rounded by JavaScript, ramp__data printed as
     // ramp..data, and a value held for 8 s before a topic starts.
