@@ -92,8 +92,11 @@ Per-field count, min, max, mean, std and nulls for one topic, plus its rate and 
 Streams the topic in chunks, so memory stays flat on any bag size. A gap
 is an interval longer than twice the topic's expected period; the five
 largest are listed. ``start``/``end`` are seconds from the bag's first
-message. ``fields`` defaults to every numeric field (up to 100).
-``rate_hz`` is null under 2 messages or for a 0 s window.
+message, both inclusive. ``fields`` defaults to every numeric field (up to 100).
+``rate_hz`` is count divided by window duration. ``sample_rate_hz`` is
+(count - 1) divided by the time from the first to the last message
+on this topic in the window. Each is null under 2 messages or zero span.
+Use dotted array indices such as ``velocity.0`` for the first joint.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -118,7 +121,12 @@ When the window holds at most ``max_points`` messages (default 500, max
 count and each field's min and max. Narrow start/end to get raw samples.
 Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
 first message; ``t_ns = t0_ns + t_sec * 1e9`` to the microsecond.
-String fields are skipped.
+Windows include both endpoints. String fields are skipped. Missing
+samples in numeric fields are null, even for a field that starts late.
+Use dotted indices such as ``velocity.0``. If the payload also has a
+``t_sec`` field, ``field_aliases`` gives its raw sample column name.
+Floating values are rounded to six significant digits. Use export for
+full precision. A message's own ``timestamp_ns`` appears as ``@timestamp_ns``.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -143,7 +151,9 @@ Find the time intervals where a condition on one topic holds.
 Methods that look across rows (rolling, shift, diff, cum_*, mean, over)
 are rejected. Consecutive matching messages form one interval, also across
 chunk boundaries; intervals shorter than ``min_duration_ms`` are dropped.
-Returns start/end seconds from the bag's first message and message counts.
+Windows include both endpoints. Absent values are null and only a true
+condition matches. Returns start/end seconds from the bag's first message
+and message counts.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -165,7 +175,8 @@ Explain a time window: which topics were active, which went silent, and overlapp
 
 Use it around an event ("why did the robot stop at 222 s?"): pass a
 window a few seconds either side. Counts messages per topic in the window
-without decoding, and lists health issues whose time range overlaps it.
+without decoding, including both endpoints, and lists health issues
+whose time range overlaps it.
 Uses the cached health report (one full pass per bag, then instant).
 Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
 has its full count in ``*_total`` and says how to get the rest.
@@ -208,10 +219,13 @@ Time-align two or more topics into one table and write it as Parquet.
 
 ``method``: ``nearest`` (default), ``interpolate`` or ``sample_and_hold``.
 ``anchor`` is the topic whose timestamps define the rows (default: the
-highest-rate topic); ``tolerance_ms`` is the largest time difference
-that still counts as a match. Writes the table in chunks.
+highest-rate topic). Windows include both endpoints. Only ``nearest``
+limits the time difference to ``tolerance_ms`` (inclusive, later wins
+ties). Holds and interpolation can span long gaps. Writes in chunks.
 Returns the Parquet path, row count, ``match_rate`` (the share of rows
-where each topic has a value; NaN isn't one), and a five-row preview.
+where each topic has a value), and a preview of up to five rows and
+twelve columns. Unmatched anchors stay in the table. Missing numbers
+may be NaN in Parquet and appear as null in the JSON preview.
 Columns are ``<topic>__<field>``.
 ``left_out_columns`` lists fields that started too late in a large
 topic for the table to hold.
@@ -271,12 +285,13 @@ Shell: `resurrector tool compare_bags --a <a> --b <b>`
 
 ### run_qc
 
-Quality-check one bag or every bag under a folder; optionally check them against a contract.
+Quality-check one bag or every .mcap under a folder, optionally against a contract.
 
-Returns pass/fail and issues per bag (up to 50 bags). ``contract`` is a
-contract file (``resurrector contract init`` writes one from a good bag);
-with it each bag also gets its violations (missing topics, rates out of
-range).
+``passed`` requires at least one bag, no QC errors and no contract
+violations. ``summary`` covers every bag. Details show up to 50 bags
+and up to 50 contract results. Both previews put errors first
+independently. Match them by path.
+``resurrector contract init`` writes a contract from a good bag.
 
 | Argument | Type | Default |
 |---|---|---|

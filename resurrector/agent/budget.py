@@ -193,6 +193,18 @@ def finalize(result: dict[str, Any], budget: int | None = None) -> dict[str, Any
         info = trimmed.setdefault(label, {"total": _length(value)})
         parent[path[-1]] = _halve(value)
         info["kept"] = _length(parent[path[-1]])
+    # A fleet report can still be too big with a single long path in
+    # each preview. Preserve the verdict and complete counts, then give
+    # priority to a failed contract over advisory fleet detail.
+    if "bags_total" in result and "summary" in result:
+        for key in ("fleet_issues", "bags", "contract_results"):
+            if _size(with_record()) <= budget:
+                break
+            if result.get(key):
+                info = trimmed.setdefault(key, {"total": len(result[key])})
+                result[key] = []
+                info["kept"] = 0
+                result["hint"] = "Pass a narrower folder or an individual bag for details."
     return with_record(force=_size(result) > budget)
 
 

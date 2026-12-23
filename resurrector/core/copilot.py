@@ -162,8 +162,8 @@ def window_activity(bf, start_sec: float, end_sec: float):
     # Clamp the window to the bag.
     start_sec = max(0.0, min(start_sec, bag_dur))
     end_sec = max(start_sec, min(end_sec, bag_dur))
-    win_start_ns = bag_start_ns + int(start_sec * 1e9)
-    win_end_ns = bag_start_ns + int(end_sec * 1e9)
+    win_start_ns = bag_start_ns + round(start_sec * 1e9)
+    win_end_ns = bag_start_ns + round(end_sec * 1e9)
     win_dur = max(end_sec - start_sec, 1e-9)
 
     topic_activity: list[dict[str, Any]] = []

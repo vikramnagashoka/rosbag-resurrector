@@ -25,7 +25,7 @@ from resurrector.core.exceptions import UndecodableTopic
 from resurrector.ingest import custom_decoders, fast_mcap
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.ros2msg import (
-    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder,
+    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, payload_column,
 )
 
 
@@ -772,7 +772,7 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
                 env["_skip"] = (np.ndarray, bytes, bytearray, memoryview)
             else:
                 lines.append(f"{pad}if type({v}) in _special: return False")
-                lines.append(f"{pad}row[{full!r}] = {v}")
+                lines.append(f"{pad}row[{payload_column(full)!r}] = {v}")
                 env["_special"] = (dict, list, np.ndarray, bytes, bytearray, memoryview)
 
     emit(sample, "d", "", 0)
@@ -788,7 +788,8 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
     are dropped; nested dicts become ``parent.child``; numeric lists of up
     to 20 values become ``field.0``, ``field.1`` ...; longer lists, lists
     of anything else, NumPy arrays and byte blobs are left out (they stay
-    available from ``iter_messages()``).
+    available from ``iter_messages()``). A scalar message field named
+    ``timestamp_ns`` becomes ``@timestamp_ns`` so the log time survives.
     """
     for key, value in d.items():
         if key.startswith("_"):
@@ -810,7 +811,7 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
         elif isinstance(value, (np.ndarray, bytes, bytearray, memoryview)):
             continue
         else:
-            out[full_key] = value
+            out[payload_column(full_key)] = value
 
 
 # Built-in decoders — wrap the existing helpers (some take CDR-stripped

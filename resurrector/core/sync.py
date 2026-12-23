@@ -144,6 +144,16 @@ SYNC_METHODS = ("nearest", "interpolate", "sample_and_hold")
 _METHODS = SYNC_METHODS  # the old private name
 
 
+def validate_topic_prefixes(topics: Iterable[str]) -> None:
+    """Prevent one topic's columns from silently replacing another's."""
+    seen = {}
+    for name in topics:
+        prefix = name.lstrip("/").replace("/", "_")
+        if prefix in seen:
+            raise ValueError(f"Topics {seen[prefix]!r} and {name!r} share the sync column prefix {prefix!r}.")
+        seen[prefix] = name
+
+
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
@@ -166,10 +176,8 @@ def synchronize(
     Args:
         topic_views: dict mapping topic name -> TopicView.
         method: ``"nearest"`` | ``"interpolate"`` | ``"sample_and_hold"``.
-        tolerance_ms: max time difference between an anchor sample and
-            the matched non-anchor sample, in milliseconds. Used by
-            ``nearest`` for the lookahead window and by all methods for
-            "no match" detection.
+        tolerance_ms: maximum time difference for a ``nearest`` match,
+            in milliseconds. Holding and interpolation ignore this limit.
         anchor: topic name to use as the time reference. Defaults to
             the highest-frequency topic per the topic metadata.
         engine: ``"eager"`` (load everything, v0.3.x behavior),
@@ -306,6 +314,7 @@ def iter_synchronize(
         raise UndecodableTopicError(undecodable)
     if not topic_views:
         return iter(())
+    validate_topic_prefixes(topic_views)
 
     if engine == "auto":
         engine = (

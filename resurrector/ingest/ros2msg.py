@@ -466,6 +466,11 @@ def _render_nested(node: _Node) -> str:
     return node[1]
 
 
+def payload_column(name: str) -> str:
+    """Reserve timestamp_ns for log time. ROS field names cannot contain @."""
+    return "@timestamp_ns" if name == "timestamp_ns" else name
+
+
 def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
     """Statements filling ``row`` the way ``_flatten_dict`` fills it."""
     kind = node[0]
@@ -475,7 +480,7 @@ def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
                 continue
             _render_row(child, f"{prefix}.{key}" if prefix else key, out)
     elif kind == "scalar":
-        out.append(f"row[{prefix!r}] = {node[1]}")
+        out.append(f"row[{payload_column(prefix)!r}] = {node[1]}")
     elif kind == "list":
         expr, n = node[1], node[2]
         if n is not None:
