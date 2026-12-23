@@ -21,6 +21,7 @@ import types
 from pathlib import Path
 
 import polars as pl
+import numpy as np
 import pytest
 
 from resurrector.core import export as export_module
@@ -64,6 +65,40 @@ class TestNumpyHardCap:
         assert exc.value.topic_name == "/imu/data"
         assert exc.value.threshold == 100
         assert exc.value.message_count > 100
+
+    @pytest.mark.parametrize("kwargs", [
+        {}, {"sync": True}, {"split": {"a": 0.5, "b": 0.5}},
+        {"split": {"a": 0.5, "b": 0.5}, "split_strategy": "random"},
+    ], ids=["plain", "sync", "time-split", "random-split"])
+    def test_over_cap_says_what_to_use_and_writes_nothing(
+        self, monkeypatch, tmp_dir, small_bag, kwargs,
+    ):
+        """Would catch: the cap's error offering force=True, which export()
+        doesn't take, and never naming Parquet; and a synced export going
+        past the cap unchecked."""
+        monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", 150)
+        with pytest.raises(LargeTopicError) as exc:
+            BagFrame(small_bag).export(
+                topics=["/lidar/scan", "/imu/data"], format="numpy", output=str(tmp_dir / "out"), **kwargs)
+        text = str(exc.value)
+        count = 200 if kwargs.get("split_strategy") is None and "split" in kwargs else 400
+        assert text.startswith(
+            f"A NumPy export holds at most 150 rows of a topic, and /imu/data has {count} messages.")
+        assert 'format="parquet"' in text and "--format parquet" in text
+        assert "force" not in text and "iter_chunks" not in text
+        assert exc.value.export_format == "numpy"
+        if "split" not in kwargs or "split_strategy" in kwargs:
+            assert not (tmp_dir / "out").exists()
+
+    def test_cap_counts_the_rows_that_would_be_written(self, monkeypatch, tmp_dir, small_bag):
+        """Would catch: a short slice, or a big topic downsampled to a few
+        rows, refused for the messages it doesn't write."""
+        monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", 150)
+        bf = BagFrame(small_bag)
+        bf.time_slice(0, 0.5).export(["/imu/data"], format="numpy", output=str(tmp_dir / "slice"))
+        bf.export(["/imu/data"], format="numpy", output=str(tmp_dir / "slow"), downsample_hz=10)
+        for name, rows in (("slice", 100), ("slow", 20)):
+            assert len(np.load(tmp_dir / name / "imu_data.npz")["timestamp_ns"]) == rows
 
     def test_over_cap_other_formats_still_work(self, monkeypatch, tmp_dir, small_bag):
         """The cap is NumPy-specific. Parquet must still succeed past it."""

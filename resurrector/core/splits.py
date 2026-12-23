@@ -258,16 +258,18 @@ def _split_export_random(
     """
     import numpy as np
     import polars as pl
-    from resurrector.core.exceptions import EmptyExportError, LargeTopicError
+    from resurrector.core.exceptions import EmptyExportError
     from resurrector.core.export import (
-        NUMPY_HARD_CAP,
         Exporter,
         bag_label,
+        check_numpy_cap,
         nonempty_chunks,
         synced_chunks,
         topic_chunks,
     )
 
+    if format == "numpy":
+        check_numpy_cap(bag_frame, topics, downsample_hz)
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
 
@@ -277,12 +279,6 @@ def _split_export_random(
         streams = []
         for topic in topics:
             view = bag_frame[topic]
-            if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
-                raise LargeTopicError(
-                    topic_name=view.name,
-                    message_count=view.message_count,
-                    threshold=NUMPY_HARD_CAP,
-                )
             streams.append((
                 topic.lstrip("/").replace("/", "_"),
                 lambda view=view: topic_chunks(view, downsample_hz),

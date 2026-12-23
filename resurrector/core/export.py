@@ -759,7 +759,8 @@ class Exporter:
 
         Raises:
             LargeTopicError: If ``format == "numpy"`` and a topic has
-                more than ``NUMPY_HARD_CAP`` rows.
+                more than ``NUMPY_HARD_CAP`` rows. Raised before anything
+                is written.
             ImportError: The format's optional dependency is missing.
                 Raised before ``output_dir`` is created.
             ValueError: For unknown format strings.
@@ -810,6 +811,8 @@ class Exporter:
                 raise
             return output_path
 
+        if format == "numpy":
+            check_numpy_cap(bag_frame, topics, downsample_hz)
         created = first_missing_dir(output_path)
         output_path.mkdir(parents=True, exist_ok=True)
         try:
@@ -825,16 +828,6 @@ class Exporter:
             empty: list[str] = []
             for topic in topics:
                 view = bag_frame[topic]
-                # Pre-flight: NumPy export is hard-capped because .npz
-                # can't append. Refuse early with a clear pointer to
-                # Parquet rather than letting the user wait through a
-                # multi-GB materialization.
-                if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
-                    raise LargeTopicError(
-                        topic_name=view.name,
-                        message_count=view.message_count,
-                        threshold=NUMPY_HARD_CAP,
-                    )
                 chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
                 if chunks is None:
                     # Every format writes nothing for it: a header-less
@@ -1139,6 +1132,30 @@ def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     undecodable = finder(list(topics)) if finder is not None and topics else []
     if undecodable:
         raise UndecodableTopicError(undecodable)
+
+
+def check_numpy_cap(
+    bag_frame: "BagFrame", topics: Sequence[str], downsample_hz: float | None,
+) -> None:
+    """Raise :class:`LargeTopicError` for a topic of more than
+    ``NUMPY_HARD_CAP`` rows, before anything is written.
+
+    ``.npz`` can't be appended to, so all rows of a file are in memory at
+    once. A synced table has as many rows as its fastest topic, so the
+    same check covers it.
+    """
+    for topic in topics:
+        view = bag_frame[topic]
+        rows = view.message_count
+        if downsample_hz:
+            rows = min(rows, bag_frame.duration_sec * downsample_hz)
+        if rows > NUMPY_HARD_CAP:
+            raise LargeTopicError(
+                topic_name=view.name,
+                message_count=view.message_count,
+                threshold=NUMPY_HARD_CAP,
+                export_format="numpy",
+            )
 
 
 def topic_chunks(view, downsample_hz: float | None) -> Iterator:
