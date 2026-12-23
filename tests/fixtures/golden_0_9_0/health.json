@@ -25,7 +25,7 @@
       },
       {
         "check": "time_gaps",
-        "severity": "warning",
+        "severity": "error",
         "message": "About 8 of 20 messages missing (40.0%), in 1 short drop and 2 gaps. Typical interval: 100.0ms",
         "topic": "/lidar/scan",
         "start_time": 1700000000.4
@@ -39,8 +39,7 @@
       }
     ],
     "recommendations": [
-      "Topic /camera/rgb has 1 time gap. Check the sensor's connection and its driver's log at those times.",
-      "Topic /lidar/scan has 2 time gaps. Check the sensor's connection and its driver's log at those times."
+      "Topics /camera/rgb, /lidar/scan have time gaps. Check the sensor's connection and its driver's log at those times."
     ],
     "topic_scores": {
       "/camera/compressed": 100,

@@ -139,8 +139,8 @@ class TestEmptyTopicAndTimesOnEverySurface:
     def test_health(self, bag):
         out = self.cli("health", bag)
         assert "Recorded no messages (1 of 6 topics): /tf" in out
-        row = next(r for r in out.splitlines() if "Gap of 1005.0ms detected (~200 missing messages)" in r)
-        assert row.rstrip("\u2502 ").endswith(" 2.00s")  # 1.995 s from the bag's start
+        # From the bag's start: 1.995 s.
+        assert "1 gap of 1.0s at 2.00s: about 200 of 1000 messages missing (20.0%)" in out
         assert "100/100" not in next(r for r in out.splitlines() if "/tf " in r)
 
     def test_qc(self, bag):

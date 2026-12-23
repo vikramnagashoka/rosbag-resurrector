@@ -104,10 +104,11 @@ installed it, and stop: retrying won't help.
 ## Pitfalls
 
 - **A contract checks each topic's average rate over the whole bag.** A
-  short drop barely moves the average. A gap of five or more of the
-  topic's typical intervals is a health error, which `qc --fail-on-error`
-  catches; shorter gaps, rate drops and lost messages are warnings, which
-  `qc` reports (`n_warnings` in its JSON) but doesn't fail on. `qc` notes a
+  short drop barely moves the average. A topic silent for a second (and at
+  least five of its typical intervals) or missing a fifth of its messages
+  is a health error, which `qc --fail-on-error` catches; shorter gaps, rate
+  drops, fewer lost messages and a late start or early end are warnings,
+  which `qc` reports (`n_warnings` in its JSON) but doesn't fail on. `qc` notes a
   topic with no messages without failing, and can't judge one with under 10
   messages or no steady rate; the contract's `no_messages` and `rate_low`
   cover those. Tell the user which of these the gate covers.

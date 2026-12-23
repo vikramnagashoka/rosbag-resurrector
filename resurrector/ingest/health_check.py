@@ -24,6 +24,7 @@ latched topics have no rate to fall short of, so those checks skip them.
 from __future__ import annotations
 
 import heapq
+import html
 from array import array
 from dataclasses import dataclass, field
 from enum import Enum
@@ -60,6 +61,11 @@ class HealthResult:
     issues: list[HealthIssue] = field(default_factory=list)
     details: dict[str, Any] = field(default_factory=dict)
 
+    # Short on purpose, here and below: a topic can have 100 issues or more,
+    # and the dataclass's own repr would print each of them.
+    def __repr__(self) -> str:
+        return f"HealthResult({self.check_name!r}, score={self.score}, {_tally(self.issues)})"
+
 
 @dataclass
 class TopicHealth:
@@ -69,6 +75,10 @@ class TopicHealth:
     results: list[HealthResult] = field(default_factory=list)
     issues: list[HealthIssue] = field(default_factory=list)
     empty: bool = False  # recorded no messages: nothing to score, left out of the bag's average
+
+    def __repr__(self) -> str:
+        score = "empty" if self.empty else f"score={self.score}"
+        return f"TopicHealth({_cut(self.topic)!r}, {score}, {_tally(self.issues)})"
 
 
 @dataclass
@@ -88,6 +98,73 @@ class BagHealthReport:
     @property
     def errors(self) -> list[HealthIssue]:
         return [i for i in self.issues if i.severity in (Severity.ERROR, Severity.CRITICAL)]
+
+    def issues_by_check(self) -> list[HealthIssue]:
+        """The issues with one line per topic and check, most severe first.
+
+        This is what the terminal and a notebook show. A topic with 80 gaps
+        has 80 entries in ``issues`` and one here: how many there are, the
+        longest and when it was, and the messages missing in all. Its
+        severity is that of the worst one.
+        """
+        lines = []
+        for th in self.topic_scores.values():
+            told = [_in_one_line(r, self.bag_start_ns / 1e9) for r in th.results if r.issues]
+            lines += told or th.issues  # a topic without messages has a note and no results
+        lines += [i for i in self.issues if i.topic is None]
+        return sorted(lines, key=lambda i: -_RANK.index(i.severity))
+
+    def _worst_topics(self) -> list[TopicHealth]:
+        scored = [th for th in self.topic_scores.values() if not th.empty and th.score < 100]
+        return sorted(scored, key=lambda th: th.score)
+
+    def __repr__(self) -> str:
+        worst = ", ".join(f"{_cut(th.topic)} {th.score}" for th in self._worst_topics()[:5])
+        return (f"BagHealthReport(score={self.score}, topics={len(self.topic_scores)}, {_tally(self.issues)}"
+                + (f", worst: {worst}" if worst else "") + ")")
+
+    def _repr_html_(self) -> str:
+        """What a notebook shows: the score, and the first lines of ``issues_by_check()``."""
+        def cell(tag: str, text: str, style: str = "") -> str:
+            return (f'<{tag} style="text-align:left;vertical-align:top;padding:4px 8px;'
+                    f'border-bottom:1px solid rgba(128,128,128,0.4);{style}">{html.escape(text)}</{tag}>')
+
+        lines = [i for i in self.issues_by_check() if i.severity is not Severity.INFO]
+        rows = "".join("<tr>" + "".join((
+            cell("td", i.severity.value.upper()),
+            cell("td", _cut(i.topic or "-", 200), "font-family:monospace;overflow-wrap:anywhere;"),
+            cell("td", i.check_name),
+            cell("td", _cut(i.message, 400)),
+        )) + "</tr>" for i in lines[:_HTML_LINES])
+        table = (
+            '<table style="border-collapse:collapse;font-size:13px"><thead><tr>'
+            + "".join(cell("th", t) for t in ("Severity", "Topic", "Check", "What was found"))
+            + f"</tr></thead><tbody>{rows}</tbody></table>"
+        ) if rows else "<div>Nothing wrong found.</div>"
+        more = len(lines) - _HTML_LINES
+        return (
+            f"<div><div><b>Health: {self.score}/100</b> &nbsp;|&nbsp; {len(self.topic_scores)} topics "
+            f"&nbsp;|&nbsp; {len(self.errors)} errors &nbsp;|&nbsp; {len(self.warnings)} warnings</div>{table}"
+            + (f"<div>and {more} more: report.issues_by_check() has them, report.issues every single one</div>"
+               if more > 0 else "") + "</div>"
+        )
+
+
+# From harmless to worst.
+_RANK = list(Severity)
+# How many lines a notebook shows.
+_HTML_LINES = 20
+
+
+def _cut(text: str, length: int = 80) -> str:
+    """Names and messages come from the bag and can be any length."""
+    return text if len(text) <= length else text[:length - 3] + "..."
+
+
+def _tally(issues: list[HealthIssue]) -> str:
+    errors = sum(i.severity in (Severity.ERROR, Severity.CRITICAL) for i in issues)
+    warnings = sum(i.severity is Severity.WARNING for i in issues)
+    return f"errors={errors}, warnings={warnings}, notes={len(issues) - errors - warnings}"
 
 
 @dataclass
@@ -133,6 +210,16 @@ class HealthConfig:
         "message_size_anomalies": 15,
     })
 
+    # When missing messages are an ERROR, which fails `qc --fail-on-error`,
+    # and not a WARNING: a gap that lasts this long, and 5 typical intervals
+    # or more (set it to 0 to go by those 5 alone)...
+    gap_error_min_sec: float = 1.0
+    # ...or a topic that lost this share of its messages, in gaps and drops together.
+    loss_error_threshold: float = 0.2  # 20%
+    # Out-of-order log times: an ERROR from this step back on. Less is a recorder
+    # with several threads or queues, and reading a bag puts it right: it sorts.
+    out_of_order_error_min_ms: float = 100.0
+
 
 # ---------------------------------------------------------------------------
 # Streaming state
@@ -152,7 +239,7 @@ EXACT_MESSAGES = 1024
 # How many slow intervals may wait to become a rate drop: 500 ms of a 16 kHz topic.
 _LONGEST_WAIT = 8192
 
-# A silence of this many typical intervals or more is an error.
+# A silence of this many typical intervals or more is an outage.
 _OUTAGE = 5.0
 # A rate drop is this many long intervals in a row; fewer are gaps.
 _MIN_SLOW_RUN = 3
@@ -247,6 +334,7 @@ class TopicHealthState:
     outage_ns: int = 0
     shortest_ns: int | None = None
     longest: tuple[int, int] = (0, 0)  # (interval, start)
+    steady_from: int | None = None  # start of the first one that was about typical
 
     # Missing messages.
     missing: int = 0
@@ -279,6 +367,8 @@ class TopicHealthState:
     size_off: int = 0        # messages far from the typical size
     size_changes: int = 0    # times the size went from typical to far off
     size_was_off: bool = False
+    size_jumped: bool = False  # from one message to the next, by a quarter of the typical size or more
+    prev_size: int | None = None
     size_off_span: tuple[int, int] | None = None
 
 
@@ -383,6 +473,10 @@ def _check_sizes(state: TopicHealthState, times: np.ndarray, sizes: np.ndarray, 
     state.size_max = max(state.size_max, hi) if state.size_count else hi
     state.size_count += len(sizes)
     state.size_sum += int(sizes.sum())
+    before = sizes[0] if state.prev_size is None else state.prev_size
+    if np.abs(np.diff(sizes, prepend=before)).max() >= 0.25 * state.typical_size:
+        state.size_jumped = True
+    state.prev_size = int(sizes[-1])
     limit = state.typical_size * config.size_deviation_threshold
     if state.typical_size <= 0 or (hi - state.typical_size <= limit and state.typical_size - lo <= limit):
         state.size_was_off = False
@@ -432,7 +526,10 @@ def _check_intervals(state: TopicHealthState, config: HealthConfig, final: bool)
             return
     judged = d[:stop]
     state.intervals += stop
-    state.steady_intervals += int(((judged >= 0.5 * period) & (judged <= 1.5 * period)).sum())
+    steady = (judged >= 0.5 * period) & (judged <= 1.5 * period)
+    state.steady_intervals += int(steady.sum())
+    if state.steady_from is None and steady.any():
+        state.steady_from = int(t[steady.argmax()])
     out = judged >= _OUTAGE * period
     state.outages += int(out.sum())
     state.outage_ns += int(judged[out].sum())
@@ -607,6 +704,10 @@ def _ms(ns: float | None) -> str:
     return f"{ms:.1f}ms" if ms >= 0.1 or not ms else f"{ms:.3f}ms"
 
 
+def _length(ms: float) -> str:
+    return f"{ms:.0f}ms" if ms < 1000 else f"{ms / 1000:.1f}s"
+
+
 def _percent(part: float, whole: float) -> str:
     p = 100 * part / whole
     return f"{p:.1f}%" if p >= 0.1 else f"{p:.2g}%"
@@ -654,8 +755,8 @@ def finalize_state(
     scored = [
         _rate_result(state, topic, uneven, config, bag_start_ns, bag_end_ns) if has_rate or uneven
         else _result("message_rate_stability", 100, []),
-        _gap_result(state, topic) if has_rate else _result("time_gaps", 100, []),
-        _order_result(state, topic),
+        _gap_result(state, topic, config) if has_rate else _result("time_gaps", 100, []),
+        _order_result(state, topic, config),
         _completeness_result(state, topic, bag_start_ns, bag_end_ns, config, bool(has_rate), part)
         if uneven is None else _result("topic_completeness", 100, []),
         _size_result(state, topic, config) if uneven is None else _result("message_size_anomalies", 100, []),
@@ -709,18 +810,32 @@ def _rate_result(
             details={"count": state.slow.count, "expected_hz": expected},
         ))
     score = max(0.0, 100 * (1 - _RATE_COST * state.slow_ns / span)) if span else 100.0
-    return _result(check, score, issues, significant_drops=state.slow.count)
+    return _result(check, score, issues, significant_drops=state.slow.count, slow_sec=state.slow_ns / 1e9)
 
 
-def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, float]:
+def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tuple[HealthResult, float]:
+    """The gaps and the missing messages.
+
+    What counts for an ERROR is the time or the share of the topic that is
+    gone, not the number of messages in a row: 5 of a 1 kHz IMU are 6 ms.
+    """
     check = "time_gaps"
-    issues = []
+    total = state.missing + state.count
+    lost = state.missing / total if state.missing else 0.0
+    too_many = max(1, config.loss_error_threshold * total)
+    outage_ns = max(config.gap_error_min_sec * 1e9, _OUTAGE * state.interval_ns)
+    issues, late = [], 0
     for length, start, end, missing in state.gaps.listed():
         if missing:
             told = f"~{missing} missing message{'' if missing == 1 else 's'}"
         else:
             told = "none missing: the messages came late, all at once"
-        severe = missing and length >= _OUTAGE * state.interval_ns
+        severe = missing and (length >= outage_ns or missing >= too_many)
+        # A node that sends a message or two before it gets going is late, not broken.
+        if severe and not state.runs_before and state.steady_from is not None and end <= state.steady_from:
+            severe = False
+            late += missing
+            told += ", before the topic reached its usual rate"
         issues.append(HealthIssue(
             check_name=check,
             severity=Severity.ERROR if severe else Severity.WARNING,
@@ -730,9 +845,9 @@ def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, floa
             end_time_sec=end / 1e9,
             details={"gap_duration_ms": length / 1e6, "estimated_missing": missing},
         ))
-    lost = state.missing / (state.missing + state.count) if state.missing else 0.0
     unlisted = state.gaps.count - len(issues)
-    if state.drops.count or unlisted:
+    too_much = state.missing - late >= too_many
+    if state.drops.count or unlisted or (too_much and len(issues) > 1):
         # The gaps above don't tell it all: give the totals.
         places = []
         if state.drops.count:
@@ -743,9 +858,9 @@ def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, floa
         parts = [p for p in (state.drops, state.gaps) if p.count]
         issues.append(HealthIssue(
             check_name=check,
-            severity=Severity.WARNING if lost >= 0.01 else Severity.INFO,
-            message=(f"About {state.missing} of {state.missing + state.count} messages missing "
-                     f"({_percent(state.missing, state.missing + state.count)}), in {' and '.join(places)}. "
+            severity=Severity.ERROR if too_much else Severity.WARNING if lost >= 0.01 else Severity.INFO,
+            message=(f"About {state.missing} of {total} messages missing "
+                     f"({_percent(state.missing, total)}), in {' and '.join(places)}. "
                      f"Typical interval: {_ms(state.interval_ns)}"),
             topic=topic,
             start_time_sec=min(p.first for p in parts) / 1e9,
@@ -753,15 +868,16 @@ def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, floa
             details={"missing": state.missing, "missing_percent": 100 * lost,
                      "drops": state.drops.count, "gaps": state.gaps.count},
         ))
-    return _result(check, 100 * (1 - _GAP_COST * lost), issues,
-                   missing=state.missing, gaps=state.gaps.count, drops=state.drops.count)
+    return _result(check, 100 * (1 - _GAP_COST * lost), issues, missing=state.missing, messages=state.count,
+                   gaps=state.gaps.count, drops=state.drops.count)
 
 
-def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, float]:
+def _order_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tuple[HealthResult, float]:
     check = "timestamp_ordering"
+    severe_ns = config.out_of_order_error_min_ms * 1e6
     issues = [HealthIssue(
         check_name=check,
-        severity=Severity.ERROR,
+        severity=Severity.ERROR if jump >= severe_ns else Severity.WARNING,
         message=f"Out-of-order timestamp: jumped backwards by {jump / 1e6:.1f}ms",
         topic=topic,
         start_time_sec=start / 1e9,
@@ -771,7 +887,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
     bad = state.log_back.count
     if bad > len(issues):
         issues.append(HealthIssue(
-            check, Severity.ERROR,
+            check, max((i.severity for i in issues), key=_RANK.index),
             f"Log time jumped backwards {bad} times; the {len(issues)} largest jumps are listed",
             topic=topic, start_time_sec=state.log_back.first / 1e9, end_time_sec=state.log_back.last / 1e9,
             details={"count": bad},
@@ -790,7 +906,8 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
             start_time_sec=state.stamp_back.first / 1e9, end_time_sec=state.stamp_back.last / 1e9,
             details={"count": n, "jump_ms": -largest / 1e6},
         ))
-    return _result(check, 100 * (1 - _ORDER_COST * bad / max(state.count - 1, 1)), issues)
+    return _result(check, 100 * (1 - _ORDER_COST * bad / max(state.count - 1, 1)), issues,
+                   log_back=state.log_back.count, stamp_back=state.stamp_back.count)
 
 
 def _completeness_result(
@@ -846,7 +963,12 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
     # A type with lists or strings in it (diagnostics, markers) changes size
     # all the time; a fault or a new setting changes it once or now and then.
     varies = state.size_changes >= 3 and state.size_changes > 0.01 * state.size_count
-    if varies:
+    drifts = not state.size_jumped
+    if drifts:
+        severity = Severity.INFO
+        message = (f"Message size drifts, never by much at once ({state.size_min} to {state.size_max} bytes, "
+                   f"median: {state.typical_size:.0f} bytes): normal for compressed images")
+    elif varies:
         severity = Severity.INFO
         message = (f"Message size often changes ({state.size_min} to {state.size_max} bytes, usually "
                    f"{state.typical_size:.0f}): normal for a type with lists or text in it, "
@@ -870,7 +992,49 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
             "max_size": float(state.size_max),
         },
     )
-    return _result(check, 100 if varies else 100 * (1 - _SIZE_COST * share), [issue])
+    return _result(check, 100 if varies or drifts else 100 * (1 - _SIZE_COST * share), [issue])
+
+
+def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
+    """Everything a check found on a topic as one issue, for people to read."""
+    issues, found = result.issues, result.details
+    shown = worst = max(issues, key=lambda i: _RANK.index(i.severity))  # the first of the worst
+    message = "; ".join(i.message for i in issues)
+
+    def at() -> str:
+        return f"at {shown.start_time_sec - bag_start_sec:.2f}s"
+
+    if result.check_name == "time_gaps":
+        where = []
+        if found["gaps"]:
+            shown = max((i for i in issues if "gap_duration_ms" in i.details),
+                        key=lambda i: i.details["gap_duration_ms"])
+            longest = f"{_length(shown.details['gap_duration_ms'])} {at()}"
+            where.append(f"1 gap of {longest}" if found["gaps"] == 1 else
+                         f"{found['gaps']} gaps, the longest {longest}")
+        if found["drops"]:
+            where.append(_count(found["drops"], "short drop"))
+        missing, total = found["missing"], found["missing"] + found["messages"]
+        message = ", and ".join(where) + ": " + (
+            f"about {missing} of {total} messages missing ({_percent(missing, total)})" if missing
+            else "none missing, the messages came late, all at once")
+    elif result.check_name == "message_rate_stability" and found.get("significant_drops"):
+        n = found["significant_drops"]
+        shown = max((i for i in issues if "actual_hz" in i.details), key=lambda i: i.end_time_sec - i.start_time_sec)
+        longest = (f"to {shown.details['actual_hz']:.1f}Hz (expected ~{shown.details['expected_hz']:.1f}Hz) for "
+                   f"{_length(1000 * (shown.end_time_sec - shown.start_time_sec))} {at()}")
+        message = f"The rate dropped {longest}" if n == 1 else (
+            f"The rate dropped {n} times, for {found['slow_sec']:.1f}s in all, the longest time {longest}")
+    elif result.check_name == "timestamp_ordering" and found["log_back"]:
+        n = found["log_back"]
+        *log, stamp = issues if found["stamp_back"] else [*issues, None]
+        shown = max((i for i in log if "jump_ms" in i.details), key=lambda i: -i.details["jump_ms"])
+        message = (f"Log time jumped backwards {'once, by' if n == 1 else f'{n} times, by up to'} "
+                   f"{-shown.details['jump_ms']:.1f}ms {at()}" + (f"; {stamp.message}" if stamp else ""))
+    elif result.check_name == "message_size_anomalies":
+        message += f", first {at()}"
+    return HealthIssue(result.check_name, worst.severity, message, topic=worst.topic,
+                       start_time_sec=shown.start_time_sec, end_time_sec=shown.end_time_sec)
 
 
 def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) -> list[HealthIssue]:
@@ -1059,28 +1223,25 @@ def _recommendations(states: dict[str, TopicHealthState], topics: dict[str, Topi
 
     bad = (Severity.WARNING, Severity.ERROR, Severity.CRITICAL)
     recs = []
-    for topic in found("time_gaps", *bad):
-        state = states[topic]
-        if state.gaps.count:
-            recs.append(
-                f"Topic {topic} has {_count(state.gaps.count, 'time gap')}. "
-                "Check the sensor's connection and its driver's log at those times."
-            )
-        else:
-            recs.append(
-                f"Topic {topic} lost {_count(state.missing, 'message')} one at a time. "
-                "The recorder or the network can't keep up: record with a larger --max-cache-size, "
-                "to a faster disk, or with fewer topics."
-            )
+    lossy = found("time_gaps", *bad)
+    if gapped := [t for t in lossy if states[t].gaps.count]:
+        recs.append(f"{named(gapped)} {'has' if len(gapped) == 1 else 'have'} time gaps. "
+                    "Check the sensor's connection and its driver's log at those times.")
+    if dropped := [t for t in lossy if not states[t].gaps.count]:
+        recs.append(f"{named(dropped)} lost messages one at a time. The recorder or the network can't keep up: "
+                    "record with a larger --max-cache-size, to a faster disk, or with fewer topics.")
     if slow := found("message_rate_stability", *bad):
         recs.append(f"{named(slow)}: the rate dropped for a while. "
                     "Check what else was using the CPU or the network then.")
-    back = found("timestamp_ordering", Severity.ERROR)
-    if back:
+    unordered = found("timestamp_ordering", *bad)
+    if back := found("timestamp_ordering", Severity.ERROR):
         recs.append(f"{named(back)}: out-of-order timestamps. The recorder's clock was set back, or messages "
                     "from several machines or queues were mixed.")
+    if mixed := [t for t in unordered if t not in back and states[t].log_back.count]:
+        recs.append(f"{named(mixed)}: some messages were stored slightly out of order, as a recorder with "
+                    "several threads does. Nothing to do: reading a bag sorts them.")
     # Where the log times step back too, the messages were only stored in the wrong order.
-    if stamps := [t for t in found("timestamp_ordering", Severity.WARNING) if t not in back]:
+    if stamps := [t for t in unordered if not states[t].log_back.count]:
         recs.append(f"{named(stamps)}: header.stamp goes backwards. Check that the publisher's clock is "
                     "synced (NTP or PTP) and that one node publishes at a time.")
     late = [t for t, th in topics.items() if any("delay_sec" in i.details for i in th.issues)]
