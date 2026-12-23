@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
+import { fmtWindow } from '../lib/format'
+import { useDialog } from '../lib/useDialog'
+import { ExplainNote } from './ExplainNote'
 
 interface Props {
   bagId: number
@@ -16,6 +19,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
   const [result, setResult] = useState<ExplainResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const dialog = useDialog(onClose)
 
   useEffect(() => {
     let cancelled = false
@@ -37,7 +41,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
       onClick={onClose}
     >
       <div
-        role="dialog"
+        {...dialog}
         aria-label="Explain time range"
         onClick={e => e.stopPropagation()}
         style={{
@@ -48,7 +52,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>
-            Explain {startSec.toFixed(2)}s – {endSec.toFixed(2)}s
+            Explain {fmtWindow([startSec, endSec])}
           </h2>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
@@ -96,6 +100,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
               }}>
                 {result.source === 'llm' ? 'AI narrative' : 'rule-based summary'}
               </span>
+              <ExplainNote result={result} style={{ color: '#8b949e', fontSize: 12, marginTop: 6 }} />
             </div>
 
             <div style={{
@@ -124,7 +129,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                   <tr key={t.topic} style={{ borderTop: '1px solid #21262d' }}>
                     <td style={{ padding: '4px 8px', color: '#58a6ff', fontFamily: 'monospace' }}>{t.topic}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.count_in_window.toLocaleString()}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.rate_in_window_hz.toFixed(1)} Hz</td>
+                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.rate_in_window_hz != null ? `${t.rate_in_window_hz.toFixed(1)} Hz` : '—'}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right', color: '#8b949e' }}>
                       {t.overall_rate_hz != null ? `${t.overall_rate_hz.toFixed(1)} Hz` : '—'}
                     </td>

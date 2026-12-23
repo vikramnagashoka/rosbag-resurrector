@@ -3,6 +3,7 @@ import { api, ExportPreset } from '../api'
 import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useDialog } from '../lib/useDialog'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -19,6 +20,9 @@ import {
 interface Props {
   bagId: number
   availableTopics: string[]
+  // Topics with no decoder: left out of the list, named under it. The server
+  // refuses an export that asks for one.
+  undecodableTopics?: string[]
   onClose: () => void
 }
 
@@ -56,7 +60,8 @@ function allExportsTitle(fixable: number, stuck: number): string {
     `${stuck} more can't run on this interpreter.`
 }
 
-export default function ExportDialog({ bagId, availableTopics, onClose }: Props) {
+export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], onClose }: Props) {
+  const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
@@ -180,7 +185,7 @@ export default function ExportDialog({ bagId, availableTopics, onClose }: Props)
 
   return (
     <div style={overlayStyle} onClick={onClose}>
-      <div style={dialogStyle} onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Export data" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>Export Data</h2>
 
         {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
@@ -330,6 +335,12 @@ export default function ExportDialog({ bagId, availableTopics, onClose }: Props)
               {topic}
             </label>
           ))}
+          {undecodableTopics.length > 0 && (
+            <div style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
+              Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
+              definitions in <a href={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>this bag&apos;s notebook</a> to include them.
+            </div>
+          )}
         </div>
 
         <label

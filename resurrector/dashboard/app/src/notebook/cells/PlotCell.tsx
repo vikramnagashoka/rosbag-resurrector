@@ -1,33 +1,41 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, TopicDataResponse, ExplainResult } from '../../api'
-import { extractSeries, SERIES_COLORS } from './series'
+import { api, ExplainResult, TopicSeriesResponse } from '../../api'
+import { fmtValue, fmtWindow } from '../../lib/format'
+import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { ExplainNote } from '../../components/ExplainNote'
+import FirstFew from '../FirstFew'
+import LineChart, { TimeWindow } from './LineChart'
+import { SERIES_COLORS } from './series'
 
-// `plot` cell body — a multi-series line chart (inline SVG) from the
-// downsampled-series endpoint. Hovering sets the linked time-cursor;
-// dragging brushes a region → a toolbar with ✦ Explain (the grounded
-// copilot, wired to /api/bags/:id/explain), Export range (the incident
-// report), and Clear.
+// `plot` cell body: a line per numeric field, at the times the messages were
+// recorded. Hovering sets the linked time cursor; clicking a legend entry
+// hides or shows its line; dragging brushes a time window with a toolbar:
+// ✦ Explain (the grounded copilot), Export range (the incident report) and
+// Clear. The window is seconds from the bag's start, the same numbers in the
+// readout, the header command and both requests.
 
-const MAX_POINTS = 120
-
-interface Sel { a: number; b: number }  // fractions 0–1, a<=b
+// The chart is about 800 pixels wide; more points can't be told apart.
+const MAX_POINTS = 800
 
 interface Props {
   bagId?: number
   topic?: string
-  cursor?: number | null              // 0–1 fraction across the time axis
+  shown?: string[]                    // the lines the user picked; undefined = the default
+  window?: TimeWindow                 // the brushed window, kept on the cell
+  cursor?: number | null              // seconds from the bag's start
   onRuntime?: (ms: number) => void
-  onCursor?: (frac: number | null) => void
-  onSelect?: (sel: Sel | null) => void  // reports the brushed range for the header command
+  onCursor?: (sec: number | null) => void
+  onShown?: (labels: string[] | undefined) => void
+  onWindow?: (window: TimeWindow | undefined) => void
 }
 
-export default function PlotCell({ bagId, topic, cursor, onRuntime, onCursor, onSelect }: Props) {
-  const [sel, setSel] = useState<Sel | null>(null)
-  const [dragStart, setDragStart] = useState<number | null>(null)
+export default function PlotCell({
+  bagId, topic, shown, window: selected, cursor, onRuntime, onCursor, onShown, onWindow,
+}: Props) {
   const [explainState, setExplainState] = useState<'idle' | 'loading' | 'done' | 'error'>('idle')
   const [explain, setExplain] = useState<ExplainResult | null>(null)
   const [explainErr, setExplainErr] = useState<string | null>(null)
-  const [resp, setResp] = useState<TopicDataResponse | null>(null)
+  const [resp, setResp] = useState<TopicSeriesResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -35,187 +43,123 @@ export default function PlotCell({ bagId, topic, cursor, onRuntime, onCursor, on
     let cancelled = false
     setResp(null); setError(null)
     const t0 = performance.now()
-    api.getTopicData(bagId, topic, { maxPoints: MAX_POINTS })
+    api.getTopicSeries(bagId, topic, { maxPoints: MAX_POINTS })
       .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bagId, topic])
 
-  const series = useMemo(() => (resp ? extractSeries(resp) : []), [resp])
+  // An explanation belongs to the window it was asked for.
+  const windowKey = selected?.join()
+  useEffect(() => { setExplainState('idle'); setExplain(null); setExplainErr(null) }, [windowKey, topic])
 
-  // Scales + polylines — recomputed only when the data changes, not on hover.
-  const chart = useMemo(() => {
-    if (!series.length) return null
-    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity
-    for (const s of series) {
-      for (let i = 0; i < s.ts.length; i++) {
-        tMin = Math.min(tMin, s.ts[i]); tMax = Math.max(tMax, s.ts[i])
-        const v = s.values[i]
-        if (Number.isFinite(v)) { vMin = Math.min(vMin, v); vMax = Math.max(vMax, v) }
-      }
-    }
-    const tSpan = tMax - tMin || 1
-    const vSpan = vMax - vMin || 1
-    const x = (t: number) => ((t - tMin) / tSpan) * 1000
-    const y = (v: number) => 10 + (1 - (v - vMin) / vSpan) * 180
-    const polylines = series.map((s, i) => ({
-      color: SERIES_COLORS[i % SERIES_COLORS.length],
-      points: s.ts
-        .map((t, j) => (Number.isFinite(s.values[j]) ? `${x(t).toFixed(1)},${y(s.values[j]).toFixed(1)}` : null))
-        .filter(Boolean).join(' '),
-    }))
-    const spanSec = tSpan / 1e9
-    const xLabels = [0, 0.25, 0.5, 0.75, 1].map(f => `${(spanSec * f).toFixed(1)}s`)
-    return { tMin, tSpan, spanSec, y, polylines, xLabels }
-  }, [series])
-
-  // Cursor dots + readout — depends on the hovered fraction.
-  const cursorInfo = useMemo(() => {
-    if (!chart || cursor == null) return null
-    const targetT = chart.tMin + cursor * chart.tSpan
-    const dots = series.map((s, i) => {
-      // Nearest sample to the cursor time.
-      let best = 0, bestDt = Infinity
-      for (let j = 0; j < s.ts.length; j++) {
-        const dt = Math.abs(s.ts[j] - targetT)
-        if (dt < bestDt) { bestDt = dt; best = j }
-      }
-      const v = s.values[best]
-      return { color: SERIES_COLORS[i % SERIES_COLORS.length], label: s.label, value: v, y: chart.y(v) }
-    })
-    return { xPct: cursor * 100, tSec: cursor * chart.spanSec, dots }
-  }, [chart, cursor, series])
-
-  function fracFrom(e: React.MouseEvent): number {
-    const rect = e.currentTarget.getBoundingClientRect()
-    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-  }
-  function handleMove(e: React.MouseEvent) {
-    const frac = fracFrom(e)
-    if (dragStart != null) {
-      setSel({ a: Math.min(dragStart, frac), b: Math.max(dragStart, frac) })
-    } else {
-      onCursor?.(frac)
-    }
-  }
-  function handleDown(e: React.MouseEvent) {
-    setDragStart(fracFrom(e))
-    setSel(null)
-    setExplainState('idle'); setExplain(null)
-  }
-  function finishDrag() {
-    setDragStart(null)
-    // A near-zero drag is a click, not a selection.
-    setSel(prev => {
-      const next = prev && prev.b - prev.a > 0.01 ? prev : null
-      onSelect?.(next)
-      return next
-    })
-  }
-  function clearSel() {
-    setSel(null); onSelect?.(null)
-    setExplainState('idle'); setExplain(null); setExplainErr(null)
-  }
-
-  // Selection window in seconds (the unzoomed plot spans the full topic/bag).
-  const selSecs = sel && chart ? { t0: sel.a * chart.spanSec, t1: sel.b * chart.spanSec } : null
+  const all = useMemo(
+    () => signalsFirst(resp ? toLines(resp.series) : [])
+      .map((line, i) => ({ ...line, color: SERIES_COLORS[i % SERIES_COLORS.length] })),
+    [resp],
+  )
+  const on = useMemo(() => shownLines(all, shown), [all, shown])
+  const lines = useMemo(() => all.filter(l => on.has(l.label)), [all, on])
 
   function runExplain() {
-    if (bagId == null || !selSecs) return
+    if (bagId == null || !selected) return
     setExplainState('loading'); setExplain(null); setExplainErr(null)
-    api.explainTimeRange(bagId, selSecs.t0, selSecs.t1, true)
+    api.explainTimeRange(bagId, selected[0], selected[1])
       .then(r => { setExplain(r); setExplainState('done') })
       .catch(e => { setExplainErr(String(e?.message ?? e)); setExplainState('error') })
   }
   function exportRange() {
-    if (bagId == null || !selSecs) return
-    window.open(`/api/bags/${bagId}/report?start_sec=${selSecs.t0}&end_sec=${selSecs.t1}&fmt=html`, '_blank')
+    if (bagId == null || !selected) return
+    window.open(`/api/bags/${bagId}/report?start_sec=${selected[0]}&end_sec=${selected[1]}&fmt=html`, '_blank')
+  }
+  function toggle(label: string) {
+    const next = all.filter(l => (l.label === label ? !on.has(label) : on.has(l.label))).map(l => l.label)
+    onShown?.(next)
   }
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
-  if (error) return <div className="nb-cell-loading">{error}</div>
+  if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Loading {topic}…</div>
-  if (!series.length || !chart) return <div className="nb-cell-loading">No numeric series to plot on {topic}.</div>
+  const leftOut = leftOutLine(resp.left_out)
+  if (!all.length) {
+    return (
+      <div className="nb-cell-loading">
+        No numeric series to plot on {topic}.
+        {leftOut && <div className="nb-plot-note">{leftOut}</div>}
+      </div>
+    )
+  }
+
+  const valueAt = (line: typeof all[number]): number | null => {
+    if (!line.t.length) return null
+    if (cursor != null) {
+      return cursor < line.t[0] || cursor > line.t[line.t.length - 1] ? null : line.v[nearestIndex(line.t, cursor)]
+    }
+    for (let i = line.v.length - 1; i >= 0; i--) if (line.v[i] !== null) return line.v[i]
+    return null
+  }
 
   return (
     <div>
       <div className="nb-plot-legend">
-        {series.map((s, i) => {
-          const cur = cursorInfo?.dots[i]?.value
-          const last = cur != null && Number.isFinite(cur)
-            ? cur
-            : [...s.values].reverse().find(Number.isFinite)
+        {all.map(line => {
+          const isOn = on.has(line.label)
           return (
-            <span className="nb-legend-chip" key={s.label}>
-              <span className="nb-legend-swatch" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />
-              {s.label}
-              {last != null && <span className="nb-legend-val">{last.toFixed(2)}</span>}
-            </span>
+            <button
+              type="button"
+              className={`nb-legend-chip${isOn ? '' : ' off'}`}
+              key={line.label}
+              aria-pressed={isOn}
+              title={isOn ? `Hide ${line.label}` : `Show ${line.label}`}
+              onClick={() => toggle(line.label)}
+            >
+              <span className="nb-legend-swatch" style={{ background: line.color }} />
+              {line.label}
+              {isOn && <span className="nb-legend-val">{fmtValue(valueAt(line))}</span>}
+            </button>
           )
         })}
-        <span className="nb-plot-meta">{resp.total.toLocaleString()} msgs · ↓{resp.data.length}</span>
+        {all.length > 1 && (
+          <span className="nb-legend-all">
+            <button type="button" onClick={() => onShown?.(all.map(l => l.label))}>All</button>
+            <button type="button" onClick={() => onShown?.([])}>None</button>
+            {shown && <button type="button" onClick={() => onShown?.(undefined)}>Default</button>}
+          </span>
+        )}
+        <span className="nb-plot-meta">{drawnLine(resp.total, resp.downsampled, lines)}</span>
       </div>
 
-      <div
-        className="nb-chart-wrap"
-        style={{ cursor: 'crosshair' }}
-        onMouseMove={handleMove}
-        onMouseDown={handleDown}
-        onMouseUp={finishDrag}
-        onMouseLeave={() => { if (dragStart != null) finishDrag() }}
-      >
-        {sel && (
-          <div className="nb-sel-band" style={{ left: `${sel.a * 100}%`, width: `${(sel.b - sel.a) * 100}%` }} />
-        )}
-        <svg className="nb-chart" viewBox="0 0 1000 200" preserveAspectRatio="none">
-          {[50, 100, 150].map(gy => (
-            <line key={gy} x1="0" x2="1000" y1={gy} y2={gy} stroke="#f0ebe1" strokeWidth="1" />
-          ))}
-          {chart.polylines.map((p, i) => (
-            <polyline key={i} points={p.points} fill="none" stroke={p.color}
-              strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-          ))}
-          {cursorInfo && (
-            <>
-              <line
-                x1={cursorInfo.xPct * 10} x2={cursorInfo.xPct * 10} y1="0" y2="200"
-                stroke="#2563c9" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke"
-              />
-              {cursorInfo.dots.map((d, i) => (
-                Number.isFinite(d.value) && (
-                  <circle key={i} cx={cursorInfo.xPct * 10} cy={d.y} r="3.5"
-                    fill={d.color} stroke="#fffdf9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-                )
-              ))}
-            </>
-          )}
-        </svg>
-        {cursorInfo && (
-          <div className="nb-cursor-readout" style={{ left: `${cursorInfo.xPct}%` }}>
-            {cursorInfo.tSec.toFixed(2)}s
-          </div>
-        )}
-        <div className="nb-chart-xaxis">
-          {chart.xLabels.map((l, i) => <span key={i}>{l}</span>)}
+      {lines.length === 0 ? (
+        <div className="nb-cell-loading">Every line is hidden. Click a name above to show it.</div>
+      ) : lines.every(l => l.v.every(v => v === null)) ? (
+        <div className="nb-cell-loading">
+          {lines.map(l => l.label).join(', ')} {lines.length === 1 ? 'holds' : 'hold'} no values in this bag (missing or NaN throughout).
         </div>
-      </div>
+      ) : (
+        <LineChart
+          lines={lines}
+          cursor={cursor}
+          onCursor={onCursor}
+          selection={selected}
+          onSelect={w => onWindow?.(w ?? undefined)}
+        />
+      )}
+      {leftOut && <div className="nb-plot-note">{leftOut}</div>}
 
-      {sel && selSecs && (
+      {selected && (
         <div className="nb-sel-toolbar">
-          <span className="nb-sel-readout">{selSecs.t0.toFixed(2)}s – {selSecs.t1.toFixed(2)}s</span>
+          <span className="nb-sel-readout">{fmtWindow(selected)}</span>
           <button className="nb-sel-btn accent" onClick={runExplain}>✦ Explain</button>
           <button className="nb-sel-btn" onClick={exportRange}>Export range</button>
-          <button className="nb-sel-btn nb-sel-spacer" onClick={clearSel}>Clear</button>
+          <button className="nb-sel-btn nb-sel-spacer" onClick={() => onWindow?.(undefined)}>Clear</button>
         </div>
       )}
 
-      {explainState !== 'idle' && (
+      {explainState !== 'idle' && selected && (
         <div className="nb-explain">
           {explainState === 'loading' && (
-            <div className="nb-explain-loading">
-              ✦ Analyzing {selSecs?.t0.toFixed(2)}s–{selSecs?.t1.toFixed(2)}s…
-            </div>
+            <div className="nb-explain-loading">✦ Analyzing {fmtWindow(selected)}…</div>
           )}
           {explainState === 'error' && (
             <div className="nb-explain-body">Couldn’t explain this window: {explainErr}</div>
@@ -229,16 +173,19 @@ export default function PlotCell({ bagId, topic, cursor, onRuntime, onCursor, on
                   {explain.source === 'llm' ? 'AI narrative' : 'rule-based'}
                 </span>
               </div>
+              <ExplainNote result={explain} className="nb-explain-note" />
               <div className="nb-explain-body">{explain.narrative}</div>
               <div className="nb-explain-evidence">
                 {explain.evidence.totals.messages_in_window.toLocaleString()} msgs ·{' '}
                 {explain.evidence.totals.active_topics} active topics
               </div>
-              {explain.evidence.health_issues.slice(0, 3).map((h, i) => (
-                <div className="nb-explain-finding" key={i}>
-                  {h.severity.toUpperCase()} {h.check}{h.topic ? ` [${h.topic}]` : ''}: {h.message}
-                </div>
-              ))}
+              <FirstFew items={explain.evidence.health_issues} count={3} what="findings">
+                {(h, i) => (
+                  <div className="nb-explain-finding" key={i}>
+                    {h.severity.toUpperCase()} {h.check}{h.topic ? ` [${h.topic}]` : ''}: {h.message}
+                  </div>
+                )}
+              </FirstFew>
             </>
           )}
         </div>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shlex
@@ -18,6 +19,7 @@ import json
 logger = logging.getLogger("resurrector.dashboard.api")
 
 import duckdb
+import numpy as np
 import polars as pl
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +36,7 @@ from resurrector.core.exceptions import (
     DecodeFailedError,
     EarlierExportError,
     InvalidDatasetVersionError,
+    InvalidTimeWindowError,
     LeRobotFrameShapeError,
     PathNotAllowedError,
     ResurrectorError,
@@ -47,6 +50,7 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.dashboard.docs_page import add_docs
+from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, series_json
 
 app = FastAPI(
     title="RosBag Resurrector",
@@ -520,18 +524,22 @@ async def diff_bags_api(
 
 
 @app.get("/api/bags/{bag_id}/explain")
-async def explain_time_range_api(
+def explain_time_range_api(
     bag_id: int,
     start_sec: float = Query(description="Window start, seconds from bag start"),
     end_sec: float = Query(description="Window end, seconds from bag start"),
-    use_llm: bool = Query(default=True, description="Use the LLM narrative if available"),
+    use_llm: bool | None = Query(default=None, description=(
+        "Leave out to use the AI narrative when it's set up; true to be told what's missing; false for the rule-based one")),
 ) -> dict[str, Any]:
     """Grounded 'explain this time range' for the Scene/Plot brush selection.
 
     Gathers real per-topic activity + overlapping health findings for the
     window and returns a narrative grounded in that evidence (LLM when the
     [copilot] extra + ANTHROPIC_API_KEY are present, otherwise a deterministic
-    rule-based summary). The raw evidence is included for citation display.
+    rule-based summary, with ``note`` saying why if the LLM failed). The raw
+    evidence is included for citation display. Not ``async``: waiting for the
+    LLM must not hold up the other pages.
+    A window that ends before it starts, or lies outside the bag, is a 400.
     """
     index = _get_index()
     try:
@@ -539,26 +547,31 @@ async def explain_time_range_api(
         if bag is None:
             raise HTTPException(404, "Bag not found")
         from resurrector.core.copilot import explain_time_range
-        result = explain_time_range(
-            bag["path"], start_sec, end_sec, use_llm=use_llm,
-        )
+        try:
+            result = explain_time_range(
+                bag["path"], start_sec, end_sec, use_llm=use_llm,
+            )
+        except InvalidTimeWindowError as e:
+            raise HTTPException(400, str(e))
         return result.to_dict()
     finally:
         index.close()
 
 
 @app.get("/api/bags/{bag_id}/report")
-async def incident_report_api(
+def incident_report_api(
     bag_id: int,
     start_sec: float = Query(description="Window start, seconds from bag start"),
     end_sec: float = Query(description="Window end, seconds from bag start"),
     fmt: str = Query(default="html", description="html | md"),
-    use_llm: bool = Query(default=True, description="Use the LLM narrative if available"),
+    use_llm: bool | None = Query(default=None, description=(
+        "Leave out to use the AI narrative when it's set up; true to be told what's missing; false for the rule-based one")),
 ) -> Any:
     """Generate a shareable incident report for the brushed window.
 
     Returns the self-contained report as a downloadable attachment (HTML by
     default, or Markdown). Backs the Explain panel's 'Download report' button.
+    A window that ends before it starts, or lies outside the bag, is a 400.
     """
     from starlette.responses import Response
     if fmt not in ("html", "md"):
@@ -569,19 +582,32 @@ async def incident_report_api(
         if bag is None:
             raise HTTPException(404, "Bag not found")
         from resurrector.core.report import generate_incident_report
-        result = generate_incident_report(
-            bag["path"], start_sec, end_sec, fmt=fmt, use_llm=use_llm,
-        )
+        try:
+            result = generate_incident_report(
+                bag["path"], start_sec, end_sec, fmt=fmt, use_llm=use_llm,
+            )
+        except InvalidTimeWindowError as e:
+            raise HTTPException(400, str(e))
         media = "text/html" if fmt == "html" else "text/markdown"
-        stem = Path(bag["path"]).stem
-        fname = f"{stem}_incident_{int(start_sec)}-{int(end_sec)}s.{fmt}"
+        window = result.sections["window"]
+        fname = (f"{Path(bag['path']).stem}_incident_"
+                 f"{window['start_sec']:g}-{window['end_sec']:g}s.{fmt}")
         return Response(
             content=result.content,
             media_type=media,
-            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            headers={"Content-Disposition": _attachment(fname)},
         )
     finally:
         index.close()
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition for a download. Headers are Latin-1 and quoted, so a
+    bag named ``fahrt "ü".mcap`` goes in the RFC 5987 form, with an ASCII
+    fallback."""
+    from urllib.parse import quote
+    plain = re.sub(r'[^ -~]|["\\\\]', "_", filename)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 _FRAME_SUBROUTE = __import__("re").compile(r"^(?P<topic>.+)/frame/(?P<idx>\d+)$")
@@ -598,21 +624,37 @@ async def get_topic_data(
     offset: int = Query(default=0, ge=0),
     max_points: int | None = Query(
         default=None, ge=3, le=10000,
-        description="If set, downsample to ~this many points via LTTB. "
-                    "Overrides pagination — returns the full time range "
-                    "visually summarized for plotting.",
+        description="If set, return the whole window as at most this many "
+                    "points for plotting: each time bucket's lowest and "
+                    "highest value. Overrides pagination.",
+    ),
+    layout: str = Query(
+        default="rows", pattern="^(rows|series)$",
+        description="rows: a table, one dict per row. series: one line per "
+                    "numeric column, each with its own times in seconds from "
+                    "the bag's start; for plotting.",
     ),
     width: int | None = Query(default=None, description="Image resize width (sub-routes only)"),
 ) -> Any:
     """Get topic data as JSON.
 
-    Two modes:
+    ``start_sec`` / ``end_sec`` are seconds from the bag's start; either can
+    be left out. ``total`` counts the messages in that window.
+
+    Three modes:
       1. Paginated (default): returns up to ``limit`` raw rows starting
          at ``offset``. For table views and exact inspection.
-      2. Downsampled (``max_points`` set): returns ~``max_points`` rows
-         LTTB-downsampled across the full [start_sec, end_sec] window.
-         For plotting. Cached in memory keyed on (bag, topic, window,
+      2. ``max_points`` set: at most that many rows across the window: the
+         messages as recorded when they fit, else each time bucket's lowest
+         and highest values. Cached in memory keyed on (bag, topic, window,
          max_points, bag mtime) so panning the plot hits RAM.
+      3. ``layout=series``: what the dashboard's plots draw. ``series`` has,
+         per numeric column, ``t`` (seconds from the bag's start) and ``v``
+         (``null`` where there's no value). Every point is a recorded value
+         at the time it was recorded. ``downsampled`` says whether points
+         were left out, ``first_sec`` and ``last_sec`` when the topic runs,
+         and ``left_out`` which message fields have no column (a laser
+         scan's ranges). ``max_points`` defaults to 1000.
 
     The ``{topic_name:path}`` wildcard is greedy, so it also matches
     sub-routes like ``.../frame/N`` and ``.../thumbnail``. We dispatch
@@ -647,44 +689,56 @@ async def get_topic_data(
         from resurrector.core.bag_frame import BagFrame
         topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
 
+        if layout == "series" and max_points is None:
+            max_points = 1000
         # Downsampled path: consult cache first.
         if max_points is not None:
             cache_key = topic_cache_key(
                 bag_id, topic_name, start_sec, end_sec, max_points, bag["path"],
-            )
+            ) + (layout,)
             cached = get_topic_cache(cache_key)
             if cached is not None:
-                return cached
+                # As a response: a plot is long lists of numbers, which
+                # FastAPI's encoder would walk one by one.
+                return JSONResponse(cached) if layout == "series" else cached
 
         bf = BagFrame(bag["path"])
-        try:
-            if start_sec is not None and end_sec is not None:
-                view = bf.time_slice(start_sec, end_sec)[topic_name]
-            else:
-                view = bf[topic_name]
-        except KeyError:
-            raise HTTPException(404, f"Topic '{topic_name}' not found")
-        except ValueError as e:  # a window that ends before it starts
-            raise HTTPException(400, str(e))
+        view = _topic_view(bf, topic_name, start_sec, end_sec)
 
         # message_count counts headers at most (for a window), instead of
         # materializing the topic just to count rows. This is the
         # streaming hot path — never call view.to_polars() here.
         total = view.message_count
 
-        if max_points is not None:
+        bag_range = {
+            "bag_start_ns": int(bf.metadata.start_time_ns or 0),
+            "bag_end_ns": int(bf.metadata.end_time_ns or 0),
+        }
+        if layout == "series":
+            from resurrector.core.streaming import series_of_view
+            response = {
+                "topic": topic_name,
+                "total": total,
+                "downsampled": total > max_points,
+                "max_points": max_points,
+                **_topic_extent(bf, topic_name),
+                "left_out": view.left_out_fields(),
+                "series": series_json(
+                    series_of_view(view, max_points=max_points, **bag_range),
+                    bag_range["bag_start_ns"],
+                ),
+            }
+            set_topic_cache(cache_key, response)
+            return JSONResponse(response)
+        if max_points is not None and total > max_points:
             # Stream-aggregate to ~max_points via bucketed min/max. Memory
             # bounded by num_buckets, NOT by topic size. Replaces the
             # v0.3.x `view.to_polars(); downsample_dataframe(...)` path.
             from resurrector.core.streaming import (
                 stream_bucketed_minmax_from_view,
             )
-            num_buckets = max(1, max_points // 2)
             df = stream_bucketed_minmax_from_view(
-                view,
-                num_buckets=num_buckets,
-                bag_start_ns=int(bag["start_time_ns"] or 0),
-                bag_end_ns=int(bag["end_time_ns"] or 0),
+                view, num_buckets=max(1, max_points // 2), **bag_range,
             )
             response = {
                 "topic": topic_name,
@@ -698,7 +752,10 @@ async def get_topic_data(
             return response
         else:
             # Paginated mode — collect the requested page via iter_chunks
-            # so we never materialize beyond the page size.
+            # so we never materialize beyond the page size. A plot whose
+            # messages all fit in max_points is one page.
+            if max_points is not None:
+                offset, limit = 0, max_points
             collected: list[pl.DataFrame] = []
             rows_collected = 0
             rows_skipped = 0
@@ -733,6 +790,91 @@ async def get_topic_data(
         index.close()
 
 
+def _topic_view(bf, topic: str, start_sec: float | None = None, end_sec: float | None = None):
+    """The topic, or a time window of it; 404 and 400 where that can't be."""
+    try:
+        if start_sec is None and end_sec is None:
+            return bf[topic]
+        return bf.time_slice(start_sec, end_sec)[topic]
+    except KeyError:
+        raise HTTPException(404, f"Topic '{topic}' not found")
+    except ValueError as e:  # a window that ends before it starts
+        raise HTTPException(400, str(e))
+
+
+def _topic_extent(bf, topic: str) -> dict[str, float | None]:
+    """When the topic's first and last messages were recorded, in seconds from
+    the bag's start. None where the bag's summary doesn't say."""
+    info = next(t for t in bf.topics if t.name == topic)
+    start = bf.metadata.start_time_ns
+    return {
+        "first_sec": None if info.first_time_ns is None else bag_seconds(info.first_time_ns, start),
+        "last_sec": None if info.last_time_ns is None else bag_seconds(info.last_time_ns, start),
+    }
+
+
+@app.get("/api/bags/{bag_id}/stats")
+def get_topic_stats(
+    bag_id: int,
+    topic: str = Query(description="Topic name"),
+    start_sec: float | None = Query(default=None, description="Window start, seconds from bag start"),
+    end_sec: float | None = Query(default=None, description="Window end, seconds from bag start"),
+) -> dict[str, Any]:
+    """Count, min, mean, max and sigma of every numeric column, over every message.
+
+    One pass over the window with bounded memory; never computed from plot
+    points. Per field: ``count`` finite values, ``missing`` messages without
+    one (absent or NaN), ``infinite`` values, which the statistics leave
+    out, and ``min`` / ``mean`` / ``max`` / ``std`` (population sigma),
+    ``null`` when nothing was counted. Cached until the bag file changes.
+
+    Not ``async``: a pass over a long topic runs in a worker thread, so
+    other requests don't wait for it.
+    """
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.streaming import stream_field_stats
+    from resurrector.dashboard.cache import (
+        get_topic_cache, set_topic_cache, topic_cache_key,
+    )
+
+    index = _get_index()
+    try:
+        bag = index.get_bag(bag_id)
+    finally:
+        index.close()
+    if bag is None:
+        raise HTTPException(404, "Bag not found")
+    cache_key = topic_cache_key(bag_id, topic, start_sec, end_sec, 0, bag["path"]) + ("stats",)
+    cached = get_topic_cache(cache_key)
+    if cached is not None:
+        return cached
+
+    bf = BagFrame(bag["path"])
+    view = _topic_view(bf, topic, start_sec, end_sec)
+    messages, stats = stream_field_stats(view.iter_chunks())
+    response = {
+        "topic": topic,
+        "messages": messages,
+        **_topic_extent(bf, topic),
+        "left_out": view.left_out_fields(),
+        "fields": [
+            {
+                "name": name,
+                "count": s.count,
+                "missing": messages - s.count - s.infinite,
+                "infinite": s.infinite,
+                "min": s.min if s.count else None,
+                "mean": s.mean if s.count else None,
+                "max": s.max if s.count else None,
+                "std": s.std if s.count else None,
+            }
+            for name, s in stats.items()
+        ],
+    }
+    set_topic_cache(cache_key, response)
+    return response
+
+
 @app.get("/api/bags/{bag_id}/sync")
 async def get_synced_data(
     bag_id: int,
@@ -748,8 +890,12 @@ async def get_synced_data(
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
     is the largest time difference that counts as a match (left out: 50 for
     ``nearest``, no limit for the other two). Returns ``total`` (full sync
-    size) + the first ``limit`` rows for inspection. An unknown method or
-    negative tolerance is a 400, an unknown topic a 404.
+    size) + the first ``limit`` rows for inspection. ``t_sec`` has each
+    row's time in seconds from the bag's start, and ``exact`` the integer
+    columns too long for a JavaScript number (nanosecond timestamps), as
+    text. ``notes`` says where a topic's first or last value fills rows
+    outside the time it was recorded. An unknown method or negative
+    tolerance is a 400, an unknown topic a 404.
     """
     index = _get_index()
     try:
@@ -775,6 +921,7 @@ async def get_synced_data(
             raise HTTPException(422, str(e))
 
         total = df.height
+        notes = held_value_notes(df, bf, topic_list, tolerance_ms)
         df = df.head(limit)
 
         return {
@@ -783,6 +930,9 @@ async def get_synced_data(
             "total": total,
             "columns": df.columns,
             "data": df.to_dicts(),
+            "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
+            "exact": exact_integers(df),
+            "notes": notes,
         }
     finally:
         index.close()
@@ -959,8 +1109,8 @@ def _undecodable_detail(topics: list) -> dict[str, Any]:
         "message": (
             f"{n} topic{'' if n == 1 else 's'} use{'s' if n == 1 else ''} a message type "
             f"Resurrector can't decode, so {'its' if n == 1 else 'their'} fields can't be "
-            f"read: {listed}. Load a folder of .msg definitions from the notice above the "
-            f"notebook, or leave {'it' if n == 1 else 'them'} out; health still covers "
+            f"read: {listed}. Load a folder of .msg definitions in the notice at "
+            f"the top of the bag's notebook, or leave {'it' if n == 1 else 'them'} out; health still covers "
             f"{'it' if n == 1 else 'them'}."
         ),
         "topics": [
@@ -1778,14 +1928,19 @@ async def list_annotations_api(
     """List annotations for a bag, optionally scoped to a topic.
 
     Topic-scoped queries include bag-global annotations (topic IS NULL)
-    so users see their general notes alongside per-topic notes.
+    so users see their general notes alongside per-topic notes. ``t_sec`` is
+    each note's time in seconds from the bag's start.
     """
     index = _get_index()
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
             raise HTTPException(404, "Bag not found")
-        return {"annotations": index.list_annotations(bag_id, topic=topic)}
+        start = int(bag["start_time_ns"] or 0)
+        return {"annotations": [
+            {**a, "t_sec": bag_seconds(a["timestamp_ns"], start)}
+            for a in index.list_annotations(bag_id, topic=topic)
+        ]}
     finally:
         index.close()
 
@@ -1795,31 +1950,39 @@ async def create_annotation_api(
     bag_id: int,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Pin a text annotation at a specific timestamp on a bag.
+    """Pin a text annotation at a specific time on a bag.
 
-    Body: ``{timestamp_ns: int, text: str, topic: Optional[str]}``.
-    Annotations show up as Plotly markers on the Explorer page and
-    persist across reloads.
+    Body: ``{t_sec: float, text: str, topic: Optional[str]}``, with the time
+    in seconds from the bag's start, or ``timestamp_ns: int`` instead of
+    ``t_sec``. Annotations show up as Plotly markers on the Explorer page
+    and persist across reloads.
     """
-    if "timestamp_ns" not in payload or "text" not in payload:
-        raise HTTPException(400, "Body must include 'timestamp_ns' and 'text'")
+    if "text" not in payload or not ("timestamp_ns" in payload or "t_sec" in payload):
+        raise HTTPException(400, "Body must include 'text' and 't_sec' (or 'timestamp_ns')")
     text = str(payload["text"]).strip()
     if not text:
         raise HTTPException(400, "Annotation text cannot be empty")
+    field = "timestamp_ns" if "timestamp_ns" in payload else "t_sec"
     try:
-        ts = int(payload["timestamp_ns"])
-    except (TypeError, ValueError):
-        raise HTTPException(400, "'timestamp_ns' must be an integer")
+        # round() refuses NaN and infinity, which int() of a float would too.
+        ts = int(payload[field]) if field == "timestamp_ns" else round(float(payload[field]) * 1e9)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(
+            400, f"'{field}' must be {'an integer' if field == 'timestamp_ns' else 'a number of seconds'}")
 
     index = _get_index()
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
             raise HTTPException(404, "Bag not found")
+        start = int(bag["start_time_ns"] or 0)
+        if field == "t_sec":
+            ts += start
         aid = index.add_annotation(
             bag_id, ts, text, topic=payload.get("topic"),
         )
-        return {"id": aid, "bag_id": bag_id, "timestamp_ns": ts, "text": text,
+        return {"id": aid, "bag_id": bag_id, "timestamp_ns": ts,
+                "t_sec": bag_seconds(ts, start), "text": text,
                 "topic": payload.get("topic")}
     finally:
         index.close()
@@ -2633,14 +2796,20 @@ async def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
       Expression:
       {"bag_id": 1, "topic": "/imu/data", "expression": "pl.col(\\"x\\")*2",
        "max_points": 1000}
+
+    ``data`` has the result as rows and ``t_sec`` each row's time in seconds
+    from the bag's start; past ``max_points`` messages they are the lowest
+    and highest values of each time bucket. ``head`` is the first 8 messages'
+    results. An aggregate returns ``scalar`` and no rows. Whatever is wrong
+    with the expression comes back as a 400 that says what to change.
     """
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.downsample import downsample_dataframe
+    from resurrector.core.exceptions import LargeTopicError
+    from resurrector.core.streaming import stream_series
     from resurrector.core.transforms import (
         apply_polars_expression,
         apply_transform,
     )
-    import polars as pl
 
     bag_id = payload.get("bag_id")
     topic = payload.get("topic")
@@ -2653,66 +2822,99 @@ async def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     index = _get_index()
     try:
         bag = index.get_bag(int(bag_id))
-        if bag is None:
-            raise HTTPException(404, "Bag not found")
-        bf = BagFrame(bag["path"])
-        try:
-            view = bf[str(topic)]
-        except KeyError:
-            raise HTTPException(404, f"Topic '{topic}' not found in bag")
-        # Transform preview applies stateful transforms (derivative,
-        # integral, IIR, rolling) which can't be cleanly chunk-streamed
-        # without carrying state across chunks — out of scope for the
-        # v0.4.0 dashboard endpoint. Gate on LARGE_TOPIC_THRESHOLD with
-        # a clear actionable error so users on big topics see why and
-        # know what to do instead.
-        from resurrector.core.exceptions import LargeTopicError
-        try:
-            df = view.to_polars()
-        except LargeTopicError as e:
-            raise HTTPException(
-                413,
-                f"Transform preview is only supported for topics under "
-                f"{e.threshold:,} messages. {e.topic_name!r} has "
-                f"{e.message_count:,}. For larger topics, use "
-                f"bf[{e.topic_name!r}].iter_chunks() and apply_transform "
-                f"per chunk in a notebook.",
-            )
+    finally:
+        index.close()
+    if bag is None:
+        raise HTTPException(404, "Bag not found")
+    bf = BagFrame(bag["path"])
+    view = _topic_view(bf, str(topic))
+    # Stateful transforms (derivative, integral, rolling) and free
+    # expressions need the whole column, so this can't stream; big topics
+    # are refused with what to do instead.
+    try:
+        df = view.to_polars()
+    except LargeTopicError as e:
+        raise HTTPException(
+            413,
+            f"Transform preview is only supported for topics under "
+            f"{e.threshold:,} messages. {e.topic_name!r} has "
+            f"{e.message_count:,}. For larger topics, use "
+            f"bf[{e.topic_name!r}].iter_chunks() and apply_transform "
+            f"per chunk in a notebook.",
+        )
 
-        # Mode 1: common menu op.
+    label = "result"
+    try:
         if "op" in payload:
-            op = str(payload["op"])
             column = payload.get("column")
             if not column:
                 raise HTTPException(400, "'column' is required for menu transforms")
             params = payload.get("params") or {}
-            try:
-                series = apply_transform(df, str(column), op, **params)
-            except ValueError as e:
-                raise HTTPException(400, str(e))
-            result_df = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], series.name: series})
+            if payload["op"] == "moving_average" and float(params.get("window", 5)) < 1:
+                # apply_transform would average over 1 and the cell still say 0.
+                raise ValueError("A moving average needs a window of 1 message or more.")
+            result = apply_transform(df, str(column), str(payload["op"]), **params)
+            label = result.name
         elif "expression" in payload:
-            expr = str(payload["expression"])
-            try:
-                series = apply_polars_expression(df, expr, alias="result")
-            except ValueError as e:
-                raise HTTPException(400, str(e))
-            result_df = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], "result": series})
+            result = apply_polars_expression(df, str(payload["expression"]), alias=label)
         else:
             raise HTTPException(400, "Provide either 'op' (menu) or 'expression'")
+    except (ValueError, TypeError) as e:  # TypeError: a parameter the op doesn't take
+        raise HTTPException(400, str(e))
 
-        if result_df.height > max_points:
-            result_df = downsample_dataframe(result_df, max_points=max_points)
+    response: dict[str, Any] = {"topic": topic, "label": label, "total": df.height}
+    start_ns = int(bf.metadata.start_time_ns or 0)
+    # An aggregate (a mean, a count) is one value for the topic, not a line.
+    if len(result) == 1 and df.height != 1:
+        return {**response, "downsampled": False, "scalar": _plain_value(result[0]), "data": []}
+    if len(result) != df.height:
+        raise HTTPException(
+            400,
+            f"This expression gives {len(result):,} values for the topic's {df.height:,} messages, so "
+            f"they have no times to be drawn at. To keep only some values, blank the others: "
+            f'pl.when(pl.col("a") > 0).then(pl.col("a")). Or reduce it to one value, with .mean() or .len().',
+        )
+    if not (result.dtype.is_numeric() or result.dtype in (pl.Boolean, pl.Null)):
+        raise HTTPException(
+            400,
+            f"This expression gives {_dtype_words(result.dtype)}, not numbers, so it can't be drawn. "
+            f"Compare or convert it, for example .is_not_null() or .str.len_chars().",
+        )
+    table = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], label: result.cast(pl.Float64)})
+    t, v = stream_series(
+        [table], max_points=max_points, message_count=df.height,
+        time_range=(table["timestamp_ns"].min() or 0, table["timestamp_ns"].max() or 0),
+    ).get(label, (np.array([], dtype=np.int64), np.array([])))
+    line = series_json({label: (t, v)}, start_ns)[label]
+    head = table.head(8)
+    return {
+        **response,
+        "downsampled": df.height > max_points,
+        "t_sec": line["t"],
+        # The first messages as they are, for a table under the chart.
+        "head": [
+            {"t_sec": s, label: value} for s, value in zip(
+                bag_seconds(head["timestamp_ns"], start_ns).tolist(),
+                series_json({label: (head["timestamp_ns"].to_numpy(), head[label].to_numpy())}, start_ns)[label]["v"],
+            )
+        ],
+        "data": [{"timestamp_ns": ts, label: value} for ts, value in zip(t.tolist(), line["v"])],
+    }
 
-        return {
-            "topic": topic,
-            "label": result_df.columns[1],
-            "total": df.height,
-            "downsampled": True if df.height > max_points else False,
-            "data": result_df.to_dicts(),
-        }
-    finally:
-        index.close()
+
+def _plain_value(value: Any) -> Any:
+    """One polars value for JSON: a number, text, bool or None as it is, the rest as text."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value if value is None or isinstance(value, (bool, int, float, str)) else str(value)
+
+
+def _dtype_words(dtype: pl.DataType) -> str:
+    if dtype == pl.String:
+        return "text"
+    if dtype.is_nested():
+        return "lists or groups of values"
+    return f"{str(dtype).lower()} values"
 
 
 @app.post("/api/compare/topics")
@@ -2725,13 +2927,17 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
         "topic": "/imu/data",
         "offsets_sec": [0.0, 1.5, 0.0],   // optional, defaults to zeros
         "labels": ["a", "b", "c"],         // optional, defaults to bag stem
-        "max_points_per_bag": 2000          // optional
+        "max_points_per_bag": 2000,         // optional
+        "layout": "rows"                    // optional: "rows" | "series"
       }
 
     Returns rows in long format with bag_label + relative_t_sec columns,
-    ready for one Plotly trace per bag.
+    ready for one Plotly trace per bag. ``layout: "series"`` returns
+    ``series`` instead: per bag, in the order asked for, each numeric
+    column's ``t`` (seconds from that bag's start, plus its offset) and
+    ``v``, with every point at the time it was recorded.
     """
-    from resurrector.core.cross_bag import align_bags_by_offset
+    from resurrector.core.cross_bag import align_bags_by_offset, series_of_bags
 
     bag_ids = payload.get("bag_ids")
     topic = payload.get("topic")
@@ -2742,6 +2948,9 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     offsets_sec = payload.get("offsets_sec")
     labels = payload.get("labels")
     max_points_per_bag = int(payload.get("max_points_per_bag", 2000))
+    layout = payload.get("layout", "rows")
+    if layout not in ("rows", "series"):
+        raise HTTPException(400, "'layout' must be 'rows' or 'series'")
 
     index = _get_index()
     try:
@@ -2755,6 +2964,22 @@ async def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
             resolved_labels.append(Path(bag["path"]).stem)
         if labels:
             resolved_labels = list(labels)
+
+        if layout == "series":
+            try:
+                bags = series_of_bags(paths, str(topic), offsets_sec, max_points_per_bag)
+            except UndecodableTopicError:
+                raise  # 422, see _undecodable_handler
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            return JSONResponse({
+                "topic": topic,
+                "bag_ids": bag_ids,
+                "labels": resolved_labels,
+                "series": [
+                    series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset in bags
+                ],
+            })
 
         try:
             df = align_bags_by_offset(
@@ -2958,19 +3183,24 @@ async def list_scene_topics(bag_id: int) -> dict[str, Any]:
 async def get_camera_frame_at(
     bag_id: int,
     topic: str = Query(..., description="Image topic name"),
-    time_ns: int = Query(..., description="Target timestamp ns"),
+    time_ns: int | None = Query(default=None, description="Target timestamp ns"),
+    t_sec: float | None = Query(
+        default=None, description="Target time in seconds from the bag's start, instead of time_ns"),
 ) -> dict[str, Any]:
-    """Return the frame_index nearest to ``time_ns`` for an image topic.
+    """Return the frame_index nearest to ``time_ns`` (or ``t_sec``) for an image topic.
 
     Used by the SceneViewer's camera-image overlay to keep the displayed
     frame synced to the time slider. Frontend then fetches the actual
     image bytes via the existing ``/topics/{name}/frame/{idx}`` endpoint
     so we don't double-pay the JPEG-encode cost when the frame is cached.
 
-    Returns ``{frame_index, frame_time_ns, dt_ns}`` (dt_ns = signed
+    Returns ``{frame_index, frame_time_ns, t_sec, dt_ns}`` (t_sec = the
+    frame's time in seconds from the bag's start, dt_ns = signed
     difference frame_time - target_time, useful for "frame is N ms old"
     UI hints).
     """
+    if (time_ns is None) == (t_sec is None):
+        raise HTTPException(422, "Give the time to look for as t_sec or time_ns")
     from resurrector.ingest.frame_index import (
         IMAGE_TOPIC_TYPES, build_frame_offsets,
     )
@@ -2995,6 +3225,13 @@ async def get_camera_frame_at(
         if not index.has_frame_offsets(int(bag_id), topic):
             build_frame_offsets(index, int(bag_id), bag["path"], topics=[topic])
 
+        bag_start = int(bag["start_time_ns"] or 0)
+        if time_ns is None:
+            try:
+                time_ns = bag_start + round(t_sec * 1e9)
+            except (ValueError, OverflowError):
+                raise HTTPException(422, "t_sec must be a finite number of seconds")
+
         # Direct DuckDB query: pick the row with smallest |timestamp - target|
         with index._lock:
             row = index.conn.execute(
@@ -3013,6 +3250,7 @@ async def get_camera_frame_at(
         return {
             "frame_index": int(frame_index),
             "frame_time_ns": int(frame_ts),
+            "t_sec": bag_seconds(int(frame_ts), bag_start),
             "dt_ns": int(frame_ts - int(time_ns)),
         }
     finally:

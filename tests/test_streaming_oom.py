@@ -28,7 +28,7 @@ import pytest
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import LargeTopicError
 from resurrector.core.export import Exporter
-from resurrector.core.streaming import stream_bucketed_minmax
+from resurrector.core.streaming import series_of_view, stream_bucketed_minmax, stream_field_stats
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 
@@ -153,6 +153,22 @@ def test_stream_bucketed_minmax_bounded(large_bag):
     assert delta_mb < 100, (
         f"stream_bucketed_minmax RSS delta {delta_mb:.1f} MB > 100 MB"
     )
+
+
+@pytest.mark.parametrize("what", ["series", "stats"])
+def test_plot_series_and_stats_bounded(large_bag, what):
+    """The dashboard's plots and Statistics cell read a whole topic in one bounded pass."""
+    bf = BagFrame(large_bag)
+    view = bf["/imu/data"]
+    if what == "series":
+        delta_mb, out = _peak_rss_delta_mb(lambda: series_of_view(
+            view, max_points=800,
+            bag_start_ns=int(bf.metadata.start_time_ns), bag_end_ns=int(bf.metadata.end_time_ns)))
+        assert out and all(len(t) <= 800 for t, _ in out.values())
+    else:
+        delta_mb, (messages, out) = _peak_rss_delta_mb(lambda: stream_field_stats(view.iter_chunks()))
+        assert messages == view.message_count and out
+    assert delta_mb < 100, f"{what} RSS delta {delta_mb:.1f} MB > 100 MB"
 
 
 def test_streaming_sync_bounded(large_bag):
@@ -636,11 +652,11 @@ def agent_bags(tmp_path_factory):
     yield bags
 
 
-def _run_agent_tool(name, args, tmp_path, label, warm_bag=None):
+def _run_agent_tool(name, args, tmp_path, label, warm_bag=None, child=_AGENT_TOOL_CHILD):
     env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / f"home_{label}")}
     env.pop("RESURRECTOR_AGENT_LOG", None)
     proc = subprocess.run(
-        [sys.executable, "-c", _AGENT_TOOL_CHILD, name, json.dumps(args), str(tmp_path / f"out_{label}"),
+        [sys.executable, "-c", child, name, json.dumps(args), str(tmp_path / f"out_{label}"),
          *([str(warm_bag)] if warm_bag else [])],
         capture_output=True, text=True, env=env, timeout=600,
     )
@@ -688,9 +704,9 @@ def test_rlds_export_bounded(agent_bags, tmp_path):
     assert got["8x"]["delta_mb"] - got["1x"]["delta_mb"] < 40, got
 
 
-def _fill(template, bag):
-    return {k: (str(bag) if v == "{bag}" else str(Path(bag).parent) if v == "{dir}" else v)
-            for k, v in template.items()}
+def _fill(template, bag, contract=None):
+    values = {"{bag}": str(bag), "{dir}": str(Path(bag).parent), "{contract}": str(contract)}
+    return {k: values.get(v, v) if isinstance(v, str) else v for k, v in template.items()}
 
 
 # The other tools, so every tool has a case or a reason (DA-E2E-13). Not here:
@@ -705,10 +721,14 @@ def _fill(template, bag):
     ("compare_bags", {"a": "{bag}", "b": "{bag}"}, 150),
     ("find_bags", {"path": "{dir}"}, 150),
     ("run_qc", {"path": "{bag}"}, 150),
+    ("run_qc", {"path": "{bag}", "contract": "{contract}"}, 150),
     ("export", {"bag": "{bag}", "topics": ["/imu/data"]}, 200),
 ])
 def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb):
-    runs = {label: _run_agent_tool(name, _fill(template, path), tmp_path, label, warm_bag=path)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"version": 1, "topics": {"/imu/data": {"type": "sensor_msgs/msg/Imu"}, "/gone": {
+        "type": "std_msgs/msg/Bool"}}, "tf_frames": []}))
+    runs = {label: _run_agent_tool(name, _fill(template, path, contract), tmp_path, label, warm_bag=path)
             for label, path in agent_bags.items()}
     for label, r in runs.items():
         assert r["error"] is None, f"{name} on {label}: {r['error']}"
@@ -775,6 +795,53 @@ def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, t
     assert big - small < 40, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
 
 
+@pytest.fixture(scope="session")
+def text_agent_bags(tmp_path_factory):
+    """/mode (a new string in every message) and /flag (a bool that flips every message) at 1 kHz, 100 s and 800 s."""
+    from mcap.writer import Writer
+
+    root = tmp_path_factory.mktemp("oom_text")
+    bags = {}
+    for label, seconds in (("1x", 100), ("8x", 800)):
+        path = root / f"text_{label}.mcap"
+        with open(path, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="resurrector-tests")
+            chans = [w.register_channel(topic, "cdr", w.register_schema(f"std_msgs/msg/{kind}", "ros2msg", f"{t} data\n".encode()))
+                     for topic, kind, t in (("/mode", "String", "string"), ("/flag", "Bool", "bool"))]
+            for k in range(seconds * 1000):
+                text = b"state %08d of the arm" % k + b"\0"
+                for ch, data in zip(chans, (len(text).to_bytes(4, "little") + text, bytes([k % 2]))):
+                    t = 1_700_000_000_000_000_000 + k * 1_000_000
+                    w.add_message(ch, log_time=t, publish_time=t, data=b"\0\1\0\0" + data, sequence=k)
+            w.finish()
+        bags[label] = path
+    yield bags
+
+
+# Bools and strings are counted and listed by change (AGT-11). Here every message is a change and
+# every string a new one, so a tool that kept either would grow with the bag.
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("name,extra,cap_mb", [
+    ("topic_stats", {"topic": "/mode"}, 150),
+    ("topic_stats", {"topic": "/flag"}, 150),
+    ("read_series", {"topic": "/mode", "fields": ["data"]}, 150),
+    ("read_series", {"topic": "/flag", "fields": ["data"], "max_points": 2000}, 150),
+    ("find_events", {"topic": "/flag", "where": "data == true", "limit": 200}, 150),
+    ("find_events", {"topic": "/mode", "where": 'data != "x"'}, 150),
+])
+def test_agent_tool_bounded_text_and_bools(text_agent_bags, tmp_path, name, extra, cap_mb):
+    child = _AGENT_TOOL_CHILD.replace('"/imu/data"', '"/mode"').replace('["linear_acceleration.x"]', '["data"]')
+    runs = {label: _run_agent_tool(name, {"bag": str(path), **extra}, tmp_path, label, child=child)
+            for label, path in text_agent_bags.items()}
+    for label, r in runs.items():
+        assert r["error"] is None, f"{name} on {label}: {r['error']}"
+        assert r["bytes"] <= r["max_bytes"], f"{name} on {label}: {r['bytes']} B over the output budget"
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    assert big < cap_mb, f"{name} peak RSS delta {big:.1f} MB > {cap_mb} MB on the 8x bag"
+    assert big - small < 40, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 # Measured on macOS (1x -> 8x): health_check and explain_window 3 MB (they
 # read timestamps only); topic_stats, read_series and find_events 105-121 MB,
@@ -783,6 +850,9 @@ def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, t
     ("health_check", {}, 150),
     ("topic_stats", {"topic": "/imu/data"}, 150),
     ("read_series", {"topic": "/imu/data", "fields": ["linear_acceleration.x", "angular_velocity.z"]}, 150),
+    # Exact 17-digit values are twice as long as rounded ones: fewer buckets must fit, never fewer digits.
+    ("read_series", {"topic": "/imu/data", "max_points": 2000, "fields": [
+        f"{v}.{a}" for v in ("linear_acceleration", "angular_velocity") for a in "xyz"]}, 150),
     ("find_events", {"topic": "/imu/data", "where": 'pl.col("linear_acceleration.x") > 0.0'}, 150),
     ("explain_window", {"start": 10.0, "end": 20.0}, 150),
     ("sync_topics", {"topics": ["/joint_states", "/imu/data"], "anchor": "/joint_states"}, 200),
@@ -912,3 +982,42 @@ def test_index_frames_bounded(tmp_path):
         assert runs[label]["frames"] == frames
     small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
     assert big - small < 20, f"index-frames peak RSS grew {small:.1f} -> {big:.1f} MB with 8x the frames"
+
+
+_NO_CHUNKS_CHILD = """
+import json, resource, sys
+from resurrector.ingest.parser import parse_bag
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+parser = parse_bag(sys.argv[1])
+parser.get_metadata()
+before = peak_bytes()
+frames = sum(1 for _ in parser.iter_raw(["/cam"]))
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "frames": frames}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.pread is POSIX-only")
+def test_reading_a_file_without_chunks_bounded(tmp_path):
+    """rosbag2's ``fastwrite`` preset writes no chunks. A topic is still read
+    a few frames at a time, not held whole to put it in log-time order."""
+    from mcap.writer import Writer
+
+    path = tmp_path / "fastwrite.mcap"
+    frame = bytes(1_000_000)
+    with open(path, "wb") as f:
+        w = Writer(f, use_chunking=False)
+        w.start(profile="ros2", library="resurrector-tests")
+        cam = w.register_channel("/cam", "cdr", 0)
+        for i in range(200):
+            w.add_message(cam, 10**18 + i * 33_000_000, frame, 0)
+        w.finish()
+    proc = subprocess.run([sys.executable, "-c", _NO_CHUNKS_CHILD, str(path)],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    run = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert run["frames"] == 200
+    assert run["delta_mb"] < 40, f"reading 200 MB of frames took {run['delta_mb']:.0f} MB"

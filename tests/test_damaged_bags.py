@@ -246,6 +246,15 @@ def test_agent_tools_name_the_window_that_still_reads(bag, tmp_path):
     for name, value in (before, after):
         stats = tools.call("topic_stats", {"bag": str(bag), "topic": "/a", name: float(value)}, ctx)
         assert stats.get("count"), stats
+    # Every tool that takes a window, which the hint promises: some also looked at the rest of the bag.
+    w = {"bag": str(bag), "start": 0.0, "end": float(before[1])}
+    for name, args in [("read_series", {"topic": "/b", "fields": ["x"]}), ("find_events", {"topic": "/b", "where": "x > 5"}),
+                       ("sync_topics", {"topics": ["/a", "/b"]}), ("explain_window", {}), ("topic_stats", {"topic": "/b"})]:
+        result = tools.call(name, {**w, **args}, ctx)
+        assert "error" not in result, (name, result)
+        if name == "explain_window":  # no list of issues, which would read as a healthy window
+            assert "health_issues" not in result and "is damaged" in result["health_note"]
+    assert "No field 'nope'" in tools.call("read_series", {**w, "topic": "/b", "fields": ["nope"]}, ctx)["error"]["message"]
 
 
 def test_find_bags_says_what_to_do_about_a_bag_that_is_cut_off(bag, tmp_path):
@@ -257,7 +266,7 @@ def test_find_bags_says_what_to_do_about_a_bag_that_is_cut_off(bag, tmp_path):
     not_a_bag = bag.with_name("notes.mcap")
     not_a_bag.write_text("some notes")
     error = tools.call("bag_summary", {"bag": str(not_a_bag)}, ctx)["error"]
-    assert error["message"].endswith("it isn't an MCAP file") and "hint" not in error
+    assert error["message"].endswith("it isn't an MCAP file") and "find_bags" in error["hint"]
 
 
 # ---------------------------------------------------------------- dashboard

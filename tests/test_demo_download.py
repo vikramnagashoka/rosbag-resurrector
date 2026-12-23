@@ -204,6 +204,7 @@ class TestPathHandling:
         # Redirect $HOME so we don't actually write to the user's
         # ~/.resurrector during tests
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("RESURRECTOR_HOME", raising=False)
         # Don't actually run the download — just verify the resolved target
         with patch(
             "resurrector.demo.download.urllib.request.urlopen",
@@ -222,6 +223,47 @@ class TestPathHandling:
         ):
             download_sample(target=deep)
         assert deep.exists()
+
+
+class TestAnotherUrl:
+    """``demo --download-url``: any complete MCAP, whatever its size."""
+
+    URL = "https://example.com/bags/My%20run.mcap?download=1"
+    BAG = b"\x89MCAP0\r\n" + b"x" * 100 + b"\x89MCAP0\r\n"
+
+    def _get(self, payload, **kwargs):
+        with patch("resurrector.demo.download.urllib.request.urlopen", _mock_urlopen(payload)) as opened:
+            return download_sample(url=self.URL, **kwargs), opened
+
+    def test_a_small_bag_is_kept_under_its_own_name(self, tmp_path, monkeypatch):
+        """Would have caught (RAINY-21): "outside the expected range" for any bag under 500 MB, and a
+        bag saved as hku2.mcap, or in ~/.resurrector when RESURRECTOR_HOME names another folder."""
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        result, _ = self._get(self.BAG)
+        assert result.path == tmp_path / "home" / "samples" / "My run.mcap"
+        assert result.path.read_bytes() == self.BAG and not result.skipped
+        again, opened = self._get(self.BAG)
+        assert again.skipped and not opened.called
+
+    @pytest.mark.parametrize("payload,says", [
+        (b"<!DOCTYPE html><title>Sign in</title>", "isn't an MCAP bag"),
+        (b"", "isn't an MCAP bag"),
+        (BAG[:60], "only part of a bag"),
+    ], ids=["web-page", "nothing", "cut-off"])
+    def test_what_isnt_a_whole_bag_is_refused_and_not_kept(self, tmp_path, payload, says):
+        """Would have caught: a sign-in page saved as sample.mcap."""
+        with pytest.raises(ValueError, match=says):
+            self._get(payload, target=tmp_path / "x.mcap")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_ctrl_c_leaves_no_partial_file(self, tmp_path):
+        """Would have caught: a .partial file left behind by every interrupted download."""
+        def stop(*_):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            self._get(self.BAG, target=tmp_path / "x.mcap", progress_callback=stop)
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestConstants:

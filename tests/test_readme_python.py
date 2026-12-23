@@ -70,7 +70,7 @@ def path_c() -> str:
 def docstring_examples() -> list[tuple[str, str]]:
     """``(name, code)`` for each indented block after "Example::" (or a line
     ending in "::" under "Examples") in core, bridge and ingest docstrings."""
-    found: dict[int, tuple[str, str]] = {}
+    found: dict[str, tuple[str, str]] = {}  # by code: an inherited docstring is one example
     for info in pkgutil.walk_packages(resurrector.__path__, "resurrector."):
         if not info.name.startswith(("resurrector.core.", "resurrector.ingest.", "resurrector.bridge.")):
             continue
@@ -93,7 +93,8 @@ def docstring_examples() -> list[tuple[str, str]]:
             section = doc[re.search(r"^Examples?\b", doc, re.M).start():]
             blocks = re.findall(r"::\n\n((?:(?: {4}.*)?\n?)+)", section)
             if blocks:
-                found.setdefault(id(doc), (name, "\n".join(textwrap.dedent(b) for b in blocks)))
+                code = "\n".join(textwrap.dedent(b) for b in blocks)
+                found.setdefault(code, (name, code))
     return sorted(found.values())
 
 
@@ -103,6 +104,8 @@ def bags(tmp_path_factory):
     home = tmp_path_factory.mktemp("home")
     demo = generate_bag(home / ".resurrector" / "demo_sample.mcap", BagConfig(duration_sec=5.0))
     generate_bag(home / "long.mcap", BagConfig(duration_sec=12.0, camera_hz=2.0))
+    (home / "recordings").mkdir()
+    (home / "recordings" / "run.mcap").symlink_to(demo)
     msg = home / "ros2_ws" / "src" / "my_pkg" / "msg" / "Vec.msg"
     msg.parent.mkdir(parents=True)
     msg.write_text("float64 x\nfloat64 y\n")

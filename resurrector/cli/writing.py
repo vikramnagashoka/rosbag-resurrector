@@ -17,8 +17,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import typer
-from rich.console import Console
 from rich.markup import escape as rich_escape
+
+from resurrector.cli.console import Console
+from resurrector.cli.errors import os_reason
 
 err_console = Console(stderr=True, soft_wrap=True)
 
@@ -48,14 +50,12 @@ def writing(output: Path, what: str, *, option: str = "-o") -> Iterator[None]:
 
 def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     """Why ``output`` couldn't be written, and what to do."""
-    from resurrector.cli.main import _os_reason
-
     if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
         return f"Can't write to {output}: the disk is full. Free some space, or choose another place with {option}."
     # The folder that refused, not the hidden one inside it.
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
     where = output if ".resurrector-partial-" in str(named) else named
-    return f"Can't write to {where}: {_os_reason(e)}. Choose another place with {option}."
+    return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
 
 
 @contextlib.contextmanager

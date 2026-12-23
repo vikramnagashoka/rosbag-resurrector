@@ -254,13 +254,18 @@ def test_a_locked_folder_is_not_a_failed_bag(tmp_path, good_bag, with_bag):
 @needs_posix_permissions
 def test_health_reports_the_readable_bags_and_exits_1(folder_with_a_locked_bag):
     # Health exits 1 when any bag can't be read (as for a bag that isn't an
-    # MCAP), but the readable one still gets its report.
+    # MCAP), but the readable one still gets its report. Would also catch
+    # the unreadable one left out of the JSON, which then looks complete.
     result = _run("health", folder_with_a_locked_bag, "--format", "json")
     assert result.exit_code == 1, result.output
     assert len(_skipped_lines(result)) == 2, result.stderr
     import json
 
-    assert list(json.loads(result.stdout)) == [str((folder_with_a_locked_bag / "good.mcap").resolve())]
+    good, locked = (str((folder_with_a_locked_bag / name).resolve()) for name in ("good.mcap", "locked.mcap"))
+    bags = json.loads(result.stdout)
+    assert set(bags) == {good, locked}
+    assert bags[good]["score"] == 100 and "error" not in bags[good]
+    assert bags[locked]["score"] is None and "permission denied" in bags[locked]["error"]
 
 
 @needs_posix_permissions

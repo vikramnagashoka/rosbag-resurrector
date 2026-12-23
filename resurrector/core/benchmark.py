@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.core.paths import user_path
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
@@ -54,16 +55,25 @@ class MetricSpec:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "MetricSpec":
+        """Raises :class:`BenchmarkFileError` when the entry has no name, or a
+        direction or tolerance that can't be used."""
+        name = d.get("name") if isinstance(d, dict) else None
+        if not isinstance(name, str) or not name:
+            raise BenchmarkFileError(
+                f'each metric needs a "name", such as {{"name": "health_score"}}; got {json.dumps(d)}')
         direction = d.get("direction", "stable")
         if direction not in ("lower_is_better", "higher_is_better", "stable"):
-            raise ValueError(
-                f"metric {d.get('name')!r}: invalid direction {direction!r}"
-            )
-        return cls(
-            name=d["name"],
-            direction=direction,
-            tolerance=float(d.get("tolerance", _DEFAULT_TOLERANCE)),
-        )
+            raise BenchmarkFileError(f"metric {name!r}: invalid direction {direction!r}. Use lower_is_better, "
+                                     f"higher_is_better or stable.")
+        try:
+            tolerance = float(d.get("tolerance", _DEFAULT_TOLERANCE))
+        except (TypeError, ValueError):
+            tolerance = math.nan
+        # Nothing is past a tolerance of NaN or infinity, so the gate would always pass.
+        if not (math.isfinite(tolerance) and tolerance >= 0):
+            raise BenchmarkFileError(f"metric {name!r}: tolerance {d.get('tolerance')!r} isn't a fraction "
+                                     f"of 0 or more (0.1 is 10%).")
+        return cls(name=name, direction=direction, tolerance=tolerance)
 
 
 @dataclass
@@ -258,11 +268,12 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         delta_pct = delta / abs(baseline)
     else:
         # Baseline ~0: treat any movement past the absolute tolerance as a
-        # full deviation so we don't divide by zero.
-        delta_pct = math.inf if abs(delta) > spec.tolerance else 0.0
+        # full deviation, up or down, so we don't divide by zero.
+        delta_pct = math.copysign(math.inf, delta) if abs(delta) > spec.tolerance else 0.0
 
-    regressed = False
-    if spec.direction == "lower_is_better":
+    if math.isnan(delta_pct):
+        regressed = True  # the value is NaN: no comparison with it would ever fail
+    elif spec.direction == "lower_is_better":
         regressed = delta_pct > spec.tolerance
     elif spec.direction == "higher_is_better":
         regressed = delta_pct < -spec.tolerance
@@ -273,7 +284,7 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         name=spec.name, current=current, baseline=baseline,
         direction=spec.direction, tolerance=spec.tolerance,
         regressed=regressed, delta=delta,
-        delta_pct=(None if delta_pct == math.inf else delta_pct),
+        delta_pct=delta_pct if math.isfinite(delta_pct) else None,
     )
 
 
@@ -304,15 +315,61 @@ def run_benchmark(
 
 
 def capture_baseline(bag_path: str | Path, specs: list[MetricSpec]) -> dict[str, float]:
-    """Compute current metric values to use as a baseline. Returns {name: value}."""
-    return compute_metrics(bag_path, [s.name for s in specs])
+    """Compute current metric values to use as a baseline. Returns {name: value}.
+
+    Raises:
+        UnknownMetricError: also for a metric that isn't a finite number (a
+            column holding NaN), which nothing could be compared with.
+    """
+    return as_baseline(compute_metrics(bag_path, [s.name for s in specs]))
+
+
+def as_baseline(values: dict[str, float]) -> dict[str, float]:
+    """``values``, once every one is a finite number (see :func:`capture_baseline`)."""
+    for name, value in values.items():
+        if not math.isfinite(value):
+            raise UnknownMetricError(f"{name} is {value} in this bag, so it can't be a baseline")
+    return values
 
 
 def load_specs(path: str | Path) -> list[MetricSpec]:
-    """Load a metric-spec file (JSON list of {name, direction, tolerance})."""
-    data = json.loads(user_path(path).read_text())
+    """Load a metric-spec file (JSON list of {name, direction, tolerance}).
+
+    Raises:
+        BenchmarkFileError: not valid JSON, no metric in it, or a bad entry.
+    """
+    data = _load_json(path)
     if isinstance(data, dict) and "metrics" in data:
         data = data["metrics"]
     if not isinstance(data, list):
-        raise ValueError("metrics spec must be a JSON list of metric objects")
-    return [MetricSpec.from_dict(d) for d in data]
+        raise BenchmarkFileError("metrics spec must be a JSON list of metric objects", path)
+    if not data:
+        raise BenchmarkFileError("it lists no metrics, so nothing would be checked", path)
+    try:
+        return [MetricSpec.from_dict(d) for d in data]
+    except BenchmarkFileError as e:
+        raise BenchmarkFileError(e.problem, path) from None
+
+
+def load_baseline(path: str | Path) -> dict[str, float]:
+    """Load a baseline file (JSON object of metric name -> value).
+
+    Raises:
+        BenchmarkFileError: not valid JSON, not an object, or a value that
+            isn't a finite number.
+    """
+    data = _load_json(path)
+    if not isinstance(data, dict):
+        raise BenchmarkFileError('it isn\'t a baseline, which is a JSON object such as {"health_score": 100}', path)
+    for name, value in data.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise BenchmarkFileError(f"the value of {name!r} is {json.dumps(value)}, not a number", path)
+    return data
+
+
+def _load_json(path: str | Path) -> Any:
+    try:
+        # -sig: PowerShell 5 writes a BOM.
+        return json.loads(user_path(path).read_text(encoding="utf-8-sig"))
+    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+        raise BenchmarkFileError(f"not valid JSON: {e}", path) from None

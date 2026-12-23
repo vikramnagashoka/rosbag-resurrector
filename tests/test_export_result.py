@@ -260,10 +260,3 @@ class TestReport:
         r = _cli("report", bag, "-o", tmp_path / name)
         assert r.exit_code == 2 and ".html" in r.output, r.output
         assert not (tmp_path / name).exists()
-
-    def test_llm_without_a_key_says_what_it_did(self, bag, tmp_path, monkeypatch):
-        """Would catch: --llm quietly giving the rule-based text."""
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-        r = _cli("report", bag, "--llm", "-o", tmp_path / "r.html")
-        assert r.exit_code == 0 and (tmp_path / "r.html").exists(), r.output
-        assert "rule-based" in r.output

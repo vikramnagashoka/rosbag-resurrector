@@ -205,13 +205,21 @@ def _python_kwargs(demo) -> set[str]:
     return out
 
 
+def _list_fields(module) -> set[str]:
+    """``x_total``, ``x_truncated`` and ``x_hint`` for every list ``x`` that ``budget.put_list`` writes."""
+    keys = {n.args[1].value for n in ast.walk(ast.parse(Path(module.__file__).read_text()))
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "put_list" and isinstance(n.args[1], ast.Constant)}
+    assert "health_issues" in keys
+    return {f"{k}_{end}" for k in keys for end in ("total", "truncated", "hint")}
+
+
 def known_words(demo) -> set[str]:
     """Bare identifiers a skill may put in backticks."""
     from resurrector.agent import budget
     from resurrector.core import bag_diff, benchmark, contract, export, qc
 
     return (set(tools.REGISTRY) | TOOL_PARAMS | set(gen.error_codes()) | _python_names(demo)
-            | _source_literals(tools, budget, qc, contract, bag_diff, benchmark, export)
+            | _source_literals(tools, budget, qc, contract, bag_diff, benchmark, export) | _list_fields(tools)
             | set(GROUP.commands) | {"resurrector", "true", "false", "null"})
 
 
@@ -509,8 +517,8 @@ def _template(*args) -> dict:
 
 @pytest.mark.parametrize("window", [
     {}, {"start": 1.0025, "end": 2.0025},
-    # Would catch: [start, end) instead of topic_stats' inclusive end on the
-    # 5 ms message grid, and a start-only window cut at the bag's end.
+    # Would catch: another rule for the window's end than topic_stats' on the
+    # 5 ms message grid (GAP-19), and a start-only window cut at the bag's end.
     {"start": 1.0, "end": 2.0}, {"start": 0.0}, {"end": 1.0},
 ])
 def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
@@ -522,12 +530,14 @@ def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
     ref = tools.call("topic_stats", {"bag": str(demo["path"]), "topic": "/imu/data", **window}, ctx)
     assert mine["count"] == ref["count"] and mine["window"] == ref["window"]
     assert mine["rate_hz"] == pytest.approx(ref["rate_hz"])
-    assert set(mine["fields"]) == set(ref["fields"])
-    for field, st in ref["fields"].items():
+    numeric = {f: st for f, st in ref["fields"].items() if "mean" in st}
+    assert set(mine["fields"]) == set(numeric) and len(numeric) >= 10
+    for field, st in numeric.items():
         got = mine["fields"][field]
         assert got["count"] == st["count"] and got["nulls"] == st["nulls"], field
-        for k in ("min", "max", "mean", "std"):
-            assert got[k] == pytest.approx(st[k], rel=1e-5, abs=1e-9), (field, k)
+        assert (got["min"], got["max"]) == (st["min"], st["max"]), field
+        for k in ("mean", "std"):
+            assert got[k] == pytest.approx(st[k], rel=1e-12, abs=1e-15), (field, k)
 
 
 def test_chunked_template_has_no_rate_for_one_message(tmp_path):
@@ -545,7 +555,8 @@ def test_chunked_template_has_no_rate_for_one_message(tmp_path):
     (["--start", 2, "--end", 1], {"start": 2, "end": 1}, "end (1.0) is before start (2.0)"),
     (["--start", 500], {"start": 500}, "is after the bag ends"),
     (["--start", "nan"], {"start": float("nan")}, "finite"),
-    (["--fields", "nope"], {"fields": ["nope"]}, "No field(s) ['nope'] on /imu/data"),
+    (["--start", 1, "--end", 1], {"start": 1, "end": 1}, "is empty"),
+    (["--fields", "nope"], {"fields": ["nope"]}, "No numeric field(s) ['nope'] on /imu/data"),
 ])
 def test_chunked_template_refuses_what_topic_stats_refuses(flags, args, says, demo, tmp_path):
     # Would catch: an empty or wrong answer with exit 0 where topic_stats

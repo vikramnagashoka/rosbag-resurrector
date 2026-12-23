@@ -13,7 +13,8 @@ version. So these commands name the install by full path.
 Where a running process finds itself:
 
 =====================  ==============================================
-frozen (DMG, DEB)      ``sys.executable`` is the binary
+frozen (DMG, DEB)      ``sys.executable`` is the binary, or the DEB's
+                       ``/usr/bin`` link to it
 console script         ``sys.argv[0]`` is the script, or the uv / pipx
                        link to it in their bin folder (kept unresolved:
                        the link is the path that survives an upgrade)
@@ -36,10 +37,12 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 COMMAND = "resurrector"
 DIST = "rosbag-resurrector"
+DEB_COMMAND = Path("/usr/bin/resurrector")  # made by packaging/ubuntu/build_deb.sh
 
 # PowerShell on Windows (the default terminal there), POSIX sh elsewhere.
 WINDOWS = os.name == "nt"
@@ -71,6 +74,16 @@ def _package_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _frozen_executable() -> Path:
+    """The standalone executable, or the ``/usr/bin`` link to it where the .deb made one:
+    the path that survives an upgrade which moves the files behind it."""
+    exe = Path(sys.executable)
+    try:
+        return DEB_COMMAND if DEB_COMMAND.is_symlink() and DEB_COMMAND.samefile(exe) else exe
+    except OSError:  # a broken link
+        return exe
+
+
 def this_executable() -> Path | None:
     """The file that runs this install as ``resurrector``: the frozen binary or the console script.
 
@@ -80,7 +93,7 @@ def this_executable() -> Path | None:
     with ``python -m``).
     """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable)
+        return _frozen_executable()
     script = self_script()
     if script is not None:
         return script
@@ -115,7 +128,7 @@ def self_command() -> list[str]:
     the command runs this install even when another one is on PATH.
     """
     if getattr(sys, "frozen", False):
-        return [sys.executable]
+        return [str(_frozen_executable())]
     script = self_script()
     if script is not None:
         return [str(script)]
@@ -130,6 +143,24 @@ def self_command() -> list[str]:
     if sys.version_info >= (3, 11) and _package_root() != cwd:
         cmd.append("-P")
     return [*cmd, "-m", "resurrector"]
+
+
+def restore_library_path() -> None:
+    """Give the programs this process starts the user's LD_LIBRARY_PATH back.
+
+    On Linux the frozen executable's launcher points it at the bundled
+    libraries, and child processes inherit that: ``ros2`` and ``mcap`` would
+    load the bundled libstdc++, which is older than the one a newer system's
+    programs need, and stop. This process read the variable when it started,
+    so its own libraries still load. A no-op for every other install.
+    """
+    if not getattr(sys, "frozen", False) or sys.platform != "linux":
+        return
+    original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)  # set only when the user had one
+    if original is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = original
 
 
 # PowerShell single-quoted strings also end at the typographic single quotes.
@@ -225,7 +256,7 @@ def install_kind() -> str:
     if any("pipx" in p for p in parts):
         if prefix.parent.name == "venvs":
             return "pipx"
-        if prefix.parent.name == ".cache":
+        if prefix.parent.name == ".cache" or _in_pipx_cache(prefix):
             return "pipx-run"
     if ".pixi" in prefix.parts:
         return "pixi"
@@ -234,6 +265,20 @@ def install_kind() -> str:
     if sys.prefix != sys.base_prefix:
         return "venv"
     return "plain"
+
+
+def _in_pipx_cache(prefix: Path) -> bool:
+    """``prefix`` is ``<user cache>/pipx/<hash>``, where newer pipx keeps its
+    ``pipx run`` environments (older ones: ``.cache/<hash>`` in the pipx home).
+
+    The user cache is ``~/.cache`` or ``XDG_CACHE_HOME`` on Linux,
+    ``~/Library/Caches`` on macOS; on Windows the folder is ``pipx\\Cache``.
+    """
+    folder, above = prefix.parent.name.lower(), prefix.parent.parent
+    if folder == "cache":
+        return above.name.lower() == "pipx"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return folder == "pipx" and (above.name.lower() in (".cache", "caches") or bool(xdg) and above == Path(xdg))
 
 
 def _in_uv_cache(prefix: Path, bucket: str) -> bool:
@@ -334,10 +379,10 @@ def extra_install(*extras: str, python: str | None = None) -> ExtraInstall:
     pipx-run    temporary copy keeps nothing (``pipx run --spec`` and
     uv-run      ``uv run --with`` likewise; see :func:`run_with_extras`)
     pixi        ``pixi add --manifest-path <manifest> --pypi '<pkg>[x]'``
-    frozen      ``pipx install '<pkg>[x]'`` (``uv tool`` when only uv is
-                here), plus a note: the app can't load extras. Pinned to a
-                Python the extras install on (:func:`_frozen_python`): the
-                app's own Python says nothing about the one pipx picks.
+    frozen      ``pipx install '<pkg>[x]'``, or ``uv tool install`` where
+                pipx or a Python the extras install on is missing (uv
+                downloads one), plus a note: the app can't load extras.
+                See :func:`_frozen_install`.
     venv        ``uv add --project <dir>`` in a uv project (``uv sync`` would
                 remove a ``uv pip`` install); else ``<python> -m pip
                 install``, or ``uv pip install --python <python>`` where
@@ -368,12 +413,7 @@ def extra_install(*extras: str, python: str | None = None) -> ExtraInstall:
                 f"from this command (add the subcommand, e.g. mcp). To keep it, use {keep} with the extra.")
         return ExtraInstall(run_with_extras(*extras, python=python) or "", note, switches_python=bool(python))
     if kind == "frozen":
-        python = python or _frozen_python(extras)
-        tool = ["uv", "tool", "install"] if shutil.which("uv") and not shutil.which("pipx") else ["pipx", "install"]
-        note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
-                "package with the extra; use that copy's resurrector command for this feature.")
-        return ExtraInstall(shell_line([*tool, *(["--python", python] if python else []), _requirement(extras)]),
-                            note, switches_python=bool(python))
+        return _frozen_install(extras, python)
     if kind == "pipx":
         return _pipx_install(extras, python)
     if python:
@@ -420,27 +460,79 @@ def run_with_extras(*extras: str, args: tuple[str, ...] = (), python: str | None
     return shell_line([*head, COMMAND, *args])
 
 
-def _frozen_python(extras: tuple[str, ...]) -> str | None:
-    """A Python on which ``extras`` install everything, for the desktop app's
-    suggested install (None when any recent Python does)."""
+# The newest Python this package is tested on (pyproject.toml's classifiers).
+_NEWEST_PYTHON = (3, 14)
+
+
+def _frozen_install(extras: tuple[str, ...], python: str | None) -> ExtraInstall:
+    """The Python package beside the desktop app, which can't load extras.
+
+    The app's own Python says nothing about the ones on this machine, so an
+    extra that needs certain versions (:func:`_frozen_pythons`) gets one that
+    is installed, by its command name: pipx before 1.5 takes no bare version,
+    and no pipx downloads one unless asked. uv takes both, so it's the answer
+    when no such Python, or no pipx, is here.
+    """
+    note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
+            "package with the extra; use that copy's resurrector command for this feature.")
+    versions = _frozen_pythons(extras) or ([python] if python else [])
+    installed = next((f"python{v}" for v in versions if _python_starts(shutil.which(f"python{v}"))), None)
+    if shutil.which("pipx") and (installed or not versions):
+        tool, pin = ["pipx", "install"], installed
+    else:
+        tool, pin = ["uv", "tool", "install"], versions[0] if versions else None
+        if not shutil.which("uv"):
+            note += " It needs uv, which also downloads Python: https://docs.astral.sh/uv/getting-started/installation/"
+    return ExtraInstall(shell_line([*tool, *(["--python", pin] if pin else []), _requirement(extras)]),
+                        note, switches_python=bool(pin))
+
+
+def _frozen_pythons(extras: tuple[str, ...]) -> list[str]:
+    """The Pythons on which ``extras`` install everything, best first
+    ([] when any recent one does)."""
+    minors = []
     if "all-exports" in extras:
         # tensorflow (RLDS) has wheels only up to a platform's newest Python.
-        from resurrector.core.export import TENSORFLOW_PLATFORMS, _running_platform
+        from resurrector.core.export import TENSORFLOW_MIN_PYTHON, TENSORFLOW_PLATFORMS, _running_platform
 
         _, system, machine = _running_platform()
         newest = TENSORFLOW_PLATFORMS.get((system, machine))
         if newest is not None:
-            return "%d.%d" % newest
+            minors.append(range(newest[1], TENSORFLOW_MIN_PYTHON[1] - 1, -1))
     if "lerobot" in extras:
         from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON
 
-        return "%d.%d" % LEROBOT_MIN_PYTHON
-    return None
+        minors.append(range(LEROBOT_MIN_PYTHON[1], _NEWEST_PYTHON[1] + 1))
+    return [f"3.{m}" for m in minors[0] if all(m in other for other in minors)] if minors else []
+
+
+@lru_cache(maxsize=None)
+def _python_starts(path: str | None) -> bool:
+    """Whether ``path`` is a Python that runs: pyenv puts a ``python3.12`` on
+    PATH for a version it has but isn't using, and that one only prints an error."""
+    if path is None:
+        return False
+    try:
+        return subprocess.run([path, "-c", "import venv"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def extra_install_command(*extras: str, python: str | None = None) -> str:
     """Just the command of :func:`extra_install`."""
     return extra_install(*extras, python=python).command
+
+
+def package_install_command(package: str) -> str | None:
+    """The command that adds another package to this install, or None when nothing
+    added would last (a temporary copy, the desktop app)."""
+    kind = install_kind()
+    if kind == "frozen" or kind in TEMPORARY_KINDS:
+        return None
+    if kind == "pipx":
+        return shell_line(["pipx", "inject", _install_prefix().name, package])
+    return shell_line(_pip_argv(package, kind))
 
 
 def version_install_command(version: str) -> str:

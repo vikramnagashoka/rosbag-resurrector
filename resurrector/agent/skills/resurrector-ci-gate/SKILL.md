@@ -41,7 +41,8 @@ installed it, and stop: retrying won't help.
    `resurrector contract init good.mcap -o contract.json` requires every
    topic that recorded messages, with its type, at its observed rate
    widened by `--rate-tolerance` (default 0.2, so ±20%), plus the TF frames
-   it saw. A `.yaml` path works when pyyaml is installed.
+   it saw. Latched topics such as `/tf_static`, and topics with under 10
+   messages, get no rate. A `.yaml` path works too.
 3. **Edit it to what the user asked for.** Remove optional topics. For
    "camera at least 25 Hz", set the camera's minimum and drop its maximum:
 
@@ -73,7 +74,8 @@ installed it, and stop: retrying won't help.
    run meets would fail every later run. For a folder of bags,
    `run_qc(path, contract)`
    (`resurrector tool run_qc --path recordings/ --contract contract.json`)
-   checks each one.
+   checks each one: `passed` is false, and `reasons` says why, when a bag has
+   health errors or breaks the contract.
 5. **Add it to the CI file.** In GitHub Actions:
 
    ```yaml
@@ -114,8 +116,11 @@ installed it, and stop: retrying won't help.
   cover those. Tell the user which of these the gate covers.
 - **The flags differ.** `contract check` takes `--fail-on-violation`, `qc`
   takes `--fail-on-error`, `diff` takes `--fail-on-change`, `benchmark`
-  takes `--fail-on-regression`. Without one, the command exits 0 even on
-  failure.
+  takes `--fail-on-regression`. Without one, the command exits 0 even when
+  the check fails. A bag, baseline or contract that is missing or can't be
+  read is never a pass: the command exits 1 or 2 with or without the flag
+  (`benchmark` writes a baseline that isn't there yet, except with
+  `--fail-on-regression`).
 - **Outputs are bounded for the tools, not for the CI commands.** Tool
   results fit about 24 KB (a `truncated` key means more); `--json` from the
   CI commands is the full report, so on a big folder write it to a file and
