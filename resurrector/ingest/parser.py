@@ -11,7 +11,7 @@ import logging
 import os
 import struct
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +30,8 @@ from resurrector.ingest import custom_decoders, fast_mcap
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
-    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, row_list_max,
+    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
+    parse_definitions, row_list_max,
 )
 
 
@@ -399,6 +400,53 @@ class MCAPParser:
         ):
             yield channel.topic, log_time, size
 
+    def iter_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> Iterator[tuple[str, int, int, int | None]]:
+        """Yield ``(topic, log_time_ns, payload_size, header_stamp_ns)`` in file order.
+
+        For the health checks: like :meth:`iter_sizes`, but in the order the
+        messages were written, so a log time that steps back is visible, and
+        with ``header.stamp`` for the types that start with a
+        ``std_msgs/Header`` (read from the first 12 payload bytes). The stamp
+        is None for other types, for types the bag has no ``ros2msg``
+        definition of, and on a topic with several channels (each publisher
+        has its own clock); 0 when the message left it unset.
+        """
+        with open(self.path, "rb") as f:
+            reader = _reader(f)
+            summary = _summary(f, reader)
+            per_topic = Counter(ch.topic for ch in summary.channels.values())
+            stamped: dict[int, bool] = {}
+            for cid, ch in summary.channels.items():
+                stamped[cid] = (per_topic[ch.topic] == 1 and ch.message_encoding == "cdr"
+                                and _starts_with_header(summary.schemas.get(ch.schema_id)))
+            topics = {cid: ch.topic for cid, ch in summary.channels.items()}
+            if fast_mcap.can_read(summary):
+                prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamped.items()}
+                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
+                    f, summary, start_time_ns, end_time_ns, prefix,
+                ):
+                    yield topics[cid], log_time, size, _header_stamp_ns(data) if stamped[cid] else None
+                return
+            for _, channel, msg in reader.iter_messages(
+                start_time=start_time_ns, end_time=end_time_ns, log_time_order=False,
+            ):
+                yield (channel.topic, msg.log_time, len(msg.data),
+                       _header_stamp_ns(msg.data) if stamped.get(channel.id) else None)
+
+    def typical_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> dict[str, tuple[float, float]]:
+        """``{topic: (median interval in ns, median payload size)}`` from a
+        sample of the message index (no messages are read). Topics with few
+        messages in the sample, and files without an index, are left out."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+            if not fast_mcap.can_read(summary):
+                return {}
+            return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
+
     def iter_rows(
         self,
         topics: list[str] | None = None,
@@ -742,6 +790,30 @@ _METADATA_ONLY = {
     "sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage", "sensor_msgs/msg/PointCloud2",
 }
 _METADATA_PREFIX = 65536
+
+
+_STAMP_BYTES = 12  # CDR encapsulation, then the header's sec and nanosec
+_STAMP_LE, _STAMP_BE = struct.Struct("<iI").unpack_from, struct.Struct(">iI").unpack_from
+
+
+def _starts_with_header(schema) -> bool:
+    """Whether a type's first field is a ``std_msgs/Header``, by the bag's definition."""
+    if schema is None or schema.encoding != "ros2msg" or not schema.data:
+        return False
+    try:
+        fields = parse_definitions(schema.name, schema.data.decode("utf-8", "replace"))[
+            normalize_type_name(schema.name)]
+    except UnsupportedSchema:
+        return False
+    return bool(fields) and fields[0].base == "std_msgs/Header" and not fields[0].array
+
+
+def _header_stamp_ns(data: bytes) -> int:
+    """``header.stamp`` of a CDR message that starts with one; 0 if it's cut short."""
+    if len(data) < _STAMP_BYTES:
+        return 0
+    sec, nanosec = (_STAMP_LE if data[1] & 1 else _STAMP_BE)(data, 4)
+    return sec * 1_000_000_000 + nanosec
 
 
 def _row_prefix(channel, schema) -> int | None:

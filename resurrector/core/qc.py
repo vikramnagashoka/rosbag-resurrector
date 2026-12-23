@@ -174,7 +174,8 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
     # health report exposes a flat issues list at the top level plus
     # per-topic TopicHealth entries — we convert the flat list since
     # it dedupes already.
-    for issue in report.issues:
+    # An empty bag gets one issue, below.
+    for issue in report.issues if meta.message_count else []:
         # HealthIssue.severity is a Severity enum with values "info",
         # "warning", "error" — the strings already match our typing.
         sev_value = (
