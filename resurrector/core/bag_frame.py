@@ -22,8 +22,8 @@ import polars as pl
 from resurrector.core.exceptions import LargeTopicError, UndecodableTopic, UndecodableTopicError
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import (
-    DECODE_FAILURES, BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out,
+    BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
+    _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out, peeking,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
 from resurrector.ingest.scanner import recording_size
@@ -243,17 +243,13 @@ class TopicView:
         if self._left_out is None:
             found: dict[str, tuple[str, str]] = {}
             size = 0
-            # A look ahead: whoever counts failures counts them in the real read.
-            counting = DECODE_FAILURES.set({})
-            try:
+            with peeking():
                 for i, msg in enumerate(self.iter_messages()):
                     for name, what in left_out(msg.data).items():
                         found.setdefault(name, what)
                     size += len(msg.raw_data or b"")
                     if i >= 19 or size > 8_000_000:
                         break
-            finally:
-                DECODE_FAILURES.reset(counting)
             self._left_out = found
         return self._left_out
 

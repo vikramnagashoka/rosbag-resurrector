@@ -2723,6 +2723,9 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     bf = _open_bag(bag)
     try:
         format = resolve_preset(preset, format=format)["format"]
+    except ValueError as e:
+        raise ToolError("invalid_arguments", str(e), hint="Pass one of those as preset, or leave preset out.") from e
+    try:
         check_format(format)
     except ValueError as e:
         raise ToolError("invalid_arguments", str(e), hint="Pass one of those as format.") from e

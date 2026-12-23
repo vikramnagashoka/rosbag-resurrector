@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from resurrector.agent import budget, tools
+from resurrector.core.export import EXPORT_FORMATS, dependency_error
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from tests.fixtures.typed_bag import BOOL, FIX, FLOAT, T0, TEXT, write_typed_bag
 
@@ -226,6 +227,10 @@ class TestNaNAndBadMessages:
             r = ok(name, {"bag": bag, **args}, ctx)
             assert r["decode_failures"]["robot_msgs/msg/N"]["messages"] == 10, name
             assert "buffer" in r["decode_failures"]["robot_msgs/msg/N"]["first_error"], name
+        # A format that reads a topic twice, or a look at what no table holds, doesn't count one twice.
+        for fmt in [f for f in EXPORT_FORMATS if dependency_error(f) is None]:
+            r = ok("export", {"bag": bag, "topics": ["/n"], "format": fmt}, ctx)
+            assert r["decode_failures"]["robot_msgs/msg/N"]["messages"] == 10, fmt
         assert "decode_failures" not in ok("topic_stats", {"bag": bag, "topic": "/m"}, ctx)
 
     def test_an_empty_bag_has_no_times(self, tmp_path, ctx):

@@ -1255,8 +1255,7 @@ def _export_payload(bf, result: Path, format: Optional[str], preset: Optional[st
     """``export --json``: keyed like the export agent tool's result (bag,
     format, path, files, files_total, bytes), plus the preset, the split,
     the topics left out (undecodable, or no messages to write) and the fields
-    the format can't hold.
-    ``files`` and ``bytes`` count what this run wrote."""
+    the format can't hold. ``files`` and ``bytes`` count what this run wrote."""
     from resurrector.agent import budget
     from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP
     from resurrector.core.export import fields_left_out, resolve_preset
@@ -1264,22 +1263,20 @@ def _export_payload(bf, result: Path, format: Optional[str], preset: Optional[st
 
     listing = read_listing(result)
     found = sorted((name, size) for name, (size, _) in listing["files"].items())
-    files, meta = budget.cap_list([{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
-                                  hint="The folder holds the rest.")
     format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
     fields = [{"topic": t, "fields": list(names)} for t in listing["topics"]
               if (names := fields_left_out(bf[t], format))]
     skipped = [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason} for t in left_out]
     skipped += [{"topic": s["topic"], "message_type": bf[s["topic"]].message_type, **s}
                 for s in listing.get("skipped_topics", [])]
-    return {
-        "bag": str(bf.path.resolve()), "format": format, "preset": preset,
-        "path": str(result.resolve()), "files": files, "files_total": meta["total"],
-        "bytes": sum(n for _, n in found),
-        "split": split,
-        "skipped_topics": skipped,
-        "fields_left_out": budget.cap_list(fields, TOPIC_CAP, hint="")[0],
-    }
+    out = {"bag": str(bf.path.resolve()), "format": format, "preset": preset, "path": str(result.resolve())}
+    budget.put_list(out, "files", [{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
+                    "The folder at path holds them all.")
+    out |= {"bytes": sum(n for _, n in found), "split": split}
+    fewer = "Export fewer topics at a time to see the rest."
+    budget.put_list(out, "skipped_topics", skipped, TOPIC_CAP, fewer)
+    budget.put_list(out, "fields_left_out", fields, TOPIC_CAP, fewer)
+    return out
 
 
 @app.command()
@@ -1772,12 +1769,13 @@ def report(
       The findings as JSON on stdout (the report file is still written):
           resurrector report run.mcap -s 1 -e 4 -o incident.html --json -
     """
+    from resurrector.cli.undecodable import own_note
     from resurrector.core.report import generate_incident_report
 
     bf = _open_bag(bag)
     if baseline is not None:
         _open_bag(baseline)
-    fmt = _one_of(fmt, ("html", "md"), "--format") if fmt else None
+    fmt = fmt and _one_of(fmt, ("html", "md"), "--format")
     end_sec = _report_window(bf.metadata.duration_sec, start, end)
 
     ext = output.suffix.lower() if output is not None else ""
@@ -1793,7 +1791,7 @@ def report(
     resolved_fmt = named or fmt or "html"
     out_path = output or Path(f"{bag.stem}_incident.{resolved_fmt}")
 
-    with writing(out_path, "Report"):
+    with writing(out_path, "Report"), own_note("copilot", "No AI summary"):
         result = generate_incident_report(
             bag, start, end_sec, output_path=out_path, fmt=resolved_fmt,
             baseline_bag=baseline, use_llm=use_llm,
@@ -1805,7 +1803,8 @@ def report(
         f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
     )
     if result.sections["narrative_note"]:
-        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])}[/yellow]")
+        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
+                          f"The report has the rule-based summary.[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
 

@@ -664,6 +664,11 @@ def _run_agent_tool(name, args, tmp_path, label, warm_bag=None, child=_AGENT_TOO
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def _fill(template, bag, contract=None):
+    values = {"{bag}": str(bag), "{dir}": str(Path(bag).parent), "{contract}": str(contract)}
+    return {k: values.get(v, v) if isinstance(v, str) else v for k, v in template.items()}
+
+
 _RLDS_CHILD = """
 import json, resource, sys
 from tests.fixtures.rlds import fake_tensorflow
@@ -702,11 +707,6 @@ def test_rlds_export_bounded(agent_bags, tmp_path):
         got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
     assert got["1x"]["delta_mb"] < 150, got
     assert got["8x"]["delta_mb"] - got["1x"]["delta_mb"] < 40, got
-
-
-def _fill(template, bag, contract=None):
-    values = {"{bag}": str(bag), "{dir}": str(Path(bag).parent), "{contract}": str(contract)}
-    return {k: values.get(v, v) if isinstance(v, str) else v for k, v in template.items()}
 
 
 # The other tools, so every tool has a case or a reason (DA-E2E-13). Not here:

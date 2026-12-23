@@ -217,7 +217,7 @@ class TestExportFrames:
         out = ex.export_frames(view, tmp_path / "o")
         (out / "mine.png").write_bytes(b"x")
         ex.export_frames(view, tmp_path / "o", every_n=5, format="jpeg")
-        assert sorted(p.name for p in out.iterdir() if not p.name.startswith(".")) == [
+        assert sorted(p.name for p in out.glob("[!.]*")) == [
             *(f"frame_{i:06d}.jpg" for i in range(4)), "mine.png", "timestamps.csv"]
 
     def test_video(self, cameras, tmp_path):
