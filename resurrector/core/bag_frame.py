@@ -621,7 +621,7 @@ class BagFrame:
 
         self._parser = parse_bag(self._path)
         self._metadata: BagMetadata | None = None
-        self._health_report: BagHealthReport | None = None
+        self._health_reports: dict[str, BagHealthReport] = {}  # by config
 
     @property
     def path(self) -> Path:
@@ -730,7 +730,9 @@ class BagFrame:
             freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
             topic_health = health.topic_scores.get(topic.name)
             if topic_health:
-                if topic_health.score >= 90:
+                if topic_health.empty:
+                    health_str = "EMPTY"
+                elif topic_health.score >= 90:
                     health_str = "OK"
                 elif topic_health.score >= 70:
                     health_str = f"WARN({topic_health.score})"
@@ -775,13 +777,28 @@ class BagFrame:
         end_sec = _parse_time(end)
         return TimeslicedBagFrame(self, start_sec, end_sec)
 
-    def health_report(self, progress: Callable[[int], None] | None = None) -> BagHealthReport:
+    def health_report(
+        self, config: HealthConfig | None = None, *, progress: Callable[[int], None] | None = None,
+    ) -> BagHealthReport:
         """Compute a 0-100 quality score for the bag plus per-topic breakdowns.
 
-        Detects dropped messages, time gaps, out-of-order timestamps,
-        frequency drift, and message-size anomalies. Cached after the
-        first call. Streaming implementation: memory is bounded by
-        ``num_topics × constant`` regardless of bag size.
+        Finds missing messages (single drops and time gaps), rate drops,
+        timestamps that step back (log times in the file, ``header.stamp``
+        on types that start with a Header), topics that start late, end
+        early or recorded nothing, and message-size anomalies. Each topic is
+        judged against its own typical (median) interval and size. Every
+        point off 100 has an issue that explains it. Topics with fewer than
+        10 messages, no steady rate, or latched ones like ``/tf_static``
+        aren't judged on rate, gaps, start or end.
+
+        One streaming pass over message headers: memory is bounded by
+        ``num_topics x constant`` regardless of bag size. Cached per config.
+
+        Args:
+            config: Your own thresholds, for this call. Defaults to
+                :class:`HealthConfig`'s.
+            progress: Called every 100,000 messages with the count so far.
+                Raise from it to stop the pass.
 
         Returns:
             ``BagHealthReport`` with ``.score`` (0-100), ``.issues`` (list
@@ -794,39 +811,40 @@ class BagFrame:
             print(f"Score: {r.score}/100 — {len(r.issues)} issues")
             for issue in r.issues:
                 print(f"  [{issue.severity.value}] {issue.message}")
+
+            from resurrector.ingest.health_check import HealthConfig
+            r = bf.health_report(config=HealthConfig(gap_multiplier=3.0))
         """
-        if self._health_report is not None:
-            return self._health_report
-
-        # ``progress(n)`` runs every 100,000 messages with the count so far.
-        # The agent tools use it to report progress and to stop a cancelled
-        # pass (by raising); the report is only cached once the pass finishes.
-
         from resurrector.ingest.health_check import (
-            TopicHealthState, update_state,
+            EXACT_MESSAGES, TopicHealthState, update_state,
         )
 
-        checker = HealthChecker()
+        if config is not None and not isinstance(config, HealthConfig):
+            # Before 0.10 the first argument was progress.
+            if not callable(config) or progress is not None:
+                raise TypeError(f"config must be a HealthConfig, not {type(config).__name__}")
+            config, progress = None, config
+        checker = HealthChecker(config)
         config = checker.config
+        # The config's values, not the object: it can be changed between calls.
+        key = repr((sorted(vars(config).items()), sorted(config.weights.items())))
+        cached = self._health_reports.get(key)
+        if cached is not None:
+            return cached
 
-        # Pre-seed expected_intervals_ns from the metadata frequencies
-        # so the inline gap/rate checks can fire from message #1.
-        # `topic_info.frequency_hz` is computed by the parser at metadata
-        # time and is more accurate than a bootstrap running estimate.
-        expected_intervals_ns: dict[str, float] = {}
-        expected_frequencies: dict[str, float] = {}
-        for ti in self.metadata.topics:
-            if ti.frequency_hz and ti.frequency_hz > 0:
-                expected_intervals_ns[ti.name] = 1e9 / ti.frequency_hz
-                expected_frequencies[ti.name] = ti.frequency_hz
-
+        # The median interval and size of the bigger topics, from the index;
+        # a smaller one is judged by the median of all its messages.
+        typical = self._parser.typical_timing()
         states: dict[str, TopicHealthState] = {}
         for ti in self.metadata.topics:
-            states[ti.name] = TopicHealthState()
+            interval_ns, size = typical.get(ti.name, (None, None))
+            if ti.message_count <= EXACT_MESSAGES:
+                interval_ns = size = None
+            states[ti.name] = TopicHealthState(interval_ns=interval_ns, typical_size=size)
 
-        # Health needs timestamps and sizes only, so payloads are never read.
+        # Timestamps, sizes and header.stamp only, so payloads are never read.
         seen = 0
-        for topic, timestamp_ns, size in self._parser.iter_sizes():
+        for topic, timestamp_ns, size, stamp_ns in self._parser.iter_timing():
             seen += 1
             if progress is not None and seen % 100_000 == 0:
                 progress(seen)
@@ -834,22 +852,18 @@ class BagFrame:
             if state is None:
                 # Topic not in metadata (shouldn't happen normally) — skip.
                 continue
-            update_state(
-                state=state,
-                topic=topic,
-                timestamp_ns=timestamp_ns,
-                message_size=size if size else None,
-                config=config,
-                expected_interval_ns=expected_intervals_ns.get(topic),
-            )
+            update_state(state, topic, timestamp_ns, size, config, None, stamp_ns)
 
-        self._health_report = checker.run_streaming(
+        # Cached only once the pass finishes. A few configs at most: someone
+        # sweeping thresholds shouldn't pile up reports.
+        if len(self._health_reports) >= 8:
+            self._health_reports.pop(next(iter(self._health_reports)))
+        report = self._health_reports[key] = checker.run_streaming(
             states=states,
             bag_start_ns=self.metadata.start_time_ns,
             bag_end_ns=self.metadata.end_time_ns,
-            expected_frequencies=expected_frequencies,
         )
-        return self._health_report
+        return report
 
     def sync(
         self,
@@ -1158,7 +1172,9 @@ class BagFrame:
             group = get_topic_group(topic.name)
             if score is not None:
                 th = health.topic_scores.get(topic.name)
-                if th and th.score >= 90:
+                if th and th.empty:
+                    h_icon = "empty"
+                elif th and th.score >= 90:
                     h_icon = "✅"
                 elif th and th.score >= 70:
                     h_icon = f"⚠️ {th.score}"
