@@ -19,7 +19,6 @@ Also generates "unhealthy" bags with:
 from __future__ import annotations
 
 import contextlib
-import json
 import math
 import os
 import struct
@@ -36,20 +35,59 @@ from mcap.writer import Writer
 # uses it to recognise a bag as ours before regenerating it.
 GENERATOR_LIBRARY = "rosbag-resurrector-testgen"
 
-# Bumped when the bytes this generator writes change. Layout "2"
-# pads CDR the way real recorders do: an empty float64 array gets no
-# padding, and a uint8 right after a string isn't padded to 4 first.
-# Sample bags from an earlier layout read wrong now, so they're stale.
-CDR_LAYOUT = "2"
+# Bumped when the bytes this generator writes change; a sample bag from an
+# earlier layout is stale. "2" pads CDR the way real recorders do: an empty
+# float64 array gets no padding, and a uint8 right after a string isn't
+# padded to 4 first. "3" embeds whole message definitions and a complete
+# QoS profile, so mcap-ros2-support and rosbags can read the bag too.
+CDR_LAYOUT = "3"
+
+# A reliable, volatile, keep-last-10 publisher as rosbag2 records it. rosbags
+# refuses a bag whose profile leaves a field out.
+_QOS_FOREVER = "\n    sec: 9223372036\n    nsec: 854775807\n"
+QOS_PROFILES = (
+    "- history: 1\n  depth: 10\n  reliability: 1\n  durability: 2\n"
+    f"  deadline:{_QOS_FOREVER}  lifespan:{_QOS_FOREVER}"
+    f"  liveliness: 1\n  liveliness_lease_duration:{_QOS_FOREVER}"
+    "  avoid_ros_namespace_conventions: false\n"
+)
 
 # ROS2 CDR serialization helpers
 # We write raw CDR-encoded messages so we don't need actual ROS2 installed.
+
+# The types the messages below are built from, by the name their fields use.
+_NESTED_TYPES = {
+    "std_msgs/Header": "builtin_interfaces/Time stamp\nstring frame_id\n",
+    "builtin_interfaces/Time": "int32 sec\nuint32 nanosec\n",
+    "geometry_msgs/TransformStamped": (
+        "std_msgs/Header header\nstring child_frame_id\ngeometry_msgs/Transform transform\n"
+    ),
+    "geometry_msgs/Transform": "geometry_msgs/Vector3 translation\ngeometry_msgs/Quaternion rotation\n",
+    "geometry_msgs/Vector3": "float64 x\nfloat64 y\nfloat64 z\n",
+    "geometry_msgs/Quaternion": "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n",
+}
+
+
+def _full_definition(fields: str) -> str:
+    """``fields`` plus a ``MSG:`` block for every type it uses, as rosbag2 embeds it."""
+    names: list[str] = []
+
+    def add(body: str) -> None:
+        for line in body.splitlines():
+            name = line.split()[0].split("[")[0]
+            if name in _NESTED_TYPES and name not in names:
+                names.append(name)
+                add(_NESTED_TYPES[name])
+
+    add(fields)
+    return fields + "".join(f"{'=' * 80}\nMSG: {n}\n{_NESTED_TYPES[n]}" for n in names)
+
 
 # Schema definitions matching ROS2 message types
 SCHEMAS = {
     "sensor_msgs/msg/Imu": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "geometry_msgs/Quaternion orientation\n"
             "float64[9] orientation_covariance\n"
@@ -61,7 +99,7 @@ SCHEMAS = {
     },
     "sensor_msgs/msg/JointState": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "string[] name\n"
             "float64[] position\n"
@@ -71,7 +109,7 @@ SCHEMAS = {
     },
     "sensor_msgs/msg/Image": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "uint32 height\n"
             "uint32 width\n"
@@ -83,7 +121,7 @@ SCHEMAS = {
     },
     "sensor_msgs/msg/LaserScan": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "float32 angle_min\n"
             "float32 angle_max\n"
@@ -98,7 +136,7 @@ SCHEMAS = {
     },
     "geometry_msgs/msg/TransformStamped": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "string child_frame_id\n"
             "geometry_msgs/Transform transform\n"
@@ -106,11 +144,11 @@ SCHEMAS = {
     },
     "tf2_msgs/msg/TFMessage": {
         "encoding": "ros2msg",
-        "data": "geometry_msgs/TransformStamped[] transforms\n",
+        "data": _full_definition("geometry_msgs/TransformStamped[] transforms\n"),
     },
     "sensor_msgs/msg/CompressedImage": {
         "encoding": "ros2msg",
-        "data": (
+        "data": _full_definition(
             "std_msgs/Header header\n"
             "string format\n"
             "uint8[] data\n"
@@ -393,7 +431,7 @@ def generate_bag(output_path: str | Path, config: BagConfig | None = None) -> Pa
                 topic=topic,
                 message_encoding="cdr",
                 schema_id=schema_ids[msg_type],
-                metadata={"offered_qos_profiles": json.dumps([{"reliability": "reliable"}])},
+                metadata={"offered_qos_profiles": QOS_PROFILES},
             )
             channel_ids[topic] = cid
 

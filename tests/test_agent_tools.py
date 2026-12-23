@@ -458,6 +458,10 @@ class TestCancelAndTimeout:
         allowed.mkdir()
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
         mcp = tools.make_context(allowed / "o", surface="mcp")
+        # A plugin's or hand-written entry: `agent install` would add a second server next to it.
+        e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, mcp), "path_not_allowed")
+        assert "agent install" not in e["hint"] and "Set RESURRECTOR_ALLOWED_ROOTS" in e["hint"]
+        monkeypatch.setenv("RESURRECTOR_INSTALLED_BY", "resurrector agent install --tool-timeout 600")
         e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, mcp), "path_not_allowed")
         assert f"`{command_line('agent', 'install', '--allow')} <dir>`" in e["hint"]
         # DA-E2E-09: from `resurrector tool`, agent install changes host configs, not this

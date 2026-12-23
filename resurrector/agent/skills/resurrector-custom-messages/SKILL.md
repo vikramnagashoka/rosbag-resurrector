@@ -40,8 +40,13 @@ installed it, and stop: retrying won't help.
 1. **Look for the definitions in the workspace.** A type
    `acme_msgs/msg/Gizmo` is defined in `acme_msgs/msg/Gizmo.msg`. Search,
    for example `find . -path '*/acme_msgs/msg/Gizmo.msg'`. Likely places:
-   `src/` in a ROS workspace, `install/<package>/share/<package>/msg/` after
-   a build, `/opt/ros/<distro>/share/<package>/msg/` for installed packages.
+   `src/` in a ROS workspace, or `install/<package>/share/<package>/msg/`
+   after a build. Packages installed with ROS are in
+   `/opt/ros/<distro>/share/`, outside the folders the tools read by default.
+   Over MCP, `load_definitions` answers `path_not_allowed` there, and its
+   `hint` says how the user can allow the folder. In a shell, skip
+   `load_definitions` and start each `resurrector tool` command with
+   `RESURRECTOR_DECODERS=/opt/ros/<distro>/share`.
 2. **Load them.** `load_definitions(path)` with the folder that holds the
    package, for example the workspace's `src/`
    (`resurrector tool load_definitions --path ~/ros2_ws/src`), or one `.msg`

@@ -187,6 +187,8 @@ jobs:
             release-assets/*
           body_path: release_notes.md
           draft: true
+          # Keeps a release candidate out of /releases/latest, which the README downloads from.
+          prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev') }}
 
       - name: Create GitHub Release (auto-generated fallback)
         if: steps.notes.outputs.has_notes != 'true'
@@ -196,3 +198,5 @@ jobs:
             release-assets/*
           generate_release_notes: true
           draft: true
+          # Keeps a release candidate out of /releases/latest, which the README downloads from.
+          prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev') }}

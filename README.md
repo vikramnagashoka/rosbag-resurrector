@@ -149,7 +149,7 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 | VS Code Copilot | `.mcp.json` (shared with Claude Code) | `.github/skills/` |
 
 - The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
-- The tools read bags under your home folder, the temp folder and the project folder. Add others with `--allow /path/to/bags`.
+- The tools read bags under your home folder, the temp folder and the project folder. Add others with `resurrector agent install --allow /path/to/bags`, or `--allow /opt/ros` for message definitions installed with ROS (with `--user` if you installed with it).
 - Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out` (or `--out`). `RESURRECTOR_OUT` overrides all of these.
 - Skills are copied with a `.resurrector-managed` marker. A skill you edited is never overwritten without `--force`.
 - `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.

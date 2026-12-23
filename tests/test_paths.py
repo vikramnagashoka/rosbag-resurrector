@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -47,3 +48,43 @@ def test_allowed_roots_expand_tilde(elsewhere, monkeypatch):
     # commands, which expand it, point at ~/bags in the home folder.
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", f"~/bags{os.pathsep} ")
     assert resolve_allowed_roots() == [(elsewhere / "user" / "bags").resolve()]
+
+
+class TestRelativeRoots:
+    """`agent install --user` writes "." as a root: the folder the host starts the server in."""
+
+    def test_dot_is_the_working_folder(self, elsewhere, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", ".")
+        assert resolve_allowed_roots() == [(elsewhere / "work").resolve()]
+
+    @pytest.mark.parametrize("entry", [".", "./", "..", "x/.."])
+    def test_relative_root_that_lands_on_the_filesystem_root_is_dropped(self, entry, elsewhere, monkeypatch):
+        # Would catch: a host that starts the server in / opening the whole disk to the tools.
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join([entry, str(elsewhere / "bags")]))
+        monkeypatch.chdir("/")
+        assert resolve_allowed_roots() == [(elsewhere / "bags").resolve()]
+        with pytest.raises(PathNotAllowedError):
+            validate_path("/usr/share")
+
+    def test_nothing_left_allows_nothing(self, elsewhere, monkeypatch):
+        # Would catch: falling back to the defaults, which are wider than what was asked for.
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", ".")
+        monkeypatch.chdir("/")
+        assert resolve_allowed_roots() == []
+        with pytest.raises(PathNotAllowedError, match="Currently allowed: none"):
+            validate_path(elsewhere / "user" / "run.mcap")
+
+    def test_absolute_filesystem_root_is_the_users_choice(self, elsewhere, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", "/")
+        monkeypatch.chdir("/")
+        assert resolve_allowed_roots() == [Path("/").resolve()]
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows keeps a process's working folder")
+    def test_deleted_working_folder_is_dropped(self, elsewhere, monkeypatch):
+        # Would catch: every call failing with FileNotFoundError once the project folder is gone.
+        gone = elsewhere / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join([".", str(elsewhere / "bags")]))
+        assert resolve_allowed_roots() == [(elsewhere / "bags").resolve()]

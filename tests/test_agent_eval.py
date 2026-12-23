@@ -673,13 +673,17 @@ def test_fake_agent_answers_t01_through_cli_and_mcp(tmp_path, monkeypatch):
         assert {c["surface"] for c in log} == {"cli" if arm == 2 else "mcp"}
 
 
-def test_complete_schemas_makes_generated_bags_decodable_by_mcap_ros2(tmp_path):
-    """Would catch: the eval's synthetic bags left with sample_bag's Header-less schemas, which
-    only Resurrector can decode (the shell arm would fail on a defect real bags don't have)."""
+def test_complete_schemas_makes_generated_bags_decodable_by_mcap_ros2(tmp_path, monkeypatch):
+    """Would catch: the eval's synthetic bags left with Header-less schemas, which only
+    Resurrector can decode (the shell arm would fail on a defect real bags don't have)."""
     pytest.importorskip("rosbags")
     from bench.agent_eval.bags import complete_schemas
+    from resurrector.demo import sample_bag
     from resurrector.demo.sample_bag import BagConfig, generate_bag
 
+    # Schemas cut to their own fields, as sample_bag wrote them before 0.10.0.
+    monkeypatch.setattr(sample_bag, "SCHEMAS", {
+        name: {**s, "data": s["data"].split("=" * 80)[0]} for name, s in sample_bag.SCHEMAS.items()})
     bag = generate_bag(tmp_path / "s.mcap", BagConfig(duration_sec=1.0, include_compressed=False))
     before = truth.log_times(bag)
     with pytest.raises(Exception, match="definition"):

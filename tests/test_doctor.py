@@ -116,6 +116,14 @@ class TestIndexLocation:
         assert r.status == "pass"
         assert "1 root" in r.detail or "tmp" in r.detail
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX filesystem root")
+    def test_allowed_roots_warns_when_nothing_is_allowed(self, monkeypatch):
+        """Would catch: "OK, 1 root(s): ." for a dashboard started in /, which allows nothing."""
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", ".")
+        monkeypatch.chdir("/")
+        r = _check_allowed_roots()
+        assert r.status == "warn" and "allows no folder" in r.detail and "absolute" in r.fix_hint
+
 
 class TestRunAllChecks:
     def test_returns_checks_with_required_fields(self):

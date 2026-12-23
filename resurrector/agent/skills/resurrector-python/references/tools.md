@@ -167,6 +167,8 @@ Use it around an event ("why did the robot stop at 222 s?"): pass a
 window a few seconds either side. Counts messages per topic in the window
 without decoding, and lists health issues whose time range overlaps it.
 Uses the cached health report (one full pass per bag, then instant).
+Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
+has its full count in ``*_total`` and says how to get the rest.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -290,7 +292,7 @@ Shell: `resurrector tool run_qc --path <path>`
 Load .msg message definitions so topics that couldn't be decoded can be read.
 
 ``path`` is a folder of ``.msg`` files (a ROS workspace like
-``~/ros2_ws/src``, or an installed ``share/`` folder) or one ``.msg`` file
+``~/ros2_ws/src``, or its ``install/`` after a build) or one ``.msg`` file
 inside ``<package>/msg/``. Python decoder files are refused here because
 they run code. The folder is remembered for later calls and other agent
 processes. Retry the call that reported undecodable_topics afterwards.
