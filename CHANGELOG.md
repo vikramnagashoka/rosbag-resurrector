@@ -25,6 +25,9 @@ memory added by the call:
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
   same; only the chunk boundaries move. Pass `chunk_size=` to
   `iter_synchronize` to change it.
+- `resurrector scan` reads a camera bag about five times faster.
+- A 346 MB recording without chunks (ROS 2's `fastwrite`) is read with
+  115 MB of memory.
 
 ### Coding agents
 
@@ -67,6 +70,123 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   copy buttons that work over plain http too.
 - `examples/27_agent_tools.py` calls the tools from Python and over MCP.
 
+### Changes to know before upgrading
+
+- **Bridge**: `bridge playback` and `bridge live` listen on this machine
+  only. `--host 0.0.0.0` opens one to your network.
+- **Sync**: a tolerance you pass limits every method, `hold` and
+  `interpolate` too. Without one, `nearest` uses 50 ms and the others have
+  no limit. `interpolate` has no value outside the time a topic was
+  recorded. Dataset versions made before 0.10.0 export as they did.
+- **Health scores**: weighted by how much of a topic is lost, so scores
+  move. One gap is one issue; it's an error from 1 s of silence or a fifth
+  of the topic. An empty bag scores 0. Rescan to update the scores in your
+  index.
+- **Exports**: an export appears whole or not at all, and stops before it
+  would mix with an earlier one in the same folder. `--overwrite` replaces
+  the old files.
+- **Exit codes**: `qc`, `benchmark`, `contract check` and `diff` fail on
+  input that's missing or can't be read. `health` and `qc` exit 1 when
+  there is no bag; `benchmark --fail-on-regression` exits 2 without a
+  usable baseline.
+- **Time windows**: the start is included and the end isn't, except that a
+  window ending where the bag ends keeps the last message. The dashboard
+  shows seconds from the bag's start everywhere.
+- **Extras**: `[watch]` and `[vision-openai]` still install, but aren't
+  needed. `watch` works out of the box, and image search runs on your
+  machine with `[vision]`.
+- **Image search**: every camera is indexed, with many more frames of a
+  fixed one. Run `resurrector index-frames BAG --force` for bags you
+  indexed before.
+
+### Dashboard
+
+- Statistics cover every message, small topics are drawn exactly as
+  recorded, and a missing value is a gap in the line.
+- Notebooks, cells and folders are kept in the browser. The Share link
+  holds the notebook, and the command bar runs what you type.
+- Explorer has Reset zoom, a topic filter and keyboard selection. Sync
+  tables show every column, exact timestamps and where a value is held.
+- An export, a trim and a dataset export say which topics had no messages
+  and which fields a table can't hold, and what to use for them.
+- A page that can't load says why: the file moved, another program has the
+  index open, the dashboard stopped. Pages keep answering during a long
+  scan, export or explanation.
+- A scan names each bag it couldn't read and the reason.
+- Compare keeps bags with the same file name apart, and works out the
+  difference from the recorded messages.
+- When the AI summary can't be written, Explain and the report say why.
+  Only the bag's file name and the findings are sent.
+- Works offline: the fonts and the bridge viewer ship with the app.
+
+### Exports and datasets
+
+- RLDS exports open with `tfds.builder_from_directory`, one episode per
+  bag, with their types kept.
+- `export --start` and `--end` export part of a bag. `--task` and
+  `--action-topic` set the LeRobot and RLDS fields.
+- `dataset delete`, `dataset export --overwrite` and
+  `--skip-undecodable`. Topics and bags are checked when you add a version,
+  and a bag that changed since is refused.
+- Camera presets pick topics by message type, so any camera name works.
+- `publish --dry-run` lists the files it would upload. The card has a
+  loading example for each table, and local paths become bag names.
+- A full disk ends an export with a message and leaves no partial files.
+
+### Bag files
+
+- ROS 1 `.bag` files are read in full with `[ros1]` or the `mcap` tool.
+  `.db3` files and folders convert through ROS 2, split and compressed ones
+  too.
+- MCAP files written without chunks (ROS 2's `fastwrite`) are read in
+  bounded memory.
+- A damaged bag is reported with the seconds it affects.
+- Trimmed MCAP files start with the latest latched messages, so `/tf_static`
+  and maps work in the clip.
+
+### Bridge
+
+- Works with PlotJuggler 3.16 and later through Streaming > PlotJuggler
+  Bridge. Lists of up to 128 values are streamed.
+- `--play` starts playback at once. Seek takes seconds from the bag's
+  start, and play at the end starts over.
+- `--record` keeps each topic's QoS. `--max-rate` is off unless you set it.
+
+### Command line
+
+- One-line errors with what to do next. `RESURRECTOR_DEBUG=1` shows the
+  traceback. Piped output is never cut to the terminal's width.
+- `resurrector prune` removes bags that were moved or deleted from the
+  index. `list` says how many bags there are and takes `--tag` and
+  `--limit`.
+- `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
+  they can't read and name it. Ctrl+C stops a scan.
+- `watch` indexes the bags already in the folder, waits until a bag stops
+  changing, and tries again once a failed one changes.
+- `health` and `qc` print one line per topic and check, worst first.
+- `info` and `quicklook` take `--decoders`. `diff` lists the topics that
+  changed.
+- `RESURRECTOR_HOME` moves everything Resurrector stores.
+
+### Python
+
+- `~` works in every path. A slice is a full `BagFrame` with its own
+  counts, health report and exports.
+- `topic in bf`, `for topic in bf` and `len(bf)`.
+- `iter_synchronize(late_columns="add")` adds a field that starts late to
+  the later chunks. The default leaves it out with a warning.
+- `sync(boundary=...)` works on both engines. Columns of topics whose names
+  look alike get `_2`, `_3`.
+- `report.issues_by_check()` groups health issues, and new `HealthConfig`
+  settings tune the gap and rate checks.
+- `scan_path()` and `scan()` take `on_error=` and go on past a file they
+  can't read.
+- A reversed time range, an unknown sync option or a negative tolerance is
+  a `ValueError`. `ExplainResult.note` says why there's no AI summary.
+- `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
+  errors live in `resurrector.core.exceptions` and still import from
+  `core.dataset`.
+
 ### Install and setup
 
 - Install hints for optional extras (doctor, dashboard banners, error
@@ -74,65 +194,33 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   installed: the venv's own pip, `uv pip`, `uv add`, a `uv tool install`
   that keeps the tool's current extras, `pipx runpip`, uvx / `pipx run` /
   `uv run --with`, `pixi add`, or a Python-package install for the
-  desktop app. `resurrector export --list-presets` shows them too.
-- Commands the dashboard hands you to copy (`index-frames`,
-  `dataset add-version`, `demo`, `dashboard --decoders`) name this install
-  by full path and keep the dashboard's index, so they run when
-  `resurrector` isn't on PATH.
-- The .deb installs the command at `/usr/bin/resurrector`. If you
-  installed an earlier .deb with `sudo -E`, run
-  `sudo chown -R "$USER" ~/.resurrector` once; `resurrector doctor`
-  checks for this.
-- `resurrector doctor` suggests removing a second copy that shadows this
-  one on PATH, rather than reordering PATH.
-
-### Fixes
-
-- `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
-  they can't read and name it. The dashboard's scan lists the bag too. A
-  locked folder such as a drive's `lost+found` isn't counted as a bag.
-- `watch` indexes the bags already in the folder when it starts, waits
-  until a bag stops changing before indexing it, and tries again a bag
-  that failed once it changes, so a bag being recorded is indexed when
-  it's done.
-- `bf.sync()` and synced HDF5 and Zarr exports keep a field that starts late
-  in a topic of over 1M messages. A CSV or Parquet export can't: it now
-  exits 1 and names the field, as it does without `--sync`.
-- `export` and `dataset export` print one line for every sync error.
-- An index stays readable when the first command that creates it is
-  killed before it finishes.
-- `health --format json` writes valid JSON when piped, whatever the
-  terminal width.
-- `resurrector.scan("~/recordings")` expands `~`.
-- One-line errors from `scan`, `--log-file`, the `dataset` commands,
-  `search-frames`, `index-frames` and an index that's locked or isn't one.
-- `search-frames` checks for indexed frames before loading CLIP.
-- `dataset add-version` checks bag paths, format and sync method before
-  storing the version.
-- The dashboard's Open in Jupyter button works when `RESURRECTOR_HOME` is
-  outside your home folder. `RESURRECTOR_ALLOWED_ROOTS` expands `~`, and
-  a relative entry such as `.` never opens the whole disk when the
-  dashboard or server runs in `/`, nor does a container's `HOME=/`.
-- The dashboard and the agent tools load `.msg` definitions from
-  `/opt/ros` without being told to allow it.
+  desktop app.
+- Commands the dashboard hands you to copy name this install by full path
+  and keep the dashboard's index, so they run when `resurrector` isn't on
+  PATH.
+- The macOS app and the .deb start in about a second. The .deb runs on
+  Ubuntu 22.04 and Debian 12 or later and installs the command at
+  `/usr/bin/resurrector`. If you installed an earlier .deb with `sudo -E`,
+  run `sudo chown -R "$USER" ~/.resurrector` once.
+- The macOS app needs macOS 14 or later.
+- `resurrector doctor` passes on a fresh install, fails on a damaged
+  index, and suggests removing a second copy that shadows this one on PATH.
 - `resurrector demo` bags embed whole message definitions and QoS
-  profiles, so `mcap-ros2-support` and rosbags read them too. The next run
-  replaces an earlier sample.
+  profiles, so `mcap-ros2-support` and rosbags read them too.
 
-### API
+### Dashboard API
 
-- `scan_path()` and `scan()` take `on_error=` and skip a file or folder
-  they can't read instead of raising.
-- `iter_synchronize(late_columns="add")` adds a field that starts late to
-  the later chunks. The default leaves it out with a warning.
-- `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
-  errors (`DatasetNotFoundError`, `DatasetExistsError`,
-  `InvalidDatasetVersionError`, `UnreadableBagError`) live in
-  `resurrector.core.exceptions` and still import from `core.dataset`.
-- Dashboard API: `/api/system/paths` adds `cli_command` and `cli_shell`;
-  capabilities add `install_note` and `restart_applies`; export presets
-  add `install_fixes`. Creating a dataset version with a missing bag or an
-  unknown format, sync method or field returns 400 (was 409 or 500).
+- `GET /api/bags` returns every match, with `X-Total-Count`; `limit` and
+  `offset` page through them. Bags have `label` and `missing`, and
+  `DELETE /api/bags/{id}` takes one out of the index.
+- `POST /api/jobs/scan` scans in the background, with progress and cancel.
+- Exports and trims answer 409 with `kind: output_in_use` when they would
+  replace another file; `overwrite` goes ahead. They return
+  `skipped_topics` and `fields_left_out`.
+- Health issues have `start_sec` and `end_sec` from the bag's start.
+- `/api/system/paths` adds `cli_command` and `cli_shell`; capabilities add
+  `install_note` and `restart_applies`; export presets add `install_fixes`.
+- Bad input is a 400, 404 or 422 that names the value.
 
 ## [0.9.0] — 2026-11-25
 
