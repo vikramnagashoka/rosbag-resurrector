@@ -84,7 +84,16 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   index.
 - **Exports**: an export appears whole or not at all, and stops before it
   would mix with an earlier one in the same folder. `--overwrite` replaces
-  the old files.
+  the old files. The folder holds a hidden `.resurrector-export.json` that
+  lists what was written.
+- **RLDS and LeRobot**: an RLDS export is a dataset folder
+  (`dataset_info.json`, `features.json`, `.tfrecord` shards) that
+  `tensorflow_datasets` opens. Bags with different topics, fields or image
+  sizes are refused before a LeRobot export starts encoding.
+- **Dataset license**: empty unless you set one, in the dataset's metadata
+  and in `publish`.
+- **`--downsample`** keeps a topic's last message, so row counts can grow by
+  one.
 - **Exit codes**: `qc`, `benchmark`, `contract check` and `diff` fail on
   input that's missing or can't be read. `health` and `qc` exit 1 when
   there is no bag; `benchmark --fail-on-regression` exits 2 without a
@@ -121,8 +130,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 ### Exports and datasets
 
-- RLDS exports open with `tfds.builder_from_directory`, one episode per
-  bag, with their types kept.
+- RLDS exports hold one episode per bag and keep each field's type.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields.
 - `dataset delete`, `dataset export --overwrite` and
