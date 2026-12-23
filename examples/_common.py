@@ -52,7 +52,7 @@ def ensure_bag(path: Path, duration_sec: float = 5.0) -> Path:
     interrupted run, or holding the 1x1 placeholder frames that installs
     without Pillow used to write. Those are regenerated.
     """
-    from resurrector.demo.sample_bag import BagConfig, stale_sample_reason
+    from resurrector.demo.sample_bag import demo_config, stale_sample_reason
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -62,7 +62,7 @@ def ensure_bag(path: Path, duration_sec: float = 5.0) -> Path:
         print(f"  Regenerating {path}: {stale}.")
     else:
         print(f"  Generating demo bag at {path} (~{int(duration_sec)}s)...")
-    generate_bag_or_exit(path, BagConfig(duration_sec=duration_sec))
+    generate_bag_or_exit(path, demo_config(duration_sec))
     print(f"  [OK] Created {path.stat().st_size // 1024} KB bag\n")
     return path
 

@@ -7,7 +7,7 @@ Creates bags with:
 - Camera images at 30Hz (raw RGB, 64x48 by default, synthetic colored frames)
 - Compressed camera images at 10Hz (JPEG, same size and colors)
 - Lidar scans at 10Hz (2D laser scan, 360 points per scan)
-- TF transforms (base_link -> arm_link chain)
+- TF transforms at ``tf_hz``: world -> base_link and the frames the sensors are in
 
 Also generates "unhealthy" bags with:
 - Dropped messages (simulating buffer overflow)
@@ -286,6 +286,26 @@ def _encode_laser_scan(
     return _cdr_encapsulate(header + body)
 
 
+def _encode_robot_frames(t_sec: int, t_nsec: int, t: float) -> bytes:
+    """Encode the robot's frames ``t`` seconds into the bag as a tf2_msgs/TFMessage."""
+    from resurrector.demo.scene_bag import encode_tf_message
+
+    heading = 0.2 * t
+    level = (0.0, 0.0, 0.0, 1.0)
+    looking_ahead = (-0.5, 0.5, -0.5, 0.5)  # an optical frame's z points forward
+    return encode_tf_message([
+        {"parent": parent, "child": child, "ts_sec": t_sec, "ts_nsec": t_nsec,
+         "translation": translation, "rotation": rotation}
+        for parent, child, translation, rotation in (
+            ("world", "base_link", (math.sin(heading), 1.0 - math.cos(heading), 0.0),
+             (0.0, 0.0, math.sin(heading / 2), math.cos(heading / 2))),
+            ("base_link", "imu_link", (0.0, 0.0, 0.1), level),
+            ("base_link", "laser_link", (0.2, 0.0, 0.3), level),
+            ("base_link", "camera_rgb_optical_frame", (0.25, 0.0, 0.4), looking_ahead),
+        )
+    ])
+
+
 def _encode_compressed_image(
     t_sec: int, t_nsec: int, jpeg_data: bytes,
 ) -> bytes:
@@ -344,6 +364,7 @@ class BagConfig:
     image_height: int = 48
     num_joints: int = 6
     include_tf: bool = True
+    tf_hz: float = 0.0  # 0: /tf is a topic without messages
     include_compressed: bool = True
     compressed_hz: float = 10.0
     # Unhealthy properties
@@ -361,6 +382,12 @@ class BagConfig:
     partial_topic_name: str | None = None
     partial_start_delay_sec: float = 2.0
     partial_end_early_sec: float = 3.0
+
+
+def demo_config(duration_sec: float = 5.0) -> BagConfig:
+    """The bag users get from ``resurrector demo``, the dashboard and the
+    examples: every topic has messages."""
+    return BagConfig(duration_sec=duration_sec, tf_hz=20.0)
 
 
 @contextlib.contextmanager
@@ -564,6 +591,14 @@ def generate_bag(output_path: str | Path, config: BagConfig | None = None) -> Pa
 
             data = _encode_laser_scan(sec, nsec, ranges, intensities)
             messages.append((t_ns(t), "/lidar/scan", data))
+
+        # The base driving a slow circle, with the sensors mounted on it
+        num_tf = int(config.duration_sec * config.tf_hz) if config.include_tf else 0
+        for i in range(num_tf):
+            t = i / config.tf_hz
+            if should_drop(t, "/tf") or is_in_gap(t, "/tf") or is_partial_excluded(t, "/tf"):
+                continue
+            messages.append((t_ns(t), "/tf", _encode_robot_frames(*t_parts(t), t)))
 
         # Compressed image messages
         if config.include_compressed:

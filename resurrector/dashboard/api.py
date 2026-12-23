@@ -326,7 +326,7 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
     # Inline-import so the heavy mcap.writer dep doesn't load eagerly
     # for users who never call this endpoint.
     try:
-        from resurrector.demo.sample_bag import BagConfig, generate_bag
+        from resurrector.demo.sample_bag import demo_config, generate_bag
     except ImportError as e:
         raise HTTPException(
             500,
@@ -334,7 +334,7 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
         )
 
     try:
-        generate_bag(output, BagConfig(duration_sec=duration_sec))
+        generate_bag(output, demo_config(duration_sec))
     except Exception as e:
         raise HTTPException(500, f"Failed to generate demo bag: {e}")
 

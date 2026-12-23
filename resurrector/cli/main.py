@@ -3019,7 +3019,7 @@ def search_frames_cmd(
     Backed by CLIP embeddings stored in the DuckDB index. The query is
     embedded once, then compared against every frame embedding via cosine
     similarity. Results are ranked by similarity and printed as a table.
-    Times are seconds from the start of the bag, as `trim` takes them.
+    Times are seconds from the start of the bag, as `report` takes them.
 
     Preconditions:
       1. `pip install 'rosbag-resurrector[vision]'` to install the CLIP
@@ -3557,7 +3557,7 @@ def demo(
 
     # Default path: generate synthetic bag
     from resurrector.demo.sample_bag import (
-        BagConfig, generate_bag, stale_sample_reason, written_by_generator,
+        demo_config, generate_bag, stale_sample_reason, written_by_generator,
     )
 
     from resurrector.core.paths import resurrector_home
@@ -3588,7 +3588,7 @@ def demo(
         try:
             with writing(output, "Demo"):
                 output.parent.mkdir(parents=True, exist_ok=True)
-                generate_bag(output, BagConfig(duration_sec=5.0))
+                generate_bag(output, demo_config())
         except ImportError as e:
             console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
             raise typer.Exit(code=1)
