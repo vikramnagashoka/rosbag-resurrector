@@ -352,7 +352,7 @@ def scan(
                 report = bf.health_report()
                 index.update_health_score(bag_id, report.score)
                 for topic_name, th in report.topic_scores.items():
-                    index.update_topic_health(bag_id, topic_name, th.score)
+                    index.update_topic_health(bag_id, topic_name, None if th.empty else th.score)
 
                 # Pre-build frame offsets for image topics unless asked
                 # to skip. This is cheap because we already have the
@@ -510,9 +510,11 @@ def health(
     """Score every bag for data-quality issues — dropped messages, time gaps, anomalies.
 
     Each bag gets a 0-100 health score plus per-topic breakdowns and a
-    list of specific findings (out-of-order timestamps, frequency drift,
-    missing-topic gaps, oversized messages, etc.). Use this before
-    training to avoid feeding bad data into your model.
+    list of specific findings: missing messages and time gaps, rate
+    drops, out-of-order timestamps, topics that start late, end early or
+    recorded nothing, and message-size anomalies. Times in the table are
+    seconds from the bag's start. Use this before training to avoid
+    feeding bad data into your model.
 
     Examples:
       Single bag, formatted for the terminal:
@@ -612,7 +614,7 @@ def qc(
 
     Runs upstream QC before bags become training datasets:
 
-    - **Per-bag**: health score (drops, gaps, frequency drift, oversized
+    - **Per-bag**: health score (drops, gaps, rate drops, oversized
       messages) plus empty / very-short-bag detection.
     - **Cross-bag fleet**: schema drift (same topic with different
       message_type / .msg definition across bags), topic-set divergence
@@ -713,7 +715,12 @@ def qc(
                 if not b.issues:
                     continue
                 console.print(f"\n  [dim]{Path(b.bag_path).name}[/dim]")
+                # Topics that recorded nothing share a line: a robot stack has dozens.
+                notes: dict[tuple[str, str], list[str]] = {}
                 for issue in b.issues:
+                    if issue.severity == "info" and issue.topic:
+                        notes.setdefault((issue.code, issue.message), []).append(issue.topic)
+                        continue
                     color = {"error": "red", "warning": "yellow", "info": "cyan"}[issue.severity]
                     topic_str = (
                         f" \\[{rich_escape(issue.topic)}]" if issue.topic else ""
@@ -723,6 +730,9 @@ def qc(
                         f"\\[{rich_escape(issue.code)}]{topic_str} "
                         f"{rich_escape(issue.message)}"
                     )
+                for (code, message), topics in notes.items():
+                    console.print(f"    [cyan]INFO[/cyan] \\[{rich_escape(code)}] "
+                                  f"\\[{rich_escape(', '.join(topics))}] {rich_escape(message)}")
 
         if not report.all_issues:
             console.print("[green]No issues found across the fleet.[/green]")
@@ -861,7 +871,8 @@ def export(
     )] = Path("./export"),
     sync: Annotated[Optional[str], typer.Option("--sync",
         help="Sync method to time-align selected topics: 'nearest', "
-             "'interpolate', 'sample_and_hold'. Overrides the preset's "
+             "'interpolate', 'sample_and_hold'. 'nearest' matches samples "
+             "within 50 ms; the others have no limit. Overrides the preset's "
              "sync_method if --preset is set. Ignored for lerobot, which "
              "always resamples onto its fps grid. e.g. --sync nearest",
     )] = None,
@@ -1847,7 +1858,9 @@ def quicklook(
             freq = f"{topic.frequency_hz:.0f}" if topic.frequency_hz else "?"
             th = health.topic_scores.get(topic_name)
             if th:
-                if th.score >= 90:
+                if th.empty:
+                    h = "[dim]EMPTY[/dim]"
+                elif th.score >= 90:
                     h = "[green]OK[/green]"
                 elif th.score >= 70:
                     h = f"[yellow]{th.score}[/yellow]"
@@ -1878,6 +1891,9 @@ def quicklook(
             summary.append(f"[red]{n_errors} error(s)[/red]")
         if n_warns:
             summary.append(f"[yellow]{n_warns} warning(s)[/yellow]")
+        n_notes = len(health.issues) - n_errors - n_warns
+        if n_notes:
+            summary.append(f"[dim]{n_notes} note(s)[/dim]")
         console.print(f"  Issues: {', '.join(summary)}")
         for rec in health.recommendations[:3]:
             console.print(f"  [dim]→ {rec}[/dim]")
@@ -2124,7 +2140,7 @@ def dataset_add_version(
     )] = "parquet",
     sync_method: Annotated[Optional[str], typer.Option("--sync",
         help="Optional time-alignment method for the included topics: "
-             "nearest, interpolate, sample_and_hold. Ignored for lerobot "
+             "nearest (within 50 ms), interpolate, sample_and_hold. Ignored for lerobot "
              "(always resampled onto its fps grid). e.g. --sync nearest",
     )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
@@ -2413,7 +2429,7 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb \
               -f jpeg --every-n 5 -o ./frames_thin
     """
-    from resurrector.core.export import Exporter
+    from resurrector.core.export import Exporter, frames_name
     from resurrector.core.vision import no_image_topic
 
     bf = _open_bag(path)
@@ -2428,7 +2444,7 @@ def export_frames_cmd(
     exporter = Exporter()
     try:
         if video:
-            target = output if output.suffix else output / f"{topic.lstrip('/').replace('/', '_')}.mp4"
+            target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
             result = exporter.export_video(
                 bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
             console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")

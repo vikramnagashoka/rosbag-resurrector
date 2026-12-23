@@ -1,36 +1,33 @@
 """Automated quality validation for bag files.
 
-Detects common issues:
-- Dropped messages (buffer overflow)
-- Time gaps (sensor disconnects)
-- Out-of-order timestamps
-- Partial topic recordings
+Gives a health score (0-100) per bag and per topic, and an issue for
+everything that lowers it:
+
+- Missing messages: single drops (counted) and time gaps (listed)
+- Rate drops: a stretch where a topic published more slowly
+- Out-of-order timestamps: a log time that steps back in the file, and a
+  ``header.stamp`` that steps back on types that start with a Header
+- Topics that start late, end early or recorded nothing
 - Message size anomalies
-- TF consistency issues
 
-Outputs a health score (0-100) per bag and per topic.
+One pass over message headers, with memory bounded per topic: messages wait
+in a small buffer (``TopicHealthState``), are judged a block at a time
+against the topic's typical interval and size, and only counters and the
+worst events are kept. ``BagFrame.health_report()`` drives it; the bulk
+``HealthChecker.run_all_checks(topic_timestamps=...)`` runs the same code on
+timestamps the caller collected.
 
-v0.4.0 streaming refactor: the v0.3.x version accumulated full
-``list[int]`` of per-topic timestamps (and message sizes) before
-running the checks, which on a 100M-message bag was ~800 MB just for
-the int64s. This version maintains a small fixed-size ``TopicHealthState``
-per topic (running first/last/prev/count/Welford accumulators + an
-inline gap/rate/ordering issue collector) and processes messages
-one at a time. Memory becomes O(num_topics * constant), independent of
-bag size.
-
-Backward compatibility: the v0.3.x ``HealthChecker.run_all_checks(
-topic_timestamps=..., topic_message_sizes=...)`` signature is preserved.
-The new streaming entry point is
-``HealthChecker.run_streaming(states_dict, bag_start_ns, bag_end_ns,
-expected_frequencies)``. Both produce the same ``BagHealthReport`` shape.
+Topics without a steady rate (events, logs, ``/tf`` from many nodes) and
+latched topics have no rate to fall short of, so those checks skip them.
 """
 
 from __future__ import annotations
 
+import heapq
+from array import array
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -71,6 +68,7 @@ class TopicHealth:
     score: int
     results: list[HealthResult] = field(default_factory=list)
     issues: list[HealthIssue] = field(default_factory=list)
+    empty: bool = False  # recorded no messages: nothing to score, left out of the bag's average
 
 
 @dataclass
@@ -81,6 +79,7 @@ class BagHealthReport:
     results: list[HealthResult] = field(default_factory=list)
     issues: list[HealthIssue] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
+    bag_start_ns: int = 0
 
     @property
     def warnings(self) -> list[HealthIssue]:
@@ -93,16 +92,21 @@ class BagHealthReport:
 
 @dataclass
 class HealthConfig:
-    """Configurable thresholds for health checks.
+    """Configurable thresholds for health checks: ``bf.health_report(config=HealthConfig(...))``.
 
     Override defaults for different robot platforms — a humanoid at 200Hz IMU
-    needs different thresholds than a drone at 10Hz lidar.
+    needs different thresholds than a drone at 10Hz lidar. "Typical interval"
+    below is the median time between a topic's messages.
     """
-    # Message rate stability: flag if rate drops below (1 - rate_drop_threshold) of median
+    # Message rate stability: flag a stretch whose intervals are all longer than
+    # the typical one by more than this drop in rate...
     rate_drop_threshold: float = 0.25  # 25% drop
-    rate_drop_window_ms: float = 500.0  # Window size for rate analysis
+    rate_drop_window_ms: float = 500.0  # ...if the stretch lasts longer than this
 
-    # Time gaps: flag intervals > gap_multiplier * expected_period
+    # Time gaps: list intervals > gap_multiplier * typical interval. A single
+    # missing message makes one of about 2: it counts as missing (from 3/4 of
+    # this value on, so from 1.5), but is only listed if you set this under 2.
+    # Raise it to tolerate longer silences.
     gap_multiplier: float = 2.0
 
     # Topic completeness: flag if topic starts/ends beyond this fraction of bag duration
@@ -111,12 +115,12 @@ class HealthConfig:
     # Message size anomalies: flag if size deviates more than this fraction from median
     size_deviation_threshold: float = 0.5  # 50%
 
-    # Clock jump: minimum jump to flag (seconds)
+    # Clock jump: minimum silence shared by every topic to flag (seconds)
     clock_jump_min_sec: float = 1.0
-    # Clock jump: multiplier of median interval
+    # Clock jump: and at least this many of the fastest topic's typical intervals
     clock_jump_multiplier: float = 100.0
 
-    # Minimum messages per topic to run rate/gap checks
+    # Minimum messages per topic to run rate/gap/start/end checks
     min_messages_for_rate_check: int = 10
     min_messages_for_size_check: int = 10
 
@@ -131,68 +135,151 @@ class HealthConfig:
 
 
 # ---------------------------------------------------------------------------
-# Streaming state object — the v0.4.0 path
+# Streaming state
 # ---------------------------------------------------------------------------
+
+# How many issues to list per check per topic: the largest ones. The rest
+# are counted, and one summary issue gives the totals.
+MAX_INLINE_ISSUES = 100
+
+# Messages of a topic are judged this many at a time, with NumPy. Bigger blocks
+# are hardly faster, and with hundreds of topics their buffers add up.
+BLOCK_MESSAGES = 128
+# Without a typical interval up front, a topic waits for this many messages
+# and is judged by their median: exact for every topic with no more than that.
+EXACT_MESSAGES = 1024
+
+# How many slow intervals may wait to become a rate drop: 500 ms of a 16 kHz topic.
+_LONGEST_WAIT = 8192
+
+# A silence of this many typical intervals or more is an error.
+_OUTAGE = 5.0
+# A rate drop is this many long intervals in a row; fewer are gaps.
+_MIN_SLOW_RUN = 3
+# How many intervals before a long one can make up for it.
+_LOOK_BACK = 6
+# Times stepping back by less are how a multi-threaded recorder writes, not a fault.
+_BACKSTEP_NS = 1_000_000
+# header.stamp stepping back on more than this share of a topic's messages
+# means several publishers on it, each with its own delay.
+_MANY_PUBLISHERS = 0.05
+
+# Topics that publish once and stay latched, whatever else is recorded.
+_LATCHED = {"tf_static", "robot_description", "map", "map_metadata"}
+
+# What share of the checks' score each fault costs. Missing messages: with
+# their weight of 25 in 100, the topic loses one point per percent missing,
+# and isn't capped at those 25.
+_GAP_COST, _RATE_COST, _ORDER_COST, _SIZE_COST = 4, 2, 10, 5
+
+
+class _Largest:
+    """Counts events and keeps the MAX_INLINE_ISSUES largest, with their times."""
+
+    __slots__ = ("count", "first", "last", "_heap")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.first: int | None = None  # start of the earliest event
+        self.last: int | None = None   # end of the latest one
+        self._heap: list[tuple] = []
+
+    def add(self, size: float, start: int, end: int, *details: Any) -> None:
+        self.count += 1
+        self.first = start if self.first is None else min(self.first, start)
+        self.last = end if self.last is None else max(self.last, end)
+        item = (size, start, end, *details)
+        if len(self._heap) < MAX_INLINE_ISSUES:
+            heapq.heappush(self._heap, item)
+        elif item > self._heap[0]:
+            heapq.heapreplace(self._heap, item)
+
+    def __len__(self) -> int:
+        return len(self._heap)
+
+    def listed(self) -> list[tuple]:
+        """``(size, start, end, *details)`` of the kept events, in time order."""
+        return sorted(self._heap, key=lambda e: (e[1], e[2]))
+
+
+def _int64s() -> array:
+    return array("q")
+
 
 @dataclass
 class TopicHealthState:
     """Running per-topic state for streaming health analysis.
 
-    All fields are O(1) memory except ``rate_drop_regions`` and
-    ``gap_issues`` which collect detected anomalies inline as they're
-    spotted. Anomalies are bounded by the number of *gaps in the data*,
-    not by the number of *messages* — even a pathologically broken
-    100M-message recording typically has < 1000 distinct gaps.
+    Messages wait in a buffer of at most a few blocks and are then folded
+    into counters and bounded lists of the worst events, so memory doesn't
+    depend on how many messages the topic has or how broken it is.
 
-    Attributes:
-        count: Total messages seen on this topic.
-        first_ts: Timestamp (ns) of the first message.
-        last_ts: Timestamp (ns) of the most recent message.
-        prev_ts: Same as last_ts; tracked separately for clarity.
-        out_of_order_count: Number of times we saw ts < prev_ts.
-        max_gap_ns: Largest single inter-message interval seen.
-        ooo_issues: Out-of-order anomalies emitted inline (capped at
-            MAX_INLINE_ISSUES per category).
-        gap_issues: Time-gap anomalies emitted inline.
-        rate_drop_regions: Contiguous slow regions tracked via a
-            simple state machine; finalized into HealthIssue objects.
-        size_count, size_mean, size_m2: Welford accumulators for
-            message-size statistics. NaN-safe via the count guard.
-        size_min, size_max: For the size-anomaly check's reporting.
-        size_anomaly_count: Number of messages whose size exceeded the
-            running deviation threshold (compared against running
-            mean ± size_deviation * mean).
+    Everything is judged against ``interval_ns``, the topic's typical
+    (median) interval: given up front (:meth:`MCAPParser.typical_timing`,
+    or an expected rate), or else the median of the first EXACT_MESSAGES.
+    An average (count / duration) won't do: every drop and gap makes it
+    longer, so the damage hides itself.
     """
+    interval_ns: float | None = None
+    typical_size: float | None = None
+    # The caller named the rate: a topic that never reaches it is slow, not irregular.
+    expected: bool = False
+
+    # Judging a time slice: the topic has messages before it, or after it.
+    runs_before: bool = False
+    runs_after: bool = False
+
     count: int = 0
     first_ts: int = 0
-    last_ts: int = 0
-    prev_ts: int = 0
-    out_of_order_count: int = 0
-    max_gap_ns: int = 0
+    last_ts: int = 0  # latest log time
 
-    ooo_issues: list[HealthIssue] = field(default_factory=list)
-    gap_issues: list[HealthIssue] = field(default_factory=list)
-    clock_jump_issues: list[HealthIssue] = field(default_factory=list)
+    # Waiting messages, in file order, and the sorted times still to judge.
+    times: array = field(default_factory=_int64s)
+    sizes: array = field(default_factory=_int64s)
+    stamps: array = field(default_factory=_int64s)
+    judge_at: int = 0
+    pending: np.ndarray | None = None
 
-    # Rate-drop region tracking (state machine)
-    in_slow_region: bool = False
-    slow_region_start_ts: int = 0
-    slow_region_count: int = 0
-    rate_drop_issues: list[HealthIssue] = field(default_factory=list)
+    # Intervals judged so far, and how they compare to the typical one.
+    intervals: int = 0
+    steady_intervals: int = 0   # within half of the typical interval
+    outages: int = 0            # _OUTAGE times it or more
+    outage_ns: int = 0
+    shortest_ns: int | None = None
+    longest: tuple[int, int] = (0, 0)  # (interval, start)
 
-    # Welford accumulators for message size
+    # Missing messages.
+    missing: int = 0
+    gaps: _Largest = field(default_factory=_Largest)
+    drops: _Largest = field(default_factory=_Largest)  # too short to list as gaps
+    before: list[int] = field(default_factory=list)  # last intervals before `pending` that no gap used
+    open_gap: _LongInterval | None = None  # the messages after it are still to come
+    used: int = 0  # how many of the first intervals in `pending` made up for a gap already
+
+    # Rate drops.
+    slow: _Largest = field(default_factory=_Largest)
+    slow_ns: int = 0
+    open_slow: tuple[int, int] | None = None  # (start, intervals) of a stretch still going
+
+    # Order in the file.
+    prev_log: int | None = None
+    log_back: _Largest = field(default_factory=_Largest)
+    prev_stamp: tuple[int, int] | None = None  # (stamp, log time)
+    stamp_count: int = 0
+    stamp_back: _Largest = field(default_factory=_Largest)
+
+    # Set once finished: the topic has a steady rate, so its gaps mean something.
+    steady: bool = False
+
+    # Message sizes.
     size_count: int = 0
-    size_mean: float = 0.0
-    size_m2: float = 0.0
+    size_sum: int = 0
     size_min: int = 0
     size_max: int = 0
-    size_anomaly_count: int = 0
-
-
-# Cap on how many inline issues to emit per category per topic.
-# Beyond this we stop appending — the issue count alone is useful and
-# we don't want to OOM on a pathologically broken bag.
-MAX_INLINE_ISSUES = 100
+    size_off: int = 0        # messages far from the typical size
+    size_changes: int = 0    # times the size went from typical to far off
+    size_was_off: bool = False
+    size_off_span: tuple[int, int] | None = None
 
 
 def update_state(
@@ -202,185 +289,337 @@ def update_state(
     message_size: int | None,
     config: HealthConfig,
     expected_interval_ns: float | None = None,
+    stamp_ns: int | None = None,
 ) -> None:
-    """Process a single message into the topic's running state.
+    """Add one message to the topic's running state.
 
-    Time complexity: O(1). Memory complexity: also O(1) (we only ever
-    append to bounded issue lists).
+    Call it in the order the messages sit in the file: a log time that
+    steps back is an ordering fault. O(1), a few appends; every
+    BLOCK_MESSAGES messages the waiting ones are judged together.
 
     Args:
         state: Mutable per-topic state object.
-        topic: Topic name (carried into HealthIssue.topic).
-        timestamp_ns: Message timestamp.
-        message_size: Optional payload size in bytes; if None, size
-            check is skipped for this message.
-        config: Health thresholds.
-        expected_interval_ns: Optional pre-computed expected interval
-            (1e9 / expected_hz). If None, we use a running estimate.
+        topic: Topic name. Unused; kept for callers from before 0.10.
+        timestamp_ns: Message log time.
+        message_size: Payload size in bytes, or None to skip the size check.
+        config: Health thresholds. Use the same one for every message.
+        expected_interval_ns: 1e9 / the rate this topic should have, if you
+            know it. Left out, the topic's own typical interval is used.
+        stamp_ns: The message's ``header.stamp``: None for a type without
+            one, 0 if unset. Pass it for all of a topic's messages or none.
     """
-    if state.count == 0:
-        state.count = 1
-        state.first_ts = timestamp_ns
-        state.last_ts = timestamp_ns
-        state.prev_ts = timestamp_ns
-        if message_size is not None:
-            state.size_count = 1
-            state.size_mean = float(message_size)
-            state.size_min = message_size
-            state.size_max = message_size
-        return
-
-    # Inter-message interval based on the previous timestamp.
-    interval_ns = timestamp_ns - state.prev_ts
-
-    # --- Out-of-order check ---
-    if interval_ns < 0:
-        state.out_of_order_count += 1
-        if len(state.ooo_issues) < MAX_INLINE_ISSUES:
-            state.ooo_issues.append(HealthIssue(
-                check_name="timestamp_ordering",
-                severity=Severity.ERROR,
-                message=(
-                    f"Out-of-order timestamp: jumped backwards by "
-                    f"{abs(interval_ns)/1e6:.1f}ms"
-                ),
-                topic=topic,
-                start_time_sec=state.prev_ts / 1e9,
-                details={"jump_ms": float(interval_ns / 1e6)},
-            ))
-    else:
-        # Update max_gap only on forward intervals.
-        if interval_ns > state.max_gap_ns:
-            state.max_gap_ns = interval_ns
-
-        # --- Time gaps (forward jumps) check ---
-        # Use expected_interval if provided, otherwise wait for enough
-        # data to estimate from the running rate.
-        if expected_interval_ns is None:
-            # Running estimate: total_duration / count
-            running_dur_ns = timestamp_ns - state.first_ts
-            if state.count >= config.min_messages_for_rate_check:
-                expected_interval_ns = running_dur_ns / state.count
-            # else: skip the gap check until we have data
-
-        if expected_interval_ns is not None and expected_interval_ns > 0:
-            # Time gap: interval > gap_multiplier * expected
-            gap_threshold = expected_interval_ns * config.gap_multiplier
-            if interval_ns > gap_threshold:
-                if len(state.gap_issues) < MAX_INLINE_ISSUES:
-                    estimated_missing = max(
-                        0,
-                        int(interval_ns / expected_interval_ns) - 1,
-                    )
-                    state.gap_issues.append(HealthIssue(
-                        check_name="time_gaps",
-                        severity=(
-                            Severity.WARNING
-                            if interval_ns < 5 * expected_interval_ns
-                            else Severity.ERROR
-                        ),
-                        message=(
-                            f"Gap of {interval_ns/1e6:.1f}ms detected "
-                            f"(~{estimated_missing} missing messages)"
-                        ),
-                        topic=topic,
-                        start_time_sec=state.prev_ts / 1e9,
-                        end_time_sec=timestamp_ns / 1e9,
-                        details={
-                            "gap_duration_ms": interval_ns / 1e6,
-                            "estimated_missing": estimated_missing,
-                        },
-                    ))
-
-            # --- Clock jump check (large forward jumps) ---
-            jump_threshold_ns = max(
-                config.clock_jump_min_sec * 1e9,
-                expected_interval_ns * config.clock_jump_multiplier,
-            )
-            if interval_ns > jump_threshold_ns:
-                if len(state.clock_jump_issues) < MAX_INLINE_ISSUES:
-                    state.clock_jump_issues.append(HealthIssue(
-                        check_name="timestamp_ordering",
-                        severity=Severity.WARNING,
-                        message=f"Clock jump of {interval_ns/1e9:.2f}s detected",
-                        topic=topic,
-                        start_time_sec=state.prev_ts / 1e9,
-                        details={"jump_sec": float(interval_ns / 1e9)},
-                    ))
-
-            # --- Rate-drop region tracking (state machine) ---
-            # A "slow" interval is one where interval > median * (1 / (1 - drop_threshold))
-            # We use expected_interval as the median proxy.
-            slow_threshold_ns = expected_interval_ns * (
-                1.0 / (1.0 - config.rate_drop_threshold)
-            )
-            window_ns = config.rate_drop_window_ms * 1e6
-            is_slow = interval_ns > slow_threshold_ns
-
-            if is_slow and not state.in_slow_region:
-                # Enter slow region.
-                state.in_slow_region = True
-                state.slow_region_start_ts = state.prev_ts
-                state.slow_region_count = 1
-            elif is_slow and state.in_slow_region:
-                state.slow_region_count += 1
-            elif not is_slow and state.in_slow_region:
-                # Exit slow region — emit issue if it lasted long enough.
-                region_dur = state.prev_ts - state.slow_region_start_ts
-                if region_dur > window_ns:
-                    if len(state.rate_drop_issues) < MAX_INLINE_ISSUES:
-                        actual_rate = (
-                            state.slow_region_count / (region_dur / 1e9)
-                            if region_dur > 0 else 0.0
-                        )
-                        expected_hz = 1e9 / expected_interval_ns
-                        state.rate_drop_issues.append(HealthIssue(
-                            check_name="message_rate_stability",
-                            severity=Severity.WARNING,
-                            message=(
-                                f"Message rate dropped to {actual_rate:.1f}Hz "
-                                f"(expected ~{expected_hz:.1f}Hz) for "
-                                f"{region_dur/1e6:.0f}ms"
-                            ),
-                            topic=topic,
-                            start_time_sec=state.slow_region_start_ts / 1e9,
-                            end_time_sec=state.prev_ts / 1e9,
-                            details={
-                                "actual_hz": actual_rate,
-                                "expected_hz": expected_hz,
-                            },
-                        ))
-                state.in_slow_region = False
-                state.slow_region_count = 0
-
-    state.prev_ts = timestamp_ns
-    state.last_ts = timestamp_ns
-    state.count += 1
-
-    # --- Message size: Welford running mean + variance + min/max ---
+    if expected_interval_ns is not None and state.interval_ns is None:
+        state.interval_ns, state.expected = expected_interval_ns, True
+    state.times.append(timestamp_ns)
     if message_size is not None:
-        state.size_count += 1
-        if state.size_count == 1:
-            state.size_mean = float(message_size)
-            state.size_min = message_size
-            state.size_max = message_size
+        state.sizes.append(message_size)
+    if stamp_ns is not None:
+        state.stamps.append(stamp_ns)
+    if len(state.times) >= (state.judge_at or _first_block(state)):
+        _judge(state, config)
+
+
+def _first_block(state: TopicHealthState) -> int:
+    known = state.interval_ns is not None and state.typical_size is not None
+    state.judge_at = BLOCK_MESSAGES if known else EXACT_MESSAGES
+    return state.judge_at
+
+
+def _judge(state: TopicHealthState, config: HealthConfig, final: bool = False) -> None:
+    """Fold the waiting messages into the counters. Unless ``final``, the
+    newest few wait on: what they say depends on the ones after them."""
+    state.judge_at = BLOCK_MESSAGES
+    if state.times:
+        times = np.array(state.times, dtype=np.int64)
+        sizes = np.array(state.sizes, dtype=np.int64)
+        stamps = np.array(state.stamps, dtype=np.int64)
+        del state.times[:], state.sizes[:], state.stamps[:]
+        _check_order(state, times, stamps)
+        if len(sizes) == len(times):
+            _check_sizes(state, times, sizes, config)
+        lo, hi = int(times.min()), int(times.max())
+        state.first_ts = min(state.first_ts, lo) if state.count else lo
+        state.last_ts = max(state.last_ts, hi) if state.count else hi
+        state.count += len(times)
+        if state.pending is None:
+            state.pending = np.sort(times)
         else:
-            delta = message_size - state.size_mean
-            state.size_mean += delta / state.size_count
-            delta2 = message_size - state.size_mean
-            state.size_m2 += delta * delta2
-            if message_size < state.size_min:
-                state.size_min = message_size
-            if message_size > state.size_max:
-                state.size_max = message_size
-        # Anomaly: deviation from running mean exceeds threshold.
-        # Skip until we have enough data for a stable mean.
-        if state.size_count >= config.min_messages_for_size_check:
-            mean = state.size_mean
-            if mean > 0:
-                dev = abs(message_size - mean) / mean
-                if dev > config.size_deviation_threshold:
-                    state.size_anomaly_count += 1
+            # A message older than what was judged already can't be placed any more.
+            times = times[times >= state.pending[0]]
+            state.pending = np.sort(np.concatenate([state.pending, times]))
+    if state.pending is not None and len(state.pending) > 1:
+        _check_intervals(state, config, final)
+
+
+def _check_order(state: TopicHealthState, times: np.ndarray, stamps: np.ndarray) -> None:
+    before = times[:1] if state.prev_log is None else [state.prev_log]
+    log = np.concatenate([before, times])
+    for i in np.flatnonzero(log[:-1] - log[1:] > _BACKSTEP_NS):
+        state.log_back.add(int(log[i] - log[i + 1]), int(log[i]), int(log[i]))
+    state.prev_log = int(times[-1])
+
+    if len(stamps) != len(times):
+        return
+    is_set = stamps != 0  # a node that leaves the stamp unset sends 0
+    stamps, at = stamps[is_set], times[is_set]
+    if not len(stamps):
+        return
+    if state.prev_stamp is not None:
+        stamps = np.concatenate([[state.prev_stamp[0]], stamps])
+        at = np.concatenate([[state.prev_stamp[1]], at])
+    else:
+        state.stamp_count = 1
+    for i in np.flatnonzero(stamps[:-1] - stamps[1:] > _BACKSTEP_NS):
+        state.stamp_back.add(int(stamps[i] - stamps[i + 1]), int(at[i + 1]), int(at[i + 1]))
+    state.stamp_count += len(stamps) - 1
+    state.prev_stamp = (int(stamps[-1]), int(at[-1]))
+
+
+def _check_sizes(state: TopicHealthState, times: np.ndarray, sizes: np.ndarray, config: HealthConfig) -> None:
+    if state.typical_size is None:
+        state.typical_size = float(np.median(sizes))
+    lo, hi = int(sizes.min()), int(sizes.max())
+    state.size_min = min(state.size_min, lo) if state.size_count else lo
+    state.size_max = max(state.size_max, hi) if state.size_count else hi
+    state.size_count += len(sizes)
+    state.size_sum += int(sizes.sum())
+    limit = state.typical_size * config.size_deviation_threshold
+    if state.typical_size <= 0 or (hi - state.typical_size <= limit and state.typical_size - lo <= limit):
+        state.size_was_off = False
+        return
+    off = np.abs(sizes - state.typical_size) > limit
+    was = np.concatenate([[state.size_was_off], off[:-1]])
+    state.size_off += int(off.sum())
+    state.size_changes += int((off & ~was).sum())
+    state.size_was_off = bool(off[-1])
+    where = times[off]
+    start = int(where.min()) if state.size_off_span is None else min(state.size_off_span[0], int(where.min()))
+    end = int(where.max()) if state.size_off_span is None else max(state.size_off_span[1], int(where.max()))
+    state.size_off_span = (start, end)
+
+
+def _check_intervals(state: TopicHealthState, config: HealthConfig, final: bool) -> None:
+    """Judge the intervals between the pending times against the typical one.
+
+    Three things can make an interval long, told apart here:
+
+    - 3 or more long ones in a row, lasting longer than the window: the
+      topic published more slowly for a while (a rate drop).
+    - A long one that the short ones around it make up for: the message was
+      late, or a queue was held up and then flushed. Nothing is missing.
+    - Any other: messages are missing.
+    """
+    t = state.pending
+    d = np.diff(t)
+    if state.interval_ns is None:
+        state.interval_ns = float(np.median(d))
+    period = state.interval_ns
+    # The last few intervals wait for the ones after them.
+    stop = len(d) if final else len(d) - 8
+    if stop <= 0:
+        return
+    irregular = period <= 0 or (
+        not state.expected and state.intervals >= 4 * EXACT_MESSAGES
+        and state.steady_intervals < 0.4 * state.intervals)
+    if irregular:
+        state.used, state.open_gap, state.open_slow = 0, None, None
+    else:
+        slow_from = period / (1.0 - config.rate_drop_threshold) if config.rate_drop_threshold < 1 else np.inf
+        outage_from = period * max(_OUTAGE, config.gap_multiplier)
+        stop, in_slow_run = _find_rate_drops(state, t, d, stop, slow_from, outage_from, config, final)
+        _find_missing(state, t, d, stop, in_slow_run, period, config, final)
+        if stop <= 0:
+            return
+    judged = d[:stop]
+    state.intervals += stop
+    state.steady_intervals += int(((judged >= 0.5 * period) & (judged <= 1.5 * period)).sum())
+    out = judged >= _OUTAGE * period
+    state.outages += int(out.sum())
+    state.outage_ns += int(judged[out].sum())
+    shortest = int(judged.min())
+    state.shortest_ns = shortest if state.shortest_ns is None else min(state.shortest_ns, shortest)
+    k = int(judged.argmax())
+    if judged[k] > state.longest[0]:
+        state.longest = (int(judged[k]), int(t[k]))
+    state.pending = t[stop:]
+
+
+def _record_slow(state: TopicHealthState, start: int, end: int, n: int) -> None:
+    state.slow.add(end - start, start, end, n)
+    state.slow_ns += end - start
+
+
+def _find_rate_drops(
+    state: TopicHealthState, t: np.ndarray, d: np.ndarray, stop: int,
+    slow_from: float, outage_from: float, config: HealthConfig, final: bool,
+) -> tuple[int, np.ndarray | None]:
+    """Record the stretches of slow intervals that end before ``stop``.
+
+    Returns where judging may go on to (a stretch too short to call yet is
+    left for the next block) and which intervals belong to a rate drop.
+    """
+    window_ns = config.rate_drop_window_ms * 1e6
+    slow = np.flatnonzero((d[:stop] > slow_from) & (d[:stop] < outage_from))
+    carried, state.open_slow = state.open_slow, None
+    if carried is not None and (not len(slow) or slow[0] != 0):
+        _record_slow(state, carried[0], int(t[0]), carried[1])
+        carried = None
+    if not len(slow):
+        return stop, None
+    in_run = np.zeros(len(d), dtype=bool)
+    breaks = np.flatnonzero(np.diff(slow) > 1)
+    firsts = slow[np.concatenate([[0], breaks + 1])]
+    lasts = slow[np.concatenate([breaks, [len(slow) - 1]])]
+    open_end = lasts[-1] == stop - 1 and not final
+    long_enough = (lasts - firsts + 1 >= _MIN_SLOW_RUN) & (t[lasts + 1] - t[firsts] > window_ns)
+    if carried is not None:
+        long_enough[0] = True
+    for r in np.flatnonzero(long_enough):
+        a, b = int(firsts[r]), int(lasts[r])
+        in_run[a:b + 1] = True
+        start, n = int(t[a]), b - a + 1
+        if a == 0 and carried is not None:
+            start, n = carried[0], n + carried[1]
+        if open_end and r == len(firsts) - 1:
+            state.open_slow = (start, n)
+        else:
+            _record_slow(state, start, int(t[b + 1]), n)
+    # Wait to see how long the last stretch gets, but not forever: a config
+    # with a huge window would keep the whole topic waiting.
+    if open_end and not long_enough[-1] and stop - firsts[-1] < _LONGEST_WAIT:
+        stop = int(firsts[-1])
+    return stop, in_run
+
+
+def _find_missing(
+    state: TopicHealthState, t: np.ndarray, d: np.ndarray, stop: int, in_slow_run: np.ndarray | None,
+    period: float, config: HealthConfig, final: bool,
+) -> None:
+    """Count the messages missing from the intervals before ``stop``, and
+    record each place as a gap or as a drop."""
+    mult = config.gap_multiplier
+    count_from = period * min(mult, max(1.5, 0.75 * mult))
+    is_long = d > count_from
+
+    def settle(g: _LongInterval, j: int) -> int:
+        """Let the intervals from ``j`` on make up for ``g``, then record it."""
+        while g.open and j < len(d) and not is_long[j]:
+            g.add(int(d[j]), period)
+            j += 1
+        if g.open and j == len(d) and not final:
+            state.open_gap = g  # the next block decides
+            return j
+        _record_missing(state, g, config)
+        return j
+
+    before = state.before
+    used = state.used
+    if state.open_gap is not None:
+        g, state.open_gap = state.open_gap, None
+        used = settle(g, used)
+    todo = is_long[:stop] if in_slow_run is None else is_long[:stop] & ~in_slow_run[:stop]
+    for i in np.flatnonzero(todo).tolist():
+        g = _LongInterval(int(d[i]), int(t[i]), int(t[i + 1]), period)
+        # Messages that came early just before make up for it too.
+        earlier = d[max(used, i - _LOOK_BACK):i].tolist()
+        if used == 0 and i < _LOOK_BACK:
+            earlier = (before + earlier)[-_LOOK_BACK:]
+        for interval in reversed(earlier):
+            if not g.open or interval > count_from:
+                break
+            g.add(interval, period)
+        g.reopen()
+        used = settle(g, i + 1)
+    if stop > 0:
+        kept = d[max(used, stop - _LOOK_BACK):stop].tolist()
+        state.before = (before + kept)[-_LOOK_BACK:] if used == 0 else kept
+    state.used = max(0, used - stop)
+
+
+def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthConfig) -> None:
+    period, mult = state.interval_ns, config.gap_multiplier
+    state.missing += g.missing
+    if g.length >= period * max(_OUTAGE, mult):
+        # Held up and then all delivered: worth a line only if it lasted.
+        listed = g.missing > 0 or g.length > config.rate_drop_window_ms * 1e6
+    elif mult < 2:  # asks for every missing message by name
+        listed = g.missing > 0 and g.length > period * mult
+    else:  # one missing message is a drop, two or more in a row are a gap
+        listed = g.missing >= 2 and g.length > period * max(mult, 2.5)
+    if listed:
+        state.gaps.add(g.length, g.start, g.end, g.missing)
+    elif g.missing:
+        state.drops.add(g.length, g.start, g.end, g.missing)
+
+
+class _LongInterval:
+    """How many messages fit in a long interval and the ones around it,
+    against how many came."""
+
+    __slots__ = ("length", "start", "end", "total", "n", "missing", "on_time", "budget")
+
+    @property
+    def open(self) -> bool:
+        """Whether the next interval could still make up for this one."""
+        return self.missing > 0 and self.budget > 0 and self.on_time < 4
+
+    def __init__(self, length: int, start: int, end: int, period: float) -> None:
+        self.length, self.start, self.end = length, start, end
+        self.total, self.n = length, 1
+        self.missing = max(0, int(length / period + 0.5) - 1)
+        self.reopen()
+
+    def reopen(self) -> None:
+        """Start looking in the other direction."""
+        self.on_time = 0                  # intervals in a row that made up for nothing
+        self.budget = self.missing + 4    # how many more to look at
+
+    def add(self, interval: int, period: float) -> None:
+        self.total += interval
+        self.n += 1
+        self.missing = min(self.missing, max(0, int(self.total / period + 0.5) - self.n))
+        self.on_time = self.on_time + 1 if interval >= 0.75 * period else 0
+        self.budget -= 1
+
+
+def _is_latched(topic: str) -> bool:
+    return topic.rsplit("/", 1)[-1] in _LATCHED
+
+
+def _uneven(state: TopicHealthState) -> str | None:
+    """Why a topic has no steady rate to judge, or None if it has one."""
+    if state.expected or not state.intervals:
+        return None
+    if state.interval_ns <= 0 or state.steady_intervals < 0.5 * state.intervals:
+        return (f"Messages don't come at a steady rate (intervals from {_ms(state.shortest_ns)} "
+                f"to {_ms(state.longest[0])})")
+    # Events: a handful of messages at a time, silent most of the time.
+    # Few silences, or many messages between them, are a sensor cutting out.
+    span = state.last_ts - state.first_ts
+    if state.outages >= 5 and state.outage_ns > 0.5 * span and state.count <= 20 * (state.outages + 1):
+        bursts = state.outages + 1
+        return f"Messages come in {bursts} bursts of about {round(state.count / bursts)}"
+    return None
+
+
+def _ms(ns: float | None) -> str:
+    ms = (ns or 0) / 1e6
+    return f"{ms:.1f}ms" if ms >= 0.1 or not ms else f"{ms:.3f}ms"
+
+
+def _percent(part: float, whole: float) -> str:
+    p = 100 * part / whole
+    return f"{p:.1f}%" if p >= 0.1 else f"{p:.2g}%"
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _result(check: str, score: float, issues: list[HealthIssue], **details: Any) -> tuple[HealthResult, float]:
+    """A check's result, and its score before it's cut to 0-100."""
+    passed = score >= 100 and all(i.severity is Severity.INFO for i in issues)
+    return HealthResult(check, passed=passed, score=max(0, int(score)), issues=issues, details=details), score
 
 
 def finalize_state(
@@ -390,211 +629,291 @@ def finalize_state(
     bag_end_ns: int,
     config: HealthConfig,
     expected_hz: float | None = None,
+    part: str = "bag",
 ) -> TopicHealth:
-    """Convert a streaming state into a TopicHealth result.
+    """Judge what's left in the buffer and turn a topic's state into its result.
 
-    Closes any in-progress slow region, runs the topic-completeness
-    check (which only needs first_ts / last_ts), and aggregates per-
-    check scores into a single topic score.
+    A score under 100 always comes with an issue that explains it.
     """
-    # Close out any in-progress slow region.
-    if state.in_slow_region:
-        region_dur = state.last_ts - state.slow_region_start_ts
-        window_ns = config.rate_drop_window_ms * 1e6
-        if region_dur > window_ns:
-            actual_rate = (
-                state.slow_region_count / (region_dur / 1e9)
-                if region_dur > 0 else 0.0
-            )
-            # Estimate expected rate from total messages / total duration.
-            total_dur = state.last_ts - state.first_ts
-            expected_rate_est = (
-                state.count / (total_dur / 1e9) if total_dur > 0 else 0.0
-            )
-            if len(state.rate_drop_issues) < MAX_INLINE_ISSUES:
-                state.rate_drop_issues.append(HealthIssue(
-                    check_name="message_rate_stability",
-                    severity=Severity.WARNING,
-                    message=(
-                        f"Message rate dropped to {actual_rate:.1f}Hz "
-                        f"(expected ~{expected_rate_est:.1f}Hz) for "
-                        f"{region_dur/1e6:.0f}ms"
-                    ),
-                    topic=topic,
-                    start_time_sec=state.slow_region_start_ts / 1e9,
-                    end_time_sec=state.last_ts / 1e9,
-                    details={
-                        "actual_hz": actual_rate,
-                        "expected_hz": expected_rate_est,
-                    },
-                ))
+    if expected_hz and state.interval_ns is None:
+        state.interval_ns, state.expected = 1e9 / expected_hz, True
+    _judge(state, config, final=True)
 
-    if state.count < 2:
-        return TopicHealth(topic=topic, score=100, results=[], issues=[])
+    if state.count == 0:
+        return TopicHealth(topic=topic, score=100, empty=True, issues=[HealthIssue(
+            check_name="topic_completeness", severity=Severity.INFO,
+            message=("No messages in this time slice" if state.runs_before or state.runs_after
+                     else "Recorded no messages"), topic=topic,
+        )])
+    if state.count < 2 or _is_latched(topic):
+        return TopicHealth(topic=topic, score=100)
 
-    # Score each check based on inline-collected issues + counters.
-    total_dur_ns = state.last_ts - state.first_ts
-    bag_dur_ns = bag_end_ns - bag_start_ns
-
-    # message_rate_stability
-    if state.rate_drop_issues:
-        # Approximate fraction-affected: sum of distinct drop spans.
-        affected_ns = sum(
-            int((iss.end_time_sec - iss.start_time_sec) * 1e9)
-            for iss in state.rate_drop_issues
-            if iss.end_time_sec is not None and iss.start_time_sec is not None
-        )
-        frac = (affected_ns / total_dur_ns) if total_dur_ns > 0 else 0.0
-        rate_score = max(0, int(100 * (1 - frac * 2)))
-    else:
-        rate_score = 100
-    rate_result = HealthResult(
-        "message_rate_stability",
-        passed=not state.rate_drop_issues,
-        score=rate_score,
-        issues=list(state.rate_drop_issues),
-        details={"significant_drops": len(state.rate_drop_issues)},
-    )
-
-    # time_gaps
-    if state.gap_issues:
-        # Sum of excess time across all gaps (interval - expected).
-        # We don't have per-issue interval; use max_gap_ns as a proxy
-        # and the issue count for severity.
-        # Use a coarse estimate: total excess ≈ sum of gap_duration_ms / 1e3.
-        total_excess_ns = sum(
-            int(iss.details.get("gap_duration_ms", 0) * 1e6)
-            for iss in state.gap_issues
-        )
-        frac = (total_excess_ns / total_dur_ns) if total_dur_ns > 0 else 0.0
-        gap_score = max(0, int(100 * (1 - frac * 3)))
-    else:
-        gap_score = 100
-    gap_result = HealthResult(
-        "time_gaps",
-        passed=not state.gap_issues,
-        score=gap_score,
-        issues=list(state.gap_issues),
-    )
-
-    # timestamp_ordering = OOO + clock jumps
-    ordering_issues = list(state.ooo_issues) + list(state.clock_jump_issues)
-    if state.out_of_order_count > 0:
-        ooo_frac = state.out_of_order_count / max(state.count - 1, 1)
-        ordering_score = max(0, int(100 * (1 - ooo_frac * 10)))
-    else:
-        ordering_score = 100
-    ordering_result = HealthResult(
-        "timestamp_ordering",
-        passed=not ordering_issues,
-        score=ordering_score,
-        issues=ordering_issues,
-    )
-
-    # topic_completeness
-    completeness_issues: list[HealthIssue] = []
-    if bag_dur_ns > 0:
-        threshold_ns = bag_dur_ns * config.completeness_threshold
-        start_delay = state.first_ts - bag_start_ns
-        end_early = bag_end_ns - state.last_ts
-        if start_delay > threshold_ns:
-            completeness_issues.append(HealthIssue(
-                check_name="topic_completeness",
-                severity=Severity.WARNING,
-                message=f"Topic starts {start_delay/1e9:.1f}s after bag start",
-                topic=topic,
-                start_time_sec=bag_start_ns / 1e9,
-                end_time_sec=state.first_ts / 1e9,
-                details={"delay_sec": start_delay / 1e9},
-            ))
-        if end_early > threshold_ns:
-            completeness_issues.append(HealthIssue(
-                check_name="topic_completeness",
-                severity=Severity.WARNING,
-                message=f"Topic ends {end_early/1e9:.1f}s before bag end",
-                topic=topic,
-                start_time_sec=state.last_ts / 1e9,
-                end_time_sec=bag_end_ns / 1e9,
-                details={"early_sec": end_early / 1e9},
-            ))
-        coverage = (state.last_ts - state.first_ts) / bag_dur_ns
-        completeness_score = max(0, int(coverage * 100))
-    else:
-        completeness_score = 100
-    completeness_result = HealthResult(
-        "topic_completeness",
-        passed=not completeness_issues,
-        score=completeness_score,
-        issues=completeness_issues,
-    )
-
-    # message_size_anomalies
-    size_issues: list[HealthIssue] = []
-    if state.size_count >= config.min_messages_for_size_check:
-        if state.size_anomaly_count > 0:
-            severity = (
-                Severity.WARNING
-                if state.size_anomaly_count < state.size_count * 0.1
-                else Severity.ERROR
-            )
-            size_issues.append(HealthIssue(
-                check_name="message_size_anomalies",
-                severity=severity,
-                message=(
-                    f"{state.size_anomaly_count} messages with abnormal size "
-                    f"(mean: {state.size_mean:.0f} bytes)"
-                ),
-                topic=topic,
-                details={
-                    "anomaly_count": state.size_anomaly_count,
-                    "mean_size": state.size_mean,
-                    "min_size": float(state.size_min),
-                    "max_size": float(state.size_max),
-                },
-            ))
-        frac = state.size_anomaly_count / state.size_count
-        size_score = max(0, int(100 * (1 - frac * 5)))
-    else:
-        size_score = 100
-    size_result = HealthResult(
-        "message_size_anomalies",
-        passed=not size_issues,
-        score=size_score,
-        issues=size_issues,
-    )
-
-    results = [
-        rate_result, gap_result, ordering_result,
-        completeness_result, size_result,
+    uneven = _uneven(state) if state.count >= config.min_messages_for_rate_check else None
+    has_rate = uneven is None and state.interval_ns and state.count >= config.min_messages_for_rate_check
+    state.steady = bool(has_rate)
+    scored = [
+        _rate_result(state, topic, uneven, config, bag_start_ns, bag_end_ns) if has_rate or uneven
+        else _result("message_rate_stability", 100, []),
+        _gap_result(state, topic) if has_rate else _result("time_gaps", 100, []),
+        _order_result(state, topic),
+        _completeness_result(state, topic, bag_start_ns, bag_end_ns, config, bool(has_rate), part)
+        if uneven is None else _result("topic_completeness", 100, []),
+        _size_result(state, topic, config) if uneven is None else _result("message_size_anomalies", 100, []),
     ]
-    issues = (
-        rate_result.issues + gap_result.issues + ordering_result.issues
-        + completeness_result.issues + size_result.issues
-    )
+    results = [r for r, _ in scored]
+    issues = [i for r in results for i in r.issues]
 
-    # Weighted aggregate score.
-    total_weight = 0
-    weighted_sum = 0
-    for r in results:
-        weight = config.weights.get(r.check_name, 10)
-        weighted_sum += r.score * weight
-        total_weight += weight
-    score = int(weighted_sum / total_weight) if total_weight > 0 else 100
+    # Missing messages can cost more than the check's weight (see _GAP_COST).
+    weights = {r.check_name: config.weights.get(r.check_name, 10) for r in results}
+    total = sum(weights.values())
+    points = sum((s if r.check_name == "time_gaps" else r.score) * weights[r.check_name] for r, s in scored)
+    score = max(0, int(points / total + 1e-9)) if total > 0 else 100
+    return TopicHealth(topic=topic, score=score, results=results, issues=issues)
 
-    return TopicHealth(
+
+def _rate_result(
+    state: TopicHealthState, topic: str, uneven: str | None, config: HealthConfig,
+    bag_start_ns: int, bag_end_ns: int,
+) -> tuple[HealthResult, float]:
+    check = "message_rate_stability"
+    if uneven is not None:
+        longest, at = state.longest
+        message = (f"{uneven}, so the rate, gap, start, end and size checks don't apply. Longest silence: "
+                   f"{longest / 1e9:.1f}s, from {(at - bag_start_ns) / 1e9:.1f}s.")
+        late, early = (state.first_ts - bag_start_ns) / 1e9, (state.last_ts - bag_start_ns) / 1e9
+        if (bag_end_ns - bag_start_ns) - (state.last_ts - state.first_ts) > (
+                config.completeness_threshold * (bag_end_ns - bag_start_ns)):
+            message += f" All messages are between {late:.1f}s and {early:.1f}s."
+        issue = HealthIssue(check, Severity.INFO, message, topic=topic,
+                            start_time_sec=at / 1e9, end_time_sec=(at + longest) / 1e9)
+        return _result(check, 100, [issue], irregular=True)
+
+    expected = 1e9 / state.interval_ns
+    issues = [HealthIssue(
+        check_name=check,
+        severity=Severity.WARNING,
+        message=(f"Message rate dropped to {n / (length / 1e9):.1f}Hz "
+                 f"(expected ~{expected:.1f}Hz) for {length / 1e6:.0f}ms"),
         topic=topic,
-        score=score,
-        results=results,
-        issues=issues,
+        start_time_sec=start / 1e9,
+        end_time_sec=end / 1e9,
+        details={"actual_hz": n / (length / 1e9), "expected_hz": expected},
+    ) for length, start, end, n in state.slow.listed()]
+    span = state.last_ts - state.first_ts
+    if state.slow.count > len(issues):
+        issues.append(HealthIssue(
+            check, Severity.WARNING,
+            f"The rate dropped {state.slow.count} times, for {_percent(state.slow_ns, span)} of the time; "
+            f"the {len(issues)} longest are listed",
+            topic=topic, start_time_sec=state.slow.first / 1e9, end_time_sec=state.slow.last / 1e9,
+            details={"count": state.slow.count, "expected_hz": expected},
+        ))
+    score = max(0.0, 100 * (1 - _RATE_COST * state.slow_ns / span)) if span else 100.0
+    return _result(check, score, issues, significant_drops=state.slow.count)
+
+
+def _gap_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, float]:
+    check = "time_gaps"
+    issues = []
+    for length, start, end, missing in state.gaps.listed():
+        if missing:
+            told = f"~{missing} missing message{'' if missing == 1 else 's'}"
+        else:
+            told = "none missing: the messages came late, all at once"
+        severe = missing and length >= _OUTAGE * state.interval_ns
+        issues.append(HealthIssue(
+            check_name=check,
+            severity=Severity.ERROR if severe else Severity.WARNING,
+            message=f"Gap of {length / 1e6:.1f}ms detected ({told})",
+            topic=topic,
+            start_time_sec=start / 1e9,
+            end_time_sec=end / 1e9,
+            details={"gap_duration_ms": length / 1e6, "estimated_missing": missing},
+        ))
+    lost = state.missing / (state.missing + state.count) if state.missing else 0.0
+    unlisted = state.gaps.count - len(issues)
+    if state.drops.count or unlisted:
+        # The gaps above don't tell it all: give the totals.
+        places = []
+        if state.drops.count:
+            places.append(_count(state.drops.count, "short drop"))
+        if state.gaps.count:
+            places.append(_count(state.gaps.count, "gap")
+                          + (f", of which the {len(issues)} longest are listed" if unlisted else ""))
+        parts = [p for p in (state.drops, state.gaps) if p.count]
+        issues.append(HealthIssue(
+            check_name=check,
+            severity=Severity.WARNING if lost >= 0.01 else Severity.INFO,
+            message=(f"About {state.missing} of {state.missing + state.count} messages missing "
+                     f"({_percent(state.missing, state.missing + state.count)}), in {' and '.join(places)}. "
+                     f"Typical interval: {_ms(state.interval_ns)}"),
+            topic=topic,
+            start_time_sec=min(p.first for p in parts) / 1e9,
+            end_time_sec=max(p.last for p in parts) / 1e9,
+            details={"missing": state.missing, "missing_percent": 100 * lost,
+                     "drops": state.drops.count, "gaps": state.gaps.count},
+        ))
+    return _result(check, 100 * (1 - _GAP_COST * lost), issues,
+                   missing=state.missing, gaps=state.gaps.count, drops=state.drops.count)
+
+
+def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, float]:
+    check = "timestamp_ordering"
+    issues = [HealthIssue(
+        check_name=check,
+        severity=Severity.ERROR,
+        message=f"Out-of-order timestamp: jumped backwards by {jump / 1e6:.1f}ms",
+        topic=topic,
+        start_time_sec=start / 1e9,
+        end_time_sec=end / 1e9,
+        details={"jump_ms": -jump / 1e6},
+    ) for jump, start, end in state.log_back.listed()]
+    bad = state.log_back.count
+    if bad > len(issues):
+        issues.append(HealthIssue(
+            check, Severity.ERROR,
+            f"Log time jumped backwards {bad} times; the {len(issues)} largest jumps are listed",
+            topic=topic, start_time_sec=state.log_back.first / 1e9, end_time_sec=state.log_back.last / 1e9,
+            details={"count": bad},
+        ))
+    n = state.stamp_back.count
+    if n:
+        largest = max(jump for jump, _, _ in state.stamp_back.listed())
+        message = f"header.stamp went backwards {'once' if n == 1 else f'{n} times'}, by up to {largest / 1e6:.1f}ms"
+        many = state.stamp_count >= 20 and n > _MANY_PUBLISHERS * state.stamp_count
+        if many:
+            message += ". This often, it usually means several nodes publish on the topic"
+        else:
+            bad = max(bad, n)  # a message stored too late steps back in both: one fault
+        issues.append(HealthIssue(
+            check, Severity.INFO if many else Severity.WARNING, message, topic=topic,
+            start_time_sec=state.stamp_back.first / 1e9, end_time_sec=state.stamp_back.last / 1e9,
+            details={"count": n, "jump_ms": -largest / 1e6},
+        ))
+    return _result(check, 100 * (1 - _ORDER_COST * bad / max(state.count - 1, 1)), issues)
+
+
+def _completeness_result(
+    state: TopicHealthState, topic: str, bag_start_ns: int, bag_end_ns: int,
+    config: HealthConfig, has_rate: bool, part: str,
+) -> tuple[HealthResult, float]:
+    """Whether the topic covers the recording, give or take its own interval.
+
+    Under min_messages_for_rate_check messages nobody can tell a sensor that
+    stopped from a node that had little to say, and neither for a few
+    messages right at the start: those are only mentioned.
+    """
+    check = "topic_completeness"
+    bag_ns = bag_end_ns - bag_start_ns
+    if bag_ns <= 0 or not state.interval_ns or (not has_rate and state.count < 5):
+        return _result(check, 100, [])
+    tolerance = max(bag_ns * config.completeness_threshold, 1.5 * state.interval_ns)
+    delay, early = state.first_ts - bag_start_ns, bag_end_ns - state.last_ts
+    unsure = not has_rate or (state.last_ts - bag_start_ns <= tolerance and state.count < 20)
+    severity = Severity.INFO if unsure else Severity.WARNING
+    issues, uncovered = [], 0
+    if delay > tolerance and not unsure and not state.runs_before:
+        uncovered += delay
+        issues.append(HealthIssue(
+            check_name=check,
+            severity=severity,
+            message=f"Topic starts {delay / 1e9:.1f}s after {part} start",
+            topic=topic,
+            start_time_sec=bag_start_ns / 1e9,
+            end_time_sec=state.first_ts / 1e9,
+            details={"delay_sec": delay / 1e9},
+        ))
+    if early > tolerance and not state.runs_after:
+        uncovered += early
+        issues.append(HealthIssue(
+            check_name=check,
+            severity=severity,
+            message=(f"Topic ends {early / 1e9:.1f}s before {part} end"
+                     + (f". With {state.count} messages, that may be all it had to send" if unsure else "")),
+            topic=topic,
+            start_time_sec=state.last_ts / 1e9,
+            end_time_sec=bag_end_ns / 1e9,
+            details={"early_sec": early / 1e9},
+        ))
+    return _result(check, 100 if unsure else 100 * (1 - uncovered / bag_ns), issues)
+
+
+def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tuple[HealthResult, float]:
+    check = "message_size_anomalies"
+    if state.size_count < config.min_messages_for_size_check or not state.size_off:
+        return _result(check, 100, [])
+    share = state.size_off / state.size_count
+    # A type with lists or strings in it (diagnostics, markers) changes size
+    # all the time; a fault or a new setting changes it once or now and then.
+    varies = state.size_changes >= 3 and state.size_changes > 0.01 * state.size_count
+    if varies:
+        severity = Severity.INFO
+        message = (f"Message size often changes ({state.size_min} to {state.size_max} bytes, usually "
+                   f"{state.typical_size:.0f}): normal for a type with lists or text in it, "
+                   f"a sign of corrupt messages in any other")
+    else:
+        severity = Severity.WARNING if share < 0.1 else Severity.ERROR
+        message = (f"{_count(state.size_off, 'message')} with abnormal size ({state.size_min} to "
+                   f"{state.size_max} bytes, median: {state.typical_size:.0f} bytes)")
+    issue = HealthIssue(
+        check_name=check,
+        severity=severity,
+        message=message,
+        topic=topic,
+        start_time_sec=state.size_off_span[0] / 1e9,
+        end_time_sec=state.size_off_span[1] / 1e9,
+        details={
+            "anomaly_count": state.size_off,
+            "median_size": state.typical_size,
+            "mean_size": state.size_sum / state.size_count,
+            "min_size": float(state.size_min),
+            "max_size": float(state.size_max),
+        },
     )
+    return _result(check, 100 if varies else 100 * (1 - _SIZE_COST * share), [issue])
+
+
+def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) -> list[HealthIssue]:
+    """Silences every steady topic shares: one topic going quiet is its
+    sensor, all of them at once is the recorder or the clock."""
+    steady = sorted((s for s in states.values() if s.steady), key=lambda s: s.interval_ns)
+    if len(steady) < 2:
+        return []
+    fastest = steady[0]
+    at_least = max(config.clock_jump_min_sec * 1e9, fastest.interval_ns * config.clock_jump_multiplier)
+    issues = []
+    for length, start, end, *_ in fastest.gaps.listed():
+        if length <= at_least:
+            continue
+        # The others must have a gap over the same time; a topic too slow to tell doesn't count.
+        others = [s for s in steady[1:]
+                  if s.first_ts < start and s.last_ts > end and s.interval_ns < 0.5 * length]
+        if others and all(
+            any(min(end, e) - max(start, b) >= 0.9 * length - s.interval_ns for _, b, e, *_ in s.gaps.listed())
+            for s in others
+        ):
+            issues.append(HealthIssue(
+                check_name="timestamp_ordering",
+                severity=Severity.WARNING,
+                message=(f"Clock jump of {length / 1e9:.2f}s, or a pause in the recording: "
+                         f"every topic is silent for that long"),
+                start_time_sec=start / 1e9,
+                end_time_sec=end / 1e9,
+                details={"jump_sec": length / 1e9},
+            ))
+    return issues
 
 
 # ---------------------------------------------------------------------------
-# HealthChecker — keeps the v0.3.x bulk API for backward compat
+# HealthChecker
 # ---------------------------------------------------------------------------
 
 class HealthChecker:
-    """Run all quality checks on a bag file."""
+    """Run all quality checks, on running states or on collected timestamps.
+
+    To score a bag, with your own thresholds or the defaults, use
+    ``bf.health_report(config=HealthConfig(...))``.
+    """
 
     def __init__(self, config: HealthConfig | None = None):
         self.config = config or HealthConfig()
@@ -611,82 +930,36 @@ class HealthChecker:
         bag_end_ns: int = 0,
         expected_frequencies: dict[str, float] | None = None,
     ) -> BagHealthReport:
-        """v0.3.x bulk API: feed pre-collected timestamps + sizes.
+        """Score timestamps (and sizes) you collected yourself.
 
-        Runs the legacy per-topic numpy checks. Preserved for tests
-        and external callers; new code should use the streaming
-        ``update_state`` / ``finalize_state`` helpers via
-        ``BagFrame.health_report()``.
+        For a bag, ``bf.health_report()`` does it in one pass without
+        holding them. The checks are the same code on both paths; only
+        ``header.stamp`` isn't checked here.
+
+        Args:
+            topic_timestamps: Each topic's log times in ns, in the order
+                they were written. One that steps back is out of order.
+            topic_message_sizes: Each topic's payload sizes, in the same order.
+            bag_start_ns, bag_end_ns: The recording's first and last log time.
+            expected_frequencies: The rate a topic should have, in Hz. Left
+                out, a topic is judged against its own typical rate.
         """
-        all_results: list[HealthResult] = []
-        all_issues: list[HealthIssue] = []
-        topic_healths: dict[str, TopicHealth] = {}
-
-        for topic, timestamps in topic_timestamps.items():
-            if len(timestamps) < 2:
-                topic_healths[topic] = TopicHealth(
-                    topic=topic, score=100, results=[], issues=[],
-                )
-                continue
-
-            ts_arr = np.array(timestamps, dtype=np.int64)
-            ts_sorted = np.sort(ts_arr)
-
-            freq = None
-            if expected_frequencies and topic in expected_frequencies:
-                freq = expected_frequencies[topic]
-            else:
-                duration_ns = ts_sorted[-1] - ts_sorted[0]
-                if duration_ns > 0:
-                    freq = len(ts_sorted) / (duration_ns / 1e9)
-
-            topic_results: list[HealthResult] = []
-            topic_results.append(
-                self.check_message_rate_stability(topic, ts_sorted, freq)
+        if not isinstance(topic_timestamps, dict):
+            raise TypeError(
+                "run_all_checks takes {topic: [timestamps]}. To score a bag with this config, "
+                "call bf.health_report(config=checker.config)."
             )
-            topic_results.append(
-                self.check_time_gaps(topic, ts_sorted, freq)
-            )
-            topic_results.append(
-                self.check_timestamp_ordering(topic, ts_arr)
-            )
-            topic_results.append(
-                self.check_topic_completeness(
-                    topic, ts_sorted, bag_start_ns, bag_end_ns,
-                )
-            )
-            if topic_message_sizes and topic in topic_message_sizes:
-                sizes = np.array(topic_message_sizes[topic])
-                topic_results.append(
-                    self.check_message_size_anomalies(topic, sizes)
-                )
+        sizes = topic_message_sizes or {}
+        states = {topic: self._state(times, sizes.get(topic)) for topic, times in topic_timestamps.items()}
+        return self.run_streaming(states, bag_start_ns, bag_end_ns, expected_frequencies)
 
-            topic_score = self._aggregate_topic_score(topic_results)
-            topic_issues = []
-            for r in topic_results:
-                topic_issues.extend(r.issues)
-
-            topic_healths[topic] = TopicHealth(
-                topic=topic, score=topic_score,
-                results=topic_results, issues=topic_issues,
-            )
-            all_results.extend(topic_results)
-            all_issues.extend(topic_issues)
-
-        if topic_healths:
-            bag_score = int(np.mean([th.score for th in topic_healths.values()]))
-        else:
-            bag_score = 100
-
-        recommendations = self._generate_recommendations(all_issues)
-
-        return BagHealthReport(
-            score=bag_score,
-            topic_scores=topic_healths,
-            results=all_results,
-            issues=all_issues,
-            recommendations=recommendations,
-        )
+    def _state(self, times: Sequence[int], sizes: Sequence[int] | None = None) -> TopicHealthState:
+        """A state holding a whole topic, still to be judged."""
+        state = TopicHealthState()
+        state.times.extend(int(t) for t in times)
+        if sizes is not None and len(sizes) == len(times):
+            state.sizes.extend(int(n) for n in sizes)
+        return state
 
     def run_streaming(
         self,
@@ -694,350 +967,131 @@ class HealthChecker:
         bag_start_ns: int,
         bag_end_ns: int,
         expected_frequencies: dict[str, float] | None = None,
+        part: str = "bag",
     ) -> BagHealthReport:
-        """v0.4.0 streaming API: finalize already-updated states.
+        """Turn states filled with ``update_state`` into the report.
 
-        Caller is responsible for having already processed every
-        message via ``update_state(state, ...)``. This method walks
-        each state, computes per-topic results, and assembles the
-        final report.
+        The bag's score is the average of its topics', leaving out those
+        that recorded nothing. A bag without a single message scores 0.
+        ``part`` is what the messages call it: a bag, or a time slice.
         """
         all_results: list[HealthResult] = []
         all_issues: list[HealthIssue] = []
         topic_healths: dict[str, TopicHealth] = {}
 
         for topic, state in states.items():
-            expected_hz = (
-                expected_frequencies.get(topic) if expected_frequencies else None
-            )
             th = finalize_state(
                 state, topic,
                 bag_start_ns=bag_start_ns,
                 bag_end_ns=bag_end_ns,
                 config=self.config,
-                expected_hz=expected_hz,
+                expected_hz=expected_frequencies.get(topic) if expected_frequencies else None,
+                part=part,
             )
             topic_healths[topic] = th
             all_results.extend(th.results)
             all_issues.extend(th.issues)
+        all_issues.extend(_shared_silences(states, self.config))
 
-        if topic_healths:
-            bag_score = int(np.mean([th.score for th in topic_healths.values()]))
+        scores = [th.score for th in topic_healths.values() if not th.empty]
+        if scores:
+            bag_score = sum(scores) // len(scores)
         else:
-            bag_score = 100
-
-        recommendations = self._generate_recommendations(all_issues)
+            bag_score = 0
+            all_issues.insert(0, HealthIssue(
+                "topic_completeness", Severity.ERROR, f"The {part} has no messages"))
 
         return BagHealthReport(
             score=bag_score,
             topic_scores=topic_healths,
             results=all_results,
             issues=all_issues,
-            recommendations=recommendations,
+            recommendations=_recommendations(states, topic_healths),
+            bag_start_ns=bag_start_ns,
         )
 
     # -----------------------------------------------------------------
-    # Legacy per-check methods — kept so existing tests work unchanged.
+    # One check at a time
     # -----------------------------------------------------------------
+
+    def _one(self, check: str, topic: str, times, expected_hz=None, sizes=None, start=0, end=0) -> HealthResult:
+        th = finalize_state(self._state(times, sizes), topic, start, end, self.config, expected_hz)
+        return next((r for r in th.results if r.check_name == check), HealthResult(check, True, 100))
 
     def check_message_rate_stability(
         self, topic: str, timestamps_ns: np.ndarray, expected_hz: float | None,
     ) -> HealthResult:
-        """Check for message rate drops indicating buffer overflow."""
-        if (
-            len(timestamps_ns) < self.config.min_messages_for_rate_check
-            or expected_hz is None
-        ):
-            return HealthResult("message_rate_stability", True, 100)
-
-        window_ns = int(self.config.rate_drop_window_ms * 1e6)
-        issues = []
-
-        intervals = np.diff(timestamps_ns)
-        median_interval = np.median(intervals)
-        threshold = median_interval * (1.0 / (1.0 - self.config.rate_drop_threshold))
-        slow_mask = intervals > threshold
-
-        if not np.any(slow_mask):
-            return HealthResult("message_rate_stability", True, 100)
-
-        slow_regions = _find_contiguous_regions(slow_mask)
-        significant_drops = 0
-
-        for start_idx, end_idx in slow_regions:
-            region_duration_ns = timestamps_ns[end_idx + 1] - timestamps_ns[start_idx]
-            if region_duration_ns > window_ns:
-                significant_drops += 1
-                start_sec = timestamps_ns[start_idx] / 1e9
-                end_sec = timestamps_ns[end_idx + 1] / 1e9
-                actual_rate = (end_idx - start_idx + 1) / (region_duration_ns / 1e9)
-                issues.append(HealthIssue(
-                    check_name="message_rate_stability",
-                    severity=Severity.WARNING,
-                    message=(
-                        f"Message rate dropped to {actual_rate:.1f}Hz "
-                        f"(expected ~{expected_hz:.1f}Hz) for {region_duration_ns/1e6:.0f}ms"
-                    ),
-                    topic=topic,
-                    start_time_sec=start_sec,
-                    end_time_sec=end_sec,
-                    details={"actual_hz": actual_rate, "expected_hz": expected_hz},
-                ))
-
-        total_duration = timestamps_ns[-1] - timestamps_ns[0]
-        affected_duration = sum(
-            timestamps_ns[min(e + 1, len(timestamps_ns) - 1)] - timestamps_ns[s]
-            for s, e in slow_regions
-            if timestamps_ns[min(e + 1, len(timestamps_ns) - 1)] - timestamps_ns[s] > window_ns
-        )
-        fraction_affected = affected_duration / total_duration if total_duration > 0 else 0
-        score = max(0, int(100 * (1 - fraction_affected * 2)))
-
-        return HealthResult(
-            "message_rate_stability",
-            passed=len(issues) == 0,
-            score=score,
-            issues=issues,
-            details={"significant_drops": significant_drops},
-        )
+        """Stretches where the topic published more slowly than it should."""
+        return self._one("message_rate_stability", topic, timestamps_ns, expected_hz)
 
     def check_time_gaps(
         self, topic: str, timestamps_ns: np.ndarray, expected_hz: float | None,
     ) -> HealthResult:
-        """Detect timestamp gaps > 2x expected period."""
-        if len(timestamps_ns) < 2:
-            return HealthResult("time_gaps", True, 100)
+        """Missing messages and gaps."""
+        return self._one("time_gaps", topic, timestamps_ns, expected_hz)
 
-        intervals = np.diff(timestamps_ns)
-        if expected_hz and expected_hz > 0:
-            expected_interval = 1e9 / expected_hz
-        else:
-            expected_interval = float(np.median(intervals))
-
-        gap_threshold = expected_interval * self.config.gap_multiplier
-        gap_mask = intervals > gap_threshold
-        issues = []
-
-        gap_indices = np.where(gap_mask)[0]
-        for idx in gap_indices:
-            gap_duration_ns = intervals[idx]
-            estimated_missing = int(gap_duration_ns / expected_interval) - 1
-            issues.append(HealthIssue(
-                check_name="time_gaps",
-                severity=Severity.WARNING if gap_duration_ns < 5 * expected_interval else Severity.ERROR,
-                message=(
-                    f"Gap of {gap_duration_ns/1e6:.1f}ms detected "
-                    f"(~{estimated_missing} missing messages)"
-                ),
-                topic=topic,
-                start_time_sec=timestamps_ns[idx] / 1e9,
-                end_time_sec=timestamps_ns[idx + 1] / 1e9,
-                details={
-                    "gap_duration_ms": gap_duration_ns / 1e6,
-                    "estimated_missing": estimated_missing,
-                },
-            ))
-
-        if not issues:
-            score = 100
-        else:
-            total_gap_ns = sum(intervals[idx] - expected_interval for idx in gap_indices)
-            total_duration = timestamps_ns[-1] - timestamps_ns[0]
-            fraction = total_gap_ns / total_duration if total_duration > 0 else 0
-            score = max(0, int(100 * (1 - fraction * 3)))
-
-        return HealthResult("time_gaps", passed=len(issues) == 0, score=score, issues=issues)
-
-    def check_timestamp_ordering(
-        self, topic: str, timestamps_ns: np.ndarray,
-    ) -> HealthResult:
-        """Detect out-of-order timestamps and clock jumps."""
-        if len(timestamps_ns) < 2:
-            return HealthResult("timestamp_ordering", True, 100)
-
-        diffs = np.diff(timestamps_ns)
-        issues = []
-
-        ooo_indices = np.where(diffs < 0)[0]
-        for idx in ooo_indices:
-            issues.append(HealthIssue(
-                check_name="timestamp_ordering",
-                severity=Severity.ERROR,
-                message=(
-                    f"Out-of-order timestamp: jumped backwards by "
-                    f"{abs(diffs[idx])/1e6:.1f}ms"
-                ),
-                topic=topic,
-                start_time_sec=timestamps_ns[idx] / 1e9,
-                details={"jump_ms": float(diffs[idx] / 1e6)},
-            ))
-
-        median_diff = np.median(diffs[diffs > 0]) if np.any(diffs > 0) else 0
-        if median_diff > 0:
-            jump_threshold = max(
-                self.config.clock_jump_min_sec * 1e9,
-                median_diff * self.config.clock_jump_multiplier,
-            )
-            jump_indices = np.where(diffs > jump_threshold)[0]
-            for idx in jump_indices:
-                issues.append(HealthIssue(
-                    check_name="timestamp_ordering",
-                    severity=Severity.WARNING,
-                    message=f"Clock jump of {diffs[idx]/1e9:.2f}s detected",
-                    topic=topic,
-                    start_time_sec=timestamps_ns[idx] / 1e9,
-                    details={"jump_sec": float(diffs[idx] / 1e9)},
-                ))
-
-        if ooo_indices.size > 0:
-            ooo_fraction = len(ooo_indices) / len(diffs)
-            score = max(0, int(100 * (1 - ooo_fraction * 10)))
-        else:
-            score = 100
-
-        return HealthResult("timestamp_ordering", passed=len(issues) == 0, score=score, issues=issues)
+    def check_timestamp_ordering(self, topic: str, timestamps_ns: np.ndarray) -> HealthResult:
+        """Log times that step back."""
+        return self._one("timestamp_ordering", topic, timestamps_ns)
 
     def check_topic_completeness(
-        self, topic: str, timestamps_ns: np.ndarray,
-        bag_start_ns: int, bag_end_ns: int,
+        self, topic: str, timestamps_ns: np.ndarray, bag_start_ns: int, bag_end_ns: int,
     ) -> HealthResult:
-        """Flag topics that don't span the full recording duration."""
-        if len(timestamps_ns) == 0 or bag_end_ns <= bag_start_ns:
-            return HealthResult("topic_completeness", True, 100)
+        """Topics that start late or end early."""
+        return self._one("topic_completeness", topic, timestamps_ns, start=bag_start_ns, end=bag_end_ns)
 
-        bag_duration = bag_end_ns - bag_start_ns
-        topic_start = timestamps_ns[0]
-        topic_end = timestamps_ns[-1]
-        issues = []
-        threshold = bag_duration * self.config.completeness_threshold
-
-        start_delay = topic_start - bag_start_ns
-        if start_delay > threshold:
-            issues.append(HealthIssue(
-                check_name="topic_completeness",
-                severity=Severity.WARNING,
-                message=f"Topic starts {start_delay/1e9:.1f}s after bag start",
-                topic=topic,
-                start_time_sec=bag_start_ns / 1e9,
-                end_time_sec=topic_start / 1e9,
-                details={"delay_sec": start_delay / 1e9},
-            ))
-
-        end_early = bag_end_ns - topic_end
-        if end_early > threshold:
-            issues.append(HealthIssue(
-                check_name="topic_completeness",
-                severity=Severity.WARNING,
-                message=f"Topic ends {end_early/1e9:.1f}s before bag end",
-                topic=topic,
-                start_time_sec=topic_end / 1e9,
-                end_time_sec=bag_end_ns / 1e9,
-                details={"early_sec": end_early / 1e9},
-            ))
-
-        coverage = (topic_end - topic_start) / bag_duration if bag_duration > 0 else 1.0
-        score = max(0, int(coverage * 100))
-
-        return HealthResult("topic_completeness", passed=len(issues) == 0, score=score, issues=issues)
-
-    def check_message_size_anomalies(
-        self, topic: str, sizes: np.ndarray,
-    ) -> HealthResult:
-        """Detect sudden changes in message size."""
-        if len(sizes) < self.config.min_messages_for_size_check:
-            return HealthResult("message_size_anomalies", True, 100)
-
-        median_size = np.median(sizes)
-        if median_size == 0:
-            return HealthResult("message_size_anomalies", True, 100)
-
-        deviation = np.abs(sizes - median_size) / median_size
-        anomaly_mask = deviation > self.config.size_deviation_threshold
-        issues = []
-
-        if np.any(anomaly_mask):
-            n_anomalies = int(np.sum(anomaly_mask))
-            issues.append(HealthIssue(
-                check_name="message_size_anomalies",
-                severity=Severity.WARNING if n_anomalies < len(sizes) * 0.1 else Severity.ERROR,
-                message=(
-                    f"{n_anomalies} messages with abnormal size "
-                    f"(median: {median_size:.0f} bytes)"
-                ),
-                topic=topic,
-                details={
-                    "anomaly_count": n_anomalies,
-                    "median_size": float(median_size),
-                    "min_size": float(np.min(sizes)),
-                    "max_size": float(np.max(sizes)),
-                },
-            ))
-
-        fraction = np.sum(anomaly_mask) / len(sizes) if len(sizes) > 0 else 0
-        score = max(0, int(100 * (1 - fraction * 5)))
-
-        return HealthResult("message_size_anomalies", passed=len(issues) == 0, score=score, issues=issues)
-
-    def _aggregate_topic_score(self, results: list[HealthResult]) -> int:
-        """Weighted aggregate score for a topic."""
-        total_weight = 0
-        weighted_sum = 0
-        for r in results:
-            weight = self.WEIGHTS.get(r.check_name, 10)
-            weighted_sum += r.score * weight
-            total_weight += weight
-        return int(weighted_sum / total_weight) if total_weight > 0 else 100
-
-    def _generate_recommendations(self, issues: list[HealthIssue]) -> list[str]:
-        """Generate actionable recommendations from issues."""
-        recs = []
-        seen = set()
-
-        for issue in issues:
-            if issue.check_name == "message_rate_stability" and "rate_stability" not in seen:
-                recs.append(
-                    f"Topic {issue.topic} has message rate drops. "
-                    "Consider increasing buffer size or reducing recording frequency."
-                )
-                seen.add("rate_stability")
-            elif issue.check_name == "time_gaps" and f"gaps_{issue.topic}" not in seen:
-                n_gaps = sum(1 for i in issues if i.check_name == "time_gaps" and i.topic == issue.topic)
-                recs.append(
-                    f"Topic {issue.topic} has {n_gaps} time gap(s). "
-                    "Check sensor connection stability or recording node health."
-                )
-                seen.add(f"gaps_{issue.topic}")
-            elif issue.check_name == "timestamp_ordering" and "ordering" not in seen:
-                if issue.severity == Severity.ERROR:
-                    recs.append(
-                        f"Topic {issue.topic} has out-of-order timestamps. "
-                        "This may indicate a clock sync issue or message queue problem."
-                    )
-                    seen.add("ordering")
-            elif issue.check_name == "topic_completeness" and f"completeness_{issue.topic}" not in seen:
-                recs.append(
-                    f"Topic {issue.topic} doesn't span the full recording. "
-                    "Ensure all nodes are started before recording begins."
-                )
-                seen.add(f"completeness_{issue.topic}")
-
-        return recs
+    def check_message_size_anomalies(self, topic: str, sizes: np.ndarray) -> HealthResult:
+        """Sudden changes in message size."""
+        times = range(0, len(sizes) * 1_000_000_000, 1_000_000_000)
+        return self._one("message_size_anomalies", topic, times, sizes=sizes)
 
 
-def _find_contiguous_regions(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Find contiguous True regions in a boolean array. Returns (start, end) index pairs."""
-    if len(mask) == 0:
-        return []
-    regions = []
-    in_region = False
-    start = 0
-    for i, val in enumerate(mask):
-        if val and not in_region:
-            start = i
-            in_region = True
-        elif not val and in_region:
-            regions.append((start, i - 1))
-            in_region = False
-    if in_region:
-        regions.append((start, len(mask) - 1))
-    return regions
+def _recommendations(states: dict[str, TopicHealthState], topics: dict[str, TopicHealth]) -> list[str]:
+    """What to do about each kind of problem found."""
+    def found(check: str, *severities: Severity) -> list[str]:
+        return [t for t, th in topics.items()
+                if any(i.check_name == check and i.severity in severities for i in th.issues)]
+
+    def named(names: list[str]) -> str:
+        shown = ", ".join(names[:3])
+        rest = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        return f"Topic{'s' if len(names) > 1 else ''} {shown}{rest}"
+
+    bad = (Severity.WARNING, Severity.ERROR, Severity.CRITICAL)
+    recs = []
+    for topic in found("time_gaps", *bad):
+        state = states[topic]
+        if state.gaps.count:
+            recs.append(
+                f"Topic {topic} has {_count(state.gaps.count, 'time gap')}. "
+                "Check the sensor's connection and its driver's log at those times."
+            )
+        else:
+            recs.append(
+                f"Topic {topic} lost {_count(state.missing, 'message')} one at a time. "
+                "The recorder or the network can't keep up: record with a larger --max-cache-size, "
+                "to a faster disk, or with fewer topics."
+            )
+    if slow := found("message_rate_stability", *bad):
+        recs.append(f"{named(slow)}: the rate dropped for a while. "
+                    "Check what else was using the CPU or the network then.")
+    back = found("timestamp_ordering", Severity.ERROR)
+    if back:
+        recs.append(f"{named(back)}: out-of-order timestamps. The recorder's clock was set back, or messages "
+                    "from several machines or queues were mixed.")
+    # Where the log times step back too, the messages were only stored in the wrong order.
+    if stamps := [t for t in found("timestamp_ordering", Severity.WARNING) if t not in back]:
+        recs.append(f"{named(stamps)}: header.stamp goes backwards. Check that the publisher's clock is "
+                    "synced (NTP or PTP) and that one node publishes at a time.")
+    late = [t for t, th in topics.items() if any("delay_sec" in i.details for i in th.issues)]
+    if late:
+        recs.append(f"{named(late)} started late. Start all nodes before recording begins.")
+    early = [t for t, th in topics.items()
+             if any("early_sec" in i.details and i.severity in bad for i in th.issues)]
+    if early:
+        recs.append(f"{named(early)} stopped before the recording ended. "
+                    "Check whether the sensor or its node died then.")
+    if sizes := found("message_size_anomalies", *bad):
+        recs.append(f"{named(sizes)}: the message size changed suddenly. "
+                    "Look for corrupt messages or a changed setting (resolution, encoding) at that time.")
+    return recs

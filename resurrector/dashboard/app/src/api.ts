@@ -134,7 +134,8 @@ export interface HealthReport {
     details?: unknown
   }>
   recommendations: string[]
-  topic_scores: Record<string, { score: number; issue_count: number }>
+  // empty: the topic recorded no messages, so its score means nothing.
+  topic_scores: Record<string, { score: number; issue_count: number; empty?: boolean }>
   // Added v0.8: per-check breakdown + aggregate counts (optional so older
   // backends / cached responses without them still type-check).
   checks?: Array<{ check: string; score: number; passed: boolean; issue_count: number }>
@@ -393,7 +394,7 @@ export const api = {
       },
     })
   },
-  getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs = 50, limit = 5000) =>
+  getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000) =>
     request<TopicDataResponse>('GET', `/api/bags/${bagId}/sync`, {
       query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit },
     }),

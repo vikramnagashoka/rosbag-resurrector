@@ -139,6 +139,32 @@ class TestBagsAPI:
             data = response.json()
             assert data["total"] > 0
 
+    async def test_sync_bad_requests_say_what_is_wrong(self, app_client, indexed_bag):
+        """Would catch: each of these answered with a bare 500."""
+        _, _, bag_id = indexed_bag
+        good = {"topics": "/imu/data,/joint_states"}
+        async with app_client as client:
+            for params, status, words in [
+                ({**good, "method": "banana"}, 400, "Unknown sync method: banana"),
+                ({**good, "tolerance_ms": -1}, 400, "tolerance_ms must be a number, 0 or more, got -1"),
+                ({"topics": "/imu/data,/nope"}, 404, "/nope"),
+                ({"topics": " , "}, 400, "Name at least one topic"),
+            ]:
+                r = await client.get(f"/api/bags/{bag_id}/sync", params=params)
+                assert r.status_code == status and words in r.json()["detail"], (params, r.status_code, r.text)
+
+    async def test_sync_limits_a_hold_only_when_asked(self, app_client, indexed_bag):
+        """Would catch: the route sending 50 ms with every method, which now empties held columns."""
+        _, _, bag_id = indexed_bag
+        params = {"topics": "/imu/data,/camera/rgb", "method": "sample_and_hold"}
+        missing = []
+        async with app_client as client:
+            for extra in ({}, {"tolerance_ms": 1}):
+                r = await client.get(f"/api/bags/{bag_id}/sync", params={**params, **extra})
+                assert r.status_code == 200, r.text
+                missing.append(sum(row["camera_rgb__height"] is None for row in r.json()["data"]))
+        assert missing[0] == 0 < missing[1]
+
     async def test_get_timeline(self, app_client, indexed_bag):
         _, _, bag_id = indexed_bag
         async with app_client as client:

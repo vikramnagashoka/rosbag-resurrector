@@ -91,9 +91,10 @@ def gather_evidence(
         for issue in report.issues:
             s = issue.start_time_sec
             e = issue.end_time_sec
-            # An issue with no time range is bag-global → include it.
+            # An issue with no time range is bag-global → include it, unless
+            # it's a topic that recorded nothing: no news about this window.
             if s is None and e is None:
-                in_range = True
+                in_range = issue.severity.value != "info"
             else:
                 # Issue times are absolute seconds (bag epoch); convert window
                 # to the same basis by adding bag start.
