@@ -121,7 +121,13 @@ class RldsWriter:
         self, folder: Path, split: str = "train", *, task: str | None = None,
         is_action: Callable[[str], bool] = lambda column: False,
     ) -> None:
-        import tensorflow as tf
+        try:
+            import tensorflow as tf
+        except ImportError as e:
+            from resurrector.core.export import dependency_error
+
+            raise dependency_error("rlds") or ImportError(
+                f"RLDS export needs tensorflow, which failed to import: {e}") from e
 
         self._train = tf.train
         self._folder = folder

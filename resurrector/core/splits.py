@@ -141,7 +141,8 @@ def split_export(
 
     validate_split_ratios(split)
     check_strategy(strategy, format)
-    topics = check_export(bag_frame, topics, format, downsample_hz)
+    windows = _time_windows(bag_frame, split) if strategy == "time" else []
+    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows])
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + ["split_manifest.json"]
@@ -151,7 +152,7 @@ def split_export(
     ) as folder:
         if strategy == "time":
             manifest, skipped = _split_export_time(
-                bag_frame, topics, folder, split, format=format, name=output.name, sync=sync,
+                bag_frame, topics, folder, split, windows, format=format, name=output.name, sync=sync,
                 sync_method=sync_method, downsample_hz=downsample_hz, task=task, action_topics=action_topics,
             )
         else:
@@ -187,6 +188,7 @@ def _split_export_time(
     topics: list[str],
     output: Path,
     split: dict[str, float],
+    windows: list[tuple[str, float, float, "BagFrame"]],
     *,
     format: str,
     name: str,
@@ -197,22 +199,15 @@ def _split_export_time(
     from resurrector.core.exceptions import EmptyExportError
     from resurrector.core.export import Exporter, bag_label, skipped_topics
 
-    duration = bag_frame.duration_sec
-    boundaries = _cumulative_time_boundaries(split, duration)
-
     manifest = {
         "strategy": "time",
-        "duration_sec": duration,
+        "duration_sec": bag_frame.duration_sec,
         "splits": {},
     }
 
-    cursor_sec = 0.0
     skipped = []
     written = 0
-    for split_name, end_sec in boundaries:
-        # A slice leaves out the message at its end, so the last split is open.
-        last = split_name == boundaries[-1][0]
-        sliced = bag_frame.time_slice(cursor_sec, None if last else end_sec)
+    for split_name, start_sec, end_sec, sliced in windows:
         folder = output / split_name
         folder.mkdir()
         try:
@@ -226,15 +221,14 @@ def _split_export_time(
             shutil.rmtree(folder, ignore_errors=True)
             logger.warning(
                 "Split '%s' (%.3fs to %.3fs) has no messages; nothing written for it",
-                split_name, cursor_sec, end_sec,
+                split_name, start_sec, end_sec,
             )
         skipped += skipped_topics(empty, split=split_name)
         manifest["splits"][split_name] = {
-            "start_sec": cursor_sec,
+            "start_sec": start_sec,
             "end_sec": end_sec,
             "ratio": split[split_name],
         }
-        cursor_sec = end_sec
 
     if not written:
         raise EmptyExportError(topics, bag_label(bag_frame))
@@ -331,6 +325,20 @@ def _split_export_random(
     if not any(s["rows"] for s in manifest["splits"].values()):
         raise EmptyExportError(topics, bag_label(bag_frame))
     return manifest, skipped_topics(topics_without_messages(bag_frame, topics))
+
+
+def _time_windows(
+    bag_frame: "BagFrame", split: dict[str, float],
+) -> list[tuple[str, float, float, "BagFrame"]]:
+    """``(split, start_sec, end_sec, its slice of the bag)`` in order."""
+    boundaries = _cumulative_time_boundaries(split, bag_frame.duration_sec)
+    windows, start_sec = [], 0.0
+    for i, (name, end_sec) in enumerate(boundaries):
+        # A slice leaves out the message at its end, so the last split is open.
+        last = i == len(boundaries) - 1
+        windows.append((name, start_sec, end_sec, bag_frame.time_slice(start_sec, None if last else end_sec)))
+        start_sec = end_sec
+    return windows
 
 
 def _cumulative_time_boundaries(

@@ -35,7 +35,7 @@ is reported and left out, and a Parquet column whose later values can't
 be stored losslessly as the first chunk's type is reported and written
 as null from that chunk on. No writer turns text into numbers or numbers
 into text. RLDS keeps one feature type per column (see
-:func:`_stream_rlds`). Reported columns raise :class:`ExportError` once
+:mod:`resurrector.core.rlds_export`). Reported columns raise :class:`ExportError` once
 the file is written; HDF5, Zarr and NumPy leave them out of the file.
 """
 
@@ -955,8 +955,9 @@ class Exporter:
         ``timestamps.csv`` beside them pairs each file with its
         ``timestamp_ns``. PNG keeps 16-bit gray and depth as recorded, and
         saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
-        holds 8 bits, so depth is scaled per frame for viewing. Frames an
-        earlier export left in the folder are removed first.
+        holds 8 bits, so depth is scaled per frame for viewing. The files
+        appear once all are written, in place of the frames an earlier
+        export wrote there.
 
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
@@ -998,19 +999,19 @@ class Exporter:
         if first is None:
             raise ValueError(_no_frames(topic_view))
 
+        from resurrector.core.output_folder import output_folder
+
         frames_dir = user_path(output_dir) / frames_name(topic_view)
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        listing = frames_dir / "timestamps.csv"
-        _remove_listed_frames(listing)
         count = 0
-        with open(listing, "w", newline="", encoding="utf-8") as f:
+        with output_folder(
+            frames_dir, ["timestamps.csv", "frame_*"], earlier=_listed_frames(frames_dir / "timestamps.csv"),
+            about={"format": ext, "topics": [topic_view.name]},
+        ) as folder, open(folder / "timestamps.csv", "w", newline="", encoding="utf-8") as f:
             f.write("file,timestamp_ns\n")
             for ts, arr in itertools.chain([first], frames):
                 name = f"frame_{count:06d}.{ext}"
-                # Listed first: a run stopped here still knows which files are its own.
                 f.write(f"{name},{ts}\n")
-                f.flush()
-                PILImage.fromarray(to_png(arr) if ext == "png" else to_display(arr)).save(frames_dir / name)
+                PILImage.fromarray(to_png(arr) if ext == "png" else to_display(arr)).save(folder / name)
                 count += 1
 
         logger.info("Exported %d frames to %s", count, frames_dir)
@@ -1138,15 +1139,14 @@ def _recorded_rate(view) -> float | None:
     return (n - 1) / ((last - first) / 1e9) if n > 1 and last > first else None
 
 
-def _remove_listed_frames(listing: Path) -> None:
-    """Delete the frames an earlier export listed, so a shorter rerun doesn't leave a mix of both."""
+def _listed_frames(listing: Path) -> list[str]:
+    """The frames a ``timestamps.csv`` names: what an export from before
+    0.10.0, which kept no other record, wrote beside it."""
     try:
         names = [line.split(",")[0] for line in listing.read_text(encoding="utf-8").splitlines()[1:]]
     except (OSError, UnicodeDecodeError):
-        return
-    for name in names:
-        if re.fullmatch(r"frame_\d+\.(png|jpg)", name):
-            (listing.parent / name).unlink(missing_ok=True)
+        return []
+    return [n for n in names if re.fullmatch(r"frame_\d+\.(png|jpg)", n)]
 
 
 def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None:
@@ -1179,9 +1179,11 @@ def check_format(format: str) -> None:
 
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
+    parts: Sequence | None = None,
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
-    Returns the topics to export: each once, and every one if ``topics`` is None."""
+    Returns the topics to export: each once, and every one if ``topics`` is None.
+    ``parts`` are the slices of the bag that each get files of their own."""
     check_format(format)
     require_export_dependencies(format)
     if topics is None:
@@ -1192,7 +1194,8 @@ def check_export(
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
     if format == "numpy":
-        check_numpy_cap(bag_frame, topics, downsample_hz)
+        for part in parts or [bag_frame]:
+            check_numpy_cap(part, topics, downsample_hz)
     return list(dict.fromkeys(topics))
 
 
