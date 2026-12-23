@@ -233,9 +233,10 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     counted one interval too many (21.1 Hz for 20.9), and health measured
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
-    drop too) and said nothing of a topic without messages. After such a
-    fix, run with RR_UPDATE_GOLDEN=1: it saves the new values, and fails if
-    a key, the order of keys or a type changed."""
+    drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
+    said nothing of a topic without messages. After such a fix, run with
+    RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
+    order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
     want = (GOLDEN / f"{name}.json").read_text()
     if got == want:

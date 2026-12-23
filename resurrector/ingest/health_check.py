@@ -216,6 +216,9 @@ class HealthConfig:
     gap_error_min_sec: float = 1.0
     # ...or a topic that lost this share of its messages, in gaps and drops together.
     loss_error_threshold: float = 0.2  # 20%
+    # Out-of-order log times: an ERROR from this step back on. Less is a recorder
+    # with several threads or queues, and reading a bag puts it right: it sorts.
+    out_of_order_error_min_ms: float = 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -747,7 +750,7 @@ def finalize_state(
         _rate_result(state, topic, uneven, config, bag_start_ns, bag_end_ns) if has_rate or uneven
         else _result("message_rate_stability", 100, []),
         _gap_result(state, topic, config) if has_rate else _result("time_gaps", 100, []),
-        _order_result(state, topic),
+        _order_result(state, topic, config),
         _completeness_result(state, topic, bag_start_ns, bag_end_ns, config, bool(has_rate), part)
         if uneven is None else _result("topic_completeness", 100, []),
         _size_result(state, topic, config) if uneven is None else _result("message_size_anomalies", 100, []),
@@ -863,11 +866,12 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
                    gaps=state.gaps.count, drops=state.drops.count)
 
 
-def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, float]:
+def _order_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tuple[HealthResult, float]:
     check = "timestamp_ordering"
+    severe_ns = config.out_of_order_error_min_ms * 1e6
     issues = [HealthIssue(
         check_name=check,
-        severity=Severity.ERROR,
+        severity=Severity.ERROR if jump >= severe_ns else Severity.WARNING,
         message=f"Out-of-order timestamp: jumped backwards by {jump / 1e6:.1f}ms",
         topic=topic,
         start_time_sec=start / 1e9,
@@ -877,7 +881,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
     bad = state.log_back.count
     if bad > len(issues):
         issues.append(HealthIssue(
-            check, Severity.ERROR,
+            check, max((i.severity for i in issues), key=_RANK.index),
             f"Log time jumped backwards {bad} times; the {len(issues)} largest jumps are listed",
             topic=topic, start_time_sec=state.log_back.first / 1e9, end_time_sec=state.log_back.last / 1e9,
             details={"count": bad},
@@ -1012,12 +1016,10 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
             f"The rate dropped {n} times, for {found['slow_sec']:.1f}s in all, the longest time {longest}")
     elif result.check_name == "timestamp_ordering" and found["log_back"]:
         n = found["log_back"]
-        shown = max((i for i in issues if i.severity is Severity.ERROR and "jump_ms" in i.details),
-                    key=lambda i: -i.details["jump_ms"])
-        message = "; ".join([
-            f"Log time jumped backwards {'once, by' if n == 1 else f'{n} times, by up to'} "
-            f"{-shown.details['jump_ms']:.1f}ms {at()}",
-            *(i.message for i in issues if i.severity is not Severity.ERROR)])
+        *log, stamp = issues if found["stamp_back"] else [*issues, None]
+        shown = max((i for i in log if "jump_ms" in i.details), key=lambda i: -i.details["jump_ms"])
+        message = (f"Log time jumped backwards {'once, by' if n == 1 else f'{n} times, by up to'} "
+                   f"{-shown.details['jump_ms']:.1f}ms {at()}" + (f"; {stamp.message}" if stamp else ""))
     elif result.check_name == "message_size_anomalies":
         message += f", first {at()}"
     return HealthIssue(result.check_name, worst.severity, message, topic=worst.topic,
@@ -1220,12 +1222,15 @@ def _recommendations(states: dict[str, TopicHealthState], topics: dict[str, Topi
     if slow := found("message_rate_stability", *bad):
         recs.append(f"{named(slow)}: the rate dropped for a while. "
                     "Check what else was using the CPU or the network then.")
-    back = found("timestamp_ordering", Severity.ERROR)
-    if back:
+    unordered = found("timestamp_ordering", *bad)
+    if back := found("timestamp_ordering", Severity.ERROR):
         recs.append(f"{named(back)}: out-of-order timestamps. The recorder's clock was set back, or messages "
                     "from several machines or queues were mixed.")
+    if mixed := [t for t in unordered if t not in back and states[t].log_back.count]:
+        recs.append(f"{named(mixed)}: some messages were stored slightly out of order, as a recorder with "
+                    "several threads does. Nothing to do: reading a bag sorts them.")
     # Where the log times step back too, the messages were only stored in the wrong order.
-    if stamps := [t for t in found("timestamp_ordering", Severity.WARNING) if t not in back]:
+    if stamps := [t for t in unordered if not states[t].log_back.count]:
         recs.append(f"{named(stamps)}: header.stamp goes backwards. Check that the publisher's clock is "
                     "synced (NTP or PTP) and that one node publishes at a time.")
     late = [t for t, th in topics.items() if any("delay_sec" in i.details for i in th.issues)]
