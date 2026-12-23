@@ -1,17 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, TopicDataResponse } from '../../api'
-import { extractSeries, seriesStats, SERIES_COLORS } from './series'
+import { api, TopicStatsResponse } from '../../api'
+import { fmtValue } from '../../lib/format'
+import { isClockName, leftOutLine } from '../../lib/plotSeries'
 
-// `stats` cell body — min / mean / max / σ per numeric field. Computed
-// client-side over a downsampled sample of the topic (there's no dedicated
-// stats endpoint; the footer is honest that it's over the sampled points).
-
-const SAMPLE_POINTS = 500
+// `stats` cell body: count / min / mean / max / σ per numeric field, computed
+// by the server from every message (GET /api/bags/:id/stats). Never from plot
+// points: those are each time bucket's extremes.
 
 export default function StatsCell({
   bagId, topic, onRuntime,
 }: { bagId?: number; topic?: string; onRuntime?: (ms: number) => void }) {
-  const [resp, setResp] = useState<TopicDataResponse | null>(null)
+  const [resp, setResp] = useState<TopicStatsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -19,51 +18,63 @@ export default function StatsCell({
     let cancelled = false
     setResp(null); setError(null)
     const t0 = performance.now()
-    api.getTopicData(bagId, topic, { maxPoints: SAMPLE_POINTS })
+    api.getTopicStats(bagId, topic)
       .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bagId, topic])
 
-  const series = useMemo(() => (resp ? extractSeries(resp) : []), [resp])
+  const fields = useMemo(() => {
+    // Header stamps and counters go last: their mean says nothing.
+    const all = resp?.fields ?? []
+    return [...all.filter(f => !isClockName(f.name)), ...all.filter(f => isClockName(f.name))]
+  }, [resp])
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
-  if (error) return <div className="nb-cell-loading">{error}</div>
-  if (!resp) return <div className="nb-cell-loading">Computing stats for {topic}…</div>
-  if (!series.length) return <div className="nb-cell-loading">No numeric fields on {topic}.</div>
+  if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
+  if (!resp) return <div className="nb-cell-loading">Computing statistics for {topic}…</div>
+  const leftOut = leftOutLine(resp.left_out, 'No statistics for')
+  if (!fields.length) {
+    return (
+      <div className="nb-cell-loading">
+        No numeric fields on {topic}.
+        {leftOut && <div className="nb-plot-note">{leftOut}</div>}
+      </div>
+    )
+  }
+  // Only worth a column when some field lacks values somewhere.
+  const gaps = fields.some(f => f.missing || f.infinite)
 
   return (
     <div>
       <div className="nb-table-scroll">
         <table className="nb-table">
           <thead>
-            <tr><th>field</th><th>min</th><th>mean</th><th>max</th><th>σ</th></tr>
+            <tr>
+              <th>field</th><th>count</th><th>min</th><th>mean</th><th>max</th><th>σ</th>
+              {gaps && <th title="Messages without a finite value for the field: absent, NaN or infinite">no value</th>}
+            </tr>
           </thead>
           <tbody>
-            {series.map((s, i) => {
-              const st = seriesStats(s.values)
-              return (
-                <tr key={s.label}>
-                  <td>
-                    <span className="nb-table-field">
-                      <span className="nb-table-swatch" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />
-                      {s.label}
-                    </span>
-                  </td>
-                  <td>{st.min.toFixed(2)}</td>
-                  <td>{st.mean.toFixed(2)}</td>
-                  <td>{st.max.toFixed(2)}</td>
-                  <td>{st.std.toFixed(2)}</td>
-                </tr>
-              )
-            })}
+            {fields.map(f => (
+              <tr key={f.name}>
+                <td>{f.name}</td>
+                <td>{f.count.toLocaleString('en-US')}</td>
+                <td>{fmtValue(f.min)}</td>
+                <td>{fmtValue(f.mean)}</td>
+                <td>{fmtValue(f.max)}</td>
+                <td>{fmtValue(f.std)}</td>
+                {gaps && <td>{(f.missing + f.infinite).toLocaleString('en-US')}</td>}
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
       <div className="nb-table-foot">
-        {resp.total.toLocaleString()} messages · over {resp.data.length} sampled points
+        From all {resp.messages.toLocaleString('en-US')} messages. σ is the population standard deviation.
       </div>
+      {leftOut && <div className="nb-plot-note">{leftOut}</div>}
     </div>
   )
 }

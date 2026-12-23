@@ -17,22 +17,32 @@ free-associate. Instead:
      available, always grounded, no dependencies. This is the floor.
    - When the ``[copilot]`` extra (anthropic) is installed and a key is
      present, the same evidence is handed to the model with strict
-     "only use these facts" instructions for a more fluent narrative.
+     "only use these facts" instructions for a more fluent narrative. The
+     evidence is all that leaves the machine: no messages, no images, and
+     the bag's file name rather than its path.
 
 Either way the returned result carries the raw ``evidence`` so the UI can show
-the citations behind every claim. If the model is unavailable, the user still
-gets a correct (if drier) answer — the feature degrades, it doesn't break.
+the citations behind every claim. If the model can't write the narrative, the
+user still gets a correct (if drier) answer, and ``ExplainResult.note`` says why.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.exceptions import InvalidTimeWindowError, MissingExtraError, bag_problem
+
+logger = logging.getLogger("resurrector.core.copilot")
+
 # Model used when the anthropic SDK + key are available.
 _DEFAULT_MODEL = "claude-sonnet-4-6"
+
+# Someone is waiting on the panel or the command; the SDK's own limit is 10 minutes, tried three times.
+_LLM_TIMEOUT_SEC = 60.0
 
 
 @dataclass
@@ -43,11 +53,13 @@ class ExplainResult:
     start_sec: float
     end_sec: float
     evidence: dict[str, Any] = field(default_factory=dict)
+    note: str | None = None  # why there's no AI narrative although one was due, or that it's cut short
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "narrative": self.narrative,
             "source": self.source,
+            "note": self.note,
             "start_sec": self.start_sec,
             "end_sec": self.end_sec,
             "evidence": self.evidence,
@@ -67,6 +79,7 @@ def gather_evidence(
     - ``window``: the requested + clamped bounds
     - ``topics``: per-topic message count + approx rate within the window
     - ``health_issues``: health findings whose time range overlaps the window
+    - ``health_note``: only when health couldn't be checked, why
     - ``totals``: window message count, most/least active topic
 
     Memory-bounded: per-topic counting streams message timestamps
@@ -77,7 +90,6 @@ def gather_evidence(
 
     bf = BagFrame(bag_path)
     meta = bf.metadata
-    bag_start_ns = meta.start_time_ns
     bag_dur = meta.duration_sec
 
     start_sec, end_sec, win_dur, topic_activity, total_in_window = window_activity(
@@ -86,6 +98,7 @@ def gather_evidence(
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
+    health_note = None
     try:
         report = bf.health_report()
         for issue in report.issues:
@@ -96,13 +109,11 @@ def gather_evidence(
             if s is None and e is None:
                 in_range = issue.severity.value != "info"
             else:
-                # Issue times are absolute seconds (bag epoch); convert window
-                # to the same basis by adding bag start.
-                abs_start = bag_start_ns / 1e9 + start_sec
-                abs_end = bag_start_ns / 1e9 + end_sec
+                # Issue times are absolute seconds (bag epoch); the window in the same basis.
+                abs_start, abs_stop = (ns / 1e9 for ns in window_ns(meta, start_sec, end_sec))
                 iss_s = s if s is not None else abs_start
-                iss_e = e if e is not None else abs_end
-                in_range = not (iss_e < abs_start or iss_s > abs_end)
+                iss_e = e if e is not None else abs_stop
+                in_range = iss_e >= abs_start and (iss_s < abs_stop or end_sec >= bag_dur)
             if in_range:
                 overlapping.append({
                     "check": issue.check_name,
@@ -113,9 +124,9 @@ def gather_evidence(
                     "topic": issue.topic,
                     "message": issue.message,
                 })
-    except Exception:
-        # Health is best-effort context; never let it break evidence-gathering.
-        report = None
+    except Exception as e:
+        # It reads the whole bag, and this window was read above: say so and go on.
+        report, health_note = None, f"Health wasn't checked: that takes the whole bag, and {bag_problem(e)}"
 
     # Flag topics that went quiet: present overall but absent in-window.
     silent_topics = [
@@ -140,40 +151,52 @@ def gather_evidence(
         "topics": topic_activity,
         "health_issues": overlapping,
         "health_score": (report.score if report is not None else None),
+        **({"health_note": health_note} if health_note else {}),
     }
 
 
-def window_activity(bf, start_sec: float, end_sec: float):
-    """Per-topic message counts and rates inside ``[start_sec, end_sec]`` of an open bag.
+def window_ns(meta, start_sec: float, end_sec: float) -> tuple[int, int]:
+    """The messages of a window as ``start_ns <= t < stop_ns``.
 
-    The window is clamped to the bag. Streams message timestamps
+    The rule of :meth:`BagFrame.time_slice` and trim: ``start_sec`` is
+    included and ``end_sec`` isn't, so windows that meet share no message,
+    except that a window ending at the bag's end keeps the last message.
+    """
+    start = meta.start_time_ns + round(start_sec * 1e9)
+    stop = meta.start_time_ns + round(end_sec * 1e9)
+    return start, (meta.end_time_ns + 1 if stop >= meta.end_time_ns else stop)
+
+
+def window_activity(bf, start_sec: float, end_sec: float):
+    """Per-topic message counts and rates from ``start_sec`` up to ``end_sec`` of an open bag.
+
+    The window is clamped to the bag; see :func:`window_ns` for its end. Streams message timestamps
     (``iter_sizes``, no decoding), so memory stays bounded and topics of
     any type count. Shared by :func:`gather_evidence` and the agent's
     ``explain_window`` tool.
 
     Returns:
         ``(start_sec, end_sec, duration_sec, topics, total)``: the clamped
-        window, its length (at least 1e-9), one dict per active topic
-        (most active first), and the total message count in the window.
+        window, its length, one dict per active topic (most active first;
+        ``rate_in_window_hz`` is None in a window of no length), and the
+        total message count in the window.
     """
     meta = bf.metadata
-    bag_start_ns = meta.start_time_ns
     bag_dur = meta.duration_sec
 
     # Clamp the window to the bag.
     start_sec = max(0.0, min(start_sec, bag_dur))
     end_sec = max(start_sec, min(end_sec, bag_dur))
-    win_start_ns = bag_start_ns + int(start_sec * 1e9)
-    win_end_ns = bag_start_ns + int(end_sec * 1e9)
-    win_dur = max(end_sec - start_sec, 1e-9)
+    win_start_ns, win_stop_ns = window_ns(meta, start_sec, end_sec)
+    win_dur = end_sec - start_sec
 
     topic_activity: list[dict[str, Any]] = []
     total_in_window = 0
     counts: dict[str, int] = {}
     for topic, ts, _size in bf._parser.iter_sizes(
-        start_time_ns=win_start_ns, end_time_ns=win_end_ns + 1,  # end is exclusive
+        start_time_ns=win_start_ns, end_time_ns=win_stop_ns,
     ):
-        if win_start_ns <= ts <= win_end_ns:
+        if win_start_ns <= ts < win_stop_ns:
             counts[topic] = counts.get(topic, 0) + 1
     for ti in meta.topics:
         count = counts.get(ti.name, 0)
@@ -182,7 +205,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
                 "topic": ti.name,
                 "message_type": ti.message_type,
                 "count_in_window": count,
-                "rate_in_window_hz": round(count / win_dur, 2),
+                "rate_in_window_hz": round(count / win_dur, 2) if win_dur > 0 else None,
                 "overall_rate_hz": round(ti.frequency_hz, 2) if ti.frequency_hz else None,
             })
             total_in_window += count
@@ -209,14 +232,16 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
     topics = evidence["topics"]
     if topics:
         top = topics[0]
+        rate = top["rate_in_window_hz"]
         lines.append(
-            f"Most active: {top['topic']} "
-            f"({top['count_in_window']:,} msgs, {top['rate_in_window_hz']:.1f} Hz)."
+            f"Most active: {top['topic']} ({top['count_in_window']:,} msgs"
+            + ("" if rate is None else f", {rate:.1f} Hz") + ")."
         )
         # Call out topics running notably below their overall rate.
         slowed = [
             t for t in topics
-            if t["overall_rate_hz"] and t["rate_in_window_hz"] < 0.5 * t["overall_rate_hz"]
+            if t["overall_rate_hz"] and t["rate_in_window_hz"] is not None
+            and t["rate_in_window_hz"] < 0.5 * t["overall_rate_hz"]
         ]
         for t in slowed[:3]:
             lines.append(
@@ -238,23 +263,29 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
             topic_str = f" [{iss['topic']}]" if iss.get("topic") else ""
             lines.append(f"  - {iss['severity'].upper()} {iss['check']}{topic_str}: {iss['message']}")
     else:
-        lines.append("No health findings overlap this window.")
+        lines.append(evidence.get("health_note") or "No health findings overlap this window.")
 
     return "\n".join(lines)
 
 
-def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> str:
+class _NoNarrative(Exception):
+    """The model answered without a narrative; the message says why."""
+
+
+def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> tuple[str, str | None]:
     """Ask the model to narrate the window using ONLY the provided evidence.
 
-    Raises ImportError if anthropic isn't installed and no client is injected.
+    Returns the narrative and, when it's cut short, a note that says so.
+    Raises MissingExtraError if anthropic isn't installed and no client is
+    injected, _NoNarrative if the answer holds no narrative, and the SDK's
+    errors.
     """
     if client is None:
         try:
             import anthropic
         except ImportError:
-            from resurrector.core.exceptions import MissingExtraError
-            raise MissingExtraError("copilot", "The copilot", "the anthropic SDK")
-        client = anthropic.Anthropic()
+            raise MissingExtraError("copilot", "The AI summary", "the anthropic SDK")
+        client = anthropic.Anthropic(timeout=_LLM_TIMEOUT_SEC, max_retries=1)
 
     import json as _json
     system = (
@@ -267,9 +298,14 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
         "insufficient to explain a cause, say so. Reference concrete numbers "
         "(rates, counts, topic names) from the evidence."
     )
+    # A path names the user, the machine or the customer; the file name is enough here.
+    sent = {**evidence, "bag_path": Path(evidence["bag_path"]).name}
+    folder = str(Path(evidence["bag_path"]).parent)
+    if sent.get("health_note") and folder not in ("", ".", "/"):
+        sent["health_note"] = sent["health_note"].replace(folder + os.sep, "")
     user = (
         "Evidence JSON:\n```json\n"
-        + _json.dumps(evidence, indent=2)
+        + _json.dumps(sent, indent=2)
         + "\n```\nExplain this window, grounded only in the evidence above."
     )
     resp = client.messages.create(
@@ -278,51 +314,111 @@ def _llm_narrative(evidence: dict[str, Any], model: str, client: Any = None) -> 
         system=system,
         messages=[{"role": "user", "content": user}],
     )
+    stop = getattr(resp, "stop_reason", None)
+    if stop == "refusal":  # HTTP 200; any text that came with it is no summary
+        raise _NoNarrative(f"{model} declined to write one for this window.")
     # Anthropic returns a list of content blocks; concatenate text blocks.
     parts = []
     for block in resp.content:
         text = getattr(block, "text", None)
         if text:
             parts.append(text)
-    return "".join(parts).strip()
+    narrative = "".join(parts).strip()
+    if not narrative:
+        raise _NoNarrative(f"{model} sent an empty answer.")
+    return narrative, ("The AI summary is cut off: it reached its length limit." if stop == "max_tokens" else None)
+
+
+def _llm_problem(e: Exception, model: str) -> str:
+    """Why there's no AI narrative and what to do, without the API key."""
+    if isinstance(e, (MissingExtraError, _NoNarrative)):
+        return str(e)
+    try:
+        import anthropic
+    except ImportError:  # an injected client
+        return f"the request failed ({type(e).__name__})."
+    # Most specific first: each is a subclass of one below it.
+    if isinstance(e, anthropic.AuthenticationError):
+        return "Anthropic didn't accept the API key. Check ANTHROPIC_API_KEY."
+    if isinstance(e, anthropic.PermissionDeniedError):
+        return f"this API key isn't allowed to use {model}."
+    if isinstance(e, anthropic.NotFoundError):
+        return f"{model} isn't available to this API key."
+    if isinstance(e, anthropic.RateLimitError):
+        return "your Anthropic rate limit is used up for now. Try again in a minute."
+    if isinstance(e, anthropic.APIStatusError):
+        if e.status_code >= 500:
+            return f"Anthropic's API has a problem (HTTP {e.status_code}). Try again in a few minutes."
+        body = e.body if isinstance(e.body, dict) else {}
+        said = (body.get("error") or {}).get("message") if isinstance(body.get("error"), dict) else None
+        return f"Anthropic refused the request (HTTP {e.status_code})" + (f": {said}" if said else ".")
+    if isinstance(e, anthropic.APITimeoutError):
+        return f"Anthropic's API didn't answer within {_LLM_TIMEOUT_SEC:.0f} s."
+    if isinstance(e, anthropic.APIConnectionError):
+        return "Anthropic's API couldn't be reached. Check the internet connection."
+    if isinstance(e, (TypeError, anthropic.AnthropicError)) and not os.environ.get("ANTHROPIC_API_KEY"):
+        return "set ANTHROPIC_API_KEY to your Anthropic API key."  # the SDK's own error is about headers
+    return f"the request failed ({type(e).__name__})."
 
 
 def explain_time_range(
     bag_path: str | Path,
     start_sec: float,
     end_sec: float,
-    use_llm: bool = True,
+    use_llm: bool | None = None,
     model: str = _DEFAULT_MODEL,
     client: Any = None,
 ) -> ExplainResult:
     """Explain a time window, grounded in queried evidence.
 
-    Gathers evidence, then narrates it. Prefers the LLM when available
-    (``use_llm`` + anthropic installed + ``ANTHROPIC_API_KEY`` set, or an
-    injected ``client``); otherwise falls back to the deterministic
-    rule-based summary. The result always includes the raw evidence.
+    Gathers evidence, then narrates it: by a Claude model, or by the
+    deterministic rule-based summary. The result always includes the raw
+    evidence.
+
+    Args:
+        use_llm: None (the default) uses the model when it's set up
+            (anthropic installed and ``ANTHROPIC_API_KEY`` set, or an
+            injected ``client``). True asks for it: when it isn't set up,
+            ``note`` says what's missing. False never uses it.
+
+    Whenever the model was due and the narrative is rule-based all the same
+    (not set up, no connection, a rejected key, a refusal), ``note`` says why.
+
+    Raises:
+        InvalidTimeWindowError: the window ends at or before its start, or
+            holds no part of the bag: it has no rates and no story. One that
+            runs past the bag is cut to it.
     """
+    from resurrector.core.bag_frame import BagFrame
+
+    duration = BagFrame(bag_path).metadata.duration_sec
+    lo, hi = max(start_sec, 0.0), min(end_sec, duration)  # NaN stays NaN and fails both tests
+    # A bag of one message has no length; any window that covers it is fine.
+    if not (lo < hi or (duration == 0 and lo <= hi)):
+        raise InvalidTimeWindowError(start_sec, end_sec, duration)
     evidence = gather_evidence(bag_path, start_sec, end_sec)
 
-    want_llm = use_llm and (
-        client is not None or os.environ.get("ANTHROPIC_API_KEY")
-    )
-    if want_llm:
+    if use_llm is None:
+        use_llm = client is not None or (bool(os.environ.get("ANTHROPIC_API_KEY")) and _sdk_installed())
+    narrative, source, note = None, "rule_based", None
+    if use_llm:
         try:
-            narrative = _llm_narrative(evidence, model=model, client=client)
+            narrative, note = _llm_narrative(evidence, model=model, client=client)
             source = "llm"
-        except Exception:
-            # Any LLM failure (missing dep, API error) → graceful fallback.
-            narrative = summarize_rule_based(evidence)
-            source = "rule_based"
-    else:
-        narrative = summarize_rule_based(evidence)
-        source = "rule_based"
+        except Exception as e:
+            note = f"No AI summary: {_llm_problem(e, model)}"
+            logger.warning(note)
 
     return ExplainResult(
-        narrative=narrative,
+        narrative=summarize_rule_based(evidence) if narrative is None else narrative,
         source=source,
         start_sec=evidence["window"]["start_sec"],
         end_sec=evidence["window"]["end_sec"],
         evidence=evidence,
+        note=note,
     )
+
+
+def _sdk_installed() -> bool:
+    from importlib.util import find_spec
+    return find_spec("anthropic") is not None

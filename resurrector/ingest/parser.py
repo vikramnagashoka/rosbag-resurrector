@@ -17,6 +17,7 @@ import threading
 import zlib
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
@@ -128,6 +129,12 @@ def _summary(f, reader):
             raise ValueError("the index doesn't match its checksum")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
+    if summary.statistics and summary.statistics.channel_count > len(summary.channels):
+        raise UnreadableBagError(f.name, ValueError("its index leaves out its topics"), (
+            "its index leaves out its topics (it was recorded with the noRepeatedChannels storage "
+            "option). The mcap command-line tool (https://mcap.dev/guides/cli) can write a copy "
+            f"with a full index: mcap recover {shlex.quote(f.name)} -o fixed.mcap"
+        ))
     _ros1_to_ros2(summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
@@ -883,10 +890,31 @@ def _decode_with(
         return _decode_failure(msg_type, data, exc, failures)
 
 
+# Set by a caller that has to report failures itself (an agent never sees the
+# log): ``{message type: [count, first error]}``, filled as messages are read.
+DECODE_FAILURES: ContextVar[dict[str, list]] = ContextVar("resurrector_decode_failures")
+
+_PEEKING: ContextVar[bool] = ContextVar("resurrector_peeking", default=False)
+
+
+@contextmanager
+def peeking() -> Iterator[None]:
+    """Reads in the block look at messages another read reports on: what
+    doesn't decode is neither logged nor counted in ``DECODE_FAILURES``."""
+    token = _PEEKING.set(True)
+    try:
+        yield
+    finally:
+        _PEEKING.reset(token)
+
+
 def _decode_failure(
     msg_type: str, data: bytes, exc: Exception, failures: "_FailureLog | None" = None,
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
+    seen = DECODE_FAILURES.get(None)
+    if seen is not None and not _PEEKING.get():
+        seen.setdefault(msg_type, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     if isinstance(exc, (CDRParseError, CDRDecodeError)):
@@ -914,11 +942,11 @@ class _FailureLog:
         self.total += 1
         if n == 0:
             self.errors[msg_type] = str(exc) or type(exc).__name__
-        return n == 0
+        return n == 0 and not _PEEKING.get()
 
     def close(self) -> None:
         for msg_type, n in self.counts.items():
-            if n > 1:
+            if n > 1 and not _PEEKING.get():
                 logger.warning(
                     "%d messages of type '%s' failed to decode (the first error is above)",
                     n, msg_type,

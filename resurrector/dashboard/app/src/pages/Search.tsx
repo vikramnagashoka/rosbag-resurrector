@@ -4,7 +4,9 @@ import { api, ClipHit, FrameHit, FrameSearchResult, SearchIndexStatus, SearchInd
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
 import { useCliCommand } from '../lib/cliCommand'
+import { copyText } from '../lib/copyText'
 import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
+import { isMac } from '../notebook/CopyCommand'
 
 const DEFAULTS = { pause: 2, topK: 20, minSimilarity: 0.15 }
 
@@ -405,15 +407,33 @@ function UnindexedList({ bags }: { bags: SearchIndexBagEntry[] }) {
 }
 
 function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
+  const [state, setState] = useState<'idle' | 'copied' | 'refused'>('idle')
+  // Over plain http from another machine the browser may refuse: then the
+  // command is there, selected, to copy by hand.
+  if (state === 'refused') {
+    return (
+      <input
+        readOnly
+        autoFocus
+        value={text}
+        aria-label={`Press ${isMac() ? '⌘C' : 'Ctrl+C'} to copy this command`}
+        title={`Press ${isMac() ? '⌘C' : 'Ctrl+C'} to copy this command`}
+        onFocus={e => e.target.select()}
+        style={{
+          width: '55%', background: '#0d1117', color: '#e1e4e8', border: '1px solid #30363d',
+          borderRadius: 4, padding: '4px 8px', fontSize: 11, fontFamily: 'monospace',
+        }}
+      />
+    )
+  }
   return (
     <button
       type="button"
       title={text}
-      onClick={() => {
-        navigator.clipboard.writeText(text)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
+      onClick={async () => {
+        if (!await copyText(text)) { setState('refused'); return }
+        setState('copied')
+        setTimeout(() => setState('idle'), 1500)
       }}
       style={{
         background: '#21262d', color: '#e1e4e8', border: '1px solid #30363d',
@@ -421,7 +441,7 @@ function CopyButton({ text }: { text: string }) {
         fontFamily: 'monospace', whiteSpace: 'nowrap',
       }}
     >
-      {copied ? 'Copied' : 'Copy'}
+      {state === 'copied' ? 'Copied' : 'Copy'}
     </button>
   )
 }

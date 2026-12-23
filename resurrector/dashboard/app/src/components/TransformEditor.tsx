@@ -10,7 +10,7 @@
 // thumbnail chart of the transformed signal. Save adds a derived series
 // to the parent Explorer's plot.
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import Plot from 'react-plotly.js'
 import {
   api,
@@ -18,13 +18,18 @@ import {
   TransformPreviewResponse,
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
+import { Line, resultLine } from '../lib/plotSeries'
+import { useDialog } from '../lib/useDialog'
+import { OP_PARAM } from '../notebook/types'
 
 interface Props {
   bagId: number
   topic: string
-  // The numeric columns available on this topic (timestamp_ns excluded).
+  // The numeric columns available on this topic (timestamp_ns excluded),
+  // and the one to start on.
   numericColumns: string[]
-  onSave: (label: string, points: Array<{ t_ns: number; v: number }>) => void
+  initialColumn?: string
+  onSave: (line: Line) => void
   onClose: () => void
 }
 
@@ -40,29 +45,33 @@ const OP_LABELS: Record<TransformOp, string> = {
   shift: 'Shift (lag/lead)',
 }
 
+const PARAM_LABELS: Partial<Record<TransformOp, string>> = {
+  moving_average: 'Window (samples)',
+  low_pass: 'Alpha (smaller = more smoothing)',
+}
+
 export default function TransformEditor({
   bagId,
   topic,
   numericColumns,
+  initialColumn = numericColumns[0] ?? '',
   onSave,
   onClose,
 }: Props) {
   const toast = useErrorToast()
+  const dialog = useDialog(onClose)
   const [tab, setTab] = useState<Tab>('common')
 
   // Common-mode state
   const [op, setOp] = useState<TransformOp>('derivative')
-  const [column, setColumn] = useState<string>(numericColumns[0] ?? '')
-  const [scaleFactor, setScaleFactor] = useState(1.0)
-  const [maWindow, setMaWindow] = useState(5)
-  const [lpAlpha, setLpAlpha] = useState(0.1)
-  const [shiftPeriods, setShiftPeriods] = useState(1)
+  const [column, setColumn] = useState<string>(initialColumn)
+  const [params, setParams] = useState<Record<string, number>>({})
+  const param = OP_PARAM[op]
+  const paramValue = param ? params[param.name] ?? param.initial : 0
 
   // Expression-mode state
   const [expression, setExpression] = useState(
-    numericColumns.length > 0
-      ? `pl.col("${numericColumns[0]}") * 2`
-      : 'pl.col("timestamp_ns")',
+    initialColumn ? `pl.col("${initialColumn}") * 2` : 'pl.col("timestamp_ns")',
   )
 
   const [preview, setPreview] = useState<TransformPreviewResponse | null>(null)
@@ -72,30 +81,30 @@ export default function TransformEditor({
   const buildBody = useMemo(
     () => () => {
       if (tab === 'common') {
-        const params: Record<string, number> = {}
-        if (op === 'scale') params.factor = scaleFactor
-        if (op === 'moving_average') params.window = maWindow
-        if (op === 'low_pass') params.alpha = lpAlpha
-        if (op === 'shift') params.periods = shiftPeriods
-        return { bag_id: bagId, topic, op, column, params, max_points: 800 }
+        return {
+          bag_id: bagId, topic, op, column,
+          params: param ? { [param.name]: paramValue } : {}, max_points: 800,
+        }
       }
       return { bag_id: bagId, topic, expression, max_points: 800 }
     },
-    [tab, op, column, scaleFactor, maWindow, lpAlpha, shiftPeriods, expression, bagId, topic],
+    [tab, op, column, param, paramValue, expression, bagId, topic],
   )
 
+  const latest = useRef(0)   // a slow answer to older inputs must not win
   async function runPreview() {
+    const run = ++latest.current
     setLoading(true)
     setError(null)
     try {
       const r = await api.previewTransform(buildBody())
-      setPreview(r)
+      if (run === latest.current) setPreview(r)
     } catch (e: any) {
-      const msg = e?.message ?? String(e)
-      setError(msg)
+      if (run !== latest.current) return
+      setError(e?.message ?? String(e))
       setPreview(null)
     }
-    setLoading(false)
+    if (run === latest.current) setLoading(false)
   }
 
   // Auto-preview when inputs change; debounce 350ms so typing in
@@ -104,20 +113,17 @@ export default function TransformEditor({
     const timer = setTimeout(runPreview, 350)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, op, column, scaleFactor, maWindow, lpAlpha, shiftPeriods, expression])
+  }, [tab, op, column, paramValue, expression])
+
+  // One value for the whole topic (a mean, a count) is not a line.
+  const scalar = preview?.scalar !== undefined
+  const line = useMemo(() => (preview && !scalar ? resultLine(preview) : null), [preview, scalar])
+  const canSave = !!line && !error && line.v.some(v => v !== null)
 
   function handleSave() {
-    if (!preview || !preview.data.length) {
-      toast.push('warn', 'Run a preview first, then save.')
-      return
-    }
-    const valueKey = preview.label
-    const points = preview.data.map(row => ({
-      t_ns: Number(row.timestamp_ns),
-      v: Number(row[valueKey]),
-    }))
-    onSave(preview.label, points)
-    toast.push('info', `Added "${preview.label}" to the plot`)
+    if (!line || !canSave) return
+    onSave(line)
+    toast.push('info', `Added "${line.label}" to the plot`)
     onClose()
   }
 
@@ -159,7 +165,7 @@ export default function TransformEditor({
 
   return (
     <div style={overlayStyle} onClick={onClose}>
-      <div style={dialogStyle} onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Transform editor" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>
           Transform editor
         </h2>
@@ -207,54 +213,16 @@ export default function TransformEditor({
                 ))}
               </select>
             </label>
-            {op === 'scale' && (
+            {param && (
               <label style={{ display: 'block', marginBottom: 12 }}>
-                <span style={{ fontSize: 13, color: '#8b949e' }}>Factor</span>
+                <span style={{ fontSize: 13, color: '#8b949e' }}>{PARAM_LABELS[op] ?? param.label}</span>
                 <input
                   type="number"
-                  value={scaleFactor}
-                  step={0.1}
-                  onChange={e => setScaleFactor(Number(e.target.value))}
-                  style={{ ...inputStyle, width: 120, marginTop: 4 }}
-                />
-              </label>
-            )}
-            {op === 'moving_average' && (
-              <label style={{ display: 'block', marginBottom: 12 }}>
-                <span style={{ fontSize: 13, color: '#8b949e' }}>Window (samples)</span>
-                <input
-                  type="number"
-                  value={maWindow}
-                  min={1}
-                  onChange={e => setMaWindow(Math.max(1, Number(e.target.value)))}
-                  style={{ ...inputStyle, width: 120, marginTop: 4 }}
-                />
-              </label>
-            )}
-            {op === 'low_pass' && (
-              <label style={{ display: 'block', marginBottom: 12 }}>
-                <span style={{ fontSize: 13, color: '#8b949e' }}>
-                  Alpha (smaller = more smoothing)
-                </span>
-                <input
-                  type="number"
-                  value={lpAlpha}
-                  step={0.05}
-                  min={0.01}
-                  max={1.0}
-                  onChange={e => setLpAlpha(Number(e.target.value))}
-                  style={{ ...inputStyle, width: 120, marginTop: 4 }}
-                />
-              </label>
-            )}
-            {op === 'shift' && (
-              <label style={{ display: 'block', marginBottom: 12 }}>
-                <span style={{ fontSize: 13, color: '#8b949e' }}>Periods</span>
-                <input
-                  type="number"
-                  value={shiftPeriods}
-                  step={1}
-                  onChange={e => setShiftPeriods(Number(e.target.value))}
+                  value={paramValue}
+                  step={param.step}
+                  min={param.min}
+                  max={param.max}
+                  onChange={e => setParams(prev => ({ ...prev, [param.name]: Number(e.target.value) }))}
                   style={{ ...inputStyle, width: 120, marginTop: 4 }}
                 />
               </label>
@@ -303,17 +271,28 @@ export default function TransformEditor({
             {loading && <span style={{ fontSize: 11, color: '#8b949e' }}>updating…</span>}
           </div>
           {error ? (
-            <div style={{ color: '#f85149', fontSize: 12, padding: 8 }}>
+            <div role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>
               {error}
             </div>
-          ) : preview && preview.data.length > 0 ? (
+          ) : preview && scalar ? (
+            <div style={{ color: '#e1e4e8', fontSize: 13, padding: 8 }}>
+              {preview.label} = {String(preview.scalar ?? 'no value')}
+              <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
+                One value for all {preview.total.toLocaleString()} messages, so there is no line to add.
+              </div>
+            </div>
+          ) : line && !canSave ? (
+            <div style={{ color: '#8b949e', fontSize: 12, padding: 16, textAlign: 'center' }}>
+              The result holds no values: every message is missing one, or gives NaN.
+            </div>
+          ) : line ? (
             <Plot
               data={[
                 {
                   type: 'scattergl',
                   mode: 'lines',
-                  x: preview.data.map(r => Number(r.timestamp_ns) / 1e9),
-                  y: preview.data.map(r => Number(r[preview.label])),
+                  x: line.t,
+                  y: line.v,
                   line: { color: '#58a6ff', width: 1.2 },
                   hoverinfo: 'skip',
                 },
@@ -321,11 +300,14 @@ export default function TransformEditor({
               layout={{
                 autosize: true,
                 height: 180,
-                margin: { l: 40, r: 8, t: 8, b: 28 },
+                margin: { l: 40, r: 8, t: 8, b: 36 },
                 paper_bgcolor: '#0d1117',
                 plot_bgcolor: '#0d1117',
                 font: { color: '#8b949e', size: 10 },
-                xaxis: { gridcolor: '#21262d', color: '#8b949e' },
+                xaxis: {
+                  gridcolor: '#21262d', color: '#8b949e',
+                  title: { text: "seconds from the bag's start", font: { size: 10 } },
+                },
                 yaxis: { gridcolor: '#21262d', color: '#8b949e' },
                 showlegend: false,
               }}
@@ -356,14 +338,14 @@ export default function TransformEditor({
           </button>
           <button
             onClick={handleSave}
-            disabled={!preview || !!error}
+            disabled={!canSave}
             style={{
-              background: !preview || !!error ? '#21262d' : '#238636',
+              background: canSave ? '#238636' : '#21262d',
               color: '#fff',
               border: 'none',
               borderRadius: 6,
               padding: '8px 16px',
-              cursor: !preview || !!error ? 'not-allowed' : 'pointer',
+              cursor: canSave ? 'pointer' : 'not-allowed',
               fontWeight: 600,
             }}
           >

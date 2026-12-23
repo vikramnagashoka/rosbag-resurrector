@@ -2,8 +2,9 @@
 README's build steps) and the e2e dashboard launcher.
 
 These run the real Makefile and shell scripts from a scratch copy of the
-repo, with stubs for npm, pip, pyinstaller, fpm and create-dmg first on
-PATH, so nothing gets built and no fpm, dpkg or Docker is needed. The scratch
+repo, with stubs for npm, pip, pyinstaller, fpm, create-dmg, docker and the
+OS's own tools first on PATH, so nothing gets built and no fpm, dpkg or
+Docker is needed. The scratch
 checkout's path has a space in it on purpose: make's word functions split
 such paths, which pointed `make clean`'s `rm -rf` at the folder
 above the checkout.
@@ -40,20 +41,70 @@ _PACKAGING_FILES = (
     "packaging/macos/create_dmg.sh",
     "packaging/macos/Info.plist",
     "packaging/ubuntu/build_deb.sh",
+    "packaging/ubuntu/build_in_container.sh",
+    "packaging/ubuntu/libc_needed.py",
     "packaging/ubuntu/postinst.sh",
+    "packaging/ubuntu/test_deb.sh",
 )
 
 _PACKAGE_SCRIPT = {"macos": "macos/create_dmg.sh", "ubuntu": "ubuntu/build_deb.sh"}
 
 _STUBS = {
-    # Records its arguments, then writes a fake executable where --distpath says.
+    # Records its arguments, then writes a fake --onedir folder where --distpath
+    # says, and with --windowed the .app beside it. Like PyInstaller, it won't
+    # replace that folder without --noconfirm.
     "pyinstaller": """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/pyinstaller.args"
 while [ $# -gt 0 ]; do
-  if [ "$1" = --distpath ]; then dist="$2"; fi
+  case "$1" in
+    --distpath) dist="$2" ;; --windowed) app=1 ;; --noconfirm) yes=1 ;;
+  esac
   shift
 done
-mkdir -p "$dist" && printf '#!/bin/sh\\n' > "$dist/resurrector" && chmod +x "$dist/resurrector"
+exe() { mkdir -p "$(dirname "$1")" && printf '#!/bin/sh\\n' > "$1" && chmod +x "$1"; }
+if [ -d "$dist/resurrector" ] && [ -z "$yes" ]; then echo "ERROR: The output directory is not empty" >&2; exit 1; fi
+rm -rf "$dist/resurrector" "$dist/resurrector.app"
+exe "$dist/resurrector/resurrector"
+mkdir -p "$dist/resurrector/_internal" && echo lib > "$dist/resurrector/_internal/libduckdb.so"
+[ -n "$app" ] || exit 0
+in="$dist/resurrector.app/Contents"
+exe "$in/MacOS/resurrector"
+mkdir -p "$in/Frameworks" "$in/Resources/skills"
+echo lib > "$in/Frameworks/libduckdb.dylib"
+ln -s ../Resources/skills "$in/Frameworks/skills"
+""",
+    # What each bundled library was built for: the newest is 14.0. The second
+    # is how linkers before macOS 10.14 wrote it; 9.9 sorts last as text.
+    "otool": """#!/bin/sh
+cat <<'END'
+      cmd LC_BUILD_VERSION
+    minos 11.0
+      sdk 15.5
+      cmd LC_VERSION_MIN_MACOSX
+  version 9.9
+      sdk 15.5
+      cmd LC_SOURCE_VERSION
+  version 99.0
+      cmd LC_BUILD_VERSION
+    minos 14.0
+END
+""",
+    # Records its arguments and, when it signs, the Info.plist it seals.
+    "codesign": """#!/bin/sh
+echo "$*" >> "$STUB_LOG/codesign.log"
+for arg; do app="$arg"; done
+case "$1" in --force) cp "$app/Contents/Info.plist" "$STUB_LOG/signed.plist" ;; esac
+""",
+    "dpkg": """#!/bin/sh
+[ "$1" = --print-architecture ] && echo "${STUB_ARCH:-amd64}"
+""",
+    # build_deb.sh asks libc_needed.py, which has its own tests.
+    "python3": """#!/bin/sh
+case "$1" in */libc_needed.py) echo 2.34 ;; *) echo "unexpected: python3 $*" >&2; exit 1 ;; esac
+""",
+    "docker": """#!/bin/sh
+printf '%s\\n' "$@" > "$STUB_LOG/docker.args"
+echo "$*" >> "$STUB_LOG/docker.log"
 """,
     # Records its arguments, snapshots the -C staging tree and writes the -p
     # package. Like fpm without --force, it won't overwrite a package.
@@ -182,7 +233,7 @@ def _pyinstaller_calls(out: str) -> list[tuple[Path, list[str]]]:
 @needs_make
 @pytest.mark.parametrize("style", sorted(_INVOCATIONS))
 @pytest.mark.parametrize("uname", ["Darwin", "Linux"])
-@pytest.mark.parametrize("target", ["build-base", "macos", "ubuntu", "macos-release", "ubuntu-release"])
+@pytest.mark.parametrize("target", ["build-base", "macos", "ubuntu", "macos-release"])
 def test_pyinstaller_writes_where_the_package_script_reads(checkout, env, target, uname, style):
     """Would catch: build-base writing dist/darwin while create_dmg.sh reads
     dist/macos, a target whose executable has no dashboard, and a checkout
@@ -205,6 +256,8 @@ def test_pyinstaller_writes_where_the_package_script_reads(checkout, env, target
         assert dest in data, args
         assert _same(cwd / data[dest], checkout / dest)
     assert {"mcp", "mcp_types", "cryptography"} <= set(_values(args, "--hidden-import")), args
+    # A onefile executable unpacks itself on every start: 11 to 21 s per command on macOS, 2 to 5 on Linux.
+    assert "--onedir" in args and "--onefile" not in args
 
     scripts = [argv[1] for argv in _commands(result.stdout) if argv[0] == "bash"]
     if target == "build-base":
@@ -216,7 +269,7 @@ def test_pyinstaller_writes_where_the_package_script_reads(checkout, env, target
 @needs_make
 @pytest.mark.parametrize(
     ("target", "uname"),
-    [("macos", "Darwin"), ("macos-release", "Darwin"), ("ubuntu", "Linux"), ("ubuntu-release", "Linux")],
+    [("macos", "Darwin"), ("macos-release", "Darwin"), ("ubuntu", "Linux")],
 )
 def test_package_target_packages_the_executable_it_built(checkout, env, stub_log, target, uname):
     """Runs the target end to end with stub pyinstaller, create-dmg and fpm.
@@ -233,9 +286,19 @@ def test_package_target_packages_the_executable_it_built(checkout, env, stub_log
         assert _same(args[-1], app)
         assert os.access(app / "Contents" / "MacOS" / "resurrector", os.X_OK)
         plist = (app / "Contents" / "Info.plist").read_text()
-        assert "<string>1.2.3</string>" in plist and "__VERSION__" not in plist
+        assert "<string>1.2.3</string>" in plist and "__" not in plist
+        # The libraries' newest minimum, not a number someone typed (it said 11.0).
+        assert re.search(r"<key>LSMinimumSystemVersion</key>\s*<string>14\.0</string>", plist)
+        # Signed after the last change to the bundle, then checked.
+        assert (stub_log / "signed.plist").read_text() == plist
+        signed, checked = (stub_log / "codesign.log").read_text().splitlines()
+        assert signed == f"--force --sign - {app}" and checked == f"--verify --deep --strict {app}"
+        # A copy that followed this link would hold the data twice and break the signature.
+        assert (app / "Contents" / "Frameworks" / "skills").is_symlink()
     else:
-        assert os.access(stub_log / "fpm-staging" / "usr" / "bin" / "resurrector", os.X_OK)
+        # Through the link, with the libraries beside the program.
+        command = (stub_log / "fpm-staging" / "usr" / "bin" / "resurrector").resolve(strict=True)
+        assert os.access(command, os.X_OK) and (command.parent / "_internal" / "libduckdb.so").is_file()
         args = (stub_log / "fpm.args").read_text().splitlines()
         assert _values(args, "-v") == ["1.2.3"]
 
@@ -247,7 +310,6 @@ def test_package_target_packages_the_executable_it_built(checkout, env, stub_log
         ("macos", "Linux", "on macOS"),
         ("macos-release", "Linux", "on macOS"),
         ("ubuntu", "Darwin", "on Linux"),
-        ("ubuntu-release", "Darwin", "on Linux"),
         ("build-base", "FreeBSD", "macOS or Linux"),
         ("all", "FreeBSD", "macOS or Linux"),
     ],
@@ -320,7 +382,7 @@ def test_rebuilding_a_package_replaces_the_old_one(checkout, env, target, uname)
 def _readme_build_steps() -> list[str]:
     """The commands in README's build-from-a-checkout block, comments dropped."""
     text = (REPO_ROOT / "README.md").read_text()
-    match = re.search(r"To build them from a checkout.*?```bash\n(.*?)```", text, re.DOTALL)
+    match = re.search(r"Then run these from the repo root, in a venv:\n\n```bash\n(.*?)```", text, re.DOTALL)
     assert match, "no build-from-a-checkout block in README.md"
     return [cmd for line in match.group(1).splitlines() if (cmd := line.split("#")[0].strip())]
 
@@ -411,7 +473,7 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
     root = tmp_path / "repo"
     shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
     (root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1.2.3"\n')
-    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
 
     result = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
@@ -420,7 +482,8 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
 
     staged = stub_log / "fpm-staging"
     tree = sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*"))
-    assert tree == ["usr", "usr/bin", "usr/bin/resurrector"]
+    assert tree == ["usr", "usr/bin", "usr/bin/resurrector", "usr/lib", "usr/lib/rosbag-resurrector",
+                    "usr/lib/rosbag-resurrector/resurrector"]
     assert os.access(staged / "usr" / "bin" / "resurrector", os.X_OK)
 
     args = (stub_log / "fpm.args").read_text().splitlines()
@@ -428,6 +491,7 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
     assert _same(after_install, root / "packaging" / "ubuntu" / "postinst.sh")
     assert _values(args, "-t") == ["deb"]
     assert _values(args, "-v") == ["1.2.3"]
+    assert _values(args, "--depends") == ["libc6 >= 2.34"]  # what libc_needed.py said
     assert args[-1] == "."
 
 
@@ -441,13 +505,110 @@ def test_deb_of_a_release_candidate_sorts_before_the_release(tmp_path, env, stub
     root = tmp_path / "repo"
     shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
     (root / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
-    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
     r = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")],
                        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     args = (stub_log / "fpm.args").read_text().splitlines()
     assert _values(args, "-v") == [debian]
     assert _values(args, "-p")[0].endswith(f"rosbag-resurrector_{version}_amd64.deb")
+
+
+@needs_bash
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+def test_deb_is_for_the_machine_it_was_built_on(tmp_path, env, stub_log, arch):
+    """Would catch: an ARM executable in a package labelled amd64, which the
+    machine that built it refuses and an x86 machine installs."""
+    root = tmp_path / "repo"
+    shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
+    (root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1.2.3"\n')
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
+    r = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")], cwd=tmp_path,
+                       env={**env, "STUB_ARCH": arch}, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = (stub_log / "fpm.args").read_text().splitlines()
+    assert _values(args, "--architecture") == [arch]
+    assert _values(args, "-p")[0].endswith(f"rosbag-resurrector_1.2.3_{arch}.deb")
+
+
+def test_upgrade_keeps_usr_local_bin(tmp_path):
+    """Would catch: an upgrade from 0.9.0 leaving no /usr/local/bin. dpkg removes the folder
+    with the old command when nothing else is in it. Runs postinst.sh on a scratch folder."""
+    folder = tmp_path / "usr" / "local" / "bin"
+    script = (REPO_ROOT / "packaging" / "ubuntu" / "postinst.sh").read_text().replace("/usr/local/bin", str(folder))
+    for _ in range(2):  # dpkg may run it again
+        subprocess.run(["/bin/sh", "-c", script], check=True, capture_output=True, timeout=30)
+        assert folder.is_dir() and folder.stat().st_mode & 0o777 == 0o755
+
+
+# ---------------------------------------------------------------- the release .deb
+
+
+def test_libc_dependency_covers_the_bundled_libraries(tmp_path):
+    """Would catch: a dependency read from the executable alone (or typed in: it said 2.17).
+    dpkg then installs a command that stops with "GLIBC_2.38 not found"."""
+    elf = b"\x7fELF"
+    for name, content in {
+        "resurrector": elf + b" GLIBC_2.2.5 GLIBC_2.17", "_internal/libstdc++.so.6": elf + b" GLIBC_2.9 GLIBC_2.35",
+        "_internal/x/ext.so": elf + b" GLIBC_2.17", "_internal/notes.txt": b"built with GLIBC_2.99",
+    }.items():
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_bytes(content)
+    # Prints the file, like objdump prints its version references.
+    _write_exe(tmp_path / "bin" / "objdump", '#!/bin/sh\nshift; tail -c +5 "$1"\n')
+
+    def needed() -> str:
+        return subprocess.run([sys.executable, str(REPO_ROOT / "packaging/ubuntu/libc_needed.py"), str(tmp_path / "app")],
+                              env={**os.environ, "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"},
+                              check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+
+    assert needed() == "2.35"
+    (tmp_path / "app" / "_internal" / "new.so").write_bytes(elf + b" GLIBC_ABI_DT_RELR")
+    assert needed() == "2.36"
+
+
+@needs_make
+@pytest.mark.parametrize("uname", ["Darwin", "Linux"])
+def test_release_deb_is_built_on_the_oldest_ubuntu_the_readme_names(checkout, env, stub_log, uname):
+    """Would catch: the release .deb built on the CI runner's Ubuntu, which then starts on
+    no older one, and a checkout path with a space reaching docker as two arguments."""
+    result = _make(checkout, env, "ubuntu-release", f"UNAME={uname}", "VERSION=1.2.3")
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = (stub_log / "docker.args").read_text().splitlines()
+    source, out = _values(args, "-v")
+    assert source.endswith(":/src:ro") and _same(source.removesuffix(":/src:ro"), checkout)
+    assert out.endswith(":/out") and _same(out.removesuffix(":/out"), checkout / _script_dist("ubuntu"))
+    image, *command = args[args.index("bash") - 1:]
+    assert command == ["bash", "/src/packaging/ubuntu/build_in_container.sh", "1.2.3"]
+    assert image == "ubuntu:" + min(re.findall(r"Ubuntu (\d\d\.\d\d)", _standalone_section()))
+
+
+@needs_make
+def test_the_deb_is_started_on_every_release_the_readme_names(checkout, env, stub_log):
+    result = _make(checkout, env, "test-deb", "VERSION=1.2.3")
+    assert result.returncode == 0, result.stdout + result.stderr
+    runs = (stub_log / "docker.log").read_text().splitlines()
+    images = [re.search(r"\S+(?= sh /packaging/test_deb\.sh 1\.2\.3$)", run).group() for run in runs]
+    named = {f"{name.lower()}:{version}" for name, version in
+             re.findall(r"(Ubuntu|Debian) (\d\d(?:\.\d\d)?)", _standalone_section())}
+    assert set(images) == named | {"ubuntu:24.04"}
+
+
+def _standalone_section() -> str:
+    """README's table of what each download runs on."""
+    return re.search(r"### Standalone binaries\n(.*?)\n\*\*", (REPO_ROOT / "README.md").read_text(), re.DOTALL).group(1)
+
+
+def test_release_workflow_starts_each_package_before_uploading_it():
+    """Would catch: a .deb that installs and never starts reaching the release page (0.9.0 on Ubuntu 22.04)."""
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/build-packages.yml").read_text())["jobs"]
+    for job, needed in (("build-ubuntu", ["make ubuntu-release", "smoke_frozen.py", "make test-deb"]),
+                        ("build-macos", ["make macos-release", "smoke_frozen.py", "LSMinimumSystemVersion"])):
+        steps = [step.get("run") or step["uses"] for step in jobs[job]["steps"]]
+        order = [next(i for i, text in enumerate(steps) if word in text)
+                 for word in [*needed, "actions/upload-artifact"]]
+        assert order == sorted(order), steps
 
 
 # --- e2e launcher (resurrector/dashboard/app/e2e/run-dashboard.sh) ---
@@ -527,6 +688,15 @@ def test_launcher_prefers_an_activated_venv_over_the_dev_venv(tmp_path, stub_log
     assert _all_from(calls, activated), calls
     assert "resurrector dashboard --port 8967" in calls[-1]
     assert f"e2e: using {activated / 'resurrector'}" in result.stderr
+
+
+@needs_bash
+def test_launcher_takes_its_port_from_rr_e2e_port(tmp_path, stub_log):
+    """Would catch: two checkouts' e2e runs on one machine fighting for port 8967."""
+    ci_bin = _fake_install(tmp_path / "ci-python" / "bin")
+    result = _run_launcher(tmp_path, stub_log, tmp_path / "home", [ci_bin], RR_E2E_PORT="9369")
+    assert result.returncode == 0, result.stderr
+    assert " dashboard --port 9369 " in _launcher_calls(stub_log)[-1]
 
 
 @needs_bash

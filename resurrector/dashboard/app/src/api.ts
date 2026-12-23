@@ -122,6 +122,51 @@ export interface TopicDataResponse {
   limit?: number
 }
 
+// One line to draw: seconds from the bag's start, and the recorded values.
+// null is a gap (no value in that message, or NaN).
+export interface SeriesLine {
+  t: number[]
+  v: (number | null)[]
+}
+
+// GET /topics/{name}?layout=series
+export interface TopicSeriesResponse {
+  topic: string
+  total: number               // messages in the window asked for
+  downsampled: boolean        // false: every message is there, as recorded
+  max_points: number
+  first_sec: number | null    // when the topic runs, in the whole bag
+  last_sec: number | null
+  left_out: Record<string, string>  // message fields with no column, and what they hold
+  series: Record<string, SeriesLine>
+}
+
+export interface FieldStats {
+  name: string
+  count: number      // finite values, the ones the statistics cover
+  missing: number    // messages with no value for the field, or NaN
+  infinite: number
+  min: number | null
+  mean: number | null
+  max: number | null
+  std: number | null
+}
+
+export interface TopicStatsResponse {
+  topic: string
+  messages: number
+  first_sec: number | null
+  last_sec: number | null
+  left_out: Record<string, string>
+  fields: FieldStats[]
+}
+
+export interface SyncedDataResponse extends TopicDataResponse {
+  t_sec?: number[]                             // each row's time, seconds from the bag's start
+  exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
+  notes?: string[]                             // where a topic's first or last value fills other rows
+}
+
 export interface HealthReport {
   score: number
   issues: Array<{
@@ -147,6 +192,7 @@ export interface Annotation {
   bag_id: number
   topic?: string | null
   timestamp_ns: number
+  t_sec: number        // seconds from the bag's start; timestamp_ns is rounded by JSON.parse
   text: string
   created_at?: string
   updated_at?: string
@@ -269,9 +315,18 @@ export interface ExportPreset {
 
 // POST /api/bags/{id}/export (export_bag in resurrector/dashboard/api.py).
 // Not `output` like the trim and dataset-export endpoints.
-export interface ExportBagResponse {
+export interface ExportBagResponse extends ExportLeftovers {
   status: string
   output_path: string
+}
+
+// What a finished export has no data for: whole topics, and the message
+// fields a table can't hold (pixels, points, long arrays).
+export interface ExportLeftovers {
+  // `bag` or `split` is there when the export has several.
+  skipped_topics: { topic: string; reason: string; bag?: string; split?: string }[]
+  // `note` says what the fields hold and what gets them.
+  fields_left_out: { topic: string; fields: string[]; note: string }[]
 }
 
 // GET /api/search/frames. `*offset_sec` is seconds from the start of the bag;
@@ -320,13 +375,14 @@ export interface ExplainEvidenceTopic {
   topic: string
   message_type: string
   count_in_window: number
-  rate_in_window_hz: number
+  rate_in_window_hz: number | null  // null: the window has no length
   overall_rate_hz: number | null
 }
 
 export interface ExplainResult {
   narrative: string
   source: 'llm' | 'rule_based'
+  note: string | null  // why there's no AI narrative though it's set up, or that it's cut short
   start_sec: number
   end_sec: number
   evidence: {
@@ -406,8 +462,25 @@ export const api = {
       },
     })
   },
+  getTopicSeries: (
+    bagId: number,
+    topic: string,
+    opts?: { startSec?: number; endSec?: number; maxPoints?: number },
+  ) => {
+    const t = topic.startsWith('/') ? topic.slice(1) : topic
+    return request<TopicSeriesResponse>('GET', `/api/bags/${bagId}/topics/${t}`, {
+      query: {
+        layout: 'series',
+        start_sec: opts?.startSec,
+        end_sec: opts?.endSec,
+        max_points: opts?.maxPoints,
+      },
+    })
+  },
+  getTopicStats: (bagId: number, topic: string) =>
+    request<TopicStatsResponse>('GET', `/api/bags/${bagId}/stats`, { query: { topic } }),
   getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000) =>
-    request<TopicDataResponse>('GET', `/api/bags/${bagId}/sync`, {
+    request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
       query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit },
     }),
   exportBag: (
@@ -469,6 +542,12 @@ export const api = {
       query: { topic, time_ns: opts?.timeNs },
     }),
   // v0.6.0 — Camera frame at time
+  // The same, by seconds from the bag's start (exact, unlike a rounded ns).
+  getCameraFrameAtSec: (bagId: number, topic: string, tSec: number) =>
+    request<{ frame_index: number; t_sec: number }>(
+      'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
+      { query: { topic, t_sec: tSec } },
+    ),
   getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
     request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
@@ -524,9 +603,10 @@ export const api = {
     request<SearchIndexStatus>('GET', `/api/search/index-status`),
   getCapabilities: () =>
     request<CapabilityMap>('GET', `/api/system/capabilities`),
-  explainTimeRange: (bagId: number, startSec: number, endSec: number, useLlm = true) =>
+  // The server uses the AI narrative when it's set up there.
+  explainTimeRange: (bagId: number, startSec: number, endSec: number) =>
     request<ExplainResult>('GET', `/api/bags/${bagId}/explain`, {
-      query: { start_sec: startSec, end_sec: endSec, use_llm: useLlm },
+      query: { start_sec: startSec, end_sec: endSec },
     }),
 
   // Annotations
@@ -534,7 +614,7 @@ export const api = {
     request<{ annotations: Annotation[] }>('GET', `/api/bags/${bagId}/annotations`, {
       query: { topic },
     }),
-  createAnnotation: (bagId: number, body: { timestamp_ns: number; text: string; topic?: string }) =>
+  createAnnotation: (bagId: number, body: { t_sec: number; text: string; topic?: string }) =>
     request<Annotation>('POST', `/api/bags/${bagId}/annotations`, { body }),
   updateAnnotation: (id: number, text: string) =>
     request<Annotation>('PATCH', `/api/annotations/${id}`, { body: { text } }),
@@ -556,7 +636,7 @@ export const api = {
       'DELETE', `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
     ),
   exportDatasetVersion: (name: string, version: string, outputDir: string) =>
-    request<{ output: string }>(
+    request<{ output: string } & ExportLeftovers>(
       'POST',
       `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`,
       { body: { output_dir: outputDir } },
@@ -602,6 +682,8 @@ export const api = {
   // Cross-bag overlay of one topic.
   compareTopics: (body: CompareTopicsRequest) =>
     request<CompareTopicsResponse>('POST', `/api/compare/topics`, { body }),
+  compareTopicSeries: (body: CompareTopicsRequest) =>
+    request<CompareSeriesResponse>('POST', `/api/compare/topics`, { body: { ...body, layout: 'series' } }),
 
   // Server-side absolute paths the browser can safely include in
   // output_path values (avoids the "browser can't expand ~" trap), and
@@ -632,7 +714,7 @@ export interface DensityResponse {
   density: Record<string, DensityBucket>
 }
 
-export interface TrimResponse {
+export interface TrimResponse extends ExportLeftovers {
   bag_id: number
   format: string
   start_sec: number
@@ -667,6 +749,9 @@ export interface TransformPreviewResponse {
   total: number
   downsampled: boolean
   data: Array<Record<string, unknown>>
+  t_sec?: number[]                               // each data row's time, seconds from the bag's start
+  head?: Array<{ t_sec: number } & Record<string, unknown>>  // the first messages, as computed
+  scalar?: number | string | boolean | null      // an aggregate's one value; data is empty then
 }
 
 export interface CompareTopicsRequest {
@@ -683,6 +768,15 @@ export interface CompareTopicsResponse {
   labels: string[]
   columns: string[]
   data: Array<Record<string, unknown>>
+}
+
+// The same request with layout "series": per bag, each column's line in
+// seconds from that bag's start.
+export interface CompareSeriesResponse {
+  topic: string
+  bag_ids: number[]
+  labels: string[]
+  series: Record<string, SeriesLine>[]
 }
 
 export interface SystemPaths {

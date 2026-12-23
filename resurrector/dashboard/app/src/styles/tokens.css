@@ -116,3 +116,13 @@ a:hover {
 body {
   scrollbar-color: var(--color-border) var(--color-bg);
 }
+
+/* The classic Sync tab's table (components/SyncTable.tsx) */
+.sync-table-scroll { overflow: auto; max-height: 420px; }
+.sync-table { border-collapse: collapse; font-size: 12px; font-family: var(--font-mono); }
+.sync-table th, .sync-table td {
+  padding: 3px 10px; text-align: right; white-space: nowrap;
+  border-bottom: 1px solid var(--color-border);
+}
+.sync-table th { position: sticky; top: 0; background: var(--color-bg-card); color: var(--color-text-secondary); }
+.sync-table-foot { font-size: 12px; color: var(--color-text-secondary); margin-top: 8px; }

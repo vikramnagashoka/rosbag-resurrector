@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import html as _html
 import io
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ class IncidentReportResult:
     """Outcome of generating a report."""
     content: str
     format: str  # "html" | "md"
-    probable_cause: str  # "known" | "likely" | "unknown"
+    probable_cause: str  # how sure: "known" | "likely" | "unknown" (sections["probable_cause_text"] is the cause)
     output_path: str | None = None
     sections: dict[str, Any] = field(default_factory=dict)
 
@@ -57,6 +58,19 @@ def _probable_cause(evidence: dict[str, Any]) -> tuple[str, list[str]]:
     if warnings:
         return "likely", [f"{i['check']}: {i['message']}" for i in warnings]
     return "unknown", []
+
+
+def _cause_text(evidence: dict[str, Any]) -> str | None:
+    """The finding the verdict rests on, in words: the first error in the window, else the first warning."""
+    issues = evidence.get("health_issues", [])
+    for severity in ("error", "warning"):
+        found = [i for i in issues if i.get("severity") == severity]
+        if found:
+            first = found[0]
+            text = f"{first['topic']}: {first['message']}" if first.get("topic") else first["message"]
+            more = len(found) - 1
+            return text + (f", and {more} more {severity}{'s' if more > 1 else ''}" if more else "")
+    return None
 
 
 def _camera_thumbnail(bag_path: str | Path, mid_sec: float) -> str | None:
@@ -111,10 +125,13 @@ def build_incident_report(
     end_sec: float,
     *,
     baseline_bag: str | Path | None = None,
-    use_llm: bool = False,
+    use_llm: bool | None = False,
     include_thumbnail: bool = True,
 ) -> dict[str, Any]:
-    """Assemble all report sections from existing primitives. Pure data."""
+    """Assemble all report sections from existing primitives. Pure data.
+
+    ``use_llm`` as in :func:`explain_time_range`, but off by default.
+    """
     explain = explain_time_range(bag_path, start_sec, end_sec, use_llm=use_llm)
     evidence = explain.evidence
     verdict, reasons = _probable_cause(evidence)
@@ -134,12 +151,15 @@ def build_incident_report(
         "bag_path": str(bag_path),
         "narrative": explain.narrative,
         "narrative_source": explain.source,
+        "narrative_note": explain.note,
         "window": evidence.get("window", {}),
         "totals": evidence.get("totals", {}),
         "topics": evidence.get("topics", []),
         "health_issues": evidence.get("health_issues", []),
         "health_score": evidence.get("health_score"),
-        "probable_cause": verdict,
+        "health_note": evidence.get("health_note"),
+        "probable_cause": verdict,  # how sure; the cause itself is probable_cause_text
+        "probable_cause_text": _cause_text(evidence),
         "probable_cause_reasons": reasons,
         "diff": diff_data,
         "thumbnail": thumbnail,
@@ -149,6 +169,11 @@ def build_incident_report(
 # ---------------------------------------------------------------------------
 # Activity chart (self-contained inline SVG — no JS, no deps)
 # ---------------------------------------------------------------------------
+
+
+def _hz(rate: float | None, digits: int = 1) -> str:
+    """A rate, or a dash for a window too short to have one."""
+    return "—" if rate is None else f"{rate:.{digits}f} Hz"
 
 
 def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
@@ -169,7 +194,7 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
             f"<text x='0' y='{y + bar_h - 5}' fill='#8b949e'>{name}</text>"
             f"<rect x='{label_w}' y='{y}' width='{w}' height='{bar_h}' fill='#1f6feb' rx='2'/>"
             f"<text x='{label_w + w + 6}' y='{y + bar_h - 5}' fill='#e1e4e8'>"
-            f"{t['count_in_window']:,} ({t['rate_in_window_hz']:.0f}Hz)</text>"
+            f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'], 0)})</text>"
         )
         y += bar_h + gap
     parts.append("</svg>")
@@ -182,10 +207,40 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
 
 
 _CAUSE_BADGE = {
-    "known": ("#f85149", "PROBABLE CAUSE KNOWN"),
-    "likely": ("#d29922", "PROBABLE CAUSE LIKELY"),
-    "unknown": ("#8b949e", "PROBABLE CAUSE UNKNOWN"),
+    "known": ("#f85149", "CERTAINTY: KNOWN"),
+    "likely": ("#d29922", "CERTAINTY: LIKELY"),
+    "unknown": ("#8b949e", "CERTAINTY: UNKNOWN"),
 }
+
+
+DIFF_CAP = 30  # names per list in "Diff vs baseline"; `resurrector diff` has all of them
+
+
+def _diff_lines(d: dict[str, Any]) -> list[tuple[str, str]]:
+    """What the baseline diff counted, by name: ("Added", "/imu/data, /tf"), ..., one pair per changed topic."""
+    def some(items: list[str]) -> str:
+        more = len(items) - DIFF_CAP
+        return ", ".join(items[:DIFF_CAP]) + (f", and {more} more" if more > 0 else "")
+
+    out = [(title, some(d[key])) for title, key in (("Added", "topics_added"), ("Removed", "topics_removed")) if d[key]]
+    changes = d["topic_changes"]
+    out += [("Changed", f"{c['topic']}: {c['detail']}") for c in changes[:DIFF_CAP]]
+    if len(changes) > DIFF_CAP:
+        out.append(("Changed", f"and {len(changes) - DIFF_CAP} more (`resurrector diff` lists them all)"))
+    return out
+
+
+_SOURCE = {"llm": "AI narrative", "rule_based": "rule-based"}
+
+
+def _cause(data: dict[str, Any]) -> str:
+    if data.get("probable_cause_text"):
+        return data["probable_cause_text"]
+    return "none found; " + ("health wasn't checked" if data.get("health_note") else "no health finding overlaps this window")
+
+
+def _no_findings(data: dict[str, Any]) -> str:
+    return data.get("health_note") or "No health findings overlap this window."
 
 
 def render_html(data: dict[str, Any]) -> str:
@@ -196,7 +251,7 @@ def render_html(data: dict[str, Any]) -> str:
     topic_rows = "".join(
         f"<tr><td style='font-family:monospace;color:#58a6ff'>{e(t['topic'])}</td>"
         f"<td style='text-align:right'>{t['count_in_window']:,}</td>"
-        f"<td style='text-align:right'>{t['rate_in_window_hz']:.1f} Hz</td>"
+        f"<td style='text-align:right'>{_hz(t['rate_in_window_hz'])}</td>"
         f"<td style='text-align:right;color:#8b949e'>"
         f"{(str(round(t['overall_rate_hz'],1)) + ' Hz') if t.get('overall_rate_hz') else '—'}</td></tr>"
         for t in data["topics"]
@@ -207,12 +262,14 @@ def render_html(data: dict[str, Any]) -> str:
         f"{'#f85149' if h['severity']=='error' else '#d29922'}'>{e(h['severity'].upper())}</strong> "
         f"{e(h['check'])}{(' [' + e(h['topic']) + ']') if h.get('topic') else ''}: {e(h['message'])}</li>"
         for h in data["health_issues"]
-    ) or "<li style='color:#8b949e'>No health findings overlap this window.</li>"
+    ) or f"<li style='color:#8b949e'>{e(_no_findings(data))}</li>"
 
     reasons_html = ""
     if data["probable_cause_reasons"]:
         items = "".join(f"<li>{e(r)}</li>" for r in data["probable_cause_reasons"])
         reasons_html = f"<ul>{items}</ul>"
+
+    note_html = f"<p class='meta'>{e(data['narrative_note'])}</p>\n" if data.get("narrative_note") else ""
 
     thumb_html = (
         f"<h3>Camera frame</h3><img src='{data['thumbnail']}' "
@@ -231,6 +288,8 @@ def render_html(data: dict[str, Any]) -> str:
             f"Duration {d['duration_delta_sec']:+.2f}s, "
             f"messages {d['message_count_delta']:+,}.</p>"
         )
+        if named := _diff_lines(d):
+            diff_html += "<ul>" + "".join(f"<li><strong>{k}</strong> {e(v)}</li>" for k, v in named) + "</ul>"
 
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Incident Report — {e(Path(data['bag_path']).name)}</title>
@@ -249,10 +308,10 @@ a{{color:#58a6ff}}
 <h1>Incident Report</h1>
 <p class="meta">{e(Path(data['bag_path']).name)} &middot; window {win.get('start_sec',0):.2f}s–{win.get('end_sec',0):.2f}s
 of {win.get('bag_duration_sec',0):.1f}s &middot; health score {data.get('health_score') if data.get('health_score') is not None else '—'}</p>
-<p><span class="badge">{label}</span></p>
+<p><strong>Probable cause:</strong> {e(_cause(data))} <span class="badge">{label}</span></p>
 {reasons_html}
-<div class="card"><h3 style="margin-top:0">Summary <span class="meta">({e(data['narrative_source'])})</span></h3>
-<div class="narrative">{e(data['narrative'])}</div></div>
+<div class="card"><h3 style="margin-top:0">Summary <span class="meta">({_SOURCE[data['narrative_source']]})</span></h3>
+{note_html}<div class="narrative">{e(data['narrative'])}</div></div>
 <h3>Topic activity in window</h3>
 {_activity_svg(data['topics'])}
 <table><thead><tr><th>Topic</th><th style="text-align:right">Count</th><th style="text-align:right">Rate (window)</th><th style="text-align:right">Rate (overall)</th></tr></thead>
@@ -274,28 +333,33 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"of {win.get('bag_duration_sec',0):.1f}s  |  "
         f"**Health score:** {data.get('health_score') if data.get('health_score') is not None else '—'}",
         "",
-        f"**{label}**",
+        f"**Probable cause:** {_cause(data)} ({label.lower()})",
     ]
     for r in data["probable_cause_reasons"]:
         lines.append(f"- {r}")
-    lines += ["", f"## Summary ({data['narrative_source']})", "", data["narrative"], ""]
+    lines += ["", f"## Summary ({_SOURCE[data['narrative_source']]})", ""]
+    if data.get("narrative_note"):
+        lines += [f"*{data['narrative_note']}*", ""]
+    lines += [data["narrative"], ""]
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
         overall = f"{t['overall_rate_hz']:.1f} Hz" if t.get("overall_rate_hz") else "—"
-        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {t['rate_in_window_hz']:.1f} Hz | {overall} |")
+        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_hz(t['rate_in_window_hz'])} | {overall} |")
     lines += ["", "## Health findings", ""]
     if data["health_issues"]:
         for h in data["health_issues"]:
             topic = f" [{h['topic']}]" if h.get("topic") else ""
             lines.append(f"- **{h['severity'].upper()}** {h['check']}{topic}: {h['message']}")
     else:
-        lines.append("- No health findings overlap this window.")
+        lines.append(f"- {_no_findings(data)}")
     if data.get("diff"):
         d = data["diff"]; s = d["summary"]
         lines += ["", "## Diff vs baseline", "",
                   f"{s['topics_added']} added, {s['topics_removed']} removed, "
                   f"{s['topic_changes']} changed; duration {d['duration_delta_sec']:+.2f}s, "
                   f"messages {d['message_count_delta']:+,}."]
+        if named := _diff_lines(d):
+            lines += ["", *(f"- **{k}** {v}" for k, v in named)]
     lines += ["", "---", "*Generated by [RosBag Resurrector](https://github.com/vikramnagashoka/rosbag-resurrector) — `resurrector report`*"]
     return "\n".join(lines)
 
@@ -308,7 +372,7 @@ def generate_incident_report(
     output_path: str | Path | None = None,
     fmt: str = "html",
     baseline_bag: str | Path | None = None,
-    use_llm: bool = False,
+    use_llm: bool | None = False,
     include_thumbnail: bool = True,
 ) -> IncidentReportResult:
     """Build + render an incident report. Writes to ``output_path`` if given."""
@@ -322,8 +386,16 @@ def generate_incident_report(
     content = render_html(data) if fmt == "html" else render_markdown(data)
     out = None
     if output_path is not None:
-        out = str(user_path(output_path))
-        Path(out).write_text(content, encoding="utf-8")
+        path = user_path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Whole or not at all: a full disk would leave half a page.
+        partial = path.with_name(f".{path.name}.partial")
+        try:
+            partial.write_text(content, encoding="utf-8")
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
+        out = str(path)
     return IncidentReportResult(
         content=content, format=fmt,
         probable_cause=data["probable_cause"],

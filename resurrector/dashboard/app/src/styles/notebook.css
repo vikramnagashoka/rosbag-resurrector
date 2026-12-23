@@ -45,6 +45,8 @@
   --nb-health-warn-bg: #f6efdd;
   --nb-health-bad: #c75c4b;
   --nb-health-bad-bg: #f8eae6;
+  --nb-health-none: #6b6457;
+  --nb-health-none-bg: #efeadf;
 
   /* Explain panel + tooltip + independent toggle */
   --nb-explain-bg: #f6f4fb;
@@ -161,6 +163,26 @@
 .nb-item-cells { font-size: 9.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest3); }
 .nb-item-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 2px; }
 
+/* Notes about loading and saving, in the rail and above the cells. */
+.nb-rail-note {
+  margin: 4px 0 8px; padding: 8px 11px; font-size: 11.5px; line-height: 1.45;
+  color: var(--nb-text-muted); background: var(--nb-health-warn-bg); border-radius: 8px;
+}
+.nb-item-del {
+  border: none; background: transparent; color: var(--nb-text-faint);
+  font-size: 11px; line-height: 1; padding: 3px 4px; margin-left: auto; opacity: 0;
+}
+.nb-list-item:hover .nb-item-del, .nb-list-item:focus-within .nb-item-del { opacity: 1; }
+.nb-item-del:hover { color: var(--nb-health-bad); }
+.nb-share-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 24px;
+  font-size: 12px; background: var(--nb-health-warn-bg); border-bottom: 1px solid var(--nb-border);
+}
+.nb-share-row input {
+  flex: 1; min-width: 0; font-family: var(--nb-font-mono); font-size: 11.5px; padding: 5px 8px;
+  border: 1px solid var(--nb-border-control); border-radius: 6px; background: var(--nb-card-bg); color: var(--nb-text);
+}
+
 /* Move-to-folder select — subdued until the item is hovered/focused. */
 .nb-move-select {
   font-size: 9.5px;
@@ -230,7 +252,13 @@
   border: none; border-radius: 6px; padding: 7px 10px; cursor: pointer;
 }
 .nb-scan-go:disabled { opacity: 0.5; cursor: not-allowed; }
-.nb-scan-msg { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); }
+.nb-scan-msg { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); overflow-wrap: anywhere; }
+.nb-scan-errors {
+  margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto;
+  font-size: 11px; line-height: 1.45; color: var(--nb-text-2); overflow-wrap: anywhere;
+}
+.nb-scan-errors li + li { margin-top: 6px; }
+.nb-lib-scan-errors { flex-basis: 100%; font-size: 12.5px; }
 
 /* Folder groups */
 .nb-folder { margin-bottom: 2px; }
@@ -556,6 +584,11 @@
 .nb-issues { flex: 1; display: flex; flex-direction: column; gap: 7px; }
 .nb-issue { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--nb-text-2); }
 .nb-issue-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex: 0 0 7px; }
+.nb-more {
+  align-self: flex-start; padding: 2px 0; border: 0; background: none; cursor: pointer;
+  font-size: 12px; color: var(--nb-accent);
+}
+.nb-more:hover { text-decoration: underline; }
 .nb-issue-none { font-size: 12.5px; color: var(--nb-health-good); }
 
 /* Health cell — enriched sections (v0.8) */
@@ -735,6 +768,10 @@
 .nb-query-hint code { font-size: 10.5px; }
 .nb-query-error { color: var(--nb-health-bad); white-space: pre-wrap; }
 .nb-query-out { margin-top: 10px; }
+.nb-query-scalar {
+  display: flex; align-items: baseline; gap: 12px;
+  font-family: var(--nb-font-mono); font-size: 18px; color: var(--nb-text);
+}
 .nb-query-table { margin-top: 10px; max-width: 420px; }
 
 /* Compare cell — bag chips + shared controls */
@@ -756,10 +793,27 @@
 .nb-plot-legend {
   display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
   margin-bottom: 10px;
+  /* Ninety joints' names scroll here instead of pushing the chart away. */
+  max-height: 108px; overflow-y: auto; padding: 4px 6px;
 }
 .nb-legend-chip {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-2);
+}
+/* In a plot each name is a switch for its line. */
+button.nb-legend-chip {
+  background: none; border: 1px solid transparent; border-radius: 6px; padding: 2px 5px; margin: -3px -6px;
+}
+button.nb-legend-chip:hover { border-color: var(--nb-border-control); }
+button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
+  outline: 2px solid var(--nb-accent); outline-offset: 1px;
+}
+.nb-legend-chip.off { color: var(--nb-text-faint); text-decoration: line-through; }
+.nb-legend-chip.off .nb-legend-swatch { opacity: 0.25; }
+.nb-legend-all { display: inline-flex; gap: 8px; }
+.nb-legend-all button {
+  background: none; border: none; padding: 2px; border-radius: 4px;
+  font-size: 10.5px; color: var(--nb-accent); text-decoration: underline; text-underline-offset: 2px;
 }
 .nb-legend-swatch { width: 9px; height: 9px; border-radius: 2px; }
 .nb-legend-val { color: var(--nb-text-muted); }
@@ -773,6 +827,15 @@
   background: var(--nb-chart-bg);
   border: 1px solid var(--nb-border-hair2); border-radius: 8px;
 }
+/* The value scale: highest at the top, lowest at the bottom. */
+.nb-chart-y {
+  position: absolute; left: 6px; pointer-events: none;
+  font-size: 9.5px; font-family: var(--nb-font-mono); color: var(--nb-text-muted);
+  background: rgba(251, 250, 246, 0.8); padding: 0 3px; border-radius: 3px;
+}
+.nb-chart-y.top { top: 3px; }
+.nb-chart-y.bottom { top: 174px; }
+.nb-plot-note { font-size: 11px; color: var(--nb-text-muted); margin-top: 8px; }
 .nb-chart-xaxis {
   display: flex; justify-content: space-between;
   font-size: 9.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest);
@@ -792,15 +855,21 @@
 .nb-table-swatch { width: 9px; height: 9px; border-radius: 2px; }
 .nb-table-foot { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest); margin-top: 8px; }
 .nb-table-scroll { overflow-x: auto; }
+.nb-table-scroll:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 2px; border-radius: 4px; }
+.nb-sync-scroll { max-height: 260px; overflow-y: auto; }
+.nb-sync-scroll th { position: sticky; top: 0; background: var(--nb-card-bg); white-space: nowrap; }
+.nb-sync-scroll td { white-space: nowrap; }
 
 /* ------------------------------------------------------------ Image cell */
 .nb-image-frame {
-  aspect-ratio: 16 / 9; width: 100%; max-width: 480px;
+  position: relative; aspect-ratio: 16 / 9; width: 100%; max-width: 480px;
   background: #ece6da; border: 1px solid var(--nb-border-hair2); border-radius: 8px;
   display: grid; place-items: center; overflow: hidden;
 }
-.nb-image-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
-.nb-image-placeholder { color: var(--nb-text-faintest); font-size: 12px; }
+/* Out of the grid: in it, a 4:3 frame's row grew past the box and cut the
+   picture's bottom off. */
+.nb-image-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+.nb-image-placeholder { color: var(--nb-text-muted); font-size: 12px; padding: 12px 20px; text-align: center; }
 .nb-image-controls { display: flex; align-items: center; gap: 12px; margin-top: 10px; max-width: 480px; }
 .nb-image-range { flex: 1; accent-color: var(--nb-accent); }
 .nb-image-count { font-size: 11px; font-family: var(--nb-font-mono); color: var(--nb-text-muted); white-space: nowrap; }
@@ -838,6 +907,8 @@
 }
 .nb-palette-row:last-child { border-bottom: none; }
 .nb-palette-row:hover, .nb-palette-row.top { background: var(--nb-accent-chip); }
+.nb-palette-row.problem { cursor: default; flex-wrap: wrap; }
+.nb-palette-row.problem .nb-palette-desc { white-space: normal; margin-left: 0; color: var(--nb-health-bad); flex-basis: 100%; }
 .nb-palette-kind {
   font-size: 9.5px; font-family: var(--nb-font-mono); text-transform: uppercase;
   letter-spacing: 0.06em; color: var(--nb-accent);
@@ -911,6 +982,7 @@
   background: var(--nb-card-bg); border: 1px solid var(--nb-border); border-radius: 10px; padding: 1px 7px;
 }
 .nb-explain-body { white-space: pre-wrap; font-size: 12.5px; line-height: 1.55; color: var(--nb-text-2); }
+.nb-explain-note { margin-bottom: 6px; font-size: 11.5px; line-height: 1.45; color: var(--nb-text-muted); }
 .nb-explain-loading { color: var(--nb-text-muted); font-size: 12.5px; animation: rbr-pulse 1.1s ease-in-out infinite; }
 @keyframes rbr-pulse { 0%,100% { opacity: 1 } 50% { opacity: .55 } }
 .nb-explain-evidence { margin-top: 10px; font-size: 11px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); }
@@ -1096,6 +1168,10 @@
   font-size: 12.5px; font-family: var(--nb-font-mono); margin-top: 12px;
   word-break: break-all;
 }
+.nb-export-left {
+  display: grid; gap: 6px; max-height: 160px; overflow-y: auto; margin-top: 8px;
+  font-size: 12px; line-height: 1.45; color: var(--nb-text-2);
+}
 /* Body text, not the red, for contrast on the tint. pre-wrap keeps one
    failed column per line. */
 .nb-export-error {
@@ -1167,5 +1243,6 @@
 .nb-lib-badge.good { background: var(--nb-health-good); }
 .nb-lib-badge.warn { background: var(--nb-health-warn); }
 .nb-lib-badge.bad { background: var(--nb-health-bad); }
+.nb-lib-badge.none { background: var(--nb-health-none-bg); color: var(--nb-health-none); }
 .nb-lib-meta { font-size: 11.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); margin-top: 8px; }
 .nb-lib-sub { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest3); margin-top: 3px; }

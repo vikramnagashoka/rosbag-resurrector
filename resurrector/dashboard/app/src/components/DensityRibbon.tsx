@@ -28,6 +28,7 @@ interface Props {
 }
 
 const RIBBON_BINS = 200
+const ROW_PX = 18
 
 export default function DensityRibbon({
   bagId,
@@ -133,6 +134,10 @@ export default function DensityRibbon({
         marginBottom: 8,
       }}
     >
+      <div
+        style={{ maxHeight: 156, overflowY: 'auto' }}
+        tabIndex={0} role="region" aria-label="Messages over time, per topic"
+      >
       <Plot
         data={[
           {
@@ -162,19 +167,25 @@ export default function DensityRibbon({
         ]}
         layout={{
           autosize: true,
-          height: Math.min(220, 12 + topics.length * 18),
-          margin: { l: 140, r: 8, t: 4, b: 24 },
+          // Every row keeps its height and the box scrolls: squeezed into a
+          // fixed height, a few hundred rows were all gap.
+          height: 26 + topics.length * ROW_PX,
+          margin: { l: 140, r: 14, t: 22, b: 4 },
           paper_bgcolor: '#161b22',
           plot_bgcolor: '#0d1117',
           font: { color: '#8b949e', size: 10 },
           xaxis: {
-            title: { text: 'seconds from start', font: { size: 10 } },
+            // On top, where it stays in view with the plotted topic's row.
+            side: 'top',
+            ticksuffix: 's',
             color: '#8b949e',
             gridcolor: '#30363d',
             zeroline: false,
             range: [0, durationSec],
           },
           yaxis: {
+            autorange: 'reversed',   // the first topic is the top row
+            dtick: 1,
             color: '#8b949e',
             tickfont: { size: 10 },
             automargin: true,
@@ -194,6 +205,7 @@ export default function DensityRibbon({
           if (isFinite(x)) onJumpToTimestampSec(x)
         }}
       />
+      </div>
     </div>
   )
 }

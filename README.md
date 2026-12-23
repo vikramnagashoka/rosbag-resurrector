@@ -27,12 +27,12 @@ A pandas-like data analysis tool for **ROS 2 (MCAP)** bag files — with automat
 ### Python (recommended — works on Linux, macOS, Windows)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: py -m venv .venv, then .venv\Scripts\activate
 pip install rosbag-resurrector
 ```
 
-Requires Python 3.10+. No ROS required.
+Requires Python 3.10+. No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
 
 This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automatically — they're hard dependencies and required for native MCAP read/write. You don't need to install them separately, but if you ever want to upgrade them on their own (or pin a specific version), they're plain PyPI packages:
 
@@ -50,14 +50,20 @@ Optional extras unlock specific features (vision/CLIP, live ROS 2 bridge, additi
 
 ### Standalone binaries
 
-Pre-built single-file binaries are attached to every [GitHub release](https://github.com/vikramnagashoka/rosbag-resurrector/releases) — useful if you want to install without setting up Python at all.
+Every [GitHub release](https://github.com/vikramnagashoka/rosbag-resurrector/releases) has two downloads that need no Python:
+
+| Download | Runs on |
+|---|---|
+| `.deb` | Ubuntu 22.04 or later and Debian 12 or later, on x86-64 |
+| `.dmg` | macOS 14 or later, on Apple silicon (M1 and newer) |
+
+On anything else (an Intel Mac, ARM Linux, Windows, an older release) install with pip as above. The standalone copies can't load the [optional extras](#optional-extras), and the bridge's live mode doesn't work in them; `resurrector doctor` prints the command that installs a copy that can.
 
 **Ubuntu / Debian (`.deb`):**
 
 ```bash
 curl -LO https://github.com/vikramnagashoka/rosbag-resurrector/releases/latest/download/rosbag-resurrector_amd64_latest.deb
-sudo dpkg -i rosbag-resurrector_amd64_latest.deb
-sudo apt-get install -f   # resolve any missing system libraries
+sudo apt install ./rosbag-resurrector_amd64_latest.deb
 ```
 
 The `_latest` filename always points to the newest release. For a specific version, browse the [releases page](https://github.com/vikramnagashoka/rosbag-resurrector/releases) and download the version-tagged `rosbag-resurrector_X.Y.Z_amd64.deb`.
@@ -80,20 +86,29 @@ sudo mkdir -p /usr/local/bin
 sudo ln -sf "/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector" /usr/local/bin/resurrector
 ```
 
-> **Note:** the macOS binary isn't notarized yet, so on first launch you'll need to right-click → Open and confirm.
+> **If macOS won't open the app:** it isn't notarized by Apple, so a copy downloaded with a browser is blocked the first time. Try to open it, close the message, then go to System Settings > Privacy & Security, scroll down and choose **Open Anyway**. Each version you download asks once.
 
-For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance. The standalone binaries shine when you want a one-file deployable.
+The first start after installing can take up to 20 seconds while macOS checks the app. After that, commands start in about a second.
 
-To build them from a checkout, run these from the repo root in a venv:
+For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance.
+
+To build them from a checkout you need Node.js 18 or newer, and on macOS `brew install create-dmg`. On Ubuntu 24.04, this installs everything:
+
+```bash
+sudo apt install python3-venv libpython3-dev binutils make ruby nodejs npm
+sudo gem install fpm
+```
+
+Then run these from the repo root, in a venv:
 
 ```bash
 (cd resurrector/dashboard/app && npm ci && npm run build)   # the dashboard
 pip install -e . pyinstaller
-make -C packaging macos    # on macOS; needs brew install create-dmg
-make -C packaging ubuntu   # on Linux; needs sudo gem install fpm
+make -C packaging macos    # on macOS
+make -C packaging ubuntu   # on Linux
 ```
 
-The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
+The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`. That `.deb` is for your machine's processor and runs on your release or a newer one. The one we publish is built on Ubuntu 22.04 so that it starts there too: after building the dashboard, `make -C packaging ubuntu-release` does that in Docker and needs no other package. `make -C packaging test-deb` then installs and starts it on Ubuntu 22.04, 24.04 and Debian 12.
 
 ## Use with your agent
 
@@ -124,15 +139,15 @@ Then restart the agent (Claude Code: approve the `resurrector` server when it as
 | `find_bags` | Bags under a folder: duration, start time, size, topic count |
 | `bag_summary` | One bag's topics (type, count, rate, decodable), duration, start and end, size |
 | `health_check` | Score 0-100 and the problems: dropped messages, gaps, rate drops, out-of-order times |
-| `topic_stats` | Per-field count, min, max, mean, std and nulls for one topic, plus its rate and gaps |
-| `read_series` | Fields of one topic over a time window, downsampled to `max_points` (default 500) |
-| `find_events` | Time intervals where a Polars condition on one topic holds |
+| `topic_stats` | One topic's fields: count, exact min and max, mean, std and nulls; true and false counts for bools, the commonest values for strings; plus its rate and gaps |
+| `read_series` | Fields of one topic over a time window: exact samples when they fit in `max_points` (default 500), else the min and max per time bucket (for bools and strings, each change) |
+| `find_events` | Time intervals where a condition on one topic holds: `linear.x > 0.5`, `data == true`, `data == "ESTOP"` or a Polars expression |
 | `explain_window` | Which topics were active or silent in a window, and the health issues that overlap it |
 | `get_frame` | The camera frame nearest a time, saved as a JPEG (attached as an image over MCP) |
 | `sync_topics` | Two or more topics time-aligned into one Parquet file, with match rates and a preview |
 | `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS |
 | `compare_bags` | Topics added or removed between two bags, and count, rate and duration changes |
-| `run_qc` | Pass or fail for one bag or a folder, optionally against a contract |
+| `run_qc` | Pass or fail for one bag or a folder, with the reasons, optionally against a contract |
 | `load_definitions` | Loads a folder of `.msg` files so undecodable topics can be read |
 
 The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages`, `-python`) tell the agent which tools to chain for incident triage, building a training set, gating CI on bag quality, custom message types, and writing bounded-memory Python against `BagFrame`.
@@ -150,8 +165,9 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 
 - The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
 - The tools read bags under your home folder, the temp folder and the project folder. Add others with `resurrector agent install --allow /path/to/bags` (with `--user` if you installed with it). `load_definitions` also reads `.msg` files under `/opt/ros`.
-- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out` (or `--out`). `RESURRECTOR_OUT` overrides all of these.
-- Skills are copied with a `.resurrector-managed` marker. A skill you edited is never overwritten without `--force`.
+- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out`. `--out` moves the folder in each of them (`resurrector agent install --out DIR`, `resurrector mcp --out DIR`, `resurrector tool NAME --out DIR`); `RESURRECTOR_OUT` is used when `--out` isn't given, so it does nothing for an entry `agent install` wrote.
+- Skills are copied with a `.resurrector-managed` marker. A skill you edited, or one that `npx skills add` put there, stays as it is: install writes everything else, names it at the end, and `--force` replaces it.
+- A project install run in your home folder is refused, because it would set up a second copy there: run it in the project, name the project with `--workspace DIR`, or use `--user`.
 - `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.
 - The server entries (`.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`) and the installed skills hold absolute paths from your machine, so don't commit them; teammates run `agent install` themselves. Install lists the files it wrote; add them and `resurrector_out/` to `.gitignore`.
 
@@ -170,11 +186,13 @@ Host notes:
 
 ### Bounded output, and other rules the tools follow
 
-- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A trimmed list says `truncated: true` with the total and the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
-- Times in arguments are seconds from the bag's first message. Every result names its bag, topic and time window.
+- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A list `topics` that was cut comes with `topics_total`, `topics_truncated: true` and `topics_hint`, which names the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- Numbers are the bag's own: integers, samples, minimums and maximums are exact. Computed values (means, rates) are rounded, to no fewer than 10 significant digits.
+- Times in arguments are seconds from the bag's first message. A window includes `start` and not `end`, except that one ending at the bag's end keeps the last message. Every result names its bag, topic and time window.
+- NaN matches no comparison in `find_events`, and messages that don't decode are left out; the result says how many of each there were.
 - A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
 - Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.
-- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP on 127.0.0.1). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
+- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP at `http://127.0.0.1:8765/mcp`; `--port` changes the port). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
 
 ## First 10 minutes
 
@@ -310,7 +328,6 @@ Install only what you need:
 ```bash
 pip install 'rosbag-resurrector[vision]'        # semantic frame search with CLIP, on your machine (downloads a ~600 MB model once)
 pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (image decoding needs no extra)
-pip install 'rosbag-resurrector[watch]'         # auto-index new bags as they appear
 pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
@@ -673,7 +690,13 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
+`resurrector export run.mcap -t /imu/data -f hdf5 -o out` does the same from a terminal, and `--start 10s --end 1min` (or `bf.time_slice("10s", "1min").export(...)`) exports a part of the bag.
+
 Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format (with `--sync`, no values in the table), with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.
+
+The files appear in the output folder once all of them are written, so an export that fails, is stopped with Ctrl-C or fills the disk leaves nothing behind. Exporting again into the same folder replaces that export's files. If the folder holds an earlier export with other files (more topics, another format, an old `val` split), the export stops before writing, because old and new files would read as one dataset; `--overwrite` (`overwrite=True`) removes them. Files you put there or changed yourself are never deleted. A hidden `.resurrector-export.json` records what each export wrote.
+
+**What a table holds.** Every format but LeRobot is a table: one column per number, string or bool of the message, and one per element of a numeric list of up to 128 values. Image pixels, point clouds, longer lists (a LaserScan's `ranges`), lists of strings (joint names) or messages (`/tf`'s transforms) and covariances aren't in it. The export names the fields it left out and what gets them: `resurrector export-frames` or the LeRobot format for images, `iter_messages()` in Python for the rest.
 
 `--split train=0.8 --split val=0.2` (or `split={"train": 0.8, "val": 0.2}`) writes one folder per split. The default `--split-strategy time` gives each split a contiguous time window; `random` sends each row (each synced row with `--sync`) to a split at random, the same way every run, reading the bag once per split. Both stream and honor the format, sync and downsample settings; `random` can't write LeRobot, whose episodes are contiguous.
 
@@ -682,20 +705,20 @@ Memory bounds vary by format — see [Performance contract](#performance-contrac
 | Format | Best For | Streaming |
 |--------|----------|-----------|
 | Parquet | Tabular sensor data, Spark/Polars pipelines | Chunk-streamed |
-| HDF5 | Mixed numeric/image data, MATLAB compatibility | Chunk-streamed |
+| HDF5 | One array per column, MATLAB compatibility (no pixels) | Chunk-streamed |
 | CSV | Quick inspection, sharing with non-technical team members | Chunk-streamed |
 | Zarr | Cloud-native, chunked, very large datasets | Chunk-streamed |
 | **LeRobot** | Hugging Face LeRobot training: v3 dataset written by LeRobot's own writer, cameras as video | Input streamed; holds one episode's frame grid |
 | NumPy (.npz) | Jupyter notebook workflows | Bounded by total topic size — hard-capped at 1 M rows |
-| **RLDS** | OpenX / RT-2 / robotic foundation models (TFRecord) | Chunk-streamed (v0.4.0+) |
+| **RLDS** | OpenX / RT-2 pipelines: a dataset `tfds.builder_from_directory(folder)` opens, one episode per bag (no pixels) | Chunk-streamed |
 
 HDF5, Zarr and NumPy have no missing value for integers or booleans, so those columns are written as float64 with NaN marking a missing value (booleans as 1.0 / 0.0); `timestamp_ns` stays int64. Integers beyond ±2^53 lose precision there (a warning says so); Parquet writes each column's dtype unchanged, nulls included. With `--sync`, every format gets the other topics' numbers as float64 (only the anchor's keep their dtype), with the same warning.
 
-String columns are written as text: variable-length UTF-8 in HDF5 and Zarr, fixed-width unicode in `.npz` (every row as wide as the column's longest string; a warning names any column over 256 MB). A missing string is written as an empty string. When a topic's fields change partway through, say a driver that starts publishing JointState velocity later, HDF5, Zarr and `.npz` fill the rows where a field is missing, so every column lines up with `timestamp_ns`; CSV and Parquet take their columns from each topic's first 50,000 messages (from the whole topic with `--sync` when every topic is under 1 M messages), so a column that first appears later is left out of the file and the export fails with `ExportError` naming it (CLI: exit 1) once that file is written; later topics, splits and bags are not exported. Export to HDF5 or Zarr to keep such a column. RLDS keeps one feature type per column: a missing float is NaN, a missing string is empty, and a missing integer or boolean is left out of that step; a column first seen after those messages (or null until then) is absent from the earlier steps, so read it with `VarLenFeature` or a default value. Zarr 3.0.x and 3.1.0 print zarr's own warning that variable-length strings aren't in the Zarr v3 spec yet; later versions don't.
+String columns are written as text: variable-length UTF-8 in HDF5 and Zarr, fixed-width unicode in `.npz` (every row as wide as the column's longest string; a warning names any column over 256 MB). A missing string is written as an empty string. When a topic's fields change partway through, say a driver that starts publishing JointState velocity later, HDF5, Zarr and `.npz` fill the rows where a field is missing, so every column lines up with `timestamp_ns`; CSV and Parquet take their columns from each topic's first 50,000 messages (from the whole topic with `--sync` when every topic is under 1 M messages), so a column that first appears later is left out of the file and the export fails with `ExportError` naming it (CLI: exit 1) once that file is written; later topics, splits and bags are not exported. Export to HDF5 or Zarr to keep such a column. RLDS keeps each column's type, float64 and uint64 included; every step has every field, so a missing float is NaN, a missing string is empty, and an integer or boolean column with a missing value becomes float64 with NaN there. An episode is one TFRecord record, which can hold 2 GB; a bigger one is refused before it is written. Zarr 3.0.x and 3.1.0 print zarr's own warning that variable-length strings aren't in the Zarr v3 spec yet; later versions don't.
 
-LeRobot needs `pip install 'rosbag-resurrector[lerobot]'` (Python 3.12+, LeRobot's own floor). Zarr and RLDS need `pip install 'rosbag-resurrector[all-exports]'`. RLDS writes TFRecords with tensorflow, which the extra installs only where tensorflow publishes stable wheels: Python 3.10-3.13 on Linux (x86_64, aarch64), Apple-silicon macOS, and Windows x64, and Python 3.10-3.12 on Intel macOS, where it installs tensorflow 2.16 (the last Intel-macOS release, which needs numpy below 2). Elsewhere (Python 3.14, for one) the extra installs Zarr only, and `resurrector doctor` says why RLDS is unavailable.
+LeRobot needs `pip install 'rosbag-resurrector[lerobot]'` (Python 3.12+, LeRobot's own floor). Zarr and RLDS need `pip install 'rosbag-resurrector[all-exports]'`. RLDS writes TFRecords with tensorflow, which the extra installs only where tensorflow publishes stable wheels: Python 3.10-3.13 on Linux (x86_64, aarch64), Apple-silicon macOS, and Windows x64, and Python 3.10-3.12 on Intel macOS, where it installs tensorflow 2.16 (the last Intel-macOS release, which needs numpy below 2). Elsewhere (Python 3.14, for one) the extra installs Zarr only, and `resurrector doctor` says why RLDS is unavailable. Reading an RLDS dataset takes `pip install tensorflow-datasets` too.
 
-**How LeRobot export maps a bag.** Every topic is resampled onto a uniform `fps` grid (default 30, set with `--downsample`) using the latest sample at or before each frame time, so no future data leaks into a frame. One exception, logged as a warning: a field missing from a topic's first frames (a driver that starts publishing JointState velocity late) holds its first value in those frames, since NaN would make LeRobot's statistics for that field NaN. The grid spans only the window where all selected topics overlap. Numeric fields become `observation.state`, image topics become `observation.images.<topic>` videos, and `--action-topic /cmd_vel` routes a topic into `action`. `--task "pick up the cube"` sets the task label. A multi-bag dataset version exports one episode per bag. CI round-trips test exports through `LeRobotDataset` and checks frame values against the source bag.
+**How LeRobot export maps a bag.** Every topic is resampled onto a uniform `fps` grid (default 30, set with `--downsample`) using the latest sample at or before each frame time, so no future data leaks into a frame. One exception, logged as a warning: a field missing from a topic's first frames (a driver that starts publishing JointState velocity late) holds its first value in those frames, since NaN would make LeRobot's statistics for that field NaN. The grid spans only the window where all selected topics overlap; a topic with one message, such as a latched map, holds from then on. A topic that cuts the window short is named in a warning. Numeric fields become `observation.state`, image topics become `observation.images.<topic>` videos, and `--action-topic /cmd_vel` routes a topic into `action`. `--task "pick up the cube"` sets the task label. A multi-bag dataset version exports one episode per bag; bags whose fields or image sizes differ are refused before anything is encoded, with the differences. CI round-trips test exports through `LeRobotDataset` and checks frame values against the source bag.
 
 ```bash
 resurrector export run.mcap --preset lerobot -o ./pick_cube \
@@ -778,14 +801,14 @@ from resurrector import search
 results = search("topic:/camera/rgb health:>80 after:2025-01")
 ```
 
-**Stale index detection** — automatically detects when indexed bags have been moved or deleted:
+**Moved and deleted bags** stay in the index, with their tags and notes, until you drop them. `resurrector list` marks them `missing`; `resurrector prune` names them, asks, and drops them. In Python:
 
 ```python
 from resurrector.ingest.indexer import BagIndex
 
 index = BagIndex()
-stale = index.validate_paths()   # Find missing files
-removed = index.remove_stale()   # Clean up stale entries
+gone = index.missing_bags()      # find missing files (changes nothing)
+removed = index.remove_stale()   # drop them from the index
 ```
 
 ## CLI Reference
@@ -820,8 +843,12 @@ resurrector benchmark experiment.mcap --metrics metrics.json --baseline baseline
 # Explain a time window in a report you can share (.html or .md)
 resurrector report experiment.mcap --start 12 --end 18 -o incident.html
 
-# List indexed bags with filtering
+# List indexed bags with filtering (the newest 100; --limit 0 shows all)
 resurrector list --after 2025-01-01 --has-topic /camera/rgb --min-health 70
+resurrector list --tag task:pick_and_place
+
+# Drop bags that were moved or deleted from the index (asks first)
+resurrector prune
 
 # Export
 resurrector export experiment.mcap \
@@ -832,6 +859,14 @@ resurrector export experiment.mcap \
 
 # Compare two bags
 resurrector diff bag1.mcap bag2.mcap
+
+# CI gates: exit non-zero on a problem, and on a bag, baseline or contract they can't read
+# (`resurrector benchmark --help` shows a metrics.json)
+resurrector qc /path/to/bags/ --fail-on-error
+resurrector contract init good_run.mcap
+resurrector contract check candidate.mcap --fail-on-violation
+resurrector benchmark good_run.mcap --metrics metrics.json --baseline baseline.json --update-baseline
+resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
 
 # Tag bags for organization
 resurrector tag experiment.mcap --add "task:pick_and_place" --add "robot:digit"
@@ -846,6 +881,7 @@ resurrector dataset add-version my-dataset 1.0 \
   --topic /imu/data --topic /joint_states \
   --format parquet
 resurrector dataset export my-dataset 1.0 --output ./datasets
+resurrector dataset delete my-dataset 1.0   # from the index; exported files stay
 resurrector dataset list
 
 # Publish an exported dataset to the Hugging Face Hub ([publish] extra); --dry-run only writes its card

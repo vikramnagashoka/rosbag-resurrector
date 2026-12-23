@@ -3,7 +3,9 @@ import { Link } from 'react-router-dom'
 import HealthBadge from '../components/HealthBadge'
 import VirtualizedBagList from '../components/VirtualizedBagList'
 import { InstallBanner, useCapabilities } from '../components/InstallBanner'
+import ScanErrors from '../components/ScanErrors'
 import { api, Bag, ScanError } from '../api'
+import { scanLine } from '../lib/scanSummary'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
 const cardStyle: React.CSSProperties = {
@@ -23,6 +25,11 @@ const statStyle: React.CSSProperties = {
   fontSize: '13px',
 }
 
+const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
+  margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 6,
+  maxHeight: 220, overflowY: 'auto', color: '#8b949e', overflowWrap: 'anywhere',
+}
+
 function formatSize(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let size = bytes
@@ -40,6 +47,7 @@ function basename(path: string): string {
 export default function Library() {
   const [bags, setBags] = useState<Bag[]>([])
   const [search, setSearch] = useState('')
+  const [searched, setSearched] = useState('')  // what the list below is filtered by
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
@@ -48,9 +56,9 @@ export default function Library() {
   // it'd be loud to show a permanent input above the list. The
   // empty state already exposes the same form prominently.
   const [showHeaderScan, setShowHeaderScan] = useState(false)
-  // Last scan's classified errors, surfaced as install banners. Cleared
-  // on the next scan attempt so users don't see a stale ros1 banner
-  // after they install mcap and rescan a clean folder.
+  // What the last scan did and the bags it couldn't read, which stay on the
+  // page until the next one. A ROS 1 bag also gets an install banner.
+  const [scanMsg, setScanMsg] = useState<string | null>(null)
   const [scanErrors, setScanErrors] = useState<ScanError[]>([])
   const caps = useCapabilities()
   const toast = useErrorToast()
@@ -68,6 +76,7 @@ export default function Library() {
     )
     if (result) {
       setBags(result)
+      setSearched(query ?? '')
       setLoadError(null)
     }
     setLoading(false)
@@ -75,13 +84,14 @@ export default function Library() {
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault()
-    fetchBags(search || undefined)
+    fetchBags(search.trim() || undefined)
   }
 
   async function handleScan(e: React.FormEvent) {
     e.preventDefault()
     if (!scanPath.trim()) return
     setScanning(true)
+    setScanMsg(null)
     setScanErrors([])
     const result = await runWithToast(
       toast,
@@ -89,8 +99,9 @@ export default function Library() {
       { errorPrefix: 'Scan failed' },
     )
     if (result) {
-      toast.push('info', `Indexed ${result.indexed} of ${result.scanned} bag(s).`)
+      setScanMsg(scanLine(scanPath, result))
       setScanErrors(result.errors)
+      setSearch('')  // the list shows every bag again, the new ones too
       await fetchBags()
     }
     setScanning(false)
@@ -260,6 +271,13 @@ export default function Library() {
         </div>
       )}
 
+      {scanMsg && (
+        <div style={{ marginBottom: 16, fontSize: 13, color: '#c9d1d9' }}>
+          <p role="status" style={{ margin: '0 0 6px', overflowWrap: 'anywhere' }}>{scanMsg}</p>
+          <ScanErrors errors={scanErrors} style={CLASSIC_SCAN_ERRORS_STYLE} />
+        </div>
+      )}
+
       {scanErrors.some(e => e.kind === 'ros1_convert_unavailable') && caps?.ros1_convert && (
         <InstallBanner
           capability={caps.ros1_convert}
@@ -276,6 +294,17 @@ export default function Library() {
         <p style={{ color: '#8b949e' }}>Loading...</p>
       ) : loadError && bags.length === 0 ? (
         <p style={{ color: '#8b949e' }}>Couldn't read the library. {loadError}</p>
+      ) : bags.length === 0 && searched ? (
+        <p style={{ color: '#8b949e' }}>
+          No bags match “{searched}”.{' '}
+          <button
+            type="button"
+            onClick={() => { setSearch(''); fetchBags() }}
+            style={{ background: 'none', border: 'none', padding: 0, color: '#58a6ff', cursor: 'pointer', font: 'inherit' }}
+          >
+            Show all bags
+          </button>
+        </p>
       ) : bags.length === 0 ? (
         <div
           style={{

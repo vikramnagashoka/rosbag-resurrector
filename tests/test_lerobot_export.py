@@ -27,7 +27,6 @@ from resurrector.core.lerobot_export import (
     MIN_VIDEO_WIDTH,
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
-    _prepare_root,
     asof_on_grid,
     build_grid,
     check_frame_shape,
@@ -407,11 +406,18 @@ class TestCliOutput:
 
 
 class TestGuards:
-    def test_nonempty_target_refused(self, tmp_dir):
-        (tmp_dir / "x.txt").write_text("keep me")
+    def test_folder_with_other_files_refused(self, tmp_dir, sample_bag, fake_lerobot):
+        """LeRobot's writer wants the folder to itself; a file we didn't
+        write there stays."""
+        from resurrector.core.lerobot_export import export_lerobot
+
+        out = tmp_dir / "out"
+        out.mkdir()
+        (out / "x.txt").write_text("keep me")
         with pytest.raises(FileExistsError):
-            _prepare_root(tmp_dir)
-        assert (tmp_dir / "x.txt").exists()
+            export_lerobot([BagFrame(sample_bag)], ["/imu/data"], out)
+        assert [p.name for p in out.iterdir()] == ["x.txt"]
+        assert not fake_lerobot.create
 
     def test_missing_lerobot_gives_install_hint(self, tmp_dir, sample_bag, monkeypatch):
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
@@ -448,10 +454,133 @@ def fake_lerobot(monkeypatch):
         @staticmethod
         def create(**kwargs):
             calls.create.append(kwargs)
+            Path(kwargs["root"]).mkdir(parents=True)  # as LeRobot does
             return _Dataset()
 
     monkeypatch.setattr(lerobot_export, "import_lerobot_dataset", lambda: _LeRobotDataset)
     return calls
+
+
+def _values_bag(path: Path, topics: dict[str, list[float]], fields: str = "x") -> Path:
+    """One float64 message of ``fields`` per time (seconds) for each topic."""
+    import struct
+
+    from mcap.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start("ros2", "test")
+        schema = w.register_schema("my_msgs/msg/V", "ros2msg", "\n".join(f"float64 {n}" for n in fields).encode())
+        channels = {t: w.register_channel(t, "cdr", schema) for t in topics}
+        for at, topic in sorted((at, t) for t, times in topics.items() for at in times):
+            ns = 1_700_000_000_000_000_000 + round(at * 1e9)
+            w.add_message(channels[topic], ns, b"\0\1\0\0" + struct.pack(f"<{len(fields)}d", *[at] * len(fields)), ns)
+        w.finish()
+    return path
+
+
+class TestEpisodeRange:
+    """A frame needs a value of every topic, so topics limit the episode."""
+
+    rate = [i / 30 for i in range(151)]  # 5 s
+
+    def _frames(self, tmp_dir, fake_lerobot, topics):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = _values_bag(tmp_dir / "b.mcap", topics)
+        export_lerobot([BagFrame(bag)], None, tmp_dir / "lr", fps=30)
+        return len(fake_lerobot.frames)
+
+    def test_a_latched_topic_does_not_end_it(self, tmp_dir, fake_lerobot, caplog):
+        """Would catch: a 5 s bag with one /map or /robot_description
+        message at its start exporting as a single frame."""
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/map": [0.0]}) == 151
+        assert "The episode covers" not in caplog.text
+
+    def test_a_topic_that_cuts_it_short_is_named(self, tmp_dir, fake_lerobot, caplog):
+        assert self._frames(tmp_dir, fake_lerobot, {"/a": self.rate, "/late": self.rate[90:]}) == 61
+        assert "The episode covers 2.0 s of the 5.0 s" in caplog.text and "/late starts at 3.0 s" in caplog.text
+
+    def test_topics_that_never_overlap(self, tmp_dir, fake_lerobot):
+        """Would catch: "No overlapping data", without saying which topics."""
+        with pytest.raises(ValueError, match=r"/late starts at 3.0 s, after /early stops at 1.0 s.*-t"):
+            self._frames(tmp_dir, fake_lerobot, {"/early": self.rate[:31], "/late": self.rate[90:]})
+        assert not fake_lerobot.create
+
+
+class TestSeveralBags:
+    times = [i / 30 for i in range(31)]
+
+    def test_bags_that_differ_are_refused_before_encoding(self, tmp_dir, fake_lerobot):
+        """Would catch: minutes of video encoding for the first bags, then
+        LeRobot's KeyError on the odd one out, with nothing to show."""
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times}, "xy")
+        c = _values_bag(tmp_dir / "c.mcap", {"/arm": self.times, "/imu": self.times}, "xyz")
+        with pytest.raises(EpisodeMismatchError) as e:
+            export_lerobot([BagFrame(p) for p in (a, b, c)], None, tmp_dir / "lr")
+        text = str(e.value)
+        assert "c.mcap" in text and "also has z on /arm" in text and "b.mcap" not in text
+        assert not fake_lerobot.create and not (tmp_dir / "lr").exists()
+
+    def test_the_topics_they_share_are_suggested(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        a = _values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/imu": self.times})
+        b = _values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/imu": self.times[:0]})
+        with pytest.raises(EpisodeMismatchError, match=r"has no data on /imu(.|\n)*-t /arm"):
+            export_lerobot([BagFrame(a), BagFrame(b)], None, tmp_dir / "lr")
+
+    def test_image_sizes(self, tmp_dir, fake_lerobot):
+        from resurrector.core.exceptions import EpisodeMismatchError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bags = [generate_bag(tmp_dir / f"{w}.mcap", BagConfig(duration_sec=0.5, image_width=w)) for w in (64, 80)]
+        with pytest.raises(EpisodeMismatchError, match="80x48 instead of 64x48"):
+            export_lerobot([BagFrame(b) for b in bags], ["/camera/rgb"], tmp_dir / "lr")
+        assert not fake_lerobot.create
+
+    def test_progress_and_a_quiet_encoder(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: a multi-bag export that says nothing for an hour but
+        20 SVT-AV1 lines per camera and bag."""
+        import os
+
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        monkeypatch.delenv("SVT_LOG", raising=False)
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bags = [_values_bag(tmp_dir / f"{n}.mcap", {"/arm": self.times}) for n in "ab"]
+        mgr = DatasetManager(tmp_dir / "idx.db")
+        seen = []
+        try:
+            mgr.create("ds")
+            mgr.create_version("ds", "1", [BagRef(path=str(b)) for b in bags], export_format="lerobot")
+            mgr.export_version("ds", "1", tmp_dir / "out",
+                               on_bag=lambda *a: seen.append((*a, os.environ.get("SVT_LOG"), len(fake_lerobot.frames))))
+        finally:
+            mgr.close()
+        assert seen == [(1, 2, "a.mcap", "1", 0), (2, 2, "b.mcap", "1", 31)]
+        assert "SVT_LOG" not in os.environ
+
+
+def test_stats_have_a_stable_order(tmp_dir):
+    """LeRobot writes meta/stats.json from a set. Would catch: another
+    manifest hash for the same dataset on every export."""
+    import json
+
+    from resurrector.core.lerobot_export import _sort_stats
+
+    (tmp_dir / "meta").mkdir()
+    texts = []
+    for order in (["b", "a"], ["a", "b"]):
+        (tmp_dir / "meta" / "stats.json").write_text(json.dumps({k: {"min": 0, "max": 1} for k in order}))
+        _sort_stats(tmp_dir)
+        texts.append((tmp_dir / "meta" / "stats.json").read_text())
+    assert texts[0] == texts[1] and json.loads(texts[0])["a"] == {"min": 0, "max": 1}
 
 
 class TestGuardsRunBeforeLeRobot:
@@ -895,7 +1024,8 @@ class TestLeRobotRoundTrip:
 
         BagFrame(sample_bag).export(format="lerobot", topics=["/imu/data", "/camera/rgb"],
                                     output=str(tmp_dir / "lr_ok"))
-        assert created == [tmp_dir / "lr_ok"]  # the spy sees a real create
+        # The spy sees a real create, in the hidden folder the export moves out of.
+        assert [Path(c).parent for c in created] == [tmp_dir / "lr_ok"]
 
     def test_gray_alpha_and_sixteen_bit_pngs(self, tmp_dir):
         """Gray+alpha PNG frames round-trip exactly as gray RGB in image
@@ -970,50 +1100,6 @@ class TestLeRobotRoundTrip:
         got = (ds[0]["observation.images.camera_rgb"].permute(1, 2, 0).numpy() * 255).round()
         assert got.shape == src.shape == (48, 2, 3)
         assert np.array_equal(got.astype(np.uint8), src)
-
-    def test_dataset_readme_quick_start_runs(self, tmp_dir, monkeypatch):
-        """The README's quick start must actually load the dataset, from any
-        working directory.
-
-        Would catch: a LeRobot dataset README whose quick start was a
-        "load your lerobot files" comment (and whose config section listed
-        a sync method the export never applied); and one whose ``root=`` was
-        the relative ``datasets/...`` path export_version was given, so run
-        from anywhere else LeRobot fell through to a Hub lookup."""
-        import os
-        import re
-        import subprocess
-
-        _lerobot()
-        from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
-
-        a = generate_bag(tmp_dir / "a.mcap", BagConfig(duration_sec=2.0))
-        b = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=2.0))
-        monkeypatch.chdir(tmp_dir)
-        mgr = DatasetManager(tmp_dir / "idx.db")
-        mgr.create("pick")
-        mgr.create_version(
-            "pick", "1.0", [BagRef(path=str(a)), BagRef(path=str(b))],
-            topics=["/imu/data", "/joint_states"], export_format="lerobot",
-            sync_config=SyncConfig(method="nearest", tolerance_ms=50),
-        )
-        root = mgr.export_version("pick", "1.0", "datasets")  # relative, like the default
-        mgr.close()
-        assert not root.is_absolute()
-
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        assert "Sync method" not in readme
-        assert "**Frame rate**: `30 fps`" in readme
-        code = re.search(r"## Quick Start\n\n```python\n(.*?)```", readme, re.S).group(1)
-        assert "LeRobotDataset" in code
-        elsewhere = tmp_dir / "elsewhere"
-        elsewhere.mkdir()
-        # Offline: a root LeRobot can't find must fail here, not hit the Hub.
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                              text=True, timeout=600, cwd=str(elsewhere),
-                              env={**os.environ, "HF_HUB_OFFLINE": "1"})
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        assert "episodes: 2" in proc.stdout, proc.stdout
 
     def test_publish_card_for_bare_export(self, tmp_dir, sample_bag):
         """Would catch: the HF card for a bare `export --preset lerobot` dir

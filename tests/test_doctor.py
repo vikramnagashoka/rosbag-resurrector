@@ -12,6 +12,7 @@ import pytest
 
 from rich.console import Console
 
+from resurrector.ingest.indexer import BagIndex
 from resurrector.cli.doctor import (
     CheckResult,
     _check_allowed_roots,
@@ -67,10 +68,52 @@ class TestIndexLocation:
         assert str(home) in _check_index_path().detail
         db = tmp_path / "custom" / "idx.db"
         db.parent.mkdir()
-        db.write_bytes(b"x")
+        BagIndex(db).close()
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
         r = _check_index_path()
         assert r.status == "pass" and str(db) in r.detail
+
+    def test_first_run_passes(self, tmp_path, monkeypatch):
+        # Would catch: a warning on every fresh install ("does not exist yet
+        # ... no action needed"), when nothing is wrong.
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "new" / ".resurrector"))
+        r = _check_index_path()
+        assert r.status == "pass" and "the first scan creates it" in r.detail
+
+    @needs_permissions
+    def test_first_run_in_a_folder_you_cant_write_fails(self, tmp_path, monkeypatch):
+        # Control: the missing folder must be one that scan can create.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        monkeypatch.setenv("RESURRECTOR_HOME", str(locked / ".resurrector"))
+        locked.chmod(0o555)
+        try:
+            r = _check_index_path()
+        finally:
+            locked.chmod(0o755)
+        assert r.status == "fail" and "can't be created" in r.detail
+
+    @pytest.mark.parametrize("how", ["not-an-index", "opens-but-rows-unreadable"])
+    def test_damaged_index_fails_and_says_what_to_do(self, how, tmp_path, monkeypatch):
+        # Would catch: doctor passing an index that list, search and the
+        # dashboard can't read, so nothing said why they failed.
+        db = tmp_path / "index.db"
+        if how == "not-an-index":
+            db.write_bytes(b"x" * 5000)
+        else:
+            index = BagIndex(db)
+            index.conn.execute("INSERT INTO bags (id, path) SELECT i, md5(i::VARCHAR) FROM range(20000) t(i)")
+            index.close()
+            data = db.read_bytes()
+            first = 3 * 4096 + 256 * 1024  # DuckDB's headers and its first block, which holds the table list
+            db.write_bytes(data[:first] + bytes(len(data) - first))
+            import duckdb
+
+            duckdb.connect(str(db), read_only=True).close()  # it does open
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+        r = _check_index_path()
+        assert r.status == "fail" and str(db) in r.detail and "\n" not in r.detail
+        assert "resurrector scan" in r.fix_hint
 
     @needs_permissions
     def test_unwritable_home_fails_with_chown(self, tmp_path, monkeypatch):
@@ -196,7 +239,7 @@ class TestOptionalExtraCommands:
     could install rclpy.
     """
 
-    MODULES = ("cv2", "sentence_transformers", "rclpy", "watchdog", "zarr", "lerobot", "tensorflow")
+    MODULES = ("cv2", "sentence_transformers", "rclpy", "zarr", "lerobot", "tensorflow")
 
     @pytest.fixture
     def uv_tool(self, tmp_path, monkeypatch):
@@ -219,9 +262,10 @@ class TestOptionalExtraCommands:
     def test_rows_name_this_installs_command(self, uv_tool):
         rows = {r.name: r for r in run_all_checks() if r.tier == "optional"}
         for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search", "vision"),
-                               ("Zarr export", "all-exports"),
-                               ("Watch mode (auto-index new bags)", "watch")):
+                               ("Zarr export", "all-exports")):
             assert rows[feature].fix_hint == uv_tool(extra), feature
+        # Would catch: a row for watchdog, which nothing here imports.
+        assert not [name for name in rows if "watch" in name.lower()]
         assert "ROS 2" in rows["Live ROS 2 bridge"].fix_hint
         assert "bridge-live" not in rows["Live ROS 2 bridge"].fix_hint
         if sys.version_info >= (3, 12):

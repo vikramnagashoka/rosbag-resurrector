@@ -10,6 +10,14 @@ The card is the point. Every published dataset becomes a public HF page that:
 - embeds a QC / quality grade so consumers know if the data is clean,
 - credits rosbag-resurrector (top-of-funnel from the exact audience we want).
 
+What it says about the data comes from the dataset: license, citation, tags,
+robot and task from the version's metadata, format and topics from its config
+or, for a plain export, from the listing the export left. A license nobody
+gave isn't made up.
+
+Only the data goes up: local paths stay here (``dataset_config.json`` is
+uploaded with bag names in place of their paths).
+
 Design split:
 - ``build_dataset_card(...)`` is a **pure function** — no network, fully
   testable. It reads whatever the dataset dir contains (manifest, config,
@@ -21,6 +29,7 @@ Design split:
   (``v3.0``), moving the tag on re-publish, because ``LeRobotDataset``
   refuses an untagged repo. ``dry_run=True`` does everything except the
   network calls (upload and tag), so the path is testable offline.
+  It lists the files that would go up.
 
 ``huggingface_hub`` is an optional dependency (the ``[publish]`` extra). It's
 imported lazily inside ``publish_dataset`` so the card builder — and the rest
@@ -29,13 +38,37 @@ of resurrector — never require it.
 
 from __future__ import annotations
 
+import fnmatch
 import json
-from dataclasses import dataclass
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+from resurrector.core.exceptions import InvalidRepoIdError, PublishError
 from resurrector.core.paths import user_path
+
+_CONFIG_FILE = "dataset_config.json"
+# Our own hidden files (an export's listing) and the system's. Not every
+# dotfile: a Zarr 2 store's metadata is .zarray and .zgroup.
+_NOT_UPLOADED = [f"{prefix}{name}" for prefix in ("", "*/") for name in (".resurrector-*", ".DS_Store", ".git/*")]
+# huggingface_hub's own rule for each half of a repo id, ASCII only like the Hub.
+_REPO_PART = re.compile(r"[A-Za-z0-9_]([A-Za-z0-9_.-]{0,94}[A-Za-z0-9_])?")
+
+# License ids the Hub knows (https://huggingface.co/docs/hub/repositories-licenses).
+# Any other goes in the card as "other" with its own name.
+_HUB_LICENSES = frozenset("""
+    apache-2.0 mit openrail bigscience-openrail-m creativeml-openrail-m bigscience-bloom-rail-1.0
+    bigcode-openrail-m afl-3.0 artistic-2.0 bsl-1.0 bsd bsd-2-clause bsd-3-clause bsd-3-clause-clear
+    c-uda cc cc0-1.0 cc-by-2.0 cc-by-2.5 cc-by-3.0 cc-by-4.0 cc-by-sa-3.0 cc-by-sa-4.0 cc-by-nc-2.0
+    cc-by-nc-3.0 cc-by-nc-4.0 cc-by-nd-4.0 cc-by-nc-nd-3.0 cc-by-nc-nd-4.0 cc-by-nc-sa-2.0
+    cc-by-nc-sa-3.0 cc-by-nc-sa-4.0 cdla-sharing-1.0 cdla-permissive-1.0 cdla-permissive-2.0 wtfpl
+    ecl-2.0 epl-1.0 epl-2.0 etalab-2.0 eupl-1.1 eupl-1.2 agpl-3.0 gfdl gpl gpl-2.0 gpl-3.0 lgpl
+    lgpl-2.1 lgpl-3.0 isc h-research intel-research lppl-1.3c ms-pl mpl-2.0 odc-by odbl openmdw-1.0
+    openrail++ osl-3.0 postgresql ofl-1.1 ncsa unlicense zlib pddl other unknown
+""".split())
 
 
 @dataclass
@@ -46,6 +79,8 @@ class PublishResult:
     card_path: str
     n_files: int
     dry_run: bool
+    files: list[str] = field(default_factory=list)  # what goes up, relative to the folder
+    license: str = ""  # "" when none was given
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,7 +89,19 @@ class PublishResult:
             "card_path": self.card_path,
             "n_files": self.n_files,
             "dry_run": self.dry_run,
+            "files": self.files,
+            "license": self.license or None,
         }
+
+
+def check_repo_id(repo_id: str) -> None:
+    """Raise :class:`InvalidRepoIdError` unless ``repo_id`` is ``owner/name``
+    the way the Hub accepts it. Checked here so a dry run, which works
+    without huggingface_hub, catches it too."""
+    parts = repo_id.split("/") if isinstance(repo_id, str) else []
+    if (len(parts) != 2 or not all(_REPO_PART.fullmatch(p) for p in parts)
+            or "--" in repo_id or ".." in repo_id or repo_id.endswith(".git")):
+        raise InvalidRepoIdError(repo_id)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -111,12 +158,11 @@ _LEROBOT_INDEX_FEATURES = frozenset(
 )
 
 
-def _exported_topics(config: dict[str, Any], export_format: str) -> tuple[list[str], int, int]:
+def _exported_topics(config: dict[str, Any]) -> tuple[list[str], int, int]:
     """Topics the export actually wrote, as ``DatasetManager.export_version`` picks them.
 
     A bag's own ``topics`` wins over the version's, and an empty or missing
-    filter means every topic in the bag. LeRobot ignores per-bag filters
-    and applies the version's list to every episode.
+    filter means every topic in the bag.
 
     Returns:
         ``(named, n_unfiltered, n_bags)``: the union of the filters in
@@ -126,7 +172,7 @@ def _exported_topics(config: dict[str, Any], export_format: str) -> tuple[list[s
     """
     default = list(config.get("topics") or [])
     refs = config.get("bag_refs") or []
-    if export_format == "lerobot" or not refs:
+    if not refs:
         selections = [default]
     else:
         selections = [
@@ -172,11 +218,83 @@ def _grade_from_score(score: int) -> str:
     return "D (problems — inspect before training)"
 
 
+def _uploaded_files(dataset_dir: Path) -> list[str]:
+    names = (f.relative_to(dataset_dir).as_posix() for f in sorted(dataset_dir.rglob("*")) if f.is_file())
+    return [n for n in names if not any(fnmatch.fnmatch(n, pattern) for pattern in _NOT_UPLOADED)]
+
+
+def _format_of(files: Iterable[str]) -> str | None:
+    """The format of an export that left no record of it, from its files."""
+    from resurrector.core.export import _FORMAT_BY_SUFFIX
+
+    for name in files:
+        if PurePosixPath(name).name == "features.json":
+            return "rlds"
+        for part in PurePosixPath(name).parts:  # a Zarr store is a folder
+            if (suffix := PurePosixPath(part).suffix) in _FORMAT_BY_SUFFIX:
+                return _FORMAT_BY_SUFFIX[suffix]
+    return None
+
+
+def _table_columns(path: Path, export_format: str) -> tuple | None:
+    """What two tables must share to load as one: names and, where the file
+    has them, types."""
+    try:
+        if export_format == "parquet":
+            import pyarrow.parquet as pq
+
+            schema = pq.read_schema(path)
+            return tuple(zip(schema.names, map(str, schema.types)))
+        with open(path, encoding="utf-8") as f:
+            return (f.readline(),)
+    except Exception:
+        return None
+
+
+def _table_configs(dataset_dir: Path, files: list[str], export_format: str,
+                   splits: Iterable[str]) -> dict[str, dict[str, list[str]]]:
+    """``{config name: {split: files}}``, one config per table a reader can
+    load whole.
+
+    ``load_dataset`` gives all files of a config one schema, and topics
+    don't share one. A topic's files in several splits or bags go together
+    when their columns are the same; otherwise each file is its own config.
+    """
+    suffix = f".{export_format}"
+    splits = set(splits)
+    by_name: dict[str, list[str]] = {}
+    for name in files:
+        if name.endswith(suffix):
+            by_name.setdefault(PurePosixPath(name).stem, []).append(name)
+
+    def split_of(name: str) -> str:
+        top = name.split("/")[0]
+        return re.sub(r"\W", "_", top) if top in splits else "train"
+
+    configs: dict[str, dict[str, list[str]]] = {}
+    for stem, names in by_name.items():
+        columns = [_table_columns(dataset_dir / n, export_format) for n in names] if len(names) > 1 else []
+        # A CSV has no types: two files can read as int and as float.
+        together = len(names) == 1 or None not in columns and len(set(columns)) == 1 and export_format == "parquet"
+        for name in names:
+            key = stem if together else name.removesuffix(suffix).replace("/", "_")
+            configs.setdefault(key, {}).setdefault(split_of(name), []).append(name)
+    return configs
+
+
+def _license_lines(license: str) -> list[str]:
+    known = license.lower()
+    if known in _HUB_LICENSES:
+        return [f"license: {known}"]
+    slug = re.sub(r"[^a-z0-9.]+", "-", known).strip("-") or "other"
+    return ["license: other", f"license_name: {slug}"]
+
+
 def build_dataset_card(
     dataset_dir: str | Path,
     repo_id: str,
     qc_summary: dict[str, Any] | None = None,
-    license: str = "apache-2.0",
+    license: str | None = None,
     task_categories: list[str] | None = None,
     extra_description: str | None = None,
 ) -> str:
@@ -188,8 +306,9 @@ def build_dataset_card(
     manifest, data files are counted from the directory itself. A LeRobot
     dataset gets episode/frame/fps rows and a feature table from
     ``meta/info.json`` (a bare ``resurrector export --preset lerobot`` dir
-    has nothing else to go on) and a ``LeRobotDataset`` loading snippet;
-    everything else gets ``datasets.load_dataset``. Topics are the ones
+    has nothing else to go on) and a ``LeRobotDataset`` loading snippet.
+    Parquet and CSV get ``datasets.load_dataset`` with one config per
+    table; any other format gets its download and the reader for it. Topics are the ones
     the export used: a bag's own filter wins over the version's, and a bag
     with neither was exported, and is shown, with "all topics".
 
@@ -198,13 +317,18 @@ def build_dataset_card(
         repo_id: Target HF repo, e.g. ``myorg/pick-place-v1``.
         qc_summary: Optional dict from ``QCReport.to_dict()`` — its
             ``summary`` + worst-bag info drive the Quality section.
-        license: SPDX license id for the YAML frontmatter.
+        license: License id for the YAML frontmatter. ``None`` takes the one
+            in the dataset's metadata; with neither, the card says no
+            license was given.
         task_categories: HF task tags; defaults to ``["robotics"]``.
         extra_description: Free-text prepended to the body.
 
     Returns:
         The full card markdown (YAML frontmatter + body).
     """
+    from resurrector.core.dataset_readme import loading_code
+    from resurrector.core.output_folder import read_listing
+
     dataset_dir = user_path(dataset_dir)
     manifest = _load_json(dataset_dir / "manifest.json")
     config, metadata = read_dataset_config(dataset_dir)
@@ -214,33 +338,46 @@ def build_dataset_card(
     if extra_description is None:
         extra_description = metadata.get("description") or config.get("description")
 
+    license = license or metadata.get("license") or config.get("license") or ""
+
     data_files = _data_files(dataset_dir, manifest)
+    listing = read_listing(dataset_dir)  # what a plain export recorded
     # `resurrector export --preset lerobot` writes no dataset_config.json;
     # the LeRobot layout identifies itself.
-    export_format = config.get("export_format") or (
-        "lerobot" if _lerobot_codebase_version(dataset_dir) else "unknown"
-    )
+    export_format = config.get("export_format") or listing.get("format") or (
+        "lerobot" if _lerobot_codebase_version(dataset_dir) else _format_of(_uploaded_files(dataset_dir))
+    ) or "unknown"
     if config:
-        topics, n_unfiltered, n_selections = _exported_topics(config, export_format)
+        topics, n_unfiltered, n_selections = _exported_topics(config)
     else:
-        topics, n_unfiltered, n_selections = [], 0, 0
+        topics, n_unfiltered, n_selections = list(listing.get("topics") or []), 0, 0
     # meta/info.json is what LeRobot wrote: episode/frame totals and features.
     info = _load_json(dataset_dir / "meta" / "info.json") if export_format == "lerobot" else {}
-    bag_refs = config.get("bag_refs") or []
+    bag_refs = config.get("bag_refs") or listing.get("bags") or []
     name = repo_id.split("/")[-1]
 
     # --- YAML frontmatter (what HF renders into the dataset header) ------
+    # JSON strings are YAML strings: a tag such as "a: b" stays one.
+    tags = list(dict.fromkeys(["robotics", "ros2", "rosbag", *map(str, metadata.get("tags") or [])]))
     fm = [
         "---",
-        f"license: {license}",
+        *(_license_lines(license) if license else []),
         "tags:",
-        "- robotics",
-        "- ros2",
-        "- rosbag",
+        *[f"- {tag if re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', tag) else json.dumps(tag)}" for tag in tags],
         "task_categories:",
     ]
     for tc in task_categories:
         fm.append(f"- {tc}")
+    configs = {}
+    if export_format in ("parquet", "csv"):
+        configs = _table_configs(dataset_dir, _uploaded_files(dataset_dir), export_format,
+                                 listing.get("splits") or _load_json(dataset_dir / "split_manifest.json").get("splits") or ())
+        if configs:
+            fm.append("configs:")
+        for config_name, by_split in configs.items():
+            fm += [f"- config_name: {json.dumps(config_name)}", "  data_files:"]
+            for split, names in by_split.items():
+                fm += [f"  - split: {split}", "    path:", *[f"    - {json.dumps(n)}" for n in names]]
     fm += ["---", ""]
 
     # --- Body -----------------------------------------------------------
@@ -257,9 +394,13 @@ def build_dataset_card(
 
     # Overview table
     overview = [("Format", f"`{export_format}`")]
-    # A bare LeRobot export has no config, so its bags and topics are
-    # unknown; info.json's totals below say what's in it instead of "0".
-    if config or not info:
+    for label, key in (("Robot", "robot_type"), ("Task", "task"), ("Environment", "environment")):
+        if metadata.get(key):
+            overview.append((label, str(metadata[key]).replace("|", "\\|")))
+    overview.append(("License", license or "none given: ask the author before you use this data"))
+    # An export from before 0.10.0 left no record of its bags and topics;
+    # what it holds is counted below instead of "0".
+    if config or listing or not data_files:
         overview.append(("Source bags", str(len(bag_refs))))
         if n_unfiltered == 0:
             topics_cell = str(len(topics))
@@ -348,18 +489,30 @@ def build_dataset_card(
                 "",
             ]
 
+    if metadata.get("citation"):
+        body += ["## Citation", "", "```", str(metadata["citation"]).strip(), "```", ""]
+
     # Load snippet. A LeRobot v3 dataset (episode metadata, MP4 cameras)
     # isn't a plain HF table; LeRobot's own loader is the way in.
+    download = f'folder = Path(snapshot_download("{repo_id}", repo_type="dataset"))'
     if export_format == "lerobot":
         load = [
             "from lerobot.datasets.lerobot_dataset import LeRobotDataset",
             f'ds = LeRobotDataset("{repo_id}")',
         ]
+    elif export_format in ("parquet", "csv"):
+        load = ["from datasets import load_dataset"]
+        if len(configs) < 2:
+            load.append(f'ds = load_dataset("{repo_id}")')
+        else:
+            first, *others = configs
+            load.append(f'ds = load_dataset("{repo_id}", {json.dumps(first)})')
+            shown = ", ".join(others[:20]) + (f" and {len(others) - 20} more" if len(others) > 20 else "")
+            load.append(f"# also: {shown}")
     else:
-        load = [
-            "from datasets import load_dataset",
-            f'ds = load_dataset("{repo_id}")',
-        ]
+        load = loading_code(export_format, download, (
+            "from pathlib import Path", "from huggingface_hub import snapshot_download",
+        )) or ["from pathlib import Path", "from huggingface_hub import snapshot_download", download]
     body += [
         "## Loading",
         "",
@@ -381,18 +534,19 @@ def publish_dataset(
     token: str | None = None,
     private: bool = False,
     qc_summary: dict[str, Any] | None = None,
-    license: str = "apache-2.0",
+    license: str | None = None,
     dry_run: bool = False,
     extra_description: str | None = None,
 ) -> PublishResult:
     """Publish a dataset directory to the HuggingFace Hub.
 
     Builds the dataset card, writes it as ``README.md`` into the directory,
-    and uploads the whole folder. A LeRobot dataset's repo is then tagged
+    and uploads the folder, with bag names in place of the local paths in
+    ``dataset_config.json``. A LeRobot dataset's repo is then tagged
     with its codebase version (e.g. ``v3.0``), which ``LeRobotDataset``
     requires before it will load from the Hub. With ``dry_run=True`` it does
-    everything except the network calls (writes the card, counts files) so
-    the flow is verifiable offline.
+    everything except the network calls (checks the repo id, writes the
+    card, lists the files) so the flow is verifiable offline.
 
     Args:
         dataset_dir: Materialized dataset directory.
@@ -401,7 +555,8 @@ def publish_dataset(
             cached login / ``HF_TOKEN`` env var.
         private: Create the repo private.
         qc_summary: Optional ``QCReport.to_dict()`` for the quality section.
-        license: SPDX license id.
+        license: License id. ``None`` takes the one in the dataset's metadata,
+            if it has one.
         dry_run: Skip the upload (card is still written locally).
 
     Returns:
@@ -409,8 +564,12 @@ def publish_dataset(
 
     Raises:
         FileNotFoundError: dataset_dir doesn't exist.
+        InvalidRepoIdError: ``repo_id`` isn't ``owner/name`` (a ``ValueError``).
+        PublishError: The Hub refused the upload (no token, no write
+            access) or can't be reached.
         ImportError: huggingface_hub not installed (only when not dry_run).
     """
+    check_repo_id(repo_id)
     dataset_dir = user_path(dataset_dir)
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
@@ -424,14 +583,15 @@ def publish_dataset(
     # (cp1252 on Windows) can't encode most non-Latin text.
     card_path.write_text(card, encoding="utf-8")
 
-    n_files = sum(1 for f in dataset_dir.rglob("*") if f.is_file())
-    url = f"https://huggingface.co/datasets/{repo_id}"
-
+    config, metadata = read_dataset_config(dataset_dir)
+    files = _uploaded_files(dataset_dir)
+    result = PublishResult(
+        repo_id=repo_id, url=f"https://huggingface.co/datasets/{repo_id}", card_path=str(card_path),
+        n_files=len(files), dry_run=dry_run, files=files,
+        license=license or metadata.get("license") or config.get("license") or "",
+    )
     if dry_run:
-        return PublishResult(
-            repo_id=repo_id, url=url, card_path=str(card_path),
-            n_files=n_files, dry_run=True,
-        )
+        return result
 
     try:
         from huggingface_hub import HfApi
@@ -439,20 +599,77 @@ def publish_dataset(
         from resurrector.core.exceptions import MissingExtraError
         raise MissingExtraError("publish", "Publishing", "the huggingface_hub package")
 
-    api = HfApi(token=token)
-    api.create_repo(
-        repo_id=repo_id, repo_type="dataset",
-        private=private, exist_ok=True,
-    )
-    api.upload_folder(
-        folder_path=str(dataset_dir),
-        repo_id=repo_id,
-        repo_type="dataset",
-    )
-    codebase_version = _lerobot_codebase_version(dataset_dir)
-    if codebase_version:
-        _tag_codebase_version(api, repo_id, codebase_version)
-    return PublishResult(
-        repo_id=repo_id, url=url, card_path=str(card_path),
-        n_files=n_files, dry_run=False,
-    )
+    try:
+        api = HfApi(token=token)
+        api.create_repo(
+            repo_id=repo_id, repo_type="dataset",
+            private=private, exist_ok=True,
+        )
+        api.upload_folder(
+            folder_path=str(dataset_dir),
+            repo_id=repo_id,
+            repo_type="dataset",
+            ignore_patterns=[*_NOT_UPLOADED, _CONFIG_FILE],
+        )
+        if _CONFIG_FILE in files:
+            api.upload_file(
+                path_or_fileobj=_config_without_paths(dataset_dir / _CONFIG_FILE),
+                path_in_repo=_CONFIG_FILE,
+                repo_id=repo_id,
+                repo_type="dataset",
+            )
+        codebase_version = _lerobot_codebase_version(dataset_dir)
+        if codebase_version:
+            _tag_codebase_version(api, repo_id, codebase_version)
+    except Exception as e:
+        message = _hub_problem(e, repo_id, token)
+        if message is None:
+            raise
+        raise PublishError(message) from e
+    return result
+
+
+def _config_without_paths(path: Path) -> bytes:
+    """``dataset_config.json`` with each bag's name in place of its path."""
+    raw = _load_json(path)
+    config = raw["config"] if isinstance(raw.get("config"), dict) else raw
+    refs = []
+    for ref in config.get("bag_refs") or []:
+        if isinstance(ref, dict) and "path" in ref:
+            ref = {**ref, "path": _bag_name(ref["path"])}
+        refs.append(_bag_name(ref) if isinstance(ref, str) else ref)
+    if refs:
+        config["bag_refs"] = refs
+    return json.dumps(raw, indent=2).encode()
+
+
+def _bag_name(path: str) -> str:
+    # The config may have been written on Windows.
+    return re.split(r"[/\\]", str(path).rstrip("/\\"))[-1]
+
+
+def _hub_problem(e: Exception, repo_id: str, token: str | None) -> str | None:
+    """What to do about a failed upload, or None if ``e`` isn't the Hub's
+    or the network's doing."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status == 401 or type(e).__name__ == "LocalTokenNotFoundError":
+        if token or _saved_token():
+            return ("Hugging Face didn't accept your token. Make a new one with write access at "
+                    "https://huggingface.co/settings/tokens, then run `hf auth login` or set HF_TOKEN.")
+        return "There is no Hugging Face token. Run `hf auth login`, or set HF_TOKEN."
+    if status == 403:
+        return (f"Your Hugging Face token can't write to {repo_id}. Check the owner's name, and that the "
+                f"token has write access.")
+    if type(e).__module__.split(".")[0] not in ("huggingface_hub", "httpx", "httpcore", "requests"):
+        return None
+    reason = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    return f"The upload to {repo_id} failed: {reason}. Run the same command to try again."
+
+
+def _saved_token() -> str | None:
+    try:
+        from huggingface_hub import get_token
+
+        return get_token()
+    except Exception:
+        return None

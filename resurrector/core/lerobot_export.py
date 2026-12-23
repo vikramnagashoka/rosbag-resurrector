@@ -18,8 +18,11 @@ Our job is the mapping from a bag to LeRobot frames:
   starts publishing JointState velocity late) takes its first later value
   there, because a NaN would make LeRobot's statistics for it NaN.
 - **Grid bounds** are ``[max(first_ts), min(last_ts)]`` across the selected
-  topics, so no topic is ever extrapolated before it starts or held past
-  the point where it stopped publishing. A field that stops for good
+  topics that have a camera image or a numeric field, so no topic is ever
+  extrapolated before it starts or held past
+  the point where it stopped publishing. The exception is a topic with one
+  message (a map, a goal), which holds from then on. When the bounds leave
+  out much of the recording, a warning names the topics that set them. A field that stops for good
   while its topic keeps publishing is held at its last value, also
   logged; one missing from some samples in between keeps its previous
   value, as the as-of join does.
@@ -37,12 +40,16 @@ after ``finalize()``). The output itself is grid-sized by definition.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import multiprocessing
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
@@ -51,6 +58,7 @@ import polars as pl
 
 from resurrector.core.paths import user_path
 from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
+    EpisodeMismatchError,
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
     MissingExtraError,
@@ -342,24 +350,75 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
         yield current
 
 
-def _time_bounds(view: "TopicView") -> tuple[int, int] | None:
+@dataclass
+class _Span:
+    """When a topic has messages, and what it gives a frame."""
+
+    topic: str
+    first: int
+    last: int
+    count: int
+    useful: bool  # has a camera image or a numeric field
+
+
+def _span(view: "TopicView") -> _Span | None:
+    """``view``'s span, or None if it has no messages."""
     first = last = None
-    for chunk in view.iter_chunks():
-        if chunk.height == 0:
-            continue
-        ts = chunk["timestamp_ns"]
-        lo, hi = int(ts.min()), int(ts.max())
+    count, useful = 0, view.is_image_topic
+    if view.is_image_topic:
+        parts = ((m.timestamp_ns, m.timestamp_ns, 1) for m in view.iter_messages())
+    else:
+        def scan():
+            nonlocal useful
+            for chunk in view.iter_chunks():
+                useful = useful or bool(numeric_columns(chunk.schema))
+                ts = chunk["timestamp_ns"]
+                yield int(ts.min()), int(ts.max()), len(ts)
+        parts = scan()
+    for lo, hi, n in parts:
         first = lo if first is None else min(first, lo)
         last = hi if last is None else max(last, hi)
-    return None if first is None else (first, last)
+        count += n
+    return None if first is None else _Span(view.name, first, last, count, useful)
 
 
-def _image_time_bounds(view: "TopicView") -> tuple[int, int] | None:
-    first = last = None
-    for msg in view.iter_messages():
-        first = msg.timestamp_ns if first is None else first
-        last = msg.timestamp_ns
-    return None if first is None else (first, last)
+# An episode that covers less of the topics' time than this gets a warning
+# naming the topics that cut it short.
+_SHORT_EPISODE = 0.9
+
+
+def _grid_bounds(bf: "BagFrame", spans: Sequence[_Span]) -> tuple[int, int]:
+    """The time range in which every topic has a value: from the last one's
+    first message to the first one's last message. A topic with one message
+    (a map, a robot description, a goal) holds from then on, so it doesn't
+    end the episode."""
+    late = max(spans, key=lambda s: s.first)
+    ending = [s for s in spans if s.count > 1]
+    early = min(ending, key=lambda s: s.last) if ending else max(spans, key=lambda s: s.last)
+    start, end = late.first, early.last
+    t0 = bf.metadata.start_time_ns
+
+    def at(ns: int) -> str:
+        return f"{(ns - t0) / 1e9:.1f} s"
+
+    if end < start:
+        raise ValueError(
+            f"{late.topic} starts at {at(start)}, after {early.topic} stops at {at(end)}, so no frame can hold "
+            f"both and nothing was exported. Leave one of them out: list the topics you want (-t, topics=[...])."
+        )
+    lo, hi = min(s.first for s in spans), max(s.last for s in spans)
+    if end - start < _SHORT_EPISODE * (hi - lo):
+        cuts = []
+        if start > lo:
+            cuts.append(f"{late.topic} starts at {at(start)}")
+        if end < hi:
+            cuts.append(f"{early.topic} stops at {at(end)}")
+        logger.warning(
+            "The episode covers %.1f s of the %.1f s these topics span, because every frame needs a value of "
+            "every topic and %s. To cover more, leave %s out: list the topics you want (-t, topics=[...]).",
+            (end - start) / 1e9, (hi - lo) / 1e9, " and ".join(cuts), "it" if len(cuts) == 1 else "them",
+        )
+    return start, end
 
 
 def _start_method_is_fork() -> bool:
@@ -414,10 +473,12 @@ def _resample_topics(
     would make LeRobot's statistics for the field NaN. Fields with no
     value at any frame are dropped.
     """
+    from resurrector.core.export import warn_left_out_of_export
+
     blocks: list[np.ndarray] = []
     names: list[str] = []
     for topic in topics:
-        bf[topic].warn_left_out()
+        warn_left_out_of_export([bf[topic]])
         chunks = iter(bf[topic].iter_chunks())
         first = next(chunks, None)
         if first is None:
@@ -478,7 +539,23 @@ def _match_field_order(ep: _Episode, names: tuple[list[str], list[str]]) -> _Epi
 
     state, state_names = _reorder(ep.state, ep.state_names, names[0])
     action, action_names = _reorder(ep.action, ep.action_names, names[1])
-    return _Episode(ep.grid, state, action, state_names, action_names, ep.image_views)
+    return replace(ep, state=state, action=action, state_names=state_names, action_names=action_names)
+
+
+def _spill(ep: _Episode, folder: Path) -> _Episode:
+    """``ep`` with its arrays on disk, read back as they are needed: every
+    bag is planned before the first is encoded, and holding all of them
+    would grow with the number of bags."""
+    folder.mkdir()
+
+    def stored(name: str, values: np.ndarray | None) -> np.ndarray | None:
+        if values is None or not values.size:
+            return values
+        np.save(folder / f"{name}.npy", values)
+        return np.load(folder / f"{name}.npy", mmap_mode="r")
+
+    return replace(ep, grid=stored("grid", ep.grid), state=stored("state", ep.state),
+                   action=stored("action", ep.action))
 
 
 def _plan_episode(
@@ -498,27 +575,28 @@ def _plan_episode(
             state_topics.append(t)
     act_topics = list(action_topics)
 
-    bounds = []
-    for t in [*state_topics, *act_topics]:
-        b = _time_bounds(bf[t])
-        if b is not None:
-            bounds.append(b)
-    for v in image_views:
-        b = _image_time_bounds(v)
-        if b is not None:
-            bounds.append(b)
-    if not bounds:
+    spans = {}
+    for t in [*state_topics, *act_topics, *(v.name for v in image_views)]:
+        span = _span(bf[t])
+        if span is None:
+            logger.warning("Topic %s has no messages in the exported range, so it is not in the dataset", t)
+        elif not span.useful:
+            logger.warning("Topic %s has no numeric fields; skipped for LeRobot", t)
+        spans[t] = span
+    if not any(spans.values()):
         # EmptyExportError (a ValueError): a time split skips such a window.
         from resurrector.core.exceptions import EmptyExportError
         from resurrector.core.export import bag_label
 
         raise EmptyExportError([*topics, *action_topics], bag_label(bf))
+    spans = {t: s for t, s in spans.items() if s is not None and s.useful}
+    if not spans:
+        raise ValueError("No numeric or image data in the selected topics")
+    state_topics = [t for t in state_topics if t in spans]
+    act_topics = [t for t in act_topics if t in spans]
+    image_views = [v for v in image_views if v.name in spans]
 
-    grid = build_grid(max(b[0] for b in bounds), min(b[1] for b in bounds), fps)
-    if len(grid) == 0:
-        raise ValueError(
-            "Selected topics do not overlap in time; nothing to export"
-        )
+    grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
     state, state_names = _resample_topics(bf, state_topics, grid)
     action, action_names = (None, [])
@@ -548,6 +626,75 @@ def _features(ep: _Episode, cam_shapes: dict[str, tuple[int, int, int]], use_vid
     return feats
 
 
+def _topic_features(ep: _Episode, topics: Sequence[str], sizes: dict[str, str]) -> dict[str, dict[str, str]]:
+    """What each topic gives a frame: ``{field: "state" or "action"}``, or
+    ``{"image size": "640x480"}`` for a camera."""
+    found = {t: {"image size": size} for t, size in sizes.items()}
+    # Longest first, so /arm/left/x is /arm/left's and not /arm's.
+    by_length = sorted(topics, key=len, reverse=True)
+    for part, names in (("state", ep.state_names), ("action", ep.action_names)):
+        for name in names:
+            topic = next(t for t in by_length if name.startswith(_label(t, "")))
+            found.setdefault(topic, {})[name[len(_label(topic, "")):]] = part
+    return found
+
+
+def _check_same_features(bags: Sequence[tuple[str, dict[str, dict[str, str]]]]) -> None:
+    """Raise :class:`EpisodeMismatchError` unless every bag's
+    :func:`_topic_features` are the first one's."""
+    first, want = bags[0]
+    differences = []
+    for bag, have in bags[1:]:
+        said = []
+        for topic in dict.fromkeys([*want, *have]):
+            a, b = want.get(topic), have.get(topic)
+            if a == b:
+                continue
+            if b is None:
+                said.append(f"has no data on {topic}")
+            elif a is None:
+                said.append(f"also has {topic}")
+            elif "image size" in a and "image size" in b:
+                said.append(f"has {topic} at {b['image size']} instead of {a['image size']}")
+            else:
+                lacks, extra = [f for f in a if f not in b], [f for f in b if f not in a]
+                said += [f"lacks {_some(lacks)} on {topic}"] if lacks else []
+                said += [f"also has {_some(extra)} on {topic}"] if extra else []
+        if said:
+            differences.append((bag, said))
+    if differences:
+        same = [t for t in want if all(have.get(t) == want[t] for _, have in bags)]
+        raise EpisodeMismatchError(first, differences, same)
+
+
+def _some(names: Sequence[str], n: int = 5) -> str:
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
+
+
+@contextlib.contextmanager
+def _quiet_encoder() -> Iterator[None]:
+    """Keep SVT-AV1's own information lines, about 20 per camera and
+    episode, off the terminal. Its errors still show."""
+    before = os.environ.get("SVT_LOG")
+    if before is None:
+        os.environ["SVT_LOG"] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("SVT_LOG", None)
+
+
+def _sort_stats(root: Path) -> None:
+    """Rewrite ``meta/stats.json`` with its keys in order. LeRobot builds it
+    from a set, so the same dataset would get another file, and another
+    hash in a version's manifest, on every export."""
+    stats = root / "meta" / "stats.json"
+    if stats.is_file():
+        data = json.loads(stats.read_text(encoding="utf-8"))
+        stats.write_text(json.dumps(data, indent=4, sort_keys=True), encoding="utf-8")
+
+
 def _remove_empty_image_dirs(root: Path) -> None:
     """Remove the empty ``images/`` spill directories LeRobot leaves behind.
 
@@ -570,18 +717,6 @@ def _remove_empty_image_dirs(root: Path) -> None:
             pass  # not empty
 
 
-def _prepare_root(root: Path) -> None:
-    """LeRobot's create() requires a non-existent root. Allow an empty dir."""
-    if root.exists():
-        if root.is_dir() and not any(root.iterdir()):
-            root.rmdir()
-        else:
-            raise FileExistsError(
-                f"LeRobot export target {root} already exists and is not empty. "
-                "Choose a new output directory."
-            )
-
-
 # ------------------------------------------------------------------ public
 
 def export_lerobot(
@@ -595,122 +730,170 @@ def export_lerobot(
     repo_id: str | None = None,
     robot_type: str | None = None,
     use_videos: bool = True,
+    overwrite: bool = False,
 ) -> LeRobotExportResult:
     """Write one LeRobot episode per bag into a new dataset at ``output_dir``.
+
+    The dataset appears there once it is complete, and replaces the one an
+    earlier export wrote there.
 
     Args:
         bags: One or more :class:`BagFrame`. Each becomes one episode; all
             must produce the same feature set (same topics/fields/cameras).
         topics: Topics to include; ``None`` = every topic in the first bag.
-        output_dir: Dataset root. Must not exist (an empty dir is accepted).
+        output_dir: Dataset root. May hold an earlier export, but no files
+            of your own.
         fps: Integer frame rate of the uniform grid.
         task: Natural-language task label attached to every frame.
         action_topics: Topics whose numeric fields form the ``action``
             vector instead of ``observation.state``.
         repo_id: LeRobot repo id stored in metadata (default ``local/<dir>``).
         use_videos: Encode cameras as MP4 (LeRobot default) vs PNG images.
+        overwrite: Also remove an earlier export's files that LeRobot's
+            layout has no place for (that export was another format).
 
     Raises:
         MissingExtraError: LeRobot isn't installed (an ImportError; see :func:`missing_lerobot_error`).
-        FileExistsError: ``output_dir`` exists and is non-empty.
+        FileExistsError: ``output_dir`` holds files no export of ours wrote,
+            or (``EarlierExportError``) one in another format.
         LeRobotFrameShapeError: A camera's frames are a size LeRobot
             mishandles (see the class); for the first bag, raised before
-            ``output_dir`` exists.
+            anything is written.
         LeRobotFrameFormatError: A camera's pixels aren't 8-bit (16-bit,
             float, ...) and can't become RGB losslessly; usually raised on
-            the topic's first frame, before ``output_dir`` exists.
-        Either error on a later frame or bag removes the partial dataset.
+            the topic's first frame, before anything is written.
+        After either error on a later frame or bag nothing is left behind.
         TopicNotFoundError: A bag lacks one of ``topics`` or
             ``action_topics``.
         EmptyExportError: A bag has no messages on the selected topics
             (a ``ValueError``).
-        ValueError: No overlapping data, episodes disagree on features,
+        EpisodeMismatchError: The bags don't have the same fields and image
+            sizes (a ``ValueError``). Raised before anything is encoded.
+        ValueError: No overlapping data,
             or a camera frame after decodable ones is in an encoding the
-            export can't read (the partial dataset is removed).
+            export can't read (nothing is left behind).
     """
-    LeRobotDataset = import_lerobot_dataset()
+    from resurrector.core.export import export_about, export_names
+    from resurrector.core.output_folder import output_folder
 
+    import_lerobot_dataset()
     if not bags:
         raise ValueError("export_lerobot needs at least one bag")
+    root = user_path(output_dir)
+    chosen = list(topics) if topics else list(bags[0].topic_names)
+    with output_folder(
+        root, export_names(chosen, "lerobot", True), overwrite=overwrite,
+        about=export_about("lerobot", chosen, bags), alone=True,
+    ) as folder:
+        result = write_lerobot(
+            [(bf, list(topics) if topics else list(bf.topic_names)) for bf in bags], folder, name=root.name,
+            fps=fps, task=task, action_topics=action_topics,
+            repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
+        )
+    result.path = root
+    return result
+
+
+def write_lerobot(
+    episodes: Sequence[tuple["BagFrame", Sequence[str]]],
+    root: Path,
+    *,
+    name: str,
+    fps: int = DEFAULT_FPS,
+    task: str = "rosbag episode",
+    action_topics: Sequence[str] = (),
+    repo_id: str | None = None,
+    robot_type: str | None = None,
+    use_videos: bool = True,
+    on_bag: Callable[[int, int, str], None] | None = None,
+) -> LeRobotExportResult:
+    """:func:`export_lerobot` of ``(bag, topics)`` pairs into ``root``, an
+    empty folder that the caller then moves to one called ``name``.
+    ``on_bag`` is called before each episode is encoded, with its number,
+    how many there are, and the bag's name."""
+    from resurrector.core.export import bag_label
+
+    LeRobotDataset = import_lerobot_dataset()
+
     fps = int(round(fps))
     if fps <= 0:
         raise ValueError(f"fps must be a positive integer, got {fps}")
-
-    root = user_path(output_dir)
-    _prepare_root(root)
-    repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', root.name) or 'dataset'}"
+    root.rmdir()  # LeRobot creates its own
+    repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', name) or 'dataset'}"
 
     dataset = None
-    expected_features: dict | None = None
     total_frames = 0
-    # Keep only the first episode's names: holding the _Episode itself would
-    # keep its whole frame grid alive through every later bag.
-    first_names: tuple[list[str], list[str]] | None = None
-    cam_keys: list[str] = []
-    try:
-        for bf in bags:
-            sel = list(topics) if topics else list(bf.topic_names)
-            ep = _plan_episode(bf, sel, action_topics, fps)
-            if first_names is not None:
-                ep = _match_field_order(ep, first_names)
-            keys = _camera_keys([v.name for v in ep.image_views])
-            streams = {keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
-            firsts = {k: next(it) for k, it in streams.items()}
-            cam_shapes = {k: tuple(int(x) for x in f.shape) for k, f in firsts.items()}
+    names = [Path(bag_label(bf)).name for bf, _ in episodes]
+    if len(set(names)) < len(names):
+        names = [str(bag_label(bf)) for bf, _ in episodes]
+    # Every bag is read and compared before the first is encoded: with
+    # video, encoding takes minutes per bag.
+    with tempfile.TemporaryDirectory(prefix="resurrector-lerobot-", ignore_cleanup_errors=True) as spill:
+        plans: list[_Episode] = []
+        contents = []
+        for bag, (bf, topics) in zip(names, episodes):
+            ep = _plan_episode(bf, topics, action_topics, fps)
+            if plans:
+                ep = _match_field_order(ep, (plans[0].state_names, plans[0].action_names))
+            shapes = {}
             for v in ep.image_views:
-                check_frame_shape(v.name, cam_shapes[keys[v.name]], use_videos,
-                                  bag=getattr(bf, "path", None))
-            feats = _features(ep, cam_shapes, use_videos)
+                shapes[v.name] = tuple(int(x) for x in next(frames_on_grid(v, ep.grid)).shape)
+                check_frame_shape(v.name, shapes[v.name], use_videos, bag=getattr(bf, "path", None))
+            contents.append((bag, _topic_features(
+                ep, [*topics, *action_topics], {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()},
+            )))
+            if not plans:
+                cam_keys = _camera_keys(list(shapes))
+                features = _features(ep, {cam_keys[t]: shape for t, shape in shapes.items()}, use_videos)
+            plans.append(_spill(ep, Path(spill) / str(len(plans))) if len(episodes) > 1 else ep)
+        _check_same_features(contents)
 
-            if dataset is None:
-                expected_features = feats
-                first_names = (ep.state_names, ep.action_names)
-                cam_keys = list(cam_shapes)
+        try:
+            with _quiet_encoder():
                 dataset = LeRobotDataset.create(
-                    repo_id=repo_id, fps=fps, features=feats, root=root,
+                    repo_id=repo_id, fps=fps, features=features, root=root,
                     robot_type=robot_type, use_videos=use_videos,
                 )
-            elif feats != expected_features:
-                raise ValueError(
-                    f"Bag {bf} produces a different feature set than the first "
-                    "bag; every episode in a LeRobot dataset must share features"
-                )
-
-            for i in range(len(ep.grid)):
-                frame: dict = {"task": task}
-                if ep.state_names:
-                    frame["observation.state"] = ep.state[i]
-                if ep.action is not None and ep.action_names:
-                    frame["action"] = ep.action[i]
-                for key, it in streams.items():
-                    frame[key] = firsts.pop(key) if key in firsts else next(it)
-                dataset.add_frame(frame)
-            # LeRobot encodes multiple cameras in a process pool. Under the
-            # spawn/forkserver start methods (macOS, Windows, Linux on 3.14+)
-            # each worker re-imports the caller's __main__, so a plain script
-            # without an `if __name__ == "__main__":` guard re-runs its own
-            # export and dies with BrokenProcessPool. Only fork is safe.
-            dataset.save_episode(parallel_encoding=_start_method_is_fork())
-            total_frames += len(ep.grid)
-    except BaseException:
-        if dataset is not None:
-            try:
-                dataset.finalize()
-            except Exception:
-                pass
-        shutil.rmtree(root, ignore_errors=True)
-        raise
-    dataset.finalize()
+                for i, (bag, ep) in enumerate(zip(names, plans), 1):
+                    if on_bag:
+                        on_bag(i, len(plans), bag)
+                    streams = {cam_keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
+                    for f in range(len(ep.grid)):
+                        frame: dict = {"task": task}
+                        if ep.state_names:
+                            frame["observation.state"] = np.array(ep.state[f])
+                        if ep.action_names:
+                            frame["action"] = np.array(ep.action[f])
+                        for key, images in streams.items():
+                            frame[key] = next(images)
+                        dataset.add_frame(frame)
+                    # LeRobot encodes multiple cameras in a process pool. Under the
+                    # spawn/forkserver start methods (macOS, Windows, Linux on 3.14+)
+                    # each worker re-imports the caller's __main__, so a plain script
+                    # without an `if __name__ == "__main__":` guard re-runs its own
+                    # export and dies with BrokenProcessPool. Only fork is safe.
+                    dataset.save_episode(parallel_encoding=_start_method_is_fork())
+                    total_frames += len(ep.grid)
+        except BaseException:
+            if dataset is not None:
+                try:
+                    dataset.finalize()
+                except Exception:
+                    pass
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        dataset.finalize()
     _remove_empty_image_dirs(root)
+    _sort_stats(root)
 
     logger.info("Wrote LeRobot dataset: %d episode(s), %d frames @ %d fps -> %s",
-                len(bags), total_frames, fps, root)
+                len(episodes), total_frames, fps, name)
     return LeRobotExportResult(
         path=root,
-        episodes=len(bags),
+        episodes=len(episodes),
         frames=total_frames,
         fps=fps,
-        state_names=first_names[0] if first_names else [],
-        action_names=first_names[1] if first_names else [],
-        camera_keys=cam_keys,
+        state_names=plans[0].state_names,
+        action_names=plans[0].action_names,
+        camera_keys=list(cam_keys.values()),
     )

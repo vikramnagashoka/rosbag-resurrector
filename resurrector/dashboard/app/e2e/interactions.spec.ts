@@ -9,6 +9,7 @@ import {
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
   EXPORT_FAILED_COLUMN_LINES,
+  NOTHING_LEFT_OUT,
   RLDS_NO_WHEEL_REASON,
   UVX_NOTE,
   UV_TOOL_UPGRADE_NOTE,
@@ -350,10 +351,10 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
 
-    // Stats — table with the sampled-points footer.
+    // Stats — the footer says how many messages the numbers come from.
     await page.getByRole('button', { name: /Statistics/ }).click()
     await expect(page.locator('.nb-table').first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(/sampled points/)).toBeVisible()
+    await expect(page.getByText(/^From all \d+ messages/)).toBeVisible()
 
     // Sync — aligned head() via /api/bags/:id/sync.
     await page.getByRole('button', { name: /Synchronize/ }).click()
@@ -725,6 +726,18 @@ test.describe('Copy-paste commands name this install', () => {
     await expect(copy).toHaveAttribute('title', want)
     await copy.click()
     await expect.poll(copied).toEqual([want])
+
+    // Over plain http from another machine there is no clipboard. Would
+    // catch: a TypeError, and a button that says Copied with nothing copied.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      document.execCommand = () => false
+    })
+    await copy.click()   // back from "Copied" after 1.5 s
+    const command = page.getByLabel(/Press (⌘C|Ctrl\+C) to copy this command/)
+    await expect(command).toBeFocused()
+    await expect(command).toHaveValue(want)
+    expect(await command.evaluate((el: HTMLInputElement) => el.selectionEnd! - el.selectionStart!)).toBe(want.length)
   })
 
   test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
@@ -1225,7 +1238,7 @@ async function expectLerobotExportControlsHonest(page: Page, modal: Locator) {
   const sent: URL[] = []
   await page.route(/\/api\/bags\/\d+\/export\?/, async route => {
     sent.push(new URL(route.request().url()))
-    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot' } })
+    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot', ...NOTHING_LEFT_OUT } })
   })
   await exportButton.click()
   await expect.poll(() => sent.length).toBe(1)
@@ -1444,7 +1457,7 @@ async function expectFailureShownOnce(page: Page, inline: Locator, text: string,
 async function expectFailedColumnsExplained(page: Page, modal: Locator) {
   await page.route(
     /\/api\/bags\/\d+\/export\?/,
-    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry' }),
+    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry', ...NOTHING_LEFT_OUT }),
   )
   const exportButton = modal.getByRole('button', { name: 'Export', exact: true })
   await modal.locator('select:has(option[value="csv"])').selectOption('csv')
@@ -1536,7 +1549,7 @@ test.describe('Trim popover when columns fail to serialize', () => {
     const popover = page.locator('div:has(> h2:text-is("Trim & export"))')
     await expect(popover).toBeVisible()
     await page.route(/\/api\/bags\/\d+\/trim$/, successThenFailureThenSuccess({
-      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim',
+      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim', ...NOTHING_LEFT_OUT,
     }))
     await popover.locator('select:has(option[value="csv"])').selectOption('csv')
     const exportButton = popover.getByRole('button', { name: 'Export', exact: true })
@@ -1609,8 +1622,8 @@ test.describe('Datasets page when columns fail to serialize', () => {
     await page.route(
       new RegExp(`/api/datasets/${name}/versions/v1/export$`),
       successThenFailureThenSuccess(
-        { name, version: 'v1', output: '/tmp/e2e-ds-first' },
-        { name, version: 'v1', output: '/tmp/e2e-ds-retry' },
+        { name, version: 'v1', output: '/tmp/e2e-ds-first', ...NOTHING_LEFT_OUT },
+        { name, version: 'v1', output: '/tmp/e2e-ds-retry', ...NOTHING_LEFT_OUT },
       ),
     )
     await page.goto('/n/datasets')
@@ -1944,10 +1957,10 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText('resurrector agent install --for claude')
   })
 
-  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser }) => {
+  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser, baseURL }) => {
     // Would catch: the pick lost on reload, or a blocked localStorage
     // (private window, policy) throwing and blanking the Help page.
-    const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const ctx = await browser.newContext({ baseURL })
     const page = await ctx.newPage()
     await page.goto('/n/help')
     await card(page).getByRole('tab', { name: 'Codex' }).click()
@@ -1957,7 +1970,7 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page)).toContainText('only in projects you trust')
     await ctx.close()
 
-    const blocked = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const blocked = await browser.newContext({ baseURL })
     await blocked.addInitScript(() => {
       Object.defineProperty(window, 'localStorage', {
         configurable: true,

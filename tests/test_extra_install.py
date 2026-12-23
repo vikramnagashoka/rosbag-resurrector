@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import pickle
+import re
 import shlex
 import shutil
 import subprocess
@@ -167,6 +168,22 @@ class TestToolInstallers:
         assert shlex.split(install.command) == [*head, "rosbag-resurrector[vision,watch]", "resurrector"]
         assert "temporary copy" in install.note and "#" not in install.command
 
+    @pytest.mark.parametrize("parts,xdg", [
+        ((".cache", "pipx", "d059dc3"), None),
+        (("Library", "Caches", "pipx", "d059dc3"), None),
+        (("scratch", "pipx", "d059dc3"), "scratch"),
+        (("pipx", "Cache", "d059dc3"), None),  # Windows
+        ((".local", "pipx", "venvs", "rosbag-resurrector"), "scratch"),
+    ])
+    def test_pipx_run_is_found_in_the_user_cache(self, at, tmp_path, monkeypatch, parts, xdg):
+        """Would have caught: pipx 1.x's `pipx run` taken for a venv, so the install command
+        it was told to run changed a folder pipx deletes."""
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        if xdg:
+            monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / xdg))
+        at(*parts)
+        assert invocation.install_kind() == ("pipx" if "venvs" in parts else "pipx-run")
+
     def test_pixi_adds_to_the_project_manifest(self, at, tmp_path, monkeypatch):
         at("rosproj", ".pixi", "envs", "default")
         (tmp_path / "rosproj" / "pixi.toml").write_text("")
@@ -179,44 +196,78 @@ class TestToolInstallers:
         at("home", ".pixi", "envs", "tools")
         assert " -m pip install " in invocation.extra_install_command("vision")
 
+    @pytest.fixture
+    def desktop(self, at, monkeypatch):
+        """``desktop(*commands)``: this is the standalone app, on a machine that has only ``commands``."""
+        def _desktop(*commands, platform=((3, 12), "Linux", "x86_64")):
+            from resurrector.core import export
+            at("RosBag Resurrector.app", "Contents", "MacOS")
+            monkeypatch.setattr(sys, "frozen", True, raising=False)
+            monkeypatch.setattr(invocation.shutil, "which", lambda n: f"/bin/{n}" if n in commands else None)
+            monkeypatch.setattr(invocation, "_python_starts", lambda path: path is not None)
+            monkeypatch.setattr(export, "_running_platform", lambda: platform)
+        return _desktop
+
     @pytest.mark.parametrize("have,tool", [
-        ({"pipx", "uv"}, ["pipx", "install"]),
-        (set(), ["pipx", "install"]),
-        ({"uv"}, ["uv", "tool", "install"]),
+        (("pipx", "uv"), ["pipx", "install"]),
+        ((), ["uv", "tool", "install"]),
+        (("uv",), ["uv", "tool", "install"]),
     ])
-    def test_desktop_app_installs_the_package(self, at, monkeypatch, have, tool):
-        at("RosBag Resurrector.app", "Contents", "MacOS")
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(invocation.shutil, "which", lambda name: f"/bin/{name}" if name in have else None)
+    def test_desktop_app_installs_the_package(self, desktop, have, tool):
+        desktop(*have)
         install = invocation.extra_install("vision")
         assert shlex.split(install.command) == [*tool, REQ]
         assert "desktop app" in install.note
+        # A user with neither tool is told where to get one.
+        assert ("docs.astral.sh/uv" in install.note) == (not have)
 
-    @pytest.mark.parametrize("extra,platform,python", [
-        ("lerobot", ((3, 12), "Darwin", "arm64"), "3.12"),
-        ("all-exports", ((3, 12), "Darwin", "arm64"), "3.13"),
-        ("all-exports", ((3, 12), "Darwin", "x86_64"), "3.12"),
+    @pytest.mark.parametrize("extra,have,command", [
+        # Ubuntu 24.04 with apt's pipx, which refuses a bare 3.12 as well as a missing 3.13.
+        ("all-exports", ("pipx", "python3.12"), "pipx install --python python3.12"),
+        ("lerobot", ("pipx", "python3.12"), "pipx install --python python3.12"),
+        # Debian 12 and Ubuntu 22.04: fine for tensorflow, too old for LeRobot.
+        ("all-exports", ("pipx", "python3.11"), "pipx install --python python3.11"),
+        ("lerobot", ("pipx", "uv", "python3.10"), "uv tool install --python 3.12"),
+        # Homebrew's newest Python has no tensorflow wheel.
+        ("all-exports", ("pipx", "python3.14"), "uv tool install --python 3.13"),
+        ("lerobot", ("pipx", "python3.14"), "pipx install --python python3.14"),
+        # The newest of several.
+        ("all-exports", ("pipx", "python3.11", "python3.13", "python3.14"), "pipx install --python python3.13"),
+        ("lerobot", (), "uv tool install --python 3.12"),
     ])
-    def test_desktop_app_pins_a_python_the_extra_installs_on(self, at, monkeypatch, extra, platform, python):
-        """The app's bundled 3.12 says nothing about pipx's default Python (Homebrew's is
-        3.14+, where tensorflow has no wheel; an older one is below LeRobot's 3.12 floor)."""
-        from resurrector.core import export
-        at("RosBag Resurrector.app", "Contents", "MacOS")
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
-        monkeypatch.setattr(export, "_running_platform", lambda: platform)
+    def test_desktop_app_names_a_python_that_is_here_or_uv(self, desktop, extra, have, command):
+        """Would catch: `pipx install --python 3.13` where there is no 3.13. pipx stops with
+        "No executable for the provided Python version '3.13' found in PATH"."""
+        desktop(*have)
         install = invocation.extra_install(extra)
-        assert shlex.split(install.command) == ["pipx", "install", "--python", python, f"rosbag-resurrector[{extra}]"]
+        assert install.command == f"{command} 'rosbag-resurrector[{extra}]'"
+        assert ("docs.astral.sh/uv" in install.note) == (command.startswith("uv") and "uv" not in have)
 
-    def test_desktop_app_lerobot_error_installs_on_312(self, at, monkeypatch):
+    def test_desktop_app_on_an_intel_mac_stops_at_tensorflows_last_python(self, desktop):
+        desktop("pipx", "python3.13", "python3.12", platform=((3, 12), "Darwin", "x86_64"))
+        assert "--python python3.12 " in invocation.extra_install("all-exports").command
+
+    def test_a_python_that_only_prints_an_error_does_not_count(self, tmp_path):
+        """pyenv puts python3.12 on PATH for a version it has but isn't using."""
+        shim = tmp_path / "python3.12"
+        shim.write_text("#!/bin/sh\necho 'pyenv: python3.12: command not found' >&2\nexit 127\n")
+        shim.chmod(0o755)
+        assert not invocation._python_starts(str(shim))
+        assert not invocation._python_starts(None)
+        assert invocation._python_starts(sys.executable)
+
+    def test_the_newest_python_offered_is_one_the_package_is_tested_on(self):
+        text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+        minors = [int(m) for m in re.findall(r"Python :: 3\.(\d+)", text)]
+        assert invocation._NEWEST_PYTHON == (3, max(minors))
+
+    def test_desktop_app_lerobot_error_installs_on_312(self, desktop):
         from resurrector.core.lerobot_export import missing_lerobot_error
-        at("RosBag Resurrector.app", "Contents", "MacOS")
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
-        e = missing_lerobot_error((3, 12))
-        assert e.python_where == ""
-        assert str(e).startswith("LeRobot export needs the [lerobot] extra (Python 3.12+). "
-                                 "Install with: pipx install --python 3.12 'rosbag-resurrector[lerobot]'")
+        desktop("pipx", "python3.12")
+        for app_python in ((3, 12), (3, 11)):  # the app's own Python doesn't matter
+            e = missing_lerobot_error(app_python)
+            assert e.python_where == ""
+            assert "Install with: pipx install --python python3.12 'rosbag-resurrector[lerobot]'" in str(e)
 
 
 def _pipx(at, tmp_path, package_or_url=None, pip_args=(), name="rosbag-resurrector"):
@@ -614,7 +665,7 @@ class TestLibraryMessages:
         _blocked(monkeypatch, "anthropic")
         with pytest.raises(MissingExtraError) as ei:
             _llm_narrative({}, "model")
-        assert str(ei.value) == f"The copilot needs the anthropic SDK. Install with: {uv_tool('copilot')}"
+        assert str(ei.value) == f"The AI summary needs the anthropic SDK. Install with: {uv_tool('copilot')}"
 
     @pytest.mark.parametrize("python", [(3, 12), (3, 11)], ids=["py312", "py311"])
     def test_lerobot(self, uv_tool, monkeypatch, python):

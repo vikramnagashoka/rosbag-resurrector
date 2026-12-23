@@ -19,6 +19,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { copyText } from '../lib/copyText'
 
 interface Props {
   bagId: number
@@ -104,10 +105,9 @@ export default function JupyterButton({
         ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}/${topics[0].replace(/^\//, '').replace(/\//g, '_')}.parquet")\ndf.head()`
         : `import polars as pl\nfrom pathlib import Path\nfor f in Path(r"${r.output}").glob("*.parquet"):\n    print(f.name, pl.read_parquet(f).shape)`
 
-      try {
-        await navigator.clipboard.writeText(snippet)
+      if (await copyText(snippet)) {
         toast.push('info', 'Python snippet copied to clipboard')
-      } catch {
+      } else {
         toast.push('warn', `Snippet (copy manually): ${snippet}`)
       }
 

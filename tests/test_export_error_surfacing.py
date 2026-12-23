@@ -109,7 +109,9 @@ def bag(tmp_dir):
 def failing_writer(monkeypatch):
     """``failing_writer(fmt)`` makes that format's writer fail its
     FAILURES columns the way a real writer does: it writes the file, then
-    raises ExportError. Returns the list the paths it wrote go into."""
+    raises ExportError. Returns the list the final paths go into: the
+    writer's own is in the hidden folder the export moves out of, which no
+    message may name."""
     paths: list[Path] = []
 
     def install(fmt: str) -> list[Path]:
@@ -118,7 +120,7 @@ def failing_writer(monkeypatch):
                 pass
             filepath = output_path / f"{name}.{EXT[fmt]}"
             filepath.touch()
-            paths.append(filepath)
+            paths.append(Path(*(p for p in filepath.parts if not p.startswith(".resurrector-partial-"))))
             raise ExportError(list(FAILURES[fmt]), filepath)
 
         monkeypatch.setattr(export_mod, f"_stream_{fmt}", failing)
@@ -262,7 +264,7 @@ class TestCli:
         (["--split", "train=most"], None, 2,
          "--split 'train=most': ratio must be numeric"),
         (["--split", "train=1.0", "--split-strategy", "stratified"], None, 1,
-         "stratified split is not yet supported"),
+         "Export failed: The stratified split isn't implemented. Use 'time' or 'random'."),
         ([], FileExistsError("/data/out/imu_data.csv already exists"), 1,
          "Export failed: /data/out/imu_data.csv already exists"),
         ([], ImportError("CSV export needs csvkit: pip install csvkit"), 1,
@@ -818,7 +820,7 @@ class TestApi:
 
     def test_successful_export_response_unchanged(self, api, tmp_dir):
         """Control: with the real writer the same request still succeeds
-        with export_bag's usual body."""
+        with export_bag's usual body, which says what isn't in the files."""
         out = tmp_dir / "ok"
         client, bag_id = api
         r = client.post(
@@ -826,5 +828,6 @@ class TestApi:
             params={"topics": "/imu/data", "format": "csv", "output_dir": str(out)},
         )
         assert r.status_code == 200, r.text
-        assert r.json() == {"status": "completed", "output_path": str(out)}
+        assert r.json() == {"status": "completed", "output_path": str(out),
+                            "skipped_topics": [], "fields_left_out": []}
         assert (out / "imu_data.csv").is_file()

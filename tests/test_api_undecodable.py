@@ -65,7 +65,7 @@ def test_reading_fields_is_a_422_naming_the_topic(setup):
     detail = r.json()["detail"]
     assert detail["code"] == "undecodable_topics"
     assert detail["topics"][0]["topic"] == "/gizmo"
-    assert "notice above the notebook" in detail["message"]
+    assert "at the top of the bag's notebook" in detail["message"]
     r = client.get(f"/api/bags/{bag_id}/sync", params={"topics": "/gizmo,/widget"})
     assert r.status_code == 422, r.text
     assert client.get(f"/api/bags/{bag_id}/topics/widget").status_code == 200
@@ -80,7 +80,7 @@ def test_export_422_then_skip(setup):
     r = client.post(f"/api/bags/{bag_id}/export",
                     params={"output_dir": str(out), "skip_undecodable": "true"})
     assert r.status_code == 200, r.text
-    assert sorted(p.name for p in out.iterdir()) == ["widget.parquet"]
+    assert [p.name for p in out.glob("[!.]*")] == ["widget.parquet"]
 
 
 def test_load_a_msg_folder(setup):

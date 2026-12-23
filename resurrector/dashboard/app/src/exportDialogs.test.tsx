@@ -14,6 +14,9 @@ import {
   ALL_EXPORTS_NO_WHEEL_DESCRIPTION,
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
+  LEFT_OUT,
+  NOTHING_LEFT_OUT,
+  PIXELS_NOTE,
   RLDS_NOT_INSTALLED_REASON,
   RLDS_NO_WHEEL_REASON,
   UV_TOOL_UPGRADE_NOTE,
@@ -24,7 +27,7 @@ import {
 
 // POST /api/bags/{id}/export body, as resurrector/dashboard/api.py
 // export_bag returns it.
-const BACKEND_EXPORT_RESPONSE = { status: 'completed', output_path: '/data/exports/run_7' }
+const BACKEND_EXPORT_RESPONSE = { status: 'completed', output_path: '/data/exports/run_7', ...NOTHING_LEFT_OUT }
 
 type Dialog = typeof ClassicExportDialog
 const dialogs: Array<[string, Dialog]> = [
@@ -32,10 +35,10 @@ const dialogs: Array<[string, Dialog]> = [
   ['notebook', NotebookExportDialog],
 ]
 
-function renderDialog(Dialog: Dialog) {
+function renderDialog(Dialog: Dialog, topics = ['/imu/data', '/joint_states'], imageTopics: string[] = []) {
   return render(
     <ErrorToastProvider>
-      <Dialog bagId={7} availableTopics={['/imu/data', '/joint_states']} onClose={() => {}} />
+      <Dialog bagId={7} availableTopics={topics} imageTopics={imageTopics} onClose={() => {}} />
     </ErrorToastProvider>,
   )
 }
@@ -85,6 +88,50 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     const toasts = screen.getAllByRole('alert').map(a => a.textContent)
     expect(toasts).toContain('Exported to /data/exports/run_7')
     expect(toasts.join('\n')).not.toContain('undefined')
+  })
+
+  it('says what the files do not hold', async () => {
+    // Would catch: a topic with no messages, or a camera's pixels, missing
+    // from an export that only says "Exported to ...".
+    exportBag.mockResolvedValueOnce({ ...BACKEND_EXPORT_RESPONSE, ...LEFT_OUT })
+    renderDialog(Dialog)
+    fireEvent.click(exportButton())
+    const left = await within(dialogBox()).findByTestId('export-leftovers')
+    expect(left).toHaveTextContent('No messages, so no data: /tf.')
+    expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
+    expect(screen.getByRole('alert').textContent)
+      .toBe('Exported to /data/exports/run_7. Not in it: 1 topic with no messages; some fields of /front.')
+
+    fireEvent.click(exportButton())
+    await waitFor(() => expect(exportBag).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByTestId('export-result')).toBeInTheDocument())
+    expect(screen.queryByTestId('export-leftovers')).toBeNull()
+  })
+
+  it('a preset picks cameras by message type, not by name', async () => {
+    // Would catch: training-tabular dropping /depth/points (a point cloud)
+    // and keeping /front (a camera), and camera-only the other way round.
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
+    renderDialog(Dialog, ['/imu/data', '/depth/points', '/front'], ['/front'])
+    const presets = (await screen.findByRole('option', { name: /^training-tabular/ })).parentElement!
+    const checked = () => screen.getAllByRole('checkbox', { name: /^\// })
+      .filter(c => (c as HTMLInputElement).checked).map(c => c.parentElement!.textContent)
+    fireEvent.change(presets, { target: { value: 'training-tabular' } })
+    expect(checked()).toEqual(['/imu/data', '/depth/points'])
+    fireEvent.change(presets, { target: { value: 'camera-only' } })
+    expect(checked()).toEqual(['/front'])
+  })
+
+  it('says why Export is off when no topic is checked', async () => {
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
+    renderDialog(Dialog)
+    const presets = (await screen.findByRole('option', { name: 'camera-only' })).parentElement!
+    fireEvent.change(presets, { target: { value: 'camera-only' } })
+    expect(exportButton()).toBeDisabled()
+    expect(dialogBox()).toHaveTextContent('This bag has no camera topics, which is all this preset exports.')
+    fireEvent.change(presets, { target: { value: 'training-tabular' } })
+    screen.getAllByRole('checkbox', { name: /^\// }).forEach(c => fireEvent.click(c))
+    expect(dialogBox()).toHaveTextContent('Choose at least one topic.')
   })
 
   it('announces a success once: the toast, not the dialog line too', async () => {

@@ -633,6 +633,11 @@ def test_report_json_is_capped_with_totals(many, tmp_path):
     assert p["probable_cause_reasons_total"] == 240 and len(p["probable_cause_reasons"]) == REPORT_JSON_CAP
     # The report file keeps everything.
     assert (tmp_path / "r.html").read_text().count("time_gaps") >= 240
+    # Would catch: "probable_cause": "known", which names no cause (AGT-26).
+    assert "ap of " in p["probable_cause"] and p["probable_cause_certainty"] == "known"
+    said = " ".join(r.stderr.split()) if "probable cause" in r.stderr else " ".join(
+        run("report", many, "-o", tmp_path / "r.html").stdout.split())
+    assert "probable cause: /" in said and "(certainty: known)" in said
 
 
 @pytest.mark.parametrize("flags,says", [
@@ -673,5 +678,8 @@ def test_export_json_lists_only_this_runs_files(bags, tmp_path):
     first = json.loads(run("export", bags["a"], "-t", "/imu/data", "-o", out, "--json", "-").stdout)
     assert [f["file"] for f in first["files"]] == ["imu_data.parquet"] and first["files_total"] == 1
     assert first["bytes"] == (out / "imu_data.parquet").stat().st_size
-    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", "-").stdout)
+    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--overwrite",
+                            "--json", "-").stdout)
     assert [f["file"] for f in second["files"]] == ["joint_states.parquet"]
+    # Only what the first export wrote was replaced.
+    assert sorted(p.name for p in out.iterdir() if p.name[0] != ".") == ["joint_states.parquet", "notes.txt", "old"]

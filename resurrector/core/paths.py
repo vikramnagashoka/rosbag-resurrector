@@ -21,7 +21,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from resurrector.core.exceptions import PathNotAllowedError
+from resurrector.core.exceptions import InvalidNameError, PathNotAllowedError
 
 HOME_ENV = "RESURRECTOR_HOME"
 DB_PATH_ENV = "RESURRECTOR_DB_PATH"
@@ -41,6 +41,23 @@ def user_path(path: str | os.PathLike) -> Path:
     starts with the character (``~$draft.mcap``) is left alone.
     """
     return Path(os.path.expanduser(path))
+
+
+def check_name(kind: str, name: object) -> None:
+    """Raise :class:`InvalidNameError` unless ``name`` can be a ``kind``
+    ("dataset", "version", "split") name: a folder on any system, and one
+    part of a dashboard address."""
+    ok = isinstance(name, str) and 0 < len(name) <= 100 and all(c.isalnum() or c in _NAME_MARKS for c in name)
+    if not ok or name.strip(". ") != name:
+        raise InvalidNameError(kind, name)
+
+
+_NAME_MARKS = " ._-+@()',"
+
+
+def is_folder_name(name: str) -> bool:
+    """True unless ``name`` would put a folder somewhere else (``a/b``, ``..``)."""
+    return name not in ("", ".", "..") and not any(sep in name for sep in "/\\")
 
 
 def resurrector_home() -> Path:
@@ -101,6 +118,25 @@ def lands_on_filesystem_root(entry: str) -> bool:
     return _is_filesystem_root(resolved)
 
 
+def temp_root() -> Path | None:
+    """The OS temp folder as an allowed root, or None when there is none.
+
+    ``tempfile.gettempdir()`` looks for a folder it can *write*, and raises
+    when a sandbox allows no writes (``codex exec`` runs shell commands that
+    way). Bags already in the temp folder can still be read there, so it is
+    named the way ``gettempdir`` would name it.
+    """
+    try:
+        return Path(tempfile.gettempdir()).resolve()
+    except FileNotFoundError:
+        pass
+    for raw in (os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP"), "/tmp"):
+        if raw and os.path.isabs(raw) and os.path.isdir(raw):
+            found = Path(raw).resolve()
+            return None if _is_filesystem_root(found) else found
+    return None
+
+
 # Read the env var on every call rather than at import time so tests (and
 # users) can override it after the module is loaded.
 def resolve_allowed_roots() -> list[Path]:
@@ -108,8 +144,8 @@ def resolve_allowed_roots() -> list[Path]:
 
     ``RESURRECTOR_ALLOWED_ROOTS`` (os.pathsep-separated, ``~`` expanded)
     replaces the defaults: the home folder (unless it is ``/``, see
-    :func:`home_root`), the OS temp folder, the working folder (unless it is
-    ``/``, see :func:`working_folder`) and
+    :func:`home_root`), the OS temp folder (see :func:`temp_root`), the
+    working folder (unless it is ``/``, see :func:`working_folder`) and
     ``RESURRECTOR_HOME``, where the dashboard's Jupyter button writes its
     exports. A relative entry follows the working folder and is dropped when
     that lands on ``/`` (see :func:`lands_on_filesystem_root`); if nothing
@@ -119,11 +155,8 @@ def resolve_allowed_roots() -> list[Path]:
     parts = [r.strip() for r in raw.split(os.pathsep) if r.strip()]
     if parts:
         return [Path(r).expanduser().resolve() for r in parts if not lands_on_filesystem_root(r)]
-    defaults = {
-        Path(tempfile.gettempdir()).resolve(),
-        resurrector_home().resolve(),
-    }
-    defaults.update(p for p in (home_root(), working_folder()) if p is not None)
+    defaults = {resurrector_home().resolve()}
+    defaults.update(p for p in (temp_root(), home_root(), working_folder()) if p is not None)
     return list(defaults)
 
 

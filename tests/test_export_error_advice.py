@@ -18,8 +18,8 @@ The rules (see ExportError's docstring):
 - ``untyped_first_chunk`` (Parquet): in the file as all null; HDF5 and
   Zarr keep its later values.
 - ``type_change``: removed by HDF5/Zarr/npz; kept by Parquet (null from
-  the failing chunk on) and RLDS (left out of those steps). No advice:
-  no other format takes the values either.
+  the failing chunk on). No advice: no other format takes the values
+  either.
 - ``no_missing_value``: not in the file; no advice.
 """
 
@@ -59,7 +59,7 @@ ALL_KINDS = [
 ]
 SUFFIXES = {
     ".parquet": "parquet", ".csv": "csv", ".h5": "hdf5", ".zarr": "zarr",
-    ".npz": "numpy", ".tfrecord": "rlds", ".bin": None,
+    ".npz": "numpy", "": "rlds", ".bin": None,
 }
 
 
@@ -79,9 +79,9 @@ def test_advice_follows_kind_and_format(suffix, kind):
     column (Parquet can't add one either), HDF5 advice for an HDF5 file,
     or advice for a type change no format would take."""
     out = Path("/data/out") / f"t{suffix}"
-    err = ExportError([ExportColumnFailure("c", "TypeError", "why", kind)], out)
-    text = str(err)
     fmt = SUFFIXES[suffix]
+    err = ExportError([ExportColumnFailure("c", "TypeError", "why", kind)], out, *(["rlds"] if fmt == "rlds" else []))
+    text = str(err)
     assert err.format == fmt
     wants_parquet = kind == FAILURE_UNSTORABLE and fmt != "parquet"
     wants_hdf5 = kind in (FAILURE_LATE_COLUMN, FAILURE_UNTYPED) and fmt not in ("hdf5", "zarr")
@@ -89,11 +89,10 @@ def test_advice_follows_kind_and_format(suffix, kind):
     assert (PARQUET_ADVICE in text) is wants_parquet
     assert (HDF5_ADVICE in text) is wants_hdf5
     assert text.count("Parquet") == (1 if wants_parquet else 0)
-    kept = (fmt == "parquet" and kind in (FAILURE_UNTYPED, FAILURE_TYPE_CHANGE)) or (
-        fmt == "rlds" and kind == FAILURE_TYPE_CHANGE
-    )
+    kept = fmt == "parquet" and kind in (FAILURE_UNTYPED, FAILURE_TYPE_CHANGE)
     assert (KEPT in text) is kept
-    assert (NOT_IN_FILE in text) is (not kept)
+    # An RLDS export is a folder, not a file.
+    assert (NOT_IN_FILE.replace("file", "dataset" if fmt == "rlds" else "file") in text) is (not kept)
     assert "  - c: TypeError: why\n" in text
     assert "The export stopped there, so any later topics, splits or bags were not exported." in text
 

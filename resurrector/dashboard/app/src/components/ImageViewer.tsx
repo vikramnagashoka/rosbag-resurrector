@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react'
 import { api } from '../api'
+import { useFrameError } from '../lib/useFrameError'
 
 interface Props {
   bagId: number
@@ -8,25 +9,27 @@ interface Props {
   initialFrame?: number
 }
 
+// Camera frames of one topic. The parent keys it by topic, so another topic
+// starts at its own first frame.
 export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 0 }: Props) {
   const [currentFrame, setCurrentFrame] = useState(
     () => Math.min(Math.max(0, Math.trunc(initialFrame) || 0), Math.max(0, totalFrames - 1)),
   )
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
 
   const url = useMemo(
     () => api.frameUrl(bagId, topic, currentFrame, 640),
     [bagId, topic, currentFrame],
   )
 
-  // Thumbnail strip — 10 evenly-spaced frames across the recording.
-  const thumbs = useMemo(() => {
-    if (totalFrames < 2) return [0]
-    return Array.from({ length: 10 }, (_, i) =>
-      Math.min(totalFrames - 1, Math.floor((i / 9) * (totalFrames - 1))),
-    )
-  }, [totalFrames])
+  const { error, onError } = useFrameError(url)
+
+  // Thumbnail strip — up to 10 evenly-spaced frames across the recording.
+  const thumbs = useMemo(
+    () => [...new Set(Array.from({ length: 10 }, (_, i) =>
+      Math.floor((i / 9) * Math.max(0, totalFrames - 1))))],
+    [totalFrames],
+  )
 
   return (
     <div
@@ -54,21 +57,18 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
         }}
       >
         {error ? (
-          <div style={{ color: '#f85149', fontSize: 13 }}>{error}</div>
+          <div role="alert" style={{ color: '#f85149', fontSize: 13, padding: 16 }}>{error}</div>
         ) : (
           <img
             key={url}
             src={url}
             alt={`Frame ${currentFrame}`}
             style={{ maxWidth: '100%', maxHeight: 480 }}
-            onLoad={() => {
-              setLoading(false)
-              setError(null)
-            }}
+            onLoad={() => setLoading(false)}
             onLoadStart={() => setLoading(true)}
             onError={() => {
               setLoading(false)
-              setError(`Could not load frame ${currentFrame}`)
+              onError()
             }}
           />
         )}
@@ -98,6 +98,7 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
         </button>
         <input
           type="range"
+          aria-label="Frame"
           min={0}
           max={totalFrames - 1}
           value={currentFrame}
@@ -135,15 +136,15 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
         }}
       >
         {thumbs.map(idx => (
-          <img
+          <button
             key={idx}
-            src={api.frameUrl(bagId, topic, idx, 120)}
-            alt={`Thumb ${idx}`}
             onClick={() => setCurrentFrame(idx)}
+            aria-label={`Go to frame ${idx + 1}`}
+            aria-current={currentFrame === idx}
             style={{
-              width: 80,
-              height: 60,
-              objectFit: 'cover',
+              padding: 0,
+              flexShrink: 0,
+              background: '#0d1117',
               cursor: 'pointer',
               border:
                 currentFrame === idx
@@ -152,7 +153,13 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
               borderRadius: 4,
               opacity: currentFrame === idx ? 1 : 0.7,
             }}
-          />
+          >
+            <img
+              src={api.frameUrl(bagId, topic, idx, 120)}
+              alt=""
+              style={{ display: 'block', width: 80, height: 60, objectFit: 'contain' }}
+            />
+          </button>
         ))}
       </div>
     </div>

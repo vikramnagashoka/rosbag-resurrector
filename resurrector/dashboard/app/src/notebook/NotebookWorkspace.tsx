@@ -1,40 +1,50 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, UndecodableTopicInfo } from '../api'
+import { api, CapabilityMap, Bag, ApiError, ScanError, UndecodableTopicInfo } from '../api'
 import {
-  Notebook, Folder, HealthTier, CellType, Cell, nextCellId, nextFolderId,
+  Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
 } from './types'
-import { notebooksFromBags, attachBagToNotebook } from './build'
-import { buildCatalog, filterCatalog, CommandEntry } from './commands'
-import CommandPalette from './CommandPalette'
+import { attachBagToNotebook } from './build'
+import {
+  FOLDERS_KEY, applyStorageEvent, forgetNotebook, isBagNotebook, lastOpened, loadNotebooks, mergeNewBags,
+  openShared, readFolders, readShared, rememberOpened, saveFolders, saveNotebook, sameSaved, shareUrl,
+} from './store'
+import { buildCatalog, matchCommands, CommandEntry } from './commands'
+import CommandPalette, { PALETTE_ROWS, paletteRowId } from './CommandPalette'
+import { isMac } from './CopyCommand'
+import { copyText } from '../lib/copyText'
+import { scanLine } from '../lib/scanSummary'
+import ScanErrors from '../components/ScanErrors'
 import CellFeed from './CellFeed'
 import ExportDialog from './ExportDialog'
 import DecoderNotice from './DecoderNotice'
 
 // The notebook workspace: rail + header + cell feed + docked command bar.
-// PR 1 wires it to real indexed bags and adds the cell framework + the
-// `health` cell. Command palette (full), plot/stats/sync/image/search/scene
-// cells, linked cursor, and Explain land in later PRs.
+//
+// Every indexed bag has a notebook, and the user can add more. Cells and
+// folders are kept in this browser (store.ts), so they survive a reload and
+// a visit to another page. The address names the open notebook (/n/<id>).
 
 const TIER_VARS: Record<HealthTier, { color: string; bg: string }> = {
   good: { color: 'var(--nb-health-good)', bg: 'var(--nb-health-good-bg)' },
   warn: { color: 'var(--nb-health-warn)', bg: 'var(--nb-health-warn-bg)' },
   bad: { color: 'var(--nb-health-bad)', bg: 'var(--nb-health-bad-bg)' },
+  none: { color: 'var(--nb-health-none)', bg: 'var(--nb-health-none-bg)' },
 }
 
-// Links to the classic (dark-themed) workflow pages that don't yet have a
-// notebook-cell equivalent. Kept in the rail so nothing is unreachable from
-// the notebook workspace. These navigate out to the classic ClassicLayout.
-// All warm-themed notebook pages under /n. Cross-bag Compare is the
-// in-notebook Compare cell, so the old /compare + /compare-runs pages
-// aren't linked here.
-const RAIL_LINKS = [
+// The notebook's own pages, and the older ones for what only they have.
+// Comparing bags is a cell (see the Compare bags suggestion).
+const RAIL_LINKS: { to: string; label: string; glyph: string; title?: string }[] = [
   { to: '/n/library', label: 'Library', glyph: '▤' },
   { to: '/n/datasets', label: 'Datasets', glyph: '⊞' },
   { to: '/n/bridge', label: 'Bridge', glyph: '⇉' },
   { to: '/n/help', label: 'Help & Docs', glyph: '?' },
+  {
+    to: '/classic', label: 'Classic pages', glyph: '◧',
+    title: 'Open the older pages: Explorer with bookmarks and trim, Compare runs, search across all bags',
+  },
 ]
 
 // Suggestion chips. `type` is the cell they add (null = not wired yet —
@@ -52,12 +62,15 @@ const SUGGESTIONS: { label: string; type: CellType | null }[] = [
   { label: 'Query', type: 'query' },
 ]
 
+const newNotebookId = () => `nb-${Date.now()}`
+
 export default function NotebookWorkspace() {
-  const { notebookId } = useParams()   // /n/<id> preselects that notebook (e.g. from the Library)
+  const { notebookId } = useParams()
+  const { hash } = useLocation()
+  const navigate = useNavigate()
   const [notebooks, setNotebooks] = useState<Notebook[]>([])
   const [bags, setBags] = useState<Bag[]>([])   // indexed bags, for the attach picker
   const [folders, setFolders] = useState<Folder[]>([])
-  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({})
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
   // The rail "+" popover (New notebook / New folder / Scan folder).
   const [addMenuOpen, setAddMenuOpen] = useState(false)
@@ -66,17 +79,26 @@ export default function NotebookWorkspace() {
   const [scanPath, setScanPath] = useState('')
   const [scanBusy, setScanBusy] = useState(false)
   const [scanMsg, setScanMsg] = useState<string | null>(null)
+  const [scanErrors, setScanErrors] = useState<ScanError[]>([])
   // Bag-picker single-file upload state (per active notebook attach flow).
   const [uploadBusy, setUploadBusy] = useState(false)
   const [uploadErr, setUploadErr] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const [activeId, setActiveId] = useState<string | null>(null)
+  // The notebook /n opens, when the address names none.
+  const [startId, setStartId] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteRow, setPaletteRow] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  // False once the browser refuses to keep notebooks (blocked or full).
+  const [storageOk, setStorageOk] = useState(true)
   // Real system status for the rail footer (replaces the old fake bars).
   const [caps, setCaps] = useState<CapabilityMap | null>(null)
   const [copied, setCopied] = useState(false)
+  // The link, on the page, when it couldn't be put on the clipboard.
+  const [shareText, setShareText] = useState<string | null>(null)
+  const [linkProblem, setLinkProblem] = useState<string | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
   // Per bag id: topics with no decoder (fetched when a bag's notebook opens),
   // whether the user chose "Health only" for them, and the line shown once
@@ -85,37 +107,93 @@ export default function NotebookWorkspace() {
   const [healthOnly, setHealthOnly] = useState<Record<number, boolean>>({})
   const [decodedNote, setDecodedNote] = useState<Record<number, string>>({})
   // Per-cell UI state, keyed by cell id.
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [runtime, setRuntime] = useState<Record<string, number>>({})
-  // Linked time-cursor: a shared fraction 0–1 of the plot/bag time range.
-  // Cells on "Own time" (in `unlinked`) use their own `localCursor` instead.
+  // Linked time cursor, in seconds from the bag's start. Cells on "Own time"
+  // use their own `localCursor` instead.
   const [cursor, setCursor] = useState<number | null>(null)
   const [localCursor, setLocalCursor] = useState<Record<string, number>>({})
-  const [unlinked, setUnlinked] = useState<Record<string, boolean>>({})
-  // Plot brush selection per cell (fractions), for the header command string.
-  const [sel, setSel] = useState<Record<string, { a: number; b: number } | null>>({})
   const inputRef = useRef<HTMLInputElement>(null)
   const feedRef = useRef<HTMLDivElement>(null)
   // Last seen (notebook id, cell count) — drives the append auto-scroll.
   const prevCells = useRef<{ id: string | null; n: number }>({ id: null, n: 0 })
+
+  // Each notebook and the folders as storage has them, so only a real change
+  // is written, and a change another tab wrote isn't written back.
+  const saved = useRef<{ notebooks: Map<string, Notebook>; folders: Folder[] } | null>(null)
 
   useEffect(() => {
     let cancelled = false
     api.listBags()
       .then(loaded => {
         if (cancelled) return
+        const kept = loadNotebooks(loaded)
+        saved.current = { notebooks: new Map(kept.notebooks.map(n => [n.id, n])), folders: kept.folders }
         setBags(loaded)
-        const nbs = notebooksFromBags(loaded)
-        setNotebooks(nbs)
-        // Honor a /n/<id> deep-link (e.g. opening a bag from the Library),
-        // else default to the first notebook.
-        const preferred = notebookId && nbs.some(n => n.id === notebookId) ? notebookId : nbs[0]?.id
-        setActiveId(preferred ?? null)
+        setNotebooks(kept.notebooks)
+        setFolders(kept.folders)
+        setStorageOk(kept.storage)
+        const last = lastOpened()
+        setStartId((kept.notebooks.find(n => n.id === last) ?? kept.notebooks[0])?.id ?? null)
       })
-      .catch(() => { /* empty rail shown on failure */ })
+      .catch(e => { if (!cancelled) setLoadError(String(e?.message ?? e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [])
+
+  // Save what changed as it changes: leaving the page needs no goodbye.
+  useEffect(() => {
+    const was = saved.current
+    if (!was) return
+    let ok: boolean | null = null
+    for (const nb of notebooks) {
+      const before = was.notebooks.get(nb.id)
+      if (before && sameSaved(before, nb)) continue
+      ok = saveNotebook(nb) && ok !== false
+      was.notebooks.set(nb.id, nb)
+    }
+    if (was.folders !== folders) {
+      ok = saveFolders(folders) && ok !== false
+      was.folders = folders
+    }
+    if (ok !== null) setStorageOk(ok)
+  }, [notebooks, folders])
+
+  // Another tab of this browser changed a notebook: show it here too.
+  useEffect(() => {
+    function onStorage(e: StorageEvent) {
+      const was = saved.current
+      if (!was) return
+      if (e.key === FOLDERS_KEY) {
+        was.folders = readFolders()
+        setFolders(was.folders)
+        return
+      }
+      setNotebooks(prev => {
+        const next = applyStorageEvent(e, prev, bags)
+        if (!next) return prev
+        for (const nb of next) if (!prev.includes(nb)) was.notebooks.set(nb.id, nb)
+        return next
+      })
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [bags])
+
+  // A share link carries its notebook after the #. Open it, then drop that
+  // part: the address names the notebook from there on.
+  useEffect(() => {
+    if (loading || loadError || !hash.startsWith('#nb=')) return
+    const shared = readShared(hash)
+    if (!shared) {
+      setLinkProblem('This link is cut off or damaged, so its notebook can’t be read. Copy it again with Share.')
+      navigate('/n', { replace: true })
+      return
+    }
+    const opened = openShared(shared, notebooks, bags, newNotebookId)
+    setNotebooks(opened.notebooks)
+    navigate(`/n/${opened.openId}`, { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hash, loading, loadError])
 
   // Real capability status for the rail footer.
   useEffect(() => {
@@ -132,15 +210,25 @@ export default function NotebookWorkspace() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         inputRef.current?.focus()
-        setPaletteOpen(true)
+        setPaletteOpen(true)   // the whole list, to browse with the arrow keys
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const activeId = notebookId ?? startId
   const active = notebooks.find(n => n.id === activeId) ?? null
   const activeBagId = active?.bagId
+  const openNotebook = (id: string) => { setLinkProblem(null); navigate(`/n/${id}`) }
+
+  useEffect(() => {
+    if (active) rememberOpened(active.id)
+    // Another notebook is another recording: its clock starts over.
+    setCursor(null)
+    setShareText(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id])
 
   function applyUndecodable(bagId: number, list: UndecodableTopicInfo[]) {
     const names = list.map(t => t.topic)
@@ -197,25 +285,10 @@ export default function NotebookWorkspace() {
   }, [active, active?.cells.length])
 
   const catalog = useMemo(() => buildCatalog(active), [active])
-  const filtered = useMemo(() => {
-    const base = filterCatalog(catalog, query)
-    // Free-form fallback: whatever the user typed can always run as a query
-    // cell (sandboxed Polars expression). Appended last so real catalog
-    // matches keep the Enter shortcut; when nothing matches, this is the
-    // top entry and Enter opens the query cell with their text.
-    const q = query.trim()
-    if (q && active?.bagId) {
-      const topic = plottableTopics(active)[0]
-      base.push({
-        id: '__query', kind: 'query',
-        cmd: `query(${q.length > 30 ? `${q.slice(0, 30)}…` : q})`,
-        description: 'Run as a free Polars expression in a query cell',
-        keywords: '',
-        makeCell: () => ({ id: nextCellId(), type: 'query', topic, expression: q }),
-      })
-    }
-    return base
-  }, [catalog, query, active])
+  const matches = useMemo(() => (active ? matchCommands(query, catalog, active) : []), [catalog, query, active])
+  const paletteShown = paletteOpen && active?.bagId != null
+  // The list got shorter under the highlight.
+  const row = Math.min(paletteRow, Math.min(matches.length, PALETTE_ROWS) - 1)
 
   function appendCell(cell: Cell) {
     if (!active) return
@@ -225,15 +298,22 @@ export default function NotebookWorkspace() {
   }
 
   function runEntry(e: CommandEntry) {
+    if (!e.makeCell) return   // the row says what's wrong; keep the text to fix
     appendCell(e.makeCell())
     setQuery('')
     setPaletteOpen(false)
+    setPaletteRow(0)
   }
 
   function onInputKeyDown(ev: React.KeyboardEvent) {
-    if (ev.key === 'Enter' && filtered.length) {
+    if (ev.key === 'Enter' && matches.length && (paletteShown || query.trim())) {
       ev.preventDefault()
-      runEntry(filtered[0])
+      runEntry(matches[row])
+    } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault()
+      const n = Math.min(matches.length, PALETTE_ROWS)
+      if (!paletteShown) { setPaletteOpen(true); setPaletteRow(0) }
+      else if (n) setPaletteRow((row + (ev.key === 'ArrowDown' ? 1 : n - 1)) % n)
     } else if (ev.key === 'Escape') {
       setPaletteOpen(false)
       inputRef.current?.blur()
@@ -241,15 +321,29 @@ export default function NotebookWorkspace() {
   }
 
   function newNotebook(folderId: string | null = null) {
-    const id = `nb-${Date.now()}`
+    const id = newNotebookId()
     const blank: Notebook = {
       id, title: 'Untitled investigation', folderId, bag: '—',
-      health: 0, tier: 'warn', durationLabel: '—', durationSec: 0, startNs: 0,
+      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
       topicCount: 0, messageCount: 0, bagTopics: [], cells: [],
     }
     setNotebooks(prev => [...prev, blank])
-    setActiveId(id)
+    openNotebook(id)
     setAddMenuOpen(false)
+  }
+
+  // Only for notebooks the user made; a bag's own stays with its bag.
+  function deleteNotebook(nb: Notebook) {
+    const n = nb.cells.length
+    if (n && !window.confirm(`Delete “${nb.title}” and its ${n} cell${n === 1 ? '' : 's'}?`)) return
+    forgetNotebook(nb)
+    saved.current?.notebooks.delete(nb.id)
+    const rest = notebooks.filter(x => x.id !== nb.id)
+    setNotebooks(rest)
+    if (nb.id === activeId) {
+      setStartId(rest[0]?.id ?? null)
+      navigate(rest.length ? `/n/${rest[0].id}` : '/n', { replace: true })
+    }
   }
 
   // Bind an indexed bag to the active (blank) notebook so it has data to
@@ -258,16 +352,10 @@ export default function NotebookWorkspace() {
     setNotebooks(prev => prev.map(n => (n.id === nbId ? attachBagToNotebook(n, bag) : n)))
   }
 
-  // Merge freshly-indexed bags in without disturbing existing notebooks,
-  // folders, or blank investigations. Only bags that don't already back a
-  // notebook get a new starter notebook.
   function mergeBags(loaded: Bag[]) {
     setBags(loaded)
-    setNotebooks(prev => {
-      const have = new Set(prev.map(n => n.bagId).filter(Boolean) as number[])
-      const additions = notebooksFromBags(loaded.filter(b => !have.has(b.id)))
-      return additions.length ? [...prev, ...additions] : prev
-    })
+    setNotebooks(prev => mergeNewBags(prev, loaded))
+    setStartId(id => id ?? (loaded.length ? `nb-bag-${loaded[0].id}` : null))
   }
 
   // Rail "Scan folder": bulk-import every bag under a server-side directory.
@@ -275,13 +363,13 @@ export default function NotebookWorkspace() {
     ev.preventDefault()
     const path = scanPath.trim()
     if (!path || scanBusy) return
-    setScanBusy(true); setScanMsg(null)
+    setScanBusy(true); setScanMsg(null); setScanErrors([])
     try {
       const res = await api.triggerScan(path)
       const loaded = await api.listBags()
       mergeBags(loaded)
-      const failed = res.errors.length ? `, ${res.errors.length} failed` : ''
-      setScanMsg(`Indexed ${res.indexed} of ${res.scanned} bag(s)${failed}.`)
+      setScanMsg(scanLine(path, res))
+      setScanErrors(res.errors)
       if (res.indexed > 0) setScanPath('')
     } catch (e) {
       setScanMsg(e instanceof ApiError ? e.message : `Scan failed: ${String(e)}`)
@@ -332,7 +420,7 @@ export default function NotebookWorkspace() {
   }
 
   function toggleFolder(id: string) {
-    setCollapsedFolders(prev => ({ ...prev, [id]: !prev[id] }))
+    setFolders(prev => prev.map(f => (f.id === id ? { ...f, collapsed: !f.collapsed } : f)))
   }
 
   function addCell(type: CellType) {
@@ -358,8 +446,6 @@ export default function NotebookWorkspace() {
         : n,
     ))
   }
-  const setCellTopic = (id: string, topic: string) => patchCell(id, { topic })
-  const setCellFrame = (id: string, frame: number) => patchCell(id, { frame })
 
   function removeCell(cellId: string) {
     if (!active) return
@@ -368,41 +454,30 @@ export default function NotebookWorkspace() {
     ))
   }
 
-  function toggleCollapse(cellId: string) {
-    setCollapsed(prev => ({ ...prev, [cellId]: !prev[cellId] }))
-  }
-
   // The cursor a given cell reads: its own when unlinked, else the shared one.
-  const cursorForCell = (cellId: string): number | null =>
-    unlinked[cellId] ? (localCursor[cellId] ?? null) : cursor
+  const cursorFor = (cell: Cell): number | null =>
+    cell.ownTime ? (localCursor[cell.id] ?? null) : cursor
 
   // Hovering a cell writes the cursor — shared if linked, local if not.
-  function moveCursor(cellId: string, frac: number | null) {
-    if (unlinked[cellId]) {
-      if (frac != null) setLocalCursor(prev => ({ ...prev, [cellId]: frac }))
+  function moveCursor(cell: Cell, sec: number | null) {
+    if (cell.ownTime) {
+      if (sec != null) setLocalCursor(prev => ({ ...prev, [cell.id]: sec }))
     } else {
-      setCursor(frac)
+      setCursor(sec)
     }
   }
 
   // Flip a cell between Shared time and Own time. Switching to Own seeds its
   // local cursor from the current shared one so it doesn't jump.
-  function toggleLink(cellId: string) {
-    setUnlinked(prev => {
-      const nowUnlinked = !prev[cellId]
-      if (nowUnlinked && cursor != null) {
-        setLocalCursor(lc => ({ ...lc, [cellId]: cursor }))
-      }
-      return { ...prev, [cellId]: nowUnlinked }
-    })
+  function toggleLink(cell: Cell) {
+    if (!cell.ownTime && cursor != null) setLocalCursor(lc => ({ ...lc, [cell.id]: cursor }))
+    patchCell(cell.id, { ownTime: !cell.ownTime })
   }
 
-  const setCellSel = (cellId: string, s: { a: number; b: number } | null) =>
-    setSel(prev => ({ ...prev, [cellId]: s }))
-
-  // "Open frame" from a search result → append an image cell at that frame.
+  // "Open frame" from a search result → append an image cell at that frame,
+  // on its own time so the linked cursor doesn't take it elsewhere.
   function openFrame(_bagId: number, topic: string, frameIndex: number) {
-    appendCell({ id: nextCellId(), type: 'image', topic, frame: frameIndex })
+    appendCell({ id: nextCellId(), type: 'image', topic, frame: frameIndex, ownTime: true })
   }
 
   function setCellRuntime(cellId: string, ms: number) {
@@ -422,16 +497,20 @@ export default function NotebookWorkspace() {
         role="button"
         tabIndex={0}
         className={`nb-list-item${nb.id === activeId ? ' active' : ''}`}
-        onClick={() => setActiveId(nb.id)}
-        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveId(nb.id) } }}
+        aria-current={nb.id === activeId ? 'true' : undefined}
+        onClick={() => openNotebook(nb.id)}
+        onKeyDown={e => {
+          if (e.target !== e.currentTarget) return   // a key for the select or ✕ inside
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openNotebook(nb.id) }
+        }}
       >
         <div className="nb-item-title">
-          <span className="nb-dot" style={{ background: TIER_VARS[nb.tier].color }} />
+          <span className="nb-dot" title={nb.health.title} style={{ background: TIER_VARS[nb.health.tier].color }} />
           {nb.title}
         </div>
         <div className="nb-item-file">{nb.bag}</div>
         <div className="nb-item-row">
-          <span className="nb-item-cells">{nb.cells.length} cells</span>
+          <span className="nb-item-cells">{nb.cells.length} cell{nb.cells.length === 1 ? '' : 's'}</span>
           {folders.length > 0 && (
             <select
               className="nb-move-select"
@@ -446,6 +525,14 @@ export default function NotebookWorkspace() {
               ))}
             </select>
           )}
+          {!isBagNotebook(nb.id) && (
+            <button
+              className="nb-item-del"
+              title="Delete this notebook"
+              aria-label={`Delete ${nb.title}`}
+              onClick={e => { e.stopPropagation(); deleteNotebook(nb) }}
+            >✕</button>
+          )}
         </div>
       </div>
     )
@@ -453,13 +540,18 @@ export default function NotebookWorkspace() {
 
   const topLevel = notebooks.filter(n => !n.folderId)
 
-  // Copy the current workspace URL. Honest, in-scope "Share" for a
-  // localhost dev tool — no server-side notebook persistence to link to yet.
-  function shareLink() {
-    const url = window.location.href
-    const done = () => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).then(done).catch(done)
-    else done()
+  // The link carries the notebook itself, so it opens in another browser
+  // that reaches this dashboard. No account and no server copy.
+  async function shareLink() {
+    if (!active) return
+    const url = shareUrl(active, window.location.origin)
+    if (await copyText(url)) {
+      setShareText(null)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } else {
+      setShareText(url)
+    }
   }
 
   // Rail footer status derived from real capabilities.
@@ -511,7 +603,7 @@ export default function NotebookWorkspace() {
           <form className="nb-scan-form" onSubmit={runScan}>
             <div className="nb-scan-head">
               <span>Scan a folder for bags</span>
-              <button type="button" className="nb-scan-x" title="Close" onClick={() => { setScanOpen(false); setScanMsg(null) }}>×</button>
+              <button type="button" className="nb-scan-x" title="Close" onClick={() => { setScanOpen(false); setScanMsg(null); setScanErrors([]) }}>×</button>
             </div>
             <input
               className="nb-scan-input"
@@ -524,12 +616,24 @@ export default function NotebookWorkspace() {
             <button type="submit" className="nb-scan-go" disabled={scanBusy || !scanPath.trim()}>
               {scanBusy ? 'Scanning…' : 'Scan + import all'}
             </button>
-            {scanMsg && <div className="nb-scan-msg">{scanMsg}</div>}
+            {scanMsg && <div className="nb-scan-msg" role="status">{scanMsg}</div>}
+            <ScanErrors errors={scanErrors} className="nb-scan-errors" />
           </form>
         )}
 
         <div className="nb-list">
-          {notebooks.length === 0 && folders.length === 0 && !loading && (
+          {loadError && (
+            <div className="nb-rail-note" role="alert">
+              Couldn’t load your bags: {loadError}. Reload the page to try again.
+            </div>
+          )}
+          {!storageOk && (
+            <div className="nb-rail-note" role="alert">
+              This browser isn’t saving notebooks (site storage is blocked or full).
+              They last until you leave or reload; Share gives you a link that holds one.
+            </div>
+          )}
+          {notebooks.length === 0 && folders.length === 0 && !loading && !loadError && (
             <div style={{ padding: '10px 11px', fontSize: 12, color: 'var(--nb-text-faint)' }}>
               No indexed bags yet. Use <strong>+ → Scan folder</strong> to import a directory of bags.
             </div>
@@ -538,7 +642,7 @@ export default function NotebookWorkspace() {
           {/* Folder groups first, each collapsible with its own new-notebook + */}
           {folders.map(f => {
             const kids = notebooks.filter(n => n.folderId === f.id)
-            const isCollapsed = !!collapsedFolders[f.id]
+            const isCollapsed = !!f.collapsed
             return (
               <div className="nb-folder" key={f.id}>
                 <div className="nb-folder-head">
@@ -593,7 +697,7 @@ export default function NotebookWorkspace() {
         <nav className="nb-railnav">
           <div className="nb-railnav-label">MORE TOOLS</div>
           {RAIL_LINKS.map(l => (
-            <Link key={l.to} to={l.to} className="nb-railnav-item" title={`Open ${l.label} (classic view)`}>
+            <Link key={l.to} to={l.to} className="nb-railnav-item" title={l.title ?? `Open ${l.label}`}>
               <span className="nb-railnav-glyph">{l.glyph}</span>{l.label}
             </Link>
           ))}
@@ -631,7 +735,9 @@ export default function NotebookWorkspace() {
       <div className="nb-col">
         <header className="nb-header">
           <div>
-            <div className="nb-title">{active?.title ?? (loading ? 'Loading…' : 'No notebook')}</div>
+            <div className="nb-title">
+              {active?.title ?? (loading ? 'Loading…' : notebookId && !loadError ? 'Notebook not found' : 'No notebook')}
+            </div>
             {active && !active.bagId && (
               <div className="nb-header-meta">
                 <span className="nb-bag-chip nb-bag-chip-empty">no bag attached</span>
@@ -643,10 +749,11 @@ export default function NotebookWorkspace() {
                 <span className="nb-bag-chip">{active.bag}</span>
                 <span
                   className="nb-health-pill"
-                  style={{ color: TIER_VARS[active.tier].color, background: TIER_VARS[active.tier].bg }}
+                  title={active.health.title}
+                  style={{ color: TIER_VARS[active.health.tier].color, background: TIER_VARS[active.health.tier].bg }}
                 >
-                  <span className="nb-dot" style={{ background: TIER_VARS[active.tier].color }} />
-                  {active.health}
+                  <span className="nb-dot" style={{ background: TIER_VARS[active.health.tier].color }} />
+                  {active.health.label}
                 </span>
                 <span className="nb-duration">
                   {active.durationLabel} · {active.topicCount} topics · {active.messageCount.toLocaleString()} msgs
@@ -657,7 +764,8 @@ export default function NotebookWorkspace() {
           <div className="nb-header-actions">
             <button
               className="nb-btn"
-              title="Copy a link to this workspace"
+              disabled={!active}
+              title="Copy a link that holds this notebook. It opens in any browser that can reach this dashboard."
               onClick={shareLink}
             >{copied ? 'Copied ✓' : 'Share'}</button>
             <button
@@ -669,8 +777,23 @@ export default function NotebookWorkspace() {
           </div>
         </header>
 
+        {shareText && (
+          <div className="nb-share-row" role="alert">
+            <label htmlFor="nb-share-link">
+              The browser didn’t allow copying. Press {isMac() ? '⌘C' : 'Ctrl+C'} to copy this link:
+            </label>
+            <input
+              id="nb-share-link" readOnly autoFocus value={shareText}
+              onFocus={e => e.currentTarget.select()}
+              onKeyDown={e => { if (e.key === 'Escape') setShareText(null) }}
+            />
+            <button className="nb-btn" onClick={() => setShareText(null)}>Close</button>
+          </div>
+        )}
+
         <div className="nb-feed" ref={feedRef}>
           <div className="nb-feed-inner">
+            {linkProblem && <div className="nb-rail-note" role="alert">{linkProblem}</div>}
             {activeBagId != null && (
               <DecoderNotice
                 key={activeBagId}
@@ -691,6 +814,12 @@ export default function NotebookWorkspace() {
               // Blank investigation — bind it to an indexed bag before analysis.
               <div className="nb-bagpick">
                 <div className="nb-bagpick-title">Point this notebook at a bag</div>
+                {active.bagPath && (
+                  <div className="nb-bagpick-sub">
+                    It was made with <strong>{active.bagPath}</strong>, which isn’t in this library.
+                    {active.cells.length > 0 && ` Its ${active.cells.length} cell${active.cells.length === 1 ? '' : 's'} run again on the bag you pick.`}
+                  </div>
+                )}
                 <div className="nb-bagpick-sub">
                   Pick one already in your library, or import a new bag. Either way its
                   topics, health, and duration load in.
@@ -733,11 +862,10 @@ export default function NotebookWorkspace() {
                   <div className="nb-bagpick-list">
                     {bags.map(b => {
                       const file = b.path.split(/[/\\]/).pop() || b.path
-                      const score = b.health_score ?? 0
-                      const tier: HealthTier = score >= 90 ? 'good' : score >= 80 ? 'warn' : 'bad'
+                      const health = bagHealth(b)
                       return (
                         <button key={b.id} className="nb-bagpick-item" onClick={() => attachBag(active.id, b)}>
-                          <span className="nb-dot" style={{ background: TIER_VARS[tier].color }} />
+                          <span className="nb-dot" title={health.title} style={{ background: TIER_VARS[health.tier].color }} />
                           <span className="nb-bagpick-name">{file}</span>
                           <span className="nb-bagpick-meta">
                             {b.topics.length} topics · {b.message_count.toLocaleString()} msgs
@@ -747,6 +875,14 @@ export default function NotebookWorkspace() {
                     })}
                   </div>
                 )}
+              </div>
+            ) : !active && notebookId && !loading && !loadError ? (
+              <div className="nb-empty">
+                <div className="nb-empty-title">This browser has no notebook “{notebookId}”</div>
+                <div className="nb-empty-sub">
+                  Notebooks are kept in the browser they were made in. To open one here, use Share
+                  there and paste the link. Or pick a notebook on the left.
+                </div>
               </div>
             ) : !active || active.cells.length === 0 ? (
               <div className="nb-empty">
@@ -765,21 +901,13 @@ export default function NotebookWorkspace() {
                 pointcloudTopics={pointcloudTopics(active)}
                 frameCountFor={t => topicMessageCount(active, t)}
                 sceneTimeNs={active.startNs + Math.round(active.durationSec * 0.5 * 1e9)}
-                collapsed={collapsed}
                 runtime={runtime}
-                cursorForCell={cursorForCell}
-                isUnlinked={id => !!unlinked[id]}
-                selForCell={id => sel[id] ?? null}
-                durationSec={active.durationSec}
-                onToggleCollapse={toggleCollapse}
+                cursorFor={cursorFor}
                 onDelete={removeCell}
                 onRuntime={setCellRuntime}
-                onSetTopic={setCellTopic}
-                onSetFrame={setCellFrame}
                 onPatchCell={patchCell}
                 onCursor={moveCursor}
                 onToggleLink={toggleLink}
-                onSelect={setCellSel}
                 onOpenFrame={openFrame}
               />
             )}
@@ -788,17 +916,21 @@ export default function NotebookWorkspace() {
 
         <div className="nb-cmdbar">
           <div className="nb-cmdbar-inner">
-            {paletteOpen && query.trim() && active && (
-              <CommandPalette entries={filtered} onRun={runEntry} />
-            )}
+            {paletteShown && <CommandPalette entries={matches} active={row} onRun={runEntry} />}
             <div className="nb-cmd-input-row">
               <span className="nb-cmd-caret">&gt;</span>
               <input
                 ref={inputRef}
                 className="nb-cmd-input"
                 value={query}
-                onChange={e => { setQuery(e.target.value); setPaletteOpen(true) }}
-                onFocus={() => setPaletteOpen(true)}
+                role="combobox"
+                aria-label="Command"
+                aria-expanded={paletteShown}
+                aria-controls="nb-palette"
+                aria-autocomplete="list"
+                aria-activedescendant={paletteShown && matches.length ? paletteRowId(row) : undefined}
+                onChange={e => { setQuery(e.target.value); setPaletteOpen(!!e.target.value.trim()); setPaletteRow(0) }}
+                onFocus={() => { if (query.trim()) setPaletteOpen(true) }}
                 onBlur={() => setPaletteOpen(false)}
                 onKeyDown={onInputKeyDown}
                 disabled={!active?.bagId}
@@ -807,7 +939,7 @@ export default function NotebookWorkspace() {
                   : 'type a query — bf["/topic"].plot(), .sync([...]), .health(), search("…")'}
                 spellCheck={false}
               />
-              <span className="nb-cmd-keyhint" title="Press ⌘K (Ctrl+K) to focus, ⏎ to run">
+              <span className="nb-cmd-keyhint" title="⌘K (Ctrl+K) lists the commands, ↑ ↓ choose, ⏎ runs">
                 {query.trim() ? '⏎ run' : '⌘K'}
               </span>
             </div>
@@ -836,6 +968,7 @@ export default function NotebookWorkspace() {
             .map(t => t.name)
             .filter(t => !(active.undecodableTopics ?? []).includes(t))}
           undecodableTopics={active.undecodableTopics ?? []}
+          imageTopics={imageTopics(active)}
           onClose={() => setExportOpen(false)}
         />
       )}

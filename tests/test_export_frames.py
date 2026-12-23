@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from resurrector.core.bag_frame import BagFrame
+from resurrector.core.export import Exporter
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 
 # Frame export requires Pillow
@@ -76,6 +78,38 @@ class TestExportFrames:
         result = exporter.export_frames(view, tmp_dir / "max5", format="png", max_frames=5)
         count = len(list(result.glob("*.png")))
         assert count == 5
+
+
+class TestFramesAppearWhole:
+    def test_a_shorter_export_leaves_no_old_frames(self, tmp_dir, bag_with_images):
+        """Would catch: frame_000005.png onwards from an earlier export
+        beside the new timestamps.csv, which doesn't list them."""
+        view = BagFrame(bag_with_images)["/camera/rgb"]
+        out = Exporter().export_frames(view, tmp_dir / "f", max_frames=8)
+        (out / "notes.txt").write_text("mine")
+        Exporter().export_frames(view, tmp_dir / "f", max_frames=3)
+        assert sorted(p.name for p in out.iterdir() if not p.name.startswith(".")) == [
+            "frame_000000.png", "frame_000001.png", "frame_000002.png", "notes.txt", "timestamps.csv"]
+
+    def test_failure_part_way_keeps_the_earlier_frames(self, tmp_dir, bag_with_images, monkeypatch):
+        """Would catch: a folder of half the frames after Ctrl-C."""
+        from resurrector.core import export
+
+        view = BagFrame(bag_with_images)["/camera/rgb"]
+        out = Exporter().export_frames(view, tmp_dir / "f", max_frames=2)
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        real, calls = export.to_png, []
+
+        def stop(arr):
+            calls.append(1)
+            if len(calls) == 3:
+                raise KeyboardInterrupt
+            return real(arr)
+
+        monkeypatch.setattr(export, "to_png", stop)
+        with pytest.raises(KeyboardInterrupt):
+            Exporter().export_frames(view, tmp_dir / "f", max_frames=5)
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
 class TestExportVideo:

@@ -129,7 +129,7 @@ class TestExport:
         # Would have caught: the warning the docstring promises logged at INFO, where nobody sees it.
         with caplog.at_level(logging.WARNING, "resurrector"):
             out = BagFrame(bag).export(output=str(tmp_path / "out"), skip_undecodable=True)
-        assert sorted(p.name for p in Path(out).iterdir()) == ["widget.parquet"]
+        assert [p.name for p in Path(out).glob("[!.]*")] == ["widget.parquet"]
         assert "Left out /gizmo: the message type can't be decoded" in caplog.text
 
     def test_skip_with_nothing_left_raises(self, bag, tmp_path):

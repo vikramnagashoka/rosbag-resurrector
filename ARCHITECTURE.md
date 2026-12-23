@@ -188,8 +188,10 @@ Copilot) thirteen tools over the same core: `bag_summary`, `health_check`,
   (topics 200, issues 50, events 50, series 2000 points); `budget.finalize`
   measures the result as sent (`json.dumps`, so a CJK character costs 6
   bytes) and halves the biggest list or topic mapping until it fits, then
-  lists nested inside entries, marking each trim with the total and the
-  argument that gets the rest. Anything bigger (synced tables, exports, frames) goes to a file under
+  lists nested inside entries. A list `x` that was cut has `x_total`,
+  `x_truncated` and `x_hint`, which names the argument that gets the rest; a
+  test checks every hint against the tool's signature. Fewer entries, never
+  fewer digits: samples, extremes and integers are exact. Anything bigger (synced tables, exports, frames) goes to a file under
   the output folder and the result returns the path and a five-row preview.
   The memory-regression job runs each streaming tool on a 100 s and an 800 s
   synthetic bag and checks both bounds: bytes under budget, and peak memory
