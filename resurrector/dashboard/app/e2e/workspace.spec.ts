@@ -171,7 +171,7 @@ test.describe('notebook: what was recorded', () => {
   test('compare starts with a bag that has the topic, and says which others don’t', async ({ page, request }) => {
     // Would catch: a new Compare cell opening on "Bag '...' does not contain
     // topic '...'", and a topic list that offers what the bags don't share.
-    const bags = await (await request.get('/api/bags')).json() as { id: number; path: string }[]
+    const bags = await (await request.get('/api/bags')).json() as { id: number; path: string; label: string }[]
     const paths = ['/undecodable_demo.mcap', '/known_values.mcap', '/scene_run_b.mcap', '/scene_demo.mcap']
     const ids = paths.map(p => bags.find(b => b.path.endsWith(p))!.id)
     // Bags without the topic first in the list, as in a library of mixed recordings.
@@ -182,7 +182,9 @@ test.describe('notebook: what was recorded', () => {
     await page.goto(`/n/nb-bag-${ids[3]}`)
     await page.locator('.nb-chip', { hasText: 'Compare bags' }).click()
     const cell = page.locator('.nb-compare')
-    await expect(cell.locator('.nb-cmp-bagchip.on')).toHaveText(['scene_run_b.mcap', 'scene_demo.mcap'])
+    await expect(cell.locator('.nb-cmp-bagchip.on')).toHaveText(
+      // An upload in another spec has this name too, so the label may name the folder.
+      ['scene_run_b.mcap', bags.find(b => b.id === ids[3])!.label])
     await expect(cell.locator('.nb-chart polyline')).toHaveCount(2, { timeout: 15_000 })
     await cell.getByRole('button', { name: 'known_values.mcap' }).click()
     await expect(cell).toContainText('known_values.mcap has no /lidar/points.')
