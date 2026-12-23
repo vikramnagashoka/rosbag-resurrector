@@ -318,19 +318,20 @@ class TestDiff:
         assert _run("diff", a, b, "--json", tmp_path / "d.json").exit_code == 0
 
 
-def test_quicklook_json_file_has_every_topic(tmp_path):
+@pytest.mark.parametrize("command", ["info", "quicklook"])
+def test_a_json_file_has_every_topic(tmp_path, command):
     # Would catch: a file with 37 of a bag's 75 topics, cut to the size an
     # agent reads, and a hint naming options quicklook doesn't have.
     names = [f"/vehicle/diagnostics/subsystem_{i:03}/temperature_estimate" for i in range(240)]
     bag = _bag(tmp_path / "many.mcap", topics=names[:1] + names[1:], n=2)
-    out = tmp_path / "ql.json"
-    assert _run("quicklook", bag, "--json", out).exit_code == 0
+    out = tmp_path / "out.json"
+    assert _run(command, bag, "--json", out).exit_code == 0
     whole = json.loads(out.read_text())
     assert [t["topic"] for t in whole["topics"]] == names and whole["topics_total"] == 240
-    assert all(t["health_score"] == 100 and t["group"] for t in whole["topics"])
+    assert all(t["health_score"] == 100 and (command == "info" or t["group"]) for t in whole["topics"])
     assert not [k for k in whole if "truncated" in k or "hint" in k or k == "budget"]
     # On stdout it's for an agent, and cut to its budget as before.
-    printed = json.loads(_run("quicklook", bag, "--json", "-").stdout)
+    printed = json.loads(_run(command, bag, "--json", "-").stdout)
     assert len(printed["topics"]) < 240 and printed["truncated"] is True
     assert set(whole) == {k for k in printed if k not in ("truncated", "budget")
                           and not k.endswith(("_truncated", "_hint"))}

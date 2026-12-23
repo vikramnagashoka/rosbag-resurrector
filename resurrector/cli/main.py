@@ -397,7 +397,8 @@ def info(
     )],
     json_output: Annotated[Optional[Path], json_option(
         "Write the summary as JSON instead of the table: the bag_summary agent "
-        "tool's result, with health scores. e.g. --json info.json",
+        "tool's result, with health scores. A file has every topic; - is cut "
+        "to what an agent can read. e.g. --json info.json",
     )] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -424,7 +425,7 @@ def info(
     load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
-        emit_json(_info_payload(path)[0], json_output, "Bag info")
+        emit_json(_info_payload(path, whole=not is_stdout(json_output))[0], json_output, "Bag info")
         return
     health = bf.health_report()
     print_bag_info(bf.metadata, health, recording_size(bf.path))
