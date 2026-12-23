@@ -258,11 +258,11 @@ export default function Library() {
       {scanErrors.some(e => e.kind === 'ros1_convert_unavailable') && caps?.ros1_convert && (
         <InstallBanner
           capability={caps.ros1_convert}
-          title={`${scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length} ROS 1 .bag file(s) skipped — install the mcap CLI to convert them.`}
+          title={`${scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length} ROS 1 .bag file(s) skipped: they have to be converted to MCAP first.`}
           helperText={
-            <>The scan finished but couldn't process the .bag files because the
-              <code> mcap</code> command-line tool isn't on PATH. After installing,
-              run the scan again.</>
+            <>Conversion takes the <code>[ros1]</code> extra or
+              the <code>mcap</code> command-line tool, and neither is here.
+              After installing one, run the scan again.</>
           }
         />
       )}

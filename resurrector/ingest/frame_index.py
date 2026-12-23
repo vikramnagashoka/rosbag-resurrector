@@ -76,22 +76,16 @@ def build_frame_offsets(
         bag_id, bag_path, to_build,
     )
 
-    parser = parse_bag(bag_path)
-    per_topic_counter: dict[str, int] = {t: 0 for t in to_build}
-    per_topic_offsets: dict[str, list[tuple[int, int]]] = {t: [] for t in to_build}
+    frame_times: dict[str, list[int]] = {t: [] for t in to_build}
+    for topic, timestamp_ns, _size in parse_bag(bag_path).iter_sizes(topics=to_build):
+        frame_times[topic].append(timestamp_ns)
 
-    for msg in parser.read_messages(topics=to_build):
-        counter = per_topic_counter[msg.topic]
-        per_topic_offsets[msg.topic].append((counter, msg.timestamp_ns))
-        per_topic_counter[msg.topic] = counter + 1
-
-    # Single transaction per topic.
-    for topic, offsets in per_topic_offsets.items():
-        index.insert_frame_offsets(bag_id, topic, offsets)
-        logger.info("Cached %d frames for %s on bag %d", len(offsets), topic, bag_id)
+    for topic, times in frame_times.items():
+        index.insert_frame_offsets(bag_id, topic, list(enumerate(times)))
+        logger.info("Cached %d frames for %s on bag %d", len(times), topic, bag_id)
 
     # Merge results: already-cached topics report 0, newly built report their count.
-    return {t: per_topic_counter.get(t, 0) for t in target_topics}
+    return {t: len(frame_times.get(t, ())) for t in target_topics}
 
 
 def get_frame_timestamp(
