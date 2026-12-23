@@ -6,6 +6,9 @@ helpers. This file covers the new apply_transform + apply_polars_expression.
 
 from __future__ import annotations
 
+import math
+
+
 import numpy as np
 import polars as pl
 import pytest
@@ -87,6 +90,28 @@ class TestCommonOps:
         df = pl.DataFrame({"x": [1.0, 2.0, 3.0]})
         with pytest.raises(ValueError, match="timestamp_ns"):
             apply_transform(df, "x", "derivative")
+
+    @pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+    @pytest.mark.parametrize("op,params", [
+        ("low_pass", {"alpha": 0.5}), ("integral", {}), ("moving_average", {"window": 3}), ("derivative", {}),
+    ])
+    def test_a_missing_value_leaves_a_gap_and_the_rest_goes_on(self, op, params, missing):
+        # Would catch: every low-pass or integral value after one NaN being NaN.
+        t = [i * 100_000_000 for i in range(20)]
+        x = [float(i) for i in range(20)]
+        x[5] = x[6] = missing
+        got = apply_transform(pl.DataFrame({"timestamp_ns": t, "x": x}), "x", op, **params).to_list()
+        assert all(got[i] is None or not math.isfinite(got[i]) for i in (5, 6))
+        assert all(math.isfinite(v) for v in got[2:5] + got[9:])
+
+    def test_low_pass_and_integral_skip_a_missing_value(self):
+        # Would catch: a gap restarting the filter or the sum, or counting as 0.
+        full = pl.DataFrame({"timestamp_ns": [0, 1, 2, 3, 4], "x": [1.0, 2.0, None, 3.0, 5.0]}).with_columns(
+            pl.col("timestamp_ns") * 1_000_000_000)
+        without = full.filter(pl.col("x").is_not_null())
+        for op, params in (("low_pass", {"alpha": 0.3}), ("integral", {})):
+            got = apply_transform(full, "x", op, **params).fill_nan(None).drop_nulls().to_list()
+            assert got == pytest.approx(apply_transform(without, "x", op, **params).to_list())
 
     def test_unknown_op(self):
         df = pl.DataFrame({"timestamp_ns": [0], "x": [1.0]})

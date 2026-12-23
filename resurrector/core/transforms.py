@@ -325,6 +325,10 @@ def apply_transform(
     - ``scale`` — multiply by ``factor`` (default 1.0)
     - ``abs`` — element-wise absolute value
     - ``shift`` — lag/lead by ``periods`` (default 1)
+
+    A message without a value (missing, NaN or infinite) has no result
+    either. ``low_pass`` and ``integral`` go on after it as if it weren't
+    there.
     """
     if op not in _TRANSFORM_OPS:
         raise ValueError(
@@ -350,15 +354,14 @@ def apply_transform(
         alpha = float(params.get("alpha", 0.1))
         if not 0.0 < alpha <= 1.0:
             raise ValueError(f"alpha must be in (0, 1]; got {alpha}")
-        # Vectorized single-pole IIR via numpy: y[n] = alpha*x[n] + (1-alpha)*y[n-1]
+        # Single-pole IIR: y[n] = alpha*x[n] + (1-alpha)*y[n-1]
         x = s.to_numpy().astype(float)
-        y = np.empty_like(x)
-        if len(x) == 0:
-            return pl.Series(f"lpf({column},{alpha})", y)
-        y[0] = x[0]
-        one_minus = 1.0 - alpha
-        for i in range(1, len(x)):
-            y[i] = alpha * x[i] + one_minus * y[i - 1]
+        y = np.full_like(x, np.nan)
+        seen = np.flatnonzero(np.isfinite(x))
+        # Over the values there are: one NaN fed back would make the rest NaN.
+        smooth = x[seen[0]] if len(seen) else 0.0
+        for i in seen:
+            smooth = y[i] = alpha * x[i] + (1.0 - alpha) * smooth
         return pl.Series(f"lpf({column},{alpha})", y)
     if op in {"derivative", "integral"}:
         if "timestamp_ns" not in df.columns:
@@ -373,14 +376,13 @@ def apply_transform(
                 dx = np.diff(x, prepend=x[0] if len(x) else 0.0)
                 deriv = np.where(dt > 0, dx / dt, 0.0)
             return pl.Series(f"d({column})/dt", deriv)
-        # integral: cumulative trapezoidal
-        if len(x) == 0:
-            return pl.Series(f"int({column})dt", np.empty(0))
-        # cumulative trapezoid: 0, then accumulate (x[i-1]+x[i])/2 * dt[i]
-        deltas = np.diff(t_sec)
-        avg = (x[1:] + x[:-1]) * 0.5
-        increments = avg * deltas
-        cum = np.concatenate([[0.0], np.cumsum(increments)])
+        # integral: cumulative trapezoid over the values there are, so one NaN
+        # doesn't make the rest of the sum NaN.
+        cum = np.full_like(x, np.nan)
+        seen = np.flatnonzero(np.isfinite(x))
+        if len(seen):
+            x, t_sec = x[seen], t_sec[seen]
+            cum[seen] = np.concatenate([[0.0], np.cumsum((x[1:] + x[:-1]) * 0.5 * np.diff(t_sec))])
         return pl.Series(f"int({column})dt", cum)
     raise AssertionError(f"unreachable: {op}")  # pragma: no cover
 
