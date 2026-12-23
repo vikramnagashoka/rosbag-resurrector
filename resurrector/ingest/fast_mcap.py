@@ -397,15 +397,15 @@ def _chunk_index(fd: int, summary, ci) -> list[tuple]:
     found = []
     for cid, at in ci.message_index_offsets.items():
         start, nbytes = _index_entries(index, at - base, cid)
-        pairs = np.frombuffer(index, "<u8", nbytes // 8, start)
-        t, offsets = pairs[::2], pairs[1::2]
-        latest = min(ci.message_end_time, TIME_LIMIT - 1)
-        if len(t) and not (ci.message_start_time <= t.min() <= t.max() <= latest
-                           and offsets.max() < ci.uncompressed_size):
-            raise _Unreadable("its message index is damaged")
-        found.append((summary.channels[cid].topic, t.astype(np.int64), offsets.astype(np.int64)))
+        pairs = np.frombuffer(index, "<i8", nbytes // 8, start)
+        found.append((summary.channels[cid].topic, pairs[::2], pairs[1::2]))
+    times = np.concatenate([t for _, t, _ in found])
     # A record ends where the next one starts.
     ends = np.sort(np.concatenate([o for _, _, o in found] + [[ci.uncompressed_size]]))
+    # As signed numbers, a time or offset past 2^63 is negative.
+    if len(times) and (times.min() < ci.message_start_time or times.max() > ci.message_end_time
+                       or ends[0] < 0 or ends[-2] >= ci.uncompressed_size):
+        raise _Unreadable("its message index is damaged")
     return [(topic, t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD) for topic, t, o in found]
 
 
