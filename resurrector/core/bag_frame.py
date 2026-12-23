@@ -855,7 +855,7 @@ class BagFrame:
         self,
         topics: list[str],
         method: str = "nearest",
-        tolerance_ms: float = 50.0,
+        tolerance_ms: float | None = None,
         anchor: str | None = None,
         *,
         engine: str = "auto",
@@ -869,40 +869,52 @@ class BagFrame:
         Args:
             topics: List of topic names to synchronize.
             method: ``"nearest"``, ``"interpolate"``, or ``"sample_and_hold"``.
-            tolerance_ms: Maximum time difference for matching (ms).
+            tolerance_ms: The largest time difference (ms) that still counts
+                as a match. ``None`` (default) is 50 ms for ``nearest`` and
+                no limit for the other two; when you pass it, a held sample
+                older than it, or interpolation across a longer gap, is no
+                match.
             anchor: Topic to use as the time reference. Defaults to the
-                highest-frequency topic.
+                topic with the most messages.
             engine: ``"eager"`` (load every topic, v0.3.x behavior),
                 ``"streaming"`` (per-topic bounded buffers), or
                 ``"auto"`` (eager when all topics are under
                 ``LARGE_TOPIC_THRESHOLD``, streaming otherwise — the default).
-            out_of_order: streaming-only. ``"error"`` (raise on
-                regression — the default), ``"warn_drop"`` (drop the
-                regression with a log warning), or ``"reorder"``
-                (bounded watermark reorder buffer).
-            boundary: streaming-only, interpolate-only. ``"null"``
-                (default), ``"drop"``, ``"hold"``, or ``"error"`` —
-                see ``synchronize()`` for details.
-            max_buffer_messages: streaming-only, per-topic cap. Tripped
-                raises :class:`SyncBufferExceededError`.
-            max_lateness_ms: streaming-only. Watermark lateness window
-                for the ``reorder`` policy. Ignored otherwise.
+            out_of_order: ``"error"`` (default), ``"warn_drop"`` or
+                ``"reorder"``. Has no effect on a bag, whose messages are
+                always read in log-time order; see
+                :func:`resurrector.core.sync.synchronize`.
+            boundary: interpolate-only: what to do with a row before a
+                topic's first sample or after its last. ``"null"``
+                (default) leaves its columns without a value, ``"drop"``
+                leaves the row out, ``"hold"`` takes the nearest sample,
+                ``"error"`` raises :class:`SyncBoundaryError`.
+            max_buffer_messages: streaming-only, the most messages held per
+                topic. Past it, :class:`SyncBufferExceededError`.
+            max_lateness_ms: for ``out_of_order="reorder"``. Has no effect
+                on a bag.
 
         Returns:
-            A unified Polars DataFrame with columns prefixed by topic name.
+            A unified Polars DataFrame with columns prefixed by topic name
+            (``/imu/data`` -> ``imu_data__``; topics that would share a
+            prefix get different ones, with a warning).
             Non-anchor numeric columns are Float64, NaN where unmatched;
             the full dtype rules, and where the streaming engine differs
             from eager, are in the :mod:`resurrector.core.sync` docstring.
+            A topic with no messages in the range is named in a warning;
+            its columns stay, without values, when the bag has messages
+            of it elsewhere.
 
         Raises:
             SyncOutOfOrderError, SyncBufferExceededError,
-                SyncBoundaryError, SyncSchemaDriftError: streaming engine
-                only; see :func:`resurrector.core.sync.synchronize`.
+                SyncBoundaryError, SyncSchemaDriftError: see
+                :func:`resurrector.core.sync.synchronize`.
+            ValueError: An unknown option value or a negative tolerance.
+            TypeError: ``topics`` is one name, not a list of them.
         """
-        from resurrector.core.sync import synchronize
-        topic_views = {name: self[name] for name in topics}
+        from resurrector.core.sync import synchronize, views_of
         return synchronize(
-            topic_views,
+            views_of(self, topics),
             method=method,
             tolerance_ms=tolerance_ms,
             anchor=anchor,
@@ -1217,10 +1229,11 @@ class TimeslicedBagFrame:
             end_time_ns=self._end_ns,
         )
 
-    def sync(self, topics: list[str], **kwargs) -> pl.DataFrame:
-        from resurrector.core.sync import synchronize
-        topic_views = {name: self[name] for name in topics}
-        return synchronize(topic_views, **kwargs)
+    def sync(self, topics: list[str], *args, **kwargs) -> pl.DataFrame:
+        """Synchronize topics within the slice. Same arguments and result as
+        :meth:`BagFrame.sync`."""
+        from resurrector.core.sync import synchronize, views_of
+        return synchronize(views_of(self, topics), *args, **kwargs)
 
     def __repr__(self) -> str:
         return (

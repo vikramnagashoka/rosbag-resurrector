@@ -14,6 +14,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -205,9 +206,9 @@ def test_interpolate_boundary_null_default(sync_fixtures_dir):
     edges: NaN, since the column is numeric.
 
     Setup: anchors at 0,100,200,300,400 ms; IMU at 200,300,400 ms.
-    - Anchors 0, 100: no IMU prev → missing.
-    - Anchors 200, 300: bracketed by IMU pairs → interpolated.
-    - Anchor 400: prev=400 exists but next is None → missing.
+    - Anchors 0, 100: before the first IMU sample → missing.
+    - Anchors 200, 300, 400: at a sample's exact time → that sample. The
+      last one used to be missing here and present on the eager engine.
     """
     fixture = missing_before_first(sync_fixtures_dir)
     result = synchronize(
@@ -223,16 +224,13 @@ def test_interpolate_boundary_null_default(sync_fixtures_dir):
     imu_col = [c for c in result.columns if "imu_data__linear_acceleration.x" == c][0]
     values = result[imu_col]
     assert values.null_count() == 0
-    # First two: no prev. Middle two: interpolated, finite. Last: no
-    # next (IMU exhausted at 400ms exactly = anchor).
-    assert values.is_nan().to_list() == [True, True, False, False, True]
+    assert values.is_nan().to_list() == [True, True, False, False, False]
 
 
 def test_interpolate_boundary_drop(sync_fixtures_dir):
-    """boundary='drop' skips anchor rows lacking bracketing samples.
+    """boundary='drop' skips anchor rows outside a topic's samples.
 
-    Same setup as the null test — only the middle two anchor rows
-    survive, since the first two lack prev and the last lacks next.
+    Same setup as the null test: the first two rows go.
     """
     fixture = missing_before_first(sync_fixtures_dir)
     result = synchronize(
@@ -244,7 +242,7 @@ def test_interpolate_boundary_drop(sync_fixtures_dir):
         max_lateness_ms=100.0,
         boundary="drop",
     )
-    assert result.height == 2
+    assert result.height == 3
 
 
 def test_interpolate_boundary_error(sync_fixtures_dir):
@@ -983,14 +981,300 @@ def test_every_field_left_out_is_named(schema_from_first_two_rows, caplog):
 
 @pytest.mark.parametrize("anchor", ["/p/q", "/p_q"])
 def test_late_field_never_replaces_another_topics_column(schema_from_first_two_rows, caplog, anchor):
-    """/p/q and /p_q both become p_q__. Would catch: a late number
-    overwriting the other topic's text, or a raw polars error."""
+    """/p/q and /p_q both flatten to p_q. Would catch: a late number
+    overwriting the other topic's text, or left out because of it."""
     late = _ChunkedView("/p/q", [
         pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
         pl.DataFrame({"timestamp_ns": [20, 30], "x": [3, 4], "y": [7, 8]}),
     ])
     text = _ChunkedView("/p_q", [pl.DataFrame({"timestamp_ns": [0, 10, 20, 30], "y": ["a", "b", "c", "d"]})])
-    with caplog.at_level("WARNING", logger="resurrector.core.sync"):
+    with caplog.at_level("WARNING"):
         got = synchronize({"/p/q": late, "/p_q": text}, anchor=anchor, engine="streaming", tolerance_ms=1e-6)
-    assert got["p_q__y"].to_list() == ["a", "b", "c", "d"]
+    assert got["p_q_2__y"].to_list() == ["a", "b", "c", "d"]
+    assert got["p_q__y"].to_list()[2:] == [7, 8]
+    assert "/p/q -> p_q, /p_q -> p_q_2" in caplog.text
+
+
+@pytest.mark.parametrize("anchor", ["/p", "/p/_q"])
+def test_late_field_that_spells_another_topics_column_is_left_out(schema_from_first_two_rows, caplog, anchor):
+    """/p's field q__x and /p/_q's field x are both p__q__x. Would catch:
+    the late one replacing the other's values."""
+    late = _ChunkedView("/p", [
+        pl.DataFrame({"timestamp_ns": [0, 10], "y": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [20, 30], "y": [3, 4], "q__x": [7, 8]}),
+    ])
+    text = _ChunkedView("/p/_q", [pl.DataFrame({"timestamp_ns": [0, 10, 20, 30], "x": ["a", "b", "c", "d"]})])
+    with caplog.at_level("WARNING", logger="resurrector.core.sync"):
+        got = synchronize({"/p": late, "/p/_q": text}, anchor=anchor, engine="streaming", tolerance_ms=1e-6)
+    assert got["p__q__x"].to_list() == ["a", "b", "c", "d"]
     assert any("gained columns" in r.msg for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Both engines give the same frame for every method, with and without a
+# tolerance, over topics that go silent, start late, end early or have a
+# single message. pandas.merge_asof and np.interp check both from outside.
+# ---------------------------------------------------------------------------
+
+MS = 1_000_000
+T0 = 1_700_000_000_000_000_000
+
+
+def _uneven_times(rng, start_ms, end_ms, period_ms, silent=(0, 0)):
+    n = int((end_ms - start_ms) / period_ms)
+    t = T0 + (start_ms + np.arange(n) * period_ms + rng.uniform(-0.4, 0.4, n) * period_ms) * MS
+    t = np.unique(t.astype(np.int64))
+    return t[(t < T0 + silent[0] * MS) | (t >= T0 + silent[1] * MS)]
+
+
+def _uneven_views(seed: int):
+    """An anchor and five topics; some samples sit exactly on an anchor row."""
+    rng = np.random.default_rng(seed)
+    anchor = _uneven_times(rng, 0, 3000, 10)
+
+    def topic(name, times):
+        times = np.unique(np.concatenate([times, rng.choice(
+            anchor[(anchor >= times[0]) & (anchor <= times[-1])], len(times) // 5)]))
+        n = len(times)
+
+        def holes(values, every):
+            return [None if rng.random() < every else v for v in values]
+        df = pl.DataFrame({
+            "timestamp_ns": times,
+            "f64": rng.normal(size=n),
+            "special": rng.choice([1.5, 1.5, 2.0, np.nan, np.inf, -np.inf], n),
+            "i64": holes(rng.integers(-2**62, 2**62, n).tolist(), 0.1),  # past what a float holds exactly
+            "u32": pl.Series(rng.integers(0, 2**32, n), dtype=pl.UInt32),
+            "f32": pl.Series(rng.normal(size=n), dtype=pl.Float32),
+            "flag": holes(rng.integers(0, 2, n).astype(bool).tolist(), 0.1),
+            "label": holes([f"s{i}" for i in range(n)], 0.1),
+            "number_text": [str(i) for i in range(n)],
+            "vec": [[float(i), 0.5] for i in range(n)],
+        })
+        return _ChunkedView(name, [df.slice(i, 37) for i in range(0, n, 37)])
+
+    return {
+        "/slow": topic("/slow", _uneven_times(rng, 0, 3000, 70)),
+        "/anchor": topic("/anchor", anchor),
+        "/gap": topic("/gap", _uneven_times(rng, 0, 3000, 15, silent=(600, 1900))),
+        "/late": topic("/late", _uneven_times(rng, 1000, 3000, 15)),
+        "/early": topic("/early", _uneven_times(rng, -200, 2000, 15)),
+        "/one": _ChunkedView("/one", [pl.DataFrame({"timestamp_ns": [int(anchor[40])], "x": [1], "s": ["o"]})]),
+    }
+
+
+_TOLERANCES = [None, 0, 4.0, 30.0, 500.0, float("inf")]
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("tolerance_ms", _TOLERANCES)
+@pytest.mark.parametrize("method,boundary", [
+    ("nearest", "null"), ("sample_and_hold", "null"),
+    ("interpolate", "null"), ("interpolate", "hold"), ("interpolate", "drop"),
+])
+def test_engines_agree_exactly_for_every_method_and_tolerance(method, boundary, tolerance_ms, seed):
+    """Would catch: a tolerance only one engine or method follows; edge
+    values held on one engine and NaN on the other; text columns dropped
+    by the eager interpolate; a value that differs in the last bit."""
+    from polars.testing import assert_frame_equal
+
+    kwargs = dict(method=method, tolerance_ms=tolerance_ms, anchor="/anchor", boundary=boundary)
+    views = _uneven_views(seed)
+    if boundary == "drop":
+        del views["/one"]
+    eager = synchronize(views, engine="eager", **kwargs)
+    streaming = synchronize(views, engine="streaming", **kwargs)
+    assert_frame_equal(eager, streaming, check_exact=True)
+    assert eager.columns[:2] == ["timestamp_ns", "anchor__f64"]
+    assert eager.columns[10] == "slow__f64"
+    assert eager.schema["gap__label"] == eager.schema["gap__number_text"] == pl.String
+    assert eager.schema["gap__vec"] == pl.List(pl.Float64)
+    assert eager.schema["gap__flag"] == (pl.Float64 if method == "interpolate" else pl.Boolean)
+    rows = views["/anchor"].message_count
+    assert 0 < eager.height < rows if boundary == "drop" else eager.height == rows
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("tolerance_ms", [None, 0, 4.0, 30.0])
+@pytest.mark.parametrize("method,direction", [("nearest", "nearest"), ("sample_and_hold", "backward")])
+def test_nearest_and_hold_equal_pandas_merge_asof(method, direction, tolerance_ms, engine):
+    """Would catch: both engines wrong in the same way, such as a held value
+    5.9 s old with tolerance_ms=50."""
+    import pandas as pd
+
+    views = _uneven_views(7)
+    got = synchronize(views, method=method, tolerance_ms=tolerance_ms, anchor="/anchor", engine=engine)
+    limit = 50.0 if method == "nearest" and tolerance_ms is None else tolerance_ms
+    left = views["/anchor"].to_polars().select("timestamp_ns").to_pandas()
+    for topic in ("/slow", "/gap", "/late", "/early"):
+        right = views[topic].to_polars().select("timestamp_ns", "f64", "number_text").to_pandas()
+        want = pd.merge_asof(left, right, on="timestamp_ns", direction=direction,
+                             tolerance=None if limit is None else int(limit * MS))
+        name = topic.lstrip("/")
+        np.testing.assert_array_equal(got[f"{name}__f64"].to_numpy(), want["f64"].to_numpy())
+        text = [None if pd.isna(v) else v for v in want["number_text"]]
+        assert got[f"{name}__number_text"].to_list() == text
+        assert limit is None or got[f"{name}__f64"].is_nan().any()
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("tolerance_ms", [None, 30.0])
+def test_interpolate_is_np_interp_inside_a_topic_and_nan_outside(tolerance_ms, engine):
+    """Would catch: the first or last sample copied over the time a topic
+    didn't exist (eager, through 0.9), or a line drawn across a gap longer
+    than the tolerance."""
+    views = _uneven_views(7)
+    got = synchronize(views, method="interpolate", tolerance_ms=tolerance_ms, anchor="/anchor", engine=engine)
+    rows = got["timestamp_ns"].to_numpy()
+    for topic in ("/slow", "/gap", "/late", "/early"):
+        df = views[topic].to_polars()
+        t = df["timestamp_ns"].to_numpy()
+        want = np.interp(rows - T0, t - T0, df["f64"].to_numpy(), left=np.nan, right=np.nan)
+        after = np.clip(np.searchsorted(t, rows), 1, len(t) - 1)
+        if tolerance_ms is not None:
+            want[(t[after] - t[after - 1] > tolerance_ms * MS) & ~np.isin(rows, t)] = np.nan
+        np.testing.assert_allclose(got[f"{topic[1:]}__f64"].to_numpy(), want, rtol=1e-9)
+    assert got["late__f64"].is_nan()[0] and got["early__f64"].is_nan()[-1]
+    assert got["gap__f64"].is_nan().sum() > 100 if tolerance_ms else not got["gap__f64"].is_nan()[100]
+
+
+def _late_early_views():
+    """/anchor at 0..90 ns, /other at 30..60."""
+    return {
+        "/anchor": _anchor_view(10),
+        "/other": _ChunkedView("/other", [pl.DataFrame({
+            "timestamp_ns": [30, 40, 60], "x": [3.0, 4.0, 6.0], "s": ["c", "d", "f"],
+        })]),
+    }
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+@pytest.mark.parametrize("boundary,x,s", [
+    ("null", [None] * 3 + [3.0, 4.0, 5.0, 6.0] + [None] * 3, [None] * 3 + ["c", "d", "d", "f"] + [None] * 3),
+    ("hold", [3.0] * 4 + [4.0, 5.0, 6.0] + [6.0] * 3, ["c"] * 4 + ["d", "d", "f"] + ["f"] * 3),
+    ("drop", [3.0, 4.0, 5.0, 6.0], ["c", "d", "d", "f"]),
+])
+def test_boundary_works_on_both_engines(engine, boundary, x, s):
+    """Would catch: boundary= ignored by the eager engine, the default one."""
+    out = synchronize(_late_early_views(), method="interpolate", anchor="/anchor", engine=engine, boundary=boundary)
+    assert [None if v != v else v for v in out["other__x"].to_list()] == x
+    assert out["other__s"].to_list() == s
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_boundary_hold_follows_the_tolerance(engine):
+    out = synchronize(_late_early_views(), method="interpolate", anchor="/anchor", engine=engine,
+                      boundary="hold", tolerance_ms=20 / MS)
+    assert out["other__x"].is_nan().to_list() == [True] + [False] * 8 + [True]
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_boundary_error_names_the_topic_and_the_place(engine):
+    views = _late_early_views()
+    views["/other"] = _ChunkedView("/other", [pl.DataFrame({"timestamp_ns": [0, 40], "x": [0.0, 4.0]})])
+    with pytest.raises(SyncBoundaryError) as exc:
+        synchronize(views, method="interpolate", anchor="/anchor", engine=engine, boundary="error")
+    assert (exc.value.topic_name, exc.value.anchor_ts, exc.value.position) == ("/other", 50, "after_last")
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_dropping_every_row_says_so(engine, caplog):
+    views = {"/anchor": _anchor_view(3), "/other": _ChunkedView(
+        "/other", [pl.DataFrame({"timestamp_ns": [500, 600], "x": [1.0, 2.0]})])}
+    out = synchronize(views, method="interpolate", anchor="/anchor", engine=engine, boundary="drop")
+    assert out.height == 0
+    assert "boundary='drop' left out every row" in caplog.text
+
+
+@pytest.mark.parametrize("option,value", [
+    ("method", "linear"), ("engine", "fast"), ("out_of_order", "dropp"), ("boundary", "nan"),
+    ("late_columns", "keep"),
+])
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_unknown_option_values_raise_and_name_the_choices(option, value, engine):
+    """On the call, before anything is read. Would catch: a typo accepted
+    and ignored."""
+    from resurrector.core.sync import iter_synchronize
+
+    kwargs = {"engine": engine, option: value}
+    with pytest.raises(ValueError, match=f"{value}.*Use '") as exc:
+        iter_synchronize(_late_early_views(), **kwargs)
+    assert " or '" in str(exc.value)
+
+
+@pytest.mark.parametrize("tolerance_ms", [-1, float("nan")])
+def test_negative_tolerance_raises(tolerance_ms):
+    """Would catch: a table where nothing matches, and no word why."""
+    with pytest.raises(ValueError, match="tolerance_ms must be a number, 0 or more"):
+        synchronize(_late_early_views(), tolerance_ms=tolerance_ms)
+
+
+def test_boundary_with_another_method_warns(caplog):
+    synchronize(_late_early_views(), anchor="/anchor", boundary="drop")
+    assert "boundary='drop' only applies to method='interpolate'" in caplog.text
+
+
+@pytest.mark.parametrize("engine", ["eager", "streaming"])
+def test_unknown_anchor_raises_on_the_call(engine):
+    from resurrector.core.sync import iter_synchronize
+
+    with pytest.raises(KeyError, match="'/nope' is not one of the synced topics: /anchor, /other"):
+        iter_synchronize(_late_early_views(), anchor="/nope", engine=engine)
+
+
+# ---------------------------------------------------------------------------
+# max_buffer_messages holds wherever a buffer grows.
+# ---------------------------------------------------------------------------
+
+
+def _dense(name, start, n, period=1):
+    t = [start + i * period for i in range(n)]
+    return _ChunkedView(name, [pl.DataFrame({"timestamp_ns": t, "x": [float(i) for i in t]})])
+
+
+@pytest.mark.parametrize("start", [0, 25], ids=["from the start", "starts late"])
+def test_buffer_cap_holds_after_the_first_window(start):
+    """The window grows from 11 samples at the first row to 21. Would
+    catch: samples moved in from the lookahead slot not counted, so a cap
+    was only checked at the first row, and never for a late topic."""
+    def run(cap):
+        views = {"/anchor": _dense("/anchor", 0, 60), "/other": _dense("/other", start, 60)}
+        return synchronize(views, anchor="/anchor", engine="streaming", tolerance_ms=10 / MS,
+                           max_buffer_messages=cap)
+
+    assert run(21).height == 60
+    for cap in (20, 15, 1):
+        with pytest.raises(SyncBufferExceededError, match="Lower tolerance_ms") as exc:
+            run(cap)
+        assert (exc.value.topic_name, exc.value.buffer_size) == ("/other", cap + 1)
+
+
+@pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
+def test_buffer_cap_covers_the_reorder_buffer(method):
+    """Would catch: out_of_order="reorder" with a long max_lateness_ms
+    holding a whole topic, whatever the cap."""
+    def run(cap):
+        views = {"/anchor": _dense("/anchor", 0, 60, 10), "/other": _dense("/other", 0, 600)}
+        return synchronize(views, method=method, anchor="/anchor", engine="streaming", tolerance_ms=1 / MS,
+                           out_of_order="reorder", max_lateness_ms=100 / MS, max_buffer_messages=cap)
+
+    assert run(100).height == 60
+    with pytest.raises(SyncBufferExceededError, match="Lower max_lateness_ms"):
+        run(99)
+
+
+def test_reorder_takes_samples_at_the_same_time():
+    """Would catch: a TypeError comparing two row dicts in the reorder heap."""
+    def view(name, times):
+        return _ChunkedView(name, [pl.DataFrame({"timestamp_ns": times, "v": list(range(len(times)))})])
+    views = {"/a": view("/a", [0, 10, 20]), "/b": view("/b", [0, 10, 10, 5, 20])}
+    df = synchronize(views, anchor="/a", engine="streaming", out_of_order="reorder", max_lateness_ms=15 / MS)
+    assert df["b__v"].to_list() == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("method", ["sample_and_hold", "interpolate"])
+def test_hold_and_interpolate_keep_two_samples(method):
+    """They need no buffer, so the smallest cap is never reached."""
+    views = {"/anchor": _dense("/anchor", 0, 60, 10), "/other": _dense("/other", 0, 600)}
+    assert synchronize(views, method=method, anchor="/anchor", engine="streaming",
+                       max_buffer_messages=1).height == 60
