@@ -31,10 +31,11 @@ if [ ! -x "$BUILT/resurrector" ]; then
     exit 1
 fi
 
-# The program and its libraries go to /usr/lib, linked from /usr/bin: Debian packages must not install files under
-# /usr/local (Policy 9.1.2). Releases up to 0.9.0 used /usr/local/bin; dpkg
-# removes that file when this package upgrades one of them, because the new
-# version no longer ships it (Policy 6.6). postinst.sh keeps the folder.
+# The program and its libraries go to /usr/lib, linked from /usr/bin: Debian
+# packages must not install files under /usr/local (Policy 9.1.2). Releases up
+# to 0.9.0 used /usr/local/bin; dpkg removes that file when this package
+# upgrades one of them, because the new version no longer ships it (Policy
+# 6.6). postinst.sh keeps the folder.
 STAGING="$DIST_DIR/deb-staging"
 rm -rf "$STAGING"
 mkdir -p "$STAGING/usr/bin" "$STAGING/usr/lib"
