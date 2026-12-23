@@ -71,9 +71,9 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   search: {
     what: 'Natural-language search over camera frames using local CLIP (ViT-B/32) embeddings.',
     rows: [
-      { label: 'Prerequisites', text: 'The [vision] extra installed, then index frames once per bag: resurrector index-frames <bag>. The cell tells you which step is missing.' },
-      { label: 'Query', text: 'Describe the moment (“gripper near the table”, “bright outdoor scene”). Top 24 frames return with similarity scores.' },
-      { label: 'Min similarity', text: 'Slider 0–0.50 filters the grid. CLIP scores are relative — 0.25+ is usually a real match; tune per bag.' },
+      { label: 'Prerequisites', text: 'The [vision] extra installed, then index frames once per bag, after scan: resurrector index-frames <bag>. Scan alone doesn’t make frames searchable. The cell tells you which step is missing.' },
+      { label: 'Query', text: 'Describe the moment (“gripper near the table”, “bright outdoor scene”). The best 24 frames show first, with how many matched in all and their time into the bag.' },
+      { label: 'Min similarity', text: 'Slider 0–0.50 sets which frames count as a match. CLIP scores are relative — 0.25+ is usually a real match; tune per bag.' },
       { label: 'Open frame →', text: 'Adds an image cell pinned to that frame.' },
     ],
   },

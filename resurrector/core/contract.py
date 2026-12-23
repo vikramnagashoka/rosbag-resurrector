@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import open_problem, rates_apart
-from resurrector.core.exceptions import ContractError
+from resurrector.core.bag_text import rates_apart
+from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.ingest.health_check import HealthConfig, _is_latched
 from resurrector.ingest.parser import TopicInfo, parse_bag
@@ -331,7 +331,7 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     except Exception as e:
         result.violations.append(ContractViolation(
             code="bag_unreadable", topic=None,
-            message=f"Could not open bag: {open_problem(e)}",
+            message=f"Could not read the bag: {bag_problem(e)}",
         ))
         return result
 

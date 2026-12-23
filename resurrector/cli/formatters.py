@@ -122,9 +122,11 @@ def print_health_report(health: BagHealthReport, bag_name: str):
 
     # Topics that recorded nothing go on one line: a robot stack has dozens.
     empty = sorted(t for t, th in health.topic_scores.items() if th.empty)
-    issues = [i for i in health.issues if i.topic not in empty]
+    issues = [i for i in health.issues_by_check() if i.topic not in empty]
     if issues:
-        _print_issues(issues, health.bag_start_ns / 1e9)
+        _print_issues(issues)
+        if len(health.issues) - len(empty) > len(issues):
+            console.print("[dim]One row per topic and check. --json lists every issue.[/dim]")
     else:
         console.print("[green]No issues detected. All checks passed.[/green]")
     if empty:
@@ -157,25 +159,18 @@ def print_health_report(health: BagHealthReport, bag_name: str):
     console.print(topic_table)
 
 
-def _print_issues(issues: list[HealthIssue], bag_start_sec: float):
-    """The issues, most severe first, with times from the bag's start."""
+def _print_issues(issues: list[HealthIssue]):
+    """One row per topic and check. Times are from the bag's start."""
     table = Table(title="Issues", show_header=True, header_style="bold")
     table.add_column("Severity", justify="center", no_wrap=True)
-    table.add_column("Topic", style="cyan", overflow="fold")
-    table.add_column("Check", style="dim", overflow="fold")
-    table.add_column("Message", overflow="fold")
-    table.add_column("Time", justify="right", no_wrap=True)
+    table.add_column("Topic", style="cyan", overflow="fold", ratio=2)
+    table.add_column("What was found", overflow="fold", ratio=3)
 
-    rank = [Severity.CRITICAL, Severity.ERROR, Severity.WARNING, Severity.INFO]
-    for issue in sorted(issues, key=lambda i: rank.index(i.severity)):
-        sev_text = f"[{severity_style(issue.severity)}]{issue.severity.value.upper()}[/{severity_style(issue.severity)}]"
-        time_str = "-" if issue.start_time_sec is None else f"{issue.start_time_sec - bag_start_sec:.2f}s"
+    for issue in issues:
         table.add_row(
-            sev_text,
-            escape(issue.topic or "-"),
-            escape(issue.check_name),
-            escape(issue.message),
-            time_str,
+            Text(issue.severity.value.upper(), style=severity_style(issue.severity)),
+            Text(issue.topic or "-"),
+            Text.assemble((f"{issue.check_name}: ", "dim"), issue.message),
         )
 
     console.print(table)

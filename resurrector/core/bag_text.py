@@ -1,4 +1,4 @@
-"""How messages name bags, give rates and say why a bag can't be opened (the CLI, contract, qc)."""
+"""How messages name bags and give rates (the CLI, contract, qc)."""
 
 from __future__ import annotations
 
@@ -36,10 +36,3 @@ def rates_apart(a: float, b: float) -> tuple[str, str]:
         if texts[0] != texts[1]:
             return texts
     return repr(a), repr(b)
-
-
-def open_problem(e: Exception) -> str:
-    """Why a bag didn't open, as a sentence without the exception's name."""
-    if isinstance(e, OSError) and e.strerror:
-        return f"{e.strerror}: {os.fsdecode(e.filename)}" if e.filename is not None else e.strerror
-    return str(e) or type(e).__name__

@@ -56,7 +56,7 @@ jobs:
     # Skipped extras (intentional):
     #   - bridge-live: needs rclpy, only available with a full ROS 2
     #     system install; not pip-installable on a vanilla runner
-    #   - vision-openai: needs an OpenAI API key for live tests
+    #   - vision-openai: the same packages as vision, under its old name
     #   - packaging: build tooling (pyinstaller, pyarmor), not feature
     #     code with tests of its own
     name: Extras (${{ matrix.extra }})

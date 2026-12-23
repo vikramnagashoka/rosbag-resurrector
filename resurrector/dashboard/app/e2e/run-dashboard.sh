@@ -137,6 +137,14 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 # Pre-index so the Library page shows the bag immediately.
 "${RESURRECTOR_CMD}" scan "${E2E_ROOT}" --db "${E2E_ROOT}/index.db" >/dev/null 2>&1 || true
 
+# A robot bag with numbers to plot, for the bridge specs. Made after the scan,
+# so the Library and its snapshots stay as they are; the specs find it next to
+# the indexed bags.
+"${PYTHON_CMD}" -c 'import sys
+from resurrector.demo.sample_bag import BagConfig, generate_bag
+generate_bag(sys.argv[1], BagConfig(duration_sec=20.0, num_joints=29))' \
+  "${E2E_ROOT}/robot_demo.mcap"
+
 # A child, not exec: exec would replace this shell and its cleanup trap, and
 # every run would leave the folder in TMPDIR. Playwright stops the server
 # with SIGTERM (webServer.gracefulShutdown in playwright.config.ts); bash

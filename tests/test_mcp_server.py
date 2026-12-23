@@ -1345,12 +1345,15 @@ class TestManyTopics:
         bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
                                  silent=lambda i: i % 80 >= 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
-        shown = [i["start_sec"] for i in r["health_issues"]]
+
+        def gap_starts(r):  # not the topic's summary, which spans every window
+            return [i["start_sec"] for i in r["health_issues"] if i["message"].startswith("Gap of")]
+
         assert r["health_issues_truncated"] and "Narrow start/end" in r["health_issues_hint"]
         assert "health_check" not in r["health_issues_hint"]
         late = tools.call("explain_window", {"bag": bag, "start": 280, "end": 300}, ctx)
         assert "health_issues_truncated" not in late
-        assert min(i["start_sec"] for i in late["health_issues"]) > max(shown)
+        assert min(gap_starts(late)) > max(gap_starts(r))
 
     def test_cut_lists_keep_what_their_hints_say(self, tmp_path, monkeypatch):
         """Would catch: "Busiest first" or "Most severe first" over a list in another order."""
@@ -1400,9 +1403,11 @@ class TestManyTopics:
         (report,) = json.loads((tmp_path / "health.json").read_text()).values()
         assert len(report["topic_scores"]) == 600
 
-    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path):
+    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path, monkeypatch):
         bag = _write_gap_bag(tmp_path / "gaps.mcap", [f"/arm/j{i:02d}" for i in range(20)], keeps_going="/base")
         ctx = tools.make_context(tmp_path / "out")
+        real = tools._health
+        monkeypatch.setattr(tools, "_health", lambda bf: {**real(bf), "recommendations": ["Do this."] * 20})
         h = tools.call("health_check", {"bag": str(bag)}, ctx)
         assert len(h["recommendations"]) == 10 and h["recommendations_total"] >= 20
         assert h["recommendations_truncated"] and "health.json" in h["recommendations_hint"]

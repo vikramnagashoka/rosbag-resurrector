@@ -282,7 +282,7 @@ class TestQCCLI:
         rc, out, err = _run_cli(str(tmp_dir), "--fail-on-error", "--json", str(tmp_dir / "qc.json"))
         lines = err.splitlines()
         assert rc == 1 and out.count("\n") == 1 and "saved to" in out
-        assert lines[0].startswith("FAIL run_00.mcap: time_gaps: /imu/data: Gap of ")
+        assert lines[0].startswith("FAIL run_00.mcap: time_gaps: /imu/data: 1 gap of 2.0s")
         assert len(lines) == GATE_REASONS + 1 and lines[-1] == "and 2 more"
         # Without the gate flag the exit code is 0 and nothing failed.
         rc, _, err = _run_cli(str(tmp_dir), "--json", str(tmp_dir / "qc.json"))

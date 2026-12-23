@@ -41,6 +41,7 @@ export default function Library() {
   const [bags, setBags] = useState<Bag[]>([])
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
   const [scanning, setScanning] = useState(false)
   // Header scan form is collapsed by default once any bags exist —
@@ -63,8 +64,12 @@ export default function Library() {
     setLoading(true)
     const result = await runWithToast(toast, () =>
       api.listBags(query ? { search: query } : undefined),
+      { onError: setLoadError },
     )
-    if (result) setBags(result)
+    if (result) {
+      setBags(result)
+      setLoadError(null)
+    }
     setLoading(false)
   }
 
@@ -269,6 +274,8 @@ export default function Library() {
 
       {loading ? (
         <p style={{ color: '#8b949e' }}>Loading...</p>
+      ) : loadError && bags.length === 0 ? (
+        <p style={{ color: '#8b949e' }}>Couldn't read the library. {loadError}</p>
       ) : bags.length === 0 ? (
         <div
           style={{

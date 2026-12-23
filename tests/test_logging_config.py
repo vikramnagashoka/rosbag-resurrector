@@ -52,3 +52,18 @@ def test_failed_setup_leaves_the_open_log_file_alone(tmp_path, _restore_logger):
     logging.getLogger("resurrector.test").warning("still logging")
     first.flush()
     assert "still logging" in (tmp_path / "a.log").read_text()
+
+
+def test_logs_follow_a_stderr_swapped_after_setup(monkeypatch):
+    # Would catch: a handler that keeps the stream it was made with. Once that
+    # stream closes (a test's, a notebook's), the next warning printed
+    # "--- Logging error ---" and a traceback instead.
+    import io
+
+    first, second = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stderr", first)
+    setup_logging()
+    first.close()
+    monkeypatch.setattr(sys, "stderr", second)
+    logging.getLogger("resurrector.x").warning("a gap in /imu")
+    assert "a gap in /imu" in second.getvalue() and "Logging error" not in second.getvalue()

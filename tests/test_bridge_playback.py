@@ -300,3 +300,48 @@ class TestPlaybackEngine:
 
         assert len(received) > 0
         assert all(m.topic == "/imu/data" for m in received)
+
+    def test_resolve_time_takes_an_offset_or_a_timestamp(self, test_bag):
+        engine = PlaybackEngine(test_bag)
+        start = engine.metadata.start_time_ns
+        assert engine.resolve_time(0) == start
+        assert engine.resolve_time(3.0) == start + 3_000_000_000
+        assert engine.resolve_time(start / 1e9 + 3) == pytest.approx(start + 3e9, abs=1000)
+        for outside in (-0.5, 5.5, start / 1e9 - 1, start / 1e9 + 6, float("nan")):
+            with pytest.raises(ValueError, match="outside the bag"):
+                engine.resolve_time(outside)
+
+    @pytest.mark.asyncio
+    async def test_pause_in_a_gap_between_messages(self, tmp_dir):
+        # Would catch: one sleep over the whole gap, so the position stood
+        # still in it and a pause was answered only at its end.
+        bag = generate_bag(tmp_dir / "slow.mcap", BagConfig(duration_sec=10.0, lidar_hz=0.2))
+        engine = PlaybackEngine(bag, topics=["/lidar/scan"])
+        await engine.play()
+        await asyncio.sleep(0.4)
+        await engine.pause()
+        await asyncio.sleep(0.1)
+        paused_at = engine.position_sec
+        assert 0.2 < paused_at < 1.0
+        await asyncio.sleep(0.2)
+        assert engine.position_sec == paused_at
+        await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_bag_that_cannot_be_read_on_says_so(self, test_bag, monkeypatch):
+        # Would catch: the playback task dying with the state still "playing".
+        from resurrector.bridge import playback
+
+        engine = PlaybackEngine(test_bag)
+
+        def broken(self, **kwargs):
+            raise OSError("drive went away")
+        monkeypatch.setattr(playback.MCAPParser, "read_messages", broken)
+        await engine.play()
+        await asyncio.sleep(0.05)
+        assert engine.state == PlaybackState.STOPPED
+        assert "drive went away" in engine.error
+        monkeypatch.undo()
+        await engine.play()
+        assert engine.error is None and engine.state == PlaybackState.PLAYING
+        await engine.stop()

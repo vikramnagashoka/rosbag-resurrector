@@ -94,12 +94,10 @@ class MissingExtraError(ResurrectorError, ImportError):
         Where the extra works, for that "Use <where>, then: ..." line.
         Defaults to "Python <python>+". Given without ``python`` when no
         Python version helps on this platform.
-    or_extra : str
-        Another extra that also provides the feature.
 
     Attributes
     ----------
-    extra, feature, or_extra : str
+    extra, feature : str
     python : str or None
     install_command : str
         One copy-pasteable line. When ``python_where`` is set, it's what to
@@ -115,14 +113,12 @@ class MissingExtraError(ResurrectorError, ImportError):
     """
 
     def __init__(self, extra: str, feature: str, needs: str = "", *, python: str | None = None,
-                 python_where: str = "", or_extra: str = ""):
+                 python_where: str = ""):
         from resurrector.core.invocation import extra_install, pip_install_command
 
-        self._init = ((extra, feature, needs), {"python": python, "python_where": python_where,
-                                                 "or_extra": or_extra})
+        self._init = ((extra, feature, needs), {"python": python, "python_where": python_where})
         self.extra = extra
         self.feature = feature
-        self.or_extra = or_extra
         self.python = python
         install = extra_install(extra, python=python) if python or not python_where else None
         self.install_command = install.command if install else pip_install_command(extra)
@@ -143,8 +139,6 @@ class MissingExtraError(ResurrectorError, ImportError):
             self.fix = self.install_command
             how = f"Install with: {self.install_command}"
         lines = [f"{feature} needs {needs or f'the [{extra}] extra'}. {how}"]
-        if or_extra:
-            lines.append(f"Or, for the [{or_extra}] extra: {extra_install(or_extra).command}")
         if self.install_note:
             lines.append(self.install_note)
         self.message = "\n".join(lines)
@@ -157,6 +151,18 @@ class MissingExtraError(ResurrectorError, ImportError):
 
         args, kwargs = self._init
         return functools.partial(type(self), **kwargs), args
+
+
+class ClipModelError(ResurrectorError, OSError):
+    """The CLIP model isn't on this machine and can't be downloaded."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        super().__init__(
+            f"The CLIP model {model_name} (about 600 MB) isn't on this machine and couldn't be downloaded. "
+            f"Connect to the internet and try again; it's needed once. Or copy the Hugging Face cache folder "
+            f"(~/.cache/huggingface) from a machine that has it and set HF_HOME to the copy."
+        )
 
 
 class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
@@ -705,6 +711,19 @@ class UnreadableBagError(ResurrectorError, ValueError):
         self.why = _why_unreadable(self.path)
         self.message = f"Can't read {self.path}: {self.why}"
         super().__init__(self.message)
+
+
+def bag_problem(e: BaseException) -> str:
+    """What's wrong with a bag that failed to open or read, and what to do,
+    for a line that already names the bag."""
+    if getattr(e, "why", None):
+        return e.why
+    if isinstance(e, OSError) and e.strerror:
+        return e.strerror.lower()  # its own text repeats the path
+    text = str(e)
+    if isinstance(e, (ResurrectorError, ValueError, NotImplementedError, OSError)) and text:
+        return text
+    return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
 def _why_unreadable(path: str) -> str:

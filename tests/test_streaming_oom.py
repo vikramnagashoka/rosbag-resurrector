@@ -818,3 +818,57 @@ def test_chunked_template_bounded(agent_bags):
         f"template peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag "
         f"({small:.1f} -> {big:.1f} MB); it should not grow with the bag"
     )
+
+
+# ---------------------------------------------------------------------------
+# index-frames: one batch of frames and embeddings in memory
+# ---------------------------------------------------------------------------
+
+_INDEX_FRAMES_CHILD = """
+import json, resource, sys
+import numpy as np
+from resurrector.core.vision import FrameSearchEngine
+
+class NoClip:
+    def embed_images_batch(self, images, batch_size):
+        return np.random.default_rng(len(images)).random((len(images), 512), np.float32)
+
+class Sink:
+    # Not DuckDB, whose cache would hide what the engine itself holds.
+    def count_frame_embeddings(self, bag_id, topic):
+        return 0
+    def replace_frame_embeddings(self, bag_id, topic, batches):
+        return sum(len(ts) for ts, _, _ in batches)
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+engine = FrameSearchEngine(Sink(), NoClip())
+engine.index_bag(1, sys.argv[1], sample_hz=0.05)  # warm up the decoder
+before = peak_bytes()
+frames = engine.index_bag(1, sys.argv[1], sample_hz=100)
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "frames": frames}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_index_frames_bounded(tmp_path):
+    """Would catch: a camera's frames or embeddings gathered in memory before they're stored."""
+    import numpy as np
+
+    from tests.test_images import raw_msg, write_images
+
+    runs = {}
+    for label, frames in {"1x": 2_000, "8x": 16_000}.items():
+        rng = np.random.default_rng(0)  # no two frames alike, so all are indexed
+        bag = write_images(tmp_path / f"{label}.mcap", {"/cam": [
+            raw_msg("mono8", rng.integers(0, 256, 1024, np.uint8).tobytes(), 32, h=32, w=32)
+            for _ in range(frames)]}, hz=50)
+        proc = subprocess.run([sys.executable, "-c", _INDEX_FRAMES_CHILD, str(bag)],
+                              capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        runs[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert runs[label]["frames"] == frames
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    assert big - small < 20, f"index-frames peak RSS grew {small:.1f} -> {big:.1f} MB with 8x the frames"

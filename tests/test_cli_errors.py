@@ -269,11 +269,12 @@ def test_health_reports_the_readable_bags_and_exits_1(folder_with_a_locked_bag):
 
 @needs_posix_permissions
 def test_index_frames_goes_on_past_an_unreadable_bag(folder_with_a_locked_bag, tmp_path, monkeypatch):
-    from resurrector.core.vision import FrameSearchEngine
+    from resurrector.core.vision import FrameSearchEngine, TopicIndexResult
 
     db = tmp_path / "index.db"
     assert _run("scan", folder_with_a_locked_bag, "--db", db).exit_code == 0
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", lambda self, bag_id, bag_path, **kw: 5)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics",
+                        lambda self, bag_id, bag_path, **kw: [TopicIndexResult("/cam", indexed=5, sampled=5)])
     result = _run("index-frames", folder_with_a_locked_bag, "--db", db)
     assert result.exit_code == 0, result.output
     assert len(_skipped_lines(result)) == 2, result.stderr
@@ -730,11 +731,9 @@ def test_search_frames_with_nothing_indexed_skips_clip(extra, db, monkeypatch):
 def test_search_frames_with_no_clip_backend(extra, db, monkeypatch):
     # Would catch: the ImportError for a missing [vision] extra ending in a
     # traceback when the index has frames (indexed by another install).
-    # Both backends blocked, so CLIPEmbedder raises its own message.
     from resurrector.ingest.indexer import BagIndex
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
-    monkeypatch.setitem(sys.modules, "openai", None)
     monkeypatch.setattr(BagIndex, "count_frame_embeddings", lambda self, bag_id=None: 3)
     result = _run("search-frames", "person", "--db", db, *extra)
     assert result.exit_code == 1, result.output
@@ -742,7 +741,6 @@ def test_search_frames_with_no_clip_backend(extra, db, monkeypatch):
     assert "Traceback" not in result.output
     assert result.stderr.startswith("Semantic search needs the [vision] extra")
     assert "rosbag-resurrector[vision]" in result.stderr
-    assert "rosbag-resurrector[vision-openai]" in result.stderr
 
 
 def test_index_frames_missing_path(db, tmp_path):
@@ -757,18 +755,18 @@ def test_index_frames_with_a_relative_path(tmp_path, good_bag, monkeypatch):
     # Would catch: "Bag not indexed: good.mcap. Run 'resurrector scan'
     # first" (exit 0) right after `resurrector scan good.mcap`: scan stores
     # the absolute path, and index-frames looked up the path as typed.
-    from resurrector.core.vision import FrameSearchEngine
+    from resurrector.core.vision import FrameSearchEngine, TopicIndexResult
 
     monkeypatch.chdir(good_bag.parent)
     db = tmp_path / "index.db"
     assert _run("scan", good_bag.name, "--db", db).exit_code == 0
     indexed = []
 
-    def fake_index_bag(self, bag_id, bag_path, **kwargs):
+    def fake_index_topics(self, bag_id, bag_path, **kwargs):
         indexed.append(bag_path)
-        return 7
+        return [TopicIndexResult("/cam", indexed=7, sampled=7)]
 
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", fake_index_bag)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", fake_index_topics)
     result = _run("index-frames", good_bag.name, "--db", db)
     assert result.exit_code == 0, result.output
     assert "Bag not indexed" not in result.output
@@ -782,9 +780,9 @@ def test_index_frames_on_a_bag_that_wasnt_scanned(db, good_bag, monkeypatch):
     from resurrector.core.vision import FrameSearchEngine
 
     def never(self, *args, **kwargs):
-        raise AssertionError("index_bag called for a bag that isn't in the index")
+        raise AssertionError("index_topics called for a bag that isn't in the index")
 
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", never)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", never)
     line = _assert_one_line_error(_run("index-frames", good_bag, "--db", db), "Bag not indexed: good.mcap")
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
 
