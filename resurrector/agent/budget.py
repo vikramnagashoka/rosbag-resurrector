@@ -33,7 +33,7 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 STRING_CAP = 200
 _EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
                        "payload_note",  # export: our text plus the bag path
-                       "note", "error"}  # find_bags: what to do about a bag that doesn't open
+                       "error"}  # find_bags: what to do about a bag that doesn't open
 
 
 def max_bytes() -> int:

@@ -329,6 +329,19 @@ class TestFramesSyncExport:
         assert len(r["left_out_columns"]) == 3 and r["left_out_total"] == 5
         assert r["left_out_truncated"] is True and "starts_sec" in r["left_out_hint"]
 
+    def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):
+        """PY-08: the result said tolerance_ms 50 while holding a value of any age. ``tolerance_ms``
+        in the result is the one used, None for no limit."""
+        bag = write_two_joint_topics(tmp_path / "s.mcap", 100, 0, second_rows=20)
+        args = {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a", "method": "sample_and_hold"}
+        r = ok(tools.call("sync_topics", args, ctx))
+        assert r["tolerance_ms"] is None and r["match_rate"]["b"] == 1.0
+        r = ok(tools.call("sync_topics", {**args, "tolerance_ms": 100}, ctx))
+        assert r["tolerance_ms"] == 100 and r["match_rate"]["b"] == 0.3
+        assert ok(tools.call("sync_topics", {**args, "method": "nearest"}, ctx))["tolerance_ms"] == 50
+        e = tools.call("sync_topics", {**args, "tolerance_ms": -1}, ctx)["error"]
+        assert e["code"] == "invalid_arguments" and "0 or more" in e["message"]
+
     def test_sync_match_rate_looks_at_every_field_of_its_own_topic(self, ctx, tmp_path):
         """Would catch: a topic judged by its first field alone (x is NaN in
         half the rows here, y never), or /arm by /arm_left's columns."""

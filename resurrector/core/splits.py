@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import safe_names
 from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
@@ -280,10 +281,11 @@ def _split_export_random(
         streams = [("synced", lambda: synced_chunks(bag_frame, topics, sync_method, downsample_hz))]
     else:
         streams = []
+        names = safe_names(topics, files=True)
         for topic in topics:
             view = bag_frame[topic]
             streams.append((
-                topic.lstrip("/").replace("/", "_"),
+                names[topic],
                 lambda view=view: topic_chunks(view, downsample_hz),
             ))
 

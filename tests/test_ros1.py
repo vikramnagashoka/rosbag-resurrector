@@ -269,7 +269,16 @@ def test_a_ros1_bag_gives_the_same_tables_as_its_ros2_twin(converted):
             assert ta == tb and np.array_equal(a, b)
     topics = ["/imu", "/joints", "/scan"]
     assert ros1.sync(topics).equals(ros2.sync(topics), null_equal=True)
-    assert ros1.health_report().score == ros2.health_report().score
+    # /marker and /info are only in the ROS 1 bag. The stamps are random, so
+    # their messages match only if each one was read from the right bytes.
+    ours, theirs = ros1.health_report(), ros2.health_report()
+
+    def stamps(report):
+        return {i.topic: i.message for i in report.issues
+                if i.topic in theirs.topic_scores and "header.stamp" in i.message}
+    assert {t: ours.topic_scores[t].score for t in theirs.topic_scores} == {
+        t: h.score for t, h in theirs.topic_scores.items()}
+    assert stamps(ours) == stamps(theirs) and "/imu" in stamps(ours)
 
 
 def test_types_ros2_changed_still_decode(converted):

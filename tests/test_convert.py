@@ -274,7 +274,7 @@ class TestAgentTools:
         assert error["code"] == "needs_conversion" and "ros2 isn't on PATH" in error["message"]
         assert f"info {bag}" in error["hint"]
         [_, entry] = tools.call("find_bags", {"path": str(folder)}, ctx)["bags"]
-        assert entry["path"] == str(bag) and "ros2 isn't on PATH" in entry["note"]
+        assert entry["path"] == str(bag) and "ros2 isn't on PATH" in entry["hint"]
 
     def test_run_qc_covers_every_format(self, folder, converter, ctx):
         """Would have caught: 1 bag of 3 checked, and no word about the other two."""

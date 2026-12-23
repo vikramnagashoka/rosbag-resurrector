@@ -1633,6 +1633,15 @@ class TestSyncEmptyTopic:
                                        "start": 0.5, "end": 1.0}, ctx)
         assert r["no_messages"] == ["/tf"]
 
+    def test_topic_silent_in_the_window_keeps_its_columns(self, tmp_path):
+        """Would catch: the note saying "no columns" for columns that are there, all NaN."""
+        from tests.test_agent_tools import write_two_joint_topics
+        bag = write_two_joint_topics(tmp_path / "s.mcap", 100, 0, second_rows=20)
+        ctx = tools.make_context(tmp_path / "out")
+        r = tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "start": 0.5, "end": 0.8}, ctx)
+        assert r["no_messages"] == ["/b"] and "no values" in r["no_messages_note"], r
+        assert "b__position.0" in r["preview"][0] and r["match_rate"]["b"] == 0.0
+
 
 def test_decoders_json_entry_from_another_workspace_is_not_a_warning(tmp_path, monkeypatch, caplog):
     """DA-E2E-33: decoders.json is shared by every workspace; each `resurrector tool` call from

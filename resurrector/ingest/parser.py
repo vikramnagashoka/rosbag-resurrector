@@ -15,7 +15,7 @@ import shlex
 import struct
 import threading
 import zlib
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -35,7 +35,8 @@ from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
-    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, row_list_max,
+    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
+    parse_definitions, row_list_max,
 )
 
 
@@ -190,12 +191,12 @@ def _reader(f):
         return make_reader(f, validate_crcs=True)
 
 
-def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns) -> Iterator[tuple]:
+def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_time_order=True) -> Iterator[tuple]:
     """``(schema, channel, message)`` as the mcap reader yields them, for a
     file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
     try:
         for schema, channel, msg in reader.iter_messages(
-            topics=topics, start_time=start_time_ns, end_time=end_time_ns,
+            topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
         ):
             if msg.log_time >= fast_mcap.TIME_LIMIT:
                 raise fast_mcap.impossible_time(f.name, summary, channel.id, msg.log_time)
@@ -208,6 +209,11 @@ def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns) -> It
             "(https://mcap.dev/guides/cli) can save what comes before that part: "
             f"mcap recover {shlex.quote(f.name)} -o fixed.mcap"
         )) from e
+
+
+def _unknown_channel(f, summary, log_time: int) -> UnreadableBagError:
+    return fast_mcap.damaged(
+        f.name, summary, ValueError("a message there is on a channel the bag doesn't have"), log_time, log_time)
 
 
 def _rate_hz(count: int, span_sec: float) -> float | None:
@@ -391,9 +397,7 @@ class MCAPParser:
                         channel, schema = info[m.channel_id]
                         yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
                 except KeyError:
-                    raise fast_mcap.damaged(
-                        f.name, summary, ValueError("a message there is on a channel the bag doesn't have"),
-                        m.log_time, m.log_time) from None
+                    raise _unknown_channel(f, summary, m.log_time) from None
                 return
             for schema, channel, msg in _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns):
                 # The reader's schemas and channels are the file's own.
@@ -488,6 +492,57 @@ class MCAPParser:
             topics, start_time_ns, end_time_ns, prefix_for=lambda ch, sc: 0,
         ):
             yield channel.topic, log_time, size
+
+    def iter_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> Iterator[tuple[str, int, int, int | None]]:
+        """Yield ``(topic, log_time_ns, payload_size, header_stamp_ns)`` in file order.
+
+        For the health checks: like :meth:`iter_sizes`, but in the order the
+        messages were written, so a log time that steps back is visible, and
+        with ``header.stamp`` for the types that start with a
+        ``std_msgs/Header`` (read from the first 12 payload bytes). The stamp
+        is None for other types, for types the bag has no ``ros2msg``
+        definition of, and on a topic with several channels (each publisher
+        has its own clock); 0 when the message left it unset.
+        """
+        with open(self.path, "rb") as f:
+            reader = _reader(f)
+            summary = _summary(f, reader)
+            per_topic = Counter(ch.topic for ch in summary.channels.values())
+            stamp: dict[int, Callable[[bytes], int] | None] = {}
+            for cid, ch in summary.channels.items():
+                read = _ros1_header_stamp_ns if _to_cdr(ch) else _header_stamp_ns
+                stamp[cid] = read if (
+                    per_topic[ch.topic] == 1 and (ch.message_encoding == "cdr" or _to_cdr(ch))
+                    and _starts_with_header(summary.schemas.get(ch.schema_id))) else None
+            topics = {cid: ch.topic for cid, ch in summary.channels.items()}
+            if fast_mcap.can_read(summary):
+                prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamp.items()}
+                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
+                    f, summary, start_time_ns, end_time_ns, prefix,
+                ):
+                    if cid not in topics:
+                        raise _unknown_channel(f, summary, log_time)
+                    yield topics[cid], log_time, size, stamp[cid](data) if stamp[cid] else None
+                return
+            for _, channel, msg in _mcap_messages(
+                f, reader, summary, None, start_time_ns, end_time_ns, log_time_order=False,
+            ):
+                read = stamp.get(channel.id)
+                yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
+
+    def typical_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> dict[str, tuple[float, float]]:
+        """``{topic: (median interval in ns, median payload size)}`` from a
+        sample of the message index (no messages are read). Topics with few
+        messages in the sample, and files without an index, are left out."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+            if not fast_mcap.can_read(summary):
+                return {}
+            return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
 
     def iter_rows(
         self,
@@ -879,6 +934,38 @@ _METADATA_ONLY = {
     "sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage", "sensor_msgs/msg/PointCloud2",
 }
 _METADATA_PREFIX = 65536
+
+
+_STAMP_BYTES = 12  # CDR encapsulation (ROS 1: the header's seq), then its sec and nanosec
+_STAMP_LE, _STAMP_BE = struct.Struct("<iI").unpack_from, struct.Struct(">iI").unpack_from
+
+
+def _starts_with_header(schema) -> bool:
+    """Whether a type's first field is a ``std_msgs/Header``, by the bag's definition."""
+    if schema is None or schema.encoding != "ros2msg" or not schema.data:
+        return False
+    try:
+        fields = parse_definitions(schema.name, schema.data.decode("utf-8", "replace"))[
+            normalize_type_name(schema.name)]
+    except UnsupportedSchema:
+        return False
+    return bool(fields) and fields[0].base == "std_msgs/Header" and not fields[0].array
+
+
+def _header_stamp_ns(data: bytes) -> int:
+    """``header.stamp`` of a CDR message that starts with one; 0 if it's cut short."""
+    if len(data) < _STAMP_BYTES:
+        return 0
+    sec, nanosec = (_STAMP_LE if data[1] & 1 else _STAMP_BE)(data, 4)
+    return sec * 1_000_000_000 + nanosec
+
+
+def _ros1_header_stamp_ns(data: bytes) -> int:
+    """The same for a ROS 1 message."""
+    if len(data) < _STAMP_BYTES:
+        return 0
+    sec, nanosec = _STAMP_LE(data, 4)
+    return sec * 1_000_000_000 + nanosec
 
 
 def _row_prefix(channel, schema) -> int | None:

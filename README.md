@@ -348,33 +348,43 @@ Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-res
 
 ### Automatic Health Checks
 
-Every bag gets a quality score (0-100) detecting real-world problems:
+Every bag and every topic gets a quality score (0-100), and every point off has an issue that says why:
 
-- **Dropped messages** — catches the classic rosbag buffer overflow
-- **Time gaps** — detects sensor disconnects and recording interruptions
-- **Out-of-order timestamps** — flags clock sync issues
-- **Partial topics** — topics that don't span the full recording
+- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
+- **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
+- **Rate drops** — a stretch where a topic published more slowly
+- **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
+- **Partial topics** — topics that start late, end early or recorded no messages
 - **Message size anomalies** — sudden changes indicating corruption or config changes
 
 ```python
 report = bf.health_report()
-# Health Score: 87/100
-# /lidar/points has 47 gaps > 200ms
-# Recommendation: increase buffer size or reduce recording frequency
+print(f"Health score: {report.score}/100")
+for issue in report.issues:
+    print(issue.topic, issue.message)
+# Health score: 95/100
+# /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
+# /lidar/scan Gap of 500.0ms detected (~4 missing messages)
+# /lidar/scan Gap of 700.0ms detected (~6 missing messages)
+# /lidar/scan Gap of 400.0ms detected (~3 missing messages)
+# /lidar/scan About 15 of 94 messages missing (16.0%), in 2 short drops and 3 gaps. Typical interval: 100.0ms
+# /tf Recorded no messages
 ```
+
+"Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
 ```python
-from resurrector.ingest.health_check import HealthChecker, HealthConfig
+from resurrector.ingest.health_check import HealthConfig
 
 config = HealthConfig(
     rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%)
-    gap_multiplier=3.0,           # 3x expected period for gap detection (default: 2x)
+    gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
 )
-checker = HealthChecker(config)
+report = bf.health_report(config=config)
 ```
 
 ### Pandas-Like API
@@ -533,7 +543,13 @@ synced = bf.sync(["/imu/data", "/joint_states"], method="interpolate")
 synced = bf.sync(["/imu/data", "/camera/rgb"], method="sample_and_hold")
 ```
 
-The anchor topic's columns keep their dtypes. Every other topic's integer and float columns come back as Float64, with NaN where a row has no match; booleans, strings and lists keep their dtype, null where unmatched (`interpolate` makes booleans Float64 too). Topics over 1 M messages go through the streaming sync engine; where it differs from the eager one (mostly `interpolate` at a topic's edges; also, a field that starts after a topic's first 50,000 messages comes last) is listed in the [`sync.py`](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/resurrector/core/sync.py) module docstring. For a sync too big to hold, `resurrector.core.sync.iter_synchronize` yields the same rows a chunk at a time.
+There is one row per message of the anchor topic (`anchor=`, by default the topic with the most messages). `tolerance_ms` is the largest time difference that still counts as a match: 50 ms for `nearest` unless you pass another, no limit for the other two unless you pass one. With it set, a held sample older than that, or interpolation across a longer gap between two samples, is no match. `interpolate` never extends past a topic's first or last sample; `boundary=` changes what happens to those rows (`"null"`, `"drop"`, `"hold"` or `"error"`).
+
+The anchor topic's columns keep their dtypes. Every other topic's integer and float columns come back as Float64, with NaN where a row has no match; booleans, strings and lists keep their dtype, null where unmatched. Float64 rounds integers beyond ±2^53, such as 64-bit IDs; a warning names the field, and making that topic the anchor keeps them exact. `interpolate` makes booleans Float64 too, and gives strings and lists the latest sample's value.
+
+Columns are named `<topic>__<field>`, with `/` in the topic as `_`. Topics that would share a name (`/a/b` and `/a_b`) get different ones (`a_b__` and `a_b_2__`), with a warning that says which is which; files, folders and dataset keys named after topics work the same way. A topic with no messages in the time range keeps its columns, without values, when the bag has messages of it elsewhere, and has none otherwise; a warning names it either way.
+
+Topics over 1 M messages go through the streaming sync engine. Both engines match the same samples; the few differences (a field that starts after a topic's first 50,000 messages comes last, for example) are listed in the [`sync.py`](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/resurrector/core/sync.py) module docstring. For a sync too big to hold, `resurrector.core.sync.iter_synchronize` yields the same rows a chunk at a time.
 
 ### Reproducible Datasets
 
@@ -614,7 +630,7 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
-Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format, with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.
+Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format (with `--sync`, no values in the table), with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.
 
 `--split train=0.8 --split val=0.2` (or `split={"train": 0.8, "val": 0.2}`) writes one folder per split. The default `--split-strategy time` gives each split a contiguous time window; `random` sends each row (each synced row with `--sync`) to a split at random, the same way every run, reading the bag once per split. Both stream and honor the format, sync and downsample settings; `random` can't write LeRobot, whose episodes are contiguous.
 
@@ -630,7 +646,7 @@ Memory bounds vary by format — see [Performance contract](#performance-contrac
 | NumPy (.npz) | Jupyter notebook workflows | Bounded by total topic size — hard-capped at 1 M rows |
 | **RLDS** | OpenX / RT-2 / robotic foundation models (TFRecord) | Chunk-streamed (v0.4.0+) |
 
-HDF5, Zarr and NumPy have no missing value for integers or booleans, so those columns are written as float64 with NaN marking a missing value (booleans as 1.0 / 0.0); `timestamp_ns` stays int64. Integers beyond ±2^53 lose precision there (a warning says so); Parquet writes each column's dtype unchanged, nulls included.
+HDF5, Zarr and NumPy have no missing value for integers or booleans, so those columns are written as float64 with NaN marking a missing value (booleans as 1.0 / 0.0); `timestamp_ns` stays int64. Integers beyond ±2^53 lose precision there (a warning says so); Parquet writes each column's dtype unchanged, nulls included. With `--sync`, every format gets the other topics' numbers as float64 (only the anchor's keep their dtype), with the same warning.
 
 String columns are written as text: variable-length UTF-8 in HDF5 and Zarr, fixed-width unicode in `.npz` (every row as wide as the column's longest string; a warning names any column over 256 MB). A missing string is written as an empty string. When a topic's fields change partway through, say a driver that starts publishing JointState velocity later, HDF5, Zarr and `.npz` fill the rows where a field is missing, so every column lines up with `timestamp_ns`; CSV and Parquet take their columns from each topic's first 50,000 messages (from the whole topic with `--sync` when every topic is under 1 M messages), so a column that first appears later is left out of the file and the export fails with `ExportError` naming it (CLI: exit 1) once that file is written; later topics, splits and bags are not exported. Export to HDF5 or Zarr to keep such a column. RLDS keeps one feature type per column: a missing float is NaN, a missing string is empty, and a missing integer or boolean is left out of that step; a column first seen after those messages (or null until then) is absent from the earlier steps, so read it with `VarLenFeature` or a default value. Zarr 3.0.x and 3.1.0 print zarr's own warning that variable-length strings aren't in the Zarr v3 spec yet; later versions don't.
 
@@ -884,9 +900,10 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()` | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
 | `chunk_size=` | `10_000` | `iter_synchronize()`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this, plus up to 64 MB. Lower it for many-topic or wide syncs. It doesn't change the table's columns: that engine takes them from each topic's first 50,000 messages |
 | `late_columns=` | `"drop"` | `iter_synchronize()`, streaming engine: a field that first appears after a topic's first 50,000 messages | `"drop"` leaves it out with a warning, so every chunk has the same columns. `"add"` adds it to the later chunks |
-| `max_buffer_messages=` | `100_000` | `bf.sync(engine="streaming")` per-topic lookahead buffer | Raise if a genuine rate mismatch trips `SyncBufferExceededError`; lower to fail faster on misconfigured topics |
-| `max_lateness_ms=` | `0.0` | `bf.sync(out_of_order="reorder")` watermark window | Set > 0 to admit late samples within the window when reordering. Ignored unless `out_of_order="reorder"` |
-| `tolerance_ms=` | required arg | `bf.sync()` match window | Per-call — depends on your sensor rates |
+| `max_buffer_messages=` | `100_000` | `bf.sync()`, streaming engine: the most messages of one topic held while matching | `nearest` holds every sample within `tolerance_ms` of the row, the other methods two. `SyncBufferExceededError` past the limit: lower `tolerance_ms`, or raise this if the topic really is that fast |
+| `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
+| `boundary=` | `"null"` | `bf.sync(method="interpolate")`: rows before a topic's first sample or after its last | `"drop"` leaves those rows out, `"hold"` takes the nearest sample, `"error"` raises `SyncBoundaryError` |
+| `out_of_order=`, `max_lateness_ms=` | `"error"`, `0.0` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
 | `engine=` | `"auto"` | `bf.sync()` engine selector | `"auto"` picks eager when every topic is < 1 M messages, streaming otherwise. Force one explicitly to override |
 | `force=True` | `False` | `to_polars()`, `to_pandas()`, `to_numpy()` on a topic > 1 M messages | Escape hatch to materialize a large topic eagerly — you accept the RSS cost |
 
@@ -947,7 +964,7 @@ npm install && npm run build
 Contributions welcome! Key extension points:
 
 - **New export formats**: Add a method to `resurrector/core/export.py`
-- **New health checks**: Add a method to `resurrector/ingest/health_check.py`
+- **New health checks**: Add a `_..._result` function to `resurrector/ingest/health_check.py` and call it from `finalize_state`
 - **New transforms**: Add to `resurrector/core/transforms.py`
 - **New topic groups**: Add patterns to `resurrector/core/topic_groups.py`
 

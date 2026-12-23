@@ -45,7 +45,7 @@ def index_bag(index: "BagIndex", scanned: ScannedFile, frame_offsets: bool = Fal
     bag_id = index.upsert_bag(scanned, bf.metadata)
     index.update_health_score(bag_id, report.score)
     for topic, health in report.topic_scores.items():
-        index.update_topic_health(bag_id, topic, health.score)
+        index.update_topic_health(bag_id, topic, None if health.empty else health.score)
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
@@ -262,8 +262,8 @@ class BagIndex:
         with self._lock:
             self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
 
-    def update_topic_health(self, bag_id: int, topic_name: str, score: int):
-        """Update the health score for a specific topic."""
+    def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
+        """Update the health score for a specific topic (None: it recorded no messages)."""
         with self._lock:
             self.conn.execute(
                 "UPDATE topics SET health_score = ? WHERE bag_id = ? AND name = ?",
