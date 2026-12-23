@@ -304,6 +304,19 @@ class TestSizes:
         th = report({"/diagnostics": every(10, 30)}, sizes={"/diagnostics": sizes}).topic_scores["/diagnostics"]
         assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
 
+    def test_jpegs_grow_with_the_scene(self):
+        """Would catch: a good camera recording failing qc for "166 messages with
+        abnormal size", its JPEGs up to 1.7 times the median as the view filled up."""
+        t = every(30, 40)
+        sizes = np.interp(np.arange(1200), [0, 900, 1200], [150_000, 150_000, 256_000]).astype(int)
+        th = report({"/camera": t}, sizes={"/camera": sizes}).topic_scores["/camera"]
+        assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
+        assert "drifts" in th.issues[0].message
+        cut = np.where(np.arange(1200) < 900, 150_000, 256_000)  # a changed setting, at a block's edge or not
+        for at in (0, 4):
+            th = report({"/camera": t}, sizes={"/camera": np.roll(cut, at)}).topic_scores["/camera"]
+            assert th.score < 100 and th.issues[0].severity is Severity.ERROR
+
 
 def test_a_silence_shared_by_every_topic_is_the_recorder():
     """Would catch: a paused recorder told as N sensor faults, or one sensor's gap

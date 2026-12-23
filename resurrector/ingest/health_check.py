@@ -367,6 +367,8 @@ class TopicHealthState:
     size_off: int = 0        # messages far from the typical size
     size_changes: int = 0    # times the size went from typical to far off
     size_was_off: bool = False
+    size_jumped: bool = False  # from one message to the next, by a quarter of the typical size or more
+    prev_size: int | None = None
     size_off_span: tuple[int, int] | None = None
 
 
@@ -471,6 +473,10 @@ def _check_sizes(state: TopicHealthState, times: np.ndarray, sizes: np.ndarray, 
     state.size_max = max(state.size_max, hi) if state.size_count else hi
     state.size_count += len(sizes)
     state.size_sum += int(sizes.sum())
+    before = sizes[0] if state.prev_size is None else state.prev_size
+    if np.abs(np.diff(sizes, prepend=before)).max() >= 0.25 * state.typical_size:
+        state.size_jumped = True
+    state.prev_size = int(sizes[-1])
     limit = state.typical_size * config.size_deviation_threshold
     if state.typical_size <= 0 or (hi - state.typical_size <= limit and state.typical_size - lo <= limit):
         state.size_was_off = False
@@ -957,7 +963,12 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
     # A type with lists or strings in it (diagnostics, markers) changes size
     # all the time; a fault or a new setting changes it once or now and then.
     varies = state.size_changes >= 3 and state.size_changes > 0.01 * state.size_count
-    if varies:
+    drifts = not state.size_jumped
+    if drifts:
+        severity = Severity.INFO
+        message = (f"Message size drifts, never by much at once ({state.size_min} to {state.size_max} bytes, "
+                   f"median: {state.typical_size:.0f} bytes): normal for compressed images")
+    elif varies:
         severity = Severity.INFO
         message = (f"Message size often changes ({state.size_min} to {state.size_max} bytes, usually "
                    f"{state.typical_size:.0f}): normal for a type with lists or text in it, "
@@ -981,7 +992,7 @@ def _size_result(state: TopicHealthState, topic: str, config: HealthConfig) -> t
             "max_size": float(state.size_max),
         },
     )
-    return _result(check, 100 if varies else 100 * (1 - _SIZE_COST * share), [issue])
+    return _result(check, 100 if varies or drifts else 100 * (1 - _SIZE_COST * share), [issue])
 
 
 def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
