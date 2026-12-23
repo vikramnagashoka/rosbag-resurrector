@@ -858,25 +858,139 @@ def test_iter_synchronize_rejects_unknown_late_columns():
         iter_synchronize({"/anchor": _anchor_view()}, late_columns="keep")
 
 
-def test_read_ahead_releases_each_frame_once_used():
-    """The frames read ahead for the schema must not stay in memory for
-    the whole sync."""
-    import gc
+def _counting_source(n: int):
+    """``read()`` for _read_ahead: ``n`` one-row chunks, with a weak
+    reference to each one made, per pass."""
     import weakref
 
-    from resurrector.core.sync import _read_ahead
+    passes: list[list] = []
 
-    refs = []
-
-    def chunks():
-        for i in range(4):
-            df = pl.DataFrame({"timestamp_ns": [i]})
+    def read():
+        refs: list = []
+        passes.append(refs)
+        for i in range(n):
+            df = pl.DataFrame({"timestamp_ns": [i], "x": [i if i < 2 else i + 0.5]})
             refs.append(weakref.ref(df))
             yield df
 
-    _, replay = _read_ahead(chunks(), "/t", 3)
-    assert len(refs) == 3
-    next(replay)
-    next(replay)
+    return read, passes
+
+
+def test_read_ahead_stops_at_the_window_and_releases_what_it_used():
+    """Would catch: a whole topic read (and held) before the first row,
+    or the frames read ahead kept for the whole sync."""
+    import gc
+
+    from resurrector.core.sync import _read_ahead
+
+    read, passes = _counting_source(6)
+    schema, chunks = _read_ahead(read, "/t", 3, 10**6)
+    assert len(passes) == 1 and len(passes[0]) == 3
+    assert schema["x"] == pl.Float64
+    next(chunks), next(chunks)
     gc.collect()
-    assert refs[0]() is None
+    assert passes[0][0]() is None
+    assert [c["x"].item() for c in chunks] == [2.5, 3.5, 4.5, 5.5]
+    assert len(passes) == 1  # small: read once
+
+
+def test_read_ahead_over_its_memory_share_keeps_the_schema_and_reads_again():
+    """Would catch: 50,000 large messages held per topic whatever the
+    chunk size, or the topic losing / repeating rows on the second read."""
+    import gc
+
+    from resurrector.core.sync import _read_ahead
+
+    read, passes = _counting_source(6)
+    schema, chunks = _read_ahead(read, "/t", 3, 20)  # one frame is 16 bytes
+    gc.collect()
+    assert len(passes[0]) == 3 and all(ref() is None for ref in passes[0])
+    assert schema["x"] == pl.Float64  # still from all three
+    got = list(chunks)
+    assert [c["x"].item() for c in got] == [0.0, 1.0, 2.5, 3.5, 4.5, 5.5]
+    assert {c.schema["x"] for c in got} == {pl.Float64}
+    assert len(passes) == 2
+
+
+@pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
+def test_reading_again_gives_the_same_table(monkeypatch, method):
+    from polars.testing import assert_frame_equal
+
+    from resurrector.core import sync
+
+    def run():
+        return synchronize(_late_views(), method=method, tolerance_ms=1e-6, anchor="/anchor", engine="streaming")
+
+    once = run()
+    monkeypatch.setattr(sync, "READ_AHEAD_BYTES", 0)
+    assert_frame_equal(run(), once)
+
+
+@pytest.mark.parametrize("late_topic", ["/anchor", "/other"])
+def test_synchronize_keeps_a_field_that_starts_after_the_window(schema_from_first_two_rows, late_topic):
+    """bf.sync() holds the whole result, so it has no reason to leave a
+    late field out. Same values as eager: a missing number is NaN, or null
+    in the anchor's own columns. The late column comes last."""
+    from polars.testing import assert_frame_equal
+
+    def views():
+        plain = _anchor_view(8)
+        late = _ChunkedView(late_topic, [
+            pl.DataFrame({"timestamp_ns": [0, 10], "a": [0, 1]}),
+            pl.DataFrame({"timestamp_ns": [20, 30], "a": [2, 3]}),
+            pl.DataFrame({"timestamp_ns": [40, 50], "a": [4, 5], "y": [0.5, None], "s": ["p", None]}),
+            pl.DataFrame({"timestamp_ns": [60, 70], "a": [6, 7], "y": [1.5, 2.5], "s": ["q", "r"]}),
+        ])
+        return {"/anchor": late, "/other": plain} if late_topic == "/anchor" else {"/anchor": plain, "/other": late}
+
+    kwargs = dict(anchor="/anchor", tolerance_ms=1e-6)
+    got = synchronize(views(), engine="streaming", **kwargs)
+    p = late_topic.lstrip("/")
+    assert got.columns[-2:] == [f"{p}__y", f"{p}__s"]
+    assert_frame_equal(got, synchronize(views(), engine="eager", **kwargs), check_column_order=False)
+
+
+def test_late_int_that_turns_float_becomes_float64(schema_from_first_two_rows):
+    """On the anchor, where ints stay ints. Would catch: an export that
+    used to finish stopping halfway."""
+    anchor = _ChunkedView("/anchor", [
+        pl.DataFrame({"timestamp_ns": [0, 10], "a": [0, 1]}),
+        pl.DataFrame({"timestamp_ns": [20, 30], "a": [2, 3], "y": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [40, 50], "a": [4, 5], "y": [2.5, 3.5]}),
+        pl.DataFrame({"timestamp_ns": [60], "a": [6], "y": [4]}),
+    ])
+    got = synchronize({"/anchor": anchor, "/other": _anchor_view(7)}, anchor="/anchor", engine="streaming")
+    assert got["anchor__y"].to_list() == [None, None, 1.0, 2.0, 2.5, 3.5, 4.0]
+
+
+def test_every_field_left_out_is_named(schema_from_first_two_rows, caplog):
+    """Would catch: only the first late field in the log, the ones that
+    start in later chunks lost with no mention."""
+    from resurrector.core.sync import iter_synchronize
+
+    other = _ChunkedView("/other", [
+        pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [20], "x": [3], "y": [1.0], "never": [None]}),
+        pl.DataFrame({"timestamp_ns": [30], "x": [4], "y": [2.0], "z": [1.0]}),
+    ])
+    with caplog.at_level("WARNING", logger="resurrector.core.sync"):
+        chunks = list(iter_synchronize({"/anchor": _anchor_view(), "/other": other}, anchor="/anchor",
+                                       engine="streaming", tolerance_ms=1e-6))
+    assert chunks[0].columns == ["timestamp_ns", "anchor__a", "other__x"]
+    named = [r.args[1] for r in caplog.records if "gained columns" in r.msg]
+    assert named == [["y"], ["z"]]
+
+
+@pytest.mark.parametrize("anchor", ["/p/q", "/p_q"])
+def test_late_field_never_replaces_another_topics_column(schema_from_first_two_rows, caplog, anchor):
+    """/p/q and /p_q both become p_q__. Would catch: a late number
+    overwriting the other topic's text, or a raw polars error."""
+    late = _ChunkedView("/p/q", [
+        pl.DataFrame({"timestamp_ns": [0, 10], "x": [1, 2]}),
+        pl.DataFrame({"timestamp_ns": [20, 30], "x": [3, 4], "y": [7, 8]}),
+    ])
+    text = _ChunkedView("/p_q", [pl.DataFrame({"timestamp_ns": [0, 10, 20, 30], "y": ["a", "b", "c", "d"]})])
+    with caplog.at_level("WARNING", logger="resurrector.core.sync"):
+        got = synchronize({"/p/q": late, "/p_q": text}, anchor=anchor, engine="streaming", tolerance_ms=1e-6)
+    assert got["p_q__y"].to_list() == ["a", "b", "c", "d"]
+    assert any("gained columns" in r.msg for r in caplog.records)

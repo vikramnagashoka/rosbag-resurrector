@@ -16,10 +16,10 @@ memory added by the call:
 
 | | v0.9.0 | Now |
 |---|---|---|
-| `iter_synchronize` | 1,391 MB | 298 MB |
-| `export(sync=True)`, Parquet | 1,447 MB | 318 MB |
-| `export(sync=True)`, HDF5 | 1,406 MB | 308 MB |
-| `export(sync=True)`, Zarr | 1,361 MB | 338 MB |
+| `iter_synchronize` | 1,400 MB | 340 MB |
+| `export(sync=True)`, Parquet | 1,480 MB | 350 MB |
+| `export(sync=True)`, HDF5 | 1,460 MB | 350 MB |
+| `export(sync=True)`, Zarr | 1,450 MB | 400 MB |
 
 - The streaming sync engine, which these topics use, works in chunks of
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
@@ -54,9 +54,10 @@ memory added by the call:
   until a bag stops changing before indexing it, and tries again a bag
   that failed once it changes, so a bag being recorded is indexed when
   it's done.
-- Synced HDF5 and Zarr exports of topics over 1M messages keep a field that
-  starts late in the bag, as exports without sync do. CSV and Parquet name
-  it in the error.
+- `bf.sync()` and synced HDF5 and Zarr exports keep a field that starts late
+  in a topic of over 1M messages. A CSV or Parquet export can't: it now
+  exits 1 and names the field, as it does without `--sync`.
+- `export` and `dataset export` print one line for every sync error.
 - An index stays readable when the first command that creates it is
   killed before it finishes.
 - `health --format json` writes valid JSON when piped, whatever the

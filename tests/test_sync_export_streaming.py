@@ -535,3 +535,25 @@ def test_iter_downsample_is_lazy():
     first = next(it)
     assert first.height > 0
     assert pulled == [0]
+
+
+def test_sync_error_is_one_line_from_the_cli(late_bag, tmp_path, late_setup, monkeypatch):
+    """Would catch: a traceback when a sync error stops an export, and
+    nothing said about the file it had started."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from resurrector.core.exceptions import SyncSchemaDriftError
+
+    def stop(*args, **kwargs):
+        raise SyncSchemaDriftError(topic_name="/joint_states", column="mode", expected="String", got="Int64")
+        yield
+
+    monkeypatch.setattr(sync_module, "_streaming_chunks", stop)
+    out = tmp_path / "out"
+    result = CliRunner().invoke(app, ["export", str(late_bag), "-t", LATE_TOPICS[0], "-t", LATE_TOPICS[1],
+                                      "-f", "hdf5", "-o", str(out), "--sync", "nearest"])
+    flat = " ".join(result.output.split())
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Export failed: Topic '/joint_states' column 'mode' changed dtype" in flat
+    assert "Leave '/joint_states' out of the sync" in flat and "may be incomplete" in flat

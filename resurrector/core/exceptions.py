@@ -320,9 +320,9 @@ class SyncSchemaDriftError(ResurrectorError):
             f"Topic {topic_name!r} column {column!r} changed dtype mid-stream: "
             f"{expected} at first, {got} later. The streaming sync "
             f"engine fixes each column's dtype from the topic's first messages "
-            f"and can't hold these values. Pass engine='eager' if the topics "
-            f"fit in memory (it unifies dtypes across the whole topic), or "
-            f"leave {topic_name!r} out of the sync."
+            f"and can't hold these values. Leave {topic_name!r} out of the "
+            f"sync, or, in Python, pass engine='eager' to bf.sync() if the "
+            f"topics fit in memory (it unifies dtypes across the whole topic)."
         )
 
 

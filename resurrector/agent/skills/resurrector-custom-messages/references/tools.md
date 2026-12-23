@@ -208,8 +208,9 @@ Time-align two or more topics into one table and write it as Parquet.
 ``anchor`` is the topic whose timestamps define the rows (default: the
 highest-rate topic); ``tolerance_ms`` is the largest time difference
 that still counts as a match. Writes the table in chunks.
-Returns the Parquet path, row count, the share of rows each topic
-matched, and a five-row preview. Columns are ``<topic>__<field>``.
+Returns the Parquet path, row count, ``match_rate`` (the share of rows
+where each topic has a value; NaN isn't one), and a five-row preview.
+Columns are ``<topic>__<field>``.
 ``left_out_columns`` lists fields that started too late in a large
 topic for the table to hold.
 

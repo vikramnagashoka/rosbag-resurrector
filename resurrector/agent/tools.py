@@ -1723,8 +1723,9 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     ``anchor`` is the topic whose timestamps define the rows (default: the
     highest-rate topic); ``tolerance_ms`` is the largest time difference
     that still counts as a match. Writes the table in chunks.
-    Returns the Parquet path, row count, the share of rows each topic
-    matched, and a five-row preview. Columns are ``<topic>__<field>``.
+    Returns the Parquet path, row count, ``match_rate`` (the share of rows
+    where each topic has a value; NaN isn't one), and a five-row preview.
+    Columns are ``<topic>__<field>``.
     ``left_out_columns`` lists fields that started too late in a large
     topic for the table to hold.
     """
@@ -1798,7 +1799,9 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                                 if chunk.schema[c].is_float() else pl.col(c).is_not_null()
                                 for c in cols
                             ]).sum().alias(pfx)
-                for pfx, n in chunk.select(**has_value).row(0, named=True).items():
+                # As a list: a topic can be called /self. Empty for topics with no plain field (/tf).
+                counts = chunk.select(list(has_value.values())).row(0, named=True) if has_value else {}
+                for pfx, n in counts.items():
                     matched[pfx] = matched.get(pfx, 0) + int(n)
                 if not preview:
                     show = chunk.columns[:12]
@@ -1832,8 +1835,13 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         out["no_messages_note"] = "These topics have no messages in the window, so the table has no columns for them."
     if left_out:
         out["left_out_columns"], meta = budget.cap_list(
-            list(left_out.values()), LEFT_OUT_CAP, hint="The rest start later in the bag.")
+            sorted(left_out.values(), key=lambda c: c["starts_sec"]), LEFT_OUT_CAP,
+            hint=f"The {LEFT_OUT_CAP} that start first are listed. A sync from the last starts_sec has the "
+                 f"rest as columns, or lists them here.")
         out["left_out_total"] = meta["total"]
+        if meta.get("truncated"):
+            out["left_out_truncated"] = True
+            out["left_out_hint"] = meta["hint"]
         out["left_out_note"] = (
             f"The table does not have these fields. Its columns are set from each topic's first "
             f"{sync_module.SCHEMA_ROWS:,} messages, and these start later. To get them, sync a window that "

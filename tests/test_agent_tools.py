@@ -30,8 +30,10 @@ from tests.fixtures.undecodable_bag import write_msg_folder, write_undecodable_b
 GIZMO_TYPE = "acme_msgs/msg/Gizmo"
 
 
-def write_two_joint_topics(path: Path, rows: int, velocity_from: int) -> Path:
-    """/a and /b, JointState at 100 Hz; /b's velocity is [] before message ``velocity_from``."""
+def write_two_joint_topics(path: Path, rows: int, velocity_from: int, topics=("/a", "/b"),
+                           width: int = 1, second_rows: int | None = None) -> Path:
+    """Two JointState topics at 100 Hz, ``/a`` and ``/b`` unless named. The second's velocity
+    (``width`` joints) is [] before message ``velocity_from``; It stops after ``second_rows`` messages."""
     from mcap.writer import Writer
 
     from resurrector.demo.sample_bag import SCHEMAS, _encode_joint_state
@@ -41,15 +43,29 @@ def write_two_joint_topics(path: Path, rows: int, velocity_from: int) -> Path:
         w = Writer(f)
         w.start(profile="ros2")
         sid = w.register_schema(name=name, encoding="ros2msg", data=SCHEMAS[name]["data"].encode())
-        ids = {t: w.register_channel(topic=t, message_encoding="cdr", schema_id=sid) for t in ("/a", "/b")}
+        ids = {t: w.register_channel(topic=t, message_encoding="cdr", schema_id=sid) for t in topics}
         for i in range(rows):
             t = 1_700_000_000 * 10**9 + i * 10_000_000
             for topic, cid in ids.items():
-                vel = [i * 2.0] if topic == "/b" and i >= velocity_from else []
+                second = topic == topics[1]
+                if second and second_rows is not None and i >= second_rows:
+                    continue
+                vel = [i * 2.0] * width if second and i >= velocity_from else []
                 w.add_message(cid, log_time=t, publish_time=t,
                               data=_encode_joint_state(t // 10**9, t % 10**9, ["j"], [float(i)], vel, [0.0]))
         w.finish()
     return path
+
+
+@pytest.fixture
+def late_sync(monkeypatch):
+    """The streaming sync engine on small bags: 16-row chunks, columns from the first 32 messages."""
+    from resurrector.core import sync
+
+    monkeypatch.setattr(sync, "LARGE_TOPIC_THRESHOLD", 5)
+    monkeypatch.setattr(sync, "_MIN_READ_CHUNK", 1)
+    monkeypatch.setattr(sync, "SYNC_CHUNK_SIZE", 16)
+    monkeypatch.setattr(sync, "SCHEMA_ROWS", 32)
 
 
 @pytest.fixture(autouse=True)
@@ -280,21 +296,15 @@ class TestFramesSyncExport:
                                               "anchor": "/imu/data", "method": method}, ctx))
             assert r["match_rate"] == {"imu_data": 1.0, "joint_states": rate}, method
 
-    def test_sync_names_fields_the_table_left_out(self, ctx, tmp_path, monkeypatch):
+    def test_sync_names_fields_the_table_left_out(self, ctx, tmp_path, late_sync):
         """Would catch: a field that starts late missing from the Parquet
         file with nothing about it in the result."""
         import polars as pl
 
-        from resurrector.core import sync
-
-        monkeypatch.setattr(sync, "LARGE_TOPIC_THRESHOLD", 5)
-        monkeypatch.setattr(sync, "_MIN_READ_CHUNK", 1)
-        monkeypatch.setattr(sync, "SYNC_CHUNK_SIZE", 16)
-        monkeypatch.setattr(sync, "SCHEMA_ROWS", 32)
         bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
         assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
-        assert r["left_out_total"] == 1
+        assert r["left_out_total"] == 1 and "left_out_truncated" not in r
         assert "sync a window" in r["left_out_note"]
         got = pl.read_parquet(r["path"])
         assert got.height == r["rows"] == 100 and "b__velocity.0" not in got.columns
@@ -303,6 +313,78 @@ class TestFramesSyncExport:
                                               "start": 0.7}, ctx))
         assert "left_out_columns" not in again
         assert "b__velocity.0" in pl.read_parquet(again["path"]).columns
+
+    def test_sync_starts_sec_counts_from_the_bags_first_message(self, ctx, tmp_path, late_sync):
+        """In a window too. Would catch: seconds from the window's start,
+        which would send the follow-up sync to the wrong place."""
+        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a",
+                                          "start": 0.2}, ctx))
+        assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
+
+    def test_sync_marks_a_cut_left_out_list(self, ctx, tmp_path, late_sync, monkeypatch):
+        monkeypatch.setattr(tools, "LEFT_OUT_CAP", 3)
+        bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=5)
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
+        assert len(r["left_out_columns"]) == 3 and r["left_out_total"] == 5
+        assert r["left_out_truncated"] is True and "starts_sec" in r["left_out_hint"]
+
+    def test_sync_match_rate_looks_at_every_field_of_its_own_topic(self, ctx, tmp_path):
+        """Would catch: a topic judged by its first field alone (x is NaN in
+        half the rows here, y never), or /arm by /arm_left's columns."""
+        import struct
+
+        from mcap.writer import Writer
+
+        bag = tmp_path / "nan.mcap"
+        with open(bag, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            sid = w.register_schema(name="geometry_msgs/msg/Vector3", encoding="ros2msg",
+                                    data=b"float64 x\nfloat64 y\nfloat64 z\n")
+            for topic in ("/v1", "/v2"):
+                cid = w.register_channel(topic=topic, message_encoding="cdr", schema_id=sid)
+                for i in range(20):
+                    x = float("nan") if i % 2 else 1.0
+                    w.add_message(cid, log_time=10**18 + i, publish_time=10**18 + i,
+                                  data=b"\x00\x01\x00\x00" + struct.pack("<3d", x, 2.0, 3.0))
+            w.finish()
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/v1", "/v2"], "tolerance_ms": 1e-6}, ctx))
+        assert r["match_rate"] == {"v1": 1.0, "v2": 1.0}
+
+        bag = write_two_joint_topics(tmp_path / "arms.mcap", rows=20, velocity_from=0, second_rows=10,
+                                     topics=("/arm_left", "/arm"))
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/arm_left", "/arm"],
+                                          "anchor": "/arm_left", "tolerance_ms": 1}, ctx))
+        assert r["match_rate"] == {"arm_left": 1.0, "arm": 0.5}
+
+    def test_sync_topic_named_self(self, ctx, tmp_path):
+        """Would catch: topic names passed to polars as keyword arguments."""
+        bag = write_two_joint_topics(tmp_path / "self.mcap", rows=10, velocity_from=0, topics=("/self", "/exprs"))
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/self", "/exprs"]}, ctx))
+        assert r["match_rate"] == {"self": 1.0, "exprs": 1.0}
+
+    def test_sync_topics_with_no_plain_field(self, ctx, tmp_path):
+        """/tf and /tf_static hold only a list of transforms, so the table
+        has timestamps alone. Would catch: an internal error."""
+        from mcap.writer import Writer
+
+        from resurrector.demo.sample_bag import SCHEMAS
+
+        name = "tf2_msgs/msg/TFMessage"
+        bag = tmp_path / "tf.mcap"
+        with open(bag, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            sid = w.register_schema(name=name, encoding="ros2msg", data=SCHEMAS[name]["data"].encode())
+            for topic in ("/tf", "/tf_static"):
+                cid = w.register_channel(topic=topic, message_encoding="cdr", schema_id=sid)
+                for i in range(10):
+                    w.add_message(cid, log_time=10**18 + i, publish_time=10**18 + i,
+                                  data=b"\x00\x01\x00\x00" + bytes(4))  # no transforms
+            w.finish()
+        r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/tf", "/tf_static"]}, ctx))
+        assert r["rows"] == 10 and r["match_rate"] == {}
 
     def test_export_folder_appears_only_when_complete(self, ctx, demo_bag):
         r = ok(tools.call("export", {"bag": str(demo_bag), "topics": ["/imu/data"]}, ctx))

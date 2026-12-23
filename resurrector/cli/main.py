@@ -988,7 +988,7 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
-    from resurrector.core.exceptions import UndecodableTopicError
+    from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
 
     bf = _open_bag(path)
     undecodable.load_paths(decoders)
@@ -1063,6 +1063,8 @@ def export(
     except NotImplementedError as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
+    except ResurrectorError as e:
+        _export_stopped(e, output)
 
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
@@ -1098,6 +1100,17 @@ def _files_under(root: Path) -> dict[str, tuple[int, int]]:
                 continue
             out[os.path.join(dirpath, name)] = (st.st_size, st.st_mtime_ns)
     return out
+
+
+def _export_stopped(e: Exception, output: Path) -> None:
+    """An export that a sync error (a type change mid-topic, a full
+    lookahead buffer, timestamps going back) ended partway: one line, and
+    a word on the files it had started."""
+    err_console.print(
+        f"[red]Export failed: {rich_escape(str(e))} Files it wrote to "
+        f"{rich_escape(str(output))} may be incomplete.[/red]"
+    )
+    raise typer.Exit(1)
 
 
 def _export_payload(bag: Path, result: Path, format: Optional[str], preset: Optional[str],
@@ -2198,7 +2211,7 @@ def dataset_export(
     """
     from resurrector.cli import undecodable
     from resurrector.core.dataset import UnreadableBagError, version_format_hint
-    from resurrector.core.exceptions import UndecodableTopicError
+    from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
     from resurrector.core.export import ExportError
     undecodable.load_paths(decoders)
     mgr = _open_datasets(db)
@@ -2245,6 +2258,8 @@ def dataset_export(
     except ImportError as e:
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
+    except ResurrectorError as e:
+        _export_stopped(e, output)
     finally:
         mgr.close()
     console.print(f"[green]Exported to {result}[/green]")
