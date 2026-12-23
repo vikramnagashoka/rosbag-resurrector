@@ -65,15 +65,18 @@ class SyncConfig:
 
     Attributes:
         method: ``"nearest"`` / ``"interpolate"`` / ``"sample_and_hold"``.
-        tolerance_ms: Maximum time delta for a match, in milliseconds.
-        anchor: Anchor topic name. ``None`` picks the highest-frequency topic.
+        tolerance_ms: Largest time difference that counts as a match, in
+            milliseconds. ``None`` is 50 for ``nearest``, no limit for the
+            other two.
+        anchor: Anchor topic name. ``None`` picks the topic with the most
+            messages.
 
     Example::
 
         SyncConfig(method="nearest", tolerance_ms=50.0, anchor="/joint_states")
     """
     method: str = "nearest"
-    tolerance_ms: float = 50.0
+    tolerance_ms: float | None = None
     anchor: str | None = None
 
 
@@ -276,6 +279,7 @@ class DatasetManager:
             InvalidDatasetVersionError: A bag path doesn't exist, or
                 ``export_format`` or ``sync_config.method`` is unknown (also
                 a ``ValueError``). Nothing is stored.
+            ValueError: ``sync_config.tolerance_ms`` is negative.
 
         Example::
 
@@ -293,7 +297,7 @@ class DatasetManager:
             )
         """
         from resurrector.core.export import EXPORT_FORMATS
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.sync import SYNC_METHODS, effective_tolerance_ms
 
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
@@ -312,6 +316,8 @@ class DatasetManager:
                 None if format_ok else str(export_format),
                 None if sync_ok else str(sync_config.method),
             )
+        if sync_config is not None:
+            effective_tolerance_ms(sync_config.method, sync_config.tolerance_ms)  # raises if negative
 
         config = {
             "bag_refs": [
@@ -328,6 +334,8 @@ class DatasetManager:
                 "method": sync_config.method,
                 "tolerance_ms": sync_config.tolerance_ms,
                 "anchor": sync_config.anchor,
+                # Versions made before 0.10 lack this: see _sync_settings.
+                "tolerance_applies": True,
             } if sync_config else None,
             "export_format": export_format,
             "downsample_hz": downsample_hz,
@@ -403,6 +411,8 @@ class DatasetManager:
             UnreadableBagError: A bag isn't an MCAP file, or was cut off
                 mid-write (also a ``ValueError``).
             EmptyExportError: No bag has any messages to export.
+            ValueError: The version's sync anchor isn't one of the topics
+                taken from a bag. Raised before anything is written.
 
         Example::
 
@@ -527,8 +537,17 @@ class DatasetManager:
 
         # Every bag's topics are checked before any bag is written, so a
         # topic missing from the last bag doesn't leave the first ones on disk.
+        sync_cfg = config.get("sync_config")
+        tolerance_ms, anchor = _sync_settings(sync_cfg)
         for ref_dict, bf in zip(bag_refs, bags):
-            check_topics(bf, ref_topics(ref_dict, bf))
+            topics = ref_topics(ref_dict, bf)
+            check_topics(bf, topics)
+            if anchor and not is_lerobot and len(topics) > 1 and anchor not in topics:
+                raise ValueError(
+                    f"The version syncs to {anchor}, which isn't one of the topics it takes from "
+                    f"{ref_dict['path']} ({', '.join(topics)}), so nothing was exported. Create a "
+                    f"version with that topic in it, or another anchor."
+                )
 
         if is_lerobot:
             # One LeRobot dataset, one episode per bag ref; per-bag
@@ -548,7 +567,6 @@ class DatasetManager:
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
         folders = bag_folder_names(bag_refs)
-        sync_cfg = config.get("sync_config")
         exporter = Exporter()
         empty: list[EmptyExportError] = []
         for i, (ref_dict, bf) in enumerate(zip(bag_refs, bags)):
@@ -561,6 +579,8 @@ class DatasetManager:
                     output_dir=str(output_path / folders[i] if folders else output_path),
                     sync=sync_cfg is not None and len(topics) > 1,
                     sync_method=sync_cfg["method"] if sync_cfg else "nearest",
+                    sync_tolerance_ms=tolerance_ms,
+                    sync_anchor=anchor,
                     downsample_hz=config.get("downsample_hz"),
                 )
             except EmptyExportError as e:
@@ -677,6 +697,18 @@ class DatasetManager:
         Safe to call multiple times. Recommended at the end of a script.
         """
         self.conn.close()
+
+
+def _sync_settings(sync_cfg: dict[str, Any] | None) -> tuple[float | None, str | None]:
+    """The tolerance and anchor a version's export uses.
+
+    Before 0.10 a tolerance of 50 was recorded for every method, though
+    only ``nearest`` had one. Applied to those versions now, it would empty
+    the columns of any interpolated topic slower than 20 Hz."""
+    if not sync_cfg:
+        return None, None
+    applies = sync_cfg.get("tolerance_applies") or sync_cfg["method"] == "nearest"
+    return sync_cfg.get("tolerance_ms") if applies else None, sync_cfg.get("anchor")
 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:
