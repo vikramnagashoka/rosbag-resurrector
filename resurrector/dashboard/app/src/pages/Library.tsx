@@ -41,6 +41,7 @@ export default function Library() {
   const [bags, setBags] = useState<Bag[]>([])
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
   const [scanning, setScanning] = useState(false)
   // Header scan form is collapsed by default once any bags exist —
@@ -63,8 +64,12 @@ export default function Library() {
     setLoading(true)
     const result = await runWithToast(toast, () =>
       api.listBags(query ? { search: query } : undefined),
+      { onError: setLoadError },
     )
-    if (result) setBags(result)
+    if (result) {
+      setBags(result)
+      setLoadError(null)
+    }
     setLoading(false)
   }
 
@@ -258,17 +263,19 @@ export default function Library() {
       {scanErrors.some(e => e.kind === 'ros1_convert_unavailable') && caps?.ros1_convert && (
         <InstallBanner
           capability={caps.ros1_convert}
-          title={`${scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length} ROS 1 .bag file(s) skipped — install the mcap CLI to convert them.`}
+          title={`${scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length} ROS 1 .bag file(s) skipped: they have to be converted to MCAP first.`}
           helperText={
-            <>The scan finished but couldn't process the .bag files because the
-              <code> mcap</code> command-line tool isn't on PATH. After installing,
-              run the scan again.</>
+            <>Conversion takes the <code>[ros1]</code> extra or
+              the <code>mcap</code> command-line tool, and neither is here.
+              After installing one, run the scan again.</>
           }
         />
       )}
 
       {loading ? (
         <p style={{ color: '#8b949e' }}>Loading...</p>
+      ) : loadError && bags.length === 0 ? (
+        <p style={{ color: '#8b949e' }}>Couldn't read the library. {loadError}</p>
       ) : bags.length === 0 ? (
         <div
           style={{

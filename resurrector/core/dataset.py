@@ -18,7 +18,6 @@ import json
 import logging
 import re
 import shlex
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -30,6 +29,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
+from resurrector.ingest.indexer import connect_index
 from resurrector.core.exceptions import (  # noqa: F401
     BagChangedError,
     DatasetExistsError,
@@ -149,6 +149,7 @@ class DatasetManager:
     Args:
         db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
             ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
+        wait_sec: How long to keep trying while another process has the index open.
 
     Example::
 
@@ -167,12 +168,13 @@ class DatasetManager:
         mgr.close()
     """
 
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, wait_sec: float = 0.0):
         # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
         # so datasets and scanned bags share one index.
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: duckdb.DuckDBPyConnection | None = None
+        self._wait_sec = wait_sec
         self._init_schema()
 
     @property
@@ -180,7 +182,7 @@ class DatasetManager:
         """The connection to the index, opened when next needed after
         :meth:`export_version` let go of it."""
         if self._conn is None:
-            self._conn = duckdb.connect(str(self.db_path))
+            self._conn = connect_index(self.db_path, wait_sec=self._wait_sec)
         return self._conn
 
     def _release(self) -> None:
@@ -657,21 +659,15 @@ class DatasetManager:
     def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:
         """Keep the manifest in the index too. Another process may have the
         index open just now; the export is whole without this."""
-        for attempt in range(_MANIFEST_TRIES):
-            try:
-                self.conn.execute(
-                    "UPDATE dataset_versions SET manifest_json = ? WHERE id = ?",
-                    [json.dumps(manifest), version_id],
-                )
-                return
-            except duckdb.IOException as e:
-                if attempt == _MANIFEST_TRIES - 1:
-                    logger.warning(
-                        "The export is complete, but another process has the index open, so the index doesn't "
-                        "hold its manifest. The export's manifest.json does. (%s)", str(e).splitlines()[0],
-                    )
-                    return
-                time.sleep(0.5)
+        try:
+            if self._conn is None:
+                self._conn = connect_index(self.db_path, wait_sec=max(self._wait_sec, _MANIFEST_WAIT_SEC))
+            self._conn.execute(
+                "UPDATE dataset_versions SET manifest_json = ? WHERE id = ?", [json.dumps(manifest), version_id],
+            )
+        except duckdb.IOException:
+            logger.warning("The export is complete, but another process has the index open, so the index doesn't "
+                           "hold its manifest. The export's manifest.json does.")
 
     def list_datasets(self) -> list[dict[str, Any]]:
         """Return every dataset in the index, with versions pre-populated.
@@ -781,7 +777,7 @@ class DatasetManager:
             self._conn.close()
 
 
-_MANIFEST_TRIES = 10  # 5 s
+_MANIFEST_WAIT_SEC = 5.0
 
 # What an export writes beside a version's data.
 _RECORD_FILES = ("manifest.json", "dataset_config.json", "README.md")
@@ -816,7 +812,7 @@ def _open_bag(ref: dict[str, Any]) -> "BagFrame":
     try:
         bf.metadata  # reads the MCAP summary, where a file that isn't one fails
     except UnreadableBagError as e:  # name it as the version does
-        raise UnreadableBagError(ref["path"], e.reason) from e
+        raise UnreadableBagError(ref["path"], e.reason, e.why) from e
     # Either end may be open; 0 is a time, an empty text isn't one.
     start, end = (None if ref.get(k) == "" else ref.get(k) for k in ("start_time", "end_time"))
     return bf.time_slice(start, end) if start is not None or end is not None else bf

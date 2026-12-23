@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, BridgeStatus } from '../../api'
 import { runWithToast, useErrorToast } from '../../ErrorToast'
-import { useCapability } from '../../components/InstallBanner'
+import { installFollowUp, useCapability } from '../../components/InstallBanner'
+import { playbackText, useBridgePlayback } from '../../components/useBridgePlayback'
 import NotebookPageShell from '../NotebookPageShell'
 
 // Warm-themed port of the classic Bridge control page. Same workflow
@@ -14,12 +15,14 @@ export default function BridgePage() {
   const [mode, setMode] = useState<'playback' | 'live'>('playback')
   const [bagPath, setBagPath] = useState('')
   const [topics, setTopics] = useState('')
-  const [speed, setSpeed] = useState(1.0)
-  const [port, setPort] = useState(9090)
+  // As typed, so an emptied field stays empty; the server checks both.
+  const [speed, setSpeed] = useState('1')
+  const [port, setPort] = useState('9090')
   const [starting, setStarting] = useState(false)
   const liveCap = useCapability('bridge_live')
   const toast = useErrorToast()
   const prevRunning = useRef(false)
+  const [playback, refreshPlayback] = useBridgePlayback(status.running)
 
   async function refreshStatus() {
     const s = await runWithToast(toast, () => api.bridgeStatus())
@@ -41,10 +44,10 @@ export default function BridgePage() {
 
   async function startBridge() {
     setStarting(true)
-    const body: Parameters<typeof api.startBridge>[0] = { mode, port }
+    const body: Parameters<typeof api.startBridge>[0] = { mode, port: Number(port) }
     if (mode === 'playback') {
       if (!bagPath.trim()) { toast.push('error', 'Bag path is required for playback'); setStarting(false); return }
-      body.bag_path = bagPath.trim(); body.speed = speed
+      body.bag_path = bagPath.trim(); body.speed = Number(speed)
     } else {
       const topicList = topics.split(',').map(t => t.trim()).filter(Boolean)
       if (!topicList.length) { toast.push('error', 'At least one topic is required for live mode'); setStarting(false); return }
@@ -63,7 +66,7 @@ export default function BridgePage() {
 
   async function sendControl(cmd: string) {
     const r = await runWithToast(toast, () => api.bridgeProxy('POST', `api/playback/${cmd}`), { errorPrefix: cmd })
-    if (r) toast.push('info', `Sent ${cmd}`)
+    if (r) await refreshPlayback()
   }
 
   const liveBlocked = liveCap !== null && !liveCap.available
@@ -111,6 +114,7 @@ export default function BridgePage() {
                 hand it an existing recording.
               </div>
               <code>{liveCap.install_command}</code>
+              {installFollowUp(liveCap).map(line => <div key={line} className="nb-bridge-banner-note">{line}</div>)}
             </div>
           )}
 
@@ -122,7 +126,7 @@ export default function BridgePage() {
               </label>
               <label className="nb-tf-field nb-tf-param" style={{ marginRight: 16 }}>
                 <span>Speed</span>
-                <input type="number" value={speed} min={0.1} max={20} step={0.1} onChange={e => setSpeed(Number(e.target.value))} />
+                <input type="number" value={speed} min={0.1} max={20} step={0.1} onChange={e => setSpeed(e.target.value)} />
               </label>
             </>
           ) : (
@@ -134,7 +138,7 @@ export default function BridgePage() {
 
           <label className="nb-tf-field nb-tf-param">
             <span>Port</span>
-            <input type="number" value={port} min={1024} max={65535} onChange={e => setPort(Number(e.target.value))} />
+            <input type="number" value={port} min={1024} max={65535} onChange={e => setPort(e.target.value)} />
           </label>
 
           <div style={{ marginTop: 14 }}>
@@ -148,15 +152,21 @@ export default function BridgePage() {
         </div>
       ) : (
         <div className="nb-panel">
-          <h3 className="nb-panel-h3">Playback control</h3>
+          <h3 className="nb-panel-h3">{status.mode === 'live' ? 'Live topics' : 'Playback control'}</h3>
+          <p role="status" style={{ fontSize: 13, marginBottom: 12 }}>
+            {playback ? playbackText(playback) : 'Asking the bridge…'}
+          </p>
           <div className="nb-bridge-modes">
-            {['play', 'pause'].map(cmd => (
+            {status.mode !== 'live' && ['play', 'pause'].map(cmd => (
               <button key={cmd} className="nb-btn nb-btn-accent" onClick={() => sendControl(cmd)}>{cmd}</button>
             ))}
           </div>
           <p className="nb-panel-sub" style={{ marginTop: 14 }}>
-            For seek / speed changes, open the standalone bridge viewer at{' '}
-            <code>http://localhost:{status.port}/</code>.
+            For plots, seek and speed, open the bridge's viewer at{' '}
+            <a className="nb-doc-link" href={`http://127.0.0.1:${status.port}/`} target="_blank" rel="noreferrer">
+              http://127.0.0.1:{status.port}/
+            </a>. In PlotJuggler 3.16 or newer: Streaming, PlotJuggler Bridge, Start, URL{' '}
+            <code>ws://127.0.0.1:{status.port}</code>. Only this computer can connect.
           </p>
         </div>
       )}

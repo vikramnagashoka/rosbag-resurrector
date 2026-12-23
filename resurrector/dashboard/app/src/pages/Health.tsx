@@ -68,7 +68,9 @@ export default function Health() {
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ color: '#58a6ff', fontSize: '13px', fontWeight: 500 }}>{topic}</span>
-                <HealthBadge score={ts.score} size="small" />
+                {ts.empty
+                  ? <span style={{ color: '#8b949e', fontSize: '11px' }}>EMPTY</span>
+                  : <HealthBadge score={ts.score} size="small" />}
               </div>
               {ts.issue_count > 0 && (
                 <div style={{ color: '#8b949e', fontSize: '12px', marginTop: '4px' }}>

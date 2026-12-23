@@ -520,12 +520,11 @@ class TestMissingExtraError:
         assert e.python_where == "" and e.fix == e.install_command
         assert str(e).endswith("Install with: uv tool install --python 3.13 'rosbag-resurrector[all-exports]'")
 
-    def test_note_and_alternative_follow_the_command(self, at):
+    def test_note_follows_the_command(self, at):
         at(".cache", "uv", "archive-v0", "Ab")
-        e = MissingExtraError("vision", "Semantic search", or_extra="vision-openai")
-        first, alt, note = str(e).split("\n")
+        e = MissingExtraError("vision", "Semantic search")
+        first, note = str(e).split("\n")
         assert first.endswith("Install with: uvx --from 'rosbag-resurrector[vision]' resurrector")
-        assert alt == "Or, for the [vision-openai] extra: uvx --from 'rosbag-resurrector[vision-openai]' resurrector"
         assert note == e.install_note and "temporary copy" in note
 
     @pytest.mark.parametrize("kind", ["venv", "uv tool", "uvx", "pipx run", "pipx"])
@@ -585,14 +584,22 @@ class TestLibraryMessages:
         with pytest.raises(MissingExtraError, match=r"Install with: uv tool install 'rosbag-resurrector\[all-exports,watch\]'$"):
             _stream_zarr(iter(()), tmp_path, "t")
 
-    @pytest.mark.parametrize("backend,extra", [("local", "vision"), ("openai", "vision-openai"), ("auto", "vision")])
-    def test_clip_backends(self, uv_tool, monkeypatch, backend, extra):
+    def test_clip_model(self, uv_tool, monkeypatch):
         from resurrector.core.vision import CLIPEmbedder
-        _blocked(monkeypatch, "sentence_transformers", "openai")
+        _blocked(monkeypatch, "sentence_transformers")
         with pytest.raises(MissingExtraError) as ei:
-            CLIPEmbedder(backend=backend)._ensure_loaded()
-        assert ei.value.extra == extra and uv_tool(extra) in str(ei.value)
+            CLIPEmbedder()._ensure_loaded()
+        assert ei.value.extra == "vision" and uv_tool("vision") in str(ei.value)
         assert "pip install" not in str(ei.value)
+
+    def test_openai_backend_names_the_local_one(self, uv_tool):
+        """Would catch: ``backend="openai"`` accepted, then failing for every frame
+        (OpenAI has no image embedding model)."""
+        from resurrector.core.vision import CLIPEmbedder
+        with pytest.raises(ValueError) as ei:
+            CLIPEmbedder(backend="openai")
+        assert "OpenAI has no image embedding model" in str(ei.value)
+        assert uv_tool("vision") in str(ei.value) and "\n" not in str(ei.value)
 
     def test_publish(self, uv_tool, monkeypatch, tmp_path):
         from resurrector.core.publish import publish_dataset
@@ -653,21 +660,29 @@ class TestLibraryMessages:
     ])
     def test_mcap_cli_command_is_one_line_without_comments(self, monkeypatch, system, brew, command):
         """The dashboard pastes install_command into a copy block; interactive zsh passes a
-        `# macOS` comment to brew as formula names."""
-        from resurrector.core import capabilities
+        `# macOS` comment to brew as formula names. The desktop app gets this command: it
+        can't load the [ros1] extra."""
+        from resurrector.core import capabilities, invocation
+        monkeypatch.setattr(invocation, "install_kind", lambda: "frozen")
         monkeypatch.setattr(capabilities.platform, "system", lambda: system)
         monkeypatch.setattr(capabilities.shutil, "which", lambda name: "/x/brew" if brew and name == "brew" else None)
         cap = capabilities.get_capabilities()["ros1_convert"]
         assert cap.install_command == command
         assert ("releases" in cap.install_note) is (command == "brew install mcap")
 
-    def test_ros1_bag_hint_names_the_converter_not_an_extra(self, tmp_path):
-        """The [ros1] extra installs rosbags, which Resurrector never imports."""
+    def test_ros1_bag_hint_adds_the_extra_to_this_install(self, tmp_path, monkeypatch):
+        """Would have caught: the [ros1] extra changing nothing for a .bag, and no hint naming it."""
+        import sys
+
+        from resurrector.ingest import convert
         from resurrector.ingest.parser import parse_bag
         bag = tmp_path / "run 1.bag"
         bag.write_bytes(b"")
+        monkeypatch.setattr(convert.shutil, "which", lambda name: None)
+        monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # not importable
         with pytest.raises(NotImplementedError) as ei:
-            parse_bag(bag, auto_convert=False)
+            parse_bag(bag)
         msg = str(ei.value)
-        assert "[ros1]" not in msg and "pip install" not in msg
-        assert "`mcap convert 'run 1.bag' 'run 1.mcap'`" in msg
+        assert "rosbag-resurrector[ros1]" in msg and "https://mcap.dev/guides/cli" in msg
+        with pytest.raises(NotImplementedError, match="auto_convert=True"):
+            parse_bag(bag, auto_convert=False)

@@ -58,6 +58,7 @@ export default function CompareRuns() {
   const [offsets, setOffsets] = useState<Record<number, number>>({})
   const [overlay, setOverlay] = useState<CompareTopicsResponse | null>(null)
   const [loadingOverlay, setLoadingOverlay] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   // User-selected column; null until overlay loads then defaults to
   // first non-metadata numeric column.
   const [selectedColumn, setSelectedColumn] = useState<string | null>(null)
@@ -66,7 +67,7 @@ export default function CompareRuns() {
   const [showDiff, setShowDiff] = useState(false)
 
   useEffect(() => {
-    runWithToast(toast, () => api.listBags()).then(r => {
+    runWithToast(toast, () => api.listBags(), { onError: setLoadError }).then(r => {
       if (r) setAllBags(r)
       setLoadingBags(false)
     })
@@ -262,6 +263,8 @@ export default function CompareRuns() {
         </h3>
         {loadingBags ? (
           <div style={{ color: '#8b949e', fontSize: 13 }}>Loading...</div>
+        ) : loadError ? (
+          <div style={{ color: '#8b949e', fontSize: 13 }}>Couldn't read the library. {loadError}</div>
         ) : allBags.length === 0 ? (
           <div style={{ color: '#8b949e', fontSize: 13 }}>
             No bags indexed. Open the Library page and use the "+ Scan folder"

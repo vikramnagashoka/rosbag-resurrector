@@ -72,6 +72,20 @@ class TestLifecycle:
 # ---------------------------------------------------------------------------
 
 class TestRecording:
+    def test_keeps_each_topics_qos_and_encoding(self, tmp_dir, synth_bag_with_metadata):
+        # Would catch: channels written without offered_qos_profiles, so
+        # `ros2 bag play` offered /tf_static as volatile and a listener that
+        # started later got nothing (BRG-11).
+        bag_path, topics = synth_bag_with_metadata
+        with BridgeRecorder(output_path=tmp_dir / "rec.mcap", topic_info=topics) as rec:
+            for msg in MCAPParser(bag_path).read_messages():
+                rec.record(msg.topic, msg.timestamp_ns, msg.raw_data)
+        recorded = MCAPParser(tmp_dir / "rec.mcap").get_metadata().topics
+        source = {t.name: (t.channel_metadata, t.message_encoding, t.message_count)
+                  for t in topics if t.message_count}
+        assert all("offered_qos_profiles" in t.channel_metadata for t in topics)
+        assert {t.name: (t.channel_metadata, t.message_encoding, t.message_count) for t in recorded} == source
+
     def test_records_one_topic_round_trip(self, tmp_dir, synth_bag_with_metadata):
         bag_path, topics = synth_bag_with_metadata
         out = tmp_dir / "rec.mcap"

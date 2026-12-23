@@ -226,8 +226,8 @@ corrupts the dashboard's index.
 - Benchmarked on three public ROS 2 datasets up to 55.7 GB (`bench/`):
   streaming every topic peaks at 239 to 264 MB from a 17.5 GB to a
   55.7 GB bag
-- 5 streaming health dimensions: rate stability, size anomalies, time gaps,
-  timestamp ordering, topic completeness
+- 5 streaming health dimensions: rate stability, size anomalies, missing
+  messages and time gaps, timestamp ordering, topic completeness
 
 ## What I'd do differently
 

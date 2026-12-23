@@ -208,6 +208,20 @@ GOLDEN = Path(__file__).parent / "fixtures" / "golden_0_9_0"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
+def _same_shape(a, b) -> bool:
+    """Whether ``a`` has ``b``'s keys, in order, and types. Items of a list
+    must each look like some item of the other's; null fits anything."""
+    if a is None or b is None:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_same_shape(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return all(any(_same_shape(x, y) for y in b) for x in a)
+    return True
+
+
 def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     """``text`` is what 0.9.0 wrote for ``name`` (tests/fixtures/golden_0_9_0/,
     captured by running the v0.9.0 CLI on the same demo bags; paths shown
@@ -215,18 +229,23 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     float may differ by platform: then every non-number byte must still
     match, and every number must match in type and to 1e-9.
 
-    Numbers 0.9.0 got wrong are corrected in the saved files (0.10.0: rates
-    counted one interval too many, 21.1 Hz for 20.9). After such a fix, run
-    with RR_UPDATE_GOLDEN=1: it saves the new numbers, and still fails if
-    anything but a number changed."""
+    What 0.9.0 got wrong is corrected in the saved files. In 0.10.0: rates
+    counted one interval too many (21.1 Hz for 20.9), and health measured
+    gaps against the average rate, which the gaps themselves bring down, so
+    it found 12 of 18 missing camera frames, reported a gap twice (as a rate
+    drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
+    said nothing of a topic without messages. After such a fix, run with
+    RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
+    order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
     want = (GOLDEN / f"{name}.json").read_text()
     if got == want:
         return
-    assert _NUMBER.sub("#", got) == _NUMBER.sub("#", want), f"{name}: the JSON's shape or text changed since 0.9.0"
     if os.environ.get("RR_UPDATE_GOLDEN"):
+        assert _same_shape(json.loads(got), json.loads(want)), f"{name}: the JSON's shape changed since 0.9.0"
         (GOLDEN / f"{name}.json").write_text(got)
         return
+    assert _NUMBER.sub("#", got) == _NUMBER.sub("#", want), f"{name}: the JSON's shape or text changed since 0.9.0"
 
     def same(a, b, where):
         assert type(a) is type(b), f"{name} {where}: {a!r} vs 0.9.0's {b!r}"
@@ -567,6 +586,27 @@ def test_small_budget_holds_and_keeps_the_real_totals(name, many, monkeypatch):
         assert trimmed["issues"] == {"total": payload["issues_total"], "kept": len(payload["issues"])}
 
 
+@pytest.mark.parametrize("name", ["info", "quicklook"])
+@pytest.mark.parametrize("length", [170, 230, 260, 290])
+def test_small_budget_holds_whatever_the_path_is_called(name, length, tmp_path_factory, monkeypatch):
+    # Would catch: a result that can't be cut further printed with indent 2
+    # past its budget (3,004 B of 3,000), which came and went with the length
+    # of the bag's path. (Past 300 characters, the path in the four commands
+    # the result names is most of an eighth of the default budget.)
+    base = tmp_path_factory.mktemp("d")
+    bag = base / ("p" * (length - len(str(base / "x" / "many.mcap")) + 1)) / "many.mcap"
+    assert len(str(bag)) == length
+    bag.parent.mkdir()
+    _many_topic_bag(bag)
+    # The commands in the hints: the same length on every machine.
+    monkeypatch.setattr("resurrector.core.invocation.self_command", lambda: ["/home/me/.venv/bin/resurrector"])
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "3000")
+    r = run(name, bag, "--json", "-")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["topics_total"] == 240
+    assert len(r.stdout.encode()) <= 3000
+
+
 def test_quicklook_issues_hint_names_bounded_follow_ups(many):
     # Would catch: the hint sending agents to `health --json -`, which prints
     # every issue (186 KB on this bag), and the hint itself cut at 200 chars.
@@ -588,7 +628,7 @@ def test_report_json_is_capped_with_totals(many, tmp_path):
     assert len(r.stdout.encode()) <= budget.DEFAULT_MAX_BYTES
     p = json.loads(r.stdout)
     assert p["topics_total"] == 240 and len(p["topics"]) == REPORT_JSON_CAP and "topics_hint" in p
-    assert p["health_issues_total"] == 480 and len(p["health_issues"]) == REPORT_JSON_CAP
+    assert p["health_issues_total"] == 240 and len(p["health_issues"]) == REPORT_JSON_CAP  # one gap per topic
     assert p["health_issues"][0]["severity"] == "error" and "tool health_check" in p["health_issues_hint"]
     assert p["probable_cause_reasons_total"] == 240 and len(p["probable_cause_reasons"]) == REPORT_JSON_CAP
     # The report file keeps everything.

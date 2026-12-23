@@ -240,10 +240,11 @@ def _issues(health: dict, check: str = "time_gaps") -> list[dict]:
 @_solver("t01_drops")
 def _t01(a: FakeAgent) -> str:
     r = a.prescribed()
-    gaps = _issues(r["health_check"])
+    # Drops one after the other are a rate drop there, not gaps.
+    gaps = _issues(r["health_check"]) + _issues(r["health_check"], "message_rate_stability")
     topics = {i["topic"] for i in gaps}
     if len(topics) != 1:
-        raise AssertionError(f"health_check reports gaps on {sorted(topics)}, the task says one topic")
+        raise AssertionError(f"health_check reports drops on {sorted(topics)}, the task says one topic")
     return (f"topic={topics.pop()} start={min(i['start_sec'] for i in gaps)} "
             f"end={max(i['end_sec'] for i in gaps)}")
 

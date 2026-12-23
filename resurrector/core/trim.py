@@ -9,6 +9,12 @@ preserved byte-for-byte — this is critical because the trimmed file
 needs to be re-openable by any MCAP-aware tool (PlotJuggler, Foxglove,
 ros2 bag) without quirks.
 
+It is what a recording started at the window's start would hold, and that
+includes messages published before: a latched topic (``/tf_static``,
+``/map``, ``/robot_description``) hands its latest one to whoever
+subscribes later. Without them the trimmed bag has no static transforms and
+no map, so they are kept, at the window's start.
+
 For other formats (Parquet, CSV, MP4) we delegate to the existing
 ``Exporter`` after time-slicing.
 """
@@ -17,17 +23,72 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
+from typing import Any, Iterator
 
-from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
+from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
 from resurrector.core.export import first_missing_dir, refuse_to_overwrite_source, remove_empty_dirs
 from resurrector.core.paths import user_path
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest import fast_mcap
+from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
 
 logger = logging.getLogger("resurrector.core.trim")
 
 
 SUPPORTED_FORMATS = {"mcap", "parquet", "csv", "hdf5", "numpy", "zarr", "mp4"}
+
+
+# rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
+_TRANSIENT_LOCAL = re.compile(r"durability:\s*(?:1|transient_local)\b")
+
+
+def _is_latched(channel) -> bool:
+    """Whether a late subscriber gets this topic's latest message: ROS 2's
+    transient local durability, ROS 1's latching. The log topics have it too,
+    but an old log line isn't state."""
+    if channel.topic in ("/rosout", "/rosout_agg"):
+        return False
+    return (
+        channel.topic.endswith("/tf_static")
+        or channel.metadata.get("latching") == "1"
+        or _TRANSIENT_LOCAL.search(channel.metadata.get("offered_qos_profiles", "")) is not None
+    )
+
+
+def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
+              end_ns: int | None) -> Iterator[fast_mcap.RawMessage]:
+    """The channels' messages in log-time order, with the file's own bytes."""
+    if fast_mcap.can_read(summary):
+        yield from fast_mcap.iter_raw(f, summary, channel_ids, start_ns, end_ns)
+        return
+    topics = [summary.channels[c].topic for c in channel_ids]
+    for _, channel, msg in _mcap_messages(f, reader, summary, topics, start_ns, end_ns):
+        yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
+
+
+def _latched_before(f, reader, summary, channel_ids: list[int], start_ns: int) -> list[fast_mcap.RawMessage]:
+    """The messages that latched topics still offered at ``start_ns``, oldest first.
+
+    One per channel, except on ``/tf_static``: every node with a static
+    transform publishes there, so the latest message for each child frame.
+    """
+    from resurrector.core.scene import parse_tf_message
+
+    decoded = _summary(f, reader).channels  # where a ROS 1 channel knows its CDR form
+    latest: dict[Any, tuple[int, fast_mcap.RawMessage]] = {}  # and its position
+    try:
+        for n, m in enumerate(_messages(f, reader, summary, channel_ids, None, start_ns)):
+            keys: list[Any] = []
+            if summary.channels[m.channel_id].topic.endswith("/tf_static"):
+                to_cdr = _to_cdr(decoded[m.channel_id])
+                cdr = m.data if to_cdr is None else to_cdr(m.data)
+                keys = [(summary.channels[m.channel_id].topic, tf.child_frame)
+                        for tf in parse_tf_message(cdr, is_static=True)]
+            latest.update(dict.fromkeys(keys or [m.channel_id], (n, m)))
+    except DamagedBagError as e:
+        logger.warning("Latched messages from before the trim may be missing or old: %s", bag_problem(e))
+    return [m for _, m in sorted(dict(latest.values()).items())]
 
 
 def trim_to_mcap(
@@ -41,8 +102,12 @@ def trim_to_mcap(
 
     The source's original encoding, message_encoding, channels, and
     raw message bytes are written verbatim — no decode/re-encode round
-    trip — so the output is bit-identical to a recording made over the
-    same window.
+    trip.
+
+    A latched topic's latest message from before the window (every static
+    transform, for ``/tf_static``) is written at the window's start, where a
+    recording started then would have it. Its publish time stays the
+    original one, and a log line names the topics. The source is only read.
 
     Args:
         source_path: Source bag (MCAP; legacy formats auto-converted).
@@ -61,8 +126,8 @@ def trim_to_mcap(
             empty.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
         EmptyExportError: No message in the range, so no file is written.
+            (A latched topic on its own still gets its message from before.)
     """
-    from mcap.reader import make_reader
     from mcap.writer import Writer
 
     if end_sec <= start_sec:
@@ -98,16 +163,15 @@ def trim_to_mcap(
 
     try:
         with open(mcap_path, "rb") as src_f, open(partial, "wb") as dst_f:
-            reader = make_reader(src_f)
+            reader = _reader(src_f)
             writer = Writer(dst_f)
-            writer.start()
+            writer.start(profile=reader.get_header().profile)
 
             # Copy schemas first; we register a schema in the destination
             # for every distinct (encoding, name) pair we encounter, mapping
-            # source schema_id -> dest schema_id.
+            # source schema_id -> dest schema_id. The parser's summary has a
+            # ROS 1 bag's in their ROS 2 form; this is the file's own.
             summary = reader.get_summary()
-            if summary is None:
-                raise RuntimeError(f"Cannot read summary from {mcap_path}")
 
             src_schema_to_dst: dict[int, int] = {}
             for sch in summary.schemas.values():
@@ -130,30 +194,37 @@ def trim_to_mcap(
                 )
                 src_channel_to_dst[ch.id] = dst_id
 
-            # Iterate messages in the time window. The MCAP reader supports
-            # native start_time/end_time filtering so this is much faster
-            # than streaming everything and discarding.
-            for sch, ch, msg in reader.iter_messages(
-                topics=list(topic_filter) if topic_filter else None,
-                start_time=target_start_ns,
-                end_time=target_end_ns,
-            ):
-                dst_channel_id = src_channel_to_dst.get(ch.id)
-                if dst_channel_id is None:
-                    continue
+            def copy(m: fast_mcap.RawMessage, log_time: int) -> None:
+                nonlocal written
                 writer.add_message(
-                    channel_id=dst_channel_id,
-                    log_time=msg.log_time,
-                    publish_time=msg.publish_time,
-                    data=msg.data,
-                    sequence=msg.sequence,
+                    channel_id=src_channel_to_dst[m.channel_id],
+                    log_time=log_time,
+                    publish_time=m.publish_time,
+                    data=m.data,
+                    sequence=m.sequence,
                 )
                 written += 1
 
+            latched = [c for c in src_channel_to_dst if _is_latched(summary.channels[c])]
+            carried = _latched_before(src_f, reader, summary, latched, target_start_ns) if latched else []
+            for m in carried:
+                copy(m, target_start_ns)
+            for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
+                copy(m, m.log_time)
+
             writer.finish()
-        if not written:
+        # Messages carried over from before don't make an empty window a
+        # recording, except of topics that only publish once.
+        past_the_end = target_start_ns > metadata.end_time_ns
+        if written == len(carried) and (past_the_end or not carried or len(latched) < len(src_channel_to_dst)):
             raise EmptyExportError(list(topics or known), source)
         os.replace(partial, output)
+        if carried:
+            logger.warning(
+                "%s starts with the latest %s from before %.3f s, as a recording started there would.",
+                output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})),
+                start_sec,
+            )
     finally:
         partial.unlink(missing_ok=True)
         remove_empty_dirs(output.parent, created)
@@ -175,9 +246,10 @@ def trim_to_format(
 ) -> Path:
     """Trim a bag and export the slice to any supported format.
 
-    For ``mcap`` we copy raw messages via :func:`trim_to_mcap`. For
-    every other format we time-slice the BagFrame and run the existing
-    Exporter.
+    For ``mcap`` we copy raw messages via :func:`trim_to_mcap`, which also
+    keeps what latched topics published before the window. Every other
+    format time-slices the BagFrame and runs the existing Exporter, so it
+    holds the window's own rows only.
     """
     if format not in SUPPORTED_FORMATS:
         raise ValueError(

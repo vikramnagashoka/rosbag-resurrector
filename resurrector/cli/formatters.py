@@ -37,10 +37,13 @@ def health_badge(score: int) -> Text:
         return Text(f" {score}/100 ", style="bold white on red")
 
 
-def topic_health_icon(score: int | None) -> str:
+def topic_health_icon(th: TopicHealth | None) -> str:
     """Return a health status icon for a topic."""
-    if score is None:
+    if th is None:
         return "?"
+    if th.empty:
+        return "[dim]EMPTY[/dim]"
+    score = th.score
     if score >= 90:
         return "[green]OK[/green]"
     elif score >= 70:
@@ -85,7 +88,7 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     for topic in metadata.topics:
         freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
         th = health.topic_scores.get(topic.name)
-        health_str = topic_health_icon(th.score if th else None)
+        health_str = topic_health_icon(th)
         table.add_row(
             topic.name,
             topic.message_type,
@@ -110,26 +113,18 @@ def print_health_report(health: BagHealthReport, bag_name: str):
         console.print("[green]No issues detected. All checks passed.[/green]")
         return
 
-    # Issues table
-    table = Table(title="Issues", show_header=True, header_style="bold")
-    table.add_column("Severity", justify="center", width=10)
-    table.add_column("Topic", style="cyan")
-    table.add_column("Check", style="dim")
-    table.add_column("Message")
-    table.add_column("Time", justify="right")
-
-    for issue in sorted(health.issues, key=lambda i: i.severity.value, reverse=True):
-        sev_text = f"[{severity_style(issue.severity)}]{issue.severity.value.upper()}[/{severity_style(issue.severity)}]"
-        time_str = f"{issue.start_time_sec:.2f}s" if issue.start_time_sec else "-"
-        table.add_row(
-            sev_text,
-            issue.topic or "-",
-            issue.check_name,
-            issue.message,
-            time_str,
-        )
-
-    console.print(table)
+    # Topics that recorded nothing go on one line: a robot stack has dozens.
+    empty = sorted(t for t, th in health.topic_scores.items() if th.empty)
+    issues = [i for i in health.issues_by_check() if i.topic not in empty]
+    if issues:
+        _print_issues(issues)
+        if len(health.issues) - len(empty) > len(issues):
+            console.print("[dim]One row per topic and check. --json lists every issue.[/dim]")
+    else:
+        console.print("[green]No issues detected. All checks passed.[/green]")
+    if empty:
+        console.print(f"[dim]Recorded no messages ({len(empty)} of {len(health.topic_scores)} topics): "
+                      f"{', '.join(empty)}[/dim]")
 
     # Recommendations
     if health.recommendations:
@@ -148,11 +143,28 @@ def print_health_report(health: BagHealthReport, bag_name: str):
     for topic, th in sorted(health.topic_scores.items()):
         topic_table.add_row(
             topic,
-            _score_text(th.score),
+            "[dim]-[/dim]" if th.empty else _score_text(th.score),
             str(len(th.issues)),
         )
 
     console.print(topic_table)
+
+
+def _print_issues(issues: list[HealthIssue]):
+    """One row per topic and check. Times are from the bag's start."""
+    table = Table(title="Issues", show_header=True, header_style="bold")
+    table.add_column("Severity", justify="center", width=8)
+    table.add_column("Topic", style="cyan", overflow="fold", ratio=2)
+    table.add_column("What was found", ratio=3)
+
+    for issue in issues:
+        table.add_row(
+            Text(issue.severity.value.upper(), style=severity_style(issue.severity)),
+            Text(issue.topic or "-"),
+            Text.assemble((f"{issue.check_name}: ", "dim"), issue.message),
+        )
+
+    console.print(table)
 
 
 def print_bag_list(bags: list[dict[str, Any]]):

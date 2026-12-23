@@ -134,7 +134,8 @@ export interface HealthReport {
     details?: unknown
   }>
   recommendations: string[]
-  topic_scores: Record<string, { score: number; issue_count: number }>
+  // empty: the topic recorded no messages, so its score means nothing.
+  topic_scores: Record<string, { score: number; issue_count: number; empty?: boolean }>
   // Added v0.8: per-check breakdown + aggregate counts (optional so older
   // backends / cached responses without them still type-check).
   checks?: Array<{ check: string; score: number; passed: boolean; issue_count: number }>
@@ -167,6 +168,18 @@ export interface BridgeStatus {
   pid?: number
   exited?: boolean
   return_code?: number
+}
+
+// The bridge's own /api/status, read through the proxy.
+export interface BridgePlayback {
+  mode: string
+  state: 'stopped' | 'playing' | 'paused' | 'running'
+  speed: number
+  progress: number
+  position_sec?: number
+  duration_sec?: number
+  waiting?: string[]
+  error?: string
 }
 
 // v0.5.0 — 3D scene types
@@ -261,17 +274,46 @@ export interface ExportBagResponse {
   output_path: string
 }
 
-export interface FrameSearchResult {
-  query: string
-  mode: 'frames' | 'clips'
-  results: Array<Record<string, unknown>>
+// GET /api/search/frames. `*offset_sec` is seconds from the start of the bag;
+// `*timestamp_sec` is the recorded time in epoch seconds.
+interface SearchHit {
+  bag_id: number
+  bag_name: string
+  bag_path: string
+  topic: string
 }
+
+export interface FrameHit extends SearchHit {
+  frame_index: number
+  offset_sec: number
+  timestamp_sec: number
+  similarity: number
+}
+
+export interface ClipHit extends SearchHit {
+  start_offset_sec: number
+  end_offset_sec: number
+  start_timestamp_sec: number
+  duration_sec: number
+  frame_count: number
+  peak_similarity: number
+  avg_similarity: number
+  peak_frame_index: number
+}
+
+export type FrameSearchResult = {
+  query: string
+  // How many matched. `results` holds the best of them, up to top_k.
+  total: number
+} & ({ mode: 'frames'; results: FrameHit[] } | { mode: 'clips'; results: ClipHit[] })
 
 export interface FrameIndexStatus {
   bag_id: number
   indexed: boolean
   frame_count: number
   topics_indexed: string[]
+  // Image topics index-frames hasn't been run on: a search can't see them.
+  topics_missing: string[]
 }
 
 export interface ExplainEvidenceTopic {
@@ -301,6 +343,7 @@ export interface SearchIndexBagEntry {
   name: string
   path: string
   image_topics: string[]
+  missing_topics: string[]
   frame_count: number
 }
 

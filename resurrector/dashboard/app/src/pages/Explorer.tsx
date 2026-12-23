@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
 import TopicPlot, { PlotSeries } from '../components/TopicPlot'
 import Timeline from '../components/Timeline'
 import HealthBadge from '../components/HealthBadge'
@@ -66,6 +66,10 @@ export default function Explorer() {
   const { id } = useParams<{ id: string }>()
   const bagId = Number(id)
   const toast = useErrorToast()
+  // ?topic=/camera&frame=12 opens that frame (a search result's link).
+  const [params] = useSearchParams()
+  const linkedTopic = params.get('topic')
+  const linkedFrame = Number(params.get('frame') ?? 0)
 
   const [bag, setBag] = useState<Bag | null>(null)
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
@@ -100,6 +104,10 @@ export default function Explorer() {
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bagId])
+
+  useEffect(() => {
+    if (bag?.topics.some(t => t.name === linkedTopic)) setSelectedTopic(linkedTopic)
+  }, [bag, linkedTopic])
 
   // Fetch topic data on topic change OR zoom.
   useEffect(() => {
@@ -521,9 +529,11 @@ export default function Explorer() {
 
               {activeTab === 'images' && isImageTopic && (
                 <ImageViewer
+                  key={`${selectedTopic} ${linkedFrame}`}
                   bagId={bagId}
                   topic={selectedTopic}
                   totalFrames={selectedTopicInfo!.message_count}
+                  initialFrame={selectedTopic === linkedTopic ? linkedFrame : 0}
                 />
               )}
 

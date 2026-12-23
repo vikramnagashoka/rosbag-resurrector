@@ -94,12 +94,10 @@ class MissingExtraError(ResurrectorError, ImportError):
         Where the extra works, for that "Use <where>, then: ..." line.
         Defaults to "Python <python>+". Given without ``python`` when no
         Python version helps on this platform.
-    or_extra : str
-        Another extra that also provides the feature.
 
     Attributes
     ----------
-    extra, feature, or_extra : str
+    extra, feature : str
     python : str or None
     install_command : str
         One copy-pasteable line. When ``python_where`` is set, it's what to
@@ -115,14 +113,12 @@ class MissingExtraError(ResurrectorError, ImportError):
     """
 
     def __init__(self, extra: str, feature: str, needs: str = "", *, python: str | None = None,
-                 python_where: str = "", or_extra: str = ""):
+                 python_where: str = ""):
         from resurrector.core.invocation import extra_install, pip_install_command
 
-        self._init = ((extra, feature, needs), {"python": python, "python_where": python_where,
-                                                 "or_extra": or_extra})
+        self._init = ((extra, feature, needs), {"python": python, "python_where": python_where})
         self.extra = extra
         self.feature = feature
-        self.or_extra = or_extra
         self.python = python
         install = extra_install(extra, python=python) if python or not python_where else None
         self.install_command = install.command if install else pip_install_command(extra)
@@ -143,8 +139,6 @@ class MissingExtraError(ResurrectorError, ImportError):
             self.fix = self.install_command
             how = f"Install with: {self.install_command}"
         lines = [f"{feature} needs {needs or f'the [{extra}] extra'}. {how}"]
-        if or_extra:
-            lines.append(f"Or, for the [{or_extra}] extra: {extra_install(or_extra).command}")
         if self.install_note:
             lines.append(self.install_note)
         self.message = "\n".join(lines)
@@ -157,6 +151,18 @@ class MissingExtraError(ResurrectorError, ImportError):
 
         args, kwargs = self._init
         return functools.partial(type(self), **kwargs), args
+
+
+class ClipModelError(ResurrectorError, OSError):
+    """The CLIP model isn't on this machine and can't be downloaded."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        super().__init__(
+            f"The CLIP model {model_name} (about 600 MB) isn't on this machine and couldn't be downloaded. "
+            f"Connect to the internet and try again; it's needed once. Or copy the Hugging Face cache folder "
+            f"(~/.cache/huggingface) from a machine that has it and set HF_HOME to the copy."
+        )
 
 
 class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
@@ -301,6 +307,9 @@ class UndecodableTopic:
     topic: str
     message_type: str
     reason: str
+    # Whether loading .msg definitions could help: not when the messages
+    # aren't ROS 2's serialization at all.
+    loadable: bool = True
 
 
 class UndecodableTopicError(ResurrectorError, ValueError):
@@ -328,24 +337,48 @@ class UndecodableTopicError(ResurrectorError, ValueError):
             f"fields can't be read:"
         ]
         lines += [f"  {t.topic:<{width}}  {t.message_type}: {t.reason}" for t in self.topics]
-        lines.append(
-            "Load the message definitions with resurrector.load_decoders(path): a "
-            "folder of .msg files (your ROS workspace or an installed share/ "
-            "folder), or a Python file that calls register_decoder."
-        )
         it = "it" if n == 1 else "them"
+        other = "Or"
+        if any(t.loadable for t in self.topics):
+            lines.append(
+                "Load the message definitions with resurrector.load_decoders(path): a "
+                "folder of .msg files (your ROS workspace or an installed share/ "
+                "folder), or a Python file that calls register_decoder."
+            )
+        else:
+            other = "No definitions can help with that:"
         if export:
             lines.append(
-                f"Or pass skip_undecodable=True to export the other topics; "
+                f"{other} pass skip_undecodable=True to export the other topics; "
                 f"health_report() still covers {it}."
             )
         else:
-            lines.append(f"Or leave {it} out; health_report() still covers {it}.")
+            lines.append(f"{other} leave {it} out; health_report() still covers {it}.")
         self.message = "\n".join(lines)
         super().__init__(self.message)
 
     def __str__(self) -> str:
         return self.message
+
+
+class DecodeFailedError(ResurrectorError, ValueError):
+    """Not one message of a topic decoded, so there is no table to give.
+
+    Raised by ``iter_chunks`` and everything built on it (``to_polars``,
+    ``sync``, exports) at the end of the topic. Single messages that don't
+    decode are null rows and a warning; when every one fails, the definition
+    doesn't describe the data.
+    """
+
+    def __init__(self, topic: str, message_type: str, error: str):
+        self.topic = topic
+        self.message_type = message_type
+        self.error = error
+        super().__init__(
+            f"No message on {topic} could be decoded as {message_type} (the first: {error}). "
+            f"If its definition was loaded from .msg files, load the version it was recorded with, "
+            f"or leave the topic out."
+        )
 
 
 class SyncBufferExceededError(ResurrectorError):
@@ -805,15 +838,99 @@ class UnreadableBagError(ResurrectorError, ValueError):
     Attributes:
         path: The bag's path, as the caller gave it.
         reason: The reader's error (``struct.error`` or ``McapError``).
-        why: What's wrong with the file and what to do, without the path.
+        why: What's wrong with the file and what to do.
     """
 
-    def __init__(self, path: str, reason: BaseException):
+    def __init__(self, path: str, reason: BaseException, why: str | None = None):
         self.path = str(path)
         self.reason = reason
-        self.why = _why_unreadable(self.path)
+        self.why = why or _why_unreadable(self.path)
         self.message = f"Can't read {self.path}: {self.why}"
         super().__init__(self.message)
+
+
+class DamagedBagError(UnreadableBagError):
+    """One part of a bag is damaged; the rest still reads.
+
+    Raised when a read reaches a chunk whose bytes don't match their
+    checksum, don't decompress, or don't parse. A read that doesn't need
+    that chunk (another time range) works.
+
+    Attributes:
+        start_sec, end_sec: The damaged part, in seconds from the bag's start.
+            A read that ends at ``start_sec`` or starts at ``end_sec`` leaves it out.
+    """
+
+    def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float):
+        self.start_sec = start_sec
+        self.end_sec = end_sec
+        super().__init__(path, reason, (
+            f"its data from {start_sec:.3f} s to {end_sec:.3f} s is damaged ({reason}). "
+            f"Copy the bag again from where it was recorded if you can. The rest of it still reads, "
+            f"with a time range that leaves that part out (time_slice(start, end) in Python)."
+        ))
+
+
+class ImpossibleTimeError(UnreadableBagError):
+    """A message's log time is 2**63 ns or later (the year 2262), which no
+    table, index or plot can hold. In practice the recorder's clock, or the
+    program that wrote the file, was wrong.
+
+    Attributes:
+        topic: The first such message's topic.
+        log_time_ns: Its log time.
+        before_sec: A time range that ends here leaves every such message out,
+            in seconds from the bag's start; None when no message comes before.
+    """
+
+    def __init__(self, path: str, topic: str, log_time_ns: int, before_sec: float | None):
+        self.topic = topic
+        self.log_time_ns = log_time_ns
+        self.before_sec = before_sec
+        rest = (
+            "No message comes before it, so the times have to be fixed where the bag was written."
+            if before_sec is None else
+            f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
+            f"(time_slice(0, {before_sec:.3f}) in Python)."
+        )
+        super().__init__(path, ValueError(f"log time {log_time_ns}"), (
+            f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "
+            f"so it isn't a real time. {rest}"
+        ))
+
+
+class ConversionError(ResurrectorError, NotImplementedError):
+    """A ``.bag`` or ``.db3`` recording that couldn't be converted to MCAP.
+
+    A ``NotImplementedError`` (and so a ``RuntimeError``), which opening one
+    has always raised.
+
+    Attributes:
+        path: The recording.
+        why: What went wrong and what to do.
+        missing: What has to be installed first (``"mcap"``, ``"ros2"`` or
+            ``"ros2-mcap-plugin"``), or None when the converter ran and failed.
+    """
+
+    def __init__(self, path: str | os.PathLike, why: str, missing: str | None = None):
+        self.path = os.fspath(path)
+        self.why = why
+        self.missing = missing
+        self.message = f"Can't read {self.path}: {why}"
+        super().__init__(self.message)
+
+
+def bag_problem(e: BaseException) -> str:
+    """What's wrong with a bag that failed to open or read, and what to do,
+    for a line that already names the bag."""
+    if getattr(e, "why", None):
+        return e.why
+    if isinstance(e, OSError) and e.strerror:
+        return e.strerror.lower()  # its own text repeats the path
+    text = str(e)
+    if isinstance(e, (ResurrectorError, ValueError, NotImplementedError, OSError)) and text:
+        return text
+    return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
 def _why_unreadable(path: str) -> str:
@@ -827,6 +944,7 @@ def _why_unreadable(path: str) -> str:
     if head is not None and head != b"\x89MCAP0\r\n":
         return "it isn't an MCAP file"
     return (
-        "it was cut off or damaged, or is still being recorded. The mcap command-line tool "
-        "can usually rebuild one: mcap recover in.mcap -o fixed.mcap"
+        "it was cut off or damaged, or is still being recorded, so it has no usable index. If the "
+        "recording is over, the mcap command-line tool (https://mcap.dev/guides/cli) can usually "
+        f"rebuild it: mcap recover {shlex.quote(path)} -o fixed.mcap"
     )

@@ -23,7 +23,7 @@ The same 13 tools run over MCP (`resurrector mcp`) and in a shell (`resurrector 
 
 ## Errors
 
-A failed call returns `{"error": {"code": ..., "message": ..., "hint": ...}}`, sometimes with more keys (`topics`, `choices`, `shell_command`). Follow the hint. Codes: `bad_expression`, `cancelled`, `internal_error`, `invalid_arguments`, `large_topic`, `missing_extra`, `not_found`, `path_not_allowed`, `timeout_risk`, `tool_failed`, `undecodable_topics`.
+A failed call returns `{"error": {"code": ..., "message": ..., "hint": ...}}`, sometimes with more keys (`topics`, `choices`, `shell_command`). Follow the hint. Codes: `bad_expression`, `cancelled`, `internal_error`, `invalid_arguments`, `large_topic`, `missing_extra`, `needs_conversion`, `not_found`, `path_not_allowed`, `timeout_risk`, `tool_failed`, `undecodable_topics`.
 
 ## Tools
 
@@ -72,9 +72,11 @@ Shell: `resurrector tool bag_summary --bag <bag>`
 Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
 One streaming pass over message headers (no decoding), cached per bag, so
-repeat calls are instant. Works on topics that can't be decoded. Issues
-come most severe first, with start_sec/end_sec from the bag's first
-message; pass ``topics`` to keep only those topics.
+repeat calls are instant. Works on topics that can't be decoded. Each
+topic is judged against its own typical interval; one with no steady rate
+gets an info issue instead of gaps, and one with no messages scores null.
+Issues come most severe first, with start_sec/end_sec from the bag's
+first message; pass ``topics`` to keep only those topics.
 
 | Argument | Type | Default |
 |---|---|---|

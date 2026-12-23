@@ -30,8 +30,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.exceptions import bag_problem
 from resurrector.core.paths import user_path
+from resurrector.ingest.health_check import HealthIssue
 from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.scanner import _log_unreadable, bags_at, is_bag_path
 
 
 Severity = Literal["info", "warning", "error"]
@@ -65,6 +68,12 @@ class BagQCResult:
     message_count: int
     n_topics: int
     issues: list[QCIssue] = field(default_factory=list)
+    # The same with one line per topic and check, for the console: a topic
+    # with 80 gaps has 80 issues.
+    lines: list[QCIssue] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.lines = self.lines or list(self.issues)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,8 +157,6 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
             )],
         )
 
-    issues: list[QCIssue] = []
-
     try:
         bf = BagFrame(bag_path)
         report = bf.health_report()
@@ -166,7 +173,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
                 code="bag_unreadable",
                 bag=str(bag_path),
                 topic=None,
-                message=f"Could not open bag: {type(e).__name__}: {e}",
+                message=f"Could not read the bag: {bag_problem(e)}",
             )],
         )
 
@@ -174,7 +181,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
     # health report exposes a flat issues list at the top level plus
     # per-topic TopicHealth entries — we convert the flat list since
     # it dedupes already.
-    for issue in report.issues:
+    def converted(issue: HealthIssue) -> QCIssue:
         # HealthIssue.severity is a Severity enum with values "info",
         # "warning", "error" — the strings already match our typing.
         sev_value = (
@@ -185,13 +192,15 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
         sev: Severity = sev_value if sev_value in (
             "info", "warning", "error",
         ) else "warning"
-        issues.append(QCIssue(
+        return QCIssue(
             severity=sev,
             code=issue.check_name,
             bag=str(bag_path),
             topic=issue.topic,
             message=issue.message,
-        ))
+        )
+
+    issues: list[QCIssue] = []  # what the health report doesn't check
 
     # Empty bag check
     if meta.message_count == 0:
@@ -219,7 +228,9 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
         duration_sec=meta.duration_sec,
         message_count=meta.message_count,
         n_topics=len(meta.topics),
-        issues=issues,
+        # An empty bag has just the one issue from above.
+        issues=[converted(i) for i in report.issues if meta.message_count] + issues,
+        lines=[converted(i) for i in report.issues_by_check() if meta.message_count] + issues,
     )
 
 
@@ -368,6 +379,28 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     return issues
 
 
+def bag_files(bags: list[str | Path]) -> list[Path]:
+    """The bags :func:`run_qc` checks: ``bags``, with every bag under a folder
+    in the folder's place, as ``resurrector scan`` finds them."""
+    files: list[Path] = []
+    for b in bags:
+        p = user_path(b)
+        if not p.is_dir():
+            files.append(p)
+            continue
+        unread: list[Path] = []  # listed too: the check says what's wrong with each
+
+        def skipped(path: Path, error: OSError) -> None:
+            if is_bag_path(path):
+                unread.append(path)
+            else:
+                _log_unreadable(path, error)
+
+        found = bags_at(p, skipped)
+        files.extend(sorted({*found, *unread}))
+    return files
+
+
 def run_qc(
     bags: list[str | Path],
     detect_anomalies: bool = False,
@@ -376,7 +409,7 @@ def run_qc(
 
     Args:
         bags: List of bag paths (or directory paths — directories are
-            recursed for .mcap files).
+            recursed for bags in every format).
         detect_anomalies: When True, additionally run the relative
             cross-bag outlier pass (``resurrector.core.anomaly``) and
             attach its issues + ranked "most suspicious bag" list. No-op
@@ -389,21 +422,16 @@ def run_qc(
     `bag_missing`/`bag_unreadable` issues so a partial fleet still yields
     a useful report.
     """
-    # Resolve directories to lists of bag paths
-    resolved: list[Path] = []
-    for b in bags:
-        p = user_path(b)
-        if p.is_dir():
-            resolved.extend(sorted(p.rglob("*.mcap")))
-        else:
-            resolved.append(p)
+    resolved = bag_files(bags)
 
     # Per-bag QC
     bag_results = [qc_single_bag(p) for p in resolved]
 
     # Cross-bag QC — only on bags that opened cleanly
     bag_metas: list[tuple[str, Any]] = []
-    for p in resolved:
+    for p, result in zip(resolved, bag_results):
+        if any(i.code in ("bag_missing", "bag_unreadable") for i in result.issues):
+            continue
         try:
             parser = parse_bag(p)
             meta = parser.get_metadata()

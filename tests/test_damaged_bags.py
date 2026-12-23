@@ -1,0 +1,288 @@
+"""A damaged bag is named, with where the damage is and what to do.
+
+Before: chunk checksums were never compared, so one flipped bit gave wrong
+values or missing rows, a health score of 100 and an export that said it
+worked. A chunk that didn't decompress ended in the decompressor's traceback,
+without the file's name, and stopped a whole folder; an index-less or cut-off
+bag printed the reader's internals; a log time past 2262 was reported as a
+bug in Resurrector.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+from fastapi.testclient import TestClient
+from mcap.reader import make_reader
+from mcap.writer import CompressionType, IndexType, Writer
+from typer.testing import CliRunner
+
+from resurrector import BagFrame
+from resurrector.agent import tools
+from resurrector.cli.main import app
+from resurrector.core.contract import Contract, check_contract
+from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
+from resurrector.core.qc import run_qc
+from tests.fixtures.cli_logging import restored_logging
+
+START = 1_700_000_000 * 10**9
+POINT = "float64 x\nfloat64 y\nfloat64 z\n"
+CODECS = [CompressionType.ZSTD, CompressionType.LZ4, CompressionType.NONE]
+
+
+def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, seconds=8.0, last_time=None, **writer):
+    """/a at 100 Hz (x counts up, y doubles it) and /b at 10 Hz, several seconds a chunk."""
+    with open(path, "wb") as f:
+        w = Writer(f, compression=compression, chunk_size=chunk_size, **writer)
+        w.start(profile="ros2", library="test")
+        schema = w.register_schema("geometry_msgs/msg/Point", "ros2msg", POINT.encode())
+        a, b = (w.register_channel(t, "cdr", schema) for t in ("/a", "/b"))
+        n = int(seconds * 100)
+        for i in range(n):
+            t = START + i * 10**7
+            if last_time is not None and i == n - 1:
+                t = last_time
+            data = b"\0\1\0\0" + struct.pack("<3d", i, 2 * i, 0.5)
+            w.add_message(a, log_time=t, publish_time=t, data=data)
+            if i % 10 == 0:
+                w.add_message(b, log_time=t, publish_time=t, data=data)
+        w.finish()
+    return path
+
+
+def summary(path):
+    with open(path, "rb") as f:
+        return make_reader(f).get_summary()
+
+
+def damage(path, chunk=1, at=0.5, span=1):
+    """Flip the bits of ``span`` bytes inside a chunk; its times in seconds from the start."""
+    ci = sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)[chunk]
+    data = bytearray(path.read_bytes())
+    pos = ci.chunk_start_offset + int(ci.chunk_length * at)
+    for i in range(pos, pos + span):
+        data[i] ^= 0xFF
+    path.write_bytes(bytes(data))
+    return (ci.message_start_time - START) / 1e9, (ci.message_end_time - START) / 1e9
+
+
+@pytest.fixture
+def bag(tmp_path):
+    folder = tmp_path / "bags"
+    folder.mkdir()
+    return write_bag(folder / "run.mcap")
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    with restored_logging():
+        yield
+
+
+def cli(*args):
+    return CliRunner().invoke(app, [str(a) for a in args], env={"COLUMNS": "2000"})
+
+
+# ---------------------------------------------------------------- reading
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_a_damaged_chunk_is_an_error_that_says_where(tmp_path, compression):
+    """Would have caught: wrong values, a health score of 100."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression)
+    first, last = damage(path)
+    reads = [BagFrame(path).health_report, BagFrame(path)["/a"].to_polars]
+    if compression == CompressionType.NONE:
+        reads.pop()  # one topic of an uncompressed chunk is read without the rest, so it can't be checked
+    for read in reads:
+        with pytest.raises(DamagedBagError) as e:
+            read()
+        assert first - 0.001 <= e.value.start_sec <= first and last <= e.value.end_sec <= last + 0.001
+        assert str(path) in str(e.value) and f"{e.value.start_sec:.3f} s to {e.value.end_sec:.3f} s" in str(e.value)
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_the_rest_of_the_bag_still_reads(tmp_path, compression):
+    """The error says a time range that leaves the damage out works, so it has to."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression)
+    whole = BagFrame(path)["/a"].to_polars()
+    damage(path)
+    bf = BagFrame(path)
+    with pytest.raises(DamagedBagError) as e:
+        bf.health_report()
+    start, end = e.value.start_sec, e.value.end_sec
+    before = bf.time_slice(0, start)["/a"].to_polars()
+    after = bf.time_slice(end, bf.duration_sec)["/a"].to_polars()
+    sec = (whole["timestamp_ns"] - START) / 1e9
+    assert before.equals(whole.filter(sec < start)) and before.height
+    assert after.equals(whole.filter(sec >= end)) and after.height
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_a_damaged_message_index_costs_nothing(tmp_path, compression):
+    """The records are all there; the index only says where. Would have caught:
+    one topic unreadable in a bag that reads fine as a whole, and a health
+    check, which takes each topic's usual rate from the index, stopping at it."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression)
+    good = {t: BagFrame(path)[t].to_polars() for t in ("/a", "/b")}
+    health = BagFrame(path).health_report()
+    ci = summary(path).chunk_indexes[1]
+    data = bytearray(path.read_bytes())
+    index = ci.chunk_start_offset + ci.chunk_length
+    for damage_at, junk in (
+        (range(index, index + 200), b"\xff"),  # not index records at all
+        (range(index + 11, index + 12), b"\x20"),  # /a's holds 2 messages, says one of its two lengths
+        (range(index + 23, index + 24), b"\x01"),  # its first message starts a byte further
+        (range(index + 26, index + 27), b"\xff"),  # or past the chunk's end
+    ):
+        broken = bytearray(data)
+        for i in damage_at:
+            broken[i] = junk[0]
+        path.write_bytes(bytes(broken))
+        for topic, table in good.items():
+            assert BagFrame(path)[topic].to_polars().equals(table), (topic, damage_at)
+        report = BagFrame(path).health_report()
+        assert (report.score, report.issues) == (health.score, health.issues), damage_at
+
+
+def test_a_bag_without_checksums_says_so(bag, tmp_path):
+    """rosbag2 records none by default, so there a changed value can't be told from a real one."""
+    assert BagFrame(bag).has_checksums
+    assert "no checksums" not in cli("health", bag).output
+    plain = write_bag(tmp_path / "plain.mcap", enable_crcs=False)
+    assert not BagFrame(plain).has_checksums
+    assert "stores no checksums" in cli("health", plain).output
+
+
+def test_a_damaged_index_is_an_error(bag):
+    data = bytearray(bag.read_bytes())
+    data[-60] ^= 0xFF
+    bag.write_bytes(bytes(data))
+    with pytest.raises(UnreadableBagError, match="no usable index.*mcap recover"):
+        BagFrame(bag).metadata
+
+
+@pytest.mark.parametrize("last_time", [2**63, 2**64 - 1])
+def test_a_time_no_table_can_hold_is_named(tmp_path, last_time):
+    """Would have caught: "This is a bug in Resurrector", and DuckDB's cast error."""
+    path = write_bag(tmp_path / "run.mcap", last_time=last_time)
+    bf = BagFrame(path)
+    for read in (bf.health_report, bf["/a"].to_polars, lambda: bf.sync(["/a", "/b"]),
+                 lambda: bf.export(["/a"], output=str(tmp_path / "out"))):
+        with pytest.raises(ImpossibleTimeError, match="/a has a message at log time .* past the year 2262") as e:
+            read()
+    assert bf.time_slice(0, e.value.before_sec)["/a"].to_polars().height == 799  # all but that one
+    assert bf["/b"].to_polars().height == 80
+
+
+# ---------------------------------------------------------------- commands
+
+
+@pytest.mark.parametrize("args", [
+    ["info"], ["health"], ["quicklook"], ["info", "--json", "-"], ["health", "--json", "-"],
+    ["quicklook", "--json", "-"], ["report"], ["export", "-o", "OUT"],
+])
+def test_commands_answer_with_one_line(bag, tmp_path, args):
+    """Would have caught: ZstdError's traceback, with no file name in it."""
+    damage(bag, span=40)
+    result = cli(args[0], bag, *[str(tmp_path / "out") if a == "OUT" else a for a in args[1:]])
+    text = result.output if "-" in args else result.stderr
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
+    assert str(bag) in text and "is damaged" in text and "time range" in text
+
+
+def test_a_folder_goes_on_past_a_damaged_bag(bag):
+    """Would have caught: health DIR stopping there, so later bags were never shown."""
+    write_bag(bag.with_name("z_good.mcap"))
+    damage(bag)
+    result = cli("health", bag.parent)
+    assert result.exit_code == 1 and "Health Report — z_good.mcap" in result.stdout and str(bag) in result.stderr
+    result = cli("scan", bag.parent)
+    assert result.exit_code == 0 and "Indexed 1 of 2" in result.stdout
+    assert "Error indexing run.mcap: its data from" in result.stderr
+
+
+def test_qc_and_contract_say_what_is_wrong_without_the_exceptions_name(bag):
+    write_bag(bag.with_name("z_good.mcap"))
+    cut = bag.with_name("cut.mcap")
+    cut.write_bytes(bag.read_bytes()[:4000])
+    damage(bag)
+    by_name = {b.bag_path.rsplit("/")[-1]: b.issues for b in run_qc([bag.parent]).bags}
+    assert not by_name["z_good.mcap"]
+    for name, words in (("run.mcap", "is damaged"), ("cut.mcap", f"mcap recover {cut} -o fixed.mcap")):
+        [issue] = by_name[name]
+        assert issue.code == "bag_unreadable" and words in issue.message and "Error" not in issue.message
+    [violation] = check_contract(cut, Contract(version=1)).violations
+    assert violation.code == "bag_unreadable" and "mcap recover" in violation.message
+
+
+def test_quicklook_on_topics_without_messages(tmp_path):
+    """Would have caught: ZeroDivisionError."""
+    result = cli("quicklook", write_bag(tmp_path / "quiet.mcap", seconds=0))
+    assert result.exit_code == 0 and "The bag has no messages." in result.output and "/a" in result.output
+
+
+def test_a_bag_written_without_an_index_says_how_to_get_one(tmp_path):
+    path = write_bag(tmp_path / "noindex.mcap", index_types=IndexType.NONE, repeat_channels=False,
+                     repeat_schemas=False, use_statistics=False, use_summary_offsets=False)
+    result = cli("info", path)
+    assert result.exit_code == 1 and f"mcap recover {path} -o fixed.mcap" in result.stderr
+
+
+# ---------------------------------------------------------------- agent tools
+
+
+def test_agent_tools_name_the_window_that_still_reads(bag, tmp_path):
+    damage(bag)
+    ctx = tools.make_context(tmp_path / "out")
+    error = tools.call("health_check", {"bag": str(bag)}, ctx)["error"]
+    assert error["code"] == "tool_failed" and "is damaged" in error["message"]
+    before, after = (part.split("=") for part in error["hint"].rstrip(".").split(": ")[1].split(", or "))
+    for name, value in (before, after):
+        stats = tools.call("topic_stats", {"bag": str(bag), "topic": "/a", name: float(value)}, ctx)
+        assert stats.get("count"), stats
+
+
+def test_find_bags_says_what_to_do_about_a_bag_that_is_cut_off(bag, tmp_path):
+    """Would have caught: "RecordLengthLimitExceeded: unknown (opcode 210)" and nothing else."""
+    bag.write_bytes(bag.read_bytes()[:4000])
+    ctx = tools.make_context(tmp_path / "out")
+    [entry] = tools.call("find_bags", {"path": str(bag.parent)}, ctx)["bags"]
+    assert entry["error"].startswith("it was cut off") and entry["error"].endswith(f"mcap recover {bag} -o fixed.mcap")
+    not_a_bag = bag.with_name("notes.mcap")
+    not_a_bag.write_text("some notes")
+    error = tools.call("bag_summary", {"bag": str(not_a_bag)}, ctx)["error"]
+    assert error["message"].endswith("it isn't an MCAP file") and "hint" not in error
+
+
+# ---------------------------------------------------------------- dashboard
+
+
+@pytest.fixture
+def client():
+    from resurrector.dashboard.api import app as api
+    return TestClient(api)
+
+
+def test_dashboard_answers_422_for_a_bag_damaged_since_the_scan(bag, client):
+    """Would have caught: a 500 with nothing to act on."""
+    assert client.post("/api/scan", params={"path": str(bag.parent)}).json()["indexed"] == 1
+    damage(bag)
+    for url in ("health", "topics/a", "density", "sync?topics=/a,/b"):
+        r = client.get(f"/api/bags/1/{url}")
+        assert r.status_code == 422 and "is damaged" in r.json()["detail"], (url, r.text)
+
+
+def test_dashboard_scan_uses_the_cli_words(bag, client):
+    write_bag(bag.with_name("z_good.mcap"))
+    bag.write_bytes(bag.read_bytes()[:4000])
+    body = client.post("/api/scan", params={"path": str(bag.parent)}).json()
+    assert body["indexed"] == 1
+    streamed = client.post("/api/scan?stream=true", params={"path": str(bag.parent)}).text
+    for text in (body["errors"][0]["error"], streamed):
+        assert "it was cut off or damaged" in text and "mcap recover" in text and "opcode" not in text
