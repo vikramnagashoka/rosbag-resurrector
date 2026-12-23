@@ -5,7 +5,7 @@
       {
         "check": "message_rate_stability",
         "severity": "warning",
-        "message": "Message rate dropped to 1.6Hz (expected ~21.1Hz) for 633ms",
+        "message": "Message rate dropped to 1.6Hz (expected ~20.9Hz) for 633ms",
         "topic": "/camera/rgb",
         "start_time": 1700000000.7666667
       },
@@ -19,7 +19,7 @@
       {
         "check": "message_rate_stability",
         "severity": "warning",
-        "message": "Message rate dropped to 2.2Hz (expected ~6.0Hz) for 900ms",
+        "message": "Message rate dropped to 2.2Hz (expected ~5.8Hz) for 900ms",
         "topic": "/lidar/scan",
         "start_time": 1700000000.6
       },
@@ -33,7 +33,7 @@
       {
         "check": "time_gaps",
         "severity": "warning",
-        "message": "Gap of 500.0ms detected (~2 missing messages)",
+        "message": "Gap of 500.0ms detected (~1 missing messages)",
         "topic": "/lidar/scan",
         "start_time": 1700000001.0
       }

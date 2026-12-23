@@ -190,7 +190,7 @@ byte[4] fixed_bytes
 string[] tags
 my_pkg/Item[] items
 my_pkg/Item[2] pair
-float64[100] long_fixed
+float64[140] long_fixed
 int32[] long_seq
 int32 CONSTANT=7
 string NAME="x"
@@ -219,7 +219,7 @@ def _custom_message(**over) -> dict:
         "blob": b"\x01\x02\x03", "fixed_bytes": b"abcd", "tags": ["x", "yz", ""],
         "items": [{"label": "a", "value": 1.0, "kind": 1}, {"label": "bcd", "value": -2.0, "kind": 2}],
         "pair": [{"label": "p", "value": 3.0, "kind": 3}, {"label": "", "value": 4.0, "kind": 4}],
-        "long_fixed": [float(i) for i in range(100)], "long_seq": list(range(70)),
+        "long_fixed": [float(i) for i in range(140)], "long_seq": list(range(130)),
     }
     msg.update(over)
     return msg
@@ -284,7 +284,7 @@ class TestSchemaCompiler:
     @pytest.mark.parametrize("over", [
         {},
         {"seq_f64": [], "bounded_i16": [], "blob": b"", "tags": [], "items": [], "long_seq": []},
-        {"seq_f64": [float(i) for i in range(21)], "tags": ["a" * 9, "b"], "long_seq": [1]},
+        {"seq_f64": [float(i) for i in range(129)], "tags": ["a" * 9, "b"], "long_seq": [1]},
         {"items": [{"label": "x" * 5, "value": 9.0, "kind": 9}] * 30, "blob": b"z" * 1001},
     ])
     def test_custom_rows_match_flattened_dicts(self, over):

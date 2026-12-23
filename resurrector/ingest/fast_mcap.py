@@ -186,6 +186,39 @@ def iter_raw(
             pool.shutdown(wait=True, cancel_futures=True)
 
 
+def channel_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
+    """``{channel_id: (first, last)}`` log times, from the message indexes.
+
+    Reads one index record per channel at each end of the recording (a few
+    more where chunks overlap in time), never the messages. A channel is
+    missing when the file has no index for it.
+    """
+    def ends(reverse: bool) -> dict[int, int]:
+        """Each channel's earliest (latest if ``reverse``) time."""
+        sign, pick = (-1, max) if reverse else (1, min)
+        edge = (lambda ci: ci.message_end_time) if reverse else (lambda ci: ci.message_start_time)
+        best: dict[int, int] = {}
+        for ci in sorted(summary.chunk_indexes, key=edge, reverse=reverse):
+            for cid, at in ci.message_index_offsets.items():
+                if cid in best and sign * edge(ci) >= sign * best[cid]:
+                    continue  # nothing in this chunk can come before it
+                f.seek(at)
+                head = f.read(_RECORD.size + _INDEX_HEAD.size)
+                (op, _), (ch, nbytes) = _RECORD.unpack_from(head), _INDEX_HEAD.unpack_from(head, _RECORD.size)
+                if op != _OP_MESSAGE_INDEX or ch != cid:
+                    raise _Unreadable(f"no message index for channel {cid} at offset {at}")
+                times = struct.unpack(f"<{nbytes // 8}Q", f.read(nbytes))[::2]
+                if times:
+                    best[cid] = pick(*times, best.get(cid, times[0]))
+        return best
+
+    try:
+        first, last = ends(False), ends(True)
+    except (_Unreadable, struct.error):
+        return {}
+    return {cid: (t, last[cid]) for cid, t in first.items()}
+
+
 def _merge(chunks: list, read) -> Iterator[RawMessage]:
     """Yield the chunks' messages in (log_time, chunk offset, position) order,
     opening chunk ``i`` (via ``read(i)``) only when it could hold the next one."""

@@ -6,11 +6,13 @@ from any supported bag format without requiring a ROS installation.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import struct
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -19,14 +21,15 @@ import numpy as np
 
 logger = logging.getLogger("resurrector.ingest.parser")
 
+from mcap.exceptions import McapError
 from mcap.reader import make_reader
 
-from resurrector.core.exceptions import UndecodableTopic
+from resurrector.core.exceptions import UndecodableTopic, UnreadableBagError
 from resurrector.ingest import custom_decoders, fast_mcap
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
-    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder,
+    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, row_list_max,
 )
 
 
@@ -39,6 +42,8 @@ class TopicInfo:
     frequency_hz: float | None = None
     schema_encoding: str = ""
     schema_data: str = ""
+    first_time_ns: int | None = None  # None when only a full read would tell
+    last_time_ns: int | None = None
 
 
 @dataclass
@@ -78,6 +83,7 @@ class Message:
 
 _METADATA_DECODERS: set = set()  # filled with the built-in metadata-only decoders
 _SUMMARIES: "OrderedDict[tuple, Any]" = OrderedDict()
+_CHANNEL_STATS: "OrderedDict[tuple, dict]" = OrderedDict()
 _SUMMARIES_LOCK = threading.Lock()
 _SUMMARIES_MAX = 2
 
@@ -88,22 +94,57 @@ def _summary(f, reader):
     Iterating topic by topic opens the file once per topic, and a summary
     with thousands of chunk indexes takes tens of milliseconds to parse
     each time. Keyed on size, mtime and inode, so a rewritten file is
-    read again.
+    read again. Raises :class:`UnreadableBagError` for a file that isn't
+    an MCAP, was cut off, or has no index.
     """
-    st = os.fstat(f.fileno())
-    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = _file_key(f)
     with _SUMMARIES_LOCK:
         hit = _SUMMARIES.get(key)
         if hit is not None:
             _SUMMARIES.move_to_end(key)
             return hit
-    summary = reader.get_summary()
-    if summary is not None:
-        with _SUMMARIES_LOCK:
-            _SUMMARIES[key] = summary
-            while len(_SUMMARIES) > _SUMMARIES_MAX:
-                _SUMMARIES.popitem(last=False)
+    with _unreadable(f):
+        summary = reader.get_summary()
+    if summary is None:
+        raise UnreadableBagError(f.name, ValueError("it has no index"))
+    with _SUMMARIES_LOCK:
+        _SUMMARIES[key] = summary
+        while len(_SUMMARIES) > _SUMMARIES_MAX:
+            _SUMMARIES.popitem(last=False)
     return summary
+
+
+@contextmanager
+def _unreadable(f):
+    """The mcap reader's errors for bytes that aren't a whole MCAP file, as
+    one :class:`UnreadableBagError`."""
+    try:
+        yield
+    except (McapError, struct.error, ValueError) as e:
+        raise UnreadableBagError(f.name, e) from e
+    except OSError as e:
+        # The reader seeks back from the end, past the start of a tiny file.
+        if e.errno != errno.EINVAL:
+            raise
+        raise UnreadableBagError(f.name, e) from e
+
+
+def _reader(f):
+    with _unreadable(f):
+        return make_reader(f)
+
+
+def _rate_hz(count: int, span_sec: float) -> float | None:
+    """Average rate of ``count`` messages, the first and last ``span_sec`` apart."""
+    if count < 2 or span_sec <= 0:
+        return None
+    hz = (count - 1) / span_sec
+    return round(hz, 2) if hz >= 1 else float(f"{hz:.3g}")
+
+
+def _file_key(f) -> tuple:
+    st = os.fstat(f.fileno())
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 class MCAPParser:
@@ -121,7 +162,7 @@ class MCAPParser:
         the types they use from. Read on first use, only when one is needed."""
         if self._bodies is None:
             with open(self.path, "rb") as f:
-                summary = _summary(f, make_reader(f))
+                summary = _summary(f, _reader(f))
             self._bodies = custom_decoders.bodies_from_schemas(
                 summary.schemas.values() if summary else ()
             )
@@ -132,7 +173,7 @@ class MCAPParser:
         decoder: no registered one, no usable embedded definition, and
         nothing loaded with :func:`load_decoders`. Reads only the summary."""
         with open(self.path, "rb") as f:
-            summary = _summary(f, make_reader(f))
+            summary = _summary(f, _reader(f))
         if summary is None:
             return []
         wanted = None if topics is None else set(topics)
@@ -152,46 +193,43 @@ class MCAPParser:
     def get_metadata(self) -> BagMetadata:
         """Read bag metadata without loading messages."""
         with open(self.path, "rb") as f:
-            reader = make_reader(f)
+            reader = _reader(f)
             summary = _summary(f, reader)
 
-            if summary is None:
-                raise ValueError(f"Could not read summary from {self.path}")
+            seen = self._channel_stats(f, summary)
+            stats = summary.statistics
+            if stats:
+                start_time, end_time = stats.message_start_time, stats.message_end_time
+                total_count = stats.message_count
+            else:
+                start_time = min((first for _, first, _ in seen.values()), default=0)
+                end_time = max((last for _, _, last in seen.values()), default=0)
+                total_count = sum(n for n, _, _ in seen.values())
+            duration_sec = max(end_time - start_time, 0) / 1e9
 
-            # Build topic info from channels and statistics
-            topics: list[TopicInfo] = []
+            # One entry per topic: a merged file can hold a topic on several channels.
             schemas_by_id = {s.id: s for s in summary.schemas.values()}
-
-            # Get per-channel message counts from statistics
-            channel_msg_counts: dict[int, int] = {}
-            if summary.statistics:
-                channel_msg_counts = dict(summary.statistics.channel_message_counts)
-
-            start_time = summary.statistics.message_start_time if summary.statistics else 0
-            end_time = summary.statistics.message_end_time if summary.statistics else 0
-            total_count = summary.statistics.message_count if summary.statistics else 0
-            duration_ns = end_time - start_time if end_time > start_time else 0
-            duration_sec = duration_ns / 1e9
-
+            channels: dict[str, list] = {}
             for channel in summary.channels.values():
-                schema = schemas_by_id.get(channel.schema_id)
-                msg_count = channel_msg_counts.get(channel.id, 0)
-
-                freq = None
-                if duration_sec > 0 and msg_count > 1:
-                    freq = round(msg_count / duration_sec, 2)
-
+                channels.setdefault(channel.topic, []).append(channel)
+            topics: list[TopicInfo] = []
+            for name in sorted(channels):
+                mine = [seen[c.id] for c in channels[name] if c.id in seen]
+                msg_count = sum(n for n, _, _ in mine)
+                times = [t for _, *span in mine for t in span if t is not None]
+                first, last = (min(times), max(times)) if times else (None, None)
+                schema = schemas_by_id.get(channels[name][0].schema_id)
                 topics.append(TopicInfo(
-                    name=channel.topic,
+                    name=name,
                     message_type=schema.name if schema else "unknown",
                     message_count=msg_count,
-                    frequency_hz=freq,
+                    frequency_hz=_rate_hz(
+                        msg_count, (last - first) / 1e9 if times else duration_sec),
                     schema_encoding=schema.encoding if schema else "",
                     schema_data=schema.data.decode("utf-8", errors="replace") if schema else "",
+                    first_time_ns=first,
+                    last_time_ns=last,
                 ))
-
-            # Sort topics by name
-            topics.sort(key=lambda t: t.name)
 
             # Read MCAP-level metadata
             extra_metadata: dict[str, Any] = {}
@@ -208,6 +246,33 @@ class MCAPParser:
                 topics=topics,
                 metadata=extra_metadata,
             )
+
+    def _channel_stats(self, f, summary) -> dict[int, tuple[int, int | None, int | None]]:
+        """``{channel_id: (message count, first log time, last log time)}`` for
+        every channel with messages. Counts come from the file's statistics
+        and times from its message indexes, a few small reads; a file
+        without statistics (they're optional) is read through once. Times
+        are None when the file has no message index."""
+        key = _file_key(f)
+        with _SUMMARIES_LOCK:
+            hit = _CHANNEL_STATS.get(key)
+        if hit is not None:
+            return hit
+        out: dict[int, tuple[int, int | None, int | None]] = {}
+        if summary.statistics:
+            times = fast_mcap.channel_times(f, summary)
+            for cid, n in summary.statistics.channel_message_counts.items():
+                if n:
+                    out[cid] = (n, *times.get(cid, (None, None)))
+        else:
+            for channel, _, t, *_ in self._raw(None, None, None, lambda ch, sc: 0):
+                n, first, last = out.get(channel.id, (0, t, t))
+                out[channel.id] = (n + 1, min(first, t), max(last, t))
+        with _SUMMARIES_LOCK:
+            _CHANNEL_STATS[key] = out
+            while len(_CHANNEL_STATS) > _SUMMARIES_MAX:
+                _CHANNEL_STATS.popitem(last=False)
+        return out
 
     def _raw(
         self,
@@ -229,7 +294,7 @@ class MCAPParser:
         if isinstance(topics, str):
             topics = [topics]
         with open(self.path, "rb") as f:
-            reader = make_reader(f)
+            reader = _reader(f)
             summary = _summary(f, reader)
             if fast_mcap.can_read(summary):
                 schemas = summary.schemas
@@ -695,6 +760,8 @@ def _row_maker(
     msg_type = schema.name if schema else "unknown"
     # The same choice read_messages makes.
     decoder, definition, reason = _choose_decoder(msg_type, schema, bag_bodies)
+    if decoder is _decode_imu:
+        decoder = _decode_imu_row
     row_fn = None
     if decoder is not None and definition is not None:
         row_fn = compile_row_decoder(msg_type, definition)
@@ -735,8 +802,8 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
     A decoder returns the same shape for every valid message of a type, so
     the dict walk, the type checks and the key strings can be fixed once.
     The function checks the shape as it goes and returns False at the
-    first difference (an error placeholder, a longer list than 20, a
-    non-number in a list), and the caller falls back to ``flatten_into``.
+    first difference (an error placeholder, a list that became something
+    else), and the caller falls back to ``flatten_into``.
     """
     lines = ["def flat(d, row):"]
     env: dict[str, Any] = {"_num": (int, float)}
@@ -759,10 +826,11 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
                 emit(value, v, full, depth + 1)
             elif cls is list:
                 keys = f"K{counter[0]}"
-                env[keys] = tuple(f"{full}.{i}" for i in range(20))
+                longest = row_list_max(key)
+                env[keys] = tuple(f"{full}.{i}" for i in range(longest))
                 lines.extend([
                     f"{pad}if type({v}) is not list: return False",
-                    f"{pad}if len({v}) <= 20:",
+                    f"{pad}if len({v}) <= {longest}:",
                     f"{pad}    for e in {v}:",
                     f"{pad}        if not isinstance(e, _num): break",
                     f"{pad}    else:",
@@ -773,7 +841,7 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
                 env["_skip"] = (np.ndarray, bytes, bytearray, memoryview)
             else:
                 lines.append(f"{pad}if type({v}) in _special: return False")
-                lines.append(f"{pad}row[{full!r}] = {v}")
+                lines.append(f"{pad}row[{_column(full)!r}] = {v}")
                 env["_special"] = (dict, list, np.ndarray, bytes, bytearray, memoryview)
 
     emit(sample, "d", "", 0)
@@ -787,9 +855,11 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
 
     The rules every DataFrame column comes from: keys starting with ``_``
     are dropped; nested dicts become ``parent.child``; numeric lists of up
-    to 20 values become ``field.0``, ``field.1`` ...; longer lists, lists
-    of anything else, NumPy arrays and byte blobs are left out (they stay
-    available from ``iter_messages()``).
+    to 128 values (20 for a covariance) become ``field.0``, ``field.1``
+    ...; longer lists, lists of anything else, NumPy arrays and byte blobs
+    are left out (:func:`left_out` names them; they stay available from
+    ``iter_messages()``). A message field called ``timestamp_ns`` becomes
+    ``msg.timestamp_ns``: that column is the bag's own time.
     """
     for key, value in d.items():
         if key.startswith("_"):
@@ -798,20 +868,55 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
         cls = type(value)
         if cls is dict:
             flatten_into(value, out, full_key)
-        elif cls is list:
-            if len(value) <= 20 and all(isinstance(v, (int, float)) for v in value):
-                for i, v in enumerate(value):
-                    out[f"{full_key}.{i}"] = v
         elif isinstance(value, dict):  # dict subclasses
             flatten_into(value, out, full_key)
         elif isinstance(value, list):
-            if len(value) <= 20 and all(isinstance(v, (int, float)) for v in value):
+            if _is_columns(key, value):
                 for i, v in enumerate(value):
                     out[f"{full_key}.{i}"] = v
         elif isinstance(value, (np.ndarray, bytes, bytearray, memoryview)):
             continue
         else:
-            out[full_key] = value
+            out[_column(full_key)] = value
+
+
+def _is_columns(key: str, value: list) -> bool:
+    return len(value) <= row_list_max(key) and all(isinstance(v, (int, float)) for v in value)
+
+
+def _column(name: str) -> str:
+    return "msg.timestamp_ns" if name == "timestamp_ns" else name
+
+
+def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
+    """``{field: (kind, what it holds)}`` for the fields :func:`flatten_into`
+    leaves out of a row. ``kind`` is "numbers", "strings", "items" (messages)
+    or "bytes"."""
+    found: dict[str, tuple[str, str]] = {}
+    for key, value in d.items():
+        if key.startswith("_"):
+            continue
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            found.update(left_out(value, name))
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            if len(value):
+                found[name] = ("bytes", f"{len(value):,} bytes")
+        elif isinstance(value, np.ndarray):
+            if value.size:
+                found[name] = ("numbers", f"{value.size:,} numbers")
+        elif isinstance(value, list) and value and not _is_columns(key, value):
+            n = len(value)
+            if all(isinstance(v, str) for v in value):
+                shown = ", ".join(value[:64])
+                found[name] = ("strings", f"{n:,} string{'s'[:n > 1]}: {shown[:600]}"
+                               + (" ..." if n > 64 or len(shown) > 600 else ""))
+            elif all(isinstance(v, (int, float)) for v in value):
+                found[name] = ("numbers", f"{n:,} numbers")
+            else:
+                inside = f" with {', '.join(list(value[0])[:12])}" if isinstance(value[0], dict) else ""
+                found[name] = ("items", f"{n:,} item{'s'[:n > 1]}{inside}")
+    return found
 
 
 # Built-in decoders — wrap the existing helpers (some take CDR-stripped
@@ -820,6 +925,11 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
 
 def _decode_imu(data: bytes) -> dict[str, Any]:
     return _parse_imu(data[4:])
+
+
+def _decode_imu_row(data: bytes) -> dict[str, Any]:
+    """:func:`_decode_imu` without the covariances, which rows leave out."""
+    return _parse_imu(data[4:], covariances=False)
 
 
 def _decode_joint_state(data: bytes) -> dict[str, Any]:
@@ -879,13 +989,15 @@ def _read_header(buf: bytes, offset: int, msg_type: str = "?") -> tuple[int, int
     return sec, nsec, frame_id, offset
 
 
-def _parse_imu(buf: bytes) -> dict[str, Any]:
-    """Parse sensor_msgs/Imu from CDR buffer."""
+def _parse_imu(buf: bytes, covariances: bool = True) -> dict[str, Any]:
+    """Parse sensor_msgs/Imu from CDR buffer. The three 3x3 covariances come
+    back as NumPy arrays, which tables leave out."""
     mt = "sensor_msgs/msg/Imu"
     sec, nsec, frame_id, off = _read_header(buf, 0, mt)
     # orientation: 4 x float64, aligned to 8 (frame_id can end on any
     # 4-byte boundary, so this padding is 0 or 4 bytes)
     off = (off + 7) & ~7
+    start = off
     qx, qy, qz, qw = _safe_unpack("<4d", buf, off, mt)
     off += 32
     # orientation_covariance: 9 x float64
@@ -902,12 +1014,17 @@ def _parse_imu(buf: bytes) -> dict[str, Any]:
     # linear_acceleration: 3 x float64
     ax, ay, az = _safe_unpack("<3d", buf, off, mt)
 
-    return {
+    out = {
         "header": {"stamp_sec": sec, "stamp_nsec": nsec, "frame_id": frame_id},
         "orientation": {"x": qx, "y": qy, "z": qz, "w": qw},
         "angular_velocity": {"x": gx, "y": gy, "z": gz},
         "linear_acceleration": {"x": ax, "y": ay, "z": az},
     }
+    if covariances:
+        for name, at in (("orientation", 32), ("angular_velocity", 128), ("linear_acceleration", 224)):
+            if start + at + 72 <= len(buf):
+                out[f"{name}_covariance"] = np.frombuffer(buf, "<f8", 9, start + at)
+    return out
 
 
 # Upper bounds to guard against malicious / corrupted n-prefixes before

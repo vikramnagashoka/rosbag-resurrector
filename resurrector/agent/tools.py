@@ -60,6 +60,7 @@ from resurrector.core.exceptions import (
     PathNotAllowedError,
     ResurrectorError,
     TopicNotFoundError,
+    UnreadableBagError,
     UndecodableTopicError,
 )
 from resurrector.core import invocation
@@ -253,7 +254,7 @@ def _is_damaged_bag(e: BaseException) -> bool:
 
     from resurrector.ingest.fast_mcap import _Unreadable
 
-    if isinstance(e, _Unreadable):
+    if isinstance(e, (_Unreadable, UnreadableBagError)):
         return True
     if isinstance(e, struct.error):  # from the chunk reader; one from a decoder is a bug
         tb = traceback.extract_tb(e.__traceback__)
@@ -356,6 +357,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
     if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
         return ToolError(
             "tool_failed",
+            str(e) if isinstance(e, UnreadableBagError) else
             f"The bag can't be read: it is cut off or damaged ({type(e).__name__}: {e}). A recording that "
             f"was stopped abruptly, or is still being written, looks like this.",
             hint="If the recording is still running, wait for it to finish. A bag cut off mid-write can usually "

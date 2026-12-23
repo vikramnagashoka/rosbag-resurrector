@@ -410,6 +410,7 @@ def _resample_topics(
     blocks: list[np.ndarray] = []
     names: list[str] = []
     for topic in topics:
+        bf[topic].warn_left_out()
         chunks = iter(bf[topic].iter_chunks())
         first = next(chunks, None)
         if first is None:

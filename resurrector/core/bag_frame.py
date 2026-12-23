@@ -17,13 +17,13 @@ import polars as pl
 from resurrector.core.exceptions import LargeTopicError, UndecodableTopic, UndecodableTopicError
 from resurrector.ingest.parser import (
     BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    flatten_into, get_image_array, get_compressed_image_array,
+    flatten_into, get_image_array, get_compressed_image_array, left_out,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
-_log = logging.getLogger("resurrector.core.bag_frame")
+_WARNED_LEFT_OUT: set[tuple[str, str]] = set()  # (bag, topic) already warned about
 
 _IMAGE_TYPES = {
     "sensor_msgs/msg/Image",
@@ -37,6 +37,14 @@ _IMAGE_TYPES = {
 # (iter_chunks or materialize_ipc_cache) instead. Tests can monkeypatch
 # this constant down to verify the guard fires.
 LARGE_TOPIC_THRESHOLD = 1_000_000
+
+
+def warn_left_out(views) -> None:
+    """:meth:`TopicView.warn_left_out` for each view that has it."""
+    for view in views:
+        warn = getattr(view, "warn_left_out", None)
+        if warn is not None:
+            warn()
 
 
 class IpcCache:
@@ -147,6 +155,7 @@ class TopicView:
         self._start_time_ns = start_time_ns
         self._end_time_ns = end_time_ns
         self._cached_df: pl.DataFrame | None = None
+        self._left_out: dict[str, tuple[str, str]] | None = None
 
     @property
     def name(self) -> str:
@@ -165,7 +174,9 @@ class TopicView:
 
     @property
     def frequency_hz(self) -> float | None:
-        """Average publish frequency in Hz, or ``None`` if not computable."""
+        """Average publish rate in Hz between the topic's own first and last
+        message, or ``None`` if not computable (fewer than two messages, or
+        all at one time)."""
         return self._topic_info.frequency_hz
 
     @property
@@ -186,6 +197,53 @@ class TopicView:
         """
         found = parse_bag(self._bag_path).undecodable_topics([self._topic_name])
         return found[0].reason if found else None
+
+    def left_out_fields(self) -> dict[str, str]:
+        """Message fields that aren't columns in this topic's tables, and what they hold.
+
+        A table has one column per number, string or bool, and one per
+        element of a numeric list of up to 128 values. Longer lists (a
+        LaserScan's ``ranges``), lists of strings (joint names) or messages
+        (``/tf``'s ``transforms``), covariances and raw bytes stay in
+        :meth:`iter_messages`. Read from the topic's first messages, so
+        it's cheap on any bag.
+
+        Example::
+
+            bf["/lidar/scan"].left_out_fields()
+            # {'ranges': '360 numbers', 'intensities': '360 numbers'}
+        """
+        return {name: what for name, (_, what) in self._find_left_out().items()}
+
+    def _find_left_out(self) -> dict[str, tuple[str, str]]:
+        if self._left_out is None:
+            found: dict[str, tuple[str, str]] = {}
+            size = 0
+            for i, msg in enumerate(self.iter_messages()):
+                for name, what in left_out(msg.data).items():
+                    found.setdefault(name, what)
+                size += len(msg.raw_data or b"")
+                if i >= 19 or size > 8_000_000:
+                    break
+            self._left_out = found
+        return self._left_out
+
+    def warn_left_out(self) -> None:
+        """Log one warning per topic naming the data its tables leave out.
+        Raw bytes (pixels, points) and covariances are left to the docs."""
+        key = (str(self._bag_path), self._topic_name)
+        if key in _WARNED_LEFT_OUT:
+            return
+        _WARNED_LEFT_OUT.add(key)
+        named = {n: what for n, (kind, what) in self._find_left_out().items()
+                 if kind != "bytes" and not n.endswith("covariance")}
+        if named:
+            logger.warning(
+                "%s: %s not in the table: %s. Read %s with iter_messages().",
+                self._topic_name, "1 field is" if len(named) == 1 else f"{len(named)} fields are",
+                "; ".join(f"{n} ({what})" for n, what in named.items()),
+                "it" if len(named) == 1 else "them",
+            )
 
     def iter_messages(self) -> Iterator[Message]:
         """Yield raw decoded messages one at a time. Memory bounded by message size.
@@ -270,7 +328,9 @@ class TopicView:
             ``timestamp_ns`` column plus one column per leaf message field
             that appears anywhere in that chunk. A field missing from some
             messages (an empty JointState ``velocity``) is null there; the
-            column set can differ between chunks.
+            column set can differ between chunks. Lists of up to 128
+            numbers become ``field.0``, ``field.1`` ...;
+            :meth:`left_out_fields` names what isn't in the table.
 
         Example::
 
@@ -411,7 +471,8 @@ class TopicView:
 
         Returns:
             ``pl.DataFrame`` with a ``timestamp_ns`` column plus one
-            column per leaf message field.
+            column per leaf message field. A warning names data that isn't
+            in the table (see :meth:`left_out_fields`).
 
         Raises:
             LargeTopicError: if ``message_count > LARGE_TOPIC_THRESHOLD``
@@ -436,6 +497,7 @@ class TopicView:
                 threshold=LARGE_TOPIC_THRESHOLD,
             )
 
+        self.warn_left_out()
         # Fold chunks one at a time instead of building a list — even
         # when force=True, we shouldn't double-buffer (raw chunks list
         # plus the concatenated DataFrame).
@@ -999,7 +1061,7 @@ class BagFrame:
             topic_names = [t for t in selected if t not in left_out]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
-            _log.info(
+            logger.info(
                 "Not exporting %s: the message type can't be decoded",
                 ", ".join(sorted(left_out)),
             )

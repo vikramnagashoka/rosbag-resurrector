@@ -503,10 +503,6 @@ class DatasetManager:
     ) -> None:
         """Write a version's data files into ``output_path`` (see
         :meth:`export_version` for the layout)."""
-        import struct
-
-        from mcap.exceptions import McapError
-
         from resurrector.core.bag_frame import BagFrame
         from resurrector.core.exceptions import EmptyExportError
         from resurrector.core.export import Exporter, check_topics
@@ -518,10 +514,8 @@ class DatasetManager:
             bf = BagFrame(ref_dict["path"])
             try:
                 bf.metadata  # reads the MCAP summary, where a file that isn't one fails
-            except (McapError, struct.error) as e:
-                # Otherwise a bare "unpack requires a buffer of 8 bytes"
-                # that doesn't say which of the version's bags it was.
-                raise UnreadableBagError(ref_dict["path"], e) from e
+            except UnreadableBagError as e:  # name it as the version does
+                raise UnreadableBagError(ref_dict["path"], e.reason) from e
             if ref_dict.get("start_time") and ref_dict.get("end_time"):
                 bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
             bags.append(bf)

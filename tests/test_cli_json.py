@@ -213,12 +213,20 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     captured by running the v0.9.0 CLI on the same demo bags; paths shown
     as <BAGS> and <TMP>). Byte for byte, except that the last digits of a
     float may differ by platform: then every non-number byte must still
-    match, and every number must match in type and to 1e-9."""
+    match, and every number must match in type and to 1e-9.
+
+    Numbers 0.9.0 got wrong are corrected in the saved files (0.10.0: rates
+    counted one interval too many, 21.1 Hz for 20.9). After such a fix, run
+    with RR_UPDATE_GOLDEN=1: it saves the new numbers, and still fails if
+    anything but a number changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
     want = (GOLDEN / f"{name}.json").read_text()
     if got == want:
         return
     assert _NUMBER.sub("#", got) == _NUMBER.sub("#", want), f"{name}: the JSON's shape or text changed since 0.9.0"
+    if os.environ.get("RR_UPDATE_GOLDEN"):
+        (GOLDEN / f"{name}.json").write_text(got)
+        return
 
     def same(a, b, where):
         assert type(a) is type(b), f"{name} {where}: {a!r} vs 0.9.0's {b!r}"

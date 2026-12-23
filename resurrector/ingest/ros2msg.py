@@ -23,9 +23,10 @@ Two functions come out of the same generated reads:
   bytes past ``LIST_MAX`` elements; ``uint8[]``/``byte[]``/``char[]`` as
   ``bytes``; arrays of strings or messages as lists.
 - :func:`compile_row_decoder` returns the flat row ``iter_chunks`` builds
-  from that dict (dotted keys, numeric lists of up to 20 values expanded to
-  ``field.0``, ``field.1`` ..., everything else that ``_flatten_dict``
-  skips left out, same key order), without building the dict first.
+  from that dict (dotted keys, numeric lists of up to ``ROW_LIST_MAX``
+  values expanded to ``field.0``, ``field.1`` ..., everything else that
+  ``flatten_into`` skips left out, same key order), without building the
+  dict first.
 
 The definition comes from the bag file, so it's untrusted input. Names
 from it reach the generated source only through ``repr()`` (type names
@@ -49,8 +50,9 @@ from typing import Any, Callable
 
 import numpy as np
 
-LIST_MAX = 64
-ROW_LIST_MAX = 20           # _flatten_dict expands numeric lists up to this length
+ROW_LIST_MAX = 128          # a row holds numeric lists of up to this many values
+LIST_MAX = ROW_LIST_MAX     # past it, iter_messages() gives a NumPy view instead of a list
+COVARIANCE_MAX = 20         # a 6x6 covariance would add 36 columns nobody plots
 MAX_ARRAY_LEN = 10_000_000  # past this a length prefix is corrupt, not data
 
 # name: (struct code, size)
@@ -74,6 +76,12 @@ _BUILTIN_TYPES = {
 
 _FIELD_TYPE = re.compile(r"([A-Za-z_][\w/]*)(?:<=\d+)?(\[(<=)?(\d*)\])?")
 _SEPARATOR = re.compile(r"^=+\s*$", re.M)
+
+
+def row_list_max(field: str) -> int:
+    """How long a numeric list named ``field`` may be and still become
+    columns (``field.0``, ``field.1`` ...)."""
+    return COVARIANCE_MAX if field.endswith("covariance") else ROW_LIST_MAX
 
 
 class UnsupportedSchema(ValueError):
@@ -185,7 +193,7 @@ class _Gen:
 
     ``mode`` is "nested" (decode everything, for ``iter_messages``), "row"
     (skip what a row leaves out: arrays of strings or messages, numeric
-    arrays past 20 values, byte blobs) or "skip" (decode nothing, just move
+    arrays past :func:`row_list_max`, byte blobs) or "skip" (decode nothing, just move
     the offset past one value; for elements of skipped arrays).
     """
 
@@ -331,7 +339,7 @@ class _Gen:
                 code, size = _PRIMITIVES[f.base]
                 if f.size == 0:
                     return ("list", "[]", 0)
-                if dropping and (everything or f.size > ROW_LIST_MAX):
+                if dropping and (everything or f.size > row_list_max(f.name)):
                     self.skip(size, f.size)
                     return none
                 if f.size > LIST_MAX:
@@ -367,11 +375,11 @@ class _Gen:
                 return none
             out = self.fresh("v")
             if dropping:
-                # Rows expand only lists of up to ROW_LIST_MAX numbers.
+                # A longer list gives this row no columns.
                 self.lines += [
                     f"if {count}:",
                     f"    {align}",
-                    f"    if {count} > {ROW_LIST_MAX}:",
+                    f"    if {count} > {row_list_max(f.name)}:",
                     f"        {bounds}",
                     f"        {out} = ()",
                     "    else:",
@@ -475,17 +483,18 @@ def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
                 continue
             _render_row(child, f"{prefix}.{key}" if prefix else key, out)
     elif kind == "scalar":
-        out.append(f"row[{prefix!r}] = {node[1]}")
+        key = "msg.timestamp_ns" if prefix == "timestamp_ns" else prefix
+        out.append(f"row[{key!r}] = {node[1]}")
     elif kind == "list":
         expr, n = node[1], node[2]
         if n is not None:
-            if n <= ROW_LIST_MAX:
+            if n <= row_list_max(prefix):
                 out.extend(f"row[{prefix + '.' + str(i)!r}] = {expr}[{i}]" for i in range(n))
         else:
+            # field_node already emptied a list that's too long for a row
             out += [
-                f"if len({expr}) <= {ROW_LIST_MAX}:",
-                f"    for i, x in enumerate({expr}):",
-                f"        row[{prefix!r} + '.' + str(i)] = x",
+                f"for i, x in enumerate({expr}):",
+                f"    row[{prefix!r} + '.' + str(i)] = x",
             ]
     # opaque values stay out of rows
 

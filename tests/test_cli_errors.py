@@ -106,7 +106,7 @@ def test_scan_names_a_file_that_isnt_mcap(tmp_path):
     (tmp_path / "fake.mcap").write_text("junk")
     result = _run("scan", tmp_path / "fake.mcap", "--db", tmp_path / "index.db")
     _assert_one_line_error(
-        result, "Error indexing fake.mcap: it isn't an MCAP file, or it was cut off mid-write")
+        result, "Error indexing fake.mcap: it isn't an MCAP file")
 
 
 def test_scan_folder_with_one_bad_bag(tmp_path, good_bag):
@@ -179,11 +179,11 @@ def test_open_bag_says_permission_denied(tmp_path, good_bag):
 
 def test_open_bag_on_a_file_too_short_to_be_an_mcap(tmp_path):
     # Control: the reader's seek past the start of a short file is an
-    # OSError (EINVAL) too, and keeps the not-an-MCAP wording.
+    # OSError (EINVAL) too, and says the file was cut off.
     short = tmp_path / "short.mcap"
     short.write_bytes(b"\x89MCAP0\r\n")
     line = _assert_one_line_error(_run("info", short), "Can't read")
-    assert "it isn't an MCAP file, or it was cut off mid-write" in line
+    assert "cut off or damaged, or is still being recorded" in line and "mcap recover" in line
 
 
 @pytest.fixture
@@ -356,7 +356,7 @@ def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag,
     result = _run("watch", folder, "--db", db, "--interval", "0")
     assert result.exit_code == 0, result.output
     assert "Indexing existing bag 1 of 1: recording.mcap" in result.stdout
-    assert "cut off mid-write" in result.stdout
+    assert "it was cut off or damaged, or is still being recorded" in result.stdout
     # Checks 1 and 2 saw it change; check 3 saw it settled; check 4 left it be.
     assert result.stdout.count("Bag changed, indexing it again: recording.mcap") == 1
     index = BagIndex(db)
@@ -619,7 +619,7 @@ def test_dataset_export_with_a_bag_that_isnt_mcap(db, good_bag, tmp_path):
     assert _run(*args).exit_code == 0
     result = _run("dataset", "export", "ds1", "1.0", "-o", tmp_path / "out", "--db", db)
     line = _assert_one_line_error(
-        result, f"Export failed: Can't read {junk}: it isn't an MCAP file, or it was cut off")
+        result, f"Export failed: Can't read {junk}: it isn't an MCAP file")
     assert f"resurrector dataset add-version --db {db}" in line
     assert not (tmp_path / "out").exists()
 

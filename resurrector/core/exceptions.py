@@ -658,24 +658,37 @@ class ContractError(ResurrectorError, ValueError):
 
 
 class UnreadableBagError(ResurrectorError, ValueError):
-    """A version's bag that
-    :meth:`~resurrector.core.dataset.DatasetManager.export_version` can't
-    read: not an MCAP file, or cut off mid-write. Raised before any bag is
-    written.
+    """A bag that can't be read: empty, not an MCAP file, cut off mid-write,
+    or without the index every reader needs.
 
     A ``ValueError``: the dashboard's export route answers one with a 400,
     as it does for other problems with the bags' contents.
 
     Attributes:
-        path: The bag's path, as the version stores it.
+        path: The bag's path, as the caller gave it.
         reason: The reader's error (``struct.error`` or ``McapError``).
+        why: What's wrong with the file and what to do, without the path.
     """
 
     def __init__(self, path: str, reason: BaseException):
         self.path = str(path)
         self.reason = reason
-        self.message = (
-            f"Can't read {self.path}: it isn't an MCAP file, or it was cut off "
-            f"mid-write ({str(reason) or type(reason).__name__})"
-        )
+        self.why = _why_unreadable(self.path)
+        self.message = f"Can't read {self.path}: {self.why}"
         super().__init__(self.message)
+
+
+def _why_unreadable(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        head = None
+    if head == b"":
+        return "the file is empty (0 bytes)"
+    if head is not None and head != b"\x89MCAP0\r\n":
+        return "it isn't an MCAP file"
+    return (
+        "it was cut off or damaged, or is still being recorded. The mcap command-line tool "
+        "can usually rebuild one: mcap recover in.mcap -o fixed.mcap"
+    )

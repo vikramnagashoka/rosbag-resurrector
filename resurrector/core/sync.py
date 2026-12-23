@@ -100,7 +100,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
+from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, warn_left_out
 from resurrector.core.exceptions import (
     SyncBoundaryError,
     SyncBufferExceededError,
@@ -307,6 +307,7 @@ def iter_synchronize(
     if not topic_views:
         return iter(())
 
+    warn_left_out(topic_views.values())
     if engine == "auto":
         engine = (
             "streaming"

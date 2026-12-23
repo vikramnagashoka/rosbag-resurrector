@@ -47,11 +47,12 @@ def _open_bag(path: Path):
     from mcap.exceptions import McapError
 
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.exceptions import UnreadableBagError
 
     try:
         bf = BagFrame(path)
         bf.metadata  # reads the MCAP summary, where an unreadable file fails
-    except FileNotFoundError as e:
+    except (FileNotFoundError, UnreadableBagError) as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
     except (NotImplementedError, ValueError) as e:
@@ -79,6 +80,10 @@ def _open_bag(path: Path):
 def _not_mcap_reason(e: BaseException) -> str:
     """Why a bag's bytes didn't parse, for the struct / MCAP errors the
     reader raises on a file that isn't an MCAP or was cut off mid-write."""
+    from resurrector.core.exceptions import UnreadableBagError
+
+    if isinstance(e, UnreadableBagError):
+        return e.why
     return f"it isn't an MCAP file, or it was cut off mid-write ({str(e) or type(e).__name__})"
 
 
@@ -304,6 +309,7 @@ def scan(
 
     from mcap.exceptions import McapError
 
+    from resurrector.core.exceptions import UnreadableBagError
     from resurrector.ingest.scanner import BAG_EXTENSIONS
     from resurrector.ingest.parser import parse_bag
     from resurrector.ingest.frame_index import build_frame_offsets, image_topics
@@ -363,7 +369,7 @@ def scan(
                         )
 
                 progress.advance(task)
-            except (McapError, struct.error) as e:
+            except (McapError, struct.error, UnreadableBagError) as e:
                 failed += 1
                 err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
                                   f"{rich_escape(_not_mcap_reason(e))}[/red]")
@@ -1938,6 +1944,7 @@ def watch(
 
     from mcap.exceptions import McapError
 
+    from resurrector.core.exceptions import UnreadableBagError
     from resurrector.ingest.scanner import scan_path
     from resurrector.ingest.parser import parse_bag
     from resurrector.core.bag_frame import BagFrame
@@ -1968,7 +1975,7 @@ def watch(
             index.update_health_score(bag_id, report.score)
             console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
             console.print(health_badge(report.score))
-        except (McapError, struct.error) as e:
+        except (McapError, struct.error, UnreadableBagError) as e:
             console.print(f"  [red]Error: {rich_escape(_not_mcap_reason(e))}[/red]")
         except Exception as e:
             console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")

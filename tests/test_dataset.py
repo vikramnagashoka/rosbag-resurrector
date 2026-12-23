@@ -479,9 +479,7 @@ class TestUnreadableBag:
             mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
         assert isinstance(exc.value, ValueError)
         assert exc.value.path == str(junk_version)
-        assert str(exc.value).startswith(
-            f"Can't read {junk_version}: it isn't an MCAP file, or it was cut off mid-write ("
-        )
+        assert str(exc.value) == f"Can't read {junk_version}: it isn't an MCAP file"
         # Raised before the healthy bag was written.
         assert not (tmp_dir / "out").exists()
 

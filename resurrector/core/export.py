@@ -1143,6 +1143,9 @@ def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
 def topic_chunks(view, downsample_hz: float | None) -> Iterator:
     """One topic's export rows: ``CHUNK_SIZE`` chunks, each downsampled
     on its own when ``downsample_hz`` is set."""
+    from resurrector.core.bag_frame import warn_left_out
+
+    warn_left_out([view])
     return _transform_chunks(view.iter_chunks(CHUNK_SIZE), downsample_hz)
 
 
