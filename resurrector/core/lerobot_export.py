@@ -261,11 +261,11 @@ def asof_on_grid(
     return pl.concat(parts, how="diagonal_relaxed")
 
 
-def to_rgb(arr: np.ndarray, encoding: str | None, topic: str | None = None) -> np.ndarray:
+def to_rgb(arr: np.ndarray, topic: str | None = None) -> np.ndarray:
     """Normalize a decoded camera frame to HxWx3 uint8 RGB, losslessly.
 
     Gray is replicated to three channels, gray+alpha (a PNG "LA" frame)
-    and RGBA/BGRA drop alpha, BGR is reversed, and 1-bit frames become
+    and RGBA drop alpha, and 1-bit frames become
     0/255. Any other dtype (16-bit, 32-bit, float) or layout raises
     :class:`LeRobotFrameFormatError` naming ``topic``: an 8-bit cast would
     wrap the values and scaling would flatten them (see the class).
@@ -280,12 +280,7 @@ def to_rgb(arr: np.ndarray, encoding: str | None, topic: str | None = None) -> n
         arr = np.stack([arr] * 3, axis=-1)
     elif arr.ndim == 3 and arr.shape[-1] == 4:
         arr = arr[..., :3]
-        if encoding and encoding.startswith("bgra"):
-            arr = arr[..., ::-1]
-    elif arr.ndim == 3 and arr.shape[-1] == 3:
-        if encoding and encoding.startswith("bgr"):
-            arr = arr[..., ::-1]
-    else:
+    elif not (arr.ndim == 3 and arr.shape[-1] == 3):
         raise LeRobotFrameFormatError(topic, arr.dtype, arr.shape)
     return np.ascontiguousarray(arr)
 
@@ -293,36 +288,21 @@ def to_rgb(arr: np.ndarray, encoding: str | None, topic: str | None = None) -> n
 def _decode_frame(view: "TopicView", msg) -> np.ndarray | None:
     from resurrector.ingest.parser import get_compressed_image_array, get_image_array
 
-    if view.message_type == "sensor_msgs/msg/CompressedImage":
-        arr = get_compressed_image_array(msg)
-        return None if arr is None else to_rgb(arr, None, view.name)
-    arr = get_image_array(msg)
-    return None if arr is None else to_rgb(arr, msg.data.get("encoding"), view.name)
+    decode = get_compressed_image_array if view.message_type == "sensor_msgs/msg/CompressedImage" else get_image_array
+    arr = decode(msg)
+    return None if arr is None else to_rgb(arr, view.name)
 
 
 def _frame_encoding(msg) -> str | None:
     return msg.data.get("encoding") or msg.data.get("format")
 
 
-def _unreadable_encoding(view: "TopicView", msg) -> bool:
-    """True if ``msg`` failed to decode because of its encoding (every
-    frame like it will fail), not because the frame itself is damaged."""
-    from resurrector.ingest.parser import RAW_IMAGE_ENCODINGS
-
-    if view.message_type == "sensor_msgs/msg/CompressedImage":
-        return "compresseddepth" in (msg.data.get("format") or "").lower()
-    # No encoding at all means the frame itself didn't parse (cut off
-    # inside its header, or an empty Image): damaged, not unreadable.
-    encoding = msg.data.get("encoding")
-    return bool(encoding) and encoding not in RAW_IMAGE_ENCODINGS
-
-
 def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
     """Yield one RGB frame per grid point (latest frame at or before it).
 
-    A frame in an encoding the export can't read (raw mono16 / 16UC1 /
-    32FC1, compressedDepth) raises ValueError, even after earlier frames
-    decoded: holding the last good frame would fill the rest of the
+    A frame that can't become 8-bit RGB (depth and other 16-bit or float
+    pixels, an encoding nothing reads) raises ValueError, even after earlier
+    frames decoded: holding the last good frame would fill the rest of the
     episode with a stale image. A damaged frame in a readable encoding (cut
     off, or a JPEG that doesn't decode) is replaced by the frame before it,
     and a warning gives how many were.
@@ -339,14 +319,6 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
             frame = _decode_frame(view, pending)
             if frame is not None:
                 current = frame
-            elif _unreadable_encoding(view, pending) and current is not None:
-                raise ValueError(
-                    f"Camera topic {view.name!r} has a frame at "
-                    f"{pending.timestamp_ns} in encoding "
-                    f"{_frame_encoding(pending)!r}, which LeRobot export can't "
-                    f"convert to 8-bit RGB, after frames it could. Leave the "
-                    f"topic out of the export or convert its images first."
-                )
             else:
                 undecoded = pending
                 if current is not None:
@@ -354,8 +326,6 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
                     first_damaged = first_damaged or pending.timestamp_ns
             pending = next(msgs, None)
         if current is None:
-            # The encoding is what a user needs to see: raw 16UC1 / mono16
-            # / rgb16 frames, for one, don't decode at all.
             enc = undecoded and _frame_encoding(undecoded)
             detail = f" (frame encoding {enc!r})" if enc else ""
             raise ValueError(f"No decodable frame on {view.name} at or before {t}{detail}")

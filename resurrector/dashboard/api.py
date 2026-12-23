@@ -29,6 +29,7 @@ from resurrector.core.exceptions import (
     InvalidDatasetVersionError,
     LeRobotFrameShapeError,
     PathNotAllowedError,
+    UnsupportedImageEncodingError,
     UndecodableTopicError,
 )
 from resurrector.core.paths import (
@@ -1452,15 +1453,20 @@ async def get_frame_image(
                 f"(bag has {index.count_frames(bag_id, topic_name)} frames)",
             )
 
-        arr, _ = read_single_frame(bag["path"], topic_name, ts)
+        try:
+            arr, _ = read_single_frame(bag["path"], topic_name, ts)
+        except UnsupportedImageEncodingError as e:
+            raise HTTPException(422, str(e)) from e
         if arr is None:
             raise HTTPException(
-                500, f"Could not decode frame {frame_index} on '{topic_name}'",
+                422, f"Frame {frame_index} on '{topic_name}' is damaged and doesn't decode. The frames next to it may.",
             )
 
         from PIL import Image as PILImage
         import io
-        img = PILImage.fromarray(arr)
+
+        from resurrector.ingest.images import to_display
+        img = PILImage.fromarray(to_display(arr))
         if width:
             ratio = width / img.width
             img = img.resize((width, int(img.height * ratio)))

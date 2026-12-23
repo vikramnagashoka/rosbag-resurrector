@@ -24,6 +24,7 @@ from mcap.reader import make_reader
 from resurrector.core.exceptions import UndecodableTopic
 from resurrector.ingest import custom_decoders, fast_mcap
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
+from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder,
 )
@@ -1046,46 +1047,20 @@ def _parse_laser_scan(buf: bytes) -> dict[str, Any]:
     }
 
 
-# sensor_msgs/Image encodings get_image_array decodes; it returns None for
-# any other (mono16, 16UC1, 32FC1, rgb16, bayer_*, yuv422, ...).
-RAW_IMAGE_ENCODINGS = ("rgb8", "bgr8", "rgba8", "bgra8", "mono8")
-
-
 def get_image_array(msg: Message) -> np.ndarray | None:
-    """Extract image data from a parsed Image message as a numpy array.
+    """The pixels of a parsed ``sensor_msgs/Image``: RGB(A), gray, or depth in its own type.
 
-    None when the encoding isn't one of :data:`RAW_IMAGE_ENCODINGS` or the
-    pixel data is shorter than height x width x channels.
+    None for a damaged frame (cut off, or no header). Raises
+    :class:`~resurrector.core.exceptions.UnsupportedImageEncodingError` for
+    an encoding :mod:`resurrector.ingest.images` doesn't read.
     """
-    if msg.raw_data is None or "height" not in msg.data:
-        return None
     offset = msg.data.get("_pixel_data_offset")
-    if offset is None:
+    if msg.raw_data is None or offset is None or not msg.data["encoding"]:
         return None
-    height = msg.data["height"]
-    width = msg.data["width"]
-    encoding = msg.data["encoding"]
-
-    raw = msg.raw_data[4:]  # Skip CDR header
-    pixel_data = raw[offset:]
-
-    if encoding in ("rgb8", "bgr8"):
-        channels = 3
-    elif encoding in ("rgba8", "bgra8"):
-        channels = 4
-    elif encoding == "mono8":
-        channels = 1
-    else:
-        return None
-
-    expected_size = height * width * channels
-    if len(pixel_data) < expected_size:
-        return None
-
-    arr = np.frombuffer(pixel_data[:expected_size], dtype=np.uint8)
-    if channels == 1:
-        return arr.reshape(height, width)
-    return arr.reshape(height, width, channels)
+    d = msg.data
+    # Not beyond data_length: what follows it isn't pixels.
+    pixels = memoryview(msg.raw_data)[4 + offset:4 + offset + d["data_length"]]
+    return decode_raw(pixels, d["encoding"], d["height"], d["width"], d["step"], d["is_bigendian"], msg.topic)
 
 
 def _parse_compressed_image(buf: bytes) -> dict[str, Any]:
@@ -1108,42 +1083,12 @@ def _parse_compressed_image(buf: bytes) -> dict[str, Any]:
 
 
 def get_compressed_image_array(msg: Message) -> np.ndarray | None:
-    """Decode a CompressedImage message (JPEG/PNG) to a numpy array.
-
-    Uses Pillow, a base dependency.
-    """
-    if msg.raw_data is None or "format" not in msg.data:
-        return None
+    """The pixels of a CompressedImage (JPEG, PNG or compressedDepth); None for a damaged frame."""
     offset = msg.data.get("_compressed_data_offset")
-    if offset is None:
+    if msg.raw_data is None or offset is None:
         return None
-
-    try:
-        from PIL import Image as PILImage
-    except ImportError as e:
-        # Only reachable on a partial install (e.g. pip --no-deps), so
-        # point at the missing package, not an extra.
-        raise ImportError(
-            "CompressedImage decoding requires Pillow, which "
-            "rosbag-resurrector depends on but this environment lacks. "
-            "Install with: pip install Pillow"
-        ) from e
-
-    import io
-
-    data_len = msg.data["data_length"]
-    raw = msg.raw_data[4:]  # Skip CDR encapsulation header
-    compressed_bytes = raw[offset:offset + data_len]
-
-    if not compressed_bytes:
-        return None
-
-    try:
-        img = PILImage.open(io.BytesIO(compressed_bytes))
-        return np.array(img)
-    except Exception:
-        logger.warning("Failed to decode CompressedImage (%s, %d bytes)", msg.data["format"], data_len)
-        return None
+    data = msg.raw_data[4 + offset:4 + offset + msg.data["data_length"]]
+    return decode_compressed(data, msg.data["format"], msg.topic) if data else None
 
 
 def _parse_tf_message(raw_data: bytes) -> dict[str, Any]:

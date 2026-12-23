@@ -153,14 +153,18 @@ def read_nearest_frame(
 ):
     """Read the image nearest to ``timestamp_ns`` within ``±window_ns``.
 
+    Raises :class:`~resurrector.core.exceptions.UnsupportedImageEncodingError`
+    when the frame's encoding can't be read.
+
     Unlike :func:`read_single_frame` (forward-only, used by the dashboard),
     this looks both ways, so a time inside a camera gap still finds the
     frame just before it. Reads the MCAP time range ``[t - w, t + w]`` and
     never touches the index. Memory holds one candidate message at a time.
 
     Returns:
-        ``(array, frame_timestamp_ns)``, or ``(None, None)`` when no image
-        message falls in the window.
+        ``(array, frame_timestamp_ns)``; ``(None, None)`` when no image
+        message falls in the window, ``(None, timestamp)`` when the nearest
+        one is damaged.
     """
     from resurrector.ingest.parser import (
         parse_bag, get_image_array, get_compressed_image_array,

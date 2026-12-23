@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 import numpy as np
 
 from resurrector.core.exceptions import MissingExtraError
+from resurrector.ingest.images import to_display
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import TopicView
@@ -200,7 +201,7 @@ class CLIPEmbedder:
         self._ensure_loaded()
         if self._resolved_backend == "local":
             from PIL import Image as PILImage
-            pil_img = PILImage.fromarray(image)
+            pil_img = PILImage.fromarray(to_display(image))
             emb = self._model.encode(pil_img, convert_to_numpy=True)
             return emb.astype(np.float32).flatten()
         else:
@@ -213,7 +214,7 @@ class CLIPEmbedder:
         self._ensure_loaded()
         if self._resolved_backend == "local":
             from PIL import Image as PILImage
-            pil_images = [PILImage.fromarray(img) for img in images]
+            pil_images = [PILImage.fromarray(to_display(img)) for img in images]
             results = []
             for i in range(0, len(pil_images), batch_size):
                 batch = pil_images[i:i + batch_size]
@@ -240,7 +241,7 @@ class CLIPEmbedder:
         import io
         from PIL import Image as PILImage
 
-        pil_img = PILImage.fromarray(image)
+        pil_img = PILImage.fromarray(to_display(image))
         buf = io.BytesIO()
         pil_img.save(buf, format="JPEG", quality=85)
         b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -531,7 +532,7 @@ def save_search_results(
                 for ts, arr in view.iter_images():
                     if ts >= result.timestamp_ns:
                         img_name = f"{rank:02d}_{bag_name}_{result.timestamp_sec:.1f}s.jpg"
-                        PILImage.fromarray(arr).save(save_dir / img_name, quality=90)
+                        PILImage.fromarray(to_display(arr)).save(save_dir / img_name, quality=90)
                         entry["saved_file"] = img_name
                         break
                 else:

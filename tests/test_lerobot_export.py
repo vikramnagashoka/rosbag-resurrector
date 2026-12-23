@@ -181,32 +181,26 @@ class TestColumnSelection:
 
 class TestToRgb:
     def test_gray_to_three_channels(self):
-        out = to_rgb(np.full((2, 3), 7, np.uint8), "mono8")
+        out = to_rgb(np.full((2, 3), 7, np.uint8))
         assert out.shape == (2, 3, 3) and (out == 7).all()
-
-    def test_bgr_is_reversed(self):
-        px = np.array([[[10, 20, 30]]], np.uint8)
-        assert to_rgb(px, "bgr8")[0, 0].tolist() == [30, 20, 10]
-        assert to_rgb(px, "rgb8")[0, 0].tolist() == [10, 20, 30]
 
     def test_alpha_dropped(self):
         px = np.array([[[10, 20, 30, 255]]], np.uint8)
-        assert to_rgb(px, "bgra8")[0, 0].tolist() == [30, 20, 10]
-        assert to_rgb(px, "rgba8").shape == (1, 1, 3)
+        assert to_rgb(px)[0, 0].tolist() == [10, 20, 30]
 
     def test_gray_alpha_becomes_gray_rgb(self):
         """A PNG "LA" frame decodes to (H, W, 2). Would catch: passing it
         through, which LeRobot 0.6.1 can't write (FileNotFoundError from
         save_episode in both modes)."""
         la = np.stack([_halves(np.uint8, 50, 200), np.full((48, 64), 128, np.uint8)], -1)
-        out = to_rgb(la, None)
+        out = to_rgb(la)
         assert out.shape == (48, 64, 3) and out.dtype == np.uint8
         assert out[0, 0].tolist() == [50, 50, 50] and out[0, -1].tolist() == [200, 200, 200]
-        assert to_rgb(la[..., :1], None).shape == (48, 64, 3)
+        assert to_rgb(la[..., :1]).shape == (48, 64, 3)
 
     def test_one_bit_frame_is_black_and_white(self):
         """PNG mode "1" decodes to bool; a uint8 cast would make white 1/255."""
-        out = to_rgb(np.array([[True, False]]), None)
+        out = to_rgb(np.array([[True, False]]))
         assert out[0].tolist() == [[255, 255, 255], [0, 0, 0]]
 
     @pytest.mark.parametrize("dtype,value", [
@@ -218,17 +212,17 @@ class TestToRgb:
         300 into 44 and 40000 into 64 and exported that without a word."""
         frame = np.full((48, 64), value, dtype)
         with pytest.raises(LeRobotFrameFormatError) as exc:
-            to_rgb(frame, None, "/depth")
+            to_rgb(frame, "/depth")
         msg = str(exc.value)
         assert "'/depth'" in msg and np.dtype(dtype).name in msg and "8-bit" in msg
         assert isinstance(exc.value, ResurrectorError) and isinstance(exc.value, ValueError)
         with pytest.raises(LeRobotFrameFormatError):
-            to_rgb(np.full((48, 64, 3), value, dtype), "rgb16")
+            to_rgb(np.full((48, 64, 3), value, dtype))
 
     @pytest.mark.parametrize("shape", [(4, 4, 5), (2, 4, 4, 3), (8,)])
     def test_unknown_layout_refused(self, shape):
         with pytest.raises(LeRobotFrameFormatError, match="1 to 4 channels"):
-            to_rgb(np.zeros(shape, np.uint8), None, "/cam")
+            to_rgb(np.zeros(shape, np.uint8), "/cam")
 
 
 class TestFrameShapeGuard:
@@ -528,18 +522,32 @@ class TestGuardsRunBeforeLeRobot:
         assert not (tmp_dir / "lr").exists()
 
     @pytest.mark.parametrize("encoding", ["mono16", "16UC1", "rgb16"])
-    def test_undecodable_raw_frames_name_their_encoding(self, tmp_dir, fake_lerobot, encoding):
-        """Raw 16-bit sensor_msgs/Image frames don't decode at all (the
-        image decoder reads 8-bit encodings only). Would catch: the bare
+    def test_raw_16_bit_frames_are_refused(self, tmp_dir, fake_lerobot, encoding):
+        """Would catch: 16-bit depth squeezed into 8-bit video, or the bare
         "No decodable frame on /cam at or before 1700000000000000000"."""
         from resurrector.core.lerobot_export import export_lerobot
 
         ch = 3 if encoding == "rgb16" else 1
         arr = np.full((48, 64, ch), 40000, np.uint16).squeeze()
         bag = _raw_camera_bag(tmp_dir / "raw.mcap", encoding, arr)
-        with pytest.raises(ValueError, match=rf"No decodable frame on /cam .*'{encoding}'"):
+        with pytest.raises(ValueError, match=r"'/cam' has uint16 frames"):
             export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
         assert fake_lerobot.create == []
+        assert not (tmp_dir / "lr").exists()
+
+    @pytest.mark.parametrize("good_first", [0, 5])
+    def test_unknown_encoding_is_named(self, tmp_dir, fake_lerobot, good_first):
+        """Would catch: frames nothing here can read turning into copies of
+        the last good one, or into "no decodable frame"."""
+        from resurrector.core.exceptions import UnsupportedImageEncodingError
+        from resurrector.core.lerobot_export import export_lerobot
+
+        rgb = np.dstack([_halves(np.uint8, 10, 200)] * 3)
+        bag = _raw_frames_bag(tmp_dir / "nv21.mcap",
+                              [("rgb8", rgb, 0)] * good_first + [("nv21", rgb, 0)] * 5)
+        with pytest.raises(UnsupportedImageEncodingError, match="'nv21'"):
+            export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
+        assert not (tmp_dir / "lr").exists()
 
     def test_unreadable_encoding_after_good_frames_is_refused(self, tmp_dir, fake_lerobot):
         """Would catch: rgb8 frames then mono16 ones exporting without a
@@ -550,7 +558,7 @@ class TestGuardsRunBeforeLeRobot:
         depth = np.full((48, 64), 40000, np.uint16)
         bag = _raw_frames_bag(tmp_dir / "mixed.mcap",
                               [("rgb8", rgb, 0)] * 5 + [("mono16", depth, 0)] * 5)
-        with pytest.raises(ValueError, match=r"/cam' has a frame at 1700000000500000000 in encoding 'mono16'"):
+        with pytest.raises(ValueError, match=r"'/cam' has uint16 frames"):
             export_lerobot([BagFrame(bag)], ["/cam"], tmp_dir / "lr")
         assert not (tmp_dir / "lr").exists()
 

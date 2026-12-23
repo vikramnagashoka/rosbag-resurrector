@@ -43,7 +43,9 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import logging
+import os
 import platform
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +55,8 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.ingest.images import to_display, to_png, value_range
+from resurrector.ingest.parser import parse_bag
 from resurrector.core.exceptions import (
     EmptyExportError,
     LargeTopicError,
@@ -890,6 +894,12 @@ class Exporter:
     ) -> Path:
         """Write every frame of an image topic as a numbered image file.
 
+        ``timestamps.csv`` beside them pairs each file with its
+        ``timestamp_ns``. PNG keeps 16-bit gray and depth as recorded, and
+        saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
+        holds 8 bits, so depth is scaled per frame for viewing. Frames an
+        earlier export left in the folder are removed first.
+
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
                 for an image topic.
@@ -906,6 +916,9 @@ class Exporter:
         Raises:
             ImportError: If Pillow, a base dependency, is missing (a
                 partial install).
+            ValueError: An unknown ``format``, ``every_n`` or
+                ``max_frames`` below 1, or a topic with no frame that
+                decodes.
 
         Example::
 
@@ -919,21 +932,29 @@ class Exporter:
                 "missing. Install with: pip install Pillow"
             )
 
-        output_path = Path(output_dir)
-        safe_name = topic_view.name.lstrip("/").replace("/", "_")
-        frames_dir = output_path / safe_name
-        frames_dir.mkdir(parents=True, exist_ok=True)
+        ext = {"png": "png", "jpeg": "jpg", "jpg": "jpg"}.get(format)
+        if ext is None:
+            raise ValueError(f"Unknown image format {format!r}. Use 'png' or 'jpeg'.")
+        frames = _pick_frames(topic_view, every_n, max_frames)
+        first = next(frames, None)
+        if first is None:
+            raise ValueError(_no_frames(topic_view))
 
+        safe_name = topic_view.name.lstrip("/").replace("/", "_")
+        frames_dir = Path(output_dir) / safe_name
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        listing = frames_dir / "timestamps.csv"
+        _remove_listed_frames(listing)
         count = 0
-        for i, (ts, arr) in enumerate(topic_view.iter_images()):
-            if i % every_n != 0:
-                continue
-            img = PILImage.fromarray(arr)
-            ext = "jpg" if format == "jpeg" else format
-            img.save(frames_dir / f"frame_{count:06d}.{ext}")
-            count += 1
-            if max_frames and count >= max_frames:
-                break
+        with open(listing, "w", newline="", encoding="utf-8") as f:
+            f.write("file,timestamp_ns\n")
+            for ts, arr in itertools.chain([first], frames):
+                name = f"frame_{count:06d}.{ext}"
+                # Listed first: a run stopped here still knows which files are its own.
+                f.write(f"{name},{ts}\n")
+                f.flush()
+                PILImage.fromarray(to_png(arr) if ext == "png" else to_display(arr)).save(frames_dir / name)
+                count += 1
 
         logger.info("Exported %d frames to %s", count, frames_dir)
         return frames_dir
@@ -944,6 +965,8 @@ class Exporter:
         output_path: str | Path,
         fps: float | None = None,
         codec: str = "mp4v",
+        max_frames: int | None = None,
+        every_n: int = 1,
     ) -> Path:
         """Encode an image topic as a single MP4 video file (via OpenCV).
 
@@ -953,16 +976,24 @@ class Exporter:
         Args:
             topic_view: A :class:`TopicView` for an image topic.
             output_path: MP4 file to write. Parent directory is created.
-            fps: Output frame rate. Defaults to ``topic_view.frequency_hz``
-                (the recorded rate) if available, else 30.0.
+            fps: Output frame rate. Default: the rate the frames were
+                recorded at (divided by ``every_n``), so the video plays
+                in real time.
             codec: FourCC string for the encoder. Default ``"mp4v"``;
                 use ``"avc1"`` for broader compatibility on some players.
+            max_frames: Stop after this many frames. ``None`` for no limit.
+            every_n: Use every Nth frame.
+
+        Depth and 16-bit frames are scaled to 8 bits over the range of the
+        whole topic, which reads it twice.
 
         Returns:
             ``Path`` to the written MP4.
 
         Raises:
             ImportError: If OpenCV isn't installed (in ``[vision-lite]``).
+            ValueError: ``fps`` isn't positive, OpenCV can't write this
+                file type or codec, or the topic has no frame that decodes.
 
         Example::
 
@@ -973,30 +1004,96 @@ class Exporter:
         except ImportError:
             raise MissingExtraError("vision-lite", "Video export", "OpenCV")
 
+        if fps is not None and not fps > 0:
+            raise ValueError(f"fps must be more than 0, not {fps}")
+        frames = _pick_frames(topic_view, every_n, max_frames)
+        first = next(frames, None)
+        if first is None:
+            raise ValueError(_no_frames(topic_view))
         output_file = Path(output_path)
+        refuse_to_overwrite_source(output_file, topic_view._bag_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
-
         if fps is None:
-            fps = topic_view.frequency_hz or 30.0
+            fps = (_recorded_rate(topic_view) or 30.0) / every_n
+        limits = None
+        if first[1].dtype not in (np.uint8, np.bool_):
+            ranges = [r for _, a in _pick_frames(topic_view, every_n, max_frames) if (r := value_range(a))]
+            limits = (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else None
 
-        writer = None
+        # A stopped or failed export must not leave a file that looks finished.
+        partial = output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
+        h, w = first[1].shape[:2]
+        writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
         count = 0
         try:
-            for ts, arr in topic_view.iter_images():
-                if writer is None:
-                    h, w = arr.shape[:2]
-                    fourcc = cv2.VideoWriter_fourcc(*codec)
-                    writer = cv2.VideoWriter(str(output_file), fourcc, fps, (w, h))
-                if len(arr.shape) == 3 and arr.shape[2] == 3:
-                    arr = arr[:, :, ::-1]
-                writer.write(arr)
+            if not writer.isOpened():
+                raise ValueError(
+                    f"OpenCV can't write {output_file.name!r} with codec {codec!r}. Give the file an .mp4 name."
+                )
+            for ts, arr in itertools.chain([first], frames):
+                arr = to_display(arr, limits)
+                bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
+                if bgr.shape[:2] != (h, w):
+                    bgr = cv2.resize(bgr, (w, h))  # the camera's resolution changed; a video has one size
+                writer.write(bgr)
                 count += 1
+            writer.release()
+            os.replace(partial, output_file)
         finally:
-            if writer is not None:
-                writer.release()
+            writer.release()
+            partial.unlink(missing_ok=True)
 
         logger.info("Exported %d frames as video to %s", count, output_file)
         return output_file
+
+
+def _pick_frames(view, every_n: int, max_frames: int | None):
+    if every_n < 1:
+        raise ValueError(f"every_n must be 1 or more, not {every_n}")
+    if max_frames is not None and max_frames < 1:
+        raise ValueError(f"max_frames must be 1 or more, not {max_frames}")
+    return itertools.islice(view.iter_images(), 0, None if max_frames is None else max_frames * every_n, every_n)
+
+
+def _no_frames(view) -> str:
+    where = "in this time range" if view._start_time_ns is not None else "in the bag"
+    return f"{view.name} has no frame that decodes {where}, so nothing was written."
+
+
+def _recorded_rate(view) -> float | None:
+    """Frames per second between the first and last frame of the view."""
+    n, first, last = 0, None, None
+    for _, ts, _ in parse_bag(view._bag_path).iter_sizes([view.name], view._start_time_ns, view._end_time_ns):
+        n, first, last = n + 1, ts if first is None else first, ts
+    return (n - 1) / ((last - first) / 1e9) if n > 1 and last > first else None
+
+
+def _remove_listed_frames(listing: Path) -> None:
+    """Delete the frames an earlier export listed, so a shorter rerun doesn't leave a mix of both."""
+    try:
+        names = [line.split(",")[0] for line in listing.read_text(encoding="utf-8").splitlines()[1:]]
+    except (OSError, UnicodeDecodeError):
+        return
+    for name in names:
+        if re.fullmatch(r"frame_\d+\.(png|jpg)", name):
+            (listing.parent / name).unlink(missing_ok=True)
+
+
+def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None:
+    """Raise ValueError if ``output`` is one of the bags being read.
+
+    Opening it for writing would empty the recording before it was read.
+    """
+    out = Path(output)
+    for source in sources:
+        try:
+            same = out.exists() and os.path.samefile(out, source)
+        except OSError:
+            same = False
+        if same:
+            raise ValueError(
+                f"{out} is the recording being read, and writing there would destroy it. Choose another file name."
+            )
 
 
 EXPORT_FORMATS = ("parquet", "hdf5", "csv", "numpy", "zarr", "lerobot", "rlds")

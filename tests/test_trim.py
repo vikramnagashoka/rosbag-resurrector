@@ -110,3 +110,34 @@ class TestTrimToFormat:
                 sample_bag, tmp_dir / "out.mcap", 2.0, 1.0,
                 ["/imu/data"], format="mcap",
             )
+
+
+class TestSourceIsNeverTouched:
+    """Trimming a recording onto itself used to leave a 0-byte file."""
+
+    @pytest.mark.parametrize("how", ["same", "relative", "symlink"])
+    def test_refuses_to_write_onto_the_source(self, sample_bag, tmp_dir, monkeypatch, how):
+        before = sample_bag.read_bytes()
+        out = sample_bag
+        if how == "relative":
+            monkeypatch.chdir(tmp_dir)
+            out = Path("sample.mcap")
+        elif how == "symlink":
+            out = tmp_dir / "link.mcap"
+            out.symlink_to(sample_bag)
+        with pytest.raises(ValueError, match="recording being read"):
+            trim_to_mcap(sample_bag, out, start_sec=1.0, end_sec=2.0)
+        assert sample_bag.read_bytes() == before
+
+    def test_a_failed_trim_leaves_the_old_output_and_no_partial(self, sample_bag, tmp_dir, monkeypatch):
+        import mcap.writer
+        out = tmp_dir / "out" / "t.mcap"
+        trim_to_mcap(sample_bag, out, start_sec=1.0, end_sec=2.0)
+        before = out.read_bytes()
+
+        def full(self, *a, **k):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(mcap.writer.Writer, "add_message", full)
+        with pytest.raises(OSError, match="No space left"):
+            trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=3.0)
+        assert out.read_bytes() == before and [p.name for p in out.parent.iterdir()] == ["t.mcap"]

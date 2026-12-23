@@ -1705,10 +1705,10 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     time. Open the returned file to look at the image. Writes under the
     output folder.
     """
-    import numpy as np
     from PIL import Image
 
     from resurrector.ingest.frame_index import read_nearest_frame
+    from resurrector.ingest.images import to_display
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -1719,20 +1719,15 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     s, _, t_ns, _ = _window(bf, time_sec, time_sec)
     w_ns = int(max(0.0, float(window_sec)) * 1e9)
     arr, frame_ns = read_nearest_frame(bf.path, topic, t_ns, w_ns)
+    if arr is None and frame_ns is not None:
+        raise ToolError("tool_failed", f"The frame on {topic} nearest {time_sec} s is damaged and doesn't decode.",
+                        hint="Ask for a slightly different time_sec to get the frame next to it.",
+                        frame_time_sec=_rel(frame_ns / 1e9, bf.metadata.start_time_ns))
     if arr is None:
         raise ToolError("not_found", f"No frame on {topic} within {window_sec} s of {time_sec} s.",
                         hint="Pass a larger window_sec, or check the topic's gaps with topic_stats.",
                         searched={"start_sec": round(s - window_sec, 3), "end_sec": round(s + window_sec, 3)})
-    a = np.asarray(arr)
-    if a.dtype != np.uint8:
-        a = a.astype(np.float64)
-        lo, hi = float(np.nanmin(a)), float(np.nanmax(a))
-        a = ((a - lo) / (hi - lo) * 255.0 if hi > lo else np.zeros_like(a)).astype(np.uint8)
-    if a.ndim == 3 and a.shape[2] == 1:
-        a = a[:, :, 0]
-    img = Image.fromarray(a)
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")
+    img = Image.fromarray(to_display(arr))
     mw = max(16, min(int(max_width), 4096))
     if img.width > mw:
         img = img.resize((mw, max(1, round(img.height * mw / img.width))))

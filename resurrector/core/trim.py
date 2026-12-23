@@ -16,8 +16,10 @@ For other formats (Parquet, CSV, MP4) we delegate to the existing
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
+from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.ingest.parser import parse_bag
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -48,6 +50,9 @@ def trim_to_mcap(
         end_sec: Exclusive end, same reference.
         topics: Optional allowlist. If None, every topic is preserved.
 
+    The output appears only once it is complete. Raises ValueError when it
+    is the source bag itself.
+
     Returns:
         The output path.
     """
@@ -61,10 +66,12 @@ def trim_to_mcap(
 
     source = Path(source_path)
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
 
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
+    refuse_to_overwrite_source(output, source, parser.path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(f".{output.name}.partial")
     metadata = parser.get_metadata()
     bag_start_ns = metadata.start_time_ns
     target_start_ns = bag_start_ns + int(start_sec * 1e9)
@@ -77,60 +84,64 @@ def trim_to_mcap(
     # path attribute so we read from the converted file.
     mcap_path = parser.path
 
-    with open(mcap_path, "rb") as src_f, open(output, "wb") as dst_f:
-        reader = make_reader(src_f)
-        writer = Writer(dst_f)
-        writer.start()
+    try:
+        with open(mcap_path, "rb") as src_f, open(partial, "wb") as dst_f:
+            reader = make_reader(src_f)
+            writer = Writer(dst_f)
+            writer.start()
 
-        # Copy schemas first; we register a schema in the destination
-        # for every distinct (encoding, name) pair we encounter, mapping
-        # source schema_id -> dest schema_id.
-        summary = reader.get_summary()
-        if summary is None:
-            raise RuntimeError(f"Cannot read summary from {mcap_path}")
+            # Copy schemas first; we register a schema in the destination
+            # for every distinct (encoding, name) pair we encounter, mapping
+            # source schema_id -> dest schema_id.
+            summary = reader.get_summary()
+            if summary is None:
+                raise RuntimeError(f"Cannot read summary from {mcap_path}")
 
-        src_schema_to_dst: dict[int, int] = {}
-        for sch in summary.schemas.values():
-            dst_id = writer.register_schema(
-                name=sch.name,
-                encoding=sch.encoding,
-                data=sch.data,
-            )
-            src_schema_to_dst[sch.id] = dst_id
+            src_schema_to_dst: dict[int, int] = {}
+            for sch in summary.schemas.values():
+                dst_id = writer.register_schema(
+                    name=sch.name,
+                    encoding=sch.encoding,
+                    data=sch.data,
+                )
+                src_schema_to_dst[sch.id] = dst_id
 
-        src_channel_to_dst: dict[int, int] = {}
-        for ch in summary.channels.values():
-            if topic_filter is not None and ch.topic not in topic_filter:
-                continue
-            dst_id = writer.register_channel(
-                topic=ch.topic,
-                message_encoding=ch.message_encoding,
-                schema_id=src_schema_to_dst.get(ch.schema_id, 0),
-                metadata=dict(ch.metadata),
-            )
-            src_channel_to_dst[ch.id] = dst_id
+            src_channel_to_dst: dict[int, int] = {}
+            for ch in summary.channels.values():
+                if topic_filter is not None and ch.topic not in topic_filter:
+                    continue
+                dst_id = writer.register_channel(
+                    topic=ch.topic,
+                    message_encoding=ch.message_encoding,
+                    schema_id=src_schema_to_dst.get(ch.schema_id, 0),
+                    metadata=dict(ch.metadata),
+                )
+                src_channel_to_dst[ch.id] = dst_id
 
-        # Iterate messages in the time window. The MCAP reader supports
-        # native start_time/end_time filtering so this is much faster
-        # than streaming everything and discarding.
-        for sch, ch, msg in reader.iter_messages(
-            topics=list(topic_filter) if topic_filter else None,
-            start_time=target_start_ns,
-            end_time=target_end_ns,
-        ):
-            dst_channel_id = src_channel_to_dst.get(ch.id)
-            if dst_channel_id is None:
-                continue
-            writer.add_message(
-                channel_id=dst_channel_id,
-                log_time=msg.log_time,
-                publish_time=msg.publish_time,
-                data=msg.data,
-                sequence=msg.sequence,
-            )
-            written += 1
+            # Iterate messages in the time window. The MCAP reader supports
+            # native start_time/end_time filtering so this is much faster
+            # than streaming everything and discarding.
+            for sch, ch, msg in reader.iter_messages(
+                topics=list(topic_filter) if topic_filter else None,
+                start_time=target_start_ns,
+                end_time=target_end_ns,
+            ):
+                dst_channel_id = src_channel_to_dst.get(ch.id)
+                if dst_channel_id is None:
+                    continue
+                writer.add_message(
+                    channel_id=dst_channel_id,
+                    log_time=msg.log_time,
+                    publish_time=msg.publish_time,
+                    data=msg.data,
+                    sequence=msg.sequence,
+                )
+                written += 1
 
-        writer.finish()
+            writer.finish()
+        os.replace(partial, output)
+    finally:
+        partial.unlink(missing_ok=True)
 
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",

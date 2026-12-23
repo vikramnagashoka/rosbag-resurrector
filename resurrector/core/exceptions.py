@@ -464,6 +464,22 @@ class LeRobotFrameFormatError(ResurrectorError, ValueError):
         )
 
 
+class UnsupportedImageEncodingError(ResurrectorError, ValueError):
+    """An image topic's frames are in an encoding Resurrector can't turn into pixels.
+
+    Raised on the first such frame, so a camera that can't be read never
+    looks like one that recorded nothing.
+    """
+
+    def __init__(self, topic: str | None, encoding: str, readable: str):
+        self.topic = topic
+        self.encoding = encoding
+        super().__init__(
+            f"{f'Frames on {topic}' if topic else 'These frames'} are encoded {encoding!r}, which Resurrector "
+            f"can't turn into pixels. It reads {readable}. iter_messages() still gives the raw bytes."
+        )
+
+
 class SyncBoundaryError(ResurrectorError):
     """Raised when interpolation can't bracket an anchor timestamp.
 

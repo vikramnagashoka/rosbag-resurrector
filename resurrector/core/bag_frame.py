@@ -21,6 +21,8 @@ from resurrector.ingest.parser import (
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
 
+logger = logging.getLogger("resurrector.core.bag_frame")
+
 _log = logging.getLogger("resurrector.core.bag_frame")
 
 _IMAGE_TYPES = {
@@ -209,18 +211,24 @@ class TopicView:
     def iter_images(self) -> Iterator[tuple[int, np.ndarray]]:
         """Yield ``(timestamp_ns, image_array)`` pairs for an image topic.
 
-        Decodes each frame to an HxWxC NumPy array (uint8). Handles both
-        ``sensor_msgs/msg/Image`` (raw, encoding-aware) and
-        ``sensor_msgs/msg/CompressedImage`` (JPEG/PNG via Pillow).
+        Colour frames are HxWx3 RGB or HxWx4 RGBA uint8, whatever order the
+        camera recorded (OpenCV wants BGR: ``frame[..., ::-1]``). Gray
+        frames are HxW. Depth keeps its type and unit: ``16UC1`` is uint16
+        millimetres, ``32FC1`` float32 metres;
+        :func:`resurrector.ingest.images.to_display` makes an 8-bit picture
+        of one. A damaged frame is skipped, and a warning at the end says
+        how many were.
 
         Raises:
             TypeError: If this topic is not an image type — see
                 :attr:`is_image_topic`.
+            UnsupportedImageEncodingError: The frames are in an encoding
+                that can't be read.
 
         Example::
 
             for ts, frame in bf["/camera/rgb"].iter_images():
-                cv2.imwrite(f"frame_{ts}.png", frame)
+                PIL.Image.fromarray(frame).save(f"frame_{ts}.png")
         """
         if not self.is_image_topic:
             raise TypeError(
@@ -229,13 +237,16 @@ class TopicView:
             )
 
         is_compressed = self._topic_info.message_type == "sensor_msgs/msg/CompressedImage"
+        damaged, first = 0, None
         for msg in self.iter_messages():
-            if is_compressed:
-                arr = get_compressed_image_array(msg)
-            else:
-                arr = get_image_array(msg)
+            arr = get_compressed_image_array(msg) if is_compressed else get_image_array(msg)
             if arr is not None:
                 yield msg.timestamp_ns, arr
+            else:
+                damaged, first = damaged + 1, first or msg.timestamp_ns
+        if damaged:
+            logger.warning("%d frame(s) on %s couldn't be decoded and were skipped (first at %d).",
+                           damaged, self._topic_name, first)
 
     def iter_chunks(self, chunk_size: int = 50_000) -> Iterator[pl.DataFrame]:
         """Yield the topic as Polars DataFrames in fixed-size chunks. Bounded memory.

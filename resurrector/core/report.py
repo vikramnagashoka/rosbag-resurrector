@@ -93,7 +93,8 @@ def _camera_thumbnail(bag_path: str | Path, mid_sec: float) -> str | None:
         if best is None:
             return None
         from PIL import Image
-        im = Image.fromarray(best)
+        from resurrector.ingest.images import to_display
+        im = Image.fromarray(to_display(best))
         im.thumbnail((320, 240))
         buf = io.BytesIO()
         im.save(buf, format="PNG")

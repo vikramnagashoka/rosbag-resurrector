@@ -2344,9 +2344,9 @@ def export_frames_cmd(
              "e.g. -t /camera/rgb/image_raw",
     )],
     output: Annotated[Path, typer.Option("--output", "-o",
-        help="Where to write. With default behavior, treated as a directory "
-             "(created if missing) with one image file per frame. With "
-             "--video, treated as the path to an MP4 file. "
+        help="Where to write. By default a directory (created if missing), "
+             "which gets one folder of images per topic. With --video, the "
+             "MP4 file; a directory gets <topic>.mp4 inside it. "
              "e.g. -o ./frames  or  -o preview.mp4",
     )] = Path("./frames"),
     format: Annotated[str, typer.Option("--format", "-f",
@@ -2360,17 +2360,17 @@ def export_frames_cmd(
              "extra). e.g. --video -o preview.mp4",
     )] = False,
     fps: Annotated[Optional[float], typer.Option("--fps",
-        help="Frames per second for the output video. When omitted, uses "
-             "the topic's recorded frequency from the bag metadata. Only "
-             "meaningful with --video. e.g. --fps 30",
+        help="Frames per second for the output video. When omitted, the "
+             "rate the frames were recorded at, so it plays in real time. "
+             "Only with --video. e.g. --fps 30",
     )] = None,
     max_frames: Annotated[Optional[int], typer.Option("--max-frames",
-        help="Stop after this many frames. Useful for spot-checking a long "
+        min=1, help="Stop after this many frames. Useful for spot-checking a long "
              "bag without writing every frame. Default: no limit. "
              "e.g. --max-frames 1000",
     )] = None,
     every_n: Annotated[int, typer.Option("--every-n",
-        help="Sample every Nth frame. Default 1 (every frame). Set to 5 to "
+        min=1, help="Sample every Nth frame. Default 1 (every frame). Set to 5 to "
              "thin a 30 Hz camera to 6 Hz output. Combine with --max-frames "
              "to bound both the rate and the count. e.g. --every-n 5",
     )] = 1,
@@ -2384,7 +2384,9 @@ def export_frames_cmd(
 
     Modes:
       - Default: writes individual PNG/JPEG files into --output directory.
-        Filenames include the frame index and timestamp for stable ordering.
+        Files are numbered (frame_000000.png); timestamps.csv beside them
+        gives each one's timestamp. PNG keeps 16-bit gray and depth as
+        recorded (float depth in metres becomes 16-bit millimetres).
       - --video: encodes the same frame stream as a single MP4 at --output.
         Useful for quick visual review of a long camera recording.
 
@@ -2403,24 +2405,35 @@ def export_frames_cmd(
     from resurrector.core.export import Exporter
 
     bf = _open_bag(path)
-    view = bf[topic]
-    if not view.is_image_topic:
-        console.print(f"[red]Topic '{topic}' is not an image topic.[/red]")
+    images = [t.name for t in bf.metadata.topics if bf[t.name].is_image_topic]
+    if topic not in images:
+        why = "is not an image topic" if topic in bf.topic_names else f"is not in {path.name}"
+        have = f"Image topics in it: {', '.join(images)}." if images else "It has no image topics."
+        err_console.print(f"[red]Topic '{rich_escape(topic)}' {why}. {rich_escape(have)}[/red]")
+        raise typer.Exit(1)
+    if fps is not None and not video:
+        err_console.print("[red]--fps sets a video's speed; add --video, or use --every-n to thin the frames.[/red]")
         raise typer.Exit(1)
 
     exporter = Exporter()
-    if video:
-        try:
-            result = exporter.export_video(view, output, fps=fps)
-        except ImportError as e:  # no OpenCV: the message ends with the command that adds it
-            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
-            raise typer.Exit(1)
-        console.print(f"[green]Video exported to {result}[/green]")
-    else:
-        result = exporter.export_frames(
-            view, output, format=format, max_frames=max_frames, every_n=every_n,
-        )
-        console.print(f"[green]Frames exported to {result}[/green]")
+    try:
+        if video:
+            target = output if output.suffix else output / f"{topic.lstrip('/').replace('/', '_')}.mp4"
+            result = exporter.export_video(
+                bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
+            console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
+        else:
+            result = exporter.export_frames(
+                bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
+            with open(result / "timestamps.csv", encoding="utf-8") as f:
+                n = sum(1 for _ in f) - 1
+            console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to {rich_escape(str(result))}[/green]")
+    except ImportError as e:  # no OpenCV: the message ends with the command that adds it
+        err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+        raise typer.Exit(1)
+    except (ValueError, OSError) as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
 
 
 @app.command(name="index-frames")
