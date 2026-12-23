@@ -653,21 +653,29 @@ class TestLibraryMessages:
     ])
     def test_mcap_cli_command_is_one_line_without_comments(self, monkeypatch, system, brew, command):
         """The dashboard pastes install_command into a copy block; interactive zsh passes a
-        `# macOS` comment to brew as formula names."""
-        from resurrector.core import capabilities
+        `# macOS` comment to brew as formula names. The desktop app gets this command: it
+        can't load the [ros1] extra."""
+        from resurrector.core import capabilities, invocation
+        monkeypatch.setattr(invocation, "install_kind", lambda: "frozen")
         monkeypatch.setattr(capabilities.platform, "system", lambda: system)
         monkeypatch.setattr(capabilities.shutil, "which", lambda name: "/x/brew" if brew and name == "brew" else None)
         cap = capabilities.get_capabilities()["ros1_convert"]
         assert cap.install_command == command
         assert ("releases" in cap.install_note) is (command == "brew install mcap")
 
-    def test_ros1_bag_hint_names_the_converter_not_an_extra(self, tmp_path):
-        """The [ros1] extra installs rosbags, which Resurrector never imports."""
+    def test_ros1_bag_hint_adds_the_extra_to_this_install(self, tmp_path, monkeypatch):
+        """Would have caught: the [ros1] extra changing nothing for a .bag, and no hint naming it."""
+        import sys
+
+        from resurrector.ingest import convert
         from resurrector.ingest.parser import parse_bag
         bag = tmp_path / "run 1.bag"
         bag.write_bytes(b"")
+        monkeypatch.setattr(convert.shutil, "which", lambda name: None)
+        monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # not importable
         with pytest.raises(NotImplementedError) as ei:
-            parse_bag(bag, auto_convert=False)
+            parse_bag(bag)
         msg = str(ei.value)
-        assert "[ros1]" not in msg and "pip install" not in msg
-        assert "`mcap convert 'run 1.bag' 'run 1.mcap'`" in msg
+        assert "rosbag-resurrector[ros1]" in msg and "https://mcap.dev/guides/cli" in msg
+        with pytest.raises(NotImplementedError, match="auto_convert=True"):
+            parse_bag(bag, auto_convert=False)
