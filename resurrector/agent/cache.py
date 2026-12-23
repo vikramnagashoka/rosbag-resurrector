@@ -7,7 +7,8 @@ pass again. The cache lives on disk under ``$RESURRECTOR_HOME/cache/agent``
 (not in the DuckDB index, which another process may hold read-write), so
 ``resurrector tool`` processes and the MCP server share it.
 
-Key fields: resolved bag path, size, mtime, Resurrector version, and the
+Key fields: resolved bag path, size, mtime (of a rosbag2 folder's recording
+files, for a folder), Resurrector version, and the
 fingerprint of the decoder definitions loaded in this process. Loading a
 ``.msg`` folder or editing a loaded ``.msg`` file changes the key, so a
 cached "undecodable" summary is never served after the fix.
@@ -49,11 +50,11 @@ class AgentCache:
     def key(self, kind: str, bag_path: Path, extra: str = "") -> str:
         """Cache key for ``kind`` (e.g. ``"health"``) of the bag at ``bag_path``."""
         from resurrector.ingest.custom_decoders import definitions_fingerprint
+        from resurrector.ingest.scanner import recording_mtime_ns, recording_size
 
         p = Path(bag_path).resolve()
-        st = p.stat()
         raw = "\0".join([
-            kind, str(p), str(st.st_size), str(st.st_mtime_ns),
+            kind, str(p), str(recording_size(p)), str(recording_mtime_ns(p)),
             _version(), definitions_fingerprint(), extra,
         ])
         return hashlib.sha256(raw.encode()).hexdigest()[:32]

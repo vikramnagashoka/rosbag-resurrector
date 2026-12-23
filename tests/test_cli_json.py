@@ -233,9 +233,10 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     counted one interval too many (21.1 Hz for 20.9), and health measured
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
-    drop too) and said nothing of a topic without messages. After such a
-    fix, run with RR_UPDATE_GOLDEN=1: it saves the new values, and fails if
-    a key, the order of keys or a type changed."""
+    drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
+    said nothing of a topic without messages. After such a fix, run with
+    RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
+    order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
     want = (GOLDEN / f"{name}.json").read_text()
     if got == want:
@@ -583,6 +584,27 @@ def test_small_budget_holds_and_keeps_the_real_totals(name, many, monkeypatch):
     assert trimmed["topics"]["kept"] == len(payload["topics"])
     if name == "quicklook":
         assert trimmed["issues"] == {"total": payload["issues_total"], "kept": len(payload["issues"])}
+
+
+@pytest.mark.parametrize("name", ["info", "quicklook"])
+@pytest.mark.parametrize("length", [170, 230, 260, 290])
+def test_small_budget_holds_whatever_the_path_is_called(name, length, tmp_path_factory, monkeypatch):
+    # Would catch: a result that can't be cut further printed with indent 2
+    # past its budget (3,004 B of 3,000), which came and went with the length
+    # of the bag's path. (Past 300 characters, the path in the four commands
+    # the result names is most of an eighth of the default budget.)
+    base = tmp_path_factory.mktemp("d")
+    bag = base / ("p" * (length - len(str(base / "x" / "many.mcap")) + 1)) / "many.mcap"
+    assert len(str(bag)) == length
+    bag.parent.mkdir()
+    _many_topic_bag(bag)
+    # The commands in the hints: the same length on every machine.
+    monkeypatch.setattr("resurrector.core.invocation.self_command", lambda: ["/home/me/.venv/bin/resurrector"])
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "3000")
+    r = run(name, bag, "--json", "-")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["topics_total"] == 240
+    assert len(r.stdout.encode()) <= 3000
 
 
 def test_quicklook_issues_hint_names_bounded_follow_ups(many):

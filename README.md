@@ -40,7 +40,7 @@ This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automa
 pip install mcap mcap-ros2-support
 ```
 
-> **Note on legacy ROS 1 `.bag` files:** converting `.bag` → `.mcap` requires the separate **`mcap` Go CLI** (`brew install mcap`, `apt install mcap-cli`, or download from [mcap.dev/guides/cli](https://mcap.dev/guides/cli)). It's not bundled because pip can't ship a Go binary. `resurrector doctor` warns if it's missing — and you only need it if you actually have `.bag` files. ROS 2 `.mcap` files work out of the box with no external CLI.
+> **ROS 1 `.bag` files** are converted to MCAP the first time you open one. That takes the `[ros1]` extra (`pip install 'rosbag-resurrector[ros1]'`) or the [`mcap` command-line tool](https://mcap.dev/guides/cli), a separate program (`brew install mcap`). ROS 2 `.mcap` files need neither. See [Supported Formats](#supported-formats).
 
 The venv step matters on macOS (Sonoma+) and recent Ubuntu/Debian, where a bare `pip install` outside a virtualenv fails with `error: externally-managed-environment` (PEP 668). If you already manage Python environments with `uv`, `pipx`, `poetry`, or conda, install with whatever you normally use — `pipx install rosbag-resurrector` is a good one-liner if you only need the CLI.
 
@@ -299,7 +299,8 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
 - **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
 - **Semantic search returns nothing** — `resurrector scan` alone doesn't make frames searchable. Run `resurrector index-frames <bag-or-folder>` after it, once per bag
-- **`.bag` or `.db3` raises NotImplementedError** — make sure `mcap` (for ROS 1) or `ros2` (for ROS 2 SQLite) is on your PATH; we shell out to them for auto-conversion
+- **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3`. `resurrector doctor` prints the command for your machine
+- **"its data from 2.640 s to 5.301 s is damaged"** — see [Damaged bags](#damaged-bags)
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)
 
 ### Optional Extras
@@ -314,7 +315,7 @@ pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensor
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
 pip install 'rosbag-resurrector[publish]'       # publish a dataset to the Hugging Face Hub
-pip install 'rosbag-resurrector[ros1]'          # ROS 1 .bag support via rosbags
+pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool
 ```
 
 Live ROS 2 topics (`resurrector bridge live`) need no extra but a sourced ROS 2: see [Resurrector Bridge](#resurrector-bridge-plotjuggler-compatible-websocket-streaming).
@@ -376,6 +377,8 @@ for issue in report.issues:
 
 "Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
 
+Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. `resurrector qc --fail-on-error` fails on errors only. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one.
+
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
 ```python
@@ -386,6 +389,8 @@ config = HealthConfig(
     gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
+    gap_error_min_sec=0.5,        # a gap is an error from 0.5 s (default: 1 s)
+    loss_error_threshold=0.1,     # or when 10% of the topic is missing (default: 20%)
 )
 report = bf.health_report(config=config)
 ```
@@ -750,7 +755,7 @@ The left rail also opens:
 
 The classic pages have:
 
-- **Explorer**: plots with zoom and linked cursors, a density ribbon that shows when each topic was recording, searchable bookmarks on the timeline, and **Trim & export** of a time range to MCAP, Parquet, CSV, HDF5, NumPy, Zarr or MP4. **Open in Jupyter** saves the visible range as Parquet and copies the code that loads it
+- **Explorer**: plots with zoom and linked cursors, a density ribbon that shows when each topic was recording, searchable bookmarks on the timeline, and **Trim & export** of a time range to MCAP, Parquet, CSV, HDF5, NumPy, Zarr or MP4. An MCAP trim also keeps the latest `/tf_static`, `/map` or other latched message from before the range, as a recording started there would. **Open in Jupyter** saves the visible range as Parquet and copies the code that loads it
 - **Search**: semantic frame search across every indexed bag, as frames or clips
 - **Compare runs**: one topic from two or more bags with a time offset for each, the difference between two of them, and statistics per bag
 - **Compare**: topics and health of two bags side by side
@@ -906,11 +911,21 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 |--------|-----------|--------|
 | **MCAP (ROS 2 default)** | `.mcap` | **Fully supported** — primary format |
 | ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file |
-| ROS 2 SQLite (single shard) | `.db3` | Auto-converted via `ros2 bag convert` |
-| ROS 2 SQLite (directory bag) | dir with `metadata.yaml` | Recognized by scanner; auto-converted |
-| ROS 1 bag | `.bag` | Auto-converted via `mcap convert` |
+| ROS 2 SQLite (directory bag) | dir with `metadata.yaml` + `.db3` | Converted on first open by `ros2 bag convert`, split and compressed ones included; one bag per folder |
+| ROS 2 SQLite (single file) | `.db3` | Converted on first open by `ros2 bag convert` |
+| ROS 1 bag | `.bag` | Converted on first open by the `[ros1]` extra or the `mcap` command-line tool |
+| Compressed as a whole file | `.mcap.zstd` | Decompress it first: `zstd -d run.mcap.zstd` (MCAP's own chunk compression needs nothing) |
 
-> **Note on legacy formats:** auto-conversion shells out to the official tools — `mcap convert` (Go binary, install via [mcap.dev/guides/cli](https://mcap.dev/guides/cli) or Homebrew/apt) for `.bag` files, and `ros2 bag convert` (ships with ROS 2) for `.db3`. Neither is bundled with the Python package because both are external binaries that pip can't ship. `resurrector doctor` will warn if either is missing — you only need the converter for the legacy format(s) you actually use.
+The converted copy stays beside the recording under its whole name (`run.bag.mcap`, `trip.db3.mcap` for a folder `trip`), so the next open is instant. The recording itself is never changed. When it changes, it's converted again, and a folder scan lists it once.
+
+- **ROS 1**: messages read as their ROS 2 types (`sensor_msgs/Imu` is `sensor_msgs/msg/Imu`, `Header.seq` is left out), so exports, plots, images, TF and sync work as they do on a ROS 2 bag.
+- **ROS 2 `.db3`**: only ROS 2 can convert these, because before Iron a `.db3` doesn't hold its message definitions. It needs `ros2` on PATH and the `ros-<distro>-rosbag2-storage-mcap` package. Without ROS on your machine, open the bag once where ROS 2 is installed and bring back the `.mcap` it writes.
+
+### Damaged bags
+
+Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. Two cases can't be checked: a bag recorded without checksums, as `ros2 bag record` does by default (`health` says so), and reading some topics of an uncompressed chunk skips the bytes the checksum covers.
+
+A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
 
 ### Message types
 
@@ -1042,7 +1057,6 @@ Contributions welcome! Key extension points:
 - **New health checks**: Add a `_..._result` function to `resurrector/ingest/health_check.py` and call it from `finalize_state`
 - **New transforms**: Add to `resurrector/core/transforms.py`
 - **New topic groups**: Add patterns to `resurrector/core/topic_groups.py`
-- **ROS1 support**: Implement a `ROS1Parser` in `resurrector/ingest/parser.py`
 
 ## License
 

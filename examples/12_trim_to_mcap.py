@@ -6,8 +6,10 @@ Run:
     python examples/12_trim_to_mcap.py
 
 What you'll see: a [1.0s, 3.0s] slice of the demo bag exported four
-ways into ``./_exploration_output/``. The MCAP output is byte-identical
-to a recording over the same window — re-openable by any MCAP tool.
+ways into ``./_exploration_output/``. The MCAP output holds what a
+recording over the same window would, message for message, and opens in any
+MCAP tool. That includes the latest message of a latched topic
+(``/tf_static``, ``/map``) from before the window, at the window's start.
 """
 
 from __future__ import annotations
