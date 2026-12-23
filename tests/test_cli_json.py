@@ -585,6 +585,23 @@ def test_small_budget_holds_and_keeps_the_real_totals(name, many, monkeypatch):
         assert trimmed["issues"] == {"total": payload["issues_total"], "kept": len(payload["issues"])}
 
 
+@pytest.mark.parametrize("name", ["info", "quicklook"])
+@pytest.mark.parametrize("folder", [1, 40, 80, 120])
+def test_small_budget_holds_whatever_the_path_is_called(name, folder, tmp_path_factory, monkeypatch):
+    # Would catch: a result that can't be cut further printed with indent 2
+    # past its budget (3,004 B of 3,000), which came and went with the length
+    # of the bag's path. (Past 300 characters, the path in the four commands
+    # the result names is most of an eighth of the default budget.)
+    bag = tmp_path_factory.mktemp("d") / ("p" * folder) / "many.mcap"
+    bag.parent.mkdir()
+    _many_topic_bag(bag)
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "3000")
+    r = run(name, bag, "--json", "-")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["topics_total"] == 240
+    assert len(r.stdout.encode()) <= 3000
+
+
 def test_quicklook_issues_hint_names_bounded_follow_ups(many):
     # Would catch: the hint sending agents to `health --json -`, which prints
     # every issue (186 KB on this bag), and the hint itself cut at 200 chars.
