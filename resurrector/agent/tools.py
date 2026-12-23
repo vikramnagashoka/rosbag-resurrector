@@ -54,6 +54,9 @@ from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.exceptions import (
+    ConversionError,
+    DamagedBagError,
+    ImpossibleTimeError,
     LargeTopicError,
     LeRobotFrameShapeError,
     MissingExtraError,
@@ -62,6 +65,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UnreadableBagError,
     UndecodableTopicError,
+    bag_problem,
 )
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
@@ -70,7 +74,9 @@ from resurrector.core.paths import (
     validate_definitions_path, validate_path,
     working_folder,
 )
+from resurrector.ingest.convert import converted_copy, converted_path, is_converted_copy, missing_converter
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
+from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -350,10 +356,25 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
             hint=f"Install the package named above into the Python environment this Resurrector runs from "
                  f"({sys.prefix}), then restart the agent.",
         ).to_dict()
+    if isinstance(e, ConversionError) and e.missing:
+        return ToolError(
+            "needs_conversion", str(e),
+            hint=f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
+                 f"and the same call then reads the copy.",
+        ).to_dict()
+    if isinstance(e, DamagedBagError):
+        before = f"end={e.start_sec - 0.001:.3f}, or " if e.start_sec > 0 else ""
+        return ToolError("tool_failed", str(e), hint=(
+            f"The tools that take start and end still read the rest: {before}start={e.end_sec:.3f}.")).to_dict()
+    if isinstance(e, ImpossibleTimeError):
+        return ToolError("tool_failed", str(e), hint=None if e.before_sec is None else (
+            f"The tools that take start and end still read what comes before: end={e.before_sec:.3f}.")).to_dict()
     if isinstance(e, LeRobotFrameShapeError):
         # Its fix is a `demo -o <bag>` command: name this install, not a bare
         # `resurrector` the agent's shell may not have on PATH.
         return ToolError("tool_failed", str(e.for_program(command_prefix(), quote_arg))).to_dict()
+    if isinstance(e, UnreadableBagError) and "mcap recover" not in e.why:
+        return ToolError("tool_failed", str(e)).to_dict()  # empty, or not a bag at all
     if _is_damaged_bag(e):  # before ValueError: the fast reader's _Unreadable is one
         return ToolError(
             "tool_failed",
@@ -1003,7 +1024,7 @@ def _summary(bf: BagFrame) -> dict[str, Any]:
         "start_utc": _iso(meta.start_time_ns), "end_utc": _iso(meta.end_time_ns),
         "duration_sec": round(meta.duration_sec, 6),
         "message_count": meta.message_count,
-        "size_bytes": bf.path.stat().st_size,
+        "size_bytes": recording_size(bf.path),
         "topics": topics,
         "undecodable": [{"topic": t, "reason": r} for t, r in und.items()],
     }
@@ -1141,12 +1162,17 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             ctx.tick(walked, None, "find_bags")  # cancel and progress during the walk, once per folder
             walked += 1 if i else 0  # the folder itself; root is not counted
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS)
+            if _is_db3_folder(Path(dirpath)):  # one bag, however many files it is split over
+                files.append(Path(dirpath))
+                walked += len(filenames)
+                dirnames[:] = []
+                continue
             for fn in sorted(filenames):
                 if walked >= FIND_BAGS_FILE_CAP:
                     scanned_all = False
                     break
                 walked += 1
-                if Path(fn).suffix in _BAG_SUFFIXES:
+                if Path(fn).suffix in _BAG_SUFFIXES and not is_converted_copy(Path(dirpath) / fn):
                     files.append(Path(dirpath) / fn)
             if not scanned_all:
                 break
@@ -1177,16 +1203,17 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             continue
         if index_paths is not None and str(f.resolve()) not in index_paths:
             continue
-        entry: dict[str, Any] = {"path": str(f), "format": f.suffix.lstrip(".")}
+        entry: dict[str, Any] = {"path": str(f), "format": "db3" if f.is_dir() else f.suffix.lstrip(".")}
         try:
-            entry["size_bytes"] = f.stat().st_size
+            entry["size_bytes"] = recording_size(f)
+            readable = f.suffix == ".mcap" or converted_copy(f) is not None
         except OSError:
             continue
-        if f.suffix == ".mcap":
+        if readable:
             try:
                 s = _summary(_AgentBagFrame(f))
             except Exception as e:  # noqa: BLE001 - one bad file mustn't sink the listing
-                entry["error"] = f"{type(e).__name__}: {e}"
+                entry["error"] = bag_problem(e)
                 bags.append(entry)
                 continue
             names = {t["topic"] for t in s["topics"]}
@@ -1201,7 +1228,10 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         else:
             if topic_terms:
                 continue
-            entry["note"] = "Not MCAP: open it with BagFrame or the dashboard to convert it first."
+            missing = missing_converter(f)
+            entry["note"] = (f"Not MCAP: {missing.why}" if missing else
+                             "Not MCAP: the first tool that opens it converts it, which leaves "
+                             f"{converted_path(f).name} beside it and can take minutes on a large recording.")
         bags.append(entry)
 
     kept, meta = budget.cap_list(bags, limit, hint="Raise limit (max 200), or narrow path or query.")
@@ -1215,6 +1245,11 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         result["filters_skipped"] = skipped
         result["filters_note"] = "These filters need the bag index, which is missing or held by another process."
     return result
+
+
+def _is_db3_folder(path: Path) -> bool:
+    """A rosbag2 folder of .db3 files. One of .mcap files is read by those files."""
+    return is_ros2_bag_directory(path) and not ros2_mcap_files(path)
 
 
 def _every_topic_hint(bag: Path) -> str:
