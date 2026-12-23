@@ -139,6 +139,8 @@ def _check_index_path() -> CheckResult:
 
 
 def _check_allowed_roots() -> CheckResult:
+    from resurrector.core.paths import resolve_allowed_roots
+
     raw = os.environ.get("RESURRECTOR_ALLOWED_ROOTS", "")
     if not raw:
         return CheckResult(
@@ -146,7 +148,13 @@ def _check_allowed_roots() -> CheckResult:
             "default: home, temp, the folder the dashboard starts in, RESURRECTOR_HOME",
             "Set RESURRECTOR_ALLOWED_ROOTS to choose the folders the dashboard may read and write",
         )
-    roots = [r for r in raw.split(os.pathsep) if r]
+    roots = [str(r) for r in resolve_allowed_roots()]
+    if not roots:
+        return CheckResult(
+            "Dashboard allowed roots", "warn",
+            f"RESURRECTOR_ALLOWED_ROOTS={raw} allows no folder from here (a relative folder doesn't count in /)",
+            "Use absolute paths in RESURRECTOR_ALLOWED_ROOTS",
+        )
     return CheckResult(
         "Dashboard allowed roots", "pass",
         f"{len(roots)} root(s): " + ", ".join(roots[:2]) + ("…" if len(roots) > 2 else ""),

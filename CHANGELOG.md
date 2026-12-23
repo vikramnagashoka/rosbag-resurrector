@@ -113,8 +113,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   outside your home folder. `RESURRECTOR_ALLOWED_ROOTS` expands `~`, and
   a relative entry such as `.` never opens the whole disk when the
   dashboard or server runs in `/`.
-- `resurrector demo` bags embed whole message definitions, so other MCAP
-  readers such as `mcap-ros2-support` decode them too. The next run
+- `resurrector demo` bags embed whole message definitions and QoS
+  profiles, so `mcap-ros2-support` and rosbags read them too. The next run
   replaces an earlier sample.
 
 ### API

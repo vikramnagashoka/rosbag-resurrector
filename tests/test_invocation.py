@@ -169,3 +169,15 @@ class TestRunsWithoutPath:
                            env={**os.environ, "PATH": MINIMAL_PATH}, timeout=120)
         assert r.returncode == 0, r.stderr
         assert r.stdout.startswith("resurrector ")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps a process's working folder")
+def test_self_command_in_a_deleted_folder(tmp_path, monkeypatch):
+    """Would catch: a refused path reported as a bug (FileNotFoundError from Path.cwd()) by a server
+    started with python -m whose project folder was deleted."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.setattr(invocation, "self_script", lambda: None)
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert invocation.self_command()[-2:] == ["-m", "resurrector"]

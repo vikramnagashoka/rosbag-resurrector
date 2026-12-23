@@ -242,6 +242,19 @@ class TestReadableWithoutResurrector:
         jpeg = first["/camera/compressed"]
         assert jpeg.format == "jpeg" and bytes(jpeg.data)[:2] == b"\xff\xd8"
 
+    def test_rosbags_reads_every_message(self, tmp_path):
+        """Would catch: a QoS profile with fields left out, which rosbags refuses (KeyError: 'depth')."""
+        highlevel = pytest.importorskip("rosbags.highlevel")
+        from resurrector.core.bag_frame import BagFrame
+
+        bag = generate_bag(tmp_path / "d.mcap", BagConfig(duration_sec=0.5))
+        counts: dict[str, int] = {}
+        with highlevel.AnyReader([bag]) as reader:
+            for conn, _, raw in reader.messages():
+                reader.deserialize(raw, conn.msgtype)
+                counts[conn.topic] = counts.get(conn.topic, 0) + 1
+        assert counts == {t.name: t.message_count for t in BagFrame(bag).metadata.topics if t.message_count}
+
     def test_definitions_are_the_ones_ros2_ships(self):
         rosbags = pytest.importorskip("rosbags.typesys")
         store = rosbags.get_typestore(rosbags.Stores.ROS2_HUMBLE)

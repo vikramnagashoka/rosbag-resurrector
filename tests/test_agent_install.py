@@ -894,6 +894,44 @@ class TestStatus:
         assert "Calls past the tool timeout" in r.output and "export" in r.output
 
 
+def test_following_the_allow_hint_fixes_the_entry_the_server_runs_from(env, monkeypatch, tmp_path):
+    """DA-RC-01: a --user server's hint left out --user, so the command wrote a second, project-only
+    entry and the retry was refused again. Runs the hint's command as printed, from a project."""
+    import shlex
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    bag = generate_bag(drive / "run.mcap", BagConfig(duration_sec=0.5, include_compressed=False))
+    install(env, ["cursor"], user=True)
+    cfg = env["home"] / ".cursor" / "mcp.json"
+
+    def as_the_server(call, args):
+        with monkeypatch.context() as m:
+            for k, v in entry(cfg)["env"].items():
+                m.setenv(k, v)
+            m.chdir("/")
+            return tools.call(call, args, tools.make_context(None, surface="mcp"))
+
+    e = as_the_server("bag_summary", {"bag": str(bag)})["error"]
+    assert e["code"] == "path_not_allowed"
+    command = re.search(r"`(.+) <dir>`", e["hint"]).group(1)
+    argv = [*shlex.split(command), str(drive)]
+    at = argv.index("agent")
+    monkeypatch.chdir(env["ws"])
+    r = run_cli(*argv[at:])
+    assert r.exit_code == 0, r.output
+    assert not (env["ws"] / ".cursor" / "mcp.json").exists()
+    assert "topics" in as_the_server("bag_summary", {"bag": str(bag)})
+    with monkeypatch.context() as m:  # the timeout hint edits the same entry
+        for k, v in entry(cfg)["env"].items():
+            m.setenv(k, v)
+        assert "agent install --user --tool-timeout 900" in tools._raise_timeout_hint(900)
+    install(env, ["cursor"])
+    for k, v in entry(env["ws"] / ".cursor" / "mcp.json")["env"].items():
+        monkeypatch.setenv(k, v)
+    assert "agent install --allow" in tools._allow_hint() and "--user" not in tools._allow_hint()
+
+
 # ---------------------------------------------------------------- the entry really serves
 
 
@@ -1026,6 +1064,19 @@ class TestManifests:
         assert terms[0] == "startsWith(github.ref, 'refs/tags/v')"
         excluded = [re.fullmatch(r"!contains\(github\.ref_name, '(\w+)'\)", t).group(1) for t in terms[1:]]
         assert (not any(x in tag for x in excluded)) is publishes
+
+
+    @pytest.mark.parametrize("tag, pre", [("v0.10.0", False), ("v1.0.0", False), ("v0.10.0rc1", True),
+                                          ("v0.10.0b2", True), ("v0.10.0.dev3", True)])
+    def test_packages_of_a_release_candidate_are_a_prerelease(self, tag, pre):
+        """Would catch: publishing an rc's draft release as Latest, which the README's DMG and DEB
+        links download from."""
+        text = (REPO / ".github" / "workflows" / "build-packages.yml").read_text()
+        conds = re.findall(r"^          prerelease: \$\{\{ (.+) \}\}$", text, re.M)
+        assert len(conds) == text.count("uses: softprops/action-gh-release@") == 2
+        for cond in conds:
+            words = [re.fullmatch(r"contains\(github\.ref_name, '(\w+)'\)", t).group(1) for t in cond.split(" || ")]
+            assert any(w in tag for w in words) is pre
 
 
 def test_cli_hints_name_agent_install():

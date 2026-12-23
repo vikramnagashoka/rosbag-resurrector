@@ -123,7 +123,11 @@ def self_command() -> list[str]:
     # -P keeps a ``resurrector/`` folder in the terminal's cwd from shadowing
     # the installed package. Not when this package is that cwd's source
     # checkout, which only imports from there.
-    if sys.version_info >= (3, 11) and _package_root() != Path.cwd().resolve():
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:  # the working folder was deleted
+        cwd = None
+    if sys.version_info >= (3, 11) and _package_root() != cwd:
         cmd.append("-P")
     return [*cmd, "-m", "resurrector"]
 

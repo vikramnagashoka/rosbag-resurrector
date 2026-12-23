@@ -3008,9 +3008,10 @@ def demo(
     search finds nothing useful in them). Pass --download to fetch a
     real-data MCAP bag with actual camera footage instead.
 
-    An existing sample is reused unless --force is given, or it is broken
-    (cut off mid-write, or the 1x1 placeholder frames an install without
-    Pillow used to write), in which case it is regenerated.
+    An existing sample is reused unless --force is given, an earlier
+    version wrote it, or it is broken (cut off mid-write, or the 1x1
+    placeholder frames an install without Pillow used to write), in which
+    case it is regenerated.
 
     Examples:
       resurrector demo --full                          # synthetic + walkthrough

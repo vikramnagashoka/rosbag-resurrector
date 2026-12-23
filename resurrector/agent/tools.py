@@ -858,12 +858,32 @@ def agent_install_available() -> bool:
     return "agent" in names
 
 
+def _install_again(*flags: str) -> str:
+    """The ``agent install`` command that changes the entry this server was started from.
+
+    Only a ``--user`` entry has ``.`` among its roots. Without ``--user``
+    the command would add a second, project-only entry and leave this
+    server's as it was.
+    """
+    from resurrector.agent.install import SERVER_CWD_ROOT
+
+    user = SERVER_CWD_ROOT in os.environ.get(ALLOWED_ROOTS_ENV, "").split(os.pathsep)
+    return command_line("agent", "install", *(["--user"] if user and _agent_installed() else []), *flags)
+
+
+def _agent_installed() -> bool:
+    """Whether ``agent install`` wrote this server's entry (the plugin's, the registry's and hand-written ones lack the mark)."""
+    from resurrector.agent.install import INSTALLED_BY, INSTALLED_BY_ENV
+
+    return os.environ.get(INSTALLED_BY_ENV, "").startswith(INSTALLED_BY)
+
+
 def _raise_timeout_hint(need: int) -> str:
     by_hand = (f"raise the host's MCP tool timeout to {need} s and set {TOOL_TIMEOUT_ENV}={need} for the "
                f"server, then restart the agent; raising only {TOOL_TIMEOUT_ENV} lets the host cut the call off.")
     if agent_install_available():
         return (f"Raise the tool timeout to {need} s with "
-                f"`{command_line('agent', 'install', '--tool-timeout', str(need))}`, then restart the agent. "
+                f"`{_install_again('--tool-timeout', str(need))}`, then restart the agent. "
                 f"If the server was set up by hand, {by_hand}")
     return by_hand[0].upper() + by_hand[1:]
 
@@ -876,11 +896,11 @@ def _allow_hint() -> str:
                 f"folder it runs from. Run it from that folder (cd there first), or set "
                 f"RESURRECTOR_ALLOWED_ROOTS=<dir> for the command; that replaces those defaults, so list every "
                 f"folder it needs, separated by '{os.pathsep}'.")
-    by_hand = "add the folder to RESURRECTOR_ALLOWED_ROOTS for the server, then restart the agent."
-    if agent_install_available():
-        return (f"Allow the folder with `{command_line('agent', 'install', '--allow')} <dir>` (then restart "
-                f"the agent), or {by_hand}")
-    return by_hand[0].upper() + by_hand[1:]
+    if _agent_installed() and agent_install_available():
+        return f"Allow the folder with `{_install_again('--allow')} <dir>`, then restart the agent."
+    # `agent install` would add a second server next to a plugin's or hand-written one.
+    return (f"Set RESURRECTOR_ALLOWED_ROOTS in this server's environment to every folder it needs, separated "
+            f"by '{os.pathsep}' (it replaces the folders in allowed_roots), then restart the agent.")
 
 
 # Settings a terminal run needs to see the bags, cache and decoders this server sees.
@@ -1097,7 +1117,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     """
     ctx = _ctx()
     limit = max(1, min(int(limit), 200))
-    if not path and ctx.surface != COMMAND_SURFACE and working_folder() is None:
+    if not path and working_folder() is None:
         # path_not_allowed here would suggest allowing "/".
         raise ToolError("invalid_arguments", "This process runs in / or a deleted folder, so there is no "
                         "working folder to search.", hint="Pass path: a folder under one of allowed_roots.",
@@ -1194,6 +1214,12 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     return result
 
 
+def _every_topic_hint(bag: Path) -> str:
+    """How to get past :data:`TOPIC_CAP` topics: no tool takes more, a file does."""
+    return (f"`{command_line('health', str(bag), '--json', 'health.json')}` in a terminal writes every topic "
+            f"and recommendation to a file.")
+
+
 @_tool(read_only=True)
 def bag_summary(bag: str) -> dict[str, Any]:
     """Summarize one bag: topics (type, count, rate, decodable), duration, start and end, size.
@@ -1206,11 +1232,11 @@ def bag_summary(bag: str) -> dict[str, Any]:
     """
     bf = _open_bag(bag)
     s = _summary(bf)
-    topics, meta = budget.cap_list(s["topics"], TOPIC_CAP, hint="Use topic_stats for one topic's details.")
+    topics, meta = budget.cap_list(s["topics"], TOPIC_CAP, hint=_every_topic_hint(bf.path))
     out = {"bag": str(bf.path), **{k: v for k, v in s.items() if k != "topics"}, "topics": topics,
            "topics_total": meta["total"]}
     if meta.get("truncated"):
-        out["topics_truncated"] = True
+        out["topics_truncated"], out["topics_hint"] = True, meta["hint"]
     score = _cached_health_score(bf.path)
     out["health_score"] = score
     if score is None:
@@ -1241,11 +1267,14 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
                                  hint="Pass topics=[...] for one topic's issues, or explain_window for a time range.")
     # A robot stack can have 1,000 topics; scores come in bag order, like bag_summary's topics.
     score_items, smeta = budget.cap_list(list(scores.items()), TOPIC_CAP, hint="")
+    recs, rmeta = budget.cap_list(h["recommendations"], 10, hint=_every_topic_hint(bf.path))
     out = {"bag": str(bf.path), "score": h["score"], "topic_scores": dict(score_items),
            "topic_scores_total": smeta["total"],
            "issues": kept, "issues_total": meta["total"],
            **({"issues_truncated": True, "hint": meta["hint"]} if meta.get("truncated") else {}),
-           "recommendations": h["recommendations"][:10]}
+           "recommendations": recs, "recommendations_total": rmeta["total"]}
+    if rmeta.get("truncated"):
+        out["recommendations_truncated"], out["recommendations_hint"] = True, rmeta["hint"]
     if smeta.get("truncated"):
         out["topic_scores_truncated"] = True
         out["topic_scores_hint"] = (f"Scores for the first {TOPIC_CAP} topics. Pass topics=[...] for others; "
@@ -1638,12 +1667,14 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
         b = b if b is not None else e
         if not (b < s or a > e):
             overlapping.append(i)
+    # No counts in these hints: budget.finalize can cut a list further.
     # Narrowing the window can't shorten the topic lists when every topic runs throughout.
-    one_topic = "topic_stats with this start and end covers any one topic that decodes."
-    topics_kept, tmeta = budget.cap_list(active, 30, hint=f"The 30 busiest topics; {one_topic}")
-    silent_kept, smeta = budget.cap_list(silent, 50, hint=f"The first 50 in bag order; {one_topic}")
+    one_topic = "bag_summary names the topics; topic_stats with this start and end covers any one that decodes."
+    topics_kept, tmeta = budget.cap_list(active, 30, hint=f"Busiest first. {one_topic}")
+    silent_kept, smeta = budget.cap_list(silent, 50, hint=f"In bag order. {one_topic}")
+    # health_check can't stand in here: its own cap may stop before this window.
     issues_kept, imeta = budget.cap_list(
-        overlapping, 30, hint="The 30 most severe; health_check(topics=[...]) lists one topic's issues.")
+        overlapping, 30, hint="Most severe first, then earliest. Narrow start/end to see the rest.")
     out = {
         "bag": str(bf.path), "window": {"start_sec": round(s, 6), "end_sec": round(e, 6),
                                          "duration_sec": round(win_dur, 6)},
@@ -1995,7 +2026,7 @@ def load_definitions(path: str) -> dict[str, Any]:
     """Load .msg message definitions so topics that couldn't be decoded can be read.
 
     ``path`` is a folder of ``.msg`` files (a ROS workspace like
-    ``~/ros2_ws/src``, or an installed ``share/`` folder) or one ``.msg`` file
+    ``~/ros2_ws/src``, or its ``install/`` after a build) or one ``.msg`` file
     inside ``<package>/msg/``. Python decoder files are refused here because
     they run code. The folder is remembered for later calls and other agent
     processes. Retry the call that reported undecodable_topics afterwards.

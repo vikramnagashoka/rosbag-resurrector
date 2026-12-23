@@ -19,7 +19,6 @@ Also generates "unhealthy" bags with:
 from __future__ import annotations
 
 import contextlib
-import json
 import math
 import os
 import struct
@@ -39,9 +38,19 @@ GENERATOR_LIBRARY = "rosbag-resurrector-testgen"
 # Bumped when the bytes this generator writes change; a sample bag from an
 # earlier layout is stale. "2" pads CDR the way real recorders do: an empty
 # float64 array gets no padding, and a uint8 right after a string isn't
-# padded to 4 first. "3" embeds whole message definitions, so readers
-# without Resurrector's built-in decoders can read the bag too.
+# padded to 4 first. "3" embeds whole message definitions and a complete
+# QoS profile, so mcap-ros2-support and rosbags can read the bag too.
 CDR_LAYOUT = "3"
+
+# A reliable, volatile, keep-last-10 publisher as rosbag2 records it. rosbags
+# refuses a bag whose profile leaves a field out.
+_QOS_FOREVER = "\n    sec: 9223372036\n    nsec: 854775807\n"
+QOS_PROFILES = (
+    "- history: 1\n  depth: 10\n  reliability: 1\n  durability: 2\n"
+    f"  deadline:{_QOS_FOREVER}  lifespan:{_QOS_FOREVER}"
+    f"  liveliness: 1\n  liveliness_lease_duration:{_QOS_FOREVER}"
+    "  avoid_ros_namespace_conventions: false\n"
+)
 
 # ROS2 CDR serialization helpers
 # We write raw CDR-encoded messages so we don't need actual ROS2 installed.
@@ -422,7 +431,7 @@ def generate_bag(output_path: str | Path, config: BagConfig | None = None) -> Pa
                 topic=topic,
                 message_encoding="cdr",
                 schema_id=schema_ids[msg_type],
-                metadata={"offered_qos_profiles": json.dumps([{"reliability": "reliable"}])},
+                metadata={"offered_qos_profiles": QOS_PROFILES},
             )
             channel_ids[topic] = cid
 

@@ -1237,8 +1237,11 @@ class TestToolsPlumbing:
 # ---------------------------------------------------------------- end-to-end review (DA-E2E-*)
 
 
-def _write_gap_bag(path: Path, topics: list[str], keeps_going: str) -> Path:
-    """10 s at 20 Hz; ``topics`` send nothing from 2 s to 8 s, ``keeps_going`` never stops."""
+def _write_gap_bag(path: Path, topics: list[str], keeps_going: str, secs: int = 10, silent=None) -> Path:
+    """``secs`` at 20 Hz; ``keeps_going`` never stops. ``topics`` send nothing from 2 s to 8 s, or
+    at the samples ``silent(i)`` (``silent(i, t=topic)`` if it takes ``t``) says."""
+    import inspect
+
     from mcap.writer import Writer
 
     with open(path, "wb") as f:
@@ -1246,9 +1249,11 @@ def _write_gap_bag(path: Path, topics: list[str], keeps_going: str) -> Path:
         w.start(profile="ros2", library="test")
         sid = w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data\n")
         cids = {t: w.register_channel(t, "cdr", sid) for t in [*topics, keeps_going]}
-        for i in range(200):
+        silent = silent or (lambda i: 40 <= i < 160)
+        by_topic = "t" in inspect.signature(silent).parameters
+        for i in range(secs * 20):
             for t, cid in cids.items():
-                if t != keeps_going and 40 <= i < 160:
+                if t != keeps_going and (silent(i, t=t) if by_topic else silent(i)):
                     continue
                 ns = 1_700_000_000_000_000_000 + i * 50_000_000
                 w.add_message(cid, log_time=ns, publish_time=ns, data=b"\0\1\0\0" + struct.pack("<d", i))
@@ -1315,7 +1320,7 @@ class TestManyTopics:
         bag = str(many_topic_bags["ascii"])
         r = tools.call("explain_window", {"bag": bag, "start": 0.0, "end": 0.2}, ctx)
         assert r["active_topics_total"] == 600 and len(r["active_topics"]) == 30 and r["active_topics_truncated"]
-        assert "topic_stats" in r["active_topics_hint"]
+        assert "topic_stats" in r["active_topics_hint"] and "bag_summary" in r["active_topics_hint"]
         shown = {t["topic"] for t in r["active_topics"]}
         other = next(t["topic"] for t in tools.call("bag_summary", {"bag": bag}, ctx)["topics"]
                      if t["decodable"] and t["topic"] not in shown)
@@ -1332,9 +1337,75 @@ class TestManyTopics:
         s = tools.call("topic_stats", {"bag": str(gaps), "topic": topics[-1], "start": 3.0, "end": 6.0}, ctx)
         assert s["count"] == 0
         assert len(r["health_issues"]) == 30 and r["health_issues_total"] >= 60 and r["health_issues_truncated"]
-        assert "health_check(topics=[...])" in r["health_issues_hint"]
-        left_out = next(t for t in topics if t not in {i["topic"] for i in r["health_issues"]})
-        assert tools.call("health_check", {"bag": str(gaps), "topics": [left_out]}, ctx)["issues"]
+
+    def test_cut_issues_come_back_when_the_window_narrows(self, tmp_path):
+        """DA-RC-02: one topic with a gap every 4 s. The cut keeps the earliest issues, and
+        health_check stops at the bag's first 50, before this window; narrowing reaches them."""
+        ctx = tools.make_context(tmp_path / "out")
+        bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
+                                 silent=lambda i: i % 80 >= 40))
+        r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
+        shown = [i["start_sec"] for i in r["health_issues"]]
+        assert r["health_issues_truncated"] and "Narrow start/end" in r["health_issues_hint"]
+        assert "health_check" not in r["health_issues_hint"]
+        late = tools.call("explain_window", {"bag": bag, "start": 280, "end": 300}, ctx)
+        assert "health_issues_truncated" not in late
+        assert min(i["start_sec"] for i in late["health_issues"]) > max(shown)
+
+    def test_cut_lists_keep_what_their_hints_say(self, tmp_path, monkeypatch):
+        """Would catch: "Busiest first" or "Most severe first" over a list in another order."""
+        ctx = tools.make_context(tmp_path / "out")
+        topics = [f"/t{i:02d}" for i in range(40)]
+        bag = str(_write_gap_bag(tmp_path / "rates.mcap", topics, keeps_going="/base",
+                                 silent=lambda i, t="": i % (41 - int(t[2:])) != 0))
+        real = tools._health
+
+        def health(bf):  # one critical issue, last in time, after 40 warnings
+            h = {**real(bf)}
+            h["issues"] = [{"severity": "critical", "topic": "/t39", "check": "c", "message": "m",
+                            "start_sec": 9.0, "end_sec": 9.1}] + [
+                {"severity": "warning", "topic": "/t00", "check": "c", "message": "m",
+                 "start_sec": i / 10, "end_sec": i / 10} for i in range(40)]
+            return h
+
+        monkeypatch.setattr(tools, "_health", health)
+        r = tools.call("explain_window", {"bag": bag, "start": 0, "end": 9.9}, ctx)
+        counts = [t["count_in_window"] for t in r["active_topics"]]
+        assert r["active_topics_truncated"] and counts == sorted(counts, reverse=True) and counts[0] > counts[-1]
+        assert r["active_topics_hint"].startswith("Busiest first")
+        assert r["health_issues"][0]["severity"] == "critical" and r["health_issues_truncated"]
+
+    def test_health_issues_are_sorted_most_severe_first(self, tmp_path):
+        """_health's order is what the cut relies on."""
+        bag = _write_gap_bag(tmp_path / "g.mcap", ["/a", "/b"], keeps_going="/base", secs=60,
+                             silent=lambda i, t="": i % 200 >= 100 if t == "/a" else 400 <= i < 1100)
+        ctx = tools.make_context(tmp_path / "out")
+        issues = tools.call("health_check", {"bag": str(bag)}, ctx)["issues"]
+        rank = [tools._SEVERITY_ORDER[i["severity"]] for i in issues]
+        assert len(set(rank)) > 1 and rank == sorted(rank)
+
+    def test_topics_past_the_cap_are_in_the_file_the_hint_writes(self, many_topic_bags, tmp_path, monkeypatch):
+        """DA-RC-05/06: no tool names more than 200 topics, and bag_summary dropped its hint."""
+        import shlex
+
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        monkeypatch.chdir(tmp_path)
+        s = tools.call("bag_summary", {"bag": str(many_topic_bags["ascii"])}, tools.make_context(tmp_path / "out"))
+        assert s["topics_truncated"] and s["topics_total"] == 600
+        argv = shlex.split(re.search(r"`(.+)`", s["topics_hint"]).group(1))
+        assert CliRunner().invoke(app, argv[argv.index("health"):]).exit_code == 0
+        (report,) = json.loads((tmp_path / "health.json").read_text()).values()
+        assert len(report["topic_scores"]) == 600
+
+    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path):
+        bag = _write_gap_bag(tmp_path / "gaps.mcap", [f"/arm/j{i:02d}" for i in range(20)], keeps_going="/base")
+        ctx = tools.make_context(tmp_path / "out")
+        h = tools.call("health_check", {"bag": str(bag)}, ctx)
+        assert len(h["recommendations"]) == 10 and h["recommendations_total"] >= 20
+        assert h["recommendations_truncated"] and "health.json" in h["recommendations_hint"]
 
     async def test_mcp_text_fits_as_sent(self, many_topic_bags, tmp_path, monkeypatch):
         from resurrector.agent import budget
