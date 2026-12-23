@@ -25,7 +25,7 @@ from mcap.records import Schema
 from resurrector.core.capabilities import (
     FROZEN_ROS2_FIX, ROS2_INSTALL_DOCS, ros2_setup_script, sourced_ros_distro,
 )
-from resurrector.core.invocation import install_kind
+from resurrector.core.invocation import frozen_name, install_kind
 from resurrector.ingest.parser import Message, TopicInfo, _choose_decoder, _decode_with, _FailureLog
 
 logger = logging.getLogger("resurrector.bridge.live")
@@ -57,7 +57,7 @@ def rclpy_problem() -> str | None:
 
 def _ros2_fix(why: str) -> str:
     if install_kind() == "frozen":
-        return FROZEN_ROS2_FIX
+        return FROZEN_ROS2_FIX.format(name=frozen_name())
     distro = sourced_ros_distro()
     if distro:
         here = f"{sys.version_info.major}.{sys.version_info.minor}"

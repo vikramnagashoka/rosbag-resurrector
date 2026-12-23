@@ -926,13 +926,15 @@ class TestDispatch:
         assert e["hint"] == ("This Resurrector is a temporary uvx copy, so installing into it doesn't last. "
                              f"{how} Or install a lasting copy with uv tool install and the extra.")
 
+    @pytest.mark.parametrize("platform, name", [("darwin", "The desktop app"), ("linux", "The .deb package")])
     def test_missing_extra_in_the_desktop_app_says_to_point_the_agent_at_the_new_copy(
-            self, raising, monkeypatch, tmp_path):
+            self, raising, monkeypatch, tmp_path, platform, name):
         """Would catch: 'install, then restart the agent', which relaunches the app's binary."""
         from resurrector.core import invocation
         from resurrector.core.exceptions import MissingExtraError
 
         monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", platform)
         monkeypatch.setattr(invocation, "WINDOWS", False)
         monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
         ctx = tools.make_context(tmp_path / "out", surface="mcp")
@@ -940,7 +942,7 @@ class TestDispatch:
                 "missing_extra")
         cmd = "uv tool install 'rosbag-resurrector[vision-lite]'"
         assert e["install_command"] == cmd
-        assert e["hint"] == (f"The desktop app can't load optional extras. Install Resurrector as a Python "
+        assert e["hint"] == (f"{name} can't load optional extras. Install Resurrector as a Python "
                              f"package with the extra (`{cmd}`), point the agent's MCP server at that copy's "
                              f"resurrector command (pipx and uv tool put it in ~/.local/bin), then restart the agent.")
 

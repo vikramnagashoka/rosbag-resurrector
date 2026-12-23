@@ -226,6 +226,11 @@ def quote_arg(arg: str) -> str:
 # ---------------------------------------------------------------- install kind
 
 
+def frozen_name() -> str:
+    """What a user calls the copy that holds its own Python, to start a sentence."""
+    return "The .deb package" if sys.platform == "linux" else "The desktop app"
+
+
 def install_kind() -> str:
     """How this install was made, from where it lives.
 
@@ -473,7 +478,7 @@ def _frozen_install(extras: tuple[str, ...], python: str | None) -> ExtraInstall
     and no pipx downloads one unless asked. uv takes both, so it's the answer
     when no such Python, or no pipx, is here.
     """
-    note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
+    note = (f"{frozen_name()} can't load optional extras. This installs Resurrector as a Python "
             "package with the extra; use that copy's resurrector command for this feature.")
     versions = _frozen_pythons(extras) or ([python] if python else [])
     installed = next((f"python{v}" for v in versions if _python_starts(shutil.which(f"python{v}"))), None)

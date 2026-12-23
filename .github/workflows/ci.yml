@@ -54,8 +54,8 @@ jobs:
     # always skipped because [vision] wasn't in CI.
     #
     # Skipped extras (intentional):
-    #   - bridge-live: needs rclpy, only available with a full ROS 2
-    #     system install; not pip-installable on a vanilla runner
+    #   - bridge-live: installs nothing, kept so older install commands work;
+    #     live mode uses the rclpy of a sourced ROS 2, which pip can't install
     #   - vision-openai: the same packages as vision, under its old name
     #   - packaging: build tooling (pyinstaller, pyarmor), not feature
     #     code with tests of its own
