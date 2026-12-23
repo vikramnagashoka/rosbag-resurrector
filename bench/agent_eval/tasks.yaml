@@ -2,7 +2,7 @@
 #
 # Every task:
 #   id          stable name; results and decision rules key on it
-#   sets        pilot (the 10-task pilot) and/or full (the ~25-task eval)
+#   sets        pilot (the 10-task pilot), full (all tasks), robotics (small offline bags)
 #   bag         a key from bench/agent_eval/bags.py
 #   informs     which tool-shape decision the task feeds
 #   prompt      what the agent gets. {bag} is the bag's path as the run sees
@@ -253,8 +253,9 @@ tasks:
       - {tool: bag_summary, args: {bag: "{bag}"}}
       # explain_window lists at most 30 active topics, by count; this bag has
       # 60, and the camera topic isn't among the 30. topic_stats per topic does.
-      - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states, start: 5.0, end: 12.5}}
-      - {tool: topic_stats, args: {bag: "{bag}", topic: /camera/camera/color/image_raw/compressed, start: 5.0, end: 12.5}}
+      # topic_stats includes both boundaries. Exclude the first nanosecond at 12.5 s.
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states, start: 5.0, end: 12.499999999}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /camera/camera/color/image_raw/compressed, start: 5.0, end: 12.499999999}}
 
   # Full eval only (step 9). Drafts with working truth and checkers; the
   # pilot doesn't run them.
@@ -273,7 +274,7 @@ tasks:
       fields:
         rate: {kind: number, rel: 1.0e-3}
     prescribed:
-      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /imu/data, fields: [linear_acceleration.x]}}
 
   - id: t12_wall_clock
     sets: [full]
@@ -288,3 +289,124 @@ tasks:
     check: {kind: utc_time, abs: 1.0}
     prescribed:
       - {tool: bag_summary, args: {bag: "{bag}"}}
+
+  # Robotics subset. Compare commanded and recorded motion on the same drive.
+  - id: t13_reverse_delay
+    sets: [robotics, full]
+    bag: drive
+    informs: aligning commands with feedback, log time vs sensor time
+    prompt: >-
+      In the ROS 2 bag {bag}, how long after the first reverse command is
+      reverse wheel motion consistently recorded? Use the first /cmd_vel
+      with linear.x < 0 m/s. Find the first pair of consecutive /joint_states
+      messages at or after that command where velocity[0] and velocity[1]
+      are both strictly below -1 rad/s in each message. Report the log times
+      of the command and the first message in that pair, and their difference
+      in milliseconds. Use log times throughout, even if the sensor header
+      or publication times differ.
+    answer: "command=<seconds> feedback=<seconds> delay_ms=<milliseconds>"
+    truth: {fn: reverse_delay, threshold: -1.0}
+    check:
+      kind: fields
+      fields:
+        command: {kind: number, abs: 0.0005}
+        feedback: {kind: number, abs: 0.0005}
+        delay_ms: {kind: number, abs: 0.5}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /cmd_vel, fields: [linear.x]}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /joint_states, fields: [velocity.0, velocity.1]}}
+
+  - id: t14_feedback_gap
+    sets: [robotics, full]
+    bag: drive
+    informs: separating missing feedback from measured zero, half-open windows
+    prompt: >-
+      An operator says the wheels stayed still despite forward commands in
+      the ROS 2 bag {bag}. Check two windows A [0.6, 0.9) s and B [0.9, 1.2) s,
+      including each start and excluding each end. For each, count /cmd_vel
+      messages with linear.x > 0 and all /joint_states messages. Classify
+      wheel feedback as unknown if there are no joint messages, zero if
+      every joint message has velocity[0] and velocity[1] both equal to zero,
+      or nonzero otherwise. These labels describe only the observed wheel
+      readings within each window. Do not infer continuous motion or its cause.
+    answer: "cmd_a=<count> joints_a=<count> state_a=<label> cmd_b=<count> joints_b=<count> state_b=<label>"
+    truth: {fn: feedback_windows, bounds: [0.6, 0.9, 1.2]}
+    check:
+      kind: fields
+      fields:
+        cmd_a: {kind: exact_int}
+        joints_a: {kind: exact_int}
+        state_a: {kind: exact}
+        cmd_b: {kind: exact_int}
+        joints_b: {kind: exact_int}
+        state_b: {kind: exact}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /cmd_vel, fields: [linear.x], start: 0.6, end: 1.2}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /joint_states, fields: [velocity.0, velocity.1], start: 0.6, end: 1.2}}
+
+  - id: t15_wheel_difference
+    sets: [robotics, full]
+    bag: drive
+    informs: paired raw samples vs separate extrema
+    prompt: >-
+      Find the greatest absolute difference between simultaneous wheel
+      velocities in the ROS 2 bag {bag}. In each /joint_states message
+      subtract right velocity[1] from left velocity[0] in rad/s. Choose
+      the earliest message in a tie for the largest magnitude. Give its
+      log time, both signed velocities and the signed difference left minus right.
+    answer: "time=<seconds> left=<rad/s> right=<rad/s> difference=<rad/s>"
+    truth: {fn: wheel_difference}
+    check:
+      kind: fields
+      fields:
+        time: {kind: number, abs: 0.0005}
+        left: {kind: number, rel: 1.0e-4}
+        right: {kind: number, rel: 1.0e-4}
+        difference: {kind: number, rel: 1.0e-4}
+    prescribed:
+      - {tool: topic_stats, args: {bag: "{bag}", topic: /joint_states, fields: [velocity.0, velocity.1]}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /joint_states, fields: [velocity.0, velocity.1]}}
+
+  - id: t16_wrist_sync
+    sets: [robotics, full]
+    bag: arm_imu
+    informs: nearest-neighbour ties, tolerance boundaries and incomplete IMU coverage
+    prompt: >-
+      Build a training table from the ROS 2 recording {bag}. For each
+      /joint_states sample, take the nearest /imu/data sample by integer
+      log time. Allow a difference of at most 50 ms, including equality.
+      Break ties in favor of the later IMU sample. Exclude unmatched
+      joint rows. Save the matched linear_acceleration.x values, one
+      per matched joint in log-time order, in a numeric column named
+      imu_x in ./answer/synced.parquet.
+    answer: "<number of rows written>"
+    truth: {fn: sync_nearest, anchor: /joint_states, other: /imu/data, field: linear_acceleration.x, tolerance_ms: 50}
+    check: {kind: parquet_sync, path: answer/synced.parquet, column_name: imu_x, rel: 1.0e-9}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: sync_topics, args: {bag: "{bag}", topics: [/joint_states, /imu/data], method: nearest, tolerance_ms: 50, anchor: /joint_states}}
+
+  - id: t17_contact
+    sets: [robotics, full]
+    bag: contact
+    informs: refining a bounded series to a simultaneous force and torque sample
+    prompt: >-
+      The wrist force sensor recorded a contact in the ROS 2 bag {bag}.
+      At which log time does /wrist/force reach the largest absolute
+      wrench.force.z? Return the signed force in newtons and the signed
+      wrench.torque.y in newton metres from that exact same message.
+      If there is a tie, use the earliest sample.
+    answer: "time=<seconds> force=<newtons> torque=<newton metres>"
+    truth: {fn: contact_peak, topic: /wrist/force}
+    check:
+      kind: fields
+      fields:
+        time: {kind: number, abs: 0.002}
+        force: {kind: number, rel: 1.0e-4}
+        torque: {kind: number, rel: 1.0e-4}
+    prescribed:
+      - {tool: bag_summary, args: {bag: "{bag}"}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /wrist/force, fields: [wrench.force.z], max_points: 120}}
+      - {tool: read_series, args: {bag: "{bag}", topic: /wrist/force, fields: [wrench.force.z, wrench.torque.y]}}

@@ -313,6 +313,67 @@ def start_utc(path: Path, **_) -> dict[str, Any]:
     return {"utc": f"{iso}.{t0 % 10**9 // 10**6:03d}Z", "ns": t0}
 
 
+def _wheel_samples(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Paired wheel readings, preserving log time as integer nanoseconds."""
+    times, left = field_values(path, "/joint_states", "velocity[0]")
+    _, right = field_values(path, "/joint_states", "velocity[1]")
+    return times, left, right
+
+
+@_truth
+def reverse_delay(path: Path, threshold: float, **_) -> dict[str, Any]:
+    commands, speed = field_values(path, "/cmd_vel", "linear.x")
+    reverse = commands[speed < 0]
+    if not len(reverse):
+        raise ValueError("no reverse command")
+    command = int(reverse[0])
+    ts, left, right = _wheel_samples(path)
+    moving = (ts >= command) & (left < threshold) & (right < threshold)
+    starts = np.flatnonzero(moving[:-1] & moving[1:])
+    if not len(starts):
+        raise ValueError("no pair of consecutive reverse wheel readings after the command")
+    feedback = int(ts[starts[0]])
+    t0 = bag_start_ns(path)
+    return {"command": _sec(command, t0), "feedback": _sec(feedback, t0),
+            "delay_ms": (feedback - command) / 1e6}
+
+
+@_truth
+def feedback_windows(path: Path, bounds: list[float], **_) -> dict[str, Any]:
+    """Count forward commands and classify measured wheel motion in two adjacent windows."""
+    t0 = bag_start_ns(path)
+    edges = [t0 + round(s * 1e9) for s in bounds]
+    commands, speed = field_values(path, "/cmd_vel", "linear.x")
+    ts, left, right = _wheel_samples(path)
+    result = {}
+    for label, start, end in zip("ab", edges[:-1], edges[1:], strict=True):
+        inside = (ts >= start) & (ts < end)
+        moving = np.any((left[inside] != 0) | (right[inside] != 0))
+        result[f"cmd_{label}"] = int(np.count_nonzero((commands >= start) & (commands < end) & (speed > 0)))
+        result[f"joints_{label}"] = int(np.count_nonzero(inside))
+        result[f"state_{label}"] = "unknown" if not inside.any() else "nonzero" if moving else "zero"
+    return result
+
+
+@_truth
+def wheel_difference(path: Path, **_) -> dict[str, Any]:
+    ts, left, right = _wheel_samples(path)
+    # argmax chooses the first occurrence in log order.
+    i = int(np.argmax(np.abs(left - right)))
+    return {"time": _sec(ts[i], bag_start_ns(path)), "left": float(left[i]), "right": float(right[i]),
+            "difference": float(left[i] - right[i])}
+
+
+@_truth
+def contact_peak(path: Path, topic: str, **_) -> dict[str, Any]:
+    """Read force and torque from the same message, even if log times repeat."""
+    with path.open("rb") as stream:
+        records = _reader(stream, decode=True).iter_decoded_messages(topics=[topic])
+        _, _, msg, sample = max(records, key=lambda r: abs(r.decoded_message.wrench.force.z))
+    return {"time": _sec(msg.log_time, bag_start_ns(path)), "force": sample.wrench.force.z,
+            "torque": sample.wrench.torque.y}
+
+
 # ---------------------------------------------------------------- cache + dispatch
 
 

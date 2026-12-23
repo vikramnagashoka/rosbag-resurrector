@@ -35,9 +35,10 @@ def cmd_setup(a) -> int:
     from bench.agent_eval import arms, bags, runner, truth
 
     print("bags:")
-    all_ = bags.all_bags()
+    all_ = bags.build_robotics() if a.set == "robotics" else bags.all_bags()
     for k, b in all_.items():
-        print(f"  {k:<20} {b.kind:<9} {b.size / 1e9:8.3f} GB  {b.problem or b.path}")
+        size = f"{b.size:,} B" if b.size < 1_000_000 else f"{b.size / 1e9:.3f} GB"
+        print(f"  {k:<20} {b.kind:<9} {size:>11}  {b.problem or b.path}")
     if not a.no_envs:
         with runner.session_lock("setup"):  # a running session's agents use these venvs
             envs = arms.build_envs(a.src.resolve())
@@ -110,14 +111,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("setup", help="write the bags, build the arm venvs, print the expected answers")
-    p.add_argument("--set", default="all", choices=("pilot", "full", "all"))
+    p.add_argument("--set", default="all", choices=("pilot", "robotics", "full", "all"))
     p.add_argument("--src", type=Path, default=REPO, help="Resurrector source tree to install in arms 2 and 3")
     p.add_argument("--no-envs", action="store_true", help="skip building the venvs")
     p.add_argument("--crosscheck", action="store_true", help="re-read a window of each real bag with rosbags")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("run", help="run tasks x arms x reps (real hosts need --yes)")
-    p.add_argument("--set", default="pilot", choices=("pilot", "full", "all"))
+    p.add_argument("--set", default="pilot", choices=("pilot", "robotics", "full", "all"))
     p.add_argument("--tasks", nargs="*", help="task ids or prefixes (t01 t03 ...); default: the whole set")
     p.add_argument("--arms", type=lambda s: [int(x) for x in s.split(",")], default=[1, 2, 3])
     p.add_argument("--reps", type=int, default=3)

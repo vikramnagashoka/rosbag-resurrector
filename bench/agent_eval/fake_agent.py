@@ -214,7 +214,8 @@ def oracle_answer(task: dict, expected: dict, w: arms.Workspace, envs: arms.Envs
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        pq.write_table(pa.table({"imu_linear_acceleration_x": expected["values"]}), w.ws / task["check"]["path"])
+        column = task["check"].get("column_name", "imu_linear_acceleration_x")
+        pq.write_table(pa.table({column: expected["values"]}), w.ws / task["check"]["path"])
         return str(expected["rows"])
     if kind == "lerobot":
         # The oracle may use anything; Resurrector's human export is the shortest way to a valid dataset.
@@ -350,15 +351,103 @@ def _t10(a: FakeAgent) -> str:
 
 @_solver("t11_imu_rate")
 def _t11(a: FakeAgent) -> str:
-    a.prescribed()
-    st = a.call("topic_stats", {"bag": str(a.w.bag), "topic": "/imu/data", "fields": ["linear_acceleration.x"]})
-    return f"rate={st['rate_hz']}"
+    st = a.prescribed()["topic_stats"]
+    return f"rate={st['sample_rate_hz']}"
 
 
 @_solver("t12_wall_clock")
 def _t12(a: FakeAgent) -> str:
     s = a.prescribed()["bag_summary"]
     return s["start_utc"]
+
+
+def _drive_series(a: FakeAgent) -> dict[str, dict]:
+    a.prescribed()
+    samples = {}
+    for result in a.results["read_series"]:
+        if result.get("kind") != "samples" or result.get("truncated"):
+            raise AssertionError(f"expected complete raw samples: {result}")
+        samples[result["topic"]] = result["columns"]
+    return samples
+
+
+def _wheel_rows(series: dict):
+    col = series["/joint_states"]
+    return zip(col["t_sec"], col["velocity.0"], col["velocity.1"], strict=True)
+
+
+@_solver("t13_reverse_delay")
+def _t13(a: FakeAgent) -> str:
+    data = _drive_series(a)
+    cmd = data["/cmd_vel"]
+    start = next(t for t, x in zip(cmd["t_sec"], cmd["linear.x"], strict=True) if x < 0)
+    limit = a.task["truth"]["threshold"]
+    previous = None
+    for t, left, right in _wheel_rows(data):
+        if t < start or max(left, right) >= limit:
+            previous = None
+        elif previous is not None:
+            return f"command={start} feedback={previous} delay_ms={(previous - start) * 1000:g}"
+        else:
+            previous = t
+    raise AssertionError("no sustained reverse feedback")
+
+
+@_solver("t14_feedback_gap")
+def _t14(a: FakeAgent) -> str:
+    data = _drive_series(a)
+    cmd = data["/cmd_vel"]
+    edges = a.task["truth"]["bounds"]
+    fields = []
+    for label, lo, hi in zip("ab", edges[:-1], edges[1:], strict=True):
+        commands = sum(x > 0 for t, x in zip(cmd["t_sec"], cmd["linear.x"], strict=True) if lo <= t < hi)
+        motion = [left != 0 or right != 0 for t, left, right in _wheel_rows(data) if lo <= t < hi]
+        state = "nonzero" if any(motion) else "zero" if motion else "unknown"
+        fields.append(f"cmd_{label}={commands} joints_{label}={len(motion)} state_{label}={state}")
+    return " ".join(fields)
+
+
+@_solver("t15_wheel_difference")
+def _t15(a: FakeAgent) -> str:
+    t, left, right = max(_wheel_rows(_drive_series(a)), key=lambda row: abs(row[1] - row[2]))
+    return f"time={t} left={left} right={right} difference={left - right}"
+
+
+@_solver("t16_wrist_sync")
+def _t16(a: FakeAgent) -> str:
+    import polars as pl
+
+    # The tool keeps unmatched anchors. This sensor always reports a finite
+    # acceleration, so a missing/NaN IMU value means there was no match.
+    synced = a.prescribed()["sync_topics"]
+    column = "imu_data__linear_acceleration.x"
+    table = pl.read_parquet(synced["path"], columns=[column])
+    matched = table.filter(pl.col(column).is_finite()).rename({column: "imu_x"})
+    matched.write_parquet(a.w.ws / "answer" / "synced.parquet")
+    return str(matched.height)
+
+
+@_solver("t17_contact")
+def _t17(a: FakeAgent) -> str:
+    def zoom(previous):
+        overview = previous.get("read_series")
+        if overview is None:
+            return {}
+        if overview.get("kind") != "minmax_envelope" or overview.get("truncated"):
+            raise AssertionError("need an envelope covering the full run")
+        cols = overview["columns"]
+        peak = max(range(len(cols["count"])), key=lambda i: max(
+            abs(cols["wrench.force.z.min"][i]), abs(cols["wrench.force.z.max"][i])))
+        # Include the edges despite microsecond rounding in the overview.
+        return {"start": max(0.0, cols["t_start_sec"][peak] - 1e-6), "end": cols["t_end_sec"][peak] + 1e-6}
+
+    raw = a.prescribed({"read_series": zoom})["read_series"]
+    if raw.get("kind") != "samples" or raw.get("truncated"):
+        raise AssertionError("need complete raw samples around the peak")
+    cols = raw["columns"]
+    t, force, torque = max(zip(cols["t_sec"], cols["wrench.force.z"], cols["wrench.torque.y"], strict=True),
+                           key=lambda row: abs(row[1]))
+    return f"time={t} force={force} torque={torque}"
 
 
 # ---------------------------------------------------------------- entry
