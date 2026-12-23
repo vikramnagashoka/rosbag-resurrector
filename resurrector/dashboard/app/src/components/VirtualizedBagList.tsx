@@ -155,7 +155,8 @@ export default function VirtualizedBagList({ bags, onRemove, height = 600 }: Pro
       rowProps={{ bags, onRemove }}
       defaultHeight={height}
       overscanCount={5}
-      style={{ overflow: 'auto' }}
+      // Its own scroll box: as tall as its content, it would render every row.
+      style={{ overflow: 'auto', height: 'calc(100vh - 170px)', minHeight: 320 }}
     />
   )
 }

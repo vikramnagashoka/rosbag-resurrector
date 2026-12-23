@@ -15,8 +15,10 @@ import TransformEditor from '../components/TransformEditor'
 import TrimExportPopover from '../components/TrimExportPopover'
 import JupyterButton from '../components/JupyterButton'
 import ExplainPanel from '../components/ExplainPanel'
-import { api, Annotation, Bag, TopicSeriesResponse } from '../api'
+import PageProblem from '../components/PageProblem'
+import { api, Annotation, Bag, bagLabel, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useLoad } from '../lib/useLoad'
 import { fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
   Line, defaultColumn, drawnLine, leftOutLine, shownLines, signalsFirst, toLines,
@@ -31,10 +33,6 @@ function formatSize(bytes: number): string {
     size /= 1024
   }
   return `${size.toFixed(1)} PB`
-}
-
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path
 }
 
 // Each shown line gets its own subplot; past this many the page is all chart.
@@ -53,20 +51,35 @@ type Tab = 'plot' | 'sync' | 'images' | 'scene'
 
 export default function Explorer() {
   const { id } = useParams<{ id: string }>()
-  const bagId = Number(id)
+  const { data: bag, problem, retry } = useLoad(() => api.getBagAt(id), [id])
+
+  if (problem) return <PageProblem title="Can't open this bag" message={problem} onRetry={retry} />
+  if (!bag) return <p style={{ color: '#8b949e' }}>Loading...</p>
+  if (bag.missing) {
+    return (
+      <PageProblem
+        title={`${bagLabel(bag)}: file missing`}
+        message={`It isn't at ${bag.path} any more. Move it back and try again, or remove it in the Library.`}
+        onRetry={retry}
+      />
+    )
+  }
+  return <BagExplorer key={bag.id} bag={bag} />
+}
+
+function BagExplorer({ bag }: { bag: Bag }) {
+  const bagId = bag.id
   const toast = useErrorToast()
   // ?topic=/camera&frame=12 opens that frame (a search result's link).
   const [params] = useSearchParams()
   const linkedTopic = params.get('topic')
   const linkedFrame = Number(params.get('frame') ?? 0)
 
-  const [bag, setBag] = useState<Bag | null>(null)
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   // The lines picked for this topic; undefined = the default (signals only).
   const [shown, setShown] = useState<string[] | undefined>(undefined)
   const [undecodable, setUndecodable] = useState<string[]>([])
-  const [loading, setLoading] = useState(true)
   const [showExport, setShowExport] = useState(false)
   const [activeTab, setActiveTab] = useState<Tab>('plot')
   // The zoomed window, in seconds from the bag's start. Null = all of it.
@@ -90,16 +103,7 @@ export default function Explorer() {
   const [annotationsLoading, setAnnotationsLoading] = useState(true)
 
   useEffect(() => {
-    setLoading(true)
-    runWithToast(toast, () => api.getBag(bagId)).then(b => {
-      if (b) setBag(b)
-      setLoading(false)
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
-
-  useEffect(() => {
-    if (linkedTopic && bag?.topics.some(t => t.name === linkedTopic)) selectTopic(linkedTopic)
+    if (linkedTopic && bag.topics.some(t => t.name === linkedTopic)) selectTopic(linkedTopic)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bag, linkedTopic])
 
@@ -112,7 +116,7 @@ export default function Explorer() {
   }, [bagId])
 
   const selectedTopicInfo = useMemo(
-    () => bag?.topics.find(t => t.name === selectedTopic) || null,
+    () => bag.topics.find(t => t.name === selectedTopic) || null,
     [bag, selectedTopic],
   )
   const isImageTopic =
@@ -176,7 +180,7 @@ export default function Explorer() {
 
   // Zoom to a window: at the precision it's written with, and inside the bag.
   function zoomTo(start: number | null, end: number | null) {
-    if (start === null || end === null || !bag) { setXRangeSec(null); return }
+    if (start === null || end === null) { setXRangeSec(null); return }
     const [a, b] = snapWindow([Math.max(0, start), Math.min(justAfter(bag.duration_sec ?? Infinity), end)])
     setXRangeSec(b > a ? { start: a, end: b } : null)
   }
@@ -186,7 +190,7 @@ export default function Explorer() {
     // user sees what's around the point. ~1 second window by default.
     const half = 0.5
     zoomTo(relativeSec - half, relativeSec + half)
-    if (!selectedTopic && bag?.topics.length) {
+    if (!selectedTopic && bag.topics.length) {
       // Need a topic selected to render anything; pick the first
       // numeric-looking topic.
       const first = bag.topics.find(t => !IMAGE_TYPES.has(t.message_type) && !undecodable.includes(t.name))
@@ -194,28 +198,26 @@ export default function Explorer() {
     }
   }
 
-  if (loading || !bag) {
-    return <p style={{ color: '#8b949e' }}>Loading...</p>
-  }
-
   return (
     <div>
       <div
         style={{
           display: 'flex',
+          flexWrap: 'wrap',
           justifyContent: 'space-between',
           alignItems: 'center',
+          gap: '12px',
           marginBottom: '24px',
         }}
       >
-        <div>
-          <h1 style={{ fontSize: '24px', fontWeight: 600 }}>{basename(bag.path)}</h1>
+        <div style={{ minWidth: 0 }}>
+          <h1 title={bag.path} style={{ fontSize: '24px', fontWeight: 600, overflowWrap: 'anywhere' }}>{bagLabel(bag)}</h1>
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
             {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} |{' '}
             {bag.message_count?.toLocaleString()} messages
           </div>
         </div>
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
           <button
             onClick={() => setShowTransformEditor(true)}
             disabled={!selectedTopic || numericColumns.length === 0}
@@ -296,14 +298,7 @@ export default function Explorer() {
         selectedTopic={selectedTopic}
       />
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '300px 1fr 260px',
-          gap: '24px',
-          marginTop: '24px',
-        }}
-      >
+      <div className="explorer-grid">
         <TopicList
           topics={bag.topics}
           undecodable={undecodable}
@@ -382,6 +377,7 @@ export default function Explorer() {
                       <div
                         style={{
                           display: 'flex',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           gap: 8,
                           fontSize: 12,
@@ -719,17 +715,15 @@ function TopicList({ topics, undecodable, selected, onSelect }: {
 
   return (
     <div
+      className="explorer-side explorer-topics"
       style={{
         background: '#161b22',
         border: '1px solid #30363d',
         borderRadius: '8px',
         padding: '12px',
         height: 'fit-content',
-        maxHeight: 'calc(100vh - 76px)',
         display: 'flex',
         flexDirection: 'column',
-        position: 'sticky',
-        top: 64,   // under the navigation bar
       }}
     >
       <h3

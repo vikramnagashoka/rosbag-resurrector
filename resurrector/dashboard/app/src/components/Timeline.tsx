@@ -58,9 +58,9 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
           >
             <div style={{
               width: '200px',
+              minWidth: '80px',
               fontSize: '12px',
               color: '#58a6ff',
-              flexShrink: 0,
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',

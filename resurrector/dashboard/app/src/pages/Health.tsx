@@ -79,13 +79,8 @@ export default function Health() {
       {report.issues.length > 0 && (
         <div>
           <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '12px' }}>Issues ({report.issues.length})</h3>
-          <table style={{
-            width: '100%',
-            borderCollapse: 'collapse',
-            background: '#161b22',
-            borderRadius: '8px',
-            overflow: 'hidden',
-          }}>
+          <div style={{ overflowX: 'auto', background: '#161b22', borderRadius: '8px' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid #30363d' }}>
                 <th style={{ padding: '10px 12px', textAlign: 'left', color: '#8b949e', fontSize: '13px' }}>Severity</th>
@@ -120,6 +115,7 @@ export default function Health() {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 

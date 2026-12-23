@@ -103,3 +103,23 @@ def test_every_command_is_in_the_readme():
 
     missing = [n for n in names(CLI) if not any(s == n or s.startswith(n + " ") for s in shown)]
     assert not missing, f"not in any README command block: {missing}"
+
+
+def test_the_help_pages_python_runs_as_pasted(tmp_path, monkeypatch):
+    """The classic Help page's Python snippets, one after the other, on a demo
+    bag. Catches a snippet with a name nobody defined (`pl`, `process`) or a
+    column no bag has."""
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    generate_bag(tmp_path / "experiment.mcap", BagConfig(duration_sec=2.0))
+    page = (REPO / "resurrector" / "dashboard" / "app" / "src" / "pages" / "Help.tsx").read_text(encoding="utf-8")
+    section = page[page.index('id="python-api"'):page.index('id="rest-api"')]
+    snippets = re.findall(r"<CodeBlock>\{`(.*?)`\}</CodeBlock>", section, re.S)
+    assert len(snippets) == 4
+    names: dict = {}
+    for snippet in snippets:
+        exec(compile(snippet, "Help.tsx", "exec"), names)  # noqa: S102
+    assert names["df"].height
+    assert (tmp_path / "out").is_dir()

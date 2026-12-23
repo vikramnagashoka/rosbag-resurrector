@@ -86,7 +86,9 @@ export default function JupyterButton({
       // sentinel large value and let the backend clamp via time_slice.
       const end = endSec ?? 1e12
       const stamp = Date.now()
-      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${stamp}.parquet`)
+      // One topic goes to the file named; several get a file each in a folder.
+      const one = topics.length === 1
+      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${stamp}${one ? '.parquet' : ''}`)
       const r = await runWithToast(
         toast,
         () =>
@@ -101,8 +103,8 @@ export default function JupyterButton({
       )
       if (!r) return
 
-      const snippet = topics.length === 1
-        ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}/${topics[0].replace(/^\//, '').replace(/\//g, '_')}.parquet")\ndf.head()`
+      const snippet = one
+        ? `import polars as pl\ndf = pl.read_parquet(r"${r.output}")\ndf.head()`
         : `import polars as pl\nfrom pathlib import Path\nfor f in Path(r"${r.output}").glob("*.parquet"):\n    print(f.name, pl.read_parquet(f).shape)`
 
       if (await copyText(snippet)) {

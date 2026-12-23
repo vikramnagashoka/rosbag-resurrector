@@ -59,14 +59,13 @@ export default function BookmarksPanel({
 
   return (
     <div
+      className="explorer-side explorer-bookmarks"
       style={{
         background: '#161b22',
         border: '1px solid #30363d',
         borderRadius: 8,
         padding: 12,
         height: 'fit-content',
-        position: 'sticky',
-        top: 64,   // under the navigation bar
       }}
     >
       <div

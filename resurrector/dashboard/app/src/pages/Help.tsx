@@ -88,11 +88,6 @@ const tdStyle: React.CSSProperties = {
   verticalAlign: 'top',
 }
 
-const tocStyle: React.CSSProperties = {
-  ...cardStyle,
-  position: 'sticky',
-  top: 12,
-}
 
 function Code({ children }: { children: React.ReactNode }) {
   return <code style={inlineCodeStyle}>{children}</code>
@@ -104,9 +99,9 @@ function CodeBlock({ children }: { children: string }) {
 
 export default function Help() {
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 24 }}>
+    <div className="help-grid">
       {/* Sidebar TOC */}
-      <aside style={tocStyle}>
+      <aside className="help-toc" style={cardStyle}>
         <div
           style={{ fontSize: 12, color: '#8b949e', textTransform: 'uppercase', marginBottom: 8 }}
         >
@@ -341,12 +336,14 @@ df = bf["/imu/data"].to_polars()               # any topic → Polars
 df_pd = bf["/imu/data"].to_pandas()            # or Pandas`}</CodeBlock>
 
           <h3 style={h3Style}>Stream a large topic without OOM</h3>
-          <CodeBlock>{`for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
-    process(chunk)
+          <CodeBlock>{`for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
+    print(chunk.height, "messages")            # chunk is a Polars DataFrame
 
-# Or with explicit-lifecycle Arrow IPC for filter/projection pushdown:
+# Or on disk as Arrow IPC, reading only the rows and columns asked for:
+import polars as pl
+
 with bf["/imu/data"].materialize_ipc_cache() as cache:
-    df = cache.scan().filter(pl.col("x") > 0).collect()`}</CodeBlock>
+    df = cache.scan().filter(pl.col("linear_acceleration.z") > 9.8).collect()`}</CodeBlock>
 
           <h3 style={h3Style}>Multi-stream sync</h3>
           <CodeBlock>{`synced = bf.sync(

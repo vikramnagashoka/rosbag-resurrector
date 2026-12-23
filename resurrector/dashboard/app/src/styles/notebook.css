@@ -1254,3 +1254,21 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-lib-badge.none { background: var(--nb-health-none-bg); color: var(--nb-health-none); }
 .nb-lib-meta { font-size: 11.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); margin-top: 8px; }
 .nb-lib-sub { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest3); margin-top: 3px; }
+
+/* A phone: the rail goes above the notebook instead of leaving it a third of
+   the width. What's needed to move around stays; the rest is on a laptop. */
+@media (max-width: 700px) {
+  .nb { flex-direction: column; }
+  .nb-rail { width: auto; flex: 0 0 auto; border-right: 0; border-bottom: 1px solid var(--nb-border); }
+  .nb-brand { padding: 10px 16px 4px; }
+  .nb-brand-sub, .nb-item-file, .nb-item-cells, .nb-railnav-label, .nb-status { display: none; }
+  .nb-list { flex: 0 1 auto; max-height: 20vh; }
+  .nb-list-item { padding: 6px 11px; }
+  .nb-railnav { flex-direction: row; overflow-x: auto; padding: 4px 10px; }
+  .nb-railnav-item { flex: 0 0 auto; gap: 4px; }
+  .nb-col { min-height: 0; }
+  .nb-header { flex-wrap: wrap; padding: 10px 16px; }
+  .nb-feed-inner, .nb-cmdbar-inner { padding: 12px 12px 14px; }
+  .nb-chips { flex-wrap: nowrap; overflow-x: auto; }
+  .nb-chip { flex: 0 0 auto; }
+}
