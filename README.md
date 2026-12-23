@@ -308,12 +308,13 @@ Install only what you need:
 pip install 'rosbag-resurrector[vision]'        # local CLIP semantic search (~2GB model)
 pip install 'rosbag-resurrector[vision-openai]' # OpenAI-backed semantic search (lighter)
 pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (image decoding needs no extra)
-pip install 'rosbag-resurrector[bridge-live]'   # live ROS 2 topic bridge (requires rclpy)
 pip install 'rosbag-resurrector[watch]'         # auto-index new bags as they appear
 pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[ros1]'          # ROS 1 .bag support via rosbags
 ```
+
+Live ROS 2 topics (`resurrector bridge live`) need no extra but a sourced ROS 2: see [Resurrector Bridge](#resurrector-bridge-plotjuggler-compatible-websocket-streaming).
 
 Run `resurrector doctor` any time to see which extras are active.
 
@@ -501,30 +502,49 @@ for c in clips:
 Stream bag data over WebSocket for real-time visualization — no DDS network config needed:
 
 ```bash
-# Replay a bag at 2x speed — opens built-in web viewer automatically
-resurrector bridge playback experiment.mcap --speed 2.0 --loop
+# Replay a bag at 2x, over and over. The built-in viewer opens in your browser.
+resurrector bridge playback experiment.mcap --speed 2.0 --loop --play
 
-# Connect PlotJuggler → WebSocket Client → ws://localhost:9090/ws
-
-# Stream live ROS2 topics (requires rclpy)
+# Relay topics of a running ROS 2 system (see "Live" below)
 resurrector bridge live --topic /imu/data --topic /joint_states
 ```
 
 **Two modes:**
-- **Playback** — replay recorded MCAP bags at configurable speed (0.1x–20x) with play/pause/seek
-- **Live** — subscribe to real ROS2 topics via rclpy and relay over WebSocket
+- **Playback**: replay a recorded bag at 0.1x to 20x, with play, pause and seek. Without `--play` it waits at the start of the bag until you press Play in the viewer, so a client that connects later misses nothing.
+- **Live**: subscribe to topics of a running ROS 2 system with rclpy. Without `--topic` it relays every topic, also ones that appear later. Each subscription takes its publisher's QoS, so latched topics like `/tf_static` arrive too.
 
-**PlotJuggler compatible** — uses the same flat JSON format PlotJuggler expects, so you can connect PlotJuggler's WebSocket client plugin directly. Also includes a built-in browser-based viewer with Plotly.js live plotting.
+rclpy comes with ROS 2, not from PyPI, so live mode needs a shell where ROS 2 is sourced and a venv with the Python that ROS 2 uses:
+
+```bash
+source /opt/ros/humble/setup.bash      # your distro; also your workspace's install/setup.bash
+python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
+~/resurrector-venv/bin/resurrector bridge live
+```
+
+**The built-in viewer** at `http://127.0.0.1:9090/` plots the topics you tick. It needs no internet.
+
+**PlotJuggler** 3.16 or newer connects directly (checked with 3.17.2, from `apt install ros-humble-plotjuggler-ros`):
+
+1. Start the bridge.
+2. In PlotJuggler, under **Streaming**, choose **PlotJuggler Bridge** and press **Start**.
+3. Leave the URL at `ws://127.0.0.1:9090` and press **Connect**. The bridge's topics appear.
+4. Select topics and press **Subscribe**, then drag series onto the plot.
+
+PlotJuggler gets the messages as recorded and decodes them itself. When a bag loops or you seek back, its time axis runs on. Topics with a `wstring` field aren't offered, because they crash PlotJuggler 3.17.2.
+
+**What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS.
+
+**Who can connect:** only this machine. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password.
 
 **REST API for playback control:**
 ```
-POST /api/playback/play          Start/resume
+POST /api/playback/play          Start or resume; at the end of the bag, start again
 POST /api/playback/pause         Pause
-POST /api/playback/seek?t=5.0    Seek to timestamp
-POST /api/playback/speed?v=2.0   Set speed
-GET  /api/topics                 Discover available topics
-GET  /api/status                 Playback state + progress
-WS   /ws                        Data stream (PlotJuggler format)
+POST /api/playback/seek?t=5.0    Go to 5 s after the bag's start (or to an epoch time inside the bag)
+POST /api/playback/speed?v=2.0   Set the speed, 0.1 to 20
+GET  /api/topics                 The topics and what each leaves out
+GET  /api/status                 State, position, speed, dropped messages
+WS   /ws                         Data stream: flat JSON, or PlotJuggler's protocol when PlotJuggler connects
 ```
 
 ### Multi-Stream Synchronization
@@ -943,8 +963,9 @@ npm install && npm run build
 | test_compressed_image | CompressedImage CDR parsing, decoding, iter_images |
 | test_export_frames | PNG/JPEG sequences, MP4 video, subsampling |
 | test_vision | FrameSampler, CLIPEmbedder, FrameSearchEngine (auto-skip) |
-| test_bridge_protocol | PlotJuggler encoding, key format, list expansion |
-| test_bridge_buffer | Ring buffer put/get, overflow, multi-consumer, threading |
+| test_bridge_protocol | Flat JSON encoding, key format, list expansion, NaN, what is left out |
+| test_bridge_plotjuggler | PlotJuggler's bridge protocol: replies, schemas, binary frames, time over loops |
+| test_bridge_buffer | Per-client queue: even thinning, drop counts, bounds, rate cap |
 | test_bridge_playback | Playback engine: play, pause, resume, speed re-anchoring, topic filter, behind-schedule yielding, `--loop` with an empty filter, replay after a final-message pause |
 | test_bridge_server | REST API: topics, metadata, status, playback controls |
 

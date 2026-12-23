@@ -170,6 +170,18 @@ export interface BridgeStatus {
   return_code?: number
 }
 
+// The bridge's own /api/status, read through the proxy.
+export interface BridgePlayback {
+  mode: string
+  state: 'stopped' | 'playing' | 'paused' | 'running'
+  speed: number
+  progress: number
+  position_sec?: number
+  duration_sec?: number
+  waiting?: string[]
+  error?: string
+}
+
 // v0.5.0 — 3D scene types
 export interface SceneTopics {
   tf: string[]
