@@ -216,3 +216,105 @@ def test_dashboard_serves_camera_frames(smoke_bag, tmp_path, monkeypatch):
             assert img.format == "JPEG"
             if size is not None:
                 assert img.size == size
+
+
+# ---------------------------------------------------------------- agent tools
+#
+# What `resurrector agent install` and the Claude Code plugin depend on: the
+# installed console script serves MCP, and the skills ship in the wheel.
+
+SKILLS = ("resurrector-ci-gate", "resurrector-custom-messages", "resurrector-dataset",
+          "resurrector-python", "resurrector-triage")
+
+
+def _resurrector_argv() -> list[str]:
+    """This install's console script (what agent install writes), else ``python -m resurrector``."""
+    import os
+    import sys
+
+    for name in ("resurrector", "resurrector.exe"):
+        script = Path(sys.executable).parent / name
+        if script.is_file() and os.access(script, os.X_OK):
+            return [str(script)]
+    return [sys.executable, "-m", "resurrector"]
+
+
+def test_mcp_server_answers_over_stdio(smoke_bag, tmp_path):
+    """`resurrector mcp` from the installed wheel answers list_tools and a tool call.
+
+    Would catch: `mcp` missing from the base install, the `mcp` command
+    missing from the console script, or anything printing on stdout before
+    the handshake (it would break the JSON-RPC stream).
+    """
+    import json
+    import os
+
+    import anyio
+    from mcp import Client
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    argv = _resurrector_argv()
+    params = StdioServerParameters(
+        command=argv[0], args=[*argv[1:], "mcp", "--out", str(tmp_path / "out")],
+        env={**os.environ, "RESURRECTOR_HOME": str(tmp_path / "home"),
+             "RESURRECTOR_ALLOWED_ROOTS": os.pathsep.join([str(smoke_bag.parent), str(tmp_path)])},
+        cwd=str(tmp_path),
+    )
+
+    async def session():
+        with open(tmp_path / "server.stderr", "w") as errlog:
+            async with Client(stdio_client(params, errlog=errlog)) as client:
+                names = {t.name for t in (await client.list_tools()).tools}
+                prompts = {p.name for p in (await client.list_prompts()).prompts}
+                result = await client.call_tool("bag_summary", {"bag": str(smoke_bag)})
+                return names, prompts, json.loads(result.content[0].text)
+
+    names, prompts, summary = anyio.run(session)
+    assert {"bag_summary", "health_check", "read_series", "export", "load_definitions"} <= names
+    assert len(names) == 13, sorted(names)
+    assert {s.removeprefix("resurrector-") for s in SKILLS} <= prompts
+    assert "/imu/data" in {t["topic"] for t in summary["topics"]}
+
+
+def test_skills_ship_in_the_wheel():
+    """Each skill's SKILL.md, generated tool reference and scripts are package data.
+
+    Would catch: `resurrector/agent/skills/**` dropping out of
+    [tool.setuptools.package-data]; agent install would then install the
+    MCP server with no skills, and the plugin would point at nothing.
+    """
+    from importlib.resources import files
+
+    root = files("resurrector.agent") / "skills"
+    for name in SKILLS:
+        skill = root / name
+        assert (skill / "SKILL.md").is_file(), name
+        assert (skill / "SKILL.md").read_text(encoding="utf-8").startswith(f"---\nname: {name}\n"), name
+        assert (skill / "references" / "tools.md").is_file(), name
+    assert (root / "resurrector-python" / "scripts" / "chunked_template.py").is_file()
+
+
+def test_agent_install_print_for_claude(tmp_path):
+    """`agent install --print --for claude` shows the server entry and the skills, and writes nothing.
+
+    Would catch: the installer not finding the skills in an installed wheel,
+    or --print writing files.
+    """
+    import json
+    import os
+    import subprocess
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "RESURRECTOR_HOME": str(tmp_path / "rhome")}
+    proc = subprocess.run([*_resurrector_argv(), "agent", "install", "--print", "--for", "claude"],
+                          cwd=ws, env=env, capture_output=True, text=True, timeout=120,
+                          stdin=subprocess.DEVNULL)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = proc.stdout
+    assert "mcpServers.resurrector in .mcp.json" in out
+    for name in SKILLS:
+        assert f".claude/skills/{name}" in out, name
+    entry = json.loads(out[out.index("{"):out.index("\nWould add skill")])
+    assert entry["resurrector"]["args"][0] == "mcp"
+    assert list(ws.iterdir()) == []

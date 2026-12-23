@@ -7,8 +7,10 @@
 // (GET /api/system/paths: cli_command, cli_shell). Pages append their
 // arguments, quoted here for that shell.
 //
-// Teaching text (the Help pages, cell guides) keeps the bare name: it
-// documents the command, with placeholder arguments nobody runs as-is.
+// Teaching text (the Help pages' reference tables, cell guides) keeps the
+// bare name: it documents the command, with placeholder arguments nobody
+// runs as-is. The Help page's agent card uses the prefix: its commands run
+// as shown.
 
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
@@ -45,22 +47,33 @@ export function cliLine(prefix: CliPrefix, ...args: string[]): string {
   return [prefix.command, ...args.map(a => quoteArg(a, prefix.shell))].join(' ')
 }
 
-// One request per page load, shared by every component that shows a command.
-let pending: Promise<CliPrefix> | null = null
+// How the prefix was settled: the server's answer, or the fallback after
+// the request failed. The Help page's agent card says more when it failed.
+export type CliPrefixStatus = 'loading' | 'loaded' | 'failed'
 
-export function loadCliPrefix(): Promise<CliPrefix> {
+// One request per page load, shared by every component that shows a command.
+let pending: Promise<{ prefix: CliPrefix, status: CliPrefixStatus }> | null = null
+
+function loadCliPrefixState(): Promise<{ prefix: CliPrefix, status: CliPrefixStatus }> {
   if (!pending) {
     pending = api.getSystemPaths().then(
-      (p): CliPrefix => p.cli_command
-        ? { command: p.cli_command, shell: p.cli_shell === 'powershell' ? 'powershell' : 'posix' }
-        : FALLBACK_CLI,
+      p => ({
+        prefix: p.cli_command
+          ? { command: p.cli_command, shell: p.cli_shell === 'powershell' ? 'powershell' : 'posix' }
+          : FALLBACK_CLI,
+        status: 'loaded' as const,
+      }),
       () => {
         pending = null // let the next component that mounts ask again
-        return FALLBACK_CLI
+        return { prefix: FALLBACK_CLI, status: 'failed' as const }
       },
     )
   }
   return pending
+}
+
+export function loadCliPrefix(): Promise<CliPrefix> {
+  return loadCliPrefixState().then(s => s.prefix)
 }
 
 export function resetCliPrefixForTests() {
@@ -77,14 +90,19 @@ export function addVersionHint(prefix: CliPrefix, name: string): string {
   return `${cliLine(prefix, 'dataset', 'add-version', name, '1.0')} -b <bag> …`
 }
 
-export function useCliPrefix(): CliPrefix {
-  const [prefix, setPrefix] = useState<CliPrefix>(FALLBACK_CLI)
+export function useCliPrefixState(): { prefix: CliPrefix, status: CliPrefixStatus } {
+  const [state, setState] = useState<{ prefix: CliPrefix, status: CliPrefixStatus }>(
+    { prefix: FALLBACK_CLI, status: 'loading' })
   useEffect(() => {
     let live = true
-    loadCliPrefix().then(p => { if (live) setPrefix(p) })
+    loadCliPrefixState().then(s => { if (live) setState(s) })
     return () => { live = false }
   }, [])
-  return prefix
+  return state
+}
+
+export function useCliPrefix(): CliPrefix {
+  return useCliPrefixState().prefix
 }
 
 // `cli('index-frames', bagPath)` → the command that runs this install.

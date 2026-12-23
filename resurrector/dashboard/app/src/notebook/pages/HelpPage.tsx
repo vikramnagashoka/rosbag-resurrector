@@ -1,6 +1,7 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
 import NotebookPageShell from '../NotebookPageShell'
+import AgentCard from './AgentCard'
 
 // Warm-themed port of the classic Help & Docs page. Same content, notebook
 // paper palette. Intra-app links point at the notebook surfaces (/n/...)
@@ -46,6 +47,8 @@ export default function HelpPage() {
             <C>~/.resurrector/</C> and you're set.
           </p>
         </section>
+
+        <AgentCard />
 
         <section className="nb-panel nb-doc-card" id="tour">
           <h2 className="nb-doc-h2">Notebook tour</h2>

@@ -199,9 +199,12 @@ def test_pyinstaller_writes_where_the_package_script_reads(checkout, env, target
     [distpath] = _values(args, "--distpath")
     assert _same(distpath, checkout / _script_dist(package))
     data = {dest: src for src, dest in (spec.split(":") for spec in _values(args, "--add-data"))}
-    for dest in ("resurrector/dashboard/static", "resurrector/bridge/web"):
+    # The agent skills: without them the frozen `resurrector mcp` serves no
+    # prompts and `agent install` installs no skills.
+    for dest in ("resurrector/dashboard/static", "resurrector/bridge/web", "resurrector/agent/skills"):
         assert dest in data, args
         assert _same(cwd / data[dest], checkout / dest)
+    assert {"mcp", "mcp_types", "cryptography"} <= set(_values(args, "--hidden-import")), args
 
     scripts = [argv[1] for argv in _commands(result.stdout) if argv[0] == "bash"]
     if target == "build-base":
@@ -686,3 +689,45 @@ def test_launcher_asks_python_from_outside_the_checkout(tmp_path, stub_log):
     result = _run_launcher(tmp_path, stub_log, home, [released], cwd=REPO_ROOT)
     assert result.returncode == 0, result.stderr
     assert _all_from(_launcher_calls(stub_log), venv_bin)
+
+
+# ---------------------------------------------------------------- smoke_frozen.py
+#
+# The release jobs run packaging/smoke_frozen.py on the built DMG / .deb
+# executable. It speaks to any resurrector executable, so here it runs on
+# this install's console script.
+
+
+def _this_install_executable() -> Path:
+    for name in ("resurrector", "resurrector.exe"):
+        script = Path(sys.executable).parent / name
+        if script.is_file() and os.access(script, os.X_OK):
+            return script
+    pytest.skip("no resurrector console script next to this python")
+
+
+def _smoke_frozen(exe: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(REPO_ROOT / "packaging" / "smoke_frozen.py"), str(exe)],
+                          capture_output=True, text=True, timeout=300)
+
+
+def test_smoke_frozen_passes_on_a_working_install():
+    """Would catch: the release smoke failing every build because its own checks are wrong."""
+    proc = _smoke_frozen(_this_install_executable())
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "13 tools, 5 prompts" in proc.stdout
+    assert "server entry + 5 skills, nothing written" in proc.stdout
+
+
+@pytest.mark.skipif(BASH is None, reason="needs a POSIX shell for the noisy wrapper")
+def test_smoke_frozen_fails_on_stdout_noise(tmp_path):
+    """Would catch: the smoke passing an executable that prints on stdout before the
+    handshake (a host sees a broken JSON-RPC stream)."""
+    noisy = tmp_path / "noisy"
+    noisy.mkdir()
+    exe = noisy / "resurrector"
+    exe.write_text(f"#!/bin/sh\necho 'loading...'\nexec {shlex.quote(str(_this_install_executable()))} \"$@\"\n")
+    exe.chmod(0o755)
+    proc = _smoke_frozen(exe)
+    assert proc.returncode == 1
+    assert "non-JSON on stdout" in proc.stderr

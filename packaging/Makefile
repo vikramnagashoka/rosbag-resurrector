@@ -8,6 +8,7 @@
 #   make ubuntu           Build the executable and the .deb (Linux only)
 #   make macos-release    Same as macos (the name CI runs)
 #   make ubuntu-release   Same as ubuntu (the name CI runs)
+#   make smoke-frozen     MCP handshake + agent install --print on the built executable
 #   make obfuscate        Run Pyarmor obfuscation only
 #   make clean            Remove build artifacts
 #
@@ -19,7 +20,7 @@
 #   Ubuntu: sudo gem install fpm
 
 .PHONY: all build-base macos ubuntu macos-release ubuntu-release obfuscate clean \
-	check-platform check-macos check-linux
+	check-platform check-macos check-linux smoke-frozen
 
 # The repo root, from this file's path, computed in the shell so a path with
 # spaces stays one string. make's dir/abspath split on spaces, which pointed
@@ -60,6 +61,12 @@ obfuscate:
 
 # The one PyInstaller recipe. $(1) is the dist folder the packaging script
 # reads: create_dmg.sh reads dist/macos, build_deb.sh reads dist/ubuntu.
+#
+# The agent skills are data files, so they need --add-data: without it the
+# frozen `resurrector mcp` serves no prompts and `agent install` installs no
+# skills. mcp, mcp_types and cryptography are found by import analysis today;
+# naming them keeps `resurrector mcp` working if an import moves behind
+# importlib. `make smoke-frozen` checks the result.
 define build_binary
 @test -f "$(SRC)/dashboard/static/index.html" || { \
 	echo "Error: no dashboard build in $(SRC)/dashboard/static." >&2; \
@@ -73,6 +80,7 @@ cd "$(ROOT)" && pyinstaller \
 	--workpath "$(DIST)/build" \
 	--add-data "resurrector/bridge/web:resurrector/bridge/web" \
 	--add-data "resurrector/dashboard/static:resurrector/dashboard/static" \
+	--add-data "resurrector/agent/skills:resurrector/agent/skills" \
 	--collect-submodules resurrector \
 	--hidden-import uvicorn.workers \
 	--hidden-import uvicorn.logging \
@@ -84,6 +92,9 @@ cd "$(ROOT)" && pyinstaller \
 	--hidden-import polars \
 	--hidden-import duckdb \
 	--hidden-import starlette.responses \
+	--hidden-import mcp \
+	--hidden-import mcp_types \
+	--hidden-import cryptography \
 	--exclude-module torch \
 	--exclude-module sentence_transformers \
 	--exclude-module cv2 \
@@ -94,6 +105,12 @@ endef
 
 build-base: check-platform
 	$(call build_binary,$(PLATFORM))
+
+# A stdio MCP handshake (tools, prompts, one call) and `agent install
+# --print` against the built executable. Needs a Python with resurrector
+# installed, for the sample bag.
+smoke-frozen: check-platform
+	cd "$(ROOT)" && python packaging/smoke_frozen.py "$(DIST)/$(PLATFORM)/resurrector"
 
 # --- Packages ---
 #

@@ -59,6 +59,9 @@ jobs:
         working-directory: packaging
         run: make macos-release VERSION=${{ steps.version.outputs.version }}
 
+      - name: Smoke the frozen executable (MCP handshake, agent install --print)
+        run: python packaging/smoke_frozen.py dist/macos/resurrector
+
       - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
@@ -112,6 +115,9 @@ jobs:
       - name: Build Ubuntu package
         working-directory: packaging
         run: make ubuntu-release VERSION=${{ steps.version.outputs.version }}
+
+      - name: Smoke the frozen executable (MCP handshake, agent install --print)
+        run: python packaging/smoke_frozen.py dist/ubuntu/resurrector
 
       - name: Upload DEB
         uses: actions/upload-artifact@v4

@@ -44,6 +44,7 @@ flowchart LR
         API[FastAPI dashboard]
         NB[React notebook UI<br/>every capability = a cell]
         BR[PlotJuggler WS bridge]
+        AG[agent tools<br/>MCP server · resurrector tool<br/>skills]
     end
     BAG[(.mcap / .bag / .db3)] --> PA --> BF
     BAG --> SC
@@ -55,6 +56,8 @@ flowchart LR
     BF --> API --> NB
     CLI --> BF
     BR --> BAG
+    BF --> AG
+    HC --> AG
 ```
 
 One mental model: **`BagFrame` is the front door, chunks are the currency.**
@@ -148,6 +151,66 @@ infrastructure — a linked time cursor, collapse/guide/delete chrome, a command
 palette that falls back to "run as query" for unrecognized input. The claim
 this makes about scaling: the surface grows by adding cell renderers, and the
 Playwright e2e suite (behavioral + visual baselines) grows a spec per cell.
+
+### 6. Agent tools: one implementation, bounded output
+
+`resurrector/agent/` gives coding agents (Claude Code, Codex, Cursor, VS Code
+Copilot) thirteen tools over the same core: `bag_summary`, `health_check`,
+`topic_stats`, `read_series`, `find_events`, `explain_window`, `get_frame`,
+`sync_topics`, `export`, `compare_bags`, `run_qc`, `find_bags` and
+`load_definitions`.
+
+```
+            resurrector/agent/tools.py   (registry: typed args in, JSON-able dicts out)
+               |                    |                       |
+   resurrector mcp (server.py)   resurrector tool NAME   --json on info, health, list, ...
+   stdio, or HTTP on 127.0.0.1   same JSON on stdout     (the tool's dict where one exists)
+               |
+   skills/*/SKILL.md (also served as MCP prompts) call the tools, or the CLI without MCP
+               |
+   installed by: resurrector agent install (install.py) | Claude Code plugin | npx skills add
+```
+
+- **One implementation.** `tools.py` holds every tool and its registry entry
+  (description, argument schema, read-only flag). The MCP server, `resurrector
+  tool` and the read commands' `--json` all call it, so an agent gets the same
+  result whichever surface it reaches. `scripts/gen_agent_docs.py` writes each
+  skill's `references/tools.md` from the registry, and a test fails when it's
+  stale.
+- **The output contract, next to the memory contract.** A tool's output is
+  bounded by a configured size, not by bag, topic or export size: 24 KB of
+  JSON per result (`RESURRECTOR_AGENT_MAX_BYTES`). Each tool caps its own lists
+  (topics 200, issues 50, events 50, series 2000 points); `budget.finalize`
+  measures the result as sent (`json.dumps`, so a CJK character costs 6
+  bytes) and halves the biggest list or topic mapping until it fits, then
+  lists nested inside entries, marking each trim with the total and the
+  argument that gets the rest. Anything bigger (synced tables, exports, frames) goes to a file under
+  the output folder and the result returns the path and a five-row preview.
+  The memory-regression job runs each streaming tool on a 100 s and an 800 s
+  synthetic bag and checks both bounds: bytes under budget, and peak memory
+  under a cap that doesn't grow with the bag. A new tool adds a case.
+- **Errors are data.** Every failure comes back as JSON with a `code`
+  (`undecodable_topics`, `large_topic`, `path_not_allowed`, `timeout_risk`,
+  ...) and a hint naming the follow-up call. A topic with no usable message
+  definition is asked about through MCP elicitation where the host supports
+  it (load `.msg` definitions, health only, or stop), and returned as that
+  error otherwise.
+- **The localhost model, unchanged.** Tools read only under the allowed roots
+  and write only under the output folder. `load_definitions` takes `.msg`
+  folders, never Python. Strings from the bag are cut to 200 characters and
+  the server's instructions call them data. stdout carries only the protocol:
+  `tools.call` runs each tool with stdout pointed at stderr.
+- **Long calls.** Hosts cut tool calls off (Codex at 60 s by default).
+  `agent install` sets `RESURRECTOR_TOOL_TIMEOUT` to the timeout it writes for
+  the host, and a call estimated to run past it is refused up front with
+  `timeout_risk` and the terminal command that does the same work. Long tools
+  report MCP progress and stop at the next chunk when the host cancels.
+
+*Tradeoff:* the agent never writes the DuckDB index. DuckDB lets only one
+process open a file read-write, and the dashboard may hold it, so
+`find_bags` reads the index read-only and falls back to walking the folder.
+That costs a scan on big folders; it buys an MCP server that never blocks or
+corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 

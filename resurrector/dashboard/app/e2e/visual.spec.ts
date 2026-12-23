@@ -113,6 +113,28 @@ test.describe('Visual baselines', () => {
     }
   })
 
+  test('Notebook Help page with the agent card', async ({ page }) => {
+    // Would catch: the agent card's tabs, command rows, copy buttons or
+    // "Then" block losing their layout, and drift in the cards around it.
+    //
+    // A fresh browser context, so storage is empty and Claude Code is the
+    // tab a first visit sees. The command prefix is pinned: the real one
+    // names this run's temp index and this machine's venv.
+    await page.route(/\/api\/system\/paths(\?|$)/, async route => {
+      const real = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...real, cli_command: '/opt/venv/bin/resurrector', cli_shell: 'posix' } })
+    })
+    // Tall enough for the whole page: the notebook shell scrolls inside
+    // its main column, so fullPage alone would stop at the viewport.
+    await page.setViewportSize({ width: 1280, height: 3400 })
+    await page.goto('/n/help')
+    await expect(page.locator('section#agent code', { hasText: 'agent install' }))
+      .toHaveText('/opt/venv/bin/resurrector agent install --for claude')
+    await page.evaluate(() => (document as any).fonts?.ready)
+    await page.waitForTimeout(300)
+    await expect(page).toHaveScreenshot('notebook-help.png', { fullPage: true })
+  })
+
   test('Notebook workspace shell (v0.8 overhaul)', async ({ page }) => {
     // Would catch: regressions in the warm-paper notebook chrome — rail,
     // header, empty feed, command bar. Static data in PR 0, so fully
