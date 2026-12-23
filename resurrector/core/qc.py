@@ -30,9 +30,11 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.exceptions import bag_problem
 from resurrector.core.paths import user_path
 from resurrector.ingest.health_check import HealthIssue
 from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.scanner import _log_unreadable, bags_at, is_bag_path
 
 
 Severity = Literal["info", "warning", "error"]
@@ -176,7 +178,7 @@ def qc_single_bag(
                 code="bag_unreadable",
                 bag=str(bag_path),
                 topic=None,
-                message=f"Could not open bag: {type(e).__name__}: {e}",
+                message=f"Could not read the bag: {bag_problem(e)}",
             )],
         )
 
@@ -384,11 +386,24 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
 
 
 def bag_files(bags: list[str | Path]) -> list[Path]:
-    """The files :func:`run_qc` checks: ``bags``, with each folder's .mcap files in its place."""
+    """The bags :func:`run_qc` checks: ``bags``, with every bag under a folder
+    in the folder's place, as ``resurrector scan`` finds them."""
     files: list[Path] = []
     for b in bags:
         p = user_path(b)
-        files.extend(sorted(p.rglob("*.mcap")) if p.is_dir() else [p])
+        if not p.is_dir():
+            files.append(p)
+            continue
+        unread: list[Path] = []  # listed too: the check says what's wrong with each
+
+        def skipped(path: Path, error: OSError) -> None:
+            if is_bag_path(path):
+                unread.append(path)
+            else:
+                _log_unreadable(path, error)
+
+        found = bags_at(p, skipped)
+        files.extend(sorted({*found, *unread}))
     return files
 
 
@@ -402,7 +417,7 @@ def run_qc(
 
     Args:
         bags: List of bag paths (or directory paths — directories are
-            recursed for .mcap files).
+            recursed for bags in every format).
         detect_anomalies: When True, additionally run the relative
             cross-bag outlier pass (``resurrector.core.anomaly``) and
             attach its issues + ranked "most suspicious bag" list. No-op
@@ -432,7 +447,9 @@ def run_qc(
 
     # Cross-bag QC — only on bags that opened cleanly
     bag_metas: list[tuple[str, Any]] = []
-    for p in resolved:
+    for p, result in zip(resolved, bag_results):
+        if any(i.code in ("bag_missing", "bag_unreadable") for i in result.issues):
+            continue
         try:
             parser = parse_bag(p)
             meta = parser.get_metadata()

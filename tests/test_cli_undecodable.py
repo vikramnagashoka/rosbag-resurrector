@@ -146,3 +146,39 @@ def test_info_says_nothing_when_all_decode(bag, msg_dir):
     custom_decoders.load_decoders(msg_dir)
     r = runner.invoke(app, ["info", str(bag)])
     assert "can't be decoded" not in r.output
+
+
+@pytest.mark.parametrize("command", ["info", "quicklook"])
+def test_info_and_quicklook_take_the_flag_they_name(bag, msg_dir, command):
+    """Would have caught: "No such option: --decoders", right after the hint to pass it."""
+    r = runner.invoke(app, [command, str(bag), "--decoders", str(msg_dir)])
+    assert r.exit_code == 0, r.output
+    assert "can't be decoded" not in r.output and "acme_msgs" not in r.output.split("/gizmo")[0]
+
+
+def test_definitions_arent_suggested_where_they_cant_help(tmp_path):
+    """Would have caught: --decoders offered for a topic that isn't ROS data at all."""
+    from mcap.writer import Writer
+
+    path = tmp_path / "json.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        channel = w.register_channel("/state", "json", w.register_schema("state", "jsonschema", b"{}"))
+        w.add_message(channel, log_time=1, publish_time=1, data=b"{}")
+        w.finish()
+    for args in (["info", str(path)], ["export", str(path), "-o", str(tmp_path / "out")]):
+        r = runner.invoke(app, args)
+        assert "/state" in r.output and "--decoders" not in r.output, r.output
+
+
+def test_an_export_fails_when_no_message_decodes(bag, tmp_path):
+    """Would have caught: "Exported to out", exit 0, for a table with only timestamp_ns in it."""
+    wrong = tmp_path / "ws" / "acme_msgs" / "msg"
+    wrong.mkdir(parents=True)
+    (wrong / "Gizmo.msg").write_text("float64[500] values\n")
+    out = tmp_path / "out"
+    r = runner.invoke(app, ["export", str(bag), "-t", "/gizmo", "-o", str(out), "--decoders", str(tmp_path / "ws")])
+    assert r.exit_code == 1 and _files(out) == []
+    assert "No message on /gizmo could be decoded as acme_msgs/msg/Gizmo" in r.output.replace("\n", " ")
+    assert "Traceback" not in r.output

@@ -28,13 +28,16 @@ from starlette.responses import StreamingResponse
 from resurrector.core import invocation
 from resurrector.core.exceptions import (
     ClipModelError,
+    ConversionError,
     DatasetExistsError,
+    DecodeFailedError,
     InvalidDatasetVersionError,
     LeRobotFrameShapeError,
     PathNotAllowedError,
     ResurrectorError,
     UnsupportedImageEncodingError,
     UndecodableTopicError,
+    UnreadableBagError,
 )
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
@@ -291,28 +294,17 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
 
     # Index the new bag so it shows up in the Library + CompareRuns
     # without requiring a separate scan.
+    from resurrector.ingest.indexer import index_bag
     from resurrector.ingest.scanner import scan_path
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.core.bag_frame import BagFrame
-    from resurrector.ingest.frame_index import build_frame_offsets, image_topics
 
     index = _get_index()
     try:
         scanned_files = scan_path(output)
         if not scanned_files:
             raise HTTPException(500, "Generated bag was not scannable")
-        scanned = scanned_files[0]
-        parser = parse_bag(output)
-        metadata = parser.get_metadata()
-        bag_id = index.upsert_bag(scanned, metadata)
-        bf = BagFrame(output)
-        index.update_health_score(bag_id, bf.health_report().score)
-
-        # Pre-build frame offsets so the dashboard's image viewer + frame
-        # endpoint are O(1) when the user explores this bag.
-        img_topics = image_topics(output)
-        if img_topics:
-            build_frame_offsets(index, bag_id, output, topics=img_topics)
+        # With frame offsets, so the image viewer and the frame endpoint
+        # are O(1) when the user explores this bag.
+        bag_id, _ = index_bag(index, scanned_files[0], frame_offsets=True)
     finally:
         index.close()
 
@@ -733,8 +725,8 @@ async def get_synced_data(
         bf = BagFrame(bag["path"])
         try:
             df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
-        except UndecodableTopicError:
-            raise  # its own handler names the topics
+        except (UndecodableTopicError, UnreadableBagError):
+            raise  # their own handlers name the topics, or the bag and what's wrong with it
         except KeyError as e:
             raise HTTPException(404, str(e.args[0]))
         except ValueError as e:
@@ -908,6 +900,16 @@ async def _export_error_handler(request: Request, exc: ExportError) -> JSONRespo
     return JSONResponse(status_code=422, content={"detail": _export_error_detail(exc)})
 
 
+@app.exception_handler(UnreadableBagError)
+@app.exception_handler(ConversionError)
+@app.exception_handler(DecodeFailedError)
+async def _unreadable_bag_handler(request: Request, exc: Exception) -> JSONResponse:
+    """The bag is damaged, unfinished, needs a converter this machine
+    doesn't have, or has a topic no message of which decodes: 422 that says
+    which, and what to do."""
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
 def _undecodable_detail(topics: list) -> dict[str, Any]:
     """The ``detail`` of a 422 for topics the dashboard can't decode."""
     n = len(topics)
@@ -948,6 +950,7 @@ async def bag_decoders(bag_id: int) -> dict[str, Any]:
     notice).
     """
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.exceptions import bag_problem
     from resurrector.ingest.custom_decoders import loaded_paths
 
     index = _get_index()
@@ -964,7 +967,7 @@ async def bag_decoders(bag_id: int) -> dict[str, Any]:
         raise HTTPException(404, f"Bag file is missing: {bag['path']}")
     except (NotImplementedError, ValueError, OSError) as e:
         # A .db3 without `ros2` to convert it, or a file cut off mid-write.
-        raise HTTPException(422, f"Can't read {bag['path']}: {e}")
+        raise HTTPException(422, f"Can't read {bag['path']}: {bag_problem(e)}")
     return {
         "undecodable": _undecodable_detail(found)["topics"],
         "loaded_paths": [str(p) for p in loaded_paths()],
@@ -1134,21 +1137,18 @@ async def trigger_scan(
 
 
 def _classify_scan_error(file_path: Path, exc: Exception) -> dict[str, Any]:
-    """Tag scan errors with a ``kind`` so the frontend can route the right
-    install banner. Returns the error dict the scan endpoint surfaces.
+    """The error dict the scan endpoint surfaces: what's wrong in the CLI's
+    words, and a ``kind`` so the frontend can route the right install banner.
 
-    Recognized kinds: ``ros1_convert_unavailable`` (.bag file but the
-    ``mcap`` CLI is missing), ``ros2_convert_unavailable`` (.db3 / dir
-    bag but no ROS 2 install on PATH), ``unknown`` (everything else).
+    Recognized kinds: ``ros1_convert_unavailable`` (nothing here converts a
+    .bag), ``ros2_convert_unavailable`` (no ROS 2 on PATH, or one that can't
+    write MCAP, for a .db3 file or folder), ``unknown`` (everything else).
     """
-    msg = str(exc)
-    suffix = file_path.suffix.lower()
-    kind = "unknown"
-    if suffix == ".bag" and ("mcap" in msg or "convert" in msg.lower()):
-        kind = "ros1_convert_unavailable"
-    elif (suffix == ".db3" or file_path.is_dir()) and "ros2" in msg.lower():
-        kind = "ros2_convert_unavailable"
-    return {"file": str(file_path), "error": msg, "kind": kind}
+    from resurrector.core.exceptions import ConversionError, bag_problem
+
+    missing = exc.missing if isinstance(exc, ConversionError) else None
+    kind = {None: "unknown", "mcap": "ros1_convert_unavailable"}.get(missing, "ros2_convert_unavailable")
+    return {"file": str(file_path), "error": bag_problem(exc), "kind": kind}
 
 
 def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -1172,8 +1172,7 @@ def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
 
 async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
     """Blocking scan (original behavior)."""
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.indexer import index_bag
 
     files, errors = _scan_files(scan_path_obj)
     skipped = len(errors)
@@ -1183,13 +1182,7 @@ async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
     try:
         for scanned in files:
             try:
-                parser = parse_bag(scanned.path)
-                metadata = parser.get_metadata()
-                bag_id = index.upsert_bag(scanned, metadata)
-
-                bf = BagFrame(scanned.path)
-                report = bf.health_report()
-                index.update_health_score(bag_id, report.score)
+                index_bag(index, scanned)
                 indexed += 1
             except Exception as e:
                 errors.append(_classify_scan_error(scanned.path, e))
@@ -1205,8 +1198,7 @@ async def _scan_blocking(scan_path_obj: Path) -> dict[str, Any]:
 
 async def _scan_stream(scan_path_obj: Path):
     """Stream scan progress as Server-Sent Events."""
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.indexer import index_bag
 
     files, errors = _scan_files(scan_path_obj)
     skipped = len(errors)
@@ -1221,13 +1213,7 @@ async def _scan_stream(scan_path_obj: Path):
     try:
         for i, scanned in enumerate(files, start=skipped):
             try:
-                parser = parse_bag(scanned.path)
-                metadata = parser.get_metadata()
-                bag_id = index.upsert_bag(scanned, metadata)
-
-                bf = BagFrame(scanned.path)
-                report = bf.health_report()
-                index.update_health_score(bag_id, report.score)
+                _, report = index_bag(index, scanned)
                 indexed += 1
 
                 yield f"data: {json.dumps({'event': 'indexed', 'file': scanned.path.name, 'health': report.score, 'progress': i + 1, 'total': total})}\n\n"
@@ -1258,9 +1244,8 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     ``filename`` (query) carries the original name + extension so we can
     reject non-bag files up front and keep a human-readable path.
     """
+    from resurrector.ingest.indexer import index_bag
     from resurrector.ingest.scanner import scan_path, BAG_EXTENSIONS
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.core.bag_frame import BagFrame
     import uuid
 
     name = Path(filename).name
@@ -1309,12 +1294,7 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     try:
         scanned = scanned_files[0]
         try:
-            parser = parse_bag(scanned.path)
-            metadata = parser.get_metadata()
-            bag_id = index.upsert_bag(scanned, metadata)
-            bf = BagFrame(scanned.path)
-            report = bf.health_report()
-            index.update_health_score(bag_id, report.score)
+            bag_id, _ = index_bag(index, scanned)
         except Exception as e:
             shutil.rmtree(dest_dir, ignore_errors=True)
             err = _classify_scan_error(scanned.path, e)
@@ -1341,8 +1321,7 @@ def _scan_job_worker(scan_path_str: str):
     so it must be fully synchronous — no asyncio here.
     """
     def worker(progress) -> dict[str, Any]:
-        from resurrector.ingest.parser import parse_bag
-        from resurrector.core.bag_frame import BagFrame
+        from resurrector.ingest.indexer import index_bag
 
         scan_path_obj = _validate_path(scan_path_str)
         files, errors = _scan_files(scan_path_obj)
@@ -1354,12 +1333,7 @@ def _scan_job_worker(scan_path_str: str):
         try:
             for i, scanned in enumerate(files, start=skipped):
                 try:
-                    parser = parse_bag(scanned.path)
-                    metadata = parser.get_metadata()
-                    bag_id = index.upsert_bag(scanned, metadata)
-                    bf = BagFrame(scanned.path)
-                    report = bf.health_report()
-                    index.update_health_score(bag_id, report.score)
+                    index_bag(index, scanned)
                     indexed += 1
                 except Exception as e:  # noqa: BLE001
                     errors.append(_classify_scan_error(scanned.path, e))

@@ -74,6 +74,11 @@ _BUILTIN_TYPES = {
     "builtin_interfaces/Duration": "int32 sec\nuint32 nanosec\n",
 }
 
+# ROS 1's own primitives (:mod:`resurrector.ingest.ros1msg`), in ROS 2 terms.
+_ROS1_TYPES = {
+    "time": "builtin_interfaces/Time", "duration": "builtin_interfaces/Duration", "byte": "int8",
+}
+
 _FIELD_TYPE = re.compile(r"([A-Za-z_][\w/]*)(?:<=\d+)?(\[(<=)?(\d*)\])?")
 _SEPARATOR = re.compile(r"^=+\s*$", re.M)
 
@@ -140,8 +145,10 @@ def referenced_types(type_name: str, body: str) -> list[str]:
     return [f.base for f in fields if f.base not in _PRIMITIVES and f.base != "string"]
 
 
-def parse_definitions(type_name: str, text: str) -> dict[str, list[_Field]]:
-    """``{"pkg/Type": [fields]}`` for the main type and every type it uses."""
+def parse_definitions(type_name: str, text: str, ros1: bool = False) -> dict[str, list[_Field]]:
+    """``{"pkg/Type": [fields]}`` for the main type and every type it uses.
+    ``ros1`` reads a ``ros1msg`` definition, whose ``time``, ``duration`` and
+    ``byte`` come back as the ROS 2 types that hold the same values."""
     raw = split_definitions(type_name, text)
     for name, body in _BUILTIN_TYPES.items():
         raw.setdefault(name, body)
@@ -162,6 +169,8 @@ def parse_definitions(type_name: str, text: str) -> dict[str, list[_Field]]:
             if not m:
                 raise UnsupportedSchema(f"{name}: can't read field type {ftype!r}")
             base = m.group(1)
+            if ros1:
+                base = _ROS1_TYPES.get(base, base)
             if base == "wstring":
                 raise UnsupportedSchema(f"{name}.{fname}: wstring is not supported")
             if base not in _PRIMITIVES and base != "string":

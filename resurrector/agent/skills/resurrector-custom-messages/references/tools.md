@@ -24,7 +24,7 @@ The same 13 tools run over MCP (`resurrector mcp`) and in a shell (`resurrector 
 
 ## Errors
 
-A failed call returns `{"error": {"code": ..., "message": ..., "hint": ...}}`, sometimes with more keys (`topics`, `choices`, `shell_command`). Follow the hint. Codes: `bad_expression`, `cancelled`, `internal_error`, `invalid_arguments`, `large_topic`, `missing_extra`, `not_found`, `path_not_allowed`, `timeout_risk`, `tool_failed`, `undecodable_topics`.
+A failed call returns `{"error": {"code": ..., "message": ..., "hint": ...}}`, sometimes with more keys (`topics`, `choices`, `shell_command`). Follow the hint. Codes: `bad_expression`, `cancelled`, `internal_error`, `invalid_arguments`, `large_topic`, `missing_extra`, `needs_conversion`, `not_found`, `path_not_allowed`, `timeout_risk`, `tool_failed`, `undecodable_topics`.
 
 ## Tools
 

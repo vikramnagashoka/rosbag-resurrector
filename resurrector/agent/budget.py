@@ -38,7 +38,9 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 # and can be long; anything over this is cut. Paths and our own hints are
 # exempt, since cutting them breaks the follow-up call.
 STRING_CAP = 200
-_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason"}
+_EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
+                       "payload_note",  # export: our text plus the bag path
+                       "error"}  # find_bags: what to do about a bag that doesn't open
 
 
 def max_bytes() -> int:

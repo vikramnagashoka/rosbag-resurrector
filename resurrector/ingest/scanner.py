@@ -20,6 +20,7 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -34,6 +35,9 @@ BAG_EXTENSIONS = {".mcap", ".bag", ".db3"}
 # the metadata.yaml at the bag-directory root describes the storage
 # plugin and the .db3 shards.
 ROS2_BAG_MARKER = "metadata.yaml"
+
+# The folder resurrector.ingest.convert writes in until its copy is complete.
+CONVERTING_PREFIX = ".resurrector-convert-"
 
 
 @dataclass
@@ -130,6 +134,36 @@ def ros2_mcap_files(path: Path) -> list[Path]:
     return sorted(p for p in path.glob("*.mcap") if p.is_file())
 
 
+def ros2_shards(path: Path) -> list[Path]:
+    """The recording files of a rosbag2 directory: ``.db3``, and anything
+    ``ros2 bag record --compression-mode file`` compressed. An ``.mcap``
+    beside them was converted from them, so it isn't listed."""
+    return sorted(p for pattern in ("*.db3", "*.db3.zstd", "*.mcap.zstd") for p in path.glob(pattern)
+                  if p.is_file())
+
+
+def recording_size(path: Path) -> int:
+    """A bag's size on disk: the file's, or a rosbag2 directory's recording
+    files together."""
+    if path.is_dir():
+        return sum(p.stat().st_size for p in (*ros2_shards(path), path / ROS2_BAG_MARKER))
+    return path.stat().st_size
+
+
+def is_compressed_bag(path: Path) -> bool:
+    """``run.mcap.zstd`` or ``run.db3.zstd``: a recording that ``ros2 bag
+    record --compression-mode file`` compressed as a whole file."""
+    return path.suffix.lower() == ".zstd" and Path(path.stem).suffix.lower() in BAG_EXTENSIONS
+
+
+def recording_mtime_ns(path: Path) -> int:
+    """When a bag last changed: the file, or the newest of a rosbag2
+    directory's files."""
+    if path.is_dir():
+        return max(p.stat().st_mtime_ns for p in (path / ROS2_BAG_MARKER, *ros2_shards(path)))
+    return path.stat().st_mtime_ns
+
+
 OnError = Callable[[Path, OSError], None]
 
 
@@ -169,6 +203,8 @@ def _walk(path: Path, on_error: OnError) -> tuple[list[Path], set[Path]]:
             report(PermissionError(errno.EACCES, os.strerror(errno.EACCES), folder))
             dirs[:] = []
             continue
+        # A conversion being written, or one that was killed.
+        dirs[:] = [d for d in dirs if not d.startswith(CONVERTING_PREFIX)]
         entries.extend(Path(folder, name) for name in (*dirs, *files))
     return sorted(entries), unlisted
 
@@ -209,10 +245,22 @@ def scan_path(path: str | Path, full_hash: bool = False,
         except OSError as e:
             report(entry, e)
 
+    _find(path, add, report)
+    results.sort(key=lambda f: f.path)
+    return results
+
+
+def bags_at(path: Path, on_error: OnError | None = None) -> list[Path]:
+    """The bags :func:`scan_path` finds at ``path``, without reading any of them."""
+    found: list[Path] = []
+    _find(path, lambda entry, scan_one: found.append(entry), on_error or _log_unreadable)
+    return sorted(found)
+
+
+def _find(path: Path, add: Callable, report: OnError) -> None:
     try:
         if path.is_file():
-            if path.suffix.lower() in BAG_EXTENSIONS:
-                add(path, _scan_file)
+            _add_file(path, add, report)
         elif ros2_mcap_files(path):
             for m in ros2_mcap_files(path):
                 add(m, _scan_file)
@@ -224,16 +272,26 @@ def scan_path(path: str | Path, full_hash: bool = False,
     except OSError as e:  # 3.10-3.12: is_file() raises on a folder this user can't enter
         report(path, e)
 
-    results.sort(key=lambda f: f.path)
-    return results
+
+def _add_file(path: Path, add: Callable, report: OnError) -> None:
+    if path.suffix.lower() in BAG_EXTENSIONS:
+        add(path, _scan_file)
+    elif is_compressed_bag(path) and not path.with_suffix("").exists():
+        # In brackets: the callers end the sentence with a full stop, which would
+        # read as part of the path.
+        report(path, OSError("it's compressed as a whole file. Decompress it first "
+                             f"(zstd -d {shlex.quote(str(path))})"))
 
 
 def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
     """Every bag under the folder ``path``, handed to ``add``.
 
     Treats any ROS 2 bag directory as a single unit: doesn't recurse into
-    one looking for its own .db3 shards.
+    one looking for its own .db3 shards. The MCAP copy that opening a .bag
+    or .db3 recording leaves beside it isn't a second bag.
     """
+    from resurrector.ingest.convert import is_converted_copy
+
     seen_ros2_roots: set[Path] = set()
     entries, unlisted = _walk(path, report)
     for entry in entries:
@@ -253,8 +311,9 @@ def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
             # already indexed.
             if any(root in entry.resolve().parents for root in seen_ros2_roots):
                 continue
-            if entry.suffix.lower() in BAG_EXTENSIONS:
-                add(entry, _scan_file)
+            if is_converted_copy(entry):
+                continue
+            _add_file(entry, add, report)
         except OSError as e:
             # 3.10-3.12: is_file() raises on a folder this user can't
             # enter, which the walk already reported.
@@ -278,26 +337,19 @@ def _scan_file(path: Path, full_hash: bool = False) -> ScannedFile:
 def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
     """Create a ScannedFile for a ROS 2 directory bag.
 
-    Aggregates size across the metadata.yaml + every .db3 shard.
+    Aggregates size across the metadata.yaml + every shard.
     Fingerprint and (optional) full hash are computed over the
     metadata.yaml only — bag contents live in the .db3 shards but
     metadata.yaml changes whenever the bag is re-recorded, which is
     the change-detection signal we need.
     """
     metadata = path / ROS2_BAG_MARKER
-    total_size = metadata.stat().st_size
-    latest_mtime = metadata.stat().st_mtime
-    for db3 in path.rglob("*.db3"):
-        st = db3.stat()
-        total_size += st.st_size
-        if st.st_mtime > latest_mtime:
-            latest_mtime = st.st_mtime
     return ScannedFile(
         path=path.resolve(),
         extension=".db3",  # canonical ROS 2 bag marker for downstream code
-        size_bytes=total_size,
+        size_bytes=recording_size(path),
         fingerprint=_fingerprint_fast(metadata),
-        mtime=latest_mtime,
+        mtime=max(p.stat().st_mtime for p in (metadata, *ros2_shards(path))),
         sha256_full=_compute_sha256_full(metadata) if full_hash else None,
     )
 

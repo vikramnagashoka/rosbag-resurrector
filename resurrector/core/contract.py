@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.exceptions import ContractError
+from resurrector.core.exceptions import ContractError, UnreadableBagError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
@@ -184,8 +184,9 @@ def _discover_tf_frames(bag_path: str | Path) -> set[str]:
     """Collect TF frame names (parent + child) from /tf and /tf_static.
 
     Bounded: reads all of /tf_static (tiny) and samples up to
-    ``_TF_SAMPLE_LIMIT`` /tf messages. Best-effort — returns whatever it
-    parses, never raises (TF parsing failures shouldn't sink a contract run).
+    ``_TF_SAMPLE_LIMIT`` /tf messages. Best-effort: returns whatever it
+    parses (TF parsing failures shouldn't sink a contract run). Only a
+    damaged bag raises: the frames it lost aren't frames it never had.
     """
     from resurrector.core.scene import parse_tf_message
 
@@ -213,6 +214,8 @@ def _discover_tf_frames(bag_path: str | Path) -> set[str]:
                 n += 1
                 if limit is not None and n >= limit:
                     break
+        except UnreadableBagError:
+            raise
         except Exception:
             continue
     frames.discard("")
@@ -293,14 +296,18 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     stop at the first), so a CI run reports everything wrong at once."""
     bag_path = user_path(bag_path)
     result = ContractResult(bag_path=str(bag_path))
+
+    def unreadable(e: Exception) -> ContractResult:
+        result.violations.append(ContractViolation(
+            code="bag_unreadable", topic=None,
+            message=f"Could not read the bag: {bag_problem(e)}",
+        ))
+        return result
+
     try:
         meta = parse_bag(bag_path).get_metadata()
     except Exception as e:
-        result.violations.append(ContractViolation(
-            code="bag_unreadable", topic=None,
-            message=f"Could not open bag: {type(e).__name__}: {e}",
-        ))
-        return result
+        return unreadable(e)
 
     by_name = {ti.name: ti for ti in meta.topics}
 
@@ -356,7 +363,10 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                 ))
 
     if contract.tf_frames:
-        present = _discover_tf_frames(bag_path)
+        try:
+            present = _discover_tf_frames(bag_path)
+        except UnreadableBagError as e:
+            return unreadable(e)
         for frame in contract.tf_frames:
             if frame not in present:
                 result.violations.append(ContractViolation(

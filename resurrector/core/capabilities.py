@@ -134,17 +134,24 @@ def _all_exports_description() -> str:
 
 
 def _ros1_convert_available() -> bool:
-    """Converting ROS 1 ``.bag`` to MCAP needs the ``mcap`` CLI binary."""
-    return shutil.which("mcap") is not None
+    """Converting ROS 1 ``.bag`` to MCAP needs the ``mcap`` CLI binary, or
+    ``rosbags`` from the ``[ros1]`` extra."""
+    return shutil.which("mcap") is not None or find_spec("rosbags") is not None
 
 
-def _ros1_convert_install() -> dict[str, str]:
-    """Homebrew on macOS (or wherever brew is); elsewhere the release
-    download, which has no one-line command.
+def ros1_convert_install() -> dict[str, Any]:
+    """How to get a ``.bag`` converter: the ``[ros1]`` extra, except in the
+    desktop app, which can't load extras.
+
+    There it's the ``mcap`` CLI: Homebrew on macOS (or wherever brew is);
+    elsewhere the release download, which has no one-line command.
 
     No ``# macOS`` after the command: interactive zsh passes ``#`` and what
     follows to brew as formula names.
     """
+    from resurrector.core import invocation
+    if invocation.install_kind() != "frozen":
+        return _extra("ros1")
     if platform.system() == "Darwin" or shutil.which("brew"):
         return {"install_command": "brew install mcap",
                 "install_note": f"Or download the mcap CLI from {MCAP_RELEASES}"}
@@ -222,8 +229,8 @@ def get_capabilities() -> dict[str, Capability]:
         Capability(
             name="ros1_convert",
             available=_ros1_convert_available(),
-            description="Auto-convert ROS 1 .bag files to MCAP during scan",
-            **_ros1_convert_install(),
+            description="Open ROS 1 .bag files (converted to MCAP on first use)",
+            **ros1_convert_install(),
         ),
         Capability(
             name="all_exports",

@@ -1,18 +1,29 @@
-"""Tests for the legacy-format auto-convert helper."""
+"""Tests for converting .bag and .db3 recordings to MCAP.
+
+The converters here are small scripts that stand in for ``mcap`` and
+``ros2``; tests/test_ros1.py converts real ROS 1 bags.
+"""
 
 from __future__ import annotations
 
-import shutil
+import os
+import sys
+import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from resurrector import BagFrame
+from resurrector.agent import tools
+from resurrector.ingest import convert
 from resurrector.ingest.convert import (
     ConversionError,
     convert_to_mcap,
     needs_conversion,
 )
+from resurrector.ingest.scanner import scan_path
+from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
 
 class TestNeedsConversion:
@@ -39,14 +50,16 @@ class TestConvertToMcap:
         with pytest.raises(FileNotFoundError):
             convert_to_mcap(tmp_path / "ghost.bag")
 
-    def test_missing_converter_raises_clear_error(self, tmp_path):
+    def test_missing_converter_says_what_to_install(self, tmp_path, monkeypatch):
         bag = tmp_path / "legacy.bag"
         bag.write_bytes(b"x")
+        monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # import raises ImportError
         with patch("resurrector.ingest.convert.shutil.which", return_value=None):
             with pytest.raises(ConversionError) as exc:
                 convert_to_mcap(bag)
-        assert "mcap" in str(exc.value)
-        assert "PATH" in str(exc.value)
+        assert exc.value.missing == "mcap"
+        assert "[ros1]" in str(exc.value) and "https://mcap.dev/guides/cli" in str(exc.value)
+        assert list(tmp_path.iterdir()) == [bag]
 
     def test_converter_failure_surfaced(self, tmp_path):
         bag = tmp_path / "legacy.bag"
@@ -63,3 +76,212 @@ class TestConvertToMcap:
                     convert_to_mcap(bag)
         assert "failed" in str(exc.value).lower()
         assert "simulated failure" in str(exc.value)
+
+
+# ---------------------------------------------------------------- with a stand-in converter
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the stand-in converters are POSIX scripts")
+
+METADATA = "rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n"
+
+FAKE_MCAP = """
+    out = sys.argv[3]
+    open(out, "wb").write(open(SAMPLE, "rb").read()[:SIZE])
+"""
+FAKE_ROS2 = """
+    import json, os, pathlib
+    source, options = sys.argv[sys.argv.index("-i") + 1], sys.argv[sys.argv.index("-o") + 1]
+    [bag] = json.load(open(options))["output_bags"]
+    assert bag["storage_id"] == "mcap" and bag["all"], bag
+    if os.path.isdir(source):  # as ros2 does with a compressed recording
+        for f in pathlib.Path(source).glob("*.zstd"):
+            f.with_suffix("").write_bytes(b"decompressed")
+    out = pathlib.Path(bag["uri"])
+    out.mkdir()
+    (out / (out.name + "_0.mcap")).write_bytes(open(SAMPLE, "rb").read())
+"""
+
+
+class Converter:
+    """Puts a stand-in ``mcap`` or ``ros2`` on PATH and counts its runs."""
+
+    def __init__(self, folder: Path, sample: Path, monkeypatch):
+        self.folder, self.sample = folder, sample
+        self.log = folder / "runs"
+        folder.mkdir()
+        monkeypatch.setenv("PATH", str(folder))
+
+    def install(self, name: str, body: str, size: int | None = None, exit_code: int = 0, says: str = "") -> None:
+        script = self.folder / name
+        script.write_text(f"#!{sys.executable}\nimport sys\nSAMPLE, SIZE = {str(self.sample)!r}, {size}\n"
+                          f"open({str(self.log)!r}, 'a').write('run\\n')\n{textwrap.dedent(body)}\n"
+                          f"print({says!r}, file=sys.stderr)\nsys.exit({exit_code})\n")
+        script.chmod(0o755)
+
+    @property
+    def runs(self) -> int:
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+
+@pytest.fixture
+def converter(tmp_path, monkeypatch):
+    sample = generate_bag(tmp_path / "sample" / "sample.mcap", BagConfig(duration_sec=0.5))
+    return Converter(tmp_path / "bin", sample, monkeypatch)
+
+
+@pytest.fixture
+def folder(tmp_path):
+    root = tmp_path / "bags"
+    root.mkdir()
+    (root / "run.bag").write_bytes(b"#ROSBAG V2.0\n" + b"x" * 100)
+    return root
+
+
+def db3_folder(root: Path, *files: str) -> Path:
+    bag = root / "trip"
+    bag.mkdir()
+    (bag / "metadata.yaml").write_text(METADATA)
+    for name in files:
+        (bag / name).write_bytes(b"SQLite format 3\0")
+    return bag
+
+
+def contents(folder: Path) -> dict:
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+class TestConversionResult:
+    def test_copy_is_made_once_and_again_when_the_bag_changes(self, folder, converter):
+        """Would have caught: a bag recorded again under the same name still showing the old data."""
+        converter.install("mcap", FAKE_MCAP)
+        bag = folder / "run.bag"
+        for _ in range(3):
+            assert BagFrame(bag).message_count
+        assert converter.runs == 1 and sorted(p.name for p in folder.iterdir()) == ["run.bag", "run.bag.mcap"]
+        os.utime(bag, (1_700_000_000, 1_700_000_000))  # older is a change too: another file was put there
+        BagFrame(bag).message_count
+        assert converter.runs == 2
+
+    @pytest.mark.parametrize("how", ["exits", "killed"])
+    def test_a_conversion_that_fails_leaves_nothing(self, folder, converter, how):
+        """Would have caught: a half-written run.mcap taken for the converted bag from then on."""
+        converter.install("mcap", FAKE_MCAP + ("import os\n    os.kill(os.getpid(), 9)" if how == "killed" else ""),
+                          size=3000, exit_code=1, says="Error: chunk 3 is broken")
+        before = contents(folder)
+        with pytest.raises(ConversionError, match="broken" if how == "exits" else "mcap convert failed") as e:
+            BagFrame(folder / "run.bag").metadata
+        assert contents(folder) == before and str(folder / "run.bag") in str(e.value)
+        converter.install("mcap", FAKE_MCAP)
+        assert BagFrame(folder / "run.bag").message_count  # and the next try works
+
+    def test_another_recording_with_the_same_stem_is_left_alone(self, folder, converter):
+        """Would have caught: run.bag opening as the unrelated run.mcap beside it."""
+        converter.install("mcap", FAKE_MCAP)
+        other = generate_bag(folder / "run.mcap", BagConfig(duration_sec=2.0))
+        before = other.read_bytes()
+        assert BagFrame(folder / "run.bag").message_count == BagFrame(converter.sample).message_count
+        assert other.read_bytes() == before
+        assert [f.path.name for f in scan_path(folder)] == ["run.bag", "run.mcap"]
+
+    def test_a_folder_lists_a_bag_and_its_copy_once(self, folder, converter, tmp_path, monkeypatch):
+        """Would have caught: two bags in the index, the dashboard and the agent's list after one conversion."""
+        converter.install("mcap", FAKE_MCAP)
+        trip = db3_folder(folder, "trip_0.db3", "trip_1.db3")
+        converter.install("ros2", FAKE_ROS2)
+        before = [f.path for f in scan_path(folder)]
+        for bag in before:
+            BagFrame(bag).metadata
+        assert (folder / "trip.db3.mcap").is_file()
+        assert [f.path for f in scan_path(folder)] == before == [folder.resolve() / "run.bag", trip.resolve()]
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        listed = tools.call("find_bags", {"path": str(folder)}, tools.make_context(tmp_path / "out"))["bags"]
+        assert {(Path(b["path"]).name, b["format"], b["topic_count"] > 0) for b in listed} == {
+            ("run.bag", "bag", True), ("trip", "db3", True)}
+
+    def test_a_folder_that_cant_be_written_says_so(self, folder, converter):
+        if os.geteuid() == 0:
+            pytest.skip("root writes anywhere")
+        converter.install("mcap", FAKE_MCAP)
+        folder.chmod(0o555)
+        try:
+            with pytest.raises(ConversionError, match="can't be written.*Copy the recording to a folder"):
+                BagFrame(folder / "run.bag").metadata
+        finally:
+            folder.chmod(0o755)
+
+
+class TestRos2:
+    @pytest.mark.parametrize("what", ["folder", "file"])
+    def test_db3_goes_through_ros2(self, folder, converter, what):
+        converter.install("ros2", FAKE_ROS2)
+        bag = db3_folder(folder, "trip_0.db3")
+        opened = bag if what == "folder" else bag / "trip_0.db3"
+        assert BagFrame(opened).message_count == BagFrame(converter.sample).message_count
+        copy = folder / "trip.db3.mcap" if what == "folder" else bag / "trip_0.db3.mcap"
+        assert copy.is_file()
+        os.utime(bag / "trip_0.db3", (1_700_000_000, 1_900_000_000))
+        BagFrame(opened).metadata
+        assert converter.runs == 2  # a changed .db3 is converted again
+
+    def test_a_compressed_recording_stays_as_it_is(self, folder, converter):
+        """Would have caught: ros2 leaving the decompressed .db3 in the bag's folder."""
+        converter.install("ros2", FAKE_ROS2)
+        bag = db3_folder(folder, "trip_0.db3.zstd")
+        before = contents(bag)
+        assert BagFrame(bag).message_count
+        assert contents(bag) == before
+
+    def test_without_ros2_a_folder_and_a_file_say_what_to_do(self, folder, converter, monkeypatch, tmp_path):
+        """Would have caught: "Unsupported file format: 'trip'" for a rosbag2 folder."""
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
+        bag = db3_folder(folder, "trip_0.db3")
+        for path in (bag, bag / "trip_0.db3"):
+            with pytest.raises(ConversionError, match="ros2 isn't on PATH. Open it .* where ROS 2 is installed") as e:
+                BagFrame(path).metadata
+            assert e.value.missing == "ros2"
+        setup = tmp_path / "opt-ros" / "jazzy" / "setup.bash"
+        setup.parent.mkdir(parents=True)
+        setup.touch()
+        with pytest.raises(ConversionError, match=f"Run source {setup}, then try again"):
+            BagFrame(bag).metadata
+
+    def test_a_ros2_that_cant_write_mcap_names_the_package(self, folder, converter, monkeypatch):
+        monkeypatch.setenv("ROS_DISTRO", "humble")
+        converter.install("ros2", "pass", says="No plugin with storage id 'mcap' found!")
+        with pytest.raises(ConversionError, match="sudo apt install ros-humble-rosbag2-storage-mcap") as e:
+            BagFrame(db3_folder(folder, "trip_0.db3")).metadata
+        assert e.value.missing == "ros2-mcap-plugin"
+
+    def test_a_copy_made_elsewhere_opens_without_ros2(self, folder, converter):
+        """The message sends people to another machine, so what comes back has to work."""
+        bag = db3_folder(folder, "trip_0.db3")
+        (folder / "trip.db3.mcap").write_bytes(converter.sample.read_bytes())  # newer, not the same time
+        assert BagFrame(bag).message_count
+
+
+class TestAgentTools:
+    @pytest.fixture
+    def ctx(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        return tools.make_context(tmp_path / "out")
+
+    def test_a_recording_that_needs_a_converter_is_not_a_bug(self, folder, converter, ctx):
+        """Would have caught: internal_error, "This is a bug in Resurrector", exit 2."""
+        bag = db3_folder(folder, "trip_0.db3")
+        error = tools.call("bag_summary", {"bag": str(bag)}, ctx)["error"]
+        assert error["code"] == "needs_conversion" and "ros2 isn't on PATH" in error["message"]
+        assert f"info {bag}" in error["hint"]
+        [_, entry] = tools.call("find_bags", {"path": str(folder)}, ctx)["bags"]
+        assert entry["path"] == str(bag) and "ros2 isn't on PATH" in entry["hint"]
+
+    def test_run_qc_covers_every_format(self, folder, converter, ctx):
+        """Would have caught: 1 bag of 3 checked, and no word about the other two."""
+        generate_bag(folder / "ok.mcap", BagConfig(duration_sec=1.5))
+        converter.install("mcap", FAKE_MCAP)
+        db3_folder(folder, "trip_0.db3")
+        result = tools.call("run_qc", {"path": str(folder)}, ctx)
+        issues = {Path(b["bag_path"]).name: [i["code"] for i in b["issues"]] for b in result["bags"]}
+        assert set(issues) == {"ok.mcap", "run.bag", "trip"} and issues["trip"] == ["bag_unreadable"]
+        assert "bag_unreadable" not in issues["run.bag"]
