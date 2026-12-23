@@ -1,0 +1,361 @@
+"""What the commands print: nothing cut in a pipe, no number cut on a
+terminal, brackets and odd characters as they are, errors as sentences.
+
+Before: a table piped to a file was laid out for 80 columns, so ``list |
+grep`` missed bags; on a terminal ``info`` cut topic names, rates and scores
+to "…"; Rich took ``[/x]`` in a bag or topic name for markup and crashed, or
+dropped ``[x]``; a Latin-1 stdout ended in UnicodeEncodeError; and errors no
+command had thought of were tracebacks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+
+import pytest
+from typer.testing import CliRunner
+
+from resurrector.cli import console as cli_console
+from resurrector.cli.app import App
+from resurrector.cli.main import app
+from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+LONG = "/robot_7/front_left_wheel/encoder/filtered/velocity_estimate"
+BRACKETS = "/t[/x][bold]"
+
+
+def _bag(path, topics=(LONG,), n=100, start=0, gap=()):
+    """``n`` messages at 100 Hz on each topic, more on each later topic; none
+    for the ``i`` in ``gap``."""
+    from mcap.writer import Writer
+
+    t0 = 1_700_000_000_000_000_000 + start * 10**9
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        schema = w.register_schema(name="std_msgs/msg/Float64", encoding="ros2msg", data=b"float64 data\n")
+        ids = [w.register_channel(topic=t, message_encoding="cdr", schema_id=schema) for t in topics]
+        for i in (i for i in range(n) if i not in gap):
+            for k, cid in enumerate(ids):
+                for _ in range(k + 1):
+                    t = t0 + i * 10_000_000
+                    w.add_message(channel_id=cid, log_time=t, publish_time=t, data=b"\x00\x01\x00\x00" + bytes(8))
+        w.finish()
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _home(tmp_path, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
+
+
+def _run(*args, columns="80"):
+    return CliRunner().invoke(app, [str(a) for a in args], env={"COLUMNS": columns})
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    """The commands print as if to a terminal 80 columns wide."""
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setattr(cli_console.Console, "to_terminal", True)
+    return _run
+
+
+COMMANDS = {
+    "info": ["info", "{bag}"], "quicklook": ["quicklook", "{bag}"], "health": ["health", "{bag}"],
+    "qc": ["qc", "{bag}", "{other}"], "diff": ["diff", "{bag}", "{other}"], "list": ["list"],
+}
+
+
+@pytest.fixture
+def bags(tmp_path):
+    folder = tmp_path / ("recordings_" + "x" * 60)
+    found = {"bag": _bag(folder / "a" / "run_0.mcap", topics=(LONG, "/imu"), n=1200),
+             "other": _bag(folder / "b" / "run_0.mcap", topics=("/imu",), n=1300, start=100)}
+    assert _run("scan", folder).exit_code == 0
+    return found
+
+
+@pytest.mark.parametrize("command", list(COMMANDS))
+def test_a_pipe_gets_every_value_on_one_line(bags, command):
+    # Would catch: `resurrector list | grep run_0` finding nothing: the path
+    # was cut to 80 columns with "…", or folded over three lines.
+    r = _run(*[a.format(**bags) for a in COMMANDS[command]])
+    assert r.exit_code == 0, r.output
+    assert "…" not in r.stdout
+    expected = [str(b.resolve()) for b in bags.values()] if command == "list" else [LONG, "2,400"]
+    if command in ("health", "qc"):
+        expected = {"health": [LONG], "qc": ["a/run_0.mcap", "b/run_0.mcap", "3,600"]}[command]
+    for text in expected:
+        assert text in r.stdout, text
+
+
+@pytest.mark.parametrize("command", list(COMMANDS))
+def test_an_80_column_terminal_cuts_nothing(bags, terminal, command):
+    # Would catch: "/robot_7/front…", "1,2…" and a health score of "10…" at
+    # 80 columns, the usual size.
+    r = terminal(*[a.format(**bags) for a in COMMANDS[command]])
+    assert r.exit_code == 0, r.output
+    assert "…" not in r.stdout
+    assert max(map(len, r.stdout.splitlines())) <= 80
+    if command in ("info", "quicklook"):
+        assert "1,200" in r.stdout and "2,400" in r.stdout and "100" in r.stdout
+    if command == "list":  # the shortest names that differ, not two times run_0.mcap
+        assert "a/run_0.mcap" in r.stdout and "b/run_0.mcap" in r.stdout
+
+
+def test_brackets_in_names_are_text(tmp_path):
+    # Would catch: MarkupError for a topic with "[/x]" in it, and "[bold]"
+    # vanishing from every name printed.
+    bag = _bag(tmp_path / "br[ac]ket[bold].mcap", topics=(BRACKETS,), n=500, gap=range(200, 400))
+    empty = _bag(tmp_path / "e" / "br[ac]ket[bold].mcap", topics=("/other",), start=50)
+    (tmp_path / "m.json").write_text(json.dumps([{"name": f"rate:{BRACKETS}"}]))
+    (tmp_path / "c.json").write_text(json.dumps({"topics": {"/gone[/x]": {}}}))
+    for args, code, says in (
+        (["scan", tmp_path], 0, "Indexed 2 of 2"),
+        (["info", bag], 0, BRACKETS), (["quicklook", bag], 0, BRACKETS), (["health", bag], 0, BRACKETS),
+        (["qc", bag, empty], 0, f"[topic_set_divergence] [{BRACKETS}]"), (["diff", bag, empty], 0, BRACKETS),
+        (["benchmark", bag, "--metrics", tmp_path / "m.json"], 0, BRACKETS),
+        (["contract", "check", bag, "-c", tmp_path / "c.json"], 0, "/gone[/x]"),
+        (["contract", "init", bag, "-o", tmp_path / "c[bold].json"], 0, "c[bold].json"),
+        (["tag", bag, "--add", "note:[/red]"], 0, "note:[/red]"), (["list"], 0, "note:[/red]"),
+        (["report", bag, "-o", tmp_path / "r[bold].html"], 0, "r[bold].html"),
+        (["info", tmp_path / "no[/x].mcap"], 1, "no[/x].mcap"),
+    ):
+        r = _run(*args)
+        assert r.exit_code == code and "Traceback" not in r.output, (args, r.output)
+        assert says in r.output, (args, r.output)
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "iso8859-1"])
+@pytest.mark.parametrize("command", ["info", "quicklook", "qc"])
+def test_a_stream_that_cant_print_a_character(tmp_path, encoding, command):
+    # Would catch: UnicodeEncodeError for a table's lines with LANG=C or a
+    # Latin-1 locale, before one row was printed.
+    bag = _bag(tmp_path / "läuft→.mcap")
+    env = {**os.environ, "PYTHONIOENCODING": encoding, "PYTHONUTF8": "0"}
+    p = subprocess.run([sys.executable, "-m", "resurrector.cli.main", command, str(bag)],
+                       capture_output=True, env=env, timeout=60)
+    assert p.returncode == 0, p.stderr
+    out = p.stdout.decode(encoding)
+    assert "ft->.mcap" in out and "Traceback" not in p.stderr.decode(encoding)
+
+
+def test_help_keeps_each_example_on_its_line():
+    # Would catch: a command's examples run together into one paragraph.
+    out = _run("tag", "--help", columns="120").stdout
+    lines = [line.strip(" │") for line in out.splitlines()]
+    assert "resurrector tag bag.mcap --remove task          # remove all task tags" in lines
+    lines = [line.strip(" │") for line in _run("qc", "--help", columns="120").stdout.splitlines()]
+    assert "resurrector qc experiment.mcap" in lines
+    assert "resurrector qc /data/campaign --json campaign_qc.json --fail-on-error" in lines
+
+
+class TestErrors:
+    """cli/errors.py answers whatever a command lets out."""
+
+    @pytest.fixture
+    def fail(self):
+        def fail(error):
+            broken = App()
+
+            @broken.command()
+            def cmd():
+                raise error
+
+            @broken.command()
+            def other():
+                pass
+
+            return CliRunner().invoke(broken, ["cmd"])
+        return fail
+
+    def _errors(self):
+        import duckdb
+        from mcap.exceptions import InvalidMagic
+
+        from resurrector.core.exceptions import UnreadableBagError
+
+        return [
+            (PermissionError(13, "Permission denied", "/data/x"), "Can't open /data/x: permission denied. Check its"),
+            (FileNotFoundError(2, "No such file", "/data/x"), "Can't open /data/x: no such file or folder."),
+            (OSError(28, "No space left on device", "/data/x"), "Can't write to /data/x: no space left on device. Free"),
+            (OSError(28, "No space left on device"), "The disk is full. Free some space"),
+            (InvalidMagic(b"junkjunk"), "Can't read the bag: it isn't an MCAP file"),
+            (UnreadableBagError("/data/x.mcap", ValueError("bad"), ), "Can't read /data/x.mcap: "),
+            (duckdb.IOException("IO Error: Could not read enough bytes from file"), "it's damaged. Build it again"),
+            (ValueError("start (5) is after end (3)"), "start (5) is after end (3)"),
+            (KeyError("Dataset 'x' not found"), "Dataset 'x' not found"),
+            (KeyError("name"), "Something went wrong inside resurrector: KeyError: name"),
+        ]
+
+    @pytest.mark.parametrize("i", range(10))
+    def test_an_error_is_a_sentence(self, fail, i):
+        # Would catch: a traceback from any command that doesn't catch this
+        # error itself.
+        error, says = self._errors()[i]
+        r = fail(error)
+        assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+        assert says in r.stderr and "Traceback" not in r.output and r.stdout == ""
+        assert len(r.stderr.strip().splitlines()) <= 2
+
+    def test_debug_shows_where_it_came_from(self, fail, monkeypatch):
+        # Would catch: no way left to see the traceback a bug report needs.
+        monkeypatch.setenv("RESURRECTOR_DEBUG", "1")
+        assert isinstance(fail(KeyError("name")).exception, KeyError)
+
+    def test_ctrl_c_and_exit_codes_pass_through(self, fail):
+        # Control: these aren't errors to explain.
+        import typer
+
+        assert fail(typer.Exit(3)).exit_code == 3
+        assert fail(KeyboardInterrupt()).exit_code == 130
+        assert fail(typer.BadParameter("no", param_hint="--x")).exit_code == 2
+
+    @pytest.mark.parametrize("command", [["list"], ["tag", "{bag}"], ["prune"], ["dataset", "list"], ["dashboard"]])
+    def test_a_damaged_index(self, tmp_path, command):
+        # Would catch: a duckdb traceback, and the dashboard saying "Open
+        # http://..." and then failing on every page.
+        db = tmp_path / "bad.db"
+        db.write_bytes(b"x" * 5000)
+        bag = _bag(tmp_path / "a.mcap")
+        r = _run(*[a.format(bag=bag) for a in command], "--db", db)
+        assert r.exit_code == 1 and str(db) in r.stderr and "resurrector scan FOLDER" in r.stderr
+        assert len(r.stderr.strip().splitlines()) == 1 and "Traceback" not in r.output
+
+
+def test_dashboard_on_a_busy_port(monkeypatch):
+    # Would catch: "Open http://127.0.0.1:8080 in your browser" followed by
+    # uvicorn's error, or another program's page behind that link.
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        port = s.getsockname()[1]
+        r = _run("dashboard", "--port", port)
+    assert r.exit_code == 1 and f"Port {port} is already in use" in r.stderr and "Open" not in r.stdout
+    r = _run("dashboard", "--port", port, "--host", "0.0.0.0")
+    assert r.exit_code == 0 and f"Open http://127.0.0.1:{port} in your browser" in r.stdout
+    assert _run("dashboard", "--port", 99999).exit_code == 2
+
+
+class TestHealth:
+    @pytest.fixture
+    def folder(self, tmp_path):
+        _bag(tmp_path / "bags" / "good.mcap")
+        (tmp_path / "bags" / "bad.mcap").write_text("junk")
+        return tmp_path / "bags"
+
+    def test_an_unknown_format_is_refused(self, folder):
+        # Would catch: `--format yaml` printing nothing and exiting 0.
+        r = _run("health", folder, "--format", "yaml")
+        assert r.exit_code == 2 and "rich, json" in r.stderr
+        assert json.loads(_run("health", folder / "good.mcap", "--format", "JSON").stdout)
+
+    def test_output_writes_the_file_it_names(self, folder, tmp_path):
+        # Would catch: `-o report.json` without --format json ignored: no
+        # file, and nothing said.
+        out = tmp_path / "report.json"
+        assert _run("health", folder / "good.mcap", "-o", out).exit_code == 0
+        assert list(json.loads(out.read_text()).values())[0]["score"] == 100
+        r = _run("health", folder / "good.mcap", "-o", tmp_path / "report.txt")
+        assert r.exit_code == 2 and not (tmp_path / "report.txt").exists()
+
+    def test_says_how_many_it_checked(self, folder, tmp_path):
+        # Would catch: exit 0 for a folder without bags, and for one with an
+        # unreadable bag no count of what the scores cover.
+        r = _run("health", folder)
+        assert r.exit_code == 1 and "Checked 1 of 2 bags. 1 couldn't be read." in r.stdout
+        r = _run("health", folder, "--json", "-")
+        assert r.exit_code == 1
+        assert sorted((os.path.basename(b), v["score"], "error" in v) for b, v in json.loads(r.stdout).items()) == [
+            ("bad.mcap", None, True), ("good.mcap", 100, False)]
+        (tmp_path / "none").mkdir()
+        r = _run("health", tmp_path / "none")
+        assert r.exit_code == 1 and "nothing was checked" in r.stderr
+
+
+class TestDiff:
+    def test_a_rate_change_is_shown(self, tmp_path):
+        # Would catch: the table listing only counts, so a topic at half the
+        # rate for twice as long read as "no changes".
+        a = _bag(tmp_path / "a.mcap", topics=("/imu",), n=100)
+        b = generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=0.5))
+        out = _run("diff", a, b).stdout
+        assert "Only in a.mcap: /imu" in out and "/joint_states" in out
+        b = _bag(tmp_path / "b2.mcap", topics=("/x", "/imu"), n=100)  # /imu twice as often
+        out = _run("diff", a, b).stdout
+        assert "Changed topics (1):" in out and "rate 100.0 Hz → 201.0 Hz (+101%)" in out
+        assert "No changes" in _run("diff", a, a).stdout
+
+    def test_the_gate_with_a_json_file_says_why(self, tmp_path):
+        # Would catch: "Diff saved to d.json" and exit 1, and no reason.
+        a, b = _bag(tmp_path / "a.mcap", topics=("/imu",)), _bag(tmp_path / "b.mcap", topics=("/gps",))
+        r = _run("diff", a, b, "--fail-on-change", "--json", tmp_path / "d.json")
+        assert r.exit_code == 1
+        assert r.stderr.splitlines()[:2] == ["FAIL b.mcap: /gps is new", "FAIL b.mcap: /imu is missing"]
+        assert _run("diff", a, b, "--json", tmp_path / "d.json").exit_code == 0
+
+
+def test_quicklook_json_file_has_every_topic(tmp_path):
+    # Would catch: a file with 37 of a bag's 75 topics, cut to the size an
+    # agent reads, and a hint naming options quicklook doesn't have.
+    names = [f"/vehicle/diagnostics/subsystem_{i:03}/temperature_estimate" for i in range(240)]
+    bag = _bag(tmp_path / "many.mcap", topics=names[:1] + names[1:], n=2)
+    out = tmp_path / "ql.json"
+    assert _run("quicklook", bag, "--json", out).exit_code == 0
+    whole = json.loads(out.read_text())
+    assert [t["topic"] for t in whole["topics"]] == names and whole["topics_total"] == 240
+    assert all(t["health_score"] == 100 and t["group"] for t in whole["topics"])
+    assert not [k for k in whole if "truncated" in k or "hint" in k or k == "budget"]
+    # On stdout it's for an agent, and cut to its budget as before.
+    printed = json.loads(_run("quicklook", bag, "--json", "-").stdout)
+    assert len(printed["topics"]) < 240 and printed["truncated"] is True
+    assert set(whole) == {k for k in printed if k not in ("truncated", "budget")
+                          and not k.endswith(("_truncated", "_hint"))}
+
+
+def test_scan_log_file_names_what_failed(tmp_path):
+    # Would catch: a scan.log of 0 bytes after a scan where two bags failed.
+    folder = tmp_path / "bags"
+    good = _bag(folder / "good.mcap")
+    (folder / "junk.mcap").write_text("junk")
+    (folder / "cut.mcap").write_bytes(good.read_bytes()[:900])
+    log = tmp_path / "scan.log"
+    r = _run("scan", folder, "--log-file", log)
+    lines = log.read_text().splitlines()
+    assert r.exit_code == 0 and len(lines) == 3
+    assert "[WARNING]" in lines[0] and f"Can't index {folder.resolve() / 'cut.mcap'}: " in lines[0]
+    assert "[WARNING]" in lines[1] and f"Can't index {folder.resolve() / 'junk.mcap'}: it isn't an MCAP" in lines[1]
+    assert "[INFO]" in lines[2] and lines[2].endswith("Indexed 1 of 3 bag(s). The index holds 1.")
+    assert r.stderr.count("junk.mcap") == 1  # the terminal says it once
+
+
+class TestDemo:
+    def test_full_indexes_the_sample(self, tmp_path):
+        # Would catch: `demo --full` (scan, health, export, says its help)
+        # leaving the index, and so the dashboard, empty.
+        r = _run("demo", "--full")
+        sample = tmp_path / "home" / "demo_sample.mcap"  # RESURRECTOR_HOME moves it
+        assert r.exit_code == 0, r.output
+        assert str(sample.resolve()) in _run("list").stdout and "Index the bag" not in r.stdout
+        # Each next command is whole, on a line of its own, ready to paste.
+        assert [line.split(" health ")[1] for line in r.stdout.splitlines() if " health /" in line] == [str(sample)]
+
+    def test_full_goes_on_when_the_index_cant_be_opened(self, tmp_path):
+        # Would catch: the health and export steps lost to an index that
+        # another process holds, or its failure hidden behind exit 0.
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "index.db").write_bytes(b"x" * 5000)
+        r = _run("demo", "--full")
+        assert r.exit_code == 1 and "Can't open the index" in r.stderr and "Traceback" not in r.output
+        assert "[OK] Exported" in r.stdout and "Index the bag" in r.stdout

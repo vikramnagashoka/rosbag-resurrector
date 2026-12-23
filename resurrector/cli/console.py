@@ -35,6 +35,9 @@ class Console(_Console):
         # A tag such as "task:fire:hose" is text, not an emoji code.
         kwargs.setdefault("emoji", False)
         super().__init__(*args, **kwargs)
+        # Rich takes COLUMNS as the width too, and some shells and CI runners
+        # export it, but it describes a terminal.
+        self._asked_width = kwargs.get("width")
 
     @property
     def to_terminal(self) -> bool:
@@ -47,7 +50,7 @@ class Console(_Console):
 
     @property
     def size(self) -> ConsoleDimensions:
-        if self._width is None and not self.to_terminal:
+        if self._asked_width is None and not self.to_terminal:
             return ConsoleDimensions(_NO_WIDTH, 25)
         return super().size
 
