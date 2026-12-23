@@ -527,7 +527,7 @@ class DatasetManager:
             try:
                 bf.metadata  # reads the MCAP summary, where a file that isn't one fails
             except UnreadableBagError as e:  # name it as the version does
-                raise UnreadableBagError(ref_dict["path"], e.reason) from e
+                raise UnreadableBagError(ref_dict["path"], e.reason, e.why) from e
             # Either end may be open; 0 is a time, an empty text isn't one.
             start, end = (None if ref_dict.get(k) == "" else ref_dict.get(k)
                           for k in ("start_time", "end_time"))

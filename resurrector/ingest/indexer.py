@@ -25,6 +25,7 @@ import numpy as np
 import pyarrow as pa
 
 from resurrector.core.paths import default_index_path, user_path
+from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import apply_pending
 from resurrector.ingest.parser import BagMetadata, TopicInfo
 from resurrector.ingest.scanner import ScannedFile
@@ -62,6 +63,30 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
                 logger.warning("Waiting for the index: %s has %s open.", holder, path)
                 said = True
         time.sleep(0.05)
+
+
+def index_bag(index: "BagIndex", scanned: ScannedFile, frame_offsets: bool = False) -> tuple[int, BagHealthReport]:
+    """Read a scanned bag, health check included, and write it to ``index``.
+
+    The bag is read to its end before anything is written, so one that turns
+    out to be damaged raises and leaves the index as it was. Its image topics'
+    frame offsets are cached too with ``frame_offsets``.
+
+    Returns the bag's ID and its health report.
+    """
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
+
+    bf = BagFrame(scanned.path)
+    report = bf.health_report()
+    bag_id = index.upsert_bag(scanned, bf.metadata)
+    index.update_health_score(bag_id, report.score)
+    for topic, health in report.topic_scores.items():
+        index.update_topic_health(bag_id, topic, None if health.empty else health.score)
+    if frame_offsets:
+        images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
+        build_frame_offsets(index, bag_id, scanned.path, topics=images)
+    return bag_id, report
 
 
 class BagIndex:
@@ -216,22 +241,13 @@ class BagIndex:
             ).fetchone()
 
             if existing and existing[1] == scanned.fingerprint and existing[2] == scanned.mtime:
+                if scanned.sha256_full is not None:
+                    self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?",
+                                      [scanned.sha256_full, existing[0]])
                 return existing[0]
 
             if existing:
                 bag_id = existing[0]
-                self.conn.execute("""
-                    UPDATE bags SET
-                        format = ?, fingerprint = ?, sha256_full = ?, size_bytes = ?,
-                        duration_sec = ?, start_time_ns = ?, end_time_ns = ?,
-                        message_count = ?, mtime = ?, indexed_at = current_timestamp
-                    WHERE id = ?
-                """, [
-                    metadata.format, scanned.fingerprint, scanned.sha256_full,
-                    scanned.size_bytes,
-                    metadata.duration_sec, metadata.start_time_ns, metadata.end_time_ns,
-                    metadata.message_count, scanned.mtime, bag_id,
-                ])
                 self.conn.execute("DELETE FROM topics WHERE bag_id = ?", [bag_id])
                 if existing[1] != scanned.fingerprint:
                     # Another recording at the same path, or one that grew:
@@ -240,26 +256,49 @@ class BagIndex:
                     self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
             else:
                 bag_id = self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
-                self.conn.execute("""
-                    INSERT INTO bags (id, path, format, fingerprint, sha256_full,
-                        size_bytes, duration_sec, start_time_ns, end_time_ns,
-                        message_count, mtime)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, [
-                    bag_id, str(scanned.path), metadata.format,
-                    scanned.fingerprint, scanned.sha256_full,
-                    scanned.size_bytes, metadata.duration_sec, metadata.start_time_ns,
-                    metadata.end_time_ns, metadata.message_count, scanned.mtime,
-                ])
-
-            for topic in metadata.topics:
-                tid = self.conn.execute("SELECT nextval('topic_id_seq')").fetchone()[0]
-                self.conn.execute("""
-                    INSERT INTO topics (id, bag_id, name, message_type, message_count, frequency_hz)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, [tid, bag_id, topic.name, topic.message_type, topic.message_count, topic.frequency_hz])
-
+            # The bag and its topics together, or a scan stopped in between
+            # leaves a bag that looks indexed and has no topics.
+            self.conn.begin()
+            try:
+                self._write_bag(bag_id, scanned, metadata, is_new=not existing)
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
             return bag_id
+
+    def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
+        if is_new:
+            self.conn.execute("""
+                INSERT INTO bags (id, path, format, fingerprint, sha256_full,
+                    size_bytes, duration_sec, start_time_ns, end_time_ns,
+                    message_count, mtime)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                bag_id, str(scanned.path), metadata.format,
+                scanned.fingerprint, scanned.sha256_full,
+                scanned.size_bytes, metadata.duration_sec, metadata.start_time_ns,
+                metadata.end_time_ns, metadata.message_count, scanned.mtime,
+            ])
+        else:
+            self.conn.execute("""
+                UPDATE bags SET
+                    format = ?, fingerprint = ?, sha256_full = ?, size_bytes = ?,
+                    duration_sec = ?, start_time_ns = ?, end_time_ns = ?,
+                    message_count = ?, mtime = ?, indexed_at = current_timestamp
+                WHERE id = ?
+            """, [
+                metadata.format, scanned.fingerprint, scanned.sha256_full,
+                scanned.size_bytes,
+                metadata.duration_sec, metadata.start_time_ns, metadata.end_time_ns,
+                metadata.message_count, scanned.mtime, bag_id,
+            ])
+        for topic in metadata.topics:
+            tid = self.conn.execute("SELECT nextval('topic_id_seq')").fetchone()[0]
+            self.conn.execute("""
+                INSERT INTO topics (id, bag_id, name, message_type, message_count, frequency_hz)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, [tid, bag_id, topic.name, topic.message_type, topic.message_count, topic.frequency_hz])
 
     def update_health_score(self, bag_id: int, score: int):
         """Update the health score for a bag."""
@@ -754,10 +793,11 @@ class BagIndex:
         if not offsets:
             return
         with self._lock:
-            self.conn.executemany(
+            # One statement: a row at a time took 8 s for 6,700 frames.
+            self.conn.execute(
                 "INSERT OR IGNORE INTO frame_offsets "
-                "(bag_id, topic, frame_index, timestamp_ns) VALUES (?, ?, ?, ?)",
-                [(bag_id, topic, idx, ts) for (idx, ts) in offsets],
+                "(bag_id, topic, frame_index, timestamp_ns) SELECT ?, ?, unnest(?), unnest(?)",
+                [bag_id, topic, [idx for idx, _ in offsets], [ts for _, ts in offsets]],
             )
 
     def get_frame_timestamp(

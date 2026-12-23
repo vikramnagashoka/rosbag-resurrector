@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import sys
@@ -427,7 +428,7 @@ class TestOnPath:
         monkeypatch.setenv("SHELL", f"/bin/{shell}")
         r = self.check()
         assert r.fix_hint == f"source {install['exe'].parent / script}"
-        assert "pipx or uv tool" in r.detail
+        assert "pipx or uv tool" in r.note
 
     @pytest.mark.parametrize("parts,receipt,fix", [
         ((".local", "share", "uv", "tools", "rosbag-resurrector"), True, "uv tool update-shell"),
@@ -490,7 +491,7 @@ class TestOnPath:
         r = self.check()
         assert r.fix_hint == ("sudo mkdir -p /usr/local/bin && sudo ln -sf "
                               f"{shlex.quote(str(app_exe))} /usr/local/bin/resurrector")
-        assert "Install Command" in r.detail
+        assert "Install Command" in r.note
 
     def test_frozen_binary_already_in_usr_local_bin_is_never_linked_to_itself(self, install, monkeypatch):
         """`ln -sf X X` on macOS replaces the binary with a link to itself."""
@@ -545,7 +546,7 @@ class TestOnPath:
         monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
         r = self.check()
         assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
-        assert "uv run --with runs a temporary copy" in r.detail
+        assert "uv run --with runs a temporary copy" in r.note
 
     def test_uv_run_with_on_a_project_venv_is_not_a_pass(self, install, tmp_path, monkeypatch):
         """Resurrector in the project's venv, run as `uv run --with X resurrector doctor`.
@@ -691,6 +692,55 @@ class TestOnPath:
             doctor.Console = original
         assert (passed, warned, failed) == (1, 0, 0)
         assert "Command line" in buf.getvalue() and "Core install looks good" in buf.getvalue()
+
+    def test_what_to_do_after_the_command_comes_after_it(self, monkeypatch):
+        """Would have caught: "then open a new terminal" printed above the command to run first."""
+        buf = io.StringIO()
+        monkeypatch.setattr("resurrector.cli.doctor.Console", lambda *a, **k: Console(file=buf, width=200))
+        render([CheckResult("resurrector on PATH", "warn", "not on PATH", "pipx ensurepath", tier="setup",
+                            note="then open a new terminal")])
+        out = buf.getvalue()
+        assert 0 < out.index("pipx ensurepath") < out.index("Then open a new terminal.")
+
+
+class TestBagConverters:
+    """Would have caught: "Install mcap only if you need to convert legacy bags",
+    which reads like the mcap Python package every install already has."""
+
+    @pytest.fixture
+    def nothing(self, monkeypatch, tmp_path):
+        from resurrector.ingest import convert
+
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "ros")
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which", lambda name, **kw: None)
+        find = importlib.util.find_spec
+        monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n == "rosbags" else find(n, *a))
+        return tmp_path / "ros"
+
+    @staticmethod
+    def rows():
+        return {r.name: r for r in run_all_checks()}
+
+    def test_ros1_names_the_extra_and_the_tool_that_isnt_the_python_package(self, nothing):
+        r = self.rows()["ROS 1 .bag files"]
+        assert r.status == "warn" and "[ros1]" in r.fix_hint
+        assert "https://mcap.dev/guides/cli" in r.note and "not the mcap Python package" in r.note
+
+    def test_ros2_says_source_it_when_it_is_installed(self, nothing):
+        assert "docs.ros.org" in self.rows()["ROS 2 .db3 bags"].fix_hint
+        (nothing / "humble").mkdir(parents=True)
+        (nothing / "humble" / "setup.bash").write_text("")
+        assert self.rows()["ROS 2 .db3 bags"].fix_hint == f"source {nothing}/humble/setup.bash"
+
+    def test_a_ros2_that_cant_write_mcap_gets_the_plugins_name(self, nothing, monkeypatch):
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which",
+                            lambda name, **kw: "/opt/ros/humble/bin/ros2" if name == "ros2" else None)
+        monkeypatch.setenv("AMENT_PREFIX_PATH", str(nothing / "humble"))
+        monkeypatch.setenv("ROS_DISTRO", "humble")
+        r = self.rows()["ROS 2 .db3 bags"]
+        assert (r.status, r.fix_hint) == ("warn", "sudo apt install ros-humble-rosbag2-storage-mcap")
+        (nothing / "humble" / "share" / "rosbag2_storage_mcap").mkdir(parents=True)
+        assert self.rows()["ROS 2 .db3 bags"].status == "pass"
 
 
 def write_console_script_at(folder):

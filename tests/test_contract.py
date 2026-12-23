@@ -380,7 +380,7 @@ class TestBagsAContractCantRead:
     def test_init_with_no_bag_writes_nothing(self, tmp_dir):
         (tmp_dir / "empty").mkdir()
         r = _cli("init", tmp_dir / "empty", "-o", tmp_dir / "c.yaml")
-        assert r.exit_code == 1 and "No .mcap bags found" in r.stderr and not (tmp_dir / "c.yaml").exists()
+        assert r.exit_code == 1 and "No bags found" in r.stderr and not (tmp_dir / "c.yaml").exists()
 
     @pytest.mark.parametrize("flags", [[], ["--fail-on-violation"], ["--json", "{out}"]])
     def test_check_exits_1_with_or_without_the_flag(self, tmp_dir, flags):

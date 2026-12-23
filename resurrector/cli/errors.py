@@ -51,16 +51,6 @@ def os_reason(e: OSError) -> str:
     return e.strerror.lower() if e.strerror else str(e)
 
 
-def not_mcap_reason(e: BaseException) -> str:
-    """Why a bag's bytes didn't parse, for the struct / MCAP errors the
-    reader raises on a file that isn't an MCAP or was cut off mid-write."""
-    from resurrector.core.exceptions import UnreadableBagError
-
-    if isinstance(e, UnreadableBagError):
-        return e.why
-    return f"it isn't an MCAP file, or it was cut off mid-write ({str(e) or type(e).__name__})"
-
-
 def damaged_index(path: Path, e: Exception, db_flag: str = "") -> tuple[str, str] | None:
     """What's wrong with an index DuckDB can't read and what to do about it,
     or None when ``e`` isn't about the file's bytes (a lock, a folder). Tags,
@@ -105,7 +95,8 @@ def explain(e: Exception, values: dict[str, Any] | None = None) -> str:
         return f"Can't read the index {path}: {'. '.join(damage)}".rstrip()
     if isinstance(e, (McapError, struct.error)):
         bag = next((v for k in ("path", "bag") if isinstance(v := values.get(k), Path)), None)
-        return f"Can't read {bag or 'the bag'}: {not_mcap_reason(e)}."
+        return (f"Can't read {bag or 'the bag'}: it isn't an MCAP file, or it was cut off mid-write "
+                f"({_text(e) or type(e).__name__}).")
     if isinstance(e, OSError):
         return _os_error(e)
     if isinstance(e, (ValueError, NotImplementedError, ImportError)) or _is_sentence(e):

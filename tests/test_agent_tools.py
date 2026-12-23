@@ -1077,6 +1077,20 @@ class TestSurfaces:
         r = CliRunner().invoke(app, ["mcp", "--expect-version", "0.0.0-nope"])
         assert r.exit_code == 1
 
+    @pytest.mark.parametrize("kind, start", [
+        ("venv", f"{sys.executable} -m pip install "), ("pipx", "pipx install --force "), ("uv-tool", "uv tool install "),
+    ])
+    def test_mcp_expect_version_names_this_installs_command(self, monkeypatch, kind, start):
+        """Would have caught: `uv tool install`, which leaves a venv's copy as it was."""
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: ["ros1"])
+        monkeypatch.setattr(invocation, "_has_pip", lambda: True)
+        monkeypatch.setattr(invocation, "_install_python", lambda: sys.executable)
+        command = invocation.version_install_command("1.2.3")
+        assert command == start + "'rosbag-resurrector[ros1]==1.2.3'"
+
     async def test_mcp_server_lists_tools_and_returns_json(self, demo_bag, tmp_path):
         from mcp import Client
 

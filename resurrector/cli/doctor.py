@@ -266,7 +266,7 @@ def _env_fix(kind: str) -> tuple[str, str] | None:
     import shlex
 
     if kind == "conda":
-        return f"conda activate {_conda_env()}", "in each new terminal"
+        return f"conda activate {_conda_env()}", "run it in each new terminal"
     if kind == "pixi":
         project = Path(sys.prefix).parents[2]  # <project>/.pixi/envs/<env>
         return f"cd {shlex.quote(str(project))} && pixi shell", "pixi puts the environment on PATH inside `pixi shell`"
@@ -430,18 +430,45 @@ def _check_on_path() -> CheckResult:
     else:
         fix, note = _path_fix(me)
         detail = f"not on PATH; this install is {me}"
-    return CheckResult(name, "warn", detail + (f"; {note}" if note else ""), fix, tier="setup")
+    return CheckResult(name, "warn", detail, fix, tier="setup", note=note)
 
 
-def _check_converter(name: str, feature: str) -> CheckResult:
-    path = shutil.which(name)
-    if path:
-        return CheckResult(feature, "pass", f"{name} at {path}", tier="optional")
+def _check_ros1_converter() -> CheckResult:
+    from resurrector.core.capabilities import ros1_convert_install
+
+    feature = "ROS 1 .bag files"
+    if path := shutil.which("mcap"):
+        return CheckResult(feature, "pass", f"mcap at {path}", tier="optional")
+    if importlib.util.find_spec("rosbags") is not None:
+        return CheckResult(feature, "pass", "rosbags available", tier="optional")
+    how = ros1_convert_install()
+    # The table would cut the address, so it goes below the command.
+    tool = ("The mcap command-line tool works too: https://mcap.dev/guides/cli "
+            "(a separate program, not the mcap Python package).")
     return CheckResult(
-        feature, "warn", f"{name} not on PATH",
-        f"Install {name} only if you need to convert legacy bags",
-        tier="optional",
+        feature, "warn", "needs the [ros1] extra or the mcap command-line tool",
+        how["install_command"], tier="optional",
+        note="\n".join(filter(None, [how.get("install_note", ""), tool])),
     )
+
+
+def _check_ros2_converter() -> CheckResult:
+    from resurrector.ingest.convert import ros2_mcap_plugin, ros2_setup
+
+    feature = "ROS 2 .db3 bags"
+    path = shutil.which("ros2")
+    if not path:
+        setup = ros2_setup()
+        return CheckResult(
+            feature, "warn", "needs ROS 2, and ros2 isn't on PATH",
+            f"source {setup}" if setup else
+            "Install ROS 2 and source its setup.bash (https://docs.ros.org/en/jazzy/Installation.html), or "
+            "open the bag once on a machine that has it", tier="optional")
+    prefixes = [Path(p) for p in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep) if p]
+    if prefixes and not any((p / "share" / "rosbag2_storage_mcap").exists() for p in prefixes):
+        return CheckResult(feature, "warn", f"ros2 at {path} can't write MCAP yet",
+                           f"sudo apt install {ros2_mcap_plugin()}", tier="optional")
+    return CheckResult(feature, "pass", f"ros2 at {path}", tier="optional")
 
 
 def _check_spec(name: str, feature: str, fix: str, missing_detail: str = "", note: str = "") -> CheckResult:
@@ -528,8 +555,8 @@ def run_all_checks() -> list[CheckResult]:
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
-        _check_converter("mcap", "mcap CLI (.bag -> .mcap conversion)"),
-        _check_converter("ros2", "ros2 CLI (.db3 -> .mcap conversion)"),
+        _check_ros1_converter(),
+        _check_ros2_converter(),
     ]
 
 
@@ -583,6 +610,8 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
             if r.fix_hint:
                 console.print("  To fix, run:", markup=False, highlight=False)
                 console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
+                if r.note:
+                    console.print(f"  {r.note[0].upper()}{r.note[1:]}.", markup=False, highlight=False, soft_wrap=True)
 
     if optional:
         opt_table = Table(
@@ -607,7 +636,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
             for r in todo:
                 console.print("  " + r.name, markup=False, highlight=False)
                 console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
-            for note in dict.fromkeys(r.note for r in todo if r.note):
+            for note in dict.fromkeys(n for r in todo for n in r.note.splitlines()):
                 console.print(note, markup=False, highlight=False, soft_wrap=True)
 
     console.print()

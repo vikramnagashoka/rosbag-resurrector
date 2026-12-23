@@ -68,12 +68,13 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     """
     if not _interactive():
         _print_problems(problems, err_console)
-        how = "--decoders PATH (a folder of .msg files, or a Python file that calls register_decoder)"
-        tail = f" or --skip-undecodable to go on without {_them(problems)}," if can_skip else ","
-        err_console.print(
-            f"Pass {how} to decode {_them(problems)},{tail} or set {ENV_VAR}=PATH "
-            f"for every command."
-        )
+        if _loadable(problems):
+            err_console.print(
+                f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
+                f"register_decoder) to decode {_them(problems)}, or set {ENV_VAR}=PATH for every command."
+            )
+        if can_skip:
+            err_console.print(f"Pass --skip-undecodable to go on without {_them(problems)}.")
         raise typer.Exit(1)
 
     _print_problems(problems, console)
@@ -141,8 +142,14 @@ def info_note(problems: list[UndecodableTopic]) -> None:
     )
     for t in problems:
         console.print(f"  [cyan]{rich_escape(t.topic)}[/cyan]  {rich_escape(t.message_type)}: {rich_escape(t.reason)}")
-    console.print(f"[dim]  Decode {_them(problems)} with --decoders PATH or {ENV_VAR}=PATH "
-                  f"(a folder of .msg files, or a Python file that calls register_decoder).[/dim]")
+    if _loadable(problems):
+        console.print(f"[dim]  Decode {_them(problems)} with --decoders PATH or {ENV_VAR}=PATH "
+                      f"(a folder of .msg files, or a Python file that calls register_decoder).[/dim]")
+
+
+def _loadable(problems: list[UndecodableTopic]) -> bool:
+    """Whether definitions could decode any of them (not JSON, say)."""
+    return any(t.loadable for t in problems)
 
 
 def _print_problems(problems: list[UndecodableTopic], out: Console) -> None:

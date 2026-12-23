@@ -457,6 +457,18 @@ def extra_install_command(*extras: str, python: str | None = None) -> str:
     return extra_install(*extras, python=python).command
 
 
+def version_install_command(version: str) -> str:
+    """The command that turns this install into ``version``, extras kept."""
+    extras = installed_extras()
+    req = f"{_requirement(extras) if extras else DIST}=={version}"
+    kind = install_kind()
+    if kind in ("venv", "plain", "conda"):
+        return shell_line(_pip_argv(req, kind))
+    if kind == "pipx":
+        return shell_line(["pipx", "install", "--force", req])
+    return shell_line(["uv", "tool", "install", req])
+
+
 def pip_install_command(*extras: str) -> str:
     """``pip install '<pkg>[extras]'``, for a new environment (not this install)."""
     req = _requirement(extras)

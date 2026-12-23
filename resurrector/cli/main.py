@@ -14,7 +14,7 @@ from rich.markup import escape as rich_escape
 
 from resurrector.cli.app import App
 from resurrector.cli.console import Console
-from resurrector.cli.errors import damaged_index, not_mcap_reason as _not_mcap_reason, os_reason as _os_reason
+from resurrector.cli.errors import damaged_index, os_reason as _os_reason
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.core.export import TENSORFLOW_WHERE
@@ -82,11 +82,6 @@ def _try_bag(path: Path, use=None):
 
     With ``use``, ``(use(bag), "")``: its reads fail the same way.
     """
-    import errno
-    import struct
-
-    from mcap.exceptions import McapError
-
     from resurrector.core.bag_frame import BagFrame
     from resurrector.core.exceptions import ResurrectorError
 
@@ -97,19 +92,11 @@ def _try_bag(path: Path, use=None):
     except (FileNotFoundError, ResurrectorError) as e:  # these name the bag themselves
         return None, str(e)
     except (NotImplementedError, ValueError) as e:
-        # Already says what's wrong (an unsupported extension, a .bag that
-        # needs converting).
+        # Already says what's wrong (an unsupported extension, a folder).
         return None, f"Can't read {path}: {e}"
     except OSError as e:
-        if e.errno == errno.EINVAL:
-            # The reader seeks back from the end, past the start of a file
-            # too short to be an MCAP.
-            reason, what = _not_mcap_reason(e), path
-        else:  # permission denied: name the file, which may be inside a bag folder
-            reason, what = _os_reason(e), e.filename or path
-        return None, f"Can't read {what}: {reason}"
-    except (McapError, struct.error) as e:
-        return None, f"Can't read {path}: {_not_mcap_reason(e)}"
+        # Permission denied: name the file, which may be inside a bag folder.
+        return None, f"Can't read {e.filename or path}: {_os_reason(e)}"
 
 
 def _say_skipped(p: Path, e: OSError) -> None:
@@ -327,6 +314,10 @@ def scan(
 ):
     """Scan a directory for bag files and index them.
 
+    Every bag is read to its end for its health score, so a damaged one is
+    named here and stays out of the index. Ctrl+C stops the scan and keeps
+    the bags indexed so far.
+
     Pre-builds the frame-offset cache for image topics during indexing,
     so the dashboard's ImageViewer and semantic search thumbnails are
     fast on the first access. Use --skip-frame-index to defer that work.
@@ -335,15 +326,12 @@ def scan(
     the dashboard's search, run `resurrector index-frames <path>` after it.
     """
     _setup_logging(verbose, log_file)
-    import struct
+    import duckdb
 
-    from mcap.exceptions import McapError
-
-    from resurrector.core.exceptions import UnreadableBagError
+    from resurrector.core.exceptions import bag_problem
+    from resurrector.ingest.indexer import index_bag
     from resurrector.ingest.scanner import BAG_EXTENSIONS
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.ingest.frame_index import build_frame_offsets, image_topics
-    from resurrector.cli.formatters import create_progress, console as fmt_console
+    from resurrector.cli.formatters import create_progress
 
     def skip(p: Path, e: OSError) -> None:
         _say_skipped(p, e)
@@ -370,52 +358,26 @@ def scan(
 
     index = _open_index(db)
     failed = skipped
-    with create_progress() as progress:
-        task = progress.add_task("Indexing bags...", total=len(files))
-        for scanned_file in files:
-            try:
-                parser = parse_bag(scanned_file.path)
-                metadata = parser.get_metadata()
-                bag_id = index.upsert_bag(scanned_file, metadata)
-
-                # Run health check
-                from resurrector.core.bag_frame import BagFrame
-                bf = BagFrame(scanned_file.path)
-                report = bf.health_report()
-                index.update_health_score(bag_id, report.score)
-                for topic_name, th in report.topic_scores.items():
-                    index.update_topic_health(bag_id, topic_name, None if th.empty else th.score)
-
-                # Pre-build frame offsets for image topics unless asked
-                # to skip. This is cheap because we already have the
-                # parser warm; amortizes the thundering-herd cost when
-                # semantic search returns N thumbnails for the bag.
-                if not skip_frame_index:
-                    img_topics = [
-                        t.name for t in metadata.topics
-                        if t.message_type in {
-                            "sensor_msgs/msg/Image",
-                            "sensor_msgs/msg/CompressedImage",
-                        }
-                    ]
-                    if img_topics:
-                        build_frame_offsets(
-                            index, bag_id, scanned_file.path, topics=img_topics,
-                        )
-
+    indexed = 0
+    try:
+        with create_progress() as progress:
+            task = progress.add_task("Indexing bags...", total=len(files))
+            for scanned_file in files:
+                try:
+                    index_bag(index, scanned_file, frame_offsets=not skip_frame_index)
+                    indexed += 1
+                except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
+                    raise KeyboardInterrupt from None
+                except Exception as e:
+                    failed += 1
+                    err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
+                                      f"{rich_escape(bag_problem(e))}[/red]")
+                    _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
                 progress.advance(task)
-            except (McapError, struct.error, UnreadableBagError) as e:
-                failed += 1
-                err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
-                                  f"{rich_escape(_not_mcap_reason(e))}[/red]")
-                _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {_not_mcap_reason(e)}")
-                progress.advance(task)
-            except Exception as e:
-                failed += 1
-                err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
-                                  f"{rich_escape(str(e))}[/red]")
-                _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {e}")
-                progress.advance(task)
+    except KeyboardInterrupt:
+        index.close()
+        console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); run it again for the rest.[/yellow]")
+        raise typer.Exit(130)
 
     total = index.count()
     index.close()
@@ -423,7 +385,7 @@ def scan(
     if failed == total_bags:
         # Nothing indexed: `resurrector scan x.mcap && ...` must not go on.
         raise typer.Exit(1)
-    console.print(f"[green]Indexed {total_bags - failed} of {total_bags} bag(s). "
+    console.print(f"[green]Indexed {indexed} of {total_bags} bag(s). "
                   f"The index holds {total}.[/green]")
 
 
@@ -436,6 +398,9 @@ def info(
     json_output: Annotated[Optional[Path], json_option(
         "Write the summary as JSON instead of the table: the bag_summary agent "
         "tool's result, with health scores. e.g. --json info.json",
+    )] = None,
+    decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
+        help=DECODERS_HELP,
     )] = None,
 ):
     """Print a detailed summary of a single bag: topics, message counts, duration, health.
@@ -453,14 +418,16 @@ def info(
       resurrector info experiment.mcap --json -
     """
     from resurrector.cli.formatters import print_bag_info
-    from resurrector.cli.undecodable import info_note
+    from resurrector.cli.undecodable import info_note, load_paths
+    from resurrector.ingest.scanner import recording_size
 
+    load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
         emit_json(_info_payload(path)[0], json_output, "Bag info")
         return
     health = bf.health_report()
-    print_bag_info(bf.metadata, health, bf.path.stat().st_size)
+    print_bag_info(bf.metadata, health, recording_size(bf.path))
     info_note(bf.undecodable_topics())
 
 
@@ -614,16 +581,20 @@ def health(
     names = short_names(paths)
     entries = {}
     for bag_path in paths:
-        report, why = _try_bag(bag_path, use=lambda bf: bf.health_report())
-        if report is None:
+        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(), bf.has_checksums))
+        if found is None:
             if not is_folder:
                 raise _stop(why)
             # One bad bag in a directory doesn't stop the others' reports.
             err_console.print(f"[red]{rich_escape(why)}[/red]")
             unreadable[str(bag_path)] = why
             continue
+        report, has_checksums = found
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
+            if not has_checksums:
+                console.print("[dim]This file stores no checksums, so damage that only changes values "
+                              "can't be detected.[/dim]")
         entries[str(bag_path)] = {
             "score": report.score,
             "issues": [
@@ -659,8 +630,8 @@ def health(
 @app.command()
 def qc(
     paths: Annotated[list[Path], typer.Argument(
-        help="One or more bag files or directories. Directories are scanned "
-             "recursively for .mcap. e.g. resurrector qc bag_a.mcap bag_b.mcap "
+        help="One or more bag files or directories. Directories are searched "
+             "for bags as scan does. e.g. resurrector qc bag_a.mcap bag_b.mcap "
              "or resurrector qc /data/bags",
     )],
     json_output: Annotated[Optional[Path], json_option(
@@ -713,7 +684,7 @@ def qc(
     if not report.bags:
         # An artifact step that fetched nothing, or a wrong folder: a gate
         # that checked nothing must not pass.
-        raise _stop(f"No .mcap bags found in {where}, so nothing was checked.")
+        raise _stop(f"No bags found in {where}, so nothing was checked.")
 
     unread = [b for b in report.bags if any(i.code in ("bag_missing", "bag_unreadable") for i in b.issues)]
     checked = report.n_bags - len(unread)
@@ -1841,6 +1812,7 @@ def contract_init(
       resurrector contract init ./good_bags -o contract.json --rate-tolerance 0.1
     """
     from resurrector.core.contract import infer_contract, save_contract
+    from resurrector.core.qc import bag_files
 
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
@@ -1852,7 +1824,7 @@ def contract_init(
             _open_bag(b)  # one named on the command line has to be there
             resolved.append(b)
             continue
-        for found in sorted(b.rglob("*.mcap")):
+        for found in bag_files([b]):
             bf, why = _try_bag(found)
             if bf is None:
                 unread += 1
@@ -1862,7 +1834,7 @@ def contract_init(
     if not resolved:
         where = ", ".join(str(b) for b in bags)
         raise _stop(f"None of the {unread} bags in {where} can be read, so no contract was written." if unread
-                    else f"No .mcap bags found in {where}, so no contract was written.")
+                    else f"No bags found in {where}, so no contract was written.")
 
     c = infer_contract(resolved, rate_tolerance=tolerance)
     if not c.topics and not c.tf_frames:
@@ -2043,6 +2015,9 @@ def quicklook(
         "has every topic and issue; - is cut to what an agent can read. "
         "e.g. --json quicklook.json",
     )] = None,
+    decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
+        help=DECODERS_HELP,
+    )] = None,
 ):
     """At-a-glance bag summary in the terminal: health, topics, sparklines, anomalies.
 
@@ -2061,7 +2036,10 @@ def quicklook(
     from rich.table import Table
     from rich.text import Text
     from resurrector.cli.formatters import format_size, health_badge, panel
+    from resurrector.cli.undecodable import info_note, load_paths
+    from resurrector.ingest.scanner import recording_size
 
+    load_paths(decoders)
     bf = _open_bag(path)
     if json_output is not None:
         emit_json(_quicklook_payload(path, whole=not is_stdout(json_output)), json_output, "Quicklook")
@@ -2079,7 +2057,7 @@ def quicklook(
     header.append_text(badge)
     header.append(
         f"  Duration: {meta.duration_sec:.1f}s  "
-        f"Size: {format_size(bf.path.stat().st_size)}  "
+        f"Size: {format_size(recording_size(bf.path))}  "
         f"Topics: {len(meta.topics)}  "
         f"Messages: {meta.message_count:,}",
         style="dim",
@@ -2099,7 +2077,6 @@ def quicklook(
         table.add_column("Share", no_wrap=True)  # of the busiest topic's messages
     table.add_column("Health", justify="center", no_wrap=True)
     max_count = max((t.message_count for t in meta.topics), default=0) or 1
-
     for group in groups:
         for i, topic_name in enumerate(group.topics):
             topic = bf._find_topic(topic_name)
@@ -2125,7 +2102,8 @@ def quicklook(
             table.add_row(g_label, rich_escape(topic_name), freq, f"{topic.message_count:,}", *bars, h)
 
     console.print(table)
-    from resurrector.cli.undecodable import info_note
+    if meta.message_count == 0:
+        console.print("[yellow]The bag has no messages.[/yellow]")
     info_note(bf.undecodable_topics())
 
     # Highlight anomalies
@@ -2208,15 +2186,13 @@ def watch(
       resurrector watch ~/recordings --interval 2
     """
     import os
-    import struct
     import time
 
-    from mcap.exceptions import McapError
+    import duckdb
 
-    from resurrector.core.exceptions import UnreadableBagError
+    from resurrector.core.exceptions import bag_problem
+    from resurrector.ingest.indexer import index_bag as write_bag
     from resurrector.ingest.scanner import scan_path
-    from resurrector.ingest.parser import parse_bag
-    from resurrector.core.bag_frame import BagFrame
     from resurrector.cli.formatters import health_badge
 
     if not path.is_dir():
@@ -2237,16 +2213,13 @@ def watch(
 
     def index_bag(scanned) -> None:
         try:
-            metadata = parse_bag(scanned.path).get_metadata()
-            bag_id = index.upsert_bag(scanned, metadata)
-            report = BagFrame(scanned.path).health_report()
-            index.update_health_score(bag_id, report.score)
-            console.print(f"  Indexed: {len(metadata.topics)} topics, health: ", end="")
+            _, report = write_bag(index, scanned)
+            console.print(f"  Indexed: {len(report.topic_scores)} topics, health: ", end="")
             console.print(health_badge(report.score))
-        except (McapError, struct.error, UnreadableBagError) as e:
-            console.print(f"  [red]Error: {rich_escape(_not_mcap_reason(e))}[/red]")
+        except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
+            raise KeyboardInterrupt from None
         except Exception as e:
-            console.print(f"  [red]Error: {rich_escape(str(e))}[/red]")
+            console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
 
     def up_to_date(scanned) -> bool:
         bag = index.get_bag_by_path(scanned.path)
@@ -3791,10 +3764,11 @@ def mcp_cmd(
     from resurrector import __version__
 
     if expect_version and expect_version != __version__:
-        err_console.print(
+        from resurrector.core.invocation import version_install_command
+        err_console.print(rich_escape(
             f"resurrector mcp: this is version {__version__}, but {expect_version} was expected. "
-            f"Install the matching version: uv tool install rosbag-resurrector=={expect_version}"
-        )
+            f"Install the matching version: {version_install_command(expect_version)}"
+        ))
         raise typer.Exit(1)
     import os as _os
 
