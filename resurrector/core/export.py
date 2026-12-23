@@ -41,12 +41,14 @@ the file is written; HDF5, Zarr and NumPy leave them out of the file.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import itertools
 import logging
 import os
 import platform
 import re
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1640,7 +1642,7 @@ def _write_numpy_columns(
     for a column seen only in 0-row chunks, so its (empty) array exists.
 
     A column that fails to convert or append is recorded once and skipped
-    from then on; so is any column that doesn't end with exactly
+    from then on (an ``OSError`` ends the export instead); so is any column that doesn't end with exactly
     ``rows_written`` rows. The caller removes failed columns from its
     output. Returns ``(rows_written, failures)``.
     """
@@ -1663,6 +1665,8 @@ def _write_numpy_columns(
                     continue
                 append(col, arr, columns.is_text(col))
                 lengths[col] = lengths.get(col, 0) + len(arr)
+        except OSError:
+            raise  # a full disk isn't this column's fault: no file, rather than one without it
         except Exception as e:
             fail(_append_failure(col, e))
 
@@ -1694,6 +1698,8 @@ def _write_numpy_columns(
             try:
                 append(col, arr, columns.is_text(col))
                 lengths[col] = 0
+            except OSError:
+                raise
             except Exception as e:
                 fail(_append_failure(col, e))
     for col, rows in lengths.items():
@@ -1707,8 +1713,7 @@ def _write_numpy_columns(
 
 def _append_failure(col: str, e: Exception) -> ExportColumnFailure:
     # The array library refusing an array's dtype (h5py has no datetime
-    # type) raises TypeError; anything else (a full disk) isn't the
-    # column type's fault.
+    # type) raises TypeError; anything else isn't the column type's fault.
     return _column_failure(
         col, e, FAILURE_UNSTORABLE if isinstance(e, TypeError) else FAILURE_OTHER,
     )
@@ -2030,6 +2035,25 @@ _HDF5_CHUNK_ROWS = 1024
 _HDF5_CHUNK_CACHE = {"rdcc_nbytes": 4 * 16 * _HDF5_CHUNK_ROWS, "rdcc_nslots": 521}
 
 
+# What HDF5 still has to write when a file is closed: each column's trailing
+# chunk and the index of the chunks.
+_HDF5_CLOSING_BYTES = 4 * 1024 * 1024
+
+
+def _hdf5_room(folder: Path, needs: int) -> None:
+    """Raise ``ENOSPC`` unless ``folder``'s disk has ``needs`` bytes free.
+
+    HDF5 can't recover from a write that fails: closing the file fails too,
+    and the process then crashes. So stop while the file can still be closed.
+    """
+    try:
+        usage = shutil.disk_usage(folder)
+    except OSError:
+        return
+    if usage.total and usage.free < needs + _HDF5_CLOSING_BYTES:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(folder))
+
+
 def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult:
     """Stream chunks to HDF5 using resizable datasets (append mode).
 
@@ -2066,6 +2090,8 @@ def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult
                     )
             if len(arr) == 0:
                 return
+            # Text by its reference and characters, numbers uncompressed.
+            _hdf5_room(output_path, sum(map(len, arr)) * 4 + 16 * len(arr) if text else arr.nbytes)
             ds = datasets[col]
             start = ds.shape[0]
             ds.resize((start + len(arr),))

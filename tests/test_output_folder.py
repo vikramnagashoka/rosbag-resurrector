@@ -185,6 +185,62 @@ class TestNothingHalfWritten:
         assert "the disk is full" in r.output and "Traceback" not in r.output, r.output
         assert not out.exists()
 
+    @pytest.mark.parametrize("fmt", ["hdf5", "zarr"])
+    def test_disk_full_is_not_a_failed_column(self, bag, tmp_path, fmt, monkeypatch):
+        """Would catch: a file without its last columns, "exported with 3
+        columns left out", because the disk filled up."""
+        module = pytest.importorskip({"hdf5": "h5py", "zarr": "zarr"}[fmt])
+        kind, grow = (module.Dataset, "resize") if fmt == "hdf5" else (module.Array, "append")
+        real = getattr(kind, grow)
+        calls = []
+
+        def full(self, *args, **kw):
+            calls.append(1)
+            if len(calls) == 3:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(self, *args, **kw)
+
+        monkeypatch.setattr(kind, grow, full)
+        with pytest.raises(OSError) as e:
+            BagFrame(bag).export(topics=[IMU], format=fmt, output=str(tmp_path / "out"))
+        assert e.value.errno == errno.ENOSPC
+        assert not (tmp_path / "out").exists()
+
+    def test_hdf5_stops_before_the_disk_is_full(self, bag, tmp_path, monkeypatch):
+        """HDF5 crashes the process (SIGSEGV) when a write fails, so the
+        export has to stop while the file can still be closed. Checked by
+        hand on a 12 MB disk image: exit code -11 before, a message after."""
+        from resurrector.core import export
+
+        usage = lambda free: lambda path: type("U", (), {"total": 10**9, "free": free})()
+        monkeypatch.setattr(export.shutil, "disk_usage", usage(4 * 1024 * 1024))
+        with pytest.raises(OSError) as e:
+            BagFrame(bag).export(topics=[IMU], format="hdf5", output=str(tmp_path / "out"))
+        assert e.value.errno == errno.ENOSPC and not (tmp_path / "out").exists()
+        monkeypatch.setattr(export.shutil, "disk_usage", usage(64 * 1024 * 1024))
+        BagFrame(bag).export(topics=[IMU], format="hdf5", output=str(tmp_path / "out"))
+
+    @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
+    @pytest.mark.parametrize("command", ["export", "report", "demo", "export-frames"])
+    def test_folder_you_cannot_write_to(self, bag, tmp_path, command):
+        """Would catch: a PermissionError traceback."""
+        from resurrector.cli.main import app
+
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o555)
+        try:
+            args = {"export": ["export", str(bag), "-t", IMU, "-o", str(locked / "out")],
+                    "report": ["report", str(bag), "-o", str(locked / "r.html")],
+                    "demo": ["demo", "-o", str(locked / "d.mcap")],
+                    "export-frames": ["export-frames", str(bag), "-t", "/camera/rgb", "-o", str(locked / "f")]}[command]
+            r = CliRunner().invoke(app, args, env={"COLUMNS": "300"})
+        finally:
+            locked.chmod(0o755)
+        assert r.exit_code == 1 and "ermission denied" in r.output and "-o" in r.output, r.output
+        assert "Traceback" not in r.output and not isinstance(r.exception, PermissionError)
+        assert not list(locked.iterdir())
+
     def test_what_a_kill_9_left_is_swept_after_a_day(self, tmp_path):
         old, new = tmp_path / ".resurrector-partial-aaa", tmp_path / ".resurrector-partial-bbb"
         for p in (old, new):
