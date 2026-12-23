@@ -197,6 +197,14 @@ class TestQCReportSerialization:
 # ---------------------------------------------------------------------------
 
 
+def _bag_with_an_error(path: Path) -> Path:
+    """5 s of /imu/data at 100 Hz with 2 s missing: one error-severity gap."""
+    from tests.fixtures.sync_fixtures import write_sync_fixture
+
+    t0 = 1_700_000_000_000_000_000
+    return write_sync_fixture(path, [t0 + i * 10_000_000 for i in range(500) if not 200 <= i < 400], [])
+
+
 def _run_cli(*args: str) -> tuple[int, str, str]:
     """Run `resurrector qc` from the interpreter running the tests."""
     p = subprocess.run(
@@ -233,8 +241,20 @@ class TestQCCLI:
 
     def test_no_fail_on_error_exits_zero_even_with_errors(self, tmp_dir):
         # Without the flag, errors still exit 0 (informational mode)
-        rc, _, _ = _run_cli(str(tmp_dir / "ghost.mcap"))
-        assert rc == 0
+        bag = _bag_with_an_error(tmp_dir / "gappy.mcap")
+        rc, out, _ = _run_cli(str(bag))
+        assert rc == 0 and "1 error(s)" in out
+        assert _run_cli(str(bag), "--fail-on-error")[0] == 1
+
+    def test_a_bag_that_cant_be_read_fails_without_the_flag_too(self, tmp_dir):
+        # Would catch: exit 0 for `qc typo.mcap` and for a folder with a broken
+        # bag, which a CI step then takes for a clean fleet.
+        generate_bag(tmp_dir / "good.mcap", BagConfig(duration_sec=0.5))
+        (tmp_dir / "broken.mcap").write_text("junk")
+        rc, _, err = _run_cli(str(tmp_dir / "ghost.mcap"))
+        assert rc == 1 and "Checked 0 of 1 bags. 1 couldn't be read." in err
+        rc, _, err = _run_cli(str(tmp_dir))
+        assert rc == 1 and "Checked 1 of 2 bags. 1 couldn't be read." in err
 
     def test_fail_on_error_with_no_bags_fails(self, tmp_dir):
         # Would catch: a CI folder gate passing when the artifact step fetched
@@ -249,5 +269,82 @@ class TestQCCLI:
         # message line raised UnboundLocalError; its traceback quotes the line,
         # which is why the substring check above passed on the crash.
         assert "Traceback" not in err and "Error" not in err
-        # Without the gate flag it's still a report, exit 0.
-        assert _run_cli(str(empty))[0] == 0
+        # Nothing checked isn't a pass without the gate flag either.
+        assert _run_cli(str(empty))[0] == 1
+
+    def test_failing_gate_with_a_json_file_says_why_on_stderr(self, tmp_dir):
+        # Would catch: "QC report saved to qc.json" as all a CI log said
+        # before exit 1. Nothing about which bag failed or why.
+        from resurrector.cli.main import GATE_REASONS
+
+        for i in range(GATE_REASONS + 2):
+            _bag_with_an_error(tmp_dir / f"run_{i:02}.mcap")
+        rc, out, err = _run_cli(str(tmp_dir), "--fail-on-error", "--json", str(tmp_dir / "qc.json"))
+        lines = err.splitlines()
+        assert rc == 1 and out.count("\n") == 1 and "saved to" in out
+        assert lines[0].startswith("FAIL run_00.mcap: time_gaps: /imu/data: Gap of ")
+        assert len(lines) == GATE_REASONS + 1 and lines[-1] == "and 2 more"
+        # Without the gate flag the exit code is 0 and nothing failed.
+        rc, _, err = _run_cli(str(tmp_dir), "--json", str(tmp_dir / "qc.json"))
+        assert rc == 0 and err == ""
+
+    def test_bags_with_the_same_file_name_are_told_apart(self, tmp_dir):
+        # Would catch: "Overlap between run_0.mcap and run_0.mcap": rosbag2
+        # calls the file in every recording folder the same.
+        for day in ("monday", "tuesday"):
+            (tmp_dir / day).mkdir()
+            generate_bag(tmp_dir / day / "run_0.mcap", BagConfig(duration_sec=0.5))
+        rc, out, _ = _run_cli(str(tmp_dir))
+        assert rc == 0
+        assert "monday/run_0.mcap" in out and "tuesday/run_0.mcap" in out
+
+    def test_anomalies_say_whether_they_ran(self, fleet_three_healthy, tmp_dir):
+        # Would catch: `--anomalies` on two bags printing nothing about it, so
+        # "not enough bags" and "no outliers" looked the same.
+        paths = [str(p) for p in fleet_three_healthy]
+        assert "No anomalies across 3 bags." in _run_cli(*paths, "--anomalies")[1]
+        assert "needs 3 readable bags or more and found 2" in _run_cli(*paths[:2], "--anomalies")[2]
+
+
+def _recording(path: Path, start_sec: float, duration_sec: float, imu_hz: float = 50.0, extra: dict = {}) -> Path:
+    """/imu/data at ``imu_hz`` plus ``extra``: ``{topic: (offsets in seconds, channel metadata)}``."""
+    from mcap.writer import Writer
+
+    t0 = int((1_700_000_000 + start_sec) * 1e9)
+    channels = {"/imu/data": ([i / imu_hz for i in range(int(duration_sec * imu_hz))], {}), **extra}
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        schema = w.register_schema(name="std_msgs/msg/Float64", encoding="ros2msg", data=b"float64 data\n")
+        ids = {t: w.register_channel(topic=t, message_encoding="cdr", schema_id=schema, metadata=meta)
+               for t, (_, meta) in channels.items()}
+        for t, topic in sorted((t0 + int(o * 1e9), topic) for topic, (offsets, _) in channels.items() for o in offsets):
+            w.add_message(channel_id=ids[topic], log_time=t, publish_time=t, data=b"\x00\x01\x00\x00" + bytes(8))
+        w.finish()
+    return path
+
+
+class TestRatesThatMeanNothing:
+    def test_latched_topics_arent_compared_across_bags(self, tmp_dir):
+        # Would catch: /tf_static "rates" (4 messages over the whole bag) of
+        # 0.4 Hz and 0.1 Hz reported as a rate anomaly between two healthy
+        # bags of different length.
+        static = {"/tf_static": ([0, 1, 2, 9.5], {})}
+        short = _recording(tmp_dir / "short.mcap", 0, 10, extra=static)
+        long = _recording(tmp_dir / "long.mcap", 10, 60, extra={"/tf_static": ([0, 1, 2, 59.5], {})})
+        report = run_qc([short, long, long], detect_anomalies=True)
+        assert [i for i in report.fleet_issues if i.topic == "/tf_static" and "rate" in i.code] == []
+
+    def test_a_sensor_that_nearly_died_in_one_bag_is_still_compared(self, tmp_dir):
+        # Control: under 10 messages in one bag only is a fault, not a
+        # latched topic. Also that the two rates in the message differ.
+        bags = [_recording(tmp_dir / f"{i}.mcap", 60 * i, 60, imu_hz=0.09 if i == 2 else 0.2) for i in range(3)]
+        found = [i for i in run_qc(bags).fleet_issues if i.code == "rate_anomaly"]
+        assert [Path(i.bag).name for i in found] == ["2.mcap"]
+        assert "Frequency 0.1 Hz" in found[0].message and "median 0.2 Hz" in found[0].message
+
+    def test_a_bag_without_messages_covers_no_time(self, tmp_dir):
+        # Would catch: "Gap of 1700000000.0s": an empty bag's start is 0, 1970.
+        empty = _recording(tmp_dir / "empty.mcap", 0, 0)
+        report = run_qc([empty, _recording(tmp_dir / "a.mcap", 0, 5)])
+        assert [i.code for i in report.fleet_issues if "coverage" in i.code] == []

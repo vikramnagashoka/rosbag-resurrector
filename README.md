@@ -27,12 +27,12 @@ A pandas-like data analysis tool for **ROS 2 (MCAP)** bag files — with automat
 ### Python (recommended — works on Linux, macOS, Windows)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: py -m venv .venv, then .venv\Scripts\activate
 pip install rosbag-resurrector
 ```
 
-Requires Python 3.10+. No ROS required.
+Requires Python 3.10+. No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
 
 This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automatically — they're hard dependencies and required for native MCAP read/write. You don't need to install them separately, but if you ever want to upgrade them on their own (or pin a specific version), they're plain PyPI packages:
 
@@ -40,7 +40,12 @@ This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automa
 pip install mcap mcap-ros2-support
 ```
 
-> **Note on legacy ROS 1 `.bag` files:** converting `.bag` → `.mcap` requires the separate **`mcap` Go CLI** (`brew install mcap`, `apt install mcap-cli`, or download from [mcap.dev/guides/cli](https://mcap.dev/guides/cli)). It's not bundled because pip can't ship a Go binary. `resurrector doctor` warns if it's missing — and you only need it if you actually have `.bag` files. ROS 2 `.mcap` files work out of the box with no external CLI.
+> **Note on legacy ROS 1 `.bag` files:** converting `.bag` → `.mcap` requires the separate **`mcap` command-line tool** (not the `mcap` Python package). It's not bundled because pip can't ship it. `resurrector doctor` says if it's missing — and you only need it if you actually have `.bag` files. ROS 2 `.mcap` files work out of the box with no external CLI. On macOS, `brew install mcap`. On Linux, download it (`mcap-linux-arm64` on ARM; other systems: [mcap.dev/guides/cli](https://mcap.dev/guides/cli)):
+>
+> ```bash
+> curl -L -o mcap https://github.com/foxglove/mcap/releases/download/releases/mcap-cli/v0.4.0/mcap-linux-amd64
+> chmod +x mcap && sudo mv mcap /usr/local/bin/
+> ```
 
 The venv step matters on macOS (Sonoma+) and recent Ubuntu/Debian, where a bare `pip install` outside a virtualenv fails with `error: externally-managed-environment` (PEP 668). If you already manage Python environments with `uv`, `pipx`, `poetry`, or conda, install with whatever you normally use — `pipx install rosbag-resurrector` is a good one-liner if you only need the CLI.
 
@@ -204,7 +209,7 @@ Now pick the surface you'd actually use day-to-day:
 resurrector dashboard
 ```
 
-Open `http://localhost:8080` in your browser. You'll land on an empty Library page — paste the path from step 2 (`~/.resurrector/`) into the **Scan folder** input and click **Scan folder**. The demo bag appears with a health badge.
+Open `http://localhost:8080` in your browser. The Library page shows the demo bag from step 2, with a health badge. To add your own bags, paste a folder's path into the **Scan folder** input and click **Scan folder**.
 
 Click into the bag. From the Explorer page you can:
 - **Plot tab** — pick a topic from the sidebar; the Plotly chart supports drag-to-zoom (server re-downsamples the narrower window) and click-to-annotate (notes persist across reloads)
@@ -309,7 +314,6 @@ pip install 'rosbag-resurrector[vision]'        # local CLIP semantic search (~2
 pip install 'rosbag-resurrector[vision-openai]' # OpenAI-backed semantic search (lighter)
 pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (image decoding needs no extra)
 pip install 'rosbag-resurrector[bridge-live]'   # live ROS 2 topic bridge (requires rclpy)
-pip install 'rosbag-resurrector[watch]'         # auto-index new bags as they appear
 pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[ros1]'          # ROS 1 .bag support via rosbags
@@ -723,14 +727,14 @@ from resurrector import search
 results = search("topic:/camera/rgb health:>80 after:2025-01")
 ```
 
-**Stale index detection** — automatically detects when indexed bags have been moved or deleted:
+**Moved and deleted bags** stay in the index, with their tags and notes, until you drop them. `resurrector list` marks them `missing`; `resurrector prune` names them, asks, and drops them. In Python:
 
 ```python
 from resurrector.ingest.indexer import BagIndex
 
 index = BagIndex()
-stale = index.validate_paths()   # Find missing files
-removed = index.remove_stale()   # Clean up stale entries
+gone = index.missing_bags()      # find missing files (changes nothing)
+removed = index.remove_stale()   # drop them from the index
 ```
 
 ## CLI Reference
@@ -750,8 +754,12 @@ resurrector info experiment.mcap
 resurrector health experiment.mcap
 resurrector health /path/to/bags/ --format json --output report.json
 
-# List indexed bags with filtering
+# List indexed bags with filtering (the newest 100; --limit 0 shows all)
 resurrector list --after 2025-01-01 --has-topic /camera/rgb --min-health 70
+resurrector list --tag task:pick_and_place
+
+# Drop bags that were moved or deleted from the index (asks first)
+resurrector prune
 
 # Export
 resurrector export experiment.mcap \
@@ -762,6 +770,14 @@ resurrector export experiment.mcap \
 
 # Compare two bags
 resurrector diff bag1.mcap bag2.mcap
+
+# CI gates: exit non-zero on a problem, and on a bag, baseline or contract they can't read
+# (`resurrector benchmark --help` shows a metrics.json)
+resurrector qc /path/to/bags/ --fail-on-error
+resurrector contract init good_run.mcap
+resurrector contract check candidate.mcap --fail-on-violation
+resurrector benchmark good_run.mcap --metrics metrics.json --baseline baseline.json --update-baseline
+resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
 
 # Tag bags for organization
 resurrector tag experiment.mcap --add "task:pick_and_place" --add "robot:digit"
@@ -823,7 +839,7 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 | ROS 2 SQLite (directory bag) | dir with `metadata.yaml` | Recognized by scanner; auto-converted |
 | ROS 1 bag | `.bag` | Auto-converted via `mcap convert` |
 
-> **Note on legacy formats:** auto-conversion shells out to the official tools — `mcap convert` (Go binary, install via [mcap.dev/guides/cli](https://mcap.dev/guides/cli) or Homebrew/apt) for `.bag` files, and `ros2 bag convert` (ships with ROS 2) for `.db3`. Neither is bundled with the Python package because both are external binaries that pip can't ship. `resurrector doctor` will warn if either is missing — you only need the converter for the legacy format(s) you actually use.
+> **Note on legacy formats:** auto-conversion shells out to the official tools — `mcap convert` (`brew install mcap`, or see [Install](#install) for Linux) for `.bag` files, and `ros2 bag convert` (ships with ROS 2) for `.db3`. Neither is bundled with the Python package because both are external binaries that pip can't ship. `resurrector doctor` will warn if either is missing — you only need the converter for the legacy format(s) you actually use.
 
 ### Message types
 

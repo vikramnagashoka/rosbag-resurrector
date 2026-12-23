@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from rich.console import Console
+from resurrector.cli.console import Console
 from rich.markup import escape
 from rich.table import Table
 
@@ -27,7 +27,7 @@ class CheckResult:
     detail: str
     fix_hint: str = ""
     # "core"     — required for the basic install to work; warn/fail counts toward summary
-    # "optional" — extras (vision, bridge, watch, …); not installed by default and not a problem
+    # "optional" — extras (vision, bridge, …); not installed by default and not a problem
     # "setup"    — the user's shell (is `resurrector` on PATH); shown with its fix, not counted
     tier: str = "core"
     # Shown once under the fixes, e.g. that uvx runs a temporary copy.
@@ -108,6 +108,25 @@ def _unwritable_index(db: Path) -> CheckResult | None:
     return CheckResult("Index location", "fail", detail, fix)
 
 
+def _index_damage(db: Path) -> tuple[str, str] | None:
+    """What's wrong with the index and what to do, or None when every row of
+    it reads (or another process has it open, so it was fine for that one)."""
+    import duckdb
+
+    from resurrector.cli.errors import damaged_index
+
+    try:
+        with duckdb.connect(str(db), read_only=True) as conn:
+            for (table,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall():
+                # Reads every column without holding the rows. Not the image
+                # embeddings: they can be gigabytes.
+                if table != "frame_embeddings":
+                    conn.execute(f'SELECT bit_xor(hash(t)) FROM "{table}" t').fetchone()
+    except duckdb.Error as e:
+        return damaged_index(db, e)
+    return None
+
+
 def _check_index_path() -> CheckResult:
     """The index the CLI and dashboard use: RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db."""
     from resurrector.core.paths import default_index_path
@@ -115,15 +134,21 @@ def _check_index_path() -> CheckResult:
     db = default_index_path()
     index_dir = db.parent
     if not index_dir.exists():
-        return CheckResult(
-            "Index location", "warn", f"{index_dir} does not exist yet",
-            "Will be created on first scan — no action needed",
-        )
+        above = next(p for p in index_dir.absolute().parents if p.exists())
+        if not os.access(above, os.W_OK | os.X_OK):
+            return CheckResult(
+                "Index location", "fail", f"{index_dir} can't be created: {above} is not writable by you",
+                "Set RESURRECTOR_HOME to a folder you can write to",
+            )
+        return CheckResult("Index location", "pass", f"{index_dir} (the first scan creates it)")
     unwritable = _unwritable_index(db)
     if unwritable is not None:
         return unwritable
     try:
         if db.exists():
+            if damage := _index_damage(db):
+                what, fix = damage
+                return CheckResult("Index location", "fail", f"{db}: {what}", fix)
             size_mb = db.stat().st_size / (1024 * 1024)
             return CheckResult(
                 "Index location", "pass", f"{db} ({size_mb:.1f} MB)",
@@ -502,7 +527,6 @@ def run_all_checks() -> list[CheckResult]:
         _check_extra("openai", "CLIP semantic search (OpenAI)", "vision-openai"),
         # Not the [bridge-live] extra: pip can't install a working rclpy.
         _check_module("rclpy", "Live ROS 2 bridge", ROS2_INSTALL, tier="optional"),
-        _check_extra("watchdog", "Watch mode (auto-index new bags)", "watch"),
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
@@ -526,15 +550,17 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
     core_table = Table(title="Core install", show_header=True, header_style="bold")
     core_table.add_column("Check", style="cyan", no_wrap=True)
     core_table.add_column("Status", width=6)
-    core_table.add_column("Detail", style="white")
-    core_table.add_column("Fix hint", style="dim")
+    core_table.add_column("Detail", style="white", overflow="fold")
+    core_table.add_column("Fix hint", style="dim", overflow="fold")
 
     passed = warned = failed = 0
     for r in core:
         # Escape detail/fix_hint so pip-extras like "[vision]" aren't
         # eaten by Rich's markup parser. _style() output is already markup
-        # and must NOT be escaped.
-        core_table.add_row(r.name, _style(r.status), escape(r.detail), escape(r.fix_hint))
+        # and must NOT be escaped. A failure's fix goes under the table,
+        # where a command stays whole.
+        core_table.add_row(r.name, _style(r.status), escape(r.detail),
+                           "see below" if r.status == "fail" and r.fix_hint else escape(r.fix_hint))
         if r.status == "pass":
             passed += 1
         elif r.status == "warn":
@@ -542,6 +568,10 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         else:
             failed += 1
     console.print(core_table)
+    for r in core:
+        if r.status == "fail" and r.fix_hint:
+            console.print(f"To fix {r.name}:", markup=False, highlight=False)
+            console.print("  " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
 
     if setup:
         # The shell, not the install: shown with the fix, not counted in the
@@ -563,7 +593,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         )
         opt_table.add_column("Feature", style="cyan", no_wrap=True)
         opt_table.add_column("Status", width=14)
-        opt_table.add_column("Detail", style="dim")
+        opt_table.add_column("Detail", style="dim", overflow="fold")
         for r in optional:
             opt_table.add_row(r.name, _optional_style(r.status), escape(r.detail))
             if r.status == "pass":

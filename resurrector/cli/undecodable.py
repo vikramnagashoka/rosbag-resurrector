@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 import typer
-from rich.console import Console
+from resurrector.cli.console import Console
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 from rich.table import Table
