@@ -21,6 +21,7 @@ from resurrector.cli.main import app
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import Exporter
+from resurrector.core.output_folder import LISTING, read_listing
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 FORMATS = ["parquet", "csv", "hdf5", "numpy"]
@@ -30,6 +31,11 @@ FORMATS = ["parquet", "csv", "hdf5", "numpy"]
 def demo_bag(tmp_path_factory):
     """The synthetic bag: ``/tf`` is registered with no messages."""
     return generate_bag(tmp_path_factory.mktemp("bags") / "demo.mcap", BagConfig(duration_sec=1.0))
+
+
+def _data(out):
+    """What an export wrote, without the hidden record of it."""
+    return [p for p in out.iterdir() if p.name != LISTING]
 
 
 def _cli(*args):
@@ -86,8 +92,9 @@ class TestEmptyTopic:
         out = tmp_path / "out"
         Exporter().export(bag_frame=BagFrame(demo_bag), topics=["/tf", "/imu/data"],
                           format=fmt, output_dir=str(out))
-        assert [p.stem for p in out.iterdir()] == ["imu_data"]
+        assert [p.stem for p in _data(out)] == ["imu_data"]
         assert "Topic '/tf' has no messages" in caplog.text
+        assert read_listing(out)["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
 
     @pytest.mark.parametrize("fmt", FORMATS)
     def test_only_empty_topics_raise_and_leave_nothing(self, demo_bag, tmp_path, fmt):
@@ -124,7 +131,7 @@ class TestEmptyTopic:
         out = tmp_path / "out"
         result = _cli("export", str(demo_bag), "-t", "/tf", "-t", "/imu/data", "-f", "csv", "-o", str(out))
         assert result.exit_code == 0, result.output
-        assert [p.name for p in out.iterdir()] == ["imu_data.csv"]
+        assert [p.name for p in _data(out)] == ["imu_data.csv"]
 
 
 def test_preset_filter_matching_nothing_is_an_error(tmp_path):
@@ -179,7 +186,9 @@ class TestDashboard:
 
         mgr = DatasetManager(tmp_path / "index.db")
         mgr.create("ds")
-        mgr.create_version("ds", "1.0", [BagRef(path=str(demo_bag), topics=[topic])])
+        mgr.create_version("ds", "1.0", [BagRef(path=str(demo_bag), topics=["/tf"])])
+        # An unknown topic is refused there now; a version from 0.9 may have one.
+        mgr.conn.execute("UPDATE dataset_versions SET config_json = replace(config_json, '\"/tf\"', ?)", [f'"{topic}"'])
         mgr.close()
         c, _ = client
         r = c.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(tmp_path / "o")})
@@ -237,7 +246,7 @@ class TestReviewFollowUps:
         cat = concatenate_bags([a, b])
         out = tmp_path / "out"
         Exporter().export(bag_frame=cat, topics=["/imu/data"], output_dir=str(out))
-        assert [p.name for p in out.iterdir()] == ["imu_data.parquet"]
+        assert [p.name for p in _data(out)] == ["imu_data.parquet"]
         with pytest.raises(TopicNotFoundError, match="not in the 2 concatenated bags"):
             Exporter().export(bag_frame=cat, topics=["/nope"], output_dir=str(out))
 

@@ -538,8 +538,8 @@ def test_iter_downsample_is_lazy():
 
 
 def test_sync_error_is_one_line_from_the_cli(late_bag, tmp_path, late_setup, monkeypatch):
-    """Would catch: a traceback when a sync error stops an export, and
-    nothing said about the file it had started."""
+    """Would catch: a traceback when a sync error stops an export, or the
+    file it had started left behind."""
     from typer.testing import CliRunner
 
     from resurrector.cli.main import app
@@ -556,4 +556,5 @@ def test_sync_error_is_one_line_from_the_cli(late_bag, tmp_path, late_setup, mon
     flat = " ".join(result.output.split())
     assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
     assert "Export failed: Topic '/joint_states' column 'mode' changed dtype" in flat
-    assert "Leave '/joint_states' out of the sync" in flat and "may be incomplete" in flat
+    assert "Leave '/joint_states' out of the sync" in flat
+    assert not out.exists()

@@ -142,7 +142,7 @@ def downsample_temporal(
     end = timestamps[-1]
     interval_ns = int(1e9 / target_hz)
 
-    target_times = np.arange(start, end, interval_ns)
+    target_times = np.arange(start, end + 1, interval_ns)  # the last sample can be a target too
     indices = np.searchsorted(timestamps, target_times)
     indices = np.clip(indices, 0, len(timestamps) - 1)
 
@@ -173,10 +173,10 @@ def iter_downsample_temporal(
     unlike downsampling each chunk on its own, chunking doesn't shift
     or drop samples. Memory: one chunk plus at most two carried rows.
 
-    A target is resolved once a strictly later timestamp has arrived:
-    that proves it lies before the stream's last timestamp (the
-    ``np.arange(start, end)`` bound) and its right neighbour is known.
-    Timestamps must be non-decreasing, as for :func:`downsample_temporal`.
+    A target is resolved once a strictly later timestamp has arrived, so
+    its right neighbour is known; one equal to the stream's last timestamp,
+    at the end. Timestamps must be non-decreasing, as for
+    :func:`downsample_temporal`.
 
     Empty chunks are skipped. If no row is selected, one empty frame
     with the input schema is yielded, so a writer still creates its file.
@@ -206,11 +206,11 @@ def iter_downsample_temporal(
         if carry is None:
             work, ts, index = chunk, chunk_ts, chunk_index
         else:
-            # A column that starts partway through the stream (a synced
-            # export adds one, late_columns="add") is null in the carried rows.
+            # A column that starts partway through the stream is null in the
+            # carried rows, which take the chunk's dtypes where they differ.
             work = pl.concat(
                 [carry, chunk],
-                how="vertical" if carry.columns == chunk.columns else "diagonal",
+                how="vertical" if carry.schema == chunk.schema else "diagonal_relaxed",
             )
             ts = np.concatenate([carry[timestamp_col].to_numpy(), chunk_ts])
             index = np.concatenate([carry_index, chunk_index])
@@ -241,7 +241,11 @@ def iter_downsample_temporal(
         carry = work[keep]
         carry_index = index[keep]
 
-    if not emitted_any and empty is not None:
+    if carry is None:
+        return
+    if (newest - start) % interval_ns == 0 and carry_index[0] > last_emitted:
+        yield carry[:1]
+    elif not emitted_any:
         yield empty
 
 

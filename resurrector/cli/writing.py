@@ -1,0 +1,79 @@
+"""What a CLI command that writes files does when it can't, or is stopped.
+
+The writers put a file under its final name only once it is whole, and
+clean up after any exception. This turns what ended them into one line and
+an exit code, and makes ``kill`` and a closed terminal go the same way as
+Ctrl-C instead of ending the process with the temporary files still there.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import signal
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import typer
+from rich.markup import escape as rich_escape
+
+from resurrector.cli.console import Console
+from resurrector.cli.errors import os_reason
+
+err_console = Console(stderr=True, soft_wrap=True)
+
+
+class _Stopped(KeyboardInterrupt):
+    """A signal other than Ctrl-C asked the command to stop."""
+
+    def __init__(self, signum: int):
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def writing(output: Path, what: str, *, option: str = "-o") -> Iterator[None]:
+    """Run a command's writing part. ``what`` starts the sentence when it is
+    stopped ("Export"); ``option`` is how to choose another ``output``."""
+    try:
+        with _signals_as_exceptions():
+            yield
+    except KeyboardInterrupt as e:
+        signum = getattr(e, "signum", signal.SIGINT)
+        err_console.print(f"[yellow]{what} stopped. Nothing was written to {rich_escape(str(output))}.[/yellow]")
+        raise typer.Exit(128 + signum)
+    except OSError as e:
+        err_console.print(f"[red]{rich_escape(cant_write(output, e, option))}[/red]")
+        raise typer.Exit(1)
+
+
+def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
+    """Why ``output`` couldn't be written, and what to do."""
+    if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        return f"Can't write to {output}: the disk is full. Free some space, or choose another place with {option}."
+    # The folder that refused, not the hidden one inside it.
+    named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
+    where = output if ".resurrector-partial-" in str(named) else named
+    return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
+
+
+@contextlib.contextmanager
+def _signals_as_exceptions() -> Iterator[None]:
+    """SIGTERM and SIGHUP as exceptions, so the writers clean up. A signal
+    the caller ignores (nohup) or handles stays as it is."""
+    def stop(signum, frame):
+        raise _Stopped(signum)
+
+    changed = []
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):  # Windows has no SIGHUP
+            signum = getattr(signal, name, None)
+            if signum is not None and signal.getsignal(signum) is signal.SIG_DFL:
+                signal.signal(signum, stop)
+                changed.append(signum)
+    try:
+        yield
+    finally:
+        for signum in changed:
+            signal.signal(signum, signal.SIG_DFL)

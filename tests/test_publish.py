@@ -84,7 +84,6 @@ class TestBuildDatasetCard:
         assert card.startswith("---\n")
         # frontmatter closes before the body
         assert card.count("---") >= 2
-        assert "license: apache-2.0" in card
         assert "task_categories:" in card
 
     def test_includes_repo_name_and_overview(self, dataset_dir):
@@ -349,6 +348,9 @@ class _FakeHub:
             def upload_folder(self, **kw):
                 hub.calls.append(("upload_folder", kw))
 
+            def upload_file(self, **kw):
+                hub.calls.append(("upload_file", kw))
+
             def list_repo_refs(self, repo_id, **kw):
                 hub.calls.append(("list_repo_refs", {"repo_id": repo_id, **kw}))
                 return types.SimpleNamespace(
@@ -551,12 +553,170 @@ class TestCardTopicsFollowExport:
                           "bag_refs": [_ref("/data/a.mcap")]})
         assert "| Topics | all topics |" in card
 
-    def test_lerobot_ignores_bag_filters(self):
-        """export_lerobot applies the version's topics to every episode."""
+    def test_lerobot_bag_filters_count_too(self):
+        """Would catch: a LeRobot card that says "all topics" for a version
+        whose bags name theirs, which the export follows."""
         card = _card_for({"export_format": "lerobot", "topics": None,
                           "bag_refs": [_ref("/data/a.mcap", ["/imu/data"])]})
-        assert "| Topics | all topics |" in card
-        assert "/imu/data" not in card
+        assert "| Topics | 1 |" in card and "- `/imu/data`" in card
+
+
+def _config_dir(path: Path, metadata: dict, **config) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "dataset_config.json").write_text(json.dumps(
+        {"name": "x", "version": "1", "config": {"export_format": "parquet", **config}, "metadata": metadata}))
+    return path
+
+
+class TestLicense:
+    """Would catch: apache-2.0 put on a dataset whose own license is
+    CC-BY-NC-4.0, or on one nobody licensed."""
+
+    def test_the_datasets_own_license(self, tmp_path):
+        d = _config_dir(tmp_path, {"license": "CC-BY-NC-4.0"})
+        card = build_dataset_card(d, "me/x")
+        assert "\nlicense: cc-by-nc-4.0\n" in card and "| License | CC-BY-NC-4.0 |" in card
+        assert "apache" not in card
+        assert publish_dataset(d, "me/x", dry_run=True).license == "CC-BY-NC-4.0"
+
+    def test_no_license_is_said_not_invented(self, tmp_path):
+        card = build_dataset_card(_config_dir(tmp_path, {}), "me/x")
+        assert "license:" not in card.split("---")[1]
+        assert "| License | none given: ask the author before you use this data |" in card
+
+    def test_the_option_wins(self, tmp_path):
+        card = build_dataset_card(_config_dir(tmp_path, {"license": "mit"}), "me/x", license="cc-by-4.0")
+        assert "\nlicense: cc-by-4.0\n" in card and "mit" not in card.split("---")[1]
+
+    def test_a_license_the_hub_does_not_know(self, tmp_path):
+        """The Hub refuses a card with an id it doesn't know."""
+        front = build_dataset_card(_config_dir(tmp_path, {"license": "Acme Lab: internal"}), "me/x").split("---")[1]
+        assert "license: other\nlicense_name: acme-lab-internal\n" in front
+
+    def test_cli_default(self, tmp_path):
+        from resurrector.cli.main import app
+
+        d = _config_dir(tmp_path / "ds", {"license": "CC-BY-NC-4.0"})
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "200"})
+        assert r.exit_code == 0, r.output
+        assert "license: cc-by-nc-4.0" in (d / "README.md").read_text(encoding="utf-8")
+
+
+def test_metadata_reaches_the_card(tmp_path):
+    """Would catch: a card that drops the citation, tags, robot and task the
+    dataset README had."""
+    card = build_dataset_card(_config_dir(tmp_path, {
+        "citation": "@misc{x}", "tags": ["kitchen", "a: b"], "robot_type": "armz", "task": "pick",
+    }), "me/x")
+    front = card.split("---")[1]
+    assert "- kitchen\n" in front and '- "a: b"\n' in front
+    assert "| Robot | armz |" in card and "| Task | pick |" in card
+    assert "## Citation\n\n```\n@misc{x}\n```" in card
+
+
+class TestRepoId:
+    @pytest.mark.parametrize("bad", ["bad id/x/y", "x", "me/", "/x", "me/a b", "me/a--b", "me/..", "me/x.git", "me/" + "a" * 97])
+    def test_dry_run_refuses_an_invalid_id(self, tmp_path, bad):
+        """Would catch: "would upload to .../bad id/x/y", exit 0."""
+        from resurrector.core.exceptions import InvalidRepoIdError
+
+        d = _config_dir(tmp_path, {})
+        with pytest.raises(InvalidRepoIdError, match="owner/name"):
+            publish_dataset(d, bad, dry_run=True)
+        assert not (d / "README.md").exists()
+
+    def test_cli(self, tmp_path):
+        from resurrector.cli.main import app
+
+        d = _config_dir(tmp_path, {})
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "bad id/x/y", "--dry-run"], env={"COLUMNS": "200"})
+        assert r.exit_code == 2 and "owner/name" in r.output, r.output
+
+    def test_same_rule_as_huggingface_hub(self):
+        hub = pytest.importorskip("huggingface_hub.utils")
+        from resurrector.core.exceptions import InvalidRepoIdError
+        from resurrector.core.publish import check_repo_id
+
+        for repo_id in ("me/x", "me/x.y_z-1", "A1/b", "me/_x", "me/x_", "-me/x", "me/x-", "me/.x", "me/x.", "me/a--b",
+                        "me/a..b", "me/x.git", "me/" + "a" * 93, "me/" + "a" * 96, "me/" + "a" * 97):
+            try:
+                hub.validate_repo_id(repo_id)
+                accepted = True
+            except hub.HFValidationError:
+                accepted = False
+            if accepted:
+                check_repo_id(repo_id)
+            else:
+                with pytest.raises(InvalidRepoIdError):
+                    check_repo_id(repo_id)
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
+def test_nothing_uploaded_names_a_local_path(tmp_path, monkeypatch, fmt):
+    """Would catch: dataset_config.json or the README taking the full path of
+    every bag, home folder included, to a public page."""
+    import fnmatch
+
+    from resurrector.core.dataset import BagRef, DatasetManager
+
+    home = tmp_path / "home-of-someone"
+    home.mkdir()
+    bag = generate_bag(home / "run1.mcap", BagConfig(duration_sec=0.5))
+    mgr = DatasetManager(tmp_path / "idx.db")
+    try:
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(path=str(bag))], topics=["/imu/data"], export_format=fmt)
+        out = mgr.export_version("ds", "1", tmp_path / "out")
+    finally:
+        mgr.close()
+
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    result = publish_dataset(out, "me/x")
+    calls = dict(hub.calls)
+    ignore = calls["upload_folder"]["ignore_patterns"]
+    sent = {f.relative_to(out).as_posix(): f.read_bytes() for f in out.rglob("*") if f.is_file()}
+    sent = {n: b for n, b in sent.items() if not any(fnmatch.fnmatch(n, p) for p in ignore)}
+    sent[calls["upload_file"]["path_in_repo"]] = calls["upload_file"]["path_or_fileobj"]
+    assert sorted(sent) == sorted(result.files)
+    assert not [n for n, data in sent.items() if b"home-of-someone" in data or str(tmp_path).encode() in data]
+    assert json.loads(sent["dataset_config.json"])["config"]["bag_refs"][0]["path"] == "run1.mcap"
+    # The local copy keeps the path: QC and a second export need it.
+    assert str(bag) in (out / "dataset_config.json").read_text(encoding="utf-8")
+
+
+def test_plain_export_card_says_what_it_holds(tmp_path):
+    """Would catch: "Format unknown, 0 source bags, 0 topics" for a folder
+    `resurrector export` made, and load_dataset over topics that don't share
+    columns."""
+    from resurrector.core.bag_frame import BagFrame
+
+    bag = generate_bag(tmp_path / "run1.mcap", BagConfig(duration_sec=0.5))
+    out = BagFrame(bag).export(topics=["/imu/data", "/joint_states"], format="parquet", output=str(tmp_path / "out"))
+    card = build_dataset_card(out, "me/x")
+    assert "| Format | `parquet` |" in card and "| Source bags | 1 |" in card and "| Topics | 2 |" in card
+    assert '- config_name: "imu_data"' in card and '- config_name: "joint_states"' in card
+    assert 'load_dataset("me/x", "imu_data")' in card
+
+
+def test_no_token_and_no_access_say_what_to_do(dataset_dir, monkeypatch):
+    """Would catch: a traceback from huggingface_hub, or a wrong-repo message
+    for a missing token."""
+    from resurrector.core.exceptions import PublishError
+
+    for status, token, says in ((401, None, "There is no Hugging Face token"), (401, "hf_x", "didn't accept your token"),
+                                (403, "hf_x", "can't write to me/x")):
+        hub = _FakeHub()
+
+        def refuse(self, status=status, **kw):
+            e = RuntimeError("raw text from the Hub")
+            e.response = types.SimpleNamespace(status_code=status)
+            raise e
+
+        hub.module.HfApi.create_repo = refuse
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        with pytest.raises(PublishError, match=says):
+            publish_dataset(dataset_dir, "me/x", token=token)
 
 
 # Outside cp1252 (Windows' usual locale encoding) and ASCII.

@@ -77,7 +77,7 @@ class TestExports:
             BagFrame(clash_bag).export(topics=["/a_b", "/a/b"], format=fmt, output=str(out))
         read = {"parquet": pl.read_parquet, "csv": pl.read_csv}[fmt]
         assert {p.stem: read(p).height for p in out.glob(f"*.{fmt}")} == {"a_b": 100, "a_b_2": 60}
-        assert WARNING in caplog.text
+        assert caplog.text.count(WARNING) == 1
 
     def test_one_of_them_alone_keeps_the_plain_name(self, clash_bag, tmp_path, caplog):
         """Would catch: a single-topic export renamed because of a topic it doesn't write."""

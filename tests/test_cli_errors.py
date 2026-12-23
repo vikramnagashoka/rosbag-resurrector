@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 
@@ -622,11 +623,14 @@ def test_dataset_export_with_a_bag_that_isnt_mcap(db, good_bag, tmp_path):
     junk.write_text("junk")
     _create(db)
     args = ("dataset", "add-version", "ds1", "1.0", "-b", good_bag, "-b", junk, "--db", db)
+    _assert_one_line_error(_run(*args), f"Can't read {junk}: it isn't an MCAP file")
+    # A bag that breaks after the version was made.
+    shutil.copy(good_bag, junk)
     assert _run(*args).exit_code == 0
+    junk.write_text("junk")
     result = _run("dataset", "export", "ds1", "1.0", "-o", tmp_path / "out", "--db", db)
-    line = _assert_one_line_error(
-        result, f"Export failed: Can't read {junk}: it isn't an MCAP file")
-    assert f"resurrector dataset add-version --db {db}" in line
+    line = _assert_one_line_error(result, "junk.mcap has changed since version")
+    assert "add a new version" in line
     assert not (tmp_path / "out").exists()
 
 

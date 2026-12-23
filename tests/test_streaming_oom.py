@@ -669,6 +669,46 @@ def _fill(template, bag, contract=None):
     return {k: values.get(v, v) if isinstance(v, str) else v for k, v in template.items()}
 
 
+_RLDS_CHILD = """
+import json, resource, sys
+from tests.fixtures.rlds import fake_tensorflow
+
+sys.modules["tensorflow"] = fake_tensorflow()
+from resurrector.core import sync as sync_module
+from resurrector.core.bag_frame import BagFrame
+
+sync_module.LARGE_TOPIC_THRESHOLD = 0  # the streaming engine, the one big bags get
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+bag, out = sys.argv[1:]
+bf = BagFrame(bag)
+next(bf["/imu/data"].iter_chunks(1000))  # load the decoder
+before = peak_bytes()
+bf.export(topics=["/imu/data", "/joint_states"], format="rlds", sync=True, output=out)
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_rlds_export_bounded(agent_bags, tmp_path):
+    """An episode is one record, which TFDS reads whole, but it is written
+    in pieces. Would catch: the record (273 MB for the 800 s bag) built in
+    memory. Measured Dec 23: 86 and 105 MB."""
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))}
+    got = {}
+    for label, bag in agent_bags.items():
+        proc = subprocess.run([sys.executable, "-c", _RLDS_CHILD, str(bag), str(tmp_path / label)],
+                              capture_output=True, text=True, env=env, timeout=600)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        got[label] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["1x"]["delta_mb"] < 150, got
+    assert got["8x"]["delta_mb"] - got["1x"]["delta_mb"] < 40, got
+
+
 # The other tools, so every tool has a case or a reason (DA-E2E-13). Not here:
 # get_frame decodes one frame found through the frame index (the agent bags
 # have no camera); load_definitions reads .msg files, never a bag. export

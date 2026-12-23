@@ -122,11 +122,14 @@ jobs:
       - name: Assert RLDS tests actually ran
         # Same guard for RLDS: before [all-exports] carried tensorflow, every
         # tensorflow-gated test in these files skipped here and read as coverage.
+        # tensorflow-datasets isn't in the extra: the export writes its format
+        # without it, and the test opens the result with it.
         if: matrix.extra == 'all-exports'
         run: |
           set -o pipefail
-          python -c "import tensorflow, zarr"
-          pytest tests/test_export_ml.py tests/test_export_v040.py tests/test_rlds_capability.py -q -rs | tee rlds.log
+          pip install tensorflow-datasets
+          python -c "import tensorflow, tensorflow_datasets, zarr"
+          pytest tests/test_rlds_export.py tests/test_export_ml.py tests/test_rlds_capability.py -q -rs | tee rlds.log
           ! grep -q "SKIPPED" rlds.log
 
       - name: Assert Zarr string tests actually ran

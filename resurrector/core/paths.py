@@ -21,7 +21,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from resurrector.core.exceptions import PathNotAllowedError
+from resurrector.core.exceptions import InvalidNameError, PathNotAllowedError
 
 HOME_ENV = "RESURRECTOR_HOME"
 DB_PATH_ENV = "RESURRECTOR_DB_PATH"
@@ -41,6 +41,23 @@ def user_path(path: str | os.PathLike) -> Path:
     starts with the character (``~$draft.mcap``) is left alone.
     """
     return Path(os.path.expanduser(path))
+
+
+def check_name(kind: str, name: object) -> None:
+    """Raise :class:`InvalidNameError` unless ``name`` can be a ``kind``
+    ("dataset", "version", "split") name: a folder on any system, and one
+    part of a dashboard address."""
+    ok = isinstance(name, str) and 0 < len(name) <= 100 and all(c.isalnum() or c in _NAME_MARKS for c in name)
+    if not ok or name.strip(". ") != name:
+        raise InvalidNameError(kind, name)
+
+
+_NAME_MARKS = " ._-+@()',"
+
+
+def is_folder_name(name: str) -> bool:
+    """True unless ``name`` would put a folder somewhere else (``a/b``, ``..``)."""
+    return name not in ("", ".", "..") and not any(sep in name for sep in "/\\")
 
 
 def resurrector_home() -> Path:

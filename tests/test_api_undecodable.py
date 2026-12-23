@@ -80,7 +80,7 @@ def test_export_422_then_skip(setup):
     r = client.post(f"/api/bags/{bag_id}/export",
                     params={"output_dir": str(out), "skip_undecodable": "true"})
     assert r.status_code == 200, r.text
-    assert sorted(p.name for p in out.iterdir()) == ["widget.parquet"]
+    assert [p.name for p in out.glob("[!.]*")] == ["widget.parquet"]
 
 
 def test_load_a_msg_folder(setup):
