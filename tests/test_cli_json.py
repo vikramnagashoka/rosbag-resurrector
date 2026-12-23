@@ -611,6 +611,11 @@ def test_report_json_is_capped_with_totals(many, tmp_path):
     assert p["probable_cause_reasons_total"] == 240 and len(p["probable_cause_reasons"]) == REPORT_JSON_CAP
     # The report file keeps everything.
     assert (tmp_path / "r.html").read_text().count("time_gaps") >= 240
+    # Would catch: "probable_cause": "known", which names no cause (AGT-26).
+    assert "ap of " in p["probable_cause"] and p["probable_cause_certainty"] == "known"
+    said = " ".join(r.stderr.split()) if "probable cause" in r.stderr else " ".join(
+        run("report", many, "-o", tmp_path / "r.html").stdout.split())
+    assert "probable cause: /" in said and "(certainty: known)" in said
 
 
 @pytest.mark.parametrize("flags,says", [

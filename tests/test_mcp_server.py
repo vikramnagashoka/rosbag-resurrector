@@ -18,6 +18,8 @@ import logging
 import os
 import re
 import struct
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1696,3 +1698,64 @@ class TestExportPayloadNote:
         scene = tools._open_bag(str(generate_scene_bag(tmp_path / "scene.mcap")))
         note = tools._payload_note(scene, ["/lidar/points"], "lerobot", None)
         assert [x["topic"] for x in note["payload_left_out"]] == ["/lidar/points"]
+
+
+class TestHttpAddress:
+    """AGT-23: `mcp --http` printed no address (the endpoint is /mcp, the root is a 404), and a
+    second copy ended in a traceback."""
+
+    @staticmethod
+    def taken():
+        import socket
+
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        return s, s.getsockname()[1]
+
+    def test_a_port_in_use_is_named_with_a_free_one(self):
+        from typer.testing import CliRunner
+
+        from resurrector.agent.server import port_problem
+        from resurrector.cli.main import app
+
+        s, port = self.taken()
+        try:
+            said = port_problem(port)
+            assert said.startswith(f"Port {port} is in use. Try --port ")
+            free = int(said.rstrip(".").rsplit(" ", 1)[1])
+            assert free > port and port_problem(free) is None
+            r = CliRunner().invoke(app, ["mcp", "--http", "--port", str(port)])
+            assert r.exit_code == 1 and r.stdout == "" and f"Port {port} is in use" in r.stderr
+            assert "Traceback" not in r.stderr
+        finally:
+            s.close()
+        assert port_problem(port) is None  # it was only just closed
+
+    def test_the_endpoint_is_printed_and_answers(self, tmp_path):
+        s, port = self.taken()
+        s.close()
+        env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / "rr")}
+        p = subprocess.Popen([sys.executable, "-m", "resurrector", "mcp", "--http", "--port", str(port)], cwd=tmp_path,
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            line = next((x for x in p.stderr if "MCP endpoint" in x), "")
+            url = line.split()[-1]
+            assert url == f"http://127.0.0.1:{port}/mcp"
+
+            async def names():
+                async with Client(url) as client:
+                    return {t.name for t in (await client.list_tools()).tools}
+
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    assert "bag_summary" in anyio.run(names)
+                    break
+                except Exception:  # not listening yet
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.2)
+        finally:
+            p.terminate()
+            p.wait(10)
