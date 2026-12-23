@@ -10,11 +10,10 @@ What you'll see: a bridge subprocess starts in the background streaming
 the demo bag at 1x. Print the connection URL for PlotJuggler. After 10
 seconds of streaming, terminate the subprocess and print stats.
 
-If you have PlotJuggler installed:
-  PlotJuggler -> WebSocket Client -> ws://localhost:9090/ws
+If you have PlotJuggler 3.16 or newer:
+  Streaming -> PlotJuggler Bridge -> Start -> ws://127.0.0.1:9090 -> Connect
 
-Or just open http://localhost:9090/ in any browser for the built-in
-Plotly viewer.
+Or open http://127.0.0.1:9090/ in any browser for the built-in viewer.
 """
 
 from __future__ import annotations
@@ -55,6 +54,7 @@ def main() -> None:
         str(bag_path),
         "--port", str(PORT),
         "--speed", "1.0",
+        "--play",  # without it, playback waits for Play
         "--no-browser",
     ]
     print(f"  Command: {' '.join(cmd)}")
@@ -90,9 +90,9 @@ def main() -> None:
     print(f"  [OK] Bridge listening on port {PORT}")
 
     section("Connection details")
-    print(f"  PlotJuggler:    ws://localhost:{PORT}/ws")
-    print(f"  Built-in viewer:  http://localhost:{PORT}/")
-    print(f"  REST control:    http://localhost:{PORT}/api/playback/{{play,pause,seek,speed}}")
+    print(f"  PlotJuggler:      Streaming > PlotJuggler Bridge > Start, URL ws://127.0.0.1:{PORT}")
+    print(f"  Built-in viewer:  http://127.0.0.1:{PORT}/")
+    print(f"  REST control:     http://127.0.0.1:{PORT}/api/playback/{{play,pause,seek,speed}}")
 
     section("Stream for 10 seconds, then stop")
     for sec in range(10, 0, -1):
@@ -112,7 +112,7 @@ def main() -> None:
     print(
         "\n  ✓ The same subprocess flow lives behind the dashboard's Bridge\n"
         "    page. The bridge supports playback (replay any MCAP) and live\n"
-        "    mode (relay live ROS 2 topics — needs rclpy installed).\n"
+        "    mode (relay live ROS 2 topics, from a shell with ROS 2 sourced).\n"
     )
 
 

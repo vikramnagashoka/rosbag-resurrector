@@ -143,14 +143,13 @@ def _db_flag(db: Path | None) -> str:
 
 def _index_reason(path: Path, e: Exception) -> str:
     """Why DuckDB couldn't open the index at ``path``, and what to do."""
-    import re
+    from resurrector.ingest.indexer import index_holder
 
     if isinstance(e, OSError):
         return _os_reason(e)  # its folder couldn't be created
     msg = str(e)
-    if "Conflicting lock" in msg or "Could not set lock" in msg:
-        pid = re.search(r"\(PID (\d+)\)", msg)
-        who = f"another process (PID {pid.group(1)})" if pid else "another process"
+    who = index_holder(e)
+    if who:
         return (f"{who} has it open, such as resurrector watch or the dashboard. "
                 f"Try again when it's done, or pass another index with --db.")
     if path.is_dir():
@@ -161,7 +160,7 @@ def _index_reason(path: Path, e: Exception) -> str:
     return (msg.removeprefix("IO Error: ").splitlines() or [type(e).__name__])[0]
 
 
-def _open_db(cls, db: Path | None):
+def _open_db(cls, db: Path | None, **options):
     """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
     one-line error on stderr and exit 1 when its DuckDB file can't be
     opened: locked by another process, a folder, not a DuckDB file."""
@@ -170,7 +169,7 @@ def _open_db(cls, db: Path | None):
     from resurrector.core.paths import default_index_path
 
     try:
-        return cls(db) if db else cls()
+        return cls(db, **options) if db else cls(**options)
     except (duckdb.IOException, OSError) as e:
         path = Path(db) if db else default_index_path()
         err_console.print(
@@ -180,11 +179,11 @@ def _open_db(cls, db: Path | None):
         raise typer.Exit(1)
 
 
-def _open_index(db: Path | None = None):
+def _open_index(db: Path | None = None, wait_sec: float = 0.0):
     """The bag index at ``db`` (default: the user's), via :func:`_open_db`."""
     from resurrector.ingest.indexer import BagIndex
 
-    return _open_db(BagIndex, db)
+    return _open_db(BagIndex, db, wait_sec=wait_sec)
 
 
 def _open_datasets(db: Path | None = None):
@@ -304,6 +303,9 @@ def scan(
     Pre-builds the frame-offset cache for image topics during indexing,
     so the dashboard's ImageViewer and semantic search thumbnails are
     fast on the first access. Use --skip-frame-index to defer that work.
+
+    Scanning doesn't make camera frames searchable. For `search-frames` and
+    the dashboard's search, run `resurrector index-frames <path>` after it.
     """
     _setup_logging(verbose, log_file)
     import struct
@@ -2428,13 +2430,12 @@ def export_frames_cmd(
               -f jpeg --every-n 5 -o ./frames_thin
     """
     from resurrector.core.export import Exporter, frames_name
+    from resurrector.core.vision import no_image_topic
 
     bf = _open_bag(path)
     images = [t.name for t in bf.metadata.topics if bf[t.name].is_image_topic]
     if topic not in images:
-        why = "is not an image topic" if topic in bf.topic_names else f"is not in {path.name}"
-        have = f"Image topics in it: {', '.join(images)}." if images else "It has no image topics."
-        err_console.print(f"[red]Topic '{rich_escape(topic)}' {why}. {rich_escape(have)}[/red]")
+        err_console.print(f"[red]{rich_escape(no_image_topic(bf, topic, images))}[/red]")
         raise typer.Exit(1)
     if fps is not None and not video:
         err_console.print("[red]--fps sets a video's speed; add --video, or use --every-n to thin the frames.[/red]")
@@ -2465,32 +2466,33 @@ def export_frames_cmd(
 def index_frames_cmd(
     path: Annotated[Path, typer.Argument(
         help="Bag file (.mcap) or a directory of bags. Directories are "
-             "indexed recursively; bags already in the index are processed "
-             "in place — pass --force to re-index them. "
+             "indexed recursively; topics already in the search index are "
+             "left as they are; pass --force to index them again. "
              "e.g. resurrector index-frames experiment.mcap"
     )],
     topic: Annotated[Optional[str], typer.Option("--topic", "-t",
         help="Image topic to index. When omitted, every image topic in the "
-             "bag is auto-detected and indexed. "
+             "bag is indexed. "
              "e.g. -t /camera/rgb/image_raw",
     )] = None,
     sample_hz: Annotated[float, typer.Option("--sample-hz",
-        help="Frames per second to sample for embedding. Default 5.0 — a "
-             "30 Hz camera at 5 Hz means 1 in 6 frames is embedded. Lower "
-             "sample rate is faster + smaller index but coarser search "
-             "resolution. Raise for finer scrubbing in matched clips. "
+        help="Frames per second to look at, more than 0. Default 5.0: 1 in 6 "
+             "frames of a 30 Hz camera. A frame that looks the same as the "
+             "last one is left out, but at least one per second is always "
+             "indexed. Lower is faster with a smaller index; higher finds "
+             "things in view for less than a fifth of a second. "
              "e.g. --sample-hz 10",
     )] = 5.0,
     batch_size: Annotated[int, typer.Option("--batch-size",
-        help="How many frames to feed the CLIP model per forward pass. "
+        min=1, help="How many frames to feed the CLIP model per forward pass. "
              "Default 32 — increase on a GPU for throughput, decrease if "
              "running out of memory on CPU-only machines. "
              "e.g. --batch-size 64",
     )] = 32,
     force: Annotated[bool, typer.Option("--force",
-        help="Re-index from scratch even if embeddings already exist for "
-             "the (bag, topic) pair. Without this, a second `index-frames` "
-             "run on the same bag is a no-op. e.g. --force",
+        help="Index again even if embeddings already exist for the (bag, "
+             "topic) pair. The old ones are replaced once the new ones are "
+             "ready. e.g. --force",
     )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
@@ -2500,39 +2502,50 @@ def index_frames_cmd(
 ):
     """Compute CLIP embeddings for image frames so `search-frames` can find them.
 
-    For each frame sampled at --sample-hz, runs the CLIP image encoder and
-    stores the resulting 512-d vector in the index database. This is a
-    one-time cost per bag: typical timing is roughly 1-2 minutes per
-    minute of video on CPU, an order of magnitude faster on a GPU.
+    Runs after `resurrector scan`, which lists the bag but doesn't build
+    this index. For each frame sampled at --sample-hz, runs the CLIP image
+    encoder and stores the resulting 512-d vector in the index database.
+    One-time cost per bag: about 10 seconds per minute of one camera on a
+    recent laptop, longer on an old CPU.
 
     Preconditions:
-      1. `pip install 'rosbag-resurrector[vision]'` (local CLIP model;
-         downloads ~600 MB on first use, cached at ~/.cache/huggingface)
-         OR `pip install 'rosbag-resurrector[vision-openai]'` for the
-         OpenAI-backed embedding backend.
+      1. `pip install 'rosbag-resurrector[vision]'` (the CLIP model runs on
+         this machine; it downloads ~600 MB on first use, cached at
+         ~/.cache/huggingface).
       2. `resurrector scan <dir>` so the bag exists in the index.
 
-    The index stores one row per sampled frame: bag_id, topic, timestamp,
-    frame_index, and the embedding. Search uses DuckDB's
-    list_cosine_similarity at query time.
+    The dashboard and other commands keep working while this runs: the
+    index is only open for the moment a camera's embeddings are stored.
+    Stopping it with Ctrl+C keeps the cameras that were finished.
+
+    An index built before v0.10.0 covers one camera per bag and skips most
+    frames of a fixed camera. Add --force to rebuild it.
 
     Examples:
       Index every image topic in a single bag:
+          resurrector scan experiment.mcap
           resurrector index-frames experiment.mcap
 
       Index just the front camera at high resolution:
           resurrector index-frames experiment.mcap -t /camera/front --sample-hz 10
 
-      Re-index after the bag was edited or after upgrading the CLIP backend:
-          resurrector index-frames experiment.mcap --force
+      Rebuild the embeddings of every bag in a folder:
+          resurrector index-frames ./bags --force
     """
+    import duckdb
+
+    from resurrector.core.exceptions import ClipModelError
     from resurrector.core.vision import FrameSearchEngine
     from resurrector.cli.formatters import create_progress
+    from resurrector.ingest.indexer import BagIndex, OnDemandIndex
 
     if not path.exists():
         # Otherwise it reads as "Bag not indexed. Run 'resurrector scan'
         # first", and scan then fails on the same path.
         err_console.print(f"[red]Path does not exist: {rich_escape(str(path))}[/red]")
+        raise typer.Exit(1)
+    if not sample_hz > 0:
+        err_console.print(f"[red]--sample-hz must be more than 0, not {sample_hz:g}. The default is 5.[/red]")
         raise typer.Exit(1)
 
     # Collect bag files
@@ -2550,39 +2563,74 @@ def index_frames_cmd(
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    index = _open_index(db)
-    engine = FrameSearchEngine(index)
-    total_frames = 0
-    failed = 0
+    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    bags = [(p, index.get_bag_by_path(p)) for p in bag_paths]
+    index.close()
+    # From here the index is only open while something is read or written. The
+    # wait is long because a camera's embeddings may have taken minutes.
+    engine = FrameSearchEngine(OnDemandIndex(lambda: BagIndex(db, wait_sec=120)))
+    total_frames = indexed_bags = failed = 0
     scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
 
     with create_progress() as progress:
-        task = progress.add_task("Indexing frames...", total=len(bag_paths))
-        for bag_path in bag_paths:
-            bag = index.get_bag_by_path(bag_path)
+        task = progress.add_task("Indexing frames...", total=len(bags))
+        for done, (bag_path, bag) in enumerate(bags):
+            name = rich_escape(bag_path.name)
+            progress.update(task, completed=done)
             if bag is None:
                 failed += 1
-                err_console.print(f"[yellow]Bag not indexed: {rich_escape(bag_path.name)}. "
+                err_console.print(f"[yellow]Bag not indexed: {name}. "
                                   f"Run {rich_escape(scan_cmd)} first.[/yellow]")
-                progress.advance(task)
                 continue
+
+            def show(topic_name: str, share: float) -> None:
+                progress.update(task, description=f"Indexing {name} {rich_escape(topic_name)}...",
+                                completed=done + share)
+
             try:
-                n = engine.index_bag(
-                    bag_id=bag["id"], bag_path=bag_path,
-                    topic=topic, sample_hz=sample_hz,
-                    batch_size=batch_size, force=force,
+                results = engine.index_topics(
+                    bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
+                    batch_size=batch_size, force=force, on_progress=show,
                 )
-                total_frames += n
+            except (ImportError, ClipModelError) as e:
+                # The same for every bag: say it once.
+                err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+                raise typer.Exit(1)
             except Exception as e:
                 failed += 1
-                err_console.print(f"[red]Error: {rich_escape(bag_path.name)}: {rich_escape(str(e))}[/red]")
-            progress.advance(task)
+                why = _index_reason(bag_path, e) if isinstance(e, duckdb.IOException) else str(e)
+                err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
+                continue
+            if not results:
+                console.print(f"{name}: no image topics, nothing to index", soft_wrap=True)
+            for r in results:
+                console.print(f"{name} {rich_escape(r.topic)}: {rich_escape(_index_result(r))}", soft_wrap=True)
+            total_frames += sum(r.indexed for r in results)
+            indexed_bags += any(r.indexed for r in results)
+            # Nothing searchable though the bag has cameras.
+            failed += bool(results) and not any(r.indexed or r.existing for r in results)
+        progress.update(task, description="Indexing frames...", completed=len(bags))
 
-    index.close()
     if failed == len(bag_paths):
         # No bag got frame embeddings: a script must not carry on to search-frames.
         raise typer.Exit(1)
-    console.print(f"[green]Indexed {total_frames} frames from {len(bag_paths) - failed} bag(s).[/green]")
+    if total_frames:
+        console.print(f"[green]Indexed {total_frames} frames from {indexed_bags} bag(s).[/green]")
+
+
+# How long a command waits for another program to let go of the index. The
+# dashboard holds it for the length of a request.
+_INDEX_WAIT_SEC = 2.0
+
+
+def _index_result(r) -> str:
+    """What ``index-frames`` did with one camera (a ``TopicIndexResult``), in words."""
+    if r.existing:
+        return f"already indexed ({r.existing} frames). Add --force to index it again"
+    if not r.indexed:
+        return f"0 frames indexed: {r.reason}"
+    same = r.sampled - r.indexed
+    return f"{r.indexed} frames indexed" + (f" ({same} more looked the same as the ones before them)" if same else "")
 
 
 @app.command(name="search-frames")
@@ -2593,7 +2641,7 @@ def search_frames_cmd(
              "\"robot dropping object\""
     )],
     top_k: Annotated[int, typer.Option("--top-k", "-k",
-        help="Maximum number of matching frames (or clips, with --clips) to "
+        min=1, help="Maximum number of matching frames (or clips, with --clips) to "
              "return. Default 20. Increase for broader recall; lower to focus "
              "on the highest-similarity matches. e.g. --top-k 50",
     )] = 20,
@@ -2604,10 +2652,10 @@ def search_frames_cmd(
              "time and frame count. See also --clip-duration. e.g. --clips",
     )] = False,
     clip_duration: Annotated[float, typer.Option("--clip-duration",
-        help="When --clips is on, frames within this many seconds of each "
-             "other are merged into the same clip. Default 5.0 s. "
-             "e.g. --clip-duration 3.0",
-    )] = 5.0,
+        min=0.0, help="When --clips is on, the longest pause, in seconds, between two "
+             "matching frames of one clip. A longer pause starts a new clip. "
+             "Default 2.0 s. e.g. --clip-duration 5.0",
+    )] = 2.0,
     min_similarity: Annotated[float, typer.Option("--min-sim",
         help="Minimum cosine similarity (0.0–1.0) for a frame to be returned. "
              "0.15 is a permissive default that surfaces dim/partial matches; "
@@ -2616,7 +2664,7 @@ def search_frames_cmd(
     save: Annotated[Optional[Path], typer.Option("--save",
         help="Directory to save matched frames as image files (and a "
              "`results.json` with per-match metadata: rank, similarity, "
-             "timestamp, bag, topic). With --clips, saves short clips per "
+             "time in the bag, timestamp, bag, topic). With --clips, saves short clips per "
              "match instead. Useful for visually validating the search. "
              "The directory is created if it does not exist. "
              "e.g. --save ./search_results",
@@ -2632,21 +2680,22 @@ def search_frames_cmd(
     Backed by CLIP embeddings stored in the DuckDB index. The query is
     embedded once, then compared against every frame embedding via cosine
     similarity. Results are ranked by similarity and printed as a table.
+    Times are seconds from the start of the bag, as `trim` takes them.
 
     Preconditions:
-      1. `pip install 'rosbag-resurrector[vision]'` to install the local
-         CLIP model dependency (or [vision-openai] for the OpenAI backend).
+      1. `pip install 'rosbag-resurrector[vision]'` to install the CLIP
+         model dependency.
       2. `resurrector scan <dir>` to index the bag(s).
-      3. `resurrector index-frames <bag>` to compute the per-frame
-         embeddings — this is the slow step (~5 min for a 1 GB bag at the
-         default sample rate). One-time cost per bag.
+      3. `resurrector index-frames <dir>` to compute the per-frame
+         embeddings. `scan` doesn't do this. It is the slow step, once per bag.
 
     Output modes:
       - Default (frame mode): a table with one row per matching frame
-        showing rank, similarity, bag, topic, timestamp, and frame index.
+        showing rank, similarity, bag, topic, time in the bag, and frame index.
       - --clips: rows are temporal clips (consecutive matching frames
         merged) showing time range and frame count. Better for "find a
-        scene" queries than "find a still".
+        scene" queries than "find a still". A clip holds the frames within
+        10% of the best score on their camera.
       - --save DIR: writes the actual frame images (or clip videos with
         --clips) to DIR, plus a results.json with full metadata. Open the
         directory in Finder/Explorer to validate matches visually.
@@ -2661,102 +2710,84 @@ def search_frames_cmd(
       Restrict to high-confidence matches:
           resurrector search-frames "collision" --min-sim 0.30
     """
+    import duckdb
     from rich.table import Table
 
-    index = _open_index(db)
+    from resurrector.core.exceptions import ClipModelError
+    from resurrector.core.vision import FrameSearchEngine, save_search_results
+    from resurrector.ingest.indexer import BagIndex, OnDemandIndex
+
+    if not query.strip():
+        err_console.print("[red]Say what to look for, e.g. resurrector search-frames \"a red box\".[/red]")
+        raise typer.Exit(1)
+
+    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    count = index.count_frame_embeddings()
+    index.close()
     # Checked before anything loads CLIP: embedding the query downloads a
     # ~600 MB model on first use, to search nothing. Exit 1, not the 0 of
     # "No matching frames found": nothing was searched, and a script must
     # not read this as "no frame shows the query". The dashboard's
     # /api/search/frames answers the same case with a 409 and this wording.
-    if index.count_frame_embeddings() == 0:
-        index.close()
+    if count == 0:
         err_console.print(
             "[yellow]No bags have CLIP frame embeddings yet. Index a bag with: "
             f"resurrector index-frames <bag-path>{rich_escape(_db_flag(db))}[/yellow]"
         )
         raise typer.Exit(1)
 
-    from resurrector.core.vision import FrameSearchEngine, save_search_results
-
-    engine = FrameSearchEngine(index)
-
-    if clips:
-        try:
+    engine = FrameSearchEngine(OnDemandIndex(lambda: BagIndex(db, wait_sec=30)))
+    try:
+        if clips:
             results = engine.search_temporal(
-                query, clip_duration_sec=clip_duration,
-                top_k=top_k, min_similarity=min_similarity,
-            )
-        except ImportError as e:
-            # Neither CLIP backend installed (frames indexed by another install).
-            index.close()
-            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+                query, clip_duration_sec=clip_duration, top_k=top_k, min_similarity=min_similarity)
+        else:
+            results = engine.search(query, top_k=top_k, min_similarity=min_similarity)
+    except (ImportError, ClipModelError) as e:
+        # No [vision] extra (frames indexed by another install), or no model.
+        err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+        raise typer.Exit(1)
+    except duckdb.IOException as e:
+        err_console.print(f"[red]Can't open the index: {rich_escape(_index_reason(Path(db or '.'), e))}[/red]")
+        raise typer.Exit(1)
+
+    what = "clip" if clips else "frame"
+    if not results:
+        console.print(f"[dim]No {what}s match at --min-sim {min_similarity:g}. "
+                      f"{count:,} indexed frames were searched.[/dim]")
+        return
+
+    table = Table(title=f"{what.capitalize()} Search: \"{rich_escape(query)}\"", show_header=True, header_style="bold")
+    table.add_column("Rank", justify="right", width=5)
+    table.add_column("Similarity", justify="right", width=12)
+    table.add_column("Bag", style="cyan", max_width=30)
+    table.add_column("Topic", style="dim")
+    table.add_column("Time in bag", justify="right")
+    table.add_column("Frames" if clips else "Frame", justify="right")
+    for i, r in enumerate(results, 1):
+        if clips:
+            score = f"{r.avg_similarity:.3f} avg"
+            when, frame = f"{r.start_offset_sec:.1f}s - {r.end_offset_sec:.1f}s", str(r.frame_count)
+        else:
+            score, when, frame = f"{r.similarity:.3f}", f"{r.offset_sec:.2f}s", f"#{r.frame_index}"
+        table.add_row(str(i), score, rich_escape(Path(r.bag_path).name), rich_escape(r.topic), when, frame)
+    console.print(table)
+    if results.total > len(results):
+        console.print(f"The best {len(results)} of {results.total:,} matching {what}s. "
+                      f"--top-k {min(results.total, top_k * 5)} shows more, a higher --min-sim narrows them.",
+                      soft_wrap=True)
+
+    if save:
+        folder = save_search_results(results, query, save, extract_clips=clips)
+        entries = json.loads((folder / "results.json").read_text(encoding="utf-8"))["results"]
+        problems = {e["error"] for e in entries if e.get("error")}
+        saved = sum(1 for e in entries if e.get("saved_file"))
+        for problem in sorted(problems):
+            err_console.print(f"[yellow]{rich_escape(problem)}[/yellow]")
+        console.print(f"[{'green' if saved else 'red'}]Saved {saved} of {len(entries)} {what}s to "
+                      f"{rich_escape(str(folder))}[/]", soft_wrap=True)
+        if not saved:
             raise typer.Exit(1)
-        if not results:
-            console.print("[dim]No matching clips found.[/dim]")
-            index.close()
-            return
-
-        table = Table(title=f"Clip Search: \"{query}\"", show_header=True, header_style="bold")
-        table.add_column("Rank", justify="right", width=5)
-        table.add_column("Similarity", justify="right", width=12)
-        table.add_column("Bag", style="cyan", max_width=30)
-        table.add_column("Topic", style="dim")
-        table.add_column("Time Range", justify="right")
-        table.add_column("Frames", justify="right")
-
-        for i, r in enumerate(results, 1):
-            table.add_row(
-                str(i),
-                f"{r.avg_similarity:.3f} avg",
-                Path(r.bag_path).name,
-                r.topic,
-                f"{r.start_sec:.1f}s - {r.end_sec:.1f}s",
-                str(r.frame_count),
-            )
-        console.print(table)
-
-        if save:
-            save_search_results(results, query, save, extract_clips=True)
-            console.print(f"[green]Results saved to {save}[/green]")
-    else:
-        try:
-            results = engine.search(
-                query, top_k=top_k, min_similarity=min_similarity,
-            )
-        except ImportError as e:
-            index.close()
-            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
-            raise typer.Exit(1)
-        if not results:
-            console.print("[dim]No matching frames found.[/dim]")
-            index.close()
-            return
-
-        table = Table(title=f"Frame Search: \"{query}\"", show_header=True, header_style="bold")
-        table.add_column("Rank", justify="right", width=5)
-        table.add_column("Similarity", justify="right", width=12)
-        table.add_column("Bag", style="cyan", max_width=30)
-        table.add_column("Topic", style="dim")
-        table.add_column("Time", justify="right")
-        table.add_column("Frame", justify="right")
-
-        for i, r in enumerate(results, 1):
-            table.add_row(
-                str(i),
-                f"{r.similarity:.3f}",
-                Path(r.bag_path).name,
-                r.topic,
-                f"{r.timestamp_sec:.2f}s",
-                f"#{r.frame_index}",
-            )
-        console.print(table)
-
-        if save:
-            save_search_results(results, query, save, extract_clips=False)
-            console.print(f"[green]Results saved to {save}[/green]")
-
-    index.close()
 
 
 # --- Bridge commands ---
@@ -2764,21 +2795,115 @@ def search_frames_cmd(
 bridge_app = App(help="Resurrector Bridge — stream bag data over WebSocket.")
 app.add_typer(bridge_app, name="bridge")
 
+_HOST_HELP = (
+    "Address to listen on. Default 127.0.0.1: only this machine can connect. "
+    "With 0.0.0.0 any machine on your network can read the data and control "
+    "playback; there is no password. e.g. --host 0.0.0.0"
+)
+_BRIDGE_PORT_HELP = (
+    "Port to listen on. Default 9090, which PlotJuggler's dialog suggests. "
+    "e.g. -p 9091"
+)
+_MAX_RATE_HELP = (
+    "Send at most this many messages per second of each topic, evenly "
+    "spaced, e.g. 20 for a 1 kHz IMU on a slow network. Default: every "
+    "message. e.g. --max-rate 20"
+)
+
+
+def _stop_with(message: str) -> None:
+    err_console.print(f"[red]{rich_escape(message)}[/red]")
+    raise typer.Exit(1)
+
+
+def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
+                          record: Optional[Path], source: Optional[Path] = None) -> None:
+    """Exit 1 with one line about the first option that can't work."""
+    from resurrector.bridge.server import port_problem
+    from resurrector.core.transforms import check_rate
+
+    if problem := port_problem(host, port):
+        _stop_with(problem)
+    if max_rate is not None:
+        try:
+            check_rate(max_rate, "--max-rate")
+        except ValueError as e:
+            _stop_with(str(e))
+    if record is None:
+        return
+    if record.is_dir():
+        _stop_with(f"--record {record} is a folder. Give a file name, e.g. {record / 'session.mcap'}.")
+    if source is not None and record.exists() and record.samefile(source):
+        _stop_with(f"--record {record} is the bag being played, so recording would erase it. Give another file name.")
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        with open(record, "ab"):  # permission, read-only drive
+            pass
+        if record.stat().st_size == 0:
+            record.unlink()
+    except OSError as e:
+        _stop_with(f"Can't write --record {record}: {_os_reason(e)}.")
+
+
+def _lan_address() -> str | None:
+    """This machine's address on its network, or None without one. A UDP
+    connect picks the outgoing interface and sends nothing."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def _bridge_banner(host: str, port: int) -> str:
+    """Print where to connect. Returns ``host:port`` as this machine reaches it."""
+    everywhere = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host)
+    here = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+
+    def line(text: str) -> None:
+        console.print(f"  {text}", soft_wrap=True, highlight=False)
+
+    line(f"Viewer:      [cyan]http://{here}/[/cyan]")
+    line(f"WebSocket:   [cyan]ws://{here}/ws[/cyan]")
+    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{here}[/cyan] (3.16 or newer)")
+    if everywhere:
+        lan = _lan_address()
+        there = f"{lan}:{port}" if lan else f"<this machine's address>:{port}"
+        line(f"From another machine: [cyan]http://{there}/[/cyan], PlotJuggler [cyan]ws://{there}[/cyan]")
+        line("[yellow]Anyone on your network can read this data and control playback.[/yellow]")
+    elif host in ("127.0.0.1", "localhost", "::1"):
+        line("[dim]Only this machine can connect. Add --host 0.0.0.0 to let others on your network in.[/dim]")
+    return here
+
+
+def _run_bridge(bridge, host: str, port: int) -> None:
+    import copy
+
+    import uvicorn
+    from uvicorn.config import LOGGING_CONFIG
+
+    from resurrector.bridge.server import websocket_options
+
+    # The bridge's own messages (topics found, clients, drops) in uvicorn's
+    # format. No access log: the viewer asks for the status twice a second.
+    log_config = copy.deepcopy(LOGGING_CONFIG)
+    log_config["loggers"]["resurrector.bridge"] = {
+        "handlers": ["default"], "level": "INFO", "propagate": False,
+    }
+    uvicorn.run(bridge, host=host, port=port, log_level="info", log_config=log_config,
+                access_log=False, **websocket_options())
+
 
 @bridge_app.command("playback")
 def bridge_playback(
     bag: Annotated[Path, typer.Argument(
         help="Path to MCAP bag file. e.g. resurrector bridge playback experiment.mcap",
     )],
-    port: Annotated[int, typer.Option("--port", "-p",
-        help="WebSocket server port. Default 9090 (PlotJuggler's expected port). "
-             "e.g. -p 9091",
-    )] = 9090,
-    host: Annotated[str, typer.Option("--host",
-        help="Bind address. Default 0.0.0.0 — accepts connections from any "
-             "host on the LAN, since PlotJuggler often runs on a different "
-             "machine. e.g. --host 127.0.0.1",
-    )] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
+    host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
     speed: Annotated[float, typer.Option("--speed", "-s",
         help="Playback speed multiplier. 1.0 = real-time, 2.0 = 2× faster, "
              "0.5 = half-speed. Range 0.1–20. e.g. -s 2.0",
@@ -2788,26 +2913,25 @@ def bridge_playback(
              "When omitted, all topics are streamed. "
              "e.g. -t /imu/data -t /joint_states",
     )] = None,
+    play: Annotated[bool, typer.Option("--play",
+        help="Start playing at once. Without it playback waits at the start "
+             "of the bag for Play in the viewer or POST /api/playback/play, "
+             "so a client that connects later misses nothing. e.g. --play",
+    )] = False,
     loop: Annotated[bool, typer.Option("--loop",
         help="Restart playback from the beginning when the bag ends, "
-             "indefinitely. Stops with a warning if the --topic filter "
-             "matches no messages. Useful for live demos. e.g. --loop",
+             "indefinitely. Useful for live demos. e.g. --loop",
     )] = False,
     no_browser: Annotated[bool, typer.Option("--no-browser",
         help="Skip opening the built-in viewer in the default browser at "
              "startup. e.g. --no-browser",
     )] = False,
-    max_rate: Annotated[float, typer.Option("--max-rate",
-        help="Per-topic maximum message rate in Hz, applied as a sliding "
-             "window. Caps a 1 kHz topic at the given rate so the WebSocket "
-             "doesn't saturate. e.g. --max-rate 100",
-    )] = 50.0,
+    max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
     record: Annotated[Optional[Path], typer.Option("--record",
-        help="Write every relayed message to a fresh MCAP at this path "
-             "(in addition to streaming over WebSocket). Useful when the "
-             "bridge applies server-side filters/transforms and you want "
-             "to capture the post-processing stream. Parent dir is "
-             "created. e.g. --record session.mcap",
+        help="Also write every message played to an MCAP file at this path, "
+             "with each topic's QoS, so `ros2 bag play` treats it like the "
+             "original. --topic applies, --max-rate doesn't. A file already "
+             "there is replaced. e.g. --record session.mcap",
     )] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -2816,23 +2940,36 @@ def bridge_playback(
         help=SKIP_HELP,
     )] = False,
 ):
-    """Stream a recorded bag over WebSocket — PlotJuggler-compatible.
+    """Replay a recorded bag over WebSocket, for the built-in viewer and PlotJuggler.
 
-    Replays the bag's messages over WebSocket at the requested speed.
-    The built-in HTML viewer at http://host:port/ shows a simple
-    plot for sanity checks. PlotJuggler users connect via "WebSocket
-    Client" → ws://host:port/ws.
+    Playback waits at the start of the bag: press Play in the viewer, or
+    pass ``--play``. At the end it stops, and Play starts it again from the
+    beginning.
+
+    The viewer opens in your browser and needs no internet. In PlotJuggler
+    3.16 or newer choose Streaming > PlotJuggler Bridge, press Start and
+    connect to the address printed here.
 
     Pass ``--record path.mcap`` to also write every relayed message to
     a fresh MCAP file. The recording is closed cleanly on shutdown
     (Ctrl+C); if the process dies hard, the file is still readable
     but lacks a summary index.
     """
-    import uvicorn
+    from resurrector.bridge.playback import check_speed
     from resurrector.bridge.server import create_bridge_app
     from resurrector.cli import undecodable
+    from resurrector.core.paths import user_path
 
+    bag, record = user_path(bag), user_path(record) if record else None
     bf = _open_bag(bag)
+    missing = [t for t in topics or [] if t not in bf.topic_names]
+    if missing:
+        _stop_with(f"Not in {bag.name}: {', '.join(missing)}. Topics in it: {', '.join(bf.topic_names) or 'none'}.")
+    try:
+        applied = check_speed(speed)
+    except ValueError as e:
+        _stop_with(str(e))
+    _check_bridge_options(host, port, max_rate, record, source=bf.metadata.path)
     undecodable.load_paths(decoders)
     while problems := bf.undecodable_topics(topics):
         if skip_undecodable or undecodable.ask(problems) == undecodable.SKIP:
@@ -2845,79 +2982,90 @@ def bridge_playback(
             break
 
     bridge = create_bridge_app(
-        mode="playback", bag_path=bag, speed=speed,
+        mode="playback", bag_path=bag, speed=applied,
         topics=topics, loop_playback=loop, max_rate_hz=max_rate,
-        record_path=record,
+        record_path=record, autoplay=play,
     )
 
-    console.print(f"[bold]Resurrector Bridge — Playback Mode[/bold]")
-    console.print(f"  WebSocket: [cyan]ws://{host}:{port}/ws[/cyan]")
-    console.print(f"  Viewer:    [cyan]http://{host}:{port}/[/cyan]")
-    console.print(f"  PlotJuggler: connect WebSocket Client to ws://{host}:{port}/ws")
+    console.print(f"[bold]Resurrector Bridge: {rich_escape(bag.name)}[/bold]")
+    here = _bridge_banner(host, port)
+    note = "" if applied == speed else f" ({speed:g}x is outside 0.1x to 20x)"
+    rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
+    console.print(f"  Speed {applied:g}x{note}, {'looping' if loop else 'once'}, {rate}", highlight=False)
     if record:
-        console.print(f"  Recording: [cyan]{record}[/cyan]")
-    console.print(f"  Speed: {speed}x | Loop: {loop}")
+        console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan] "
+                      f"{'from the start' if play else 'once playback starts'}", soft_wrap=True, highlight=False)
+    if not play:
+        console.print("  [bold]Waiting at the start of the bag.[/bold] Press Play in the viewer, or run:", highlight=False)
+        console.print(f"    curl -X POST http://{here}/api/playback/play", soft_wrap=True, highlight=False)
     console.print()
 
     if not no_browser:
-        try:
-            import webbrowser
-            webbrowser.open(f"http://localhost:{port}/")
-        except Exception:
-            pass
+        import threading
+        import webbrowser
 
-    uvicorn.run(bridge, host=host, port=port, log_level="info")
+        # A moment later, when the server below answers.
+        opener = threading.Timer(1.0, webbrowser.open, [f"http://{here}/"])
+        opener.daemon = True
+        opener.start()
+
+    _run_bridge(bridge, host, port)
 
 
 @bridge_app.command("live")
 def bridge_live(
-    port: Annotated[int, typer.Option("--port", "-p",
-        help="WebSocket server port. Default 9090 (PlotJuggler's default). "
-             "e.g. -p 9091",
-    )] = 9090,
-    host: Annotated[str, typer.Option("--host",
-        help="Bind address. Default 0.0.0.0 — accepts connections from any "
-             "host on the LAN. e.g. --host 127.0.0.1",
-    )] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
+    host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
     topics: Annotated[Optional[list[str]], typer.Option("--topic", "-t",
         help="ROS 2 topic to subscribe to. Pass --topic multiple times for "
-             "several. When omitted, every active topic is auto-discovered. "
-             "e.g. -t /imu/data -t /joint_states",
+             "several. When omitted, every topic being published is relayed, "
+             "and new ones as they appear, except hidden topics, /rosout and "
+             "/parameter_events. e.g. -t /imu/data -t /joint_states",
     )] = None,
-    max_rate: Annotated[float, typer.Option("--max-rate",
-        help="Per-topic max forward rate in Hz to throttle high-frequency "
-             "publishers (e.g. a 1 kHz IMU). e.g. --max-rate 100",
-    )] = 50.0,
+    max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
+    record: Annotated[Optional[Path], typer.Option("--record",
+        help="Also write every relayed message to an MCAP file at this path, "
+             "with each publisher's QoS. --max-rate doesn't apply. A file "
+             "already there is replaced. e.g. --record session.mcap",
+    )] = None,
     no_browser: Annotated[bool, typer.Option("--no-browser",
         help="Accepted for API parity with `bridge playback`; live mode "
              "never opens a browser. e.g. --no-browser",
     )] = False,
 ):
-    """Relay LIVE ROS 2 topics over WebSocket — PlotJuggler-compatible.
+    """Relay LIVE ROS 2 topics over WebSocket, for the built-in viewer and PlotJuggler.
 
-    Subscribes to the requested topics on a running ROS 2 system and
-    forwards messages over WebSocket to a connected PlotJuggler (or the
-    built-in viewer). Requires rclpy in the active Python — install via
-    `pip install 'rosbag-resurrector[bridge-live]'` AND have a ROS 2
-    distribution sourced in the shell. For replaying recorded bags
-    instead, use `bridge playback`.
+    Subscribes to the topics of a running ROS 2 system and forwards their
+    messages. Needs a shell where ROS 2 is sourced, and Resurrector
+    installed for the Python that ROS 2 uses:
+
+        source /opt/ros/humble/setup.bash
+        python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
+        ~/resurrector-venv/bin/resurrector bridge live
+
+    For message types of your own workspace, source its install/setup.bash
+    too. For replaying recorded bags instead, use `bridge playback`.
     """
-    from resurrector.bridge.live import is_rclpy_available
-
-    if not is_rclpy_available():
-        err_console.print("[red]Live mode requires rclpy (ROS2). Use 'bridge playback' instead.[/red]")
-        raise typer.Exit(1)
-
-    import uvicorn
+    from resurrector.bridge.live import rclpy_problem
     from resurrector.bridge.server import create_bridge_app
+    from resurrector.core.paths import user_path
 
-    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate)
+    if problem := rclpy_problem():
+        _stop_with(problem)
+    record = user_path(record) if record else None
+    _check_bridge_options(host, port, max_rate, record)
 
-    console.print(f"[bold]Resurrector Bridge — Live Mode[/bold]")
-    console.print(f"  WebSocket: [cyan]ws://{host}:{port}/ws[/cyan]")
-    console.print(f"  Topics: {topics or 'all (auto-discover)'}")
+    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate, record_path=record)
 
-    uvicorn.run(bridge, host=host, port=port, log_level="info")
+    console.print("[bold]Resurrector Bridge: live ROS 2 topics[/bold]")
+    _bridge_banner(host, port)
+    rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
+    console.print(f"  Topics: {', '.join(topics) if topics else 'all, as they appear'}; {rate}", highlight=False)
+    if record:
+        console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan]", soft_wrap=True, highlight=False)
+    console.print()
+
+    _run_bridge(bridge, host, port)
 
 
 @app.command()
@@ -2983,8 +3131,8 @@ def doctor():
     FastAPI, image decoding via Pillow — all required and bundled);
     "Command line" (whether typing `resurrector` in a new terminal runs
     this install, with the fix for how it was installed; not counted in
-    the summary); and "Optional extras" (MP4 video export, CLIP local +
-    OpenAI search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS
+    the summary); and "Optional extras" (MP4 video export, CLIP
+    semantic search, live ROS 2 bridge, watch mode, Zarr / LeRobot / RLDS
     export, mcap CLI, ros2 CLI).
     Each row tells you exactly what to install if missing — for example:
 

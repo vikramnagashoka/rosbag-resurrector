@@ -1002,6 +1002,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   font-family: var(--nb-font-mono); font-size: 10px; padding: 1px 6px; border-radius: 4px;
 }
 .nb-search-meta { padding: 8px 10px; }
+.nb-search-bag { font-size: 11px; color: var(--nb-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-search-topic { font-family: var(--nb-font-mono); font-size: 11px; color: var(--nb-accent); }
 .nb-search-bar { height: 4px; background: var(--nb-border-hair); border-radius: 2px; margin: 6px 0; overflow: hidden; }
 .nb-search-bar-fill { height: 100%; background: var(--nb-accent); }
@@ -1012,6 +1013,8 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 }
 .nb-search-open:hover { background: var(--nb-accent-chip); }
 .nb-search-msg { font-size: 12.5px; color: var(--nb-text-muted); }
+.nb-search-missing { font-size: 12px; color: var(--nb-text-muted); margin-bottom: 10px; }
+.nb-search-missing summary { cursor: pointer; }
 
 /* ============================================================ Notebook pages
    Warm-themed workflow pages (Datasets, Bridge) — ports of the classic

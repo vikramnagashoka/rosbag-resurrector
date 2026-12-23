@@ -17,6 +17,7 @@ import {
   type ExportEnv,
 } from '../src/exportPresetFixtures'
 import { quoteArg, type CliShell } from '../src/lib/cliCommand'
+import { CAMERA, mockFrameSearch } from './frameSearchMock'
 
 // Behavioural tests for interactions that screenshot diffs can't
 // reliably capture (clicks, state changes, WebGL canvas content,
@@ -679,7 +680,7 @@ test.describe('Copy-paste commands name this install', () => {
     await page.route(/\/api\/system\/capabilities(\?|$)/, route =>
       route.fulfill({ json: { ...caps, vision: { ...caps.vision, available: true } } }))
     await page.route(/\/api\/bags\/\d+\/frame-index-status/, route =>
-      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [] } }))
+      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [], topics_missing: ['/camera/image'] } }))
   }
 
   test('notebook search cell: index-frames runs this install on the full bag path', async ({ page, request }) => {
@@ -712,7 +713,7 @@ test.describe('Copy-paste commands name this install', () => {
       vision_available: true,
       install_command: "pip install 'rosbag-resurrector[vision]'",
       indexed_bags: [],
-      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], frame_count: 0 }],
+      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], missing_topics: ['/camera/image'], frame_count: 0 }],
     } }))
     const copied = await captureClipboard(page)
 
@@ -746,6 +747,138 @@ test.describe('Copy-paste commands name this install', () => {
     // as an unknown option (-n) however the name is quoted.
     await page.locator('.nb-ds-item', { hasText: dashed }).click()
     await expect(hint).toHaveText(`${cli} dataset add-version -b <bag> … -- ${dashed} 1.0`)
+  })
+})
+
+test.describe('Index open in another process', () => {
+  const HELD = 'The index is open in Python (PID 4242), such as resurrector watch or a Python session.'
+  const PAGES = [
+    { path: '/classic', empty: 'No bags indexed yet' },
+    { path: '/classic/compare-runs', empty: /No bags indexed/ },
+    { path: '/classic/datasets', empty: /No datasets yet/ },
+    { path: '/n/library', empty: /No indexed bags yet\. Scan a folder/ },
+    { path: '/n/datasets', empty: /No datasets yet/ },
+  ]
+  for (const { path, empty } of PAGES) {
+    test(`${path} says so, not that there is nothing`, async ({ page }) => {
+      // Would catch: a library full of bags shown as "No bags indexed yet"
+      // because the list couldn't be read, with the reason gone in a toast.
+      await page.route(/\/api\/(bags|datasets)(\?.*)?$/, route => route.fulfill({
+        status: 503, json: { detail: { kind: 'index_busy', message: HELD } },
+      }))
+      await page.goto(path)
+      await expect(page.getByText(/Couldn.t read the (library|datasets)\./)).toContainText(HELD)
+      await expect(page.getByText(empty)).toHaveCount(0)
+    })
+  }
+})
+
+test.describe('Frame search results', () => {
+  const NO_MODEL = {
+    status: 503,
+    detail: { kind: 'clip_model_unavailable', message: "The CLIP model isn't on this machine and couldn't be downloaded." },
+  }
+
+  test('a result names its bag, camera and time, opens that frame, and Back keeps the results', async ({ page, request }) => {
+    // Would catch: a link to the bag with no camera or frame picked, cards
+    // with the same topic for two bags and an epoch time, "20 frames" for 28
+    // matches, and an empty form after Back.
+    await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    await page.getByLabel('What to look for').fill('a red box')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+
+    const card = page.locator('a[href*="frame="]').nth(3)
+    await expect(card).toContainText('warehouse_run.mcap')
+    await expect(card).toContainText(CAMERA)
+    await expect(card).toContainText('8.60 s')
+    await card.click()
+    await expect(page).toHaveURL(/\/classic\/bag\/999\?topic=%2Fcamera%2Ffront&frame=86$/)
+    await expect(page.getByText(`Image Viewer — ${CAMERA}`)).toBeVisible()
+    await expect(page.getByText('Frame 87 / 200')).toBeVisible()
+    await expect(page.getByAltText('Frame 86')).toHaveAttribute('src', /\/frame\/86\?/)
+
+    await page.goBack()
+    await expect(page.getByLabel('What to look for')).toHaveValue('a red box')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+  })
+
+  test('a clip shows its best frame and its place in the bag', async ({ page, request }) => {
+    // Would catch: clips without a picture, given in epoch seconds, and the
+    // pause setting not reaching the search.
+    const mock = await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    await page.getByLabel('What to look for').fill('a red box')
+    await page.getByLabel(/Return clips/).check()
+    await page.getByLabel(/Longest pause/).fill('3.5')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('1 matching clip')
+    const card = page.locator('a[href*="frame="]')
+    await expect(card).toContainText('8.0 s to 10.8 s (2.8 s, 15 frames)')
+    await expect(card.locator('img')).toHaveAttribute('src', /\/frame\/80\?/)
+    await expect(card).toHaveAttribute('href', /frame=80$/)
+    expect(mock.searches.at(-1)!.get('clip_duration')).toBe('3.5')
+  })
+
+  test('cameras that are not indexed stay listed once one bag is', async ({ page, request }) => {
+    // Would catch: the index-frames commands gone, and nothing said about the
+    // other bags, as soon as one bag was indexed.
+    await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    const more = page.locator('summary')
+    await expect(more).toHaveText("1 bag has cameras this search can't see yet. Index it")
+    await more.click()
+    await expect(page.getByText('night_shift.mcap')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toHaveAttribute('title', / index-frames \/demo\/night_shift\.mcap$/)
+  })
+
+  test('a search that fails says why and leaves it on the page', async ({ page, request }) => {
+    // Would catch: "Internal Server Error" in a toast that goes away, over
+    // "Enter a query above" as if nothing had been asked.
+    const mock = await mockFrameSearch(page, request)
+    mock.fail = NO_MODEL
+    await page.goto('/classic/search?q=a+red+box')
+    const why = page.getByText("The search didn't run.").locator('..')
+    await expect(why).toContainText(NO_MODEL.detail.message)
+    await expect(page.getByText(/Enter a query above/)).toHaveCount(0)
+    mock.fail = null
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText(/of 28 matching frames/)
+    await expect(why).toHaveCount(0)
+  })
+
+  test('notebook cell: how many matched, the rest on request, and the slider decides on the server', async ({ page, request }) => {
+    // Would catch: "24 frames matched" when 28 did, an epoch time, and a
+    // camera left out of the search without a word.
+    const mock = await mockFrameSearch(page, request)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+    await expect(page.locator('.nb-search-missing summary')).toHaveText('Not indexed yet, so not searched: /camera/rear')
+    await page.locator('.nb-search-input').fill('a red box')
+    await page.locator('.nb-search-row .nb-search-go').click()
+    const count = page.locator('.nb-search-controls [role=status]')
+    const cards = page.locator('.nb-search-card')
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    await expect(cards.first()).toContainText('warehouse_run.mcap')
+    await expect(cards.first()).toContainText('8.00 s')
+
+    await page.getByRole('button', { name: 'Show 4 more' }).click()
+    await expect(count).toHaveText('28 matching frames')
+    await expect(cards).toHaveCount(28)
+
+    // The text box holds the next question; the slider still narrows this one.
+    await page.locator('.nb-search-input').fill('something else')
+    await page.locator('.nb-search-slider').fill('0.25')
+    await expect(count).toHaveText('15 matching frames')
+    await expect(cards).toHaveCount(15)
+    expect(mock.searches.at(-1)!.get('q')).toBe('a red box')
+    expect(mock.searches.at(-1)!.get('min_similarity')).toBe('0.25')
+
+    mock.fail = NO_MODEL
+    await page.locator('.nb-search-row .nb-search-go').click()
+    await expect(page.locator('.nb-search-msg')).toHaveText(`Search failed: ${NO_MODEL.detail.message}`)
   })
 })
 

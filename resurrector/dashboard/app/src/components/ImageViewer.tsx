@@ -6,12 +6,15 @@ interface Props {
   bagId: number
   topic: string
   totalFrames: number
+  initialFrame?: number
 }
 
 // Camera frames of one topic. The parent keys it by topic, so another topic
 // starts at its own first frame.
-export default function ImageViewer({ bagId, topic, totalFrames }: Props) {
-  const [currentFrame, setCurrentFrame] = useState(0)
+export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 0 }: Props) {
+  const [currentFrame, setCurrentFrame] = useState(
+    () => Math.min(Math.max(0, Math.trunc(initialFrame) || 0), Math.max(0, totalFrames - 1)),
+  )
   const [loading, setLoading] = useState(false)
 
   const url = useMemo(
