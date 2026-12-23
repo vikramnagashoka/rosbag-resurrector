@@ -57,7 +57,7 @@ def json_bag(tmp_path):
 
 
 def _files(path):
-    return sorted(p.name for p in path.iterdir()) if path.exists() else []
+    return sorted(p.name for p in path.iterdir() if p.name[0] != ".") if path.exists() else []
 
 
 class TestExportWithoutATerminal:

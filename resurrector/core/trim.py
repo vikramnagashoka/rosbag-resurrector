@@ -27,8 +27,8 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
-from resurrector.core.exceptions import DamagedBagError, bag_problem
-from resurrector.core.export import refuse_to_overwrite_source
+from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
+from resurrector.core.export import first_missing_dir, refuse_to_overwrite_source, remove_empty_dirs
 from resurrector.core.paths import user_path
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
@@ -118,11 +118,15 @@ def trim_to_mcap(
             the last message is included.
         topics: Optional allowlist. If None, every topic is preserved.
 
-    The output appears only once it is complete. Raises ValueError when it
-    is the source bag itself.
-
     Returns:
-        The output path.
+        The output path. The file appears there only once it is complete.
+
+    Raises:
+        ValueError: The output is the source bag itself, or the range is
+            empty.
+        TopicNotFoundError: One of ``topics`` isn't in the bag.
+        EmptyExportError: No message in the range, so no file is written.
+            (A latched topic on its own still gets its message from before.)
     """
     from mcap.writer import Writer
 
@@ -137,9 +141,13 @@ def trim_to_mcap(
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
     refuse_to_overwrite_source(output, source, parser.path)
+    metadata = parser.get_metadata()
+    known = [t.name for t in metadata.topics]
+    if missing := [t for t in topics or [] if t not in known]:
+        raise TopicNotFoundError(missing, known, source)
+    created = first_missing_dir(output.parent)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(f".{output.name}.partial")
-    metadata = parser.get_metadata()
     bag_start_ns = metadata.start_time_ns
     target_start_ns = bag_start_ns + round(start_sec * 1e9)
     target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
@@ -201,20 +209,25 @@ def trim_to_mcap(
             carried = _latched_before(src_f, reader, summary, latched, target_start_ns) if latched else []
             for m in carried:
                 copy(m, target_start_ns)
-            if carried:
-                logger.warning(
-                    "%s starts with the latest %s from before %.3f s, as a recording started there would.",
-                    output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})),
-                    start_sec,
-                )
-
             for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
                 copy(m, m.log_time)
 
             writer.finish()
+        # Messages carried over from before don't make an empty window a
+        # recording, except of topics that only publish once.
+        past_the_end = target_start_ns > metadata.end_time_ns
+        if written == len(carried) and (past_the_end or not carried or len(latched) < len(src_channel_to_dst)):
+            raise EmptyExportError(list(topics or known), source)
         os.replace(partial, output)
+        if carried:
+            logger.warning(
+                "%s starts with the latest %s from before %.3f s, as a recording started there would.",
+                output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})),
+                start_sec,
+            )
     finally:
         partial.unlink(missing_ok=True)
+        remove_empty_dirs(output.parent, created)
 
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",
@@ -275,14 +288,14 @@ def trim_to_format(
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
     output_dir = user_path(output_path)
-    if output_dir.suffix:
+    named_a_file = bool(output_dir.suffix)
+    if named_a_file:
         # Caller passed a file path; we need a directory for the multi-topic
         # exporter. Use the parent and let it write per-topic files.
         output_dir = output_dir.parent
-    Exporter().export(
-        bag_frame=sliced,
-        topics=topics,
-        format=format,
-        output_dir=str(output_dir),
+    # The folder of a named file holds other things too, so it isn't
+    # treated as one export's own.
+    Exporter()._export(
+        sliced, topics, format, output_dir, tracked=not named_a_file, sync=False, downsample_hz=None,
     )
     return output_dir

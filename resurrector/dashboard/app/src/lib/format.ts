@@ -53,3 +53,14 @@ export function snapWindow([start, end]: [number, number]): [number, number] {
 export function justAfter(sec: number): number {
   return (Math.floor(sec * 1000 + 1e-6) + 1) / 1000
 }
+
+// A recording's length: 4.2s, 2m 05s, 3h 04m. Rounded before it's split, so
+// 119.7 seconds is 2m 00s and not 1m 60s.
+export function fmtDuration(sec: number): string {
+  if (sec < 59.95) return `${sec.toFixed(1)}s`
+  const whole = Math.round(sec)
+  const two = (n: number) => String(n).padStart(2, '0')
+  if (whole < 3600) return `${Math.floor(whole / 60)}m ${two(whole % 60)}s`
+  const minutes = Math.round(sec / 60)
+  return `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`
+}

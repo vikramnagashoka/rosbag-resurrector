@@ -894,13 +894,26 @@ def _decode_with(
 # log): ``{message type: [count, first error]}``, filled as messages are read.
 DECODE_FAILURES: ContextVar[dict[str, list]] = ContextVar("resurrector_decode_failures")
 
+_PEEKING: ContextVar[bool] = ContextVar("resurrector_peeking", default=False)
+
+
+@contextmanager
+def peeking() -> Iterator[None]:
+    """Reads in the block look at messages another read reports on: what
+    doesn't decode is neither logged nor counted in ``DECODE_FAILURES``."""
+    token = _PEEKING.set(True)
+    try:
+        yield
+    finally:
+        _PEEKING.reset(token)
+
 
 def _decode_failure(
     msg_type: str, data: bytes, exc: Exception, failures: "_FailureLog | None" = None,
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
     seen = DECODE_FAILURES.get(None)
-    if seen is not None:
+    if seen is not None and not _PEEKING.get():
         seen.setdefault(msg_type, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
@@ -929,11 +942,11 @@ class _FailureLog:
         self.total += 1
         if n == 0:
             self.errors[msg_type] = str(exc) or type(exc).__name__
-        return n == 0
+        return n == 0 and not _PEEKING.get()
 
     def close(self) -> None:
         for msg_type, n in self.counts.items():
-            if n > 1:
+            if n > 1 and not _PEEKING.get():
                 logger.warning(
                     "%d messages of type '%s' failed to decode (the first error is above)",
                     n, msg_type,

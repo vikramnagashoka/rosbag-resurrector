@@ -781,7 +781,7 @@ class TestLeRobotPreflight:
 
 
 class TestRldsWriterImportError:
-    """``_stream_rlds`` raises its own ImportError. Exporter.export's
+    """``RldsWriter`` raises its own ImportError. Exporter.export's
     pre-flight normally fires first, so without calling the writer directly
     a regression in its message survives every other test."""
 
@@ -789,12 +789,12 @@ class TestRldsWriterImportError:
         """Would catch: the writer reverting to the 0.8.4 text ("the
         [all-exports] extra does not install [tensorflow]. Install with: pip
         install tensorflow"), wrong now that the extra carries it."""
-        from resurrector.core.export import _stream_rlds
+        from resurrector.core.rlds_export import RldsWriter
         deps(missing=("tensorflow",))
         tf_platform(True)
         out = tmp_dir / "rlds_out"
         with pytest.raises(ImportError) as ei:
-            _stream_rlds(iter(()), out, "episode")
+            RldsWriter(out)
         assert str(ei.value) == (
             f"RLDS export needs tensorflow, which isn't installed. Install with: {EXTRA_CMD}"
         )
@@ -803,11 +803,11 @@ class TestRldsWriterImportError:
     def test_broken_install_reports_the_import_failure(self, deps, tmp_dir):
         """find_spec sees tensorflow, so there's no packaging reason to give;
         the writer must pass the real import error through instead of None."""
-        from resurrector.core.export import _stream_rlds
+        from resurrector.core.rlds_export import RldsWriter
         deps(broken=("tensorflow",))
         out = tmp_dir / "rlds_out"
         with pytest.raises(ImportError) as ei:
-            _stream_rlds(iter(()), out, "episode")
+            RldsWriter(out)
         assert str(ei.value) == f"RLDS export needs tensorflow, which failed to import: {BROKEN_TF}"
         assert str(ei.value.__cause__) == BROKEN_TF
         assert not out.exists()

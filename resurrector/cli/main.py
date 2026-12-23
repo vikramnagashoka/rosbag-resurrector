@@ -17,6 +17,7 @@ from resurrector.cli.console import Console
 from resurrector.cli.errors import damaged_index, os_reason as _os_reason
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
+from resurrector.cli.writing import writing
 from resurrector.core.export import TENSORFLOW_WHERE
 
 app = App(
@@ -994,9 +995,17 @@ def export(
              "e.g. -f hdf5",
     )] = None,
     output: Annotated[Path, typer.Option("--output", "-o",
-        help="Output directory. Created if missing (lerobot: must be new or "
-             "empty). e.g. -o ./training_data",
+        help="Output directory. Created if missing. Exporting into it again "
+             "replaces what the earlier export wrote (lerobot: it can't hold "
+             "files of your own). e.g. -o ./training_data",
     )] = Path("./export"),
+    start: Annotated[Optional[str], typer.Option("--start",
+        help="Export from this time on: seconds from the bag's start, or text "
+             "such as '10s' or '1.5min'. e.g. --start 12.5",
+    )] = None,
+    end: Annotated[Optional[str], typer.Option("--end",
+        help="Export up to this time, in the same form. e.g. --end 18s",
+    )] = None,
     sync: Annotated[Optional[str], typer.Option("--sync",
         help="Sync method to time-align selected topics: 'nearest', "
              "'interpolate', 'sample_and_hold'. 'nearest' matches samples "
@@ -1034,20 +1043,23 @@ def export(
              "'time' (default): chronological, best for time-series. "
              "'random': each row (each synced row with --sync) goes to a "
              "split at random, the same way every run; reads the bag once "
-             "per split; not for lerobot. 'stratified' is not implemented yet "
-             "(raises NotImplementedError). "
+             "per split; not for lerobot or rlds. "
              "e.g. --split-strategy random",
     )] = "time",
     task: Annotated[Optional[str], typer.Option("--task",
-        help="LeRobot only: natural-language task label stored on every "
-             "frame (defaults to the bag file name). "
+        help="lerobot and rlds: what the robot was told to do, stored on every "
+             "frame (lerobot defaults to the bag file name). "
              "e.g. --task 'pick up the red cube'",
     )] = None,
     action_topic: Annotated[Optional[list[str]], typer.Option("--action-topic",
-        help="LeRobot only: topic whose numeric fields form the `action` "
-             "vector instead of `observation.state`. Repeatable. "
-             "e.g. --action-topic /cmd_vel",
+        help="lerobot and rlds: topic whose fields are the `action` instead of "
+             "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="When the output directory holds an earlier export with files this "
+             "one doesn't write (a split it no longer has), remove them instead "
+             "of stopping. Never removes files no export wrote. e.g. --overwrite",
+    )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
     )] = None,
@@ -1071,6 +1083,11 @@ def export(
     LeRobot streams its input but holds one episode's frame grid
     (duration x fps x numeric fields) in memory, because LeRobot's own
     writer buffers an episode before saving it; camera frames go to disk.
+    RLDS writes a folder `tfds.builder_from_directory` opens, the bag as one
+    episode; an episode over 2 GB is refused.
+
+    The files appear in --output once all of them are written, so an export
+    that fails or is stopped leaves nothing half-done there.
 
     **Presets** (--preset NAME) bundle format/sync/downsample for common
     workflows. User-supplied flags always override preset values, so a
@@ -1139,10 +1156,16 @@ def export(
     from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
 
     bf = _open_bag(path)
+    if start is not None or end is not None:
+        try:
+            bf = bf.time_slice(start, end)
+        except ValueError as e:
+            err_console.print(f"[red]--start/--end: {rich_escape(str(e))}[/red]")
+            raise typer.Exit(2)
     undecodable.load_paths(decoders)
     # `sync` arg in CLI is the method string (or None); BagFrame.export
     # takes a bool sync + str sync_method separately. Resolve here.
-    do_sync = sync is not None if preset is None else None  # let preset decide
+    do_sync = True if sync is not None else None  # let the preset decide
     sync_method = sync if sync is not None else None
 
     # Parse --split entries (each like "train=0.8") into a dict
@@ -1163,62 +1186,51 @@ def export(
                 err_console.print(f"[red]--split {rich_escape(repr(item))}: ratio must be numeric[/red]")
                 raise typer.Exit(2)
 
-    # What the output folder already holds, so --json lists only this run's
-    # files (the default ./export is reused across runs).
-    before = _files_under(output) if json_output is not None else {}
-
     # Errors go to stderr, unwrapped: an ExportError has one failed column
     # per line, which hard wrapping at 80 columns would break up.
     # An undecodable topic is raised before anything is written, so asking
     # and then exporting again is safe.
     skip, left_out = False, []
-    try:
-        while True:
-            try:
-                with undecodable.own_note():
-                    result_path = bf.export(
-                        topics=topics,
-                        format=format,
-                        output=str(output),
-                        sync=do_sync,
-                        sync_method=sync_method,
-                        downsample_hz=downsample,
-                        preset=preset,
-                        split=split_dict,
-                        split_strategy=split_strategy,
-                        task=task,
-                        action_topics=action_topic,
-                        skip_undecodable=skip,
-                    )
-                break
-            except UndecodableTopicError as e:
-                if skip:
-                    err_console.print(
-                        "[red]Export failed: none of the selected topics can be decoded, "
-                        "so there is nothing to export.[/red]"
-                    )
-                    raise typer.Exit(1)
-                if skip_undecodable or undecodable.ask(e.topics) == undecodable.SKIP:
-                    skip, left_out = True, e.topics
-    except ExportError as e:
-        err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
-        raise typer.Exit(1)
-    except (ValueError, FileExistsError) as e:
-        err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
-        raise typer.Exit(1)
-    except ImportError as e:
-        err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
-        raise typer.Exit(1)
-    except NotImplementedError as e:
-        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
-        raise typer.Exit(1)
-    except ResurrectorError as e:
-        _export_stopped(e, output)
+    with writing(output, "Export"):
+        try:
+            while True:
+                try:
+                    with undecodable.own_note():
+                        result_path = bf.export(
+                            topics=topics,
+                            format=format,
+                            output=str(output),
+                            sync=do_sync,
+                            sync_method=sync_method,
+                            downsample_hz=downsample,
+                            preset=preset,
+                            split=split_dict,
+                            split_strategy=split_strategy,
+                            task=task,
+                            action_topics=action_topic,
+                            skip_undecodable=skip,
+                            overwrite=overwrite,
+                        )
+                    break
+                except UndecodableTopicError as e:
+                    if skip:
+                        err_console.print(
+                            "[red]Export failed: none of the selected topics can be decoded, "
+                            "so there is nothing to export.[/red]"
+                        )
+                        raise typer.Exit(1)
+                    if skip_undecodable or undecodable.ask(e.topics) == undecodable.SKIP:
+                        skip, left_out = True, e.topics
+        except ImportError as e:
+            err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+            raise typer.Exit(1)
+        except (ValueError, FileExistsError, NotImplementedError, ResurrectorError) as e:
+            _export_failed(e)
 
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        emit_json(_export_payload(path, Path(result_path), format, preset, split_dict, left_out, before),
+        emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
                   json_output, "Export summary")
         return
     console.print(f"[green]Exported to {result_path}[/green]")
@@ -1229,64 +1241,42 @@ def export(
         console.print(f"[dim]Split ({split_strategy}): {names}[/dim]")
 
 
-def _files_under(root: Path) -> dict[str, tuple[int, int]]:
-    """Every file under ``root`` (a file: just it) as absolute path ->
-    (size, mtime_ns). Folders starting with "." (.git, .venv) are skipped:
-    no exporter writes there, and `-o .` would otherwise walk them."""
-    import os
-
-    root = root.resolve()
-    if root.is_file():
-        st = root.stat()
-        return {str(root): (st.st_size, st.st_mtime_ns)}
-    out: dict[str, tuple[int, int]] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for name in filenames:
-            try:
-                st = os.stat(os.path.join(dirpath, name))
-            except OSError:
-                continue
-            out[os.path.join(dirpath, name)] = (st.st_size, st.st_mtime_ns)
-    return out
-
-
-def _export_stopped(e: Exception, output: Path) -> None:
-    """An export that a sync error (a type change mid-topic, a full
-    lookahead buffer, timestamps going back) ended partway: one line, and
-    a word on the files it had started."""
-    err_console.print(
-        f"[red]Export failed: {rich_escape(str(e))} Files it wrote to "
-        f"{rich_escape(str(output))} may be incomplete.[/red]"
-    )
+def _export_failed(e: Exception) -> None:
+    """An export's own error as one line, exit 1. An ``OSError`` from the
+    system (a file where the folder should be) is left to :func:`writing`."""
+    if isinstance(e, OSError) and e.errno is not None:
+        raise e
+    err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
     raise typer.Exit(1)
 
 
-def _export_payload(bag: Path, result: Path, format: Optional[str], preset: Optional[str],
-                    split: Optional[dict], left_out: list, before: dict[str, tuple[int, int]]) -> dict:
+def _export_payload(bf, result: Path, format: Optional[str], preset: Optional[str],
+                    split: Optional[dict], left_out: list) -> dict:
     """``export --json``: keyed like the export agent tool's result (bag,
-    format, path, files, files_total, bytes), plus the preset, the split
-    and the topics left out as undecodable. ``files`` and ``bytes`` count
-    what this run wrote: files new or changed since ``before``
-    (:func:`_files_under` of the output folder before the export)."""
+    format, path, files, files_total, bytes), plus the preset, the split,
+    the topics left out (undecodable, or no messages to write) and the fields
+    the format can't hold. ``files`` and ``bytes`` count what this run wrote."""
     from resurrector.agent import budget
-    from resurrector.agent.tools import EXPORT_FILE_CAP
-    from resurrector.core.export import resolve_preset
+    from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP
+    from resurrector.core.export import fields_left_out, resolve_preset
+    from resurrector.core.output_folder import read_listing
 
+    listing = read_listing(result)
+    found = sorted((name, size) for name, (size, _) in listing["files"].items())
     format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
-    base = result.resolve() if result.is_dir() else result.resolve().parent
-    found = [(str(Path(p).relative_to(base)), size)
-             for p, (size, mtime) in sorted(_files_under(result).items()) if before.get(p) != (size, mtime)]
-    files, meta = budget.cap_list([{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
-                                  hint="The folder holds the rest.")
-    return {
-        "bag": str(bag.resolve()), "format": format, "preset": preset,
-        "path": str(result.resolve()), "files": files, "files_total": meta["total"],
-        "bytes": sum(n for _, n in found),
-        "split": split,
-        "skipped_topics": [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason}
-                           for t in left_out],
-    }
+    fields = [{"topic": t, "fields": list(names)} for t in listing["topics"]
+              if (names := fields_left_out(bf[t], format))]
+    skipped = [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason} for t in left_out]
+    skipped += [{"topic": s["topic"], "message_type": bf[s["topic"]].message_type, **s}
+                for s in listing.get("skipped_topics", [])]
+    out = {"bag": str(bf.path.resolve()), "format": format, "preset": preset, "path": str(result.resolve())}
+    budget.put_list(out, "files", [{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
+                    "The folder at path holds them all.")
+    out |= {"bytes": sum(n for _, n in found), "split": split}
+    fewer = "Export fewer topics at a time to see the rest."
+    budget.put_list(out, "skipped_topics", skipped, TOPIC_CAP, fewer)
+    budget.put_list(out, "fields_left_out", fields, TOPIC_CAP, fewer)
+    return out
 
 
 @app.command()
@@ -1302,17 +1292,19 @@ def publish(
     private: Annotated[bool, typer.Option("--private",
         help="Create the HF repo as private. e.g. --private",
     )] = False,
-    license_id: Annotated[str, typer.Option("--license",
-        help="SPDX license id for the dataset card. e.g. --license mit",
-    )] = "apache-2.0",
+    license_id: Annotated[Optional[str], typer.Option("--license",
+        help="License id for the dataset card. Defaults to the one in the "
+             "dataset's metadata; with neither, the card says none was given. "
+             "e.g. --license cc-by-4.0",
+    )] = None,
     qc: Annotated[bool, typer.Option("--qc/--no-qc",
         help="Run bag-side QC on the source bags first and embed a quality "
              "grade in the dataset card. On by default when source bags are "
              "resolvable. e.g. --no-qc to skip",
     )] = True,
     dry_run: Annotated[bool, typer.Option("--dry-run",
-        help="Build + write the dataset card locally but skip the upload. "
-             "Lets you preview README.md before publishing. e.g. --dry-run",
+        help="Build + write the dataset card locally and list the files that "
+             "would go up, but skip the upload. e.g. --dry-run",
     )] = False,
     token: Annotated[Optional[str], typer.Option("--token",
         help="HuggingFace token. Falls back to a cached login or HF_TOKEN. "
@@ -1324,6 +1316,7 @@ def publish(
     Builds a HuggingFace dataset card (README with YAML frontmatter) from the
     directory's manifest + config, optionally embeds a `resurrector qc`
     quality grade, writes it into the directory, and uploads the folder.
+    `dataset_config.json` goes up with bag names in place of their paths.
 
     The published page documents the sensor inventory, topic list, and data
     quality so consumers can judge the dataset before training — and credits
@@ -1338,11 +1331,17 @@ def publish(
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
     """
-    from resurrector.core.publish import publish_dataset, read_dataset_config
+    from resurrector.core.exceptions import InvalidRepoIdError, PublishError
+    from resurrector.core.publish import check_repo_id, publish_dataset, read_dataset_config
 
     if not dataset_dir.is_dir():
         console.print(f"[red]Not a directory: {dataset_dir}[/red]")
         raise typer.Exit(1)
+    try:
+        check_repo_id(repo_id)
+    except InvalidRepoIdError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(2)
 
     # Optional QC pass over the source bags, if the config records them.
     qc_summary = None
@@ -1379,12 +1378,31 @@ def publish(
     except ImportError as e:
         console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
         raise typer.Exit(1)
+    except PublishError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
+    except KeyboardInterrupt:
+        err_console.print(f"[yellow]Publish stopped. {rich_escape(repo_id)} may hold part of the upload; "
+                          f"run the command again to finish it.[/yellow]")
+        raise typer.Exit(130)
+    except OSError as e:
+        err_console.print(f"[red]Can't write the card to {rich_escape(str(dataset_dir))}: "
+                          f"{rich_escape(_os_reason(e))}[/red]")
+        raise typer.Exit(1)
 
+    if not result.license:
+        console.print("[yellow]No license given, and the dataset has none, so the card says so. "
+                      "Set one with --license.[/yellow]")
     if result.dry_run:
         console.print(
             f"[yellow]Dry run[/yellow] — card written to {result.card_path}. "
             f"{result.n_files} file(s) would upload to {result.url}"
         )
+        for name in result.files[:20]:
+            note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
+            console.print(f"[dim]  {rich_escape(name)}{note}[/dim]", soft_wrap=True)
+        if result.n_files > 20:
+            console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
         console.print(f"[green]Published {result.n_files} file(s) → {result.url}[/green]")
 
@@ -1709,8 +1727,9 @@ def report(
     output: Annotated[Optional[Path], typer.Option("--output", "-o",
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
-    fmt: Annotated[str, typer.Option("--format",
-        help="Output format if --output has no extension. html | md")] = "html",
+    fmt: Annotated[Optional[str], typer.Option("--format",
+        help="html or md, for an --output whose name doesn't say (default html). "
+             "e.g. --format md")] = None,
     baseline: Annotated[Optional[Path], typer.Option("--baseline",
         help="A known-good bag to diff against. Adds a 'diff vs baseline' "
              "section. e.g. --baseline good_run.mcap")] = None,
@@ -1750,31 +1769,33 @@ def report(
       The findings as JSON on stdout (the report file is still written):
           resurrector report run.mcap -s 1 -e 4 -o incident.html --json -
     """
+    from resurrector.cli.undecodable import own_note
     from resurrector.core.report import generate_incident_report
 
     bf = _open_bag(bag)
     if baseline is not None:
         _open_bag(baseline)
-    fmt = _one_of(fmt, ("html", "md"), "--format")
+    fmt = fmt and _one_of(fmt, ("html", "md"), "--format")
     end_sec = _report_window(bf.metadata.duration_sec, start, end)
 
-    # Resolve format from the output extension when present.
-    resolved_fmt = fmt
-    if output is not None:
-        ext = output.suffix.lower()
-        if ext in (".html", ".htm"):
-            resolved_fmt = "html"
-        elif ext in (".md", ".markdown"):
-            resolved_fmt = "md"
+    ext = output.suffix.lower() if output is not None else ""
+    named = {".html": "html", ".htm": "html", ".md": "md", ".markdown": "md"}.get(ext)
+    if ext == ".pdf" or ext and named is None and fmt is None:
+        err_console.print(f"[red]A report can't be a {rich_escape(ext)} file. Name it .html (which a browser "
+                          f"can print to PDF) or .md.[/red]")
+        raise typer.Exit(2)
+    if named and fmt and named != fmt:
+        err_console.print(f"[red]--format {fmt} doesn't fit {rich_escape(output.name)}. Give the file another "
+                          f"name, or leave out --format.[/red]")
+        raise typer.Exit(2)
+    resolved_fmt = named or fmt or "html"
+    out_path = output or Path(f"{bag.stem}_incident.{resolved_fmt}")
 
-    out_path = output
-    if out_path is None:
-        out_path = Path(f"{bag.stem}_incident.{ 'md' if resolved_fmt == 'md' else 'html'}")
-
-    result = generate_incident_report(
-        bag, start, end_sec, output_path=out_path, fmt=resolved_fmt,
-        baseline_bag=baseline, use_llm=use_llm,
-    )
+    with writing(out_path, "Report"), own_note("copilot", "No AI summary"):
+        result = generate_incident_report(
+            bag, start, end_sec, output_path=out_path, fmt=resolved_fmt,
+            baseline_bag=baseline, use_llm=use_llm,
+        )
     cause_color = {"known": "red", "likely": "yellow", "unknown": "dim"}[result.probable_cause]
     console.print(
         f"[green]Report written to {rich_escape(str(out_path))}[/green]  "
@@ -1782,7 +1803,8 @@ def report(
         f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
     )
     if result.sections["narrative_note"]:
-        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])}[/yellow]")
+        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
+                          f"The report has the rule-based summary.[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
 
@@ -2328,10 +2350,13 @@ def dataset_create(
       resurrector dataset create pick-place-experiments \\
           --desc "Pick-and-place runs across April"
     """
-    from resurrector.core.dataset import DatasetExistsError
+    from resurrector.core.dataset import DatasetExistsError, InvalidNameError
     mgr = _open_datasets(db)
     try:
         did = mgr.create(name, description)
+    except InvalidNameError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
     except DatasetExistsError as e:
         listing = f"resurrector dataset list{_db_flag(db)}"
         err_console.print(
@@ -2351,8 +2376,8 @@ def dataset_add_version(
              "e.g. pick-place-experiments",
     )],
     version: Annotated[str, typer.Argument(
-        help="Version string for this configuration. Free-form. "
-             "e.g. 1.0  or  2026-04-28",
+        help="Version string for this configuration. It names the export's "
+             "folder. e.g. 1.0  or  2026-04-28",
     )],
     bags: Annotated[list[Path], typer.Option("--bag", "-b",
         help="Bag file path. Pass --bag multiple times for multi-bag datasets. "
@@ -2377,6 +2402,14 @@ def dataset_add_version(
         help="Resample to this Hz before export. For lerobot, the dataset "
              "fps, rounded to an integer (default 30). e.g. --downsample 50",
     )] = None,
+    task: Annotated[Optional[str], typer.Option("--task",
+        help="lerobot and rlds: what the robot was told to do, stored on every "
+             "frame, and shown on the dataset's card. e.g. --task 'pick up the red cube'",
+    )] = None,
+    action_topic: Annotated[Optional[list[str]], typer.Option("--action-topic",
+        help="lerobot and rlds: topic whose fields are the `action` instead of "
+             "the observation. Repeatable. e.g. --action-topic /cmd_vel",
+    )] = None,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
@@ -2384,7 +2417,8 @@ def dataset_add_version(
     """Pin a set of bags + sync/export config to a named version of a dataset.
 
     The dataset itself is just metadata; this command attaches concrete
-    bags. Re-export the same version later and you get the same data.
+    bags. Re-export the same version later and you get the same data: a bag
+    that changed since is refused.
 
     Example:
       resurrector dataset add-version pick-place-experiments 1.0 \\
@@ -2395,8 +2429,8 @@ def dataset_add_version(
     from resurrector.core.dataset import (
         BagRef,
         DatasetExistsError,
+        DatasetMetadata,
         DatasetNotFoundError,
-        InvalidDatasetVersionError,
         SyncConfig,
     )
     mgr = _open_datasets(db)
@@ -2412,6 +2446,8 @@ def dataset_add_version(
             sync_config=sync_cfg,
             export_format=format,
             downsample_hz=downsample,
+            metadata=DatasetMetadata(task=task) if task else None,
+            action_topics=action_topic,
         )
     except DatasetNotFoundError as e:
         # "--" keeps a name with a leading dash from reading as an option,
@@ -2429,8 +2465,13 @@ def dataset_add_version(
             f"{rich_escape(listing)} shows each dataset's versions.[/red]"
         )
         raise typer.Exit(1)
-    except InvalidDatasetVersionError as e:
+    except (ValueError, NotImplementedError) as e:
+        # A bag, topic, format, rate or name the export would fail on.
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+        raise typer.Exit(1)
+    except OSError as e:  # a bag that can't be opened
+        err_console.print(f"[red]Can't read {rich_escape(str(e.filename or 'the bag'))}: "
+                          f"{rich_escape(_os_reason(e))}[/red]")
         raise typer.Exit(1)
     finally:
         mgr.close()
@@ -2452,9 +2493,17 @@ def dataset_export(
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="When the version's folder holds an earlier export with files this "
+             "one doesn't write, remove them instead of stopping. Never removes "
+             "files no export wrote. e.g. --overwrite",
+    )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
     )] = None,
+    skip_undecodable: Annotated[bool, typer.Option("--skip-undecodable",
+        help=SKIP_HELP,
+    )] = False,
 ):
     """Materialize a dataset version to disk with auto-generated README + SHA256 manifest.
 
@@ -2472,54 +2521,112 @@ def dataset_export(
     from resurrector.core.export import ExportError
     undecodable.load_paths(decoders)
     mgr = _open_datasets(db)
+    add_version = f"resurrector dataset add-version{_db_flag(db)}"
+    skip = skip_undecodable
+
+    def say_which(i: int, n: int, bag: str) -> None:
+        if n > 1:
+            err_console.print(f"[dim]Bag {i} of {n}: {rich_escape(bag)}[/dim]")
+
     try:
-        while True:
-            # Raised before any bag is written, so exporting again is safe.
-            # The version names its topics, so there's no going on without one.
+        with writing(output, "Export"):
             try:
-                result = mgr.export_version(name, version, str(output))
-                break
-            except UndecodableTopicError as e:
-                undecodable.ask(e.topics, can_skip=False)
-    except ExportError as e:
-        err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
-        if e.suggested_formats:
-            # This command has no --format: the version pins it.
-            err_console.print(rich_escape(version_format_hint(name, e.suggested_formats)))
-        raise typer.Exit(1)
-    except KeyError as e:
-        # Unknown dataset or version. str(KeyError) would quote the message.
-        err_console.print(f"[red]Export failed: {rich_escape(str(e.args[0] if e.args else e))}[/red]")
-        raise typer.Exit(1)
-    except UnreadableBagError as e:
-        # A version's bags are fixed, so the way out is a version without it.
-        err_console.print(
-            f"[red]Export failed: {rich_escape(str(e))}. Replace that bag, or add a "
-            f"version without it (resurrector dataset add-version{rich_escape(_db_flag(db))}).[/red]"
-        )
-        raise typer.Exit(1)
-    except (ValueError, FileExistsError) as e:
-        # LeRobot's frame guards (LeRobotFrameShapeError / FormatError are
-        # ValueErrors), an undecodable camera, an existing LeRobot target:
-        # one line, as `resurrector export` prints them.
-        err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
-        raise typer.Exit(1)
-    except FileNotFoundError as e:
-        # A bag moved or deleted after the version was added.
-        err_console.print(
-            f"[red]Export failed: {rich_escape(str(e))}. A version keeps the bag paths it "
-            f"was added with; add a new version with the bag's current path "
-            f"(resurrector dataset add-version{rich_escape(_db_flag(db))}).[/red]"
-        )
-        raise typer.Exit(1)
-    except ImportError as e:
-        err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
-        raise typer.Exit(1)
-    except ResurrectorError as e:
-        _export_stopped(e, output)
+                while True:
+                    # Raised before any bag is written, so exporting again is safe.
+                    try:
+                        result = mgr.export_version(name, version, str(output), overwrite=overwrite,
+                                                    skip_undecodable=skip, on_bag=say_which)
+                        break
+                    except UndecodableTopicError as e:
+                        if skip:  # nothing else is left to export
+                            _export_failed(e)
+                        skip = undecodable.ask(e.topics) == undecodable.SKIP
+            except ExportError as e:
+                err_console.print(f"[red]Export failed: {rich_escape(str(e))}[/red]")
+                if e.suggested_formats:
+                    # This command has no --format: the version pins it.
+                    err_console.print(rich_escape(version_format_hint(name, e.suggested_formats)))
+                raise typer.Exit(1)
+            except UnreadableBagError as e:
+                # A version's bags are fixed, so the way out is a version without it.
+                err_console.print(
+                    f"[red]Export failed: {rich_escape(str(e))}. Replace that bag, or add a "
+                    f"version without it ({rich_escape(add_version)}).[/red]"
+                )
+                raise typer.Exit(1)
+            except ImportError as e:
+                err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
+                raise typer.Exit(1)
+            except FileNotFoundError as e:
+                if e.errno is not None:
+                    raise
+                # A bag moved or deleted after the version was added.
+                err_console.print(
+                    f"[red]Export failed: {rich_escape(str(e))}. A version keeps the bag paths it "
+                    f"was added with; add a new version with the bag's current path "
+                    f"({rich_escape(add_version)}).[/red]"
+                )
+                raise typer.Exit(1)
+            except (ValueError, KeyError, FileExistsError, ResurrectorError) as e:
+                # LeRobot's frame guards, an undecodable camera, an unknown
+                # dataset, a folder in use: one line, as `resurrector export`
+                # prints them.
+                _export_failed(e)
     finally:
         mgr.close()
     console.print(f"[green]Exported to {result}[/green]")
+
+
+@dataset_app.command("delete")
+def dataset_delete(
+    name: Annotated[str, typer.Argument(
+        help="Dataset name. e.g. pick-place-experiments",
+    )],
+    version: Annotated[Optional[str], typer.Argument(
+        help="Version to delete. Without it, the dataset and all its versions "
+             "are deleted. e.g. 1.0",
+    )] = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y",
+        help="Delete without asking. e.g. --yes",
+    )] = False,
+    db: Annotated[Optional[Path], typer.Option("--db",
+        help="Path to a non-default index database. e.g. --db /data/myindex.db",
+    )] = None,
+):
+    """Delete a dataset version, or a dataset with all its versions, from the index.
+
+    Bags and exported files stay on disk. Asks first unless --yes is given.
+
+    Examples:
+      resurrector dataset delete pick-place-experiments 1.0
+
+      resurrector dataset delete pick-place-experiments --yes
+    """
+    mgr = _open_datasets(db)
+    try:
+        ds = mgr.get_dataset(name)
+        versions = [v["version"] for v in ds["versions"]] if ds else []
+        if ds is None or version is not None and version not in versions:
+            what = f"Dataset {name!r}" if ds is None else f"Version {version!r} of {name!r}"
+            err_console.print(f"[red]{rich_escape(what)} doesn't exist. "
+                              f"{rich_escape(f'resurrector dataset list{_db_flag(db)}')} shows what does.[/red]")
+            raise typer.Exit(1)
+        n = len(versions)
+        what = (f"version {version!r} of dataset {name!r}" if version is not None
+                else f"dataset {name!r} and its {n} version{'' if n == 1 else 's'}")
+        if not yes:
+            if not sys.stdin.isatty():
+                err_console.print(f"[red]This deletes {rich_escape(what)}. Pass --yes to do it.[/red]")
+                raise typer.Exit(1)
+            if not typer.confirm(f"Delete {what}? Exported files stay on disk."):
+                raise typer.Exit(1)
+        if version is None:
+            mgr.delete_dataset(name)
+        else:
+            mgr.delete_version(name, version)
+    finally:
+        mgr.close()
+    console.print(f"[green]Deleted {rich_escape(what)}.[/green]")
 
 
 def _utc(value):
@@ -2673,21 +2780,23 @@ def export_frames_cmd(
 
     exporter = Exporter()
     try:
-        if video:
-            target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
-            result = exporter.export_video(
-                bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
-            console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
-        else:
-            result = exporter.export_frames(
-                bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
-            with open(result / "timestamps.csv", encoding="utf-8") as f:
-                n = sum(1 for _ in f) - 1
-            console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to {rich_escape(str(result))}[/green]")
+        with writing(output, "Export"):
+            if video:
+                target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
+                result = exporter.export_video(
+                    bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
+                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
+            else:
+                result = exporter.export_frames(
+                    bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
+                with open(result / "timestamps.csv", encoding="utf-8") as f:
+                    n = sum(1 for _ in f) - 1
+                console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
+                              f"{rich_escape(str(result))}[/green]")
     except ImportError as e:  # no OpenCV: the message ends with the command that adds it
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
-    except (ValueError, OSError) as e:
+    except ValueError as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
 
@@ -3454,7 +3563,6 @@ def demo(
     from resurrector.core.paths import resurrector_home
 
     output = output or resurrector_home() / "demo_sample.mcap"
-    output.parent.mkdir(parents=True, exist_ok=True)
 
     reuse = output.exists() and not force
     stale = reuse and stale_sample_reason(output)
@@ -3478,7 +3586,9 @@ def demo(
             )
         console.print(f"[cyan]Generating demo bag at {rich_escape(str(output))}...[/cyan]", soft_wrap=True)
         try:
-            generate_bag(output, BagConfig(duration_sec=5.0))
+            with writing(output, "Demo"):
+                output.parent.mkdir(parents=True, exist_ok=True)
+                generate_bag(output, BagConfig(duration_sec=5.0))
         except ImportError as e:
             console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
             raise typer.Exit(code=1)

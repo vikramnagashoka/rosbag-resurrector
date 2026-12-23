@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import asyncio
+import errno
 import json
 
 logger = logging.getLogger("resurrector.dashboard.api")
@@ -36,6 +37,7 @@ from resurrector.core.exceptions import (
     ConversionError,
     DatasetExistsError,
     DecodeFailedError,
+    EarlierExportError,
     InvalidDatasetVersionError,
     InvalidTimeWindowError,
     LeRobotFrameShapeError,
@@ -196,6 +198,44 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
         raise HTTPException(400 if e.reason == "traversal" else 403, str(e)) from e
 
 
+def _output_folder(raw: Any) -> Path:
+    """The folder a route writes to, absolute. ``~`` is the home folder, and
+    it doesn't have to exist yet."""
+    if not _typed_path(raw or ""):
+        raise HTTPException(400, "Enter an output folder.")
+    return _validate_path(raw)
+
+
+def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Exception:
+    """The answer for a file system error an export stopped on. One about
+    the bag, not the output, is _file_problem_handler's."""
+    if isinstance(e, BagNotFoundError) or (bag and e.filename and os.fsdecode(e.filename) == bag):
+        return e
+    if isinstance(e, EarlierExportError):
+        return HTTPException(409, f"{e.problem} Choose another output folder, or delete the old files first.")
+    if isinstance(e, FileExistsError) and e.errno is None:
+        return HTTPException(409, str(e))  # LeRobot needs an empty folder
+    if e.errno == errno.ENOSPC:
+        return HTTPException(507, f"Can't write to {output}: the disk is full. Nothing was exported.")
+    return HTTPException(400, f"Can't write to {output}: {e.strerror or e}. Choose another output folder.")
+
+
+def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
+    """What an export into ``output`` has no data for: whole topics, and the
+    fields a table can't hold. ``topics_of`` maps a topic to its view."""
+    from resurrector.core.export import fields_left_out
+    from resurrector.core.output_folder import read_listing
+
+    listing = read_listing(output)
+    return {
+        "skipped_topics": listing.get("skipped_topics", []),
+        "fields_left_out": [
+            {"topic": t, "fields": list(fields)} for t in listing.get("topics", [])
+            if t in topics_of and (fields := fields_left_out(topics_of[t], listing.get("format")))
+        ],
+    }
+
+
 # How long a request waits while another process has the index open. The wait
 # holds up the other requests, so after one that failed the next ones don't
 # wait for a while.
@@ -221,7 +261,10 @@ def _get_index():
 
 
 def _indexed_bag(bag_id: int) -> dict[str, Any]:
-    """One bag's record from the index; 404 when it holds none by that ID."""
+    """One bag's record from the index; 404 when it holds none by that ID.
+
+    The index is closed again before the caller reads the bag: no other
+    process can use it while it's open."""
     index = _get_index()
     try:
         bag = index.get_bag(bag_id)
@@ -1239,15 +1282,21 @@ def export_bag(
         default=False,
         description="Leave out topics whose message type can't be decoded instead of answering 422",
     ),
-) -> dict[str, str]:
-    """Run a synchronous bag export. Returns the output path on completion.
+    overwrite: bool = Query(
+        default=False,
+        description="Remove files an earlier export left there that this one doesn't write, instead of answering 409",
+    ),
+) -> dict[str, Any]:
+    """Run a synchronous bag export. Returns the output path on completion,
+    with ``skipped_topics`` (no messages, so no file) and ``fields_left_out``
+    (pixels, points and long arrays, which a table doesn't hold).
 
     The dashboard's ExportDialog hits this. Writes the chosen format
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
     frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 409 when a lerobot target
-    directory isn't empty, and 422 (``export_column_failures``, see
+    when an export's extra is missing, 409 when the folder holds an earlier
+    export this one would mix with (or, for lerobot, any other file), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
     columns. ``output_dir`` is validated against
     ``RESURRECTOR_ALLOWED_ROOTS`` to prevent writing outside trusted
@@ -1260,41 +1309,36 @@ def export_bag(
     No async / job system: large exports block the request. A user
     cancel hangs up the connection but the server continues writing.
     """
-    validated_output = _validate_path(output_dir)
-    index = _get_index()
-    try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise _no_such_bag(bag_id)
+    output = _output_folder(output_dir)
+    bag = _indexed_bag(bag_id)
 
-        from resurrector.core.bag_frame import BagFrame
-        bf = BagFrame(bag["path"])
-        topic_list = [t.strip() for t in topics.split(",")] if topics else None
-        try:
-            output_path = bf.export(
-                topics=topic_list,
-                format=format,
-                output=str(validated_output),
-                sync=sync,
-                downsample_hz=downsample_hz,
-                preset=preset,
-                skip_undecodable=skip_undecodable,
-            )
-        except UndecodableTopicError:
-            raise  # 422, see _undecodable_handler
-        except LeRobotFrameShapeError as e:
-            raise HTTPException(400, _frame_shape_message(e))
-        except ValueError as e:
-            # Unknown preset, etc. — surface as 400 not 500.
-            raise HTTPException(400, str(e))
-        except FileExistsError as e:
-            # LeRobot refuses to write into a non-empty directory.
-            raise HTTPException(409, str(e))
-        except ImportError as e:
-            raise _capability_unavailable(e)
-        return {"status": "completed", "output_path": str(output_path)}
-    finally:
-        index.close()
+    from resurrector.core.bag_frame import BagFrame
+    bf = BagFrame(bag["path"])
+    topic_list = [t.strip() for t in topics.split(",")] if topics else None
+    try:
+        output_path = bf.export(
+            topics=topic_list,
+            format=format,
+            output=str(output),
+            sync=sync,
+            downsample_hz=downsample_hz,
+            preset=preset,
+            skip_undecodable=skip_undecodable,
+            overwrite=overwrite,
+        )
+    except UndecodableTopicError:
+        raise  # 422, see _undecodable_handler
+    except LeRobotFrameShapeError as e:
+        raise HTTPException(400, _frame_shape_message(e))
+    except ValueError as e:
+        # Unknown preset, etc. — surface as 400 not 500.
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise _export_problem(e, output, bag["path"])
+    except ImportError as e:
+        raise _capability_unavailable(e)
+    return {"status": "completed", "output_path": str(output_path),
+            **_export_leftovers(output_path, {t: bf[t] for t in bf.topic_names})}
 
 
 @app.get("/api/search")
@@ -2037,7 +2081,8 @@ def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
 
     The dataset starts empty — add versions via the
     ``POST /api/datasets/{name}/versions`` endpoint. Names must be
-    unique; collisions return 409.
+    unique; collisions return 409, and a name that can't be a folder
+    (``a/b``) 400.
     """
     name = str(payload.get("name", "")).strip()
     if not name:
@@ -2045,15 +2090,19 @@ def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
     mgr = _get_dataset_manager()
     try:
         try:
-            ds_id = mgr.create(name, description=payload.get("description", ""))
+            ds_id = mgr.create(name, description=payload.get("description") or "")
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
+        except ValueError as e:  # InvalidNameError
+            raise HTTPException(400, str(e))
         return {"name": name, "description": payload.get("description", ""), "id": ds_id}
     finally:
         mgr.close()
 
 
-@app.get("/api/datasets/{name}")
+# :path in these routes: an index from before names were checked can hold a/b,
+# which must still open and be deleted.
+@app.get("/api/datasets/{name:path}")
 def get_dataset_api(name: str) -> dict[str, Any]:
     """Return a single dataset by name with its full version list. 404 if not found."""
     mgr = _get_dataset_manager()
@@ -2066,7 +2115,22 @@ def get_dataset_api(name: str) -> dict[str, Any]:
         mgr.close()
 
 
-@app.delete("/api/datasets/{name}")
+# Before the dataset's own route, whose name would take in /versions/...
+@app.delete("/api/datasets/{name:path}/versions/{version:path}")
+def delete_dataset_version_api(
+    name: str, version: str,
+) -> dict[str, Any]:
+    """Drop one version from a dataset (the dataset itself stays). Files on disk are untouched."""
+    mgr = _get_dataset_manager()
+    try:
+        if not mgr.delete_version(name, version):
+            raise HTTPException(404, f"Dataset '{name}' version '{version}' not found")
+        return {"deleted": {"name": name, "version": version}}
+    finally:
+        mgr.close()
+
+
+@app.delete("/api/datasets/{name:path}")
 def delete_dataset_api(name: str) -> dict[str, Any]:
     """Remove a dataset and every version from the index. Doesn't touch exported files.
 
@@ -2081,7 +2145,7 @@ def delete_dataset_api(name: str) -> dict[str, Any]:
         mgr.close()
 
 
-@app.post("/api/datasets/{name}/versions")
+@app.post("/api/datasets/{name:path}/versions")
 def create_dataset_version_api(
     name: str, payload: dict[str, Any],
 ) -> dict[str, Any]:
@@ -2091,16 +2155,21 @@ def create_dataset_version_api(
       {
         "version": "1.0",
         "bag_refs": [{"path": "...", "topics": [...], "start_time": "...", "end_time": "..."}, ...],
+        "topics": ["/imu/data", ...],
+        "action_topics": ["/cmd_vel"],
         "sync_config": {"method": "nearest", "tolerance_ms": 25},
         "export_format": "parquet",
         "downsample_hz": 50,
-        "metadata": {"description": "...", "license": "MIT", ...}
+        "metadata": {"description": "...", "license": "MIT", "task": "...", ...}
       }
 
-    Returns 404 for an unknown dataset, 400 for a bag path that isn't
-    there, an unknown (or null) format or sync method, or a negative
-    tolerance, and 409 for a
-    version the dataset already has.
+    ``topics`` applies to every bag that gives none of its own;
+    ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
+
+    Returns 404 for an unknown dataset, 400 for a bag that isn't there or
+    can't be read, a topic a bag lacks, an unknown (or null) format or sync
+    method, a negative tolerance or a version name that can't be a folder,
+    and 409 for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
@@ -2131,6 +2200,8 @@ def create_dataset_version_api(
                 dataset_name=name,
                 version=version,
                 bag_refs=bag_refs,
+                topics=payload.get("topics"),
+                action_topics=payload.get("action_topics"),
                 sync_config=sync_cfg,
                 export_format=payload.get("export_format", "parquet"),
                 downsample_hz=payload.get("downsample_hz"),
@@ -2144,25 +2215,28 @@ def create_dataset_version_api(
             raise HTTPException(400, str(e))
         except DatasetExistsError as e:
             raise HTTPException(409, str(e))
-        except ValueError as e:  # a tolerance that isn't a number of 0 or more
+        except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
         return {"name": name, "version": version}
     finally:
         mgr.close()
 
 
-@app.post("/api/datasets/{name}/versions/{version}/export")
+@app.post("/api/datasets/{name:path}/versions/{version:path}/export")
 def export_dataset_version_api(
     name: str, version: str, payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Materialize a dataset version. Body: ``{"output_dir": str}``.
+    """Materialize a dataset version. Body: ``{"output_dir": str, "overwrite": bool}``.
 
     Reads each bag in the version, applies the recorded sync /
     downsample / format settings, and writes data + manifest +
     auto-README + reproducibility config under
-    ``<output_dir>/<dataset>/<version>/``. Synchronous; large datasets
+    ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
+    as ``output``, and ``skipped_topics`` (no messages, so no data).
+    Synchronous; large datasets
     block the request. Returns 404 for an unknown dataset or version; 400
-    when LeRobot can't store a camera's frames; 409 when the target exists;
+    when LeRobot can't store a camera's frames; 409 when the folder holds an
+    earlier export this one would mix with (``overwrite`` removes its files);
     503 (``capability_unavailable``) when the version's format needs an
     extra that isn't installed; and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the format can't store some columns,
@@ -2170,9 +2244,7 @@ def export_dataset_version_api(
     (``ExportError.suggested_formats``), since a version's format is fixed.
     """
     payload = payload or {}
-    output_dir = payload.get("output_dir", "./datasets")
-    # Validate the output path against allowed roots.
-    validated = _validate_path(str(Path(output_dir).resolve().parent))  # dir may not exist yet
+    output_dir = _output_folder(payload.get("output_dir", "./datasets"))
     mgr = _get_dataset_manager()
     try:
         # Checked up front: export_version raises KeyError for these, and
@@ -2183,7 +2255,8 @@ def export_dataset_version_api(
         if not any(v["version"] == version for v in ds["versions"]):
             raise HTTPException(404, f"Version '{version}' not found for dataset '{name}'")
         try:
-            path = mgr.export_version(name, version, output_dir=output_dir)
+            path = mgr.export_version(name, version, output_dir=str(output_dir),
+                                      overwrite=bool(payload.get("overwrite")))
         except UndecodableTopicError:
             raise  # 422, see _undecodable_handler
         except LeRobotFrameShapeError as e:
@@ -2194,8 +2267,8 @@ def export_dataset_version_api(
             # topic a bag lacks, nothing to export): 400, as the single-bag
             # export route returns.
             raise HTTPException(400, str(e))
-        except FileExistsError as e:
-            raise HTTPException(409, str(e))
+        except OSError as e:
+            raise _export_problem(e, output_dir / name / version)
         except ImportError as e:
             raise _capability_unavailable(e)
         except ExportError as e:
@@ -2208,27 +2281,10 @@ def export_dataset_version_api(
                 )
             raise HTTPException(422, _export_error_detail(e, message))
         except Exception as e:
-            # Transactional cleanup: user sees the error; partial files may exist
-            # but live under a dataset-named subdir that we don't remove to avoid
-            # clobbering unrelated data.
-            raise HTTPException(
-                500, f"Export failed: {e}. Partial output may exist at {output_dir}.",
-            )
-        return {"name": name, "version": version, "output": str(path)}
-    finally:
-        mgr.close()
-
-
-@app.delete("/api/datasets/{name}/versions/{version}")
-def delete_dataset_version_api(
-    name: str, version: str,
-) -> dict[str, Any]:
-    """Drop one version from a dataset (the dataset itself stays). Files on disk are untouched."""
-    mgr = _get_dataset_manager()
-    try:
-        if not mgr.delete_version(name, version):
-            raise HTTPException(404, f"Dataset '{name}' version '{version}' not found")
-        return {"deleted": {"name": name, "version": version}}
+            logger.exception("Export of dataset %s %s failed", name, version)
+            raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
+        return {"name": name, "version": version, "output": str(path),
+                "skipped_topics": _export_leftovers(path, {})["skipped_topics"]}
     finally:
         mgr.close()
 
@@ -2691,40 +2747,34 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "'topics' must contain at least one topic")
 
     format_str = str(payload["format"])
-    output_path = Path(_typed_path(payload["output_path"])).resolve()
+    output_path = _output_folder(payload["output_path"])
 
-    # Validate output directory is within allowed roots so dashboard
-    # users can't write to /etc.
-    _validate_path(str(output_path.parent if output_path.suffix else output_path))
+    bag = _indexed_bag(bag_id)
 
-    index = _get_index()
     try:
-        bag = index.get_bag(bag_id)
-        if bag is None:
-            raise _no_such_bag(bag_id)
-
-        try:
-            result_path = trim_to_format(
-                source_path=bag["path"],
-                output_path=output_path,
-                start_sec=start_sec,
-                end_sec=end_sec,
-                topics=topics_in,
-                format=format_str,
-            )
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        except ImportError as e:
-            raise _capability_unavailable(e)
-        return {
-            "bag_id": bag_id,
-            "format": format_str,
-            "start_sec": start_sec,
-            "end_sec": end_sec,
-            "output": str(result_path),
-        }
-    finally:
-        index.close()
+        result_path = trim_to_format(
+            source_path=bag["path"],
+            output_path=output_path,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            topics=topics_in,
+            format=format_str,
+        )
+    except UndecodableTopicError:
+        raise  # 422, see _undecodable_handler
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise _export_problem(e, output_path, bag["path"])
+    except ImportError as e:
+        raise _capability_unavailable(e)
+    return {
+        "bag_id": bag_id,
+        "format": format_str,
+        "start_sec": start_sec,
+        "end_sec": end_sec,
+        "output": str(result_path),
+    }
 
 
 @app.post("/api/transforms/preview")

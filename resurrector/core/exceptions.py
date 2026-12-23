@@ -221,6 +221,93 @@ class BagNotFoundError(ResurrectorError, FileNotFoundError):
         super().__init__(f"{what} not found: {os.fspath(path)}")
 
 
+class InvalidNameError(ResurrectorError, ValueError):
+    """A dataset, version or split name that can't be a folder name.
+
+    Each names a folder of the export and, for datasets, a part of a
+    dashboard address, so ``a/b`` could be stored but never opened, and
+    ``../b`` would write outside the output folder.
+    """
+
+    def __init__(self, kind: str, name: object):
+        self.kind = kind
+        self.name = name
+        super().__init__(
+            f"{name!r} can't be a {kind} name, because it names a folder. Use up to 100 letters, digits, "
+            f"spaces and . _ - + @ ( ) ' , and don't start or end with a dot or a space."
+        )
+
+
+class EarlierExportError(ResurrectorError, FileExistsError):
+    """The output folder holds an earlier export with files this one won't
+    write, so the two would end up mixed.
+
+    Raised before anything is written. A ``FileExistsError``: the dashboard
+    answers it with a 409, like a LeRobot export into a folder in use.
+    """
+
+    def __init__(self, output: str | os.PathLike, left: list[str]):
+        self.output = output
+        self.left = list(left)
+        shown = ", ".join(self.left[:5]) + (f" and {len(self.left) - 5} more" if len(self.left) > 5 else "")
+        self.problem = (
+            f"{os.fspath(output)} holds an earlier export with files this one doesn't write ({shown}), "
+            f"and old and new data would be mixed, so nothing was written."
+        )
+        self.message = (
+            f"{self.problem} Choose another output folder to keep both, or pass overwrite=True "
+            f"(--overwrite) to remove {'it' if len(self.left) == 1 else 'them'}."
+        )
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class EpisodeTooLargeError(ResurrectorError, ValueError):
+    """One RLDS episode needs a bigger record than TFRecord readers can open.
+
+    RLDS keeps a whole episode in one record, and tensorflow can't parse one
+    of 2 GB or more. Raised before that record is written.
+    """
+
+    def __init__(self, what: str, steps: int, columns: int, limit: int):
+        self.steps = steps
+        self.columns = columns
+        self.limit = limit
+        super().__init__(
+            f"{what} doesn't fit in one RLDS episode: RLDS keeps an episode in one record, which can hold "
+            f"{limit / 2**30:.3g} GB, and this one passed that by step {steps:,} ({columns} columns). "
+            f"Nothing was written. Export fewer topics, a lower rate (downsample_hz, --downsample) or a shorter "
+            f"time range (--start, --end), or use format=\"parquet\" (--format parquet), which has no limit."
+        )
+
+
+class EpisodeMismatchError(ResurrectorError, ValueError):
+    """Bags that can't be episodes of one LeRobot dataset, which gives
+    every episode the same fields and image sizes.
+
+    ``differences`` pairs each bag that isn't like ``first`` with what
+    differs; ``same`` is the topics that are alike in every bag.
+    """
+
+    def __init__(self, first: str, differences: list[tuple[str, list[str]]], same: list[str]):
+        self.first = first
+        self.differences = differences
+        self.same = same
+        shown = "; ".join(f"{bag} {', '.join(said)}" for bag, said in differences[:5])
+        if len(differences) > 5:
+            shown += f"; {len(differences) - 5} more bags differ too"
+        super().__init__(
+            f"Every episode of a LeRobot dataset has the same fields and image sizes. Compared with {first}, "
+            f"{shown}. Nothing was exported. " + (
+                f"To use these bags together, take only the topics that are alike in all of them: "
+                f"{' '.join(f'-t {t}' for t in same)} (topics=[...] in Python)."
+                if same else "No topic is alike in all of them, so export them as separate datasets."
+            )
+        )
+
+
 @dataclass(frozen=True)
 class UndecodableTopic:
     """A topic whose message type has no decoder, and why."""
@@ -673,12 +760,15 @@ class DatasetExistsError(ResurrectorError, ValueError):
 class InvalidDatasetVersionError(ResurrectorError, ValueError):
     """:meth:`~resurrector.core.dataset.DatasetManager.create_version` got
     settings its export would fail on: a bag path that isn't there, a
-    format no exporter writes, or an unknown sync method. Raised before
+    topic a bag doesn't have, a format no exporter writes, or an unknown
+    sync method. Raised before
     anything is stored, so the mistake shows when the version is added,
     not at ``export_version``. The dashboard answers it with a 400.
 
     Attributes:
         missing_bags: Bag paths that don't exist.
+        unknown_topics: ``(bag, topics it doesn't have, topics it has)``
+            for each bag that lacks one.
         export_format: The unknown format as text (``"None"`` for a
             ``None`` format), or ``None`` if the format is fine.
         sync_method: The unknown sync method as text, or ``None`` if it
@@ -690,6 +780,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         missing_bags: list[str] | None = None,
         export_format: str | None = None,
         sync_method: str | None = None,
+        unknown_topics: list[tuple[str, list[str], list[str]]] | None = None,
     ):
         # Imported here: export and sync import this module.
         from resurrector.core.export import EXPORT_FORMATS
@@ -698,6 +789,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         self.missing_bags = list(missing_bags or [])
         self.export_format = export_format
         self.sync_method = sync_method
+        self.unknown_topics = list(unknown_topics or [])
         parts = []
         if self.missing_bags:
             noun = "Bag" if len(self.missing_bags) == 1 else "Bags"
@@ -708,8 +800,41 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         if sync_method is not None:
             parts.append(f"Unknown sync method '{sync_method}'; "
                          f"choose one of: {', '.join(SYNC_METHODS)}.")
+        for bag, topics, available in self.unknown_topics:
+            parts.append(f"{os.path.basename(bag)} has no {', '.join(topics)}. "
+                         f"Topics in it: {', '.join(available) or 'none'}.")
         self.message = " ".join(parts)
         super().__init__(self.message)
+
+
+class BagChangedError(ResurrectorError, ValueError):
+    """A dataset version's bag isn't the file it was when the version was
+    made, so its export would hold other data under the same version."""
+
+    def __init__(self, bag: str | os.PathLike, dataset: str, version: str):
+        self.bag = bag
+        super().__init__(
+            f"{os.fspath(bag)} has changed since version '{version}' of '{dataset}' was made, so exporting it "
+            f"would give different data under the same version. Nothing was exported. Put the original bag "
+            f"back, or add a new version with this one."
+        )
+
+
+class InvalidRepoIdError(ResurrectorError, ValueError):
+    """A Hugging Face repo id that isn't ``owner/name``. Raised before
+    anything is written or uploaded, dry run included."""
+
+    def __init__(self, repo_id: object):
+        self.repo_id = repo_id
+        super().__init__(
+            f"{repo_id!r} isn't a Hugging Face repo id. Use owner/name, such as my-org/pick-place, with "
+            f"letters, digits, '-', '_' and '.' in each part."
+        )
+
+
+class PublishError(ResurrectorError):
+    """Hugging Face refused or never got an upload. The message says what
+    to do about it; the dataset folder is untouched but for its card."""
 
 
 class ContractError(ResurrectorError, ValueError):

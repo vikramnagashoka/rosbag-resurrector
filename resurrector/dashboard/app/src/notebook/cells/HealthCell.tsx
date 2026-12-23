@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, HealthReport } from '../../api'
+import FirstFew from '../FirstFew'
 import { tierForScore } from '../types'
 
 // `health` cell body — the conic-gradient score ring + issues list,
@@ -59,9 +60,8 @@ export default function HealthCell({
   const checks = report.checks ?? []
   // Worst topics first — surface the problem children, not the healthy ones.
   const worstTopics = Object.entries(report.topic_scores)
-    .sort((a, b) => a[1].score - b[1].score)
-    .slice(0, 6)
     .filter(([, v]) => v.score < 100)
+    .sort((a, b) => a[1].score - b[1].score)
 
   return (
     <div>
@@ -78,19 +78,21 @@ export default function HealthCell({
           {report.issues.length === 0 ? (
             <div className="nb-issue-none">No issues found — clean recording.</div>
           ) : (
-            report.issues.slice(0, 8).map((iss, i) => (
-              <div className="nb-issue" key={i}>
-                <span
-                  className="nb-issue-dot"
-                  style={{ background: SEV_COLOR[iss.severity] ?? '#bf8a2c' }}
-                />
-                <span>
-                  {iss.topic && <strong>{iss.topic}</strong>}
-                  {iss.topic ? ' — ' : ''}
-                  {iss.message}
-                </span>
-              </div>
-            ))
+            <FirstFew items={report.issues} count={8} what="issues">
+              {(iss, i) => (
+                <div className="nb-issue" key={i}>
+                  <span
+                    className="nb-issue-dot"
+                    style={{ background: SEV_COLOR[iss.severity] ?? '#bf8a2c' }}
+                  />
+                  <span>
+                    {iss.topic && <strong>{iss.topic}</strong>}
+                    {iss.topic ? ' — ' : ''}
+                    {iss.message}
+                  </span>
+                </div>
+              )}
+            </FirstFew>
           )}
         </div>
       </div>
@@ -126,11 +128,13 @@ export default function HealthCell({
         <>
           <div className="nb-health-section-label">TOPICS NEEDING ATTENTION</div>
           <div className="nb-topic-scores">
-            {worstTopics.map(([topic, v]) => (
-              <span className="nb-topic-score" key={topic}>
-                {topic} <span style={{ color: scoreColor(v.score) }}>{v.score}</span>
-              </span>
-            ))}
+            <FirstFew items={worstTopics} count={6} what="topics">
+              {([topic, v]) => (
+                <span className="nb-topic-score" key={topic}>
+                  {topic} <span style={{ color: scoreColor(v.score) }}>{v.score}</span>
+                </span>
+              )}
+            </FirstFew>
           </div>
         </>
       )}

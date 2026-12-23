@@ -276,16 +276,20 @@ Export topics to ML-ready files: parquet, csv, hdf5, numpy, zarr, lerobot or rld
 
 Streams in chunks (memory stays flat). The output folder appears only
 when the export finishes, so a folder under its final name is always
-complete. ``topics`` defaults to every topic. ``preset`` applies a named
-export preset. Topics that can't be decoded stop the export unless
-``skip_undecodable`` is true. Returns the folder, the files written and
-their sizes.
+complete. ``topics`` defaults to every topic. ``preset`` sets the format,
+sync, rate and topics together: lerobot, rlds, training-tabular (synced
+Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
+``format`` defaults to the preset's, else parquet. Topics that can't be
+decoded stop the export unless ``skip_undecodable`` is true. Returns the
+folder, the files written and their sizes, and what they leave out:
+``skipped_topics`` have no messages, and ``fields_left_out`` are the
+pixels, points and long arrays no table holds.
 
 | Argument | Type | Default |
 |---|---|---|
 | `bag` | `str` | required |
 | `topics` | `list[str] \| None` | `null` |
-| `format` | `str` | `"parquet"` |
+| `format` | `str \| None` | `null` |
 | `preset` | `str \| None` | `null` |
 | `skip_undecodable` | `bool` | `false` |
 

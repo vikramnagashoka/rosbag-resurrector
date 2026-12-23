@@ -23,7 +23,7 @@ from resurrector.core.exceptions import BagNotFoundError, LargeTopicError, Undec
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import (
     BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out,
+    _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out, peeking,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
 from resurrector.ingest.scanner import recording_size
@@ -243,12 +243,13 @@ class TopicView:
         if self._left_out is None:
             found: dict[str, tuple[str, str]] = {}
             size = 0
-            for i, msg in enumerate(self.iter_messages()):
-                for name, what in left_out(msg.data).items():
-                    found.setdefault(name, what)
-                size += len(msg.raw_data or b"")
-                if i >= 19 or size > 8_000_000:
-                    break
+            with peeking():
+                for i, msg in enumerate(self.iter_messages()):
+                    for name, what in left_out(msg.data).items():
+                        found.setdefault(name, what)
+                    size += len(msg.raw_data or b"")
+                    if i >= 19 or size > 8_000_000:
+                        break
             self._left_out = found
         return self._left_out
 
@@ -461,7 +462,7 @@ class TopicView:
                         writer = _rewrite_ipc(old, tmp_path, chunk.schema)
                         old.unlink()
                 schema = chunk.schema
-                table = chunk.to_arrow()
+                table = to_arrow(chunk)
                 if writer is None:
                     writer = ipc.new_file(str(tmp_path), table.schema)
                 writer.write_table(table)
@@ -558,7 +559,7 @@ class TopicView:
             df_pd = bf["/imu/data"].to_pandas()
             df_pd.plot.line(x="timestamp_ns", y="linear_acceleration.x")
         """
-        return self.to_polars(force=force).to_pandas()
+        return _narrow(self.to_polars(force=force)).to_pandas()
 
     def to_numpy(self, force: bool = False) -> dict[str, np.ndarray]:
         """Materialize the topic as a dict of column-name → numpy array.
@@ -1069,6 +1070,7 @@ class BagFrame:
         task: str | None = None,
         action_topics: list[str] | None = None,
         skip_undecodable: bool = False,
+        overwrite: bool = False,
     ) -> Path:
         """Export bag data to ML-friendly formats — the main bulk-export entry point.
 
@@ -1090,8 +1092,10 @@ class BagFrame:
                 ``numpy``, ``zarr`` / ``rlds`` (need ``[all-exports]``), or
                 ``lerobot`` (needs ``[lerobot]``, Python 3.12+). Defaults to
                 ``parquet`` when no preset is given.
-            output: Output directory. Created if missing. For ``lerobot``
-                it must not exist or be empty.
+            output: Output directory. Created if missing. The files appear
+                there once all are written, and replace those an earlier
+                export wrote there. For ``lerobot`` it can't hold files of
+                your own.
             sync: When True, time-align all topics before writing using
                 ``sync_method``. Ignored for ``lerobot``, which always
                 resamples causally onto its fps grid.
@@ -1112,14 +1116,17 @@ class BagFrame:
                 next 10% → val, last 10% → test. Best for time-series.
                 ``"random"`` — uniform random per row. Disregards temporal
                 locality; only use when row-level independence is OK.
-                ``"stratified"`` — not yet implemented (v0.6 candidate).
-            task: ``lerobot`` only — task label stored on every frame
-                (defaults to the bag's file stem).
-            action_topics: ``lerobot`` only — topics whose numeric fields
-                become the ``action`` vector instead of ``observation.state``.
+            task: ``lerobot`` and ``rlds`` — what the robot was told to do,
+                stored on every frame (``lerobot``'s default is the bag's
+                file stem).
+            action_topics: ``lerobot`` and ``rlds`` — topics whose fields
+                become the ``action`` instead of the observation.
             skip_undecodable: Leave out topics whose message type can't be
                 decoded (see :meth:`undecodable_topics`) and export the rest,
                 instead of raising. A warning names the topics left out.
+            overwrite: Also remove an earlier export's files that this one
+                doesn't write (a ``val`` split it no longer has), instead
+                of raising. Files no export of ours wrote are never removed.
 
         Returns:
             ``Path`` to the output directory.
@@ -1133,7 +1140,12 @@ class BagFrame:
             ValueError: If ``preset`` is not known, ``split`` ratios don't
                 sum to ~1.0, ``split_strategy`` is unknown, the preset's
                 topic filter matches none of the bag's topics, or a random
-                split is asked to write ``lerobot``.
+                split is asked to write ``lerobot`` or ``rlds``.
+            EarlierExportError: ``output`` holds an earlier export with
+                files this one doesn't write, and ``overwrite`` is False
+                (a ``FileExistsError``); nothing is written.
+            EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
+                record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a
                 ``KeyError`` and a ``ValueError``); nothing is written.
             EmptyExportError: None of the topics has a message in the
@@ -1142,14 +1154,12 @@ class BagFrame:
                 (``[all-exports]`` for zarr / rlds, ``[lerobot]`` on
                 Python 3.12+ for lerobot). Raised before anything is
                 written, split or not.
-            FileExistsError: ``lerobot`` into a non-empty directory.
+            FileExistsError: ``lerobot`` into a directory with other files.
             ExportError: The format couldn't write some columns (see
                 ``resurrector.core.export.ExportError``). Raised once that
                 file is written; later topics and splits are not exported.
             LeRobotFrameShapeError, LeRobotFrameFormatError: ``lerobot``
-                with camera frames LeRobot can't store. Raised before the
-                dataset directory is created when the first frame shows
-                it; a later bad frame removes the partial dataset.
+                with camera frames LeRobot can't store; nothing is written.
 
         Example::
 
@@ -1168,9 +1178,10 @@ class BagFrame:
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
         from resurrector.core.export import (
-            Exporter, apply_topic_filter, check_topic_list, resolve_preset,
+            Exporter, apply_topic_filter, check_topic_list, check_topics, resolve_preset,
         )
-        from resurrector.core.splits import split_export, validate_split_ratios
+        from resurrector.core.splits import check_strategy, split_export
+        from resurrector.core.sync import SYNC_METHODS
 
         check_topic_list(topics)
         resolved = resolve_preset(
@@ -1211,9 +1222,20 @@ class BagFrame:
                 ", ".join(sorted(left_out)), "it" if len(left_out) == 1 else "them",
             )
 
+        # Checked even where they do nothing, so a typo doesn't pass for a setting.
+        if resolved["sync_method"] not in SYNC_METHODS:
+            raise ValueError(f"Unknown sync method: {resolved['sync_method']}. Use {', '.join(SYNC_METHODS)}.")
+        if split_strategy not in ("time", "stratified"):
+            check_strategy(split_strategy, resolved["format"] if split else "parquet")
+        check_topics(self, action_topics or [])
+        chosen = list(topic_names) if topic_names is not None else self.topic_names
+        self._warn_unused(
+            resolved["format"], n_topics=len(set(chosen)), sync=bool(sync or sync_method),
+            synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+        )
+
         # Split path: compute splits, export each into its own subdir
         if split is not None:
-            validate_split_ratios(split)
             return split_export(
                 bag_frame=self,
                 topics=topic_names,
@@ -1224,6 +1246,9 @@ class BagFrame:
                 sync=resolved["sync"],
                 sync_method=resolved["sync_method"],
                 downsample_hz=resolved["downsample_hz"],
+                task=task,
+                action_topics=action_topics or (),
+                overwrite=overwrite,
             )
 
         exporter = Exporter()
@@ -1237,7 +1262,27 @@ class BagFrame:
             downsample_hz=resolved["downsample_hz"],
             task=task,
             action_topics=action_topics or (),
+            overwrite=overwrite,
         )
+
+    @staticmethod
+    def _warn_unused(format: str, *, n_topics: int, sync: bool, synced: bool, split_strategy: str,
+                     task: str | None, action_topics: list[str] | None) -> None:
+        """One warning for the export options given that this export doesn't use."""
+        unused = []
+        if format not in ("lerobot", "rlds"):
+            unused += [f"{name} only applies to the lerobot and rlds formats"
+                       for name, value in (("task", task), ("action_topics", action_topics)) if value]
+        if sync and format == "lerobot":
+            unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
+        elif sync and not synced:
+            unused.append("sync_method only applies with sync=True")
+        elif sync and n_topics < 2:
+            unused.append("sync needs two topics or more")
+        if split_strategy != "time":
+            unused.append("split_strategy only applies with a split")
+        if unused:
+            logger.warning("Not used in this export: %s.", "; ".join(unused))
 
     def __repr__(self) -> str:
         return (
@@ -1501,7 +1546,7 @@ def _rewrite_ipc(src: Path, dst: Path, schema):
             reader = ipc.open_file(source)
             for i in range(reader.num_record_batches):
                 batch = pl.from_arrow(reader.get_batch(i))
-                table = _combine_chunks(batch, schema).to_arrow()
+                table = to_arrow(_combine_chunks(batch, schema))
                 if writer is None:
                     writer = ipc.new_file(str(dst), table.schema)
                 writer.write_table(table)
@@ -1519,6 +1564,19 @@ def _rows_to_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
     truncated to int, a bool-then-int field turns 3 into False, and a
     null-then-str field raises."""
     return pl.DataFrame(rows, infer_schema_length=None)
+
+
+def _narrow(df: pl.DataFrame) -> pl.DataFrame:
+    """``df`` with its Int128 columns as UInt64. polars reads a uint64
+    field as Int128 once a value is 2**63 or more, and neither Arrow nor
+    Pandas has that type."""
+    wide = [c for c, t in df.schema.items() if t == getattr(pl, "Int128", None)]
+    return df.with_columns(pl.col(wide).cast(pl.UInt64)) if wide else df
+
+
+def to_arrow(df: pl.DataFrame):
+    """``df.to_arrow()`` for a table of message fields (see :func:`_narrow`)."""
+    return _narrow(df).to_arrow()
 
 
 # Kept under its old name; the rules live with the parser now.

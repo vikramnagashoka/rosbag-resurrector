@@ -113,13 +113,14 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
 
 
 @contextlib.contextmanager
-def own_note() -> Iterator[None]:
-    """Silence ``BagFrame.export``'s warning about the topics it leaves out,
-    for a command that prints :func:`left_out_note` itself."""
-    log = logging.getLogger("resurrector.core.bag_frame")
+def own_note(module: str = "bag_frame", starts: str = "Left out ") -> Iterator[None]:
+    """Silence a warning of ``resurrector.core.<module>`` for a command that
+    prints it itself: by default ``BagFrame.export``'s about the topics it
+    leaves out, which :func:`left_out_note` prints."""
+    log = logging.getLogger(f"resurrector.core.{module}")
 
     def keep(record: logging.LogRecord) -> bool:
-        return not record.getMessage().startswith("Left out ")
+        return not record.getMessage().startswith(starts)
 
     log.addFilter(keep)
     try:

@@ -12,7 +12,7 @@ from mcap.reader import make_reader
 from mcap.writer import Writer
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.exceptions import DamagedBagError
+from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError
 from resurrector.core.trim import trim_to_format, trim_to_mcap
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -62,6 +62,57 @@ class TestTrimToMcap:
         out = tmp_dir / "nested" / "deep" / "trimmed.mcap"
         trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=0.5)
         assert out.exists()
+
+
+class TestNothingToWrite:
+    """Would catch: a valid, empty MCAP (or a Parquet of no rows) and no word
+    when no topic matched or the window held no messages."""
+
+    @pytest.mark.parametrize("fmt", ["mcap", "parquet", "csv"])
+    @pytest.mark.parametrize("topics, start, end, error, text", [
+        (["/imu/dta"], 0, 1, TopicNotFoundError, "'/imu/dta' is not in sample.mcap"),
+        (["/nope", "/nada"], 0, 1, TopicNotFoundError, "/nope, /nada|'/nope'.*'/nada'"),
+        (["/imu/data", "/nope"], 0, 1, TopicNotFoundError, "/nope"),
+        (["/imu/data"], 50, 60, EmptyExportError, "/imu/data"),
+        (["/tf"], 0, 1, EmptyExportError, "/tf"),  # in the bag, without messages
+    ])
+    def test_fails_and_leaves_no_file(self, sample_bag, tmp_dir, fmt, topics, start, end, error, text):
+        out = tmp_dir / "new" / ("t.mcap" if fmt == "mcap" else "t")
+        with pytest.raises(error, match=text):
+            trim_to_format(sample_bag, out, start, end, topics=topics, format=fmt)
+        assert not (tmp_dir / "new").exists()
+
+    def test_an_older_output_stays(self, sample_bag, tmp_dir):
+        out = tmp_dir / "t.mcap"
+        out.write_text("the old one")
+        with pytest.raises(TopicNotFoundError):
+            trim_to_mcap(sample_bag, out, 0, 1, topics=["/nope"])
+        assert out.read_text() == "the old one"
+
+    @pytest.mark.parametrize("fmt", ["mcap", "parquet"])
+    def test_api_answers_400_naming_the_topics(self, sample_bag, tmp_dir, fmt, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        from resurrector.dashboard.api import app
+        from resurrector.ingest.indexer import BagIndex
+        from resurrector.ingest.parser import parse_bag
+        from resurrector.ingest.scanner import scan_path
+
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_dir / "index.db"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_dir))
+        index = BagIndex(tmp_dir / "index.db")
+        try:
+            bag_id = index.upsert_bag(scan_path(sample_bag)[0], parse_bag(sample_bag).get_metadata())
+        finally:
+            index.close()
+        out = tmp_dir / "new" / "t.mcap"
+        body = {"start_sec": 0, "end_sec": 1, "topics": ["/nope", "/nada"], "format": fmt, "output_path": str(out)}
+        r = TestClient(app).post(f"/api/bags/{bag_id}/trim", json=body)
+        assert r.status_code == 400 and "/nope" in r.json()["detail"] and "/nada" in r.json()["detail"], r.text
+        r = TestClient(app).post(f"/api/bags/{bag_id}/trim",
+                                 json={**body, "topics": ["/imu/data"], "start_sec": 50, "end_sec": 60})
+        assert r.status_code == 400 and "/imu/data" in r.json()["detail"], r.text
+        assert not out.parent.exists()
 
 
 class TestTrimToFormat:
