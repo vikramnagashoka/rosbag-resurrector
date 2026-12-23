@@ -6,7 +6,7 @@ import {
   applyStorageEvent, lastOpened, loadNotebooks, mergeNewBags, openShared, readFolders, readShared,
   rememberOpened, saveFolders, saveNotebook, shareUrl, storageKey,
 } from './store'
-import type { Notebook } from './types'
+import { NO_BAG_HEALTH, type Notebook } from './types'
 
 class MemoryStorage {
   map = new Map<string, string>()
@@ -27,13 +27,13 @@ const bag = (id: number, path: string): Bag => ({
 const A = bag(1, '/data/a.mcap'), B = bag(2, '/data/b.mcap')
 const plot = (id = 'c1') => ({ id, type: 'plot' as const, topic: '/imu', window: [14, 15.2] as [number, number] })
 const blank = (id: string, fields: Partial<Notebook> = {}): Notebook => ({
-  ...loadNotebooks([]).notebooks[0], id, title: 'Untitled investigation', bag: '—', health: 0, tier: 'warn',
+  ...loadNotebooks([]).notebooks[0], id, title: 'Untitled investigation', bag: '—', health: NO_BAG_HEALTH,
   durationLabel: '—', durationSec: 0, startNs: 0, topicCount: 0, messageCount: 0, bagTopics: [], cells: [], ...fields,
 })
 
 describe('a reload', () => {
   it('brings back cells, notebooks and folders', () => {
-    // Would catch: a visit to Library wiping the analysis (DASH-27).
+    // Would catch: a visit to Library wiping the analysis.
     const [mine] = loadNotebooks([A]).notebooks
     saveFolders([{ id: 'f1', name: 'Drops', collapsed: true }])
     saveNotebook({ ...mine, cells: [plot()], folderId: 'f1' })
@@ -113,7 +113,7 @@ describe('a share link', () => {
   }
 
   it('opens the notebook it names in a browser that never saw it', () => {
-    // Would catch: a link that opens an empty workspace (DM-45).
+    // Would catch: a link that opens an empty workspace.
     const mine = blank('nb-5', { title: 'Überlauf 3 µs', cells: [plot()], bagPath: A.path, folderId: 'f1' })
     const { notebooks, openId } = open(mine, loadNotebooks([A]).notebooks, [A])
     expect(openId).toBe('nb-5')

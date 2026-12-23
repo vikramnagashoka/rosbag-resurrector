@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
 import { api, CapabilityMap, Bag, ApiError, UndecodableTopicInfo } from '../api'
 import {
-  Notebook, Folder, HealthTier, CellType, Cell, nextCellId, nextFolderId,
+  Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
 } from './types'
 import { attachBagToNotebook } from './build'
@@ -29,19 +29,20 @@ const TIER_VARS: Record<HealthTier, { color: string; bg: string }> = {
   good: { color: 'var(--nb-health-good)', bg: 'var(--nb-health-good-bg)' },
   warn: { color: 'var(--nb-health-warn)', bg: 'var(--nb-health-warn-bg)' },
   bad: { color: 'var(--nb-health-bad)', bg: 'var(--nb-health-bad-bg)' },
+  none: { color: 'var(--nb-health-none)', bg: 'var(--nb-health-none-bg)' },
 }
 
-// Links to the classic (dark-themed) workflow pages that don't yet have a
-// notebook-cell equivalent. Kept in the rail so nothing is unreachable from
-// the notebook workspace. These navigate out to the classic ClassicLayout.
-// All warm-themed notebook pages under /n. Cross-bag Compare is the
-// in-notebook Compare cell, so the old /compare + /compare-runs pages
-// aren't linked here.
-const RAIL_LINKS = [
+// The notebook's own pages, and the older ones for what only they have.
+// Comparing bags is a cell (see the Compare bags suggestion).
+const RAIL_LINKS: { to: string; label: string; glyph: string; title?: string }[] = [
   { to: '/n/library', label: 'Library', glyph: '▤' },
   { to: '/n/datasets', label: 'Datasets', glyph: '⊞' },
   { to: '/n/bridge', label: 'Bridge', glyph: '⇉' },
   { to: '/n/help', label: 'Help & Docs', glyph: '?' },
+  {
+    to: '/classic', label: 'Classic pages', glyph: '◧',
+    title: 'Open the older pages: Explorer with bookmarks and trim, Compare runs, search across all bags',
+  },
 ]
 
 // Suggestion chips. `type` is the cell they add (null = not wired yet —
@@ -320,7 +321,7 @@ export default function NotebookWorkspace() {
     const id = newNotebookId()
     const blank: Notebook = {
       id, title: 'Untitled investigation', folderId, bag: '—',
-      health: 0, tier: 'warn', durationLabel: '—', durationSec: 0, startNs: 0,
+      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
       topicCount: 0, messageCount: 0, bagTopics: [], cells: [],
     }
     setNotebooks(prev => [...prev, blank])
@@ -501,7 +502,7 @@ export default function NotebookWorkspace() {
         }}
       >
         <div className="nb-item-title">
-          <span className="nb-dot" style={{ background: TIER_VARS[nb.tier].color }} />
+          <span className="nb-dot" title={nb.health.title} style={{ background: TIER_VARS[nb.health.tier].color }} />
           {nb.title}
         </div>
         <div className="nb-item-file">{nb.bag}</div>
@@ -692,7 +693,7 @@ export default function NotebookWorkspace() {
         <nav className="nb-railnav">
           <div className="nb-railnav-label">MORE TOOLS</div>
           {RAIL_LINKS.map(l => (
-            <Link key={l.to} to={l.to} className="nb-railnav-item" title={`Open ${l.label} (classic view)`}>
+            <Link key={l.to} to={l.to} className="nb-railnav-item" title={l.title ?? `Open ${l.label}`}>
               <span className="nb-railnav-glyph">{l.glyph}</span>{l.label}
             </Link>
           ))}
@@ -744,10 +745,11 @@ export default function NotebookWorkspace() {
                 <span className="nb-bag-chip">{active.bag}</span>
                 <span
                   className="nb-health-pill"
-                  style={{ color: TIER_VARS[active.tier].color, background: TIER_VARS[active.tier].bg }}
+                  title={active.health.title}
+                  style={{ color: TIER_VARS[active.health.tier].color, background: TIER_VARS[active.health.tier].bg }}
                 >
-                  <span className="nb-dot" style={{ background: TIER_VARS[active.tier].color }} />
-                  {active.health}
+                  <span className="nb-dot" style={{ background: TIER_VARS[active.health.tier].color }} />
+                  {active.health.label}
                 </span>
                 <span className="nb-duration">
                   {active.durationLabel} · {active.topicCount} topics · {active.messageCount.toLocaleString()} msgs
@@ -856,11 +858,10 @@ export default function NotebookWorkspace() {
                   <div className="nb-bagpick-list">
                     {bags.map(b => {
                       const file = b.path.split(/[/\\]/).pop() || b.path
-                      const score = b.health_score ?? 0
-                      const tier: HealthTier = score >= 90 ? 'good' : score >= 80 ? 'warn' : 'bad'
+                      const health = bagHealth(b)
                       return (
                         <button key={b.id} className="nb-bagpick-item" onClick={() => attachBag(active.id, b)}>
-                          <span className="nb-dot" style={{ background: TIER_VARS[tier].color }} />
+                          <span className="nb-dot" title={health.title} style={{ background: TIER_VARS[health.tier].color }} />
                           <span className="nb-bagpick-name">{file}</span>
                           <span className="nb-bagpick-meta">
                             {b.topics.length} topics · {b.message_count.toLocaleString()} msgs

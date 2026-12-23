@@ -77,6 +77,11 @@ export default function HelpPage() {
             (PlotJuggler WebSocket relay). Header <b>Export</b> writes the active bag to Parquet / HDF5 /
             CSV / LeRobot / RLDS.
           </p>
+          <p className="nb-doc-muted">
+            The <Link className="nb-doc-link" to="/classic">Classic pages</Link> have what the notebook doesn’t: an
+            Explorer with bookmarks, message density, range trim and Open in Jupyter, Compare runs with time offsets,
+            and search across all bags.
+          </p>
         </section>
 
         <section className="nb-panel nb-doc-card" id="cli">

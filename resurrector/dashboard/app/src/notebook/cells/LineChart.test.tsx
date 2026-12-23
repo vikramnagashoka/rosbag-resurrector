@@ -22,7 +22,7 @@ it('centres a constant and a single message', () => {
 
 it('a brush on a topic that starts at 8 s gives seconds of the bag', () => {
   // Would catch: the window taken as a fraction of the bag, 10-12 s here
-  // instead of 14-15.2 s (DASH-04).
+  // instead of 14-15.2 s.
   const t = Array.from({ length: 1201 }, (_, i) => 8 + i / 100)
   const onSelect = vi.fn()
   const { container } = render(

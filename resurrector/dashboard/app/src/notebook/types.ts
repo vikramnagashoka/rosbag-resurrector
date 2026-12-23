@@ -3,6 +3,7 @@
 // The notebook model is the design DNA: every analysis capability is one
 // more cell type, so the surface scales by adding cell renderers, not pages.
 
+import type { Bag } from '../api'
 import { roundSec } from '../lib/format'
 
 export type CellType = 'plot' | 'stats' | 'sync' | 'health' | 'image' | 'search' | 'scene' | 'transform' | 'compare' | 'query'
@@ -35,7 +36,12 @@ export interface Cell {
   ownTime?: boolean
 }
 
-export type HealthTier = 'good' | 'warn' | 'bad'
+// none: there is no score to show, which is not the same as a bad one.
+export type HealthTier = 'good' | 'warn' | 'bad' | 'none'
+
+// A bag's health as the rail, the header, the bag pickers and the Library
+// show it: a color, a short label and a sentence for the tooltip.
+export interface BagHealth { tier: HealthTier; label: string; title: string }
 
 // A rail folder for organizing notebooks. Kept in this browser, with the
 // notebooks (store.ts).
@@ -52,8 +58,7 @@ export interface Notebook {
   bag: string          // bag filename shown in the rail + header chip
   bagPath?: string     // full path: what a saved notebook finds its bag by
   bagId?: number       // backend bag id
-  health: number       // 0–100 score
-  tier: HealthTier
+  health: BagHealth
   durationLabel: string // e.g. "42.8s"
   durationSec: number
   startNs: number       // bag start timestamp (for scene time queries)
@@ -94,6 +99,16 @@ export function tierForScore(score: number): HealthTier {
   if (score >= 90) return 'good'
   if (score >= 80) return 'warn'
   return 'bad'
+}
+
+export const NO_BAG_HEALTH: BagHealth = { tier: 'none', label: '—', title: 'No bag attached' }
+
+export function bagHealth({ health_score: score, message_count }: Pick<Bag, 'health_score' | 'message_count'>): BagHealth {
+  // The server stores 0 for a bag without messages, and -1 for a lost file.
+  if (score != null && score < 0) return { tier: 'none', label: 'NO FILE', title: 'The file isn’t where it was indexed any more' }
+  if (message_count === 0) return { tier: 'none', label: 'EMPTY', title: 'Empty: this bag has no messages to score' }
+  if (score == null) return { tier: 'none', label: 'NOT SCORED', title: 'Not scored yet: a Health report shows its score' }
+  return { tier: tierForScore(score), label: String(score), title: `Health score ${score} of 100` }
 }
 
 // The ops with a number to set, and what it starts at.

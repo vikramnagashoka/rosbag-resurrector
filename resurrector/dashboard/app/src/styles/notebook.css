@@ -45,6 +45,8 @@
   --nb-health-warn-bg: #f6efdd;
   --nb-health-bad: #c75c4b;
   --nb-health-bad-bg: #f8eae6;
+  --nb-health-none: #6b6457;
+  --nb-health-none-bg: #efeadf;
 
   /* Explain panel + tooltip + independent toggle */
   --nb-explain-bg: #f6f4fb;
@@ -1225,5 +1227,6 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-lib-badge.good { background: var(--nb-health-good); }
 .nb-lib-badge.warn { background: var(--nb-health-warn); }
 .nb-lib-badge.bad { background: var(--nb-health-bad); }
+.nb-lib-badge.none { background: var(--nb-health-none-bg); color: var(--nb-health-none); }
 .nb-lib-meta { font-size: 11.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); margin-top: 8px; }
 .nb-lib-sub { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest3); margin-top: 3px; }

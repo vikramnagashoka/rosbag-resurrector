@@ -1,6 +1,6 @@
 import type { Bag } from '../api'
 import { attachBagToNotebook, bagFields, notebooksFromBags } from './build'
-import { Cell, CellType, Folder, Notebook } from './types'
+import { Cell, CellType, Folder, NO_BAG_HEALTH, Notebook } from './types'
 
 // Where notebooks live: this browser's localStorage. No account and no
 // server copy, so another browser sees them only through a share link, which
@@ -83,7 +83,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
 function blankNotebook(saved: SavedNotebook): Notebook {
   return {
     id: saved.id, title: saved.title, folderId: saved.folderId, bag: '—', bagPath: saved.bagPath,
-    health: 0, tier: 'warn', durationLabel: '—', durationSec: 0, startNs: 0,
+    health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
     topicCount: 0, messageCount: 0, bagTopics: [], cells: saved.cells,
   }
 }

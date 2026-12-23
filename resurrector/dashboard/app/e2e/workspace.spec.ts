@@ -181,6 +181,62 @@ test.describe('notebook: what was recorded', () => {
   })
 })
 
+test.describe('notebook: around the cells', () => {
+  test('a bag without a score is gray and says why, not red', async ({ page }) => {
+    // Would catch: a bag that is empty or not scored yet shown as a score of
+    // 0: a red dot in the rail and the bag list, a red 0 in the header.
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const known = (await (await route.fetch()).json() as { id: number }[]).find(b => b.id === bag.id)!
+      const row = (id: number, name: string, health_score: number | null, message_count: number) =>
+        ({ ...known, id, path: `/data/${name}.mcap`, health_score, message_count })
+      await route.fulfill({ json: [
+        row(9001, 'good', 98, 10), row(9002, 'bad', 40, 10), row(9003, 'new', null, 10), row(9004, 'silent', 0, 0)] })
+    })
+    const titles = ['Health score 98 of 100', 'Health score 40 of 100',
+      'Not scored yet: a Health report shows its score', 'Empty: this bag has no messages to score']
+    const dots = (scope: string) => page.locator(`${scope} .nb-dot`).evaluateAll(all =>
+      all.map(el => ({ title: (el as HTMLElement).title, color: getComputedStyle(el).backgroundColor })))
+    const good = 'rgb(47, 143, 95)', bad = 'rgb(199, 92, 75)', none = 'rgb(107, 100, 87)'
+    const expected = [good, bad, none, none].map((color, i) => ({ title: titles[i], color }))
+
+    await page.goto('/n/nb-bag-9003')
+    await expect(page.locator('.nb-health-pill')).toHaveText('NOT SCORED')
+    expect(await dots('.nb-list-item')).toEqual(expected)
+    await page.getByRole('button', { name: /silent/ }).click()
+    await expect(page.locator('.nb-health-pill')).toHaveText('EMPTY')
+    await expect(page.locator('.nb-health-pill')).toHaveAttribute('title', titles[3])
+
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /New notebook/ }).click()
+    await expect(page.locator('.nb-bagpick-item')).toHaveCount(4)
+    expect(await dots('.nb-bagpick-item')).toEqual(expected)
+
+    await page.goto('/n/library')
+    await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])
+    await expect(page.locator('.nb-lib-badge.bad')).toHaveText(['40'])
+  })
+
+  test('the rail names where each link goes, and the older pages are one of them', async ({ page }) => {
+    // Would catch: "(classic view)" on links to notebook pages, and no way
+    // from the notebook to bookmarks, trim, Compare runs or cross-bag search.
+    await page.goto('/n')
+    const links = page.locator('.nb-railnav-item')
+    await expect(links).toHaveCount(5)
+    expect(await links.evaluateAll(all => all.map(a => [(a as HTMLElement).title, a.getAttribute('href')]))).toEqual([
+      ['Open Library', '/n/library'], ['Open Datasets', '/n/datasets'], ['Open Bridge', '/n/bridge'],
+      ['Open Help & Docs', '/n/help'],
+      ['Open the older pages: Explorer with bookmarks and trim, Compare runs, search across all bags', '/classic'],
+    ])
+    await page.getByRole('link', { name: 'Classic pages' }).click()
+    await page.waitForURL(/\/classic$/)
+    await expect(page.getByRole('link', { name: 'Compare runs' })).toBeVisible()
+    await page.getByRole('link', { name: '✦ Notebook' }).click()
+    await expect(links).toHaveCount(5)
+    await page.goto('/n/help')
+    await expect(page.locator('#tour').getByRole('link', { name: 'Classic pages' })).toHaveAttribute('href', '/classic')
+  })
+})
+
 test.describe('notebook: the command bar', () => {
   test('a wrong topic is a sentence, not a broken cell; arrows pick a command', async ({ page }) => {
     // Would catch: a typo running as a Polars expression ("Internal server
