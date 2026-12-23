@@ -302,6 +302,21 @@ test.describe('notebook: scanning a folder', () => {
     await page.getByRole('button', { name: 'Scan folder' }).click()
     await expect(page.getByRole('status')).toContainText(`No bags in ${empty}.`)
     await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toHaveCount(0)
+
+    // The classic Library said "Indexed 0 of 1 bag(s)." in a toast, and
+    // "No bags indexed yet" when a search matched none.
+    await page.goto('/classic')
+    await page.getByRole('button', { name: '+ Scan folder' }).click()
+    await page.getByPlaceholder(/^\/path\/to\/bags/).fill(broken)
+    await page.getByRole('button', { name: 'Scan', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('Indexed 0 of 1 bag. One couldn’t be read:')
+    await expect(page.getByRole('list', { name: /couldn’t be read/ }).getByRole('listitem'))
+      .toContainText(/^cut_off\.mcap: .*mcap recover/)
+    await page.getByPlaceholder(/^topic:/).fill('topic:/nope')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByText('No bags match “topic:/nope”.')).toBeVisible()
+    await page.getByRole('button', { name: 'Show all bags' }).click()
+    await expect(page.getByText(/known_values\.mcap/).first()).toBeVisible()
   })
 })
 
