@@ -1168,6 +1168,10 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   font-size: 12.5px; font-family: var(--nb-font-mono); margin-top: 12px;
   word-break: break-all;
 }
+.nb-export-left {
+  display: grid; gap: 6px; max-height: 160px; overflow-y: auto; margin-top: 8px;
+  font-size: 12px; line-height: 1.45; color: var(--nb-text-2);
+}
 /* Body text, not the red, for contrast on the tint. pre-wrap keeps one
    failed column per line. */
 .nb-export-error {

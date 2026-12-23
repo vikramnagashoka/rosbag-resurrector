@@ -83,8 +83,32 @@ def test_a_trim_names_what_it_left_out(client, tmp_path, fmt):
     r = _trim(client, bag, tmp_path / ("clip.mcap" if fmt == "mcap" else "clip"), topics=topics, format=fmt)
     assert r.status_code == 200, r.text
     assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
-    left_out = [] if fmt == "mcap" else [{"topic": "/camera/rgb", "fields": ["data"]}]
-    assert r.json()["fields_left_out"] == left_out
+    left_out = [(f["topic"], f["fields"]) for f in r.json()["fields_left_out"]]
+    assert left_out == ([] if fmt == "mcap" else [("/camera/rgb", ["data"])])
+    assert all("(the pixels)" in f["note"] for f in r.json()["fields_left_out"])
+
+
+def test_a_trim_of_several_topics_leaves_a_full_export_alone(client, tmp_path):
+    # Would catch: out/clip.csv putting imu_data.csv loose in out/, over the
+    # full export's 1,000 rows, because no clip.csv was there to ask about.
+    [bag] = _index(generate_bag(tmp_path / "demo.mcap", BagConfig(duration_sec=2.0)))
+    out, topics = tmp_path / "out", ["/imu/data", "/joint_states"]
+    r = client.post(f"/api/bags/{bag}/export", params={
+        "topics": ",".join(topics), "format": "csv", "output_dir": str(out)})
+    assert r.status_code == 200, r.text
+    full = (out / "imu_data.csv").read_text()
+    r = _trim(client, bag, out / "clip.csv", topics=topics)
+    assert r.json()["output"] == str(out / "clip")
+    # The export's own folder, or one with files of the user's own: asks.
+    assert _in_use(_trim(client, bag, out, topics=topics), "demo.mcap")
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "imu_data.csv").write_text("typed by hand")
+    assert _in_use(_trim(client, bag, tmp_path / "mine", topics=topics), "already holds imu_data.csv")
+    r = client.post(f"/api/bags/{bag}/export", params={"format": "csv", "output_dir": str(tmp_path / "mine")})
+    assert _in_use(r, "already holds imu_data.csv")
+    assert (tmp_path / "mine" / "imu_data.csv").read_text() == "typed by hand"
+    assert (out / "imu_data.csv").read_text() == full
+    assert _trim(client, bag, out, topics=topics, overwrite=True).status_code == 200
 
 
 def test_a_bag_that_is_gone_is_not_called_a_folder_problem(client, runs, tmp_path):

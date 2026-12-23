@@ -226,28 +226,42 @@ def _output_in_use(message: str) -> HTTPException:
     return HTTPException(409, {"kind": "output_in_use", "message": message})
 
 
-def _refuse_other_bags_export(output: Path, bag: str) -> None:
-    """Raise :func:`_output_in_use` if ``output`` holds another bag's export.
-    Its files have the same names, so the new ones would replace them."""
+def _refuse_to_replace(
+    output: Path, topics: list[str], format: str, sync: bool = False, bag: str | None = None,
+) -> None:
+    """Raise :func:`_output_in_use` if an export into the folder ``output``
+    would replace files the user hasn't asked it to: another bag's export
+    (``bag``'s own is fine to do again; for a trim, none is), or files no
+    export wrote."""
+    from resurrector.core.export import check_format, export_names
     from resurrector.core.output_folder import read_listing
 
-    if others := [b for b in read_listing(output).get("bags", []) if b != Path(bag).name]:
-        raise _output_in_use(
-            f"{output} holds an export of {', '.join(others[:3])}, so nothing was written. "
-            f"Choose another output folder, or overwrite the old files.")
+    check_format(format)
+    listing = read_listing(output)
+    ways = "so nothing was written. Choose another output folder, or overwrite the old files."
+    others = [b for b in listing.get("bags", []) if bag is None or b != Path(bag).name]
+    if others:
+        raise _output_in_use(f"{output} holds an export of {', '.join(others[:3])}, {ways}")
+    ours = {f.split("/")[0] for f in listing.get("files", {})}
+    # LeRobot refuses a folder that holds anything else by itself.
+    names = [] if format == "lerobot" else export_names(topics, format, sync)
+    if there := [n for n in names if n not in ours and not n.endswith("*") and (output / n).exists()]:
+        raise _output_in_use(f"{output} already holds {', '.join(there[:3])}, {ways}")
 
 
 def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
-    fields a table can't hold. ``topics_of`` maps a topic to its view."""
-    from resurrector.core.export import fields_left_out
+    fields a table can't hold, with a ``note`` on what gets them.
+    ``topics_of`` maps a topic to its view."""
+    from resurrector.core.export import fields_left_out, left_out_text
     from resurrector.core.output_folder import read_listing
 
     listing = read_listing(output)
     return {
         "skipped_topics": listing.get("skipped_topics", []),
         "fields_left_out": [
-            {"topic": t, "fields": list(fields)} for t in listing.get("topics", [])
+            {"topic": t, "fields": list(fields), "note": left_out_text(topics_of[t], fields)}
+            for t in listing.get("topics", [])
             if t in topics_of and (fields := fields_left_out(topics_of[t], listing.get("format")))
         ],
     }
@@ -258,7 +272,7 @@ def _trim_leftovers(
 ) -> dict[str, Any]:
     """:func:`_export_leftovers` for a trim, whose file has no listing beside it."""
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.export import fields_left_out, skipped_topics, topics_without_messages
+    from resurrector.core.export import fields_left_out, left_out_text, skipped_topics, topics_without_messages
     from resurrector.ingest.parser import parse_bag
 
     if format == "mcap":
@@ -270,7 +284,7 @@ def _trim_leftovers(
     return {
         "skipped_topics": skipped_topics(empty),
         "fields_left_out": [
-            {"topic": t, "fields": list(fields)} for t in topics
+            {"topic": t, "fields": list(fields), "note": left_out_text(window[t], fields)} for t in topics
             if format != "mp4" and t not in empty and (fields := fields_left_out(window[t], format))
         ],
     }
@@ -1354,11 +1368,14 @@ def export_bag(
     bag = _indexed_bag(bag_id)
 
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.export import apply_topic_filter, resolve_preset
     bf = BagFrame(bag["path"])
     topic_list = [t.strip() for t in topics.split(",")] if topics else None
-    if not overwrite:
-        _refuse_other_bags_export(output, bag["path"])
     try:
+        if not overwrite:
+            asked = resolve_preset(preset, format=format, sync=sync, topics=topic_list)
+            chosen = asked["topics"] or apply_topic_filter(bf, asked["topic_filter"]) or bf.topic_names
+            _refuse_to_replace(output, chosen, asked["format"], asked["sync"], bag["path"])
         output_path = bf.export(
             topics=topic_list,
             format=format,
@@ -2265,6 +2282,22 @@ def create_dataset_version_api(
         mgr.close()
 
 
+def _version_topics(output: Path) -> dict[str, Any]:
+    """Each topic of the dataset version exported to ``output``, as a view
+    of the version's first bag that has it."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.output_folder import read_listing
+
+    wanted = set(read_listing(output).get("topics", []))
+    found: dict[str, Any] = {}
+    for ref in json.loads((output / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]:
+        if not wanted - found.keys():
+            break
+        bf = BagFrame(ref["path"])
+        found.update({t: bf[t] for t in bf.topic_names if t in wanted and t not in found})
+    return found
+
+
 @app.post("/api/datasets/{name:path}/versions/{version:path}/export")
 def export_dataset_version_api(
     name: str, version: str, payload: dict[str, Any] | None = None,
@@ -2275,7 +2308,8 @@ def export_dataset_version_api(
     downsample / format settings, and writes data + manifest +
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
-    as ``output``, and ``skipped_topics`` (no messages, so no data).
+    as ``output``, with ``skipped_topics`` (no messages, so no data) and
+    ``fields_left_out`` as the single-bag export route gives them.
     Synchronous; large datasets
     block the request. Returns 404 for an unknown dataset or version; 400
     when LeRobot can't store a camera's frames; 409 when the folder holds an
@@ -2327,7 +2361,7 @@ def export_dataset_version_api(
             logger.exception("Export of dataset %s %s failed", name, version)
             raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
         return {"name": name, "version": version, "output": str(path),
-                "skipped_topics": _export_leftovers(path, {})["skipped_topics"]}
+                **_export_leftovers(path, _version_topics(path))}
     finally:
         mgr.close()
 
@@ -2771,17 +2805,16 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         "overwrite": false
       }
 
-    ``output_path`` is a file for mcap, mp4 and one topic of a table format
-    (``clip.csv``), else a folder that gets one file per topic. Returns it
-    as ``output``, with ``skipped_topics`` (no messages in the range) and
-    ``fields_left_out`` (see :func:`export_bag`).
+    ``output_path`` is the file for mcap, mp4 and one topic of a table
+    format (``clip.csv``), else a folder that gets one file per topic (see
+    ``trim_target``). The answer's ``output`` is what was written, with
+    ``skipped_topics`` and ``fields_left_out`` as the export route gives them.
 
-    409 (``output_in_use``) when the file is there already, or the folder
-    holds an export this one would replace or mix with; ``overwrite`` goes
-    ahead. Columns that fail to serialize return 422 (see
-    ``_export_error_handler``).
+    409 (``output_in_use``) when that file is there, or the folder holds an
+    export; ``overwrite`` goes ahead. Columns that fail to serialize return
+    422 (see ``_export_error_handler``).
     """
-    from resurrector.core.trim import names_a_file, trim_to_format
+    from resurrector.core.trim import trim_target, trim_to_format
 
     required = {"start_sec", "end_sec", "topics", "format", "output_path"}
     missing = required - set(payload)
@@ -2805,14 +2838,14 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
     bag = _indexed_bag(bag_id)
     overwrite = bool(payload.get("overwrite"))
-    if not overwrite:
-        if names_a_file(output_path, format_str):
-            if output_path.exists():
-                raise _output_in_use(f"{output_path} is there already. Choose another name, or overwrite it.")
-        else:
-            _refuse_other_bags_export(output_path, bag["path"])
 
     try:
+        if not overwrite:
+            target, is_file = trim_target(output_path, topics_in, format_str)
+            if not is_file:
+                _refuse_to_replace(target, topics_in, format_str)
+            elif target.exists():
+                raise _output_in_use(f"{target} is there already. Choose another name, or overwrite it.")
         result_path = trim_to_format(
             source_path=bag["path"],
             output_path=output_path,

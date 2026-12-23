@@ -343,9 +343,18 @@ export interface ExportPreset {
 
 // POST /api/bags/{id}/export (export_bag in resurrector/dashboard/api.py).
 // Not `output` like the trim and dataset-export endpoints.
-export interface ExportBagResponse {
+export interface ExportBagResponse extends ExportLeftovers {
   status: string
   output_path: string
+}
+
+// What a finished export has no data for: whole topics, and the message
+// fields a table can't hold (pixels, points, long arrays).
+export interface ExportLeftovers {
+  // `bag` or `split` is there when the export has several.
+  skipped_topics: { topic: string; reason: string; bag?: string; split?: string }[]
+  // `note` says what the fields hold and what gets them.
+  fields_left_out: { topic: string; fields: string[]; note: string }[]
 }
 
 // GET /api/search/frames. `*offset_sec` is seconds from the start of the bag;
@@ -679,7 +688,7 @@ export const api = {
       'DELETE', `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
     ),
   exportDatasetVersion: (name: string, version: string, outputDir: string) =>
-    request<{ output: string }>(
+    request<{ output: string } & ExportLeftovers>(
       'POST',
       `/api/datasets/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`,
       { body: { output_dir: outputDir } },
@@ -757,7 +766,7 @@ export interface DensityResponse {
   density: Record<string, DensityBucket>
 }
 
-export interface TrimResponse {
+export interface TrimResponse extends ExportLeftovers {
   bag_id: number
   format: string
   start_sec: number

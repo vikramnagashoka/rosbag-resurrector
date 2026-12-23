@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useState } from 'react'
-import { api, Capability, ExportPreset } from '../api'
+import { api, Capability, ExportBagResponse, ExportPreset } from '../api'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportFailure from '../components/ExportFailure'
+import ExportLeftovers, { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useDialog } from '../lib/useDialog'
 import {
@@ -12,7 +13,9 @@ import {
   hasGap,
   installWontFix,
   isLerobot,
+  noTopicsReason,
   presetOptionLabel,
+  presetTopics,
   rateError,
   syncAndRateParams,
 } from '../exportOptions'
@@ -20,17 +23,6 @@ import {
 // Warm-themed export dialog for the notebook. Same workflow as the classic
 // ExportDialog (preset / format / topics / sync / downsample → /api/bags/:id/
 // export) in the notebook paper palette. Opened from the notebook header.
-
-function isLikelyImageTopic(topic: string): boolean {
-  const t = topic.toLowerCase()
-  return t.includes('camera') || t.includes('image') || t.includes('rgb') || t.includes('depth')
-}
-function applyTopicFilter(topics: string[], filter: string | null): string[] {
-  if (!filter) return topics
-  if (filter === 'images') return topics.filter(isLikelyImageTopic)
-  if (filter === 'non-images') return topics.filter(t => !isLikelyImageTopic(t))
-  return topics
-}
 
 // An extra's install command and its note: for a uvx copy or the desktop
 // app the command alone doesn't make the extra stick.
@@ -44,12 +36,14 @@ function InstallCommand({ capability }: { capability: Capability }) {
 }
 
 export default function ExportDialog({
-  bagId, availableTopics, undecodableTopics = [], onClose,
+  bagId, availableTopics, undecodableTopics = [], imageTopics, onClose,
 }: {
   bagId: number
   availableTopics: string[]
   // Topics with no decoder: left out of the list, named under it.
   undecodableTopics?: string[]
+  // The camera topics, for presets that take only or none of them.
+  imageTopics: string[]
   onClose: () => void
 }) {
   const dialog = useDialog(onClose)
@@ -64,7 +58,7 @@ export default function ExportDialog({
   const [downsampleHz, setDownsampleHz] = useState('')
   const [outputDir, setOutputDir] = useState('./export')
   const [exporting, setExporting] = useState(false)
-  const [result, setResult] = useState<string | null>(null)
+  const [result, setResult] = useState<ExportBagResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const toast = useErrorToast()
   const presetId = useId()
@@ -91,7 +85,7 @@ export default function ExportDialog({
     if (!p) return
     setFormat(p.format); setSync(p.sync)
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
-    setSelectedTopics(applyTopicFilter(availableTopics, p.topic_filter))
+    setSelectedTopics(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
 
   function toggleTopic(topic: string) {
@@ -112,7 +106,10 @@ export default function ExportDialog({
       // lists each column and what to do.
       { errorPrefix: 'Export failed', onError: setError },
     )
-    if (r) { setResult(r.output_path); toast.push('info', `Exported to ${r.output_path}`) }
+    if (r) {
+      setResult(r)
+      toast.push('info', exportedMessage(r.output_path, r))
+    }
     setExporting(false)
   }
 
@@ -250,6 +247,9 @@ export default function ExportDialog({
               </label>
             ))}
           </div>
+          {selectedTopics.length === 0 && (
+            <div className="nb-export-hint">{noTopicsReason(presetMeta?.topic_filter, imageTopics)}</div>
+          )}
           {undecodableTopics.length > 0 && (
             <div className="nb-export-hint">
               Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
@@ -271,7 +271,8 @@ export default function ExportDialog({
         {lerobot && <div id={syncNoteId} className="nb-export-hint">{LEROBOT_SYNC_NOTE}</div>}
 
         {/* No live role: the success toast is the copy that's announced. */}
-        {result && <div className="nb-export-result" data-testid="export-result">Exported to {result}</div>}
+        {result && <div className="nb-export-result" data-testid="export-result">Exported to {result.output_path}</div>}
+        {result && <ExportLeftovers className="nb-export-left" result={result} />}
         {error && <ExportFailure className="nb-export-error" message={`Export failed: ${error}`} />}
 
         <div className="nb-modal-actions">

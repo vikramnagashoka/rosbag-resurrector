@@ -24,6 +24,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -37,6 +39,10 @@ logger = logging.getLogger("resurrector.core.trim")
 
 
 SUPPORTED_FORMATS = {"mcap", "parquet", "csv", "hdf5", "numpy", "zarr", "mp4"}
+_TABLE_ENDINGS = {
+    "parquet": {".parquet"}, "csv": {".csv"}, "hdf5": {".h5", ".hdf5"}, "numpy": {".npz"}, "zarr": {".zarr"},
+}
+_FILE_ENDINGS = {".mcap", ".mp4"}.union(*_TABLE_ENDINGS.values())
 
 
 # rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
@@ -236,14 +242,21 @@ def trim_to_mcap(
     return output
 
 
-def names_a_file(output_path: str | Path, format: str) -> bool:
-    """True if ``output_path`` is a file to write in ``format``, not a folder.
+def trim_target(output_path: str | Path, topics: list[str], format: str) -> tuple[Path, bool]:
+    """Where :func:`trim_to_format` writes, and whether that's one file.
 
-    Only an export's own suffix makes it one: ``trim_10.00-12.50s`` is a
-    folder, whatever :attr:`~pathlib.Path.suffix` says."""
-    from resurrector.core.export import EXPORT_SUFFIXES
-
-    return format in ("mcap", "mp4") or Path(output_path).suffix.lower() in (*EXPORT_SUFFIXES, ".hdf5")
+    Only an export's own ending makes a name a file: ``run_1.5s`` is a
+    folder, and so is any folder that's there already, unless it's the Zarr
+    store to replace."""
+    output = user_path(output_path)
+    if format in ("mcap", "mp4"):
+        return output, True
+    zarr_store = format == "zarr" and any((output / n).exists() for n in ("zarr.json", ".zgroup"))
+    if output.suffix.lower() not in _FILE_ENDINGS or output.is_dir() and not zarr_store:
+        return output, False
+    if len(set(topics)) == 1 and output.suffix.lower() in _TABLE_ENDINGS.get(format, ()):
+        return output, True
+    return output.with_suffix(""), False
 
 
 def trim_to_format(
@@ -262,11 +275,12 @@ def trim_to_format(
     format time-slices the BagFrame and runs the existing Exporter, so it
     holds the window's own rows only.
 
-    ``output_path`` is the file for ``mcap``, ``mp4`` and one topic of a
-    table format (``clip.csv``), replaced if it exists. A folder gets one
-    file per topic, as :meth:`Exporter.export` writes them, and
-    ``overwrite`` means what it does there. A file name with several topics
-    puts one file per topic beside it. Returns the file, or the folder.
+    ``mcap``, ``mp4`` and one topic of a table format named like a file
+    (``clip.csv``) write that file, over one that's there. Everything else
+    writes one file per topic into a folder, as :meth:`Exporter.export`
+    does, with its ``overwrite``; ``clip.csv`` for several topics is the
+    folder ``clip``, not files loose beside it. Returns the file or the
+    folder (see :func:`trim_target`).
     """
     if format not in SUPPORTED_FORMATS:
         raise ValueError(
@@ -304,38 +318,39 @@ def trim_to_format(
 
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
-    output_dir = user_path(output_path)
-    named_a_file = names_a_file(output_dir, format)
-    if named_a_file and len(set(topics)) == 1:
-        return _export_one_file(sliced, topics, format, output_dir)
-    if named_a_file:
-        output_dir = output_dir.parent
-    # The folder of a named file holds other things too, so it isn't
-    # treated as one export's own.
-    Exporter()._export(
-        sliced, topics, format, output_dir, overwrite=overwrite, tracked=not named_a_file,
-        sync=False, downsample_hz=None,
-    )
-    return output_dir
+    output, is_file = trim_target(output_path, topics, format)
+    if is_file:
+        return _export_one_file(sliced, topics, format, output)
+    return Exporter()._export(
+        sliced, topics, format, output, overwrite=overwrite, sync=False, downsample_hz=None)
 
 
 def _export_one_file(sliced, topics: list[str], format: str, output: Path) -> Path:
-    """One topic's table, in the file the caller named. The exporter names
-    files after topics, so two windows of one topic overwrote each other."""
-    from resurrector.core.export import Exporter, ExportError, check_export
-    from resurrector.core.output_folder import output_folder
+    """One topic's table, in the file the caller named. Its folder is not an
+    export's own, so nothing else in it is looked at and no listing is kept."""
+    from resurrector.core.export import ExportError, Exporter, check_export
 
     topics = check_export(sliced, topics, format, None)
-    with output_folder(output.parent, [output.name], tracked=False) as folder:
+    created = first_missing_dir(output.parent)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Beside the file, so the move is within one disk: whole or not at all.
+    stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
 
-        def rename() -> Path:
-            [written] = folder.iterdir()
-            return written.rename(folder / output.name)
+    def place() -> None:
+        [written] = stage.iterdir()
+        if output.is_dir():
+            shutil.rmtree(output)  # an older Zarr store: trim_target takes no other folder for a file
+        os.replace(written, output)
 
+    try:
         try:
-            Exporter()._write(sliced, topics, format, folder, name=output.name)
+            Exporter()._write(sliced, topics, format, stage, name=output.stem)
         except ExportError as e:  # some columns failed; the file has the rest
-            e.__init__(e.failures, rename(), e.format)
+            place()
+            e.__init__(e.failures, output, e.format)
             raise
-        rename()
+        place()
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        remove_empty_dirs(output.parent, created)
     return output
