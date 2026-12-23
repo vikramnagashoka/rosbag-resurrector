@@ -1855,11 +1855,14 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     bf = _open_bag(bag)
     if len(topics) < 2:
         raise ToolError("invalid_arguments", "Pass at least two distinct topics to sync, without duplicates.")
-    try:
-        sync_module.validate_topic_prefixes(topics)
-    except ValueError as exc:
-        raise ToolError("invalid_arguments", str(exc),
-                        hint="Use distinct topics. Export conflicting topics separately.") from None
+    # Even disjoint fields can't share a key in the per-topic match rates.
+    prefixes = {}
+    for name in topics:
+        prefix = name.lstrip("/").replace("/", "_")
+        if prefix in prefixes:
+            raise ToolError("invalid_arguments", f"Topics {prefixes[prefix]!r} and {name!r} share the "
+                            f"sync prefix {prefix!r}.", hint="Use distinct topics or export separately.")
+        prefixes[prefix] = name
     if not math.isfinite(tolerance_ms) or tolerance_ms < 0:
         raise ToolError("invalid_arguments", "tolerance_ms must be finite and nonnegative.")
     if method not in ("nearest", "interpolate", "sample_and_hold"):

@@ -136,8 +136,12 @@ def test_sync_cannot_silently_overwrite_a_topic(call, tmp_path):
             writer.write_message(topic, schema, {"data": i * 100.0}, log_time=BASE_TIME_NS, publish_time=BASE_TIME_NS)
     err = call("sync_topics", bag=str(path), topics=topics, anchor=topics[0])["error"]
     assert err["code"] == "invalid_arguments" and all(t in err["message"] for t in topics)
-    with pytest.raises(ValueError, match="column prefix"):
-        BagFrame(path).sync(topics, anchor=topics[0])
+    from resurrector.core.sync import synchronize
+
+    bf = BagFrame(path)
+    for engine in ("eager", "streaming"):
+        with pytest.raises(ValueError, match="same sync column"):
+            synchronize({t: bf[t] for t in topics}, anchor=topics[0], engine=engine)
 
 
 def test_half_open_query_subtracts_one_nanosecond(call, tmp_path):
