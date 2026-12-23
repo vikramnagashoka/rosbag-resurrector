@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 COMMAND = "resurrector"
@@ -334,10 +335,10 @@ def extra_install(*extras: str, python: str | None = None) -> ExtraInstall:
     pipx-run    temporary copy keeps nothing (``pipx run --spec`` and
     uv-run      ``uv run --with`` likewise; see :func:`run_with_extras`)
     pixi        ``pixi add --manifest-path <manifest> --pypi '<pkg>[x]'``
-    frozen      ``pipx install '<pkg>[x]'`` (``uv tool`` when only uv is
-                here), plus a note: the app can't load extras. Pinned to a
-                Python the extras install on (:func:`_frozen_python`): the
-                app's own Python says nothing about the one pipx picks.
+    frozen      ``pipx install '<pkg>[x]'``, or ``uv tool install`` where
+                pipx or a Python the extras install on is missing (uv
+                downloads one), plus a note: the app can't load extras.
+                See :func:`_frozen_install`.
     venv        ``uv add --project <dir>`` in a uv project (``uv sync`` would
                 remove a ``uv pip`` install); else ``<python> -m pip
                 install``, or ``uv pip install --python <python>`` where
@@ -368,12 +369,7 @@ def extra_install(*extras: str, python: str | None = None) -> ExtraInstall:
                 f"from this command (add the subcommand, e.g. mcp). To keep it, use {keep} with the extra.")
         return ExtraInstall(run_with_extras(*extras, python=python) or "", note, switches_python=bool(python))
     if kind == "frozen":
-        python = python or _frozen_python(extras)
-        tool = ["uv", "tool", "install"] if shutil.which("uv") and not shutil.which("pipx") else ["pipx", "install"]
-        note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
-                "package with the extra; use that copy's resurrector command for this feature.")
-        return ExtraInstall(shell_line([*tool, *(["--python", python] if python else []), _requirement(extras)]),
-                            note, switches_python=bool(python))
+        return _frozen_install(extras, python)
     if kind == "pipx":
         return _pipx_install(extras, python)
     if python:
@@ -420,22 +416,63 @@ def run_with_extras(*extras: str, args: tuple[str, ...] = (), python: str | None
     return shell_line([*head, COMMAND, *args])
 
 
-def _frozen_python(extras: tuple[str, ...]) -> str | None:
-    """A Python on which ``extras`` install everything, for the desktop app's
-    suggested install (None when any recent Python does)."""
+# The newest Python this package is tested on (pyproject.toml's classifiers).
+_NEWEST_PYTHON = (3, 14)
+
+
+def _frozen_install(extras: tuple[str, ...], python: str | None) -> ExtraInstall:
+    """The Python package beside the desktop app, which can't load extras.
+
+    The app's own Python says nothing about the ones on this machine, so an
+    extra that needs certain versions (:func:`_frozen_pythons`) gets one that
+    is installed, by its command name: pipx before 1.5 takes no bare version,
+    and no pipx downloads one unless asked. uv takes both, so it's the answer
+    when no such Python, or no pipx, is here.
+    """
+    note = ("The desktop app can't load optional extras. This installs Resurrector as a Python "
+            "package with the extra; use that copy's resurrector command for this feature.")
+    versions = _frozen_pythons(extras) or ([python] if python else [])
+    installed = next((f"python{v}" for v in versions if _python_starts(shutil.which(f"python{v}"))), None)
+    if shutil.which("pipx") and (installed or not versions):
+        tool, pin = ["pipx", "install"], installed
+    else:
+        tool, pin = ["uv", "tool", "install"], versions[0] if versions else None
+        if not shutil.which("uv"):
+            note += " It needs uv, which also downloads Python: https://docs.astral.sh/uv/getting-started/installation/"
+    return ExtraInstall(shell_line([*tool, *(["--python", pin] if pin else []), _requirement(extras)]),
+                        note, switches_python=bool(pin))
+
+
+def _frozen_pythons(extras: tuple[str, ...]) -> list[str]:
+    """The Pythons on which ``extras`` install everything, best first
+    ([] when any recent one does)."""
+    minors = []
     if "all-exports" in extras:
         # tensorflow (RLDS) has wheels only up to a platform's newest Python.
-        from resurrector.core.export import TENSORFLOW_PLATFORMS, _running_platform
+        from resurrector.core.export import TENSORFLOW_MIN_PYTHON, TENSORFLOW_PLATFORMS, _running_platform
 
         _, system, machine = _running_platform()
         newest = TENSORFLOW_PLATFORMS.get((system, machine))
         if newest is not None:
-            return "%d.%d" % newest
+            minors.append(range(newest[1], TENSORFLOW_MIN_PYTHON[1] - 1, -1))
     if "lerobot" in extras:
         from resurrector.core.lerobot_export import LEROBOT_MIN_PYTHON
 
-        return "%d.%d" % LEROBOT_MIN_PYTHON
-    return None
+        minors.append(range(LEROBOT_MIN_PYTHON[1], _NEWEST_PYTHON[1] + 1))
+    return [f"3.{m}" for m in minors[0] if all(m in other for other in minors)] if minors else []
+
+
+@lru_cache(maxsize=None)
+def _python_starts(path: str | None) -> bool:
+    """Whether ``path`` is a Python that runs: pyenv puts a ``python3.12`` on
+    PATH for a version it has but isn't using, and that one only prints an error."""
+    if path is None:
+        return False
+    try:
+        return subprocess.run([path, "-c", "import venv"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def extra_install_command(*extras: str, python: str | None = None) -> str:
