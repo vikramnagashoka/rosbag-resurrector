@@ -77,7 +77,6 @@ def gather_evidence(
 
     bf = BagFrame(bag_path)
     meta = bf.metadata
-    bag_start_ns = meta.start_time_ns
     bag_dur = meta.duration_sec
 
     start_sec, end_sec, win_dur, topic_activity, total_in_window = window_activity(
@@ -96,13 +95,11 @@ def gather_evidence(
             if s is None and e is None:
                 in_range = issue.severity.value != "info"
             else:
-                # Issue times are absolute seconds (bag epoch); convert window
-                # to the same basis by adding bag start.
-                abs_start = bag_start_ns / 1e9 + start_sec
-                abs_end = bag_start_ns / 1e9 + end_sec
+                # Issue times are absolute seconds (bag epoch); the window in the same basis.
+                abs_start, abs_stop = (ns / 1e9 for ns in window_ns(meta, start_sec, end_sec))
                 iss_s = s if s is not None else abs_start
-                iss_e = e if e is not None else abs_end
-                in_range = not (iss_e < abs_start or iss_s > abs_end)
+                iss_e = e if e is not None else abs_stop
+                in_range = iss_e >= abs_start and (iss_s < abs_stop or end_sec >= bag_dur)
             if in_range:
                 overlapping.append({
                     "check": issue.check_name,
@@ -143,10 +140,22 @@ def gather_evidence(
     }
 
 
-def window_activity(bf, start_sec: float, end_sec: float):
-    """Per-topic message counts and rates inside ``[start_sec, end_sec]`` of an open bag.
+def window_ns(meta, start_sec: float, end_sec: float) -> tuple[int, int]:
+    """The messages of a window as ``start_ns <= t < stop_ns``.
 
-    The window is clamped to the bag. Streams message timestamps
+    The rule of :meth:`BagFrame.time_slice` and trim: ``start_sec`` is
+    included and ``end_sec`` isn't, so windows that meet share no message,
+    except that a window ending at the bag's end keeps the last message.
+    """
+    start = meta.start_time_ns + round(start_sec * 1e9)
+    stop = meta.start_time_ns + round(end_sec * 1e9)
+    return start, (meta.end_time_ns + 1 if stop >= meta.end_time_ns else stop)
+
+
+def window_activity(bf, start_sec: float, end_sec: float):
+    """Per-topic message counts and rates from ``start_sec`` up to ``end_sec`` of an open bag.
+
+    The window is clamped to the bag; see :func:`window_ns` for its end. Streams message timestamps
     (``iter_sizes``, no decoding), so memory stays bounded and topics of
     any type count. Shared by :func:`gather_evidence` and the agent's
     ``explain_window`` tool.
@@ -157,23 +166,21 @@ def window_activity(bf, start_sec: float, end_sec: float):
         (most active first), and the total message count in the window.
     """
     meta = bf.metadata
-    bag_start_ns = meta.start_time_ns
     bag_dur = meta.duration_sec
 
     # Clamp the window to the bag.
     start_sec = max(0.0, min(start_sec, bag_dur))
     end_sec = max(start_sec, min(end_sec, bag_dur))
-    win_start_ns = bag_start_ns + int(start_sec * 1e9)
-    win_end_ns = bag_start_ns + int(end_sec * 1e9)
+    win_start_ns, win_stop_ns = window_ns(meta, start_sec, end_sec)
     win_dur = max(end_sec - start_sec, 1e-9)
 
     topic_activity: list[dict[str, Any]] = []
     total_in_window = 0
     counts: dict[str, int] = {}
     for topic, ts, _size in bf._parser.iter_sizes(
-        start_time_ns=win_start_ns, end_time_ns=win_end_ns + 1,  # end is exclusive
+        start_time_ns=win_start_ns, end_time_ns=win_stop_ns,
     ):
-        if win_start_ns <= ts <= win_end_ns:
+        if win_start_ns <= ts < win_stop_ns:
             counts[topic] = counts.get(topic, 0) + 1
     for ti in meta.topics:
         count = counts.get(ti.name, 0)
