@@ -24,10 +24,12 @@ from resurrector.core.benchmark import (
     UnknownMetricError,
     capture_baseline,
     compute_metrics,
+    load_baseline,
     load_specs,
     run_benchmark,
     _evaluate,
 )
+from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
 
@@ -190,3 +192,114 @@ class TestLoadSpecs:
         p.write_text(json.dumps([{"name": "x", "direction": "sideways"}]))
         with pytest.raises(ValueError):
             load_specs(p)
+
+    @pytest.mark.parametrize("text,says", [
+        ("", "not valid JSON"),
+        ("[]", "it lists no metrics, so nothing would be checked"),
+        ('{"health_score": 1}', "must be a JSON list"),
+        ('["health_score"]', 'each metric needs a "name"'),
+        ('[{"metric": "health_score"}]', 'each metric needs a "name"'),
+        ('[{"name": "health_score", "tolerance": "10%"}]', "tolerance '10%' isn't a fraction"),
+        ('[{"name": "health_score", "tolerance": -1}]', "tolerance -1 isn't a fraction"),
+        ('[{"name": "health_score", "tolerance": NaN}]', "tolerance nan isn't a fraction"),
+    ])
+    def test_a_spec_that_cant_be_used_names_the_problem(self, tmp_dir, text, says):
+        # Would catch: KeyError and TypeError tracebacks, a NaN tolerance no
+        # change exceeds, and a list with no metrics passing every bag.
+        p = tmp_dir / "m.json"
+        p.write_text(text)
+        with pytest.raises(BenchmarkFileError) as e:
+            load_specs(p)
+        assert says in str(e.value) and str(p) in str(e.value)
+
+    @pytest.mark.parametrize("text", ["[1]", '{"duration": "10"}', '{"duration": NaN}', '{"duration": true}', "{"])
+    def test_a_baseline_that_cant_be_used(self, tmp_dir, text):
+        # Would catch: a NaN baseline, which nothing regresses from.
+        p = tmp_dir / "b.json"
+        p.write_text(text)
+        with pytest.raises(BenchmarkFileError):
+            load_baseline(p)
+
+
+class TestValuesThatDontCompare:
+    def test_nan_is_a_regression(self):
+        # Would catch: a metric that is NaN in the candidate (a column of
+        # NaNs) passing, because NaN > tolerance is false.
+        assert _evaluate(MetricSpec("x", "stable", 0.1), float("nan"), 1.0).regressed
+
+    @pytest.mark.parametrize("direction,better,worse", [("higher_is_better", 5.0, -5.0), ("lower_is_better", -5.0, 5.0)])
+    def test_baseline_zero_keeps_the_direction(self, direction, better, worse):
+        # Would catch: 0 -> 5 failing a higher_is_better metric.
+        spec = MetricSpec("x", direction, 0.1)
+        assert not _evaluate(spec, better, 0.0).regressed
+        assert _evaluate(spec, worse, 0.0).regressed
+
+
+class TestCommand:
+    """`resurrector benchmark` as a CI step."""
+
+    @pytest.fixture
+    def run(self, bag, tmp_dir):
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        (tmp_dir / "m.json").write_text(
+            '[{"name": "message_count"}, {"name": "rate:/imu/data", "direction": "higher_is_better"}]')
+
+        def run(*args):
+            return CliRunner().invoke(app, ["benchmark", str(bag), "--metrics", str(tmp_dir / "m.json"),
+                                            *[str(a) for a in args]])
+        return run
+
+    def test_the_gate_needs_its_baseline(self, run, tmp_dir):
+        # Would catch: --fail-on-regression passing with no --baseline, and
+        # with one whose path is mistyped: it wrote the file and exited 0.
+        r = run("--fail-on-regression")
+        assert r.exit_code == 2 and "needs --baseline FILE" in r.stderr
+        r = run("--baseline", tmp_dir / "typo.json", "--fail-on-regression")
+        assert r.exit_code == 2 and "Baseline not found" in r.stderr
+        assert not (tmp_dir / "typo.json").exists()
+
+    def test_the_gate_needs_every_metric_in_the_baseline(self, run, tmp_dir):
+        # Would catch: a metric added to the spec but not the baseline
+        # showing as "ok" and never compared.
+        (tmp_dir / "b.json").write_text('{"message_count": 1}')
+        r = run("--baseline", tmp_dir / "b.json", "--fail-on-regression")
+        assert r.exit_code == 2 and "has no value for rate:/imu/data" in r.stderr
+
+    def test_a_baseline_that_isnt_there_is_written_and_said(self, run, tmp_dir):
+        # Would catch: "No regressions" after a run that compared nothing.
+        base = tmp_dir / "b.json"
+        r = run("--baseline", base)
+        assert r.exit_code == 0 and base.exists()
+        assert "Nothing was compared" in r.stdout and "No regressions" not in r.stdout
+        r = run("--baseline", base, "--fail-on-regression")
+        assert r.exit_code == 0 and "No regressions" in r.stdout
+
+    def test_update_baseline_and_the_gate_exclude_each_other(self, run, tmp_dir):
+        # Would catch: both flags together overwriting the baseline and passing.
+        base = tmp_dir / "b.json"
+        base.write_text('{"message_count": 1, "rate:/imu/data": 1}')
+        r = run("--baseline", base, "--update-baseline", "--fail-on-regression")
+        assert r.exit_code == 2 and "not both" in r.stderr
+        assert json.loads(base.read_text())["message_count"] == 1
+
+    def test_a_regression_reads_as_numbers(self, run, tmp_dir):
+        # Would catch: message counts as 7e+03, and a failed gate that with
+        # --json FILE says only "saved to".
+        base = tmp_dir / "b.json"
+        base.write_text('{"message_count": 7000, "rate:/imu/data": 200}')
+        r = run("--baseline", base, "--fail-on-regression")
+        assert r.exit_code == 1 and "7,000" in r.stdout and "REGRESSED" in r.stdout
+        r = run("--baseline", base, "--fail-on-regression", "--json", tmp_dir / "r.json")
+        assert r.exit_code == 1
+        assert "FAIL b.mcap: rate:/imu/data is 100, was 200 (-50.0%, allowed 10%)" in r.stderr.splitlines()
+
+    @pytest.mark.parametrize("which", ["m.json", "b.json"])
+    def test_a_broken_file_is_one_line_and_exit_2(self, run, tmp_dir, which):
+        # Would catch: a traceback, and exit 1, which means "regressed".
+        (tmp_dir / "b.json").write_text('{"message_count": 1}')
+        (tmp_dir / which).write_text("{nope")
+        r = run("--baseline", tmp_dir / "b.json")
+        assert r.exit_code == 2 and len(r.stderr.strip().splitlines()) == 1 and which in r.stderr

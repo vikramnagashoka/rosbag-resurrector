@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import typer
-from rich.console import Console
+from resurrector.cli.console import Console
 from rich.markup import escape
 
 _console = Console()

@@ -11,21 +11,23 @@ Relationship to ``benchmark`` (v0.7): benchmark is numeric-metrics-vs-baseline;
 a contract is the *declarative, human-editable, git-versionable* framing of
 the same CI-gating job — readable enough that a team owns it as a spec file.
 
-Format: YAML when pyyaml is importable (nicer to hand-edit), JSON always
-(no new hard dependency). Detected by file extension.
+Format: YAML (nicer to hand-edit) or JSON, by file extension.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.bag_text import rates_apart
 from resurrector.core.exceptions import ContractError, UnreadableBagError, bag_problem
 from resurrector.core.paths import user_path
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.health_check import HealthConfig, _is_latched
+from resurrector.ingest.parser import TopicInfo, parse_bag
 
 # How many /tf messages to sample when discovering frames. Frames are
 # near-static, so a sample is plenty and keeps discovery memory-bounded.
@@ -33,6 +35,9 @@ _TF_SAMPLE_LIMIT = 500
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
 # so normal run-to-run jitter doesn't trip the contract.
 _DEFAULT_RATE_TOLERANCE = 0.2
+
+# rosbag2 writes the durability as the RMW number or, since Jazzy, by name.
+_TRANSIENT_LOCAL = re.compile(r"durability:\s*(1|transient_local)\b")
 
 # The keys a contract may use, per level. Anything else is refused (see
 # ContractError); a key starting with "_" is a note and is skipped.
@@ -78,9 +83,10 @@ class TopicContract:
         if self.message_type is not None:
             d["type"] = self.message_type
         if self.min_rate_hz is not None or self.max_rate_hz is not None:
+            # Rounded outwards: a min rounded up would fail the bag it came from.
             d["rate_hz"] = {
-                "min": round(self.min_rate_hz, 2) if self.min_rate_hz is not None else None,
-                "max": round(self.max_rate_hz, 2) if self.max_rate_hz is not None else None,
+                "min": math.floor(self.min_rate_hz * 100) / 100 if self.min_rate_hz is not None else None,
+                "max": math.ceil(self.max_rate_hz * 100) / 100 if self.max_rate_hz is not None else None,
             }
         return d
 
@@ -227,6 +233,29 @@ def _discover_tf_frames(bag_path: str | Path) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+def typical_rate_hz(topic: TopicInfo) -> float | None:
+    """The rate another recording of ``topic`` should have too, or None.
+
+    None for a latched topic (by its name, its QoS, or ROS 1's own flag) and
+    for one with under 10 messages: they publish when something starts or
+    changes, so their rate falls as the recording gets longer. The health
+    check doesn't judge them on rate either.
+    """
+    qos = topic.channel_metadata
+    if (topic.message_count < HealthConfig.min_messages_for_rate_check
+            or _is_latched(topic.name) or qos.get("latching") == "1"
+            or _TRANSIENT_LOCAL.search(qos.get("offered_qos_profiles", ""))):
+        return None
+    return topic.frequency_hz or None
+
+
+def most_have_a_typical_rate(recordings: list[TopicInfo]) -> bool:
+    """Whether to compare the rates of one topic across bags. More than half
+    of ``recordings`` decide, so one bag where a camera sent four frames is
+    compared, and ``/tf_static`` isn't."""
+    return 2 * sum(typical_rate_hz(t) is not None for t in recordings) > len(recordings)
+
+
 def infer_contract(
     bags: list[str | Path],
     rate_tolerance: float = _DEFAULT_RATE_TOLERANCE,
@@ -237,11 +266,15 @@ def infer_contract(
     (the strict, useful default: a topic missing from one good run isn't a
     guarantee, and a channel declared with no messages isn't either). Its
     rate range is the observed [min, max] across bags, widened by
-    ``rate_tolerance`` so normal jitter passes. Required TF frames are those
-    present in every bag.
+    ``rate_tolerance`` so normal jitter passes. A topic that has no typical
+    rate in one of the bags (:func:`typical_rate_hz`) gets no range. Required
+    TF frames are those present in every bag.
 
-    Raises ``ValueError`` if no bags are given.
+    Raises ``ValueError`` if no bags are given, or for a ``rate_tolerance``
+    that isn't from 0 up to 1 (it would allow no rate, or any).
     """
+    if not 0 <= rate_tolerance < 1:
+        raise ValueError(f"rate_tolerance must be from 0 up to 1 (0.2 is ±20%), got {rate_tolerance}")
     paths = [user_path(b) for b in bags]
     if not paths:
         raise ValueError("infer_contract needs at least one good bag")
@@ -252,7 +285,7 @@ def infer_contract(
     for p in paths:
         meta = parse_bag(p).get_metadata()
         per_bag_topics.append({
-            ti.name: (ti.message_type, ti.frequency_hz) for ti in meta.topics if ti.message_count > 0
+            ti.name: (ti.message_type, typical_rate_hz(ti)) for ti in meta.topics if ti.message_count > 0
         })
         per_bag_frames.append(_discover_tf_frames(p))
 
@@ -264,11 +297,11 @@ def infer_contract(
     topics: dict[str, TopicContract] = {}
     for name in sorted(common):
         types = {d[name][0] for d in per_bag_topics}
-        rates = [d[name][1] for d in per_bag_topics if d[name][1] and d[name][1] > 0]
+        rates = [d[name][1] for d in per_bag_topics]
         tc = TopicContract(
             message_type=next(iter(types)) if len(types) == 1 else None,
         )
-        if rates:
+        if all(rates):
             lo, hi = min(rates), max(rates)
             tc.min_rate_hz = max(0.0, lo * (1 - rate_tolerance))
             tc.max_rate_hz = hi * (1 + rate_tolerance)
@@ -346,20 +379,16 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
             ))
         if hz is not None and hz > 0:
             if tc.min_rate_hz is not None and hz < tc.min_rate_hz:
+                rate, limit = rates_apart(hz, tc.min_rate_hz)
                 result.violations.append(ContractViolation(
                     code="rate_low", topic=name,
-                    message=(
-                        f"{name}: {hz:.1f} Hz below contract min "
-                        f"{tc.min_rate_hz:.1f} Hz"
-                    ),
+                    message=f"{name}: {rate} Hz below contract min {limit} Hz",
                 ))
             if tc.max_rate_hz is not None and hz > tc.max_rate_hz:
+                rate, limit = rates_apart(hz, tc.max_rate_hz)
                 result.violations.append(ContractViolation(
                     code="rate_high", topic=name,
-                    message=(
-                        f"{name}: {hz:.1f} Hz above contract max "
-                        f"{tc.max_rate_hz:.1f} Hz"
-                    ),
+                    message=f"{name}: {rate} Hz above contract max {limit} Hz",
                 ))
 
     if contract.tf_frames:
@@ -378,7 +407,7 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
 
 
 # ---------------------------------------------------------------------------
-# Load / save (YAML if available, else JSON; by extension)
+# Load / save (YAML or JSON, by extension)
 # ---------------------------------------------------------------------------
 
 
@@ -416,7 +445,6 @@ def load_contract(path: str | Path) -> Contract:
     Raises:
         ContractError: not UTF-8, not valid JSON/YAML, an unknown key, a
             value of the wrong type, or a contract that requires nothing.
-        RuntimeError: a .yaml contract without pyyaml installed.
     """
     path = user_path(path)
     try:

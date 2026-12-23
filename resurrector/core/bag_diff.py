@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.bag_text import rates_apart
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
@@ -170,9 +171,10 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         if ra and rb and ra > 0:
             frac = abs(rb - ra) / ra
             if frac >= _RATE_CHANGE_THRESHOLD:
+                before, after = rates_apart(ra, rb)
                 changes.append(TopicChange(
                     topic=name, kind="rate",
-                    detail=f"rate {ra:.1f} Hz → {rb:.1f} Hz ({(rb - ra) / ra * 100:+.0f}%)",
+                    detail=f"rate {before} Hz → {after} Hz ({(rb - ra) / ra * 100:+.0f}%)",
                     a_value=round(ra, 2), b_value=round(rb, 2),
                 ))
 

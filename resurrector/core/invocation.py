@@ -256,7 +256,7 @@ def install_kind() -> str:
     if any("pipx" in p for p in parts):
         if prefix.parent.name == "venvs":
             return "pipx"
-        if prefix.parent.name == ".cache":
+        if prefix.parent.name == ".cache" or _in_pipx_cache(prefix):
             return "pipx-run"
     if ".pixi" in prefix.parts:
         return "pixi"
@@ -265,6 +265,20 @@ def install_kind() -> str:
     if sys.prefix != sys.base_prefix:
         return "venv"
     return "plain"
+
+
+def _in_pipx_cache(prefix: Path) -> bool:
+    """``prefix`` is ``<user cache>/pipx/<hash>``, where newer pipx keeps its
+    ``pipx run`` environments (older ones: ``.cache/<hash>`` in the pipx home).
+
+    The user cache is ``~/.cache`` or ``XDG_CACHE_HOME`` on Linux,
+    ``~/Library/Caches`` on macOS; on Windows the folder is ``pipx\\Cache``.
+    """
+    folder, above = prefix.parent.name.lower(), prefix.parent.parent
+    if folder == "cache":
+        return above.name.lower() == "pipx"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return folder == "pipx" and (above.name.lower() in (".cache", "caches") or bool(xdg) and above == Path(xdg))
 
 
 def _in_uv_cache(prefix: Path, bucket: str) -> bool:

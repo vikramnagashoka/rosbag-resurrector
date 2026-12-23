@@ -11,6 +11,7 @@ from resurrector.ingest.indexer import BagIndex
 def search(
     query: str,
     db_path: str | Path | None = None,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Search bags in the index with a compact filter-string DSL.
 
@@ -35,11 +36,12 @@ def search(
         query: The filter string. Empty string returns every indexed bag.
         db_path: Custom index DB path. ``None`` uses the default index
             (``RESURRECTOR_DB_PATH``, else ``~/.resurrector/index.db``).
+        limit: Return at most this many bags. ``None`` returns every match.
 
     Returns:
         List of bag dicts (each has ``id``, ``path``, ``health_score``,
-        ``duration_sec``, ``start_time_ns``, ``topics``, etc.), at most 100,
-        newest first. Empty list if no matches.
+        ``duration_sec``, ``start_time_ns``, ``topics``, etc.), newest first.
+        Empty list if no matches.
 
     Raises:
         ValueError: A term can't be read, such as ``health:high``.
@@ -55,6 +57,6 @@ def search(
     """
     index = BagIndex(db_path)
     try:
-        return index.search(query)
+        return index.search(query, limit=limit)
     finally:
         index.close()

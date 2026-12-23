@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.bag_text import rates_apart, short_names
+from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
 from resurrector.core.paths import user_path
 from resurrector.ingest.health_check import HealthIssue
@@ -316,18 +318,18 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     """Find topics whose recording rate differs >50% from the cross-bag median."""
     if len(bag_metas) < 2:
         return []
-    # topic_name -> list of (bag_path, frequency_hz)
-    rates: dict[str, list[tuple[str, float]]] = {}
+    # topic_name -> list of (bag_path, the topic there)
+    rates: dict[str, list[tuple[str, Any]]] = {}
     for path, meta in bag_metas:
         for ti in meta.topics:
             if ti.frequency_hz is not None and ti.frequency_hz > 0:
-                rates.setdefault(ti.name, []).append((path, ti.frequency_hz))
+                rates.setdefault(ti.name, []).append((path, ti))
 
     issues: list[QCIssue] = []
     for topic, observations in rates.items():
-        if len(observations) < 2:
+        if len(observations) < 2 or not most_have_a_typical_rate([ti for _, ti in observations]):
             continue
-        sorted_rates = sorted(r for _, r in observations)
+        sorted_rates = sorted(ti.frequency_hz for _, ti in observations)
         n = len(sorted_rates)
         median = (
             sorted_rates[n // 2]
@@ -335,16 +337,18 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
         )
         if median <= 0:
             continue
-        for path, hz in observations:
+        for path, ti in observations:
+            hz = ti.frequency_hz
             deviation = abs(hz - median) / median
             if deviation > _RATE_DRIFT_THRESHOLD:
+                rate, usual = rates_apart(hz, median)
                 issues.append(QCIssue(
                     severity="warning",
                     code="rate_anomaly",
                     bag=path, topic=topic,
                     message=(
-                        f"Frequency {hz:.1f} Hz deviates {deviation * 100:.0f}% "
-                        f"from cross-bag median {median:.1f} Hz "
+                        f"Frequency {rate} Hz deviates {deviation * 100:.0f}% "
+                        f"from cross-bag median {usual} Hz "
                         f"(across {n} bags)"
                     ),
                 ))
@@ -353,9 +357,12 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
 
 def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     """Detect time gaps + overlaps between sequential bags (sorted by start time)."""
+    # A bag without messages covers no time; its start and end say 1970.
+    bag_metas = [(p, m) for p, m in bag_metas if m.message_count]
     if len(bag_metas) < 2:
         return []
     sorted_meta = sorted(bag_metas, key=lambda pm: pm[1].start_time_ns)
+    names = short_names(p for p, _ in bag_metas)  # robots reuse file names
     issues: list[QCIssue] = []
     for prev, curr in zip(sorted_meta, sorted_meta[1:]):
         prev_end_ns = prev[1].end_time_ns
@@ -368,8 +375,8 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 code="coverage_gap",
                 bag=None, topic=None,
                 message=(
-                    f"Gap of {gap_sec:.1f}s between {Path(prev[0]).name} and "
-                    f"{Path(curr[0]).name}"
+                    f"Gap of {gap_sec:.1f}s between {names[prev[0]]} and "
+                    f"{names[curr[0]]}"
                 ),
             ))
         elif gap_sec < 0:
@@ -378,8 +385,8 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 code="coverage_overlap",
                 bag=None, topic=None,
                 message=(
-                    f"Overlap of {-gap_sec:.1f}s between {Path(prev[0]).name} and "
-                    f"{Path(curr[0]).name} — bags share a wall-clock window"
+                    f"Overlap of {-gap_sec:.1f}s between {names[prev[0]]} and "
+                    f"{names[curr[0]]} — bags share a wall-clock window"
                 ),
             ))
     return issues
