@@ -409,6 +409,8 @@ class TestGuards:
     def test_folder_with_other_files_refused(self, tmp_dir, sample_bag, fake_lerobot):
         """LeRobot's writer wants the folder to itself; a file we didn't
         write there stays."""
+        from resurrector.core.lerobot_export import export_lerobot
+
         out = tmp_dir / "out"
         out.mkdir()
         (out / "x.txt").write_text("keep me")
