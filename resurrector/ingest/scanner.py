@@ -277,8 +277,10 @@ def _add_file(path: Path, add: Callable, report: OnError) -> None:
     if path.suffix.lower() in BAG_EXTENSIONS:
         add(path, _scan_file)
     elif is_compressed_bag(path) and not path.with_suffix("").exists():
-        report(path, OSError("it's compressed as a whole file. Decompress it first: "
-                             f"zstd -d {shlex.quote(str(path))}"))
+        # In brackets: the callers end the sentence with a full stop, which would
+        # read as part of the path.
+        report(path, OSError("it's compressed as a whole file. Decompress it first "
+                             f"(zstd -d {shlex.quote(str(path))})"))
 
 
 def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
