@@ -143,6 +143,18 @@ def iter_raw(
     costs a header read instead of a megabyte copy when only its metadata
     is wanted. ``{cid: 0}`` reads nothing past the record header.
     """
+    for e in _iterate(f, summary, channel_ids, start_time, end_time, prefix):
+        yield RawMessage(e[2], e[3], e[0], e[4], e[5], e[6], e[7])
+
+
+def iter_file_order(f: IO[bytes], summary, prefix: dict[int, int] | None = None) -> Iterator[_Entry]:
+    """Every message as ``(log_time, position, channel_id, sequence, publish_time,
+    data, size, data_offset)``, in the order they were written. Otherwise like
+    :func:`iter_raw`; a log time that steps back shows here and not there."""
+    return _iterate(f, summary, None, None, None, prefix, file_order=True)
+
+
+def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=False) -> Iterator[_Entry]:
     if not can_read(summary):
         raise ValueError("file has no usable chunk index; use the mcap reader")
     wanted = None if channel_ids is None else frozenset(channel_ids)
@@ -152,7 +164,10 @@ def iter_raw(
         and (end_time is None or ci.message_start_time < end_time)
         and (wanted is None or not wanted.isdisjoint(ci.message_index_offsets))
     ]
-    chunks.sort(key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
+    if file_order:
+        chunks.sort(key=lambda ci: ci.chunk_start_offset)
+    else:
+        chunks.sort(key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
     fd = f.fileno()
     n_chunks = len(chunks)
     advised = [0]  # chunks[:advised[0]] have been hinted
@@ -173,14 +188,18 @@ def iter_raw(
             for j in range(idx + 1, min(idx + 1 + PREFETCH, n_chunks)):
                 if j not in pending:
                     pending[j] = pool.submit(
-                        _read_chunk, fd, chunks[j], wanted, start_time, end_time, prefix)
+                        _read_chunk, fd, chunks[j], wanted, start_time, end_time, prefix, not file_order)
             future = pending.pop(idx, None)
             if future is not None:
                 return future.result()
-        return _read_chunk(fd, chunks[idx], wanted, start_time, end_time, prefix)
+        return _read_chunk(fd, chunks[idx], wanted, start_time, end_time, prefix, not file_order)
 
     try:
-        yield from _merge(chunks, read)
+        if file_order:
+            for i in range(n_chunks):
+                yield from read(i)
+        else:
+            yield from _merge(chunks, read)
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
@@ -219,7 +238,86 @@ def channel_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return {cid: (t, last[cid]) for cid, t in first.items()}
 
 
-def _merge(chunks: list, read) -> Iterator[RawMessage]:
+# How much of the index :func:`typical_timing` reads: this many runs of
+# consecutive chunks, evenly spread over the recording (every chunk when
+# there are no more than that). And how much it keeps: this many intervals
+# in all, shared between the topics and runs, each run's first ones. (Every
+# n-th one would fall in step with a topic whose intervals alternate.)
+_SAMPLE_RUNS = 32
+_SAMPLE_RUN_CHUNKS = 8
+_SAMPLE_TOTAL = 2 ** 18
+_SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
+
+
+def typical_timing(f: IO[bytes], summary) -> dict[str, tuple[float, float]]:
+    """``{topic: (median interval in ns, median payload size)}``, from the
+    message indexes of up to 256 chunks spread over the recording.
+
+    A topic's messages can be judged against its usual rate from the first
+    one on, without a pass over the messages to learn that rate. A topic
+    with too few messages in the sampled chunks is left out, and so is
+    every topic when the index can't be read.
+    """
+    import numpy as np
+
+    chunks = sorted(summary.chunk_indexes, key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
+    n = _SAMPLE_RUN_CHUNKS
+    if len(chunks) <= _SAMPLE_RUNS * n:
+        starts = range(0, len(chunks), n)
+    else:
+        step = (len(chunks) - n) / (_SAMPLE_RUNS - 1)
+        starts = [int(k * step) for k in range(_SAMPLE_RUNS)]
+    keep = max(8, _SAMPLE_TOTAL // max(1, len(starts) * len(summary.channels)))
+    intervals: dict[str, list] = {}
+    sizes: dict[str, list] = {}
+    last: dict[str, int] = {}  # each topic's last time, when the next run follows on
+    end = 0
+    for start in starts:
+        if start != end:
+            last = {}
+        end = start + n
+        times: dict[str, list] = {}
+        lengths: dict[str, list] = {}
+        for ci in chunks[start:end]:
+            try:
+                for topic, t, size in _chunk_index(f.fileno(), summary, ci):
+                    times.setdefault(topic, []).append(t)
+                    lengths.setdefault(topic, []).append(size)
+            except (ValueError, KeyError, struct.error):
+                return {}  # reading the messages will say what's wrong
+        for topic, parts in times.items():
+            t = np.sort(np.concatenate(([[last[topic]]] if topic in last else []) + parts))
+            last[topic] = int(t[-1])
+            intervals.setdefault(topic, []).append(np.diff(t[:keep + 1]))
+            sizes.setdefault(topic, []).append(np.concatenate(lengths[topic])[:keep].copy())
+    out = {}
+    for topic, parts in intervals.items():
+        d = np.concatenate(parts)
+        if len(d) >= _SAMPLE_MIN:
+            out[topic] = (float(np.median(d)), float(np.median(np.concatenate(sizes[topic]))))
+    return out
+
+
+def _chunk_index(fd: int, summary, ci) -> list[tuple]:
+    """``(topic, log times, payload sizes)`` per channel, from a chunk's message indexes."""
+    import numpy as np
+
+    base = ci.chunk_start_offset + ci.chunk_length
+    index = os.pread(fd, ci.message_index_length, base)
+    found = []
+    for cid, at in ci.message_index_offsets.items():
+        op, _ = _RECORD.unpack_from(index, at - base)
+        ch, nbytes = _INDEX_HEAD.unpack_from(index, at - base + _RECORD.size)
+        if op != _OP_MESSAGE_INDEX or ch != cid:
+            raise _Unreadable(f"no message index for channel {cid} at offset {at}")
+        pairs = np.frombuffer(index, "<u8", nbytes // 8, at - base + _RECORD.size + _INDEX_HEAD.size)
+        found.append((summary.channels[cid].topic, pairs[::2].astype(np.int64), pairs[1::2].astype(np.int64)))
+    # A record ends where the next one starts.
+    ends = np.sort(np.concatenate([o for _, _, o in found] + [[ci.uncompressed_size]]))
+    return [(topic, t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD) for topic, t, o in found]
+
+
+def _merge(chunks: list, read) -> Iterator[_Entry]:
     """Yield the chunks' messages in (log_time, chunk offset, position) order,
     opening chunk ``i`` (via ``read(i)``) only when it could hold the next one."""
 
@@ -257,15 +355,15 @@ def _merge(chunks: list, read) -> Iterator[RawMessage]:
             e = entries[k]
             if bound is not None and (e[0], offset) > bound:
                 break
-            yield RawMessage(e[2], e[3], e[0], e[4], e[5], e[6], e[7])
+            yield e
             k += 1
         if k < n:
             e = entries[k]
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
 
 
-def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None) -> list[_Entry]:
-    """One chunk's wanted messages, sorted by (log_time, position)."""
+def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True) -> list[_Entry]:
+    """One chunk's wanted messages, by (log_time, position), or by position if not ``sort``."""
     compression = ci.compression
     head = _RECORD.size + _CHUNK.size + len(compression.encode()) + 8
     records_at = ci.chunk_start_offset + head
@@ -300,7 +398,8 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None) -> list[
         ]
     # (log_time, position) is unique within a chunk, so tuple order never reaches
     # the data. Near-linear: recordings are almost always already in order.
-    entries.sort()
+    if sort:
+        entries.sort()
     return entries
 
 
