@@ -112,7 +112,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - The dashboard's Open in Jupyter button works when `RESURRECTOR_HOME` is
   outside your home folder. `RESURRECTOR_ALLOWED_ROOTS` expands `~`, and
   a relative entry such as `.` never opens the whole disk when the
-  dashboard or server runs in `/`.
+  dashboard or server runs in `/`, nor does a container's `HOME=/`.
+- The dashboard and the agent tools load `.msg` definitions from
+  `/opt/ros` without being told to allow it.
 - `resurrector demo` bags embed whole message definitions and QoS
   profiles, so `mcap-ros2-support` and rosbags read them too. The next run
   replaces an earlier sample.

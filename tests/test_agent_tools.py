@@ -652,6 +652,29 @@ class TestPathsAndDecoders:
         r = ok(tools.call("health_check", {"bag": str(bag), "topics": ["/gizmo"]}, ctx))
         assert "/gizmo" in r["topic_scores"]
 
+    def test_definitions_installed_with_ros_need_no_permission(self, tmp_path, monkeypatch):
+        """Would catch: path_not_allowed for /opt/ros/<distro>/share, where ROS's own packages are,
+        on the first call or when a later server process reloads the remembered folder."""
+        from resurrector.core import paths
+        from resurrector.ingest import custom_decoders
+
+        ros = tmp_path / "opt" / "ros"
+        share = write_msg_folder(ros / "humble" / "share")
+        (tmp_path / "ws").mkdir()
+        bag = write_undecodable_bag(tmp_path / "ws" / "u.mcap")
+        monkeypatch.setattr(paths, "ROS_INSTALL_ROOT", ros)
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path / "ws"))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        server = lambda: tools.make_context(tmp_path / "ws" / "out", surface="mcp")  # noqa: E731
+        first = server()
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, first))["undecodable"]
+        assert ok(tools.call("load_definitions", {"path": str(share)}, first))["loaded_types"]
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, first))["undecodable"] == []
+        custom_decoders._msg_files.clear(), custom_decoders._loaded.clear()  # a new server process
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, server()))["undecodable"] == []
+        stray = write_undecodable_bag(ros / "stray.mcap")
+        err(tools.call("bag_summary", {"bag": str(stray)}, first), "path_not_allowed")
+
     def test_load_definitions_refuses_python(self, ctx, tmp_path):
         py = tmp_path / "dec.py"
         py.write_text("raise SystemExit('must not run')\n")

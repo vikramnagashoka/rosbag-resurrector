@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from resurrector.core import paths
 from resurrector.core.exceptions import PathNotAllowedError
 from resurrector.core.paths import resolve_allowed_roots, validate_path
 
@@ -88,3 +89,46 @@ class TestRelativeRoots:
         gone.rmdir()
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", os.pathsep.join([".", str(elsewhere / "bags")]))
         assert resolve_allowed_roots() == [(elsewhere / "bags").resolve()]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX filesystem root")
+def test_home_at_the_filesystem_root_does_not_open_the_disk(elsewhere, monkeypatch):
+    # Would catch: `docker run --user 1000`, where HOME is often /, allowing every path; and
+    # `agent install` there writing "/" as a folder the user chose.
+    from resurrector.agent.install import default_roots
+
+    monkeypatch.setenv("HOME", "/")
+    monkeypatch.setenv("RESURRECTOR_HOME", str(elsewhere / "state"))
+    monkeypatch.delenv("RESURRECTOR_ALLOWED_ROOTS", raising=False)
+    monkeypatch.chdir(elsewhere)
+    assert Path("/") not in resolve_allowed_roots()
+    assert validate_path(elsewhere / "run.mcap")  # the working folder still counts
+    with pytest.raises(PathNotAllowedError):
+        validate_path("/usr/share")
+    for scope in ("user", "project"):
+        assert "/" not in default_roots(elsewhere, scope)
+
+
+class TestRosInstall:
+    """/opt/ros is outside every default root; only .msg loading may read it."""
+
+    @pytest.fixture
+    def ros(self, elsewhere, monkeypatch):
+        ros = elsewhere / "opt" / "ros"
+        (ros / "humble" / "share").mkdir(parents=True)
+        monkeypatch.setattr(paths, "ROS_INSTALL_ROOT", ros)
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(elsewhere / "bags"))
+        return ros
+
+    def test_definitions_are_readable_and_nothing_else(self, ros):
+        share = ros / "humble" / "share"
+        assert paths.validate_definitions_path(share) == share.resolve()
+        with pytest.raises(PathNotAllowedError):  # bags and outputs keep the plain rule
+            validate_path(share)
+
+    def test_no_way_out_of_it(self, ros, elsewhere):
+        (elsewhere / "private").mkdir()
+        (ros / "link").symlink_to(elsewhere / "private")
+        for p in (ros / "link", ros / ".." / "private", elsewhere / "opt" / "ros2", elsewhere / "private"):
+            with pytest.raises(PathNotAllowedError):
+                paths.validate_definitions_path(p)

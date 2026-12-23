@@ -65,7 +65,8 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, HOME_ENV, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home, validate_path,
+    ALLOWED_ROOTS_ENV, HOME_ENV, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home,
+    validate_definitions_path, validate_path,
     working_folder,
 )
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
@@ -502,7 +503,7 @@ def refresh_decoders(ctx: AgentContext) -> None:
     already = {str(p) for p in loaded_paths()}
     for entry in _read_decoder_paths(ctx):
         try:
-            p = validate_path(os.path.expanduser(entry))
+            p = validate_definitions_path(os.path.expanduser(entry))
         except PathNotAllowedError:
             # decoders.json is shared by every workspace; another project's
             # folder is outside this one's roots. Not worth a line per call.
@@ -724,12 +725,12 @@ class _AgentBagFrame(BagFrame):
         return _TickingTopicView(v._bag_path, v._topic_name, v._topic_info, v._start_time_ns, v._end_time_ns)
 
 
-def _resolve(path: str) -> Path:
+def _resolve(path: str, validate: Callable[[str], Path] = validate_path) -> Path:
     p = os.path.expanduser(path)
     ctx = _current.get(None)
     if ctx is not None and ctx.surface == COMMAND_SURFACE:
         return Path(p).resolve()
-    return validate_path(p)
+    return validate(p)
 
 
 def _open_bag(bag: str) -> BagFrame:
@@ -2026,15 +2027,16 @@ def load_definitions(path: str) -> dict[str, Any]:
     """Load .msg message definitions so topics that couldn't be decoded can be read.
 
     ``path`` is a folder of ``.msg`` files (a ROS workspace like
-    ``~/ros2_ws/src``, or its ``install/`` after a build) or one ``.msg`` file
-    inside ``<package>/msg/``. Python decoder files are refused here because
+    ``~/ros2_ws/src``, its ``install/`` after a build, or
+    ``/opt/ros/<distro>/share`` for packages installed with ROS) or one
+    ``.msg`` file inside ``<package>/msg/``. Python decoder files are refused here because
     they run code. The folder is remembered for later calls and other agent
     processes. Retry the call that reported undecodable_topics afterwards.
     """
     from resurrector.ingest.custom_decoders import load_decoders
 
     ctx = _ctx()
-    p = _resolve(path)
+    p = _resolve(path, validate_definitions_path)
     if not p.exists():
         raise ToolError("not_found", f"No such file or folder: {p}")
     if p.suffix == ".py":

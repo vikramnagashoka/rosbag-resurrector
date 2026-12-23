@@ -292,8 +292,9 @@ Shell: `resurrector tool run_qc --path <path>`
 Load .msg message definitions so topics that couldn't be decoded can be read.
 
 ``path`` is a folder of ``.msg`` files (a ROS workspace like
-``~/ros2_ws/src``, or its ``install/`` after a build) or one ``.msg`` file
-inside ``<package>/msg/``. Python decoder files are refused here because
+``~/ros2_ws/src``, its ``install/`` after a build, or
+``/opt/ros/<distro>/share`` for packages installed with ROS) or one
+``.msg`` file inside ``<package>/msg/``. Python decoder files are refused here because
 they run code. The folder is remembered for later calls and other agent
 processes. Retry the call that reported undecodable_topics afterwards.
 

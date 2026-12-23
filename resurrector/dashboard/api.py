@@ -33,7 +33,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.paths import (
     DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
-    resurrector_home, validate_path,
+    resurrector_home, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
 
@@ -145,7 +145,7 @@ def _vision_install() -> dict[str, str]:
     return {"install_command": cap.install_command, "install_note": cap.install_note}
 
 
-def _validate_path(path_str: str) -> Path:
+def _validate_path(path_str: str, validate=validate_path) -> Path:
     """Validate a path is safe to operate on.
 
     Rejects:
@@ -157,7 +157,7 @@ def _validate_path(path_str: str) -> Path:
     (os.pathsep-separated).
     """
     try:
-        return validate_path(path_str)
+        return validate(path_str)
     except PathNotAllowedError as e:
         # The message echoes the allowed roots so users don't have to
         # reverse-engineer them from the env var name.
@@ -909,7 +909,7 @@ async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, 
     """Load message definitions from a folder of ``.msg`` files on this machine.
 
     Body: ``{"path": "~/ros2_ws/src"}``. The path must be inside the
-    allowed roots (``RESURRECTOR_ALLOWED_ROOTS``). The folder is searched
+    allowed roots (``RESURRECTOR_ALLOWED_ROOTS``) or ``/opt/ros``. The folder is searched
     for ``<package>/msg/<Type>.msg``; the definitions apply to every bag
     this dashboard opens until it stops.
 
@@ -925,7 +925,7 @@ async def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, 
     if not raw:
         raise HTTPException(400, "'path' is required: a folder of .msg files")
     expanded = os.path.expanduser(raw)
-    target = _validate_path(expanded)
+    target = _validate_path(expanded, validate_definitions_path)
     if target.suffix == ".py":
         raise HTTPException(
             400,

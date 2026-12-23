@@ -431,6 +431,25 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
     assert args[-1] == "."
 
 
+@needs_bash
+@pytest.mark.parametrize("version, debian", [("0.10.0", "0.10.0"), ("0.10.0rc1", "0.10.0~rc1"),
+                                             ("0.10.0b2", "0.10.0~b2"), ("0.10.0.dev3", "0.10.0~dev3"),
+                                             ("0.10.0.post1", "0.10.0.post1")])
+def test_deb_of_a_release_candidate_sorts_before_the_release(tmp_path, env, stub_log, version, debian):
+    """Would catch: 0.10.0rc1, which dpkg sorts after 0.10.0, so apt keeps the candidate. The file
+    keeps the tag's spelling; CI uploads it by that name."""
+    root = tmp_path / "repo"
+    shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
+    (root / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
+    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    r = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")],
+                       cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = (stub_log / "fpm.args").read_text().splitlines()
+    assert _values(args, "-v") == [debian]
+    assert _values(args, "-p")[0].endswith(f"rosbag-resurrector_{version}_amd64.deb")
+
+
 # --- e2e launcher (resurrector/dashboard/app/e2e/run-dashboard.sh) ---
 
 # The resurrector package this checkout's launcher should test.

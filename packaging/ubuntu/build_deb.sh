@@ -18,6 +18,9 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 DIST_DIR="$ROOT_DIR/dist/ubuntu"
+# Debian sorts 0.10.0rc1 after 0.10.0, so apt would refuse to replace a release
+# candidate with the release. A tilde sorts before the end: 0.10.0~rc1.
+DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/([0-9])[.-]?(a|b|rc|dev)([0-9])/\1~\2\3/')"
 
 echo "=== Building Ubuntu DEB: rosbag-resurrector_${VERSION} ==="
 
@@ -49,7 +52,7 @@ fpm \
     -s dir \
     -t deb \
     -n rosbag-resurrector \
-    -v "$VERSION" \
+    -v "$DEB_VERSION" \
     --description "RosBag Resurrector — pandas-like analysis for robotics bag files. Includes health checks, multi-stream sync, ML export, semantic search, and WebSocket bridge." \
     --url "https://github.com/vikramnagashoka/rosbag-resurrector" \
     --maintainer "RosBag Resurrector Contributors" \

@@ -42,11 +42,9 @@ installed it, and stop: retrying won't help.
    for example `find . -path '*/acme_msgs/msg/Gizmo.msg'`. Likely places:
    `src/` in a ROS workspace, or `install/<package>/share/<package>/msg/`
    after a build. Packages installed with ROS are in
-   `/opt/ros/<distro>/share/`, outside the folders the tools read by default.
-   Over MCP, `load_definitions` answers `path_not_allowed` there, and its
-   `hint` says how the user can allow the folder. In a shell, skip
-   `load_definitions` and start each `resurrector tool` command with
-   `RESURRECTOR_DECODERS=/opt/ros/<distro>/share`.
+   `/opt/ros/<distro>/share/`. For a folder anywhere else outside the
+   folders the tools read, `load_definitions` answers `path_not_allowed`
+   and its `hint` says how the user can allow it.
 2. **Load them.** `load_definitions(path)` with the folder that holds the
    package, for example the workspace's `src/`
    (`resurrector tool load_definitions --path ~/ros2_ws/src`), or one `.msg`

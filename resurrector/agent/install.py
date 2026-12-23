@@ -76,7 +76,7 @@ from typing import Any, Callable, Iterator
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home
+from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, home_root, resurrector_home
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
 HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "vscode": "VS Code Copilot"}
@@ -327,7 +327,9 @@ def default_roots(workspace: Path, scope: str) -> list[str]:
     resolved per call) and a project outside home and temp stays readable,
     as it is for a server started without the env var.
     """
-    roots = [_abs(Path.home()), _abs(tempfile.gettempdir())]
+    # HOME=/ written out would be an absolute "/", which counts as the user's own choice.
+    roots = [_abs(Path.home())] if home_root() else []
+    roots.append(_abs(tempfile.gettempdir()))
     roots.append(_abs(workspace) if scope == "project" else SERVER_CWD_ROOT)
     roots.append(_abs(resurrector_home()))
     return roots

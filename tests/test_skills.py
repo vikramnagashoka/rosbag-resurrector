@@ -21,7 +21,6 @@ import builtins
 import importlib.util
 import inspect
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -724,29 +723,9 @@ def test_dataset_skill_routes_images_to_lerobot_or_export_frames():
     assert any(x.startswith("resurrector export-frames ") for x in commands_in("resurrector-dataset"))
 
 
-def test_custom_messages_skill_reaches_definitions_outside_the_allowed_folders(tmp_path):
-    """/opt/ros is outside the default folders. The skill's two ways in: the hint over MCP, and
-    RESURRECTOR_DECODERS in a shell. Would catch: listing /opt/ros as a folder load_definitions
-    reads, or the shell form not working for a folder outside the allowed ones."""
-    from tests.fixtures.undecodable_bag import write_msg_folder, write_undecodable_bag
-
-    _, _, body = parse("resurrector-custom-messages")
-    text = _flat(body)
+def test_custom_messages_skill_covers_definitions_installed_with_ros():
+    """Would catch: sending agents to a folder load_definitions refuses without saying what then
+    (/opt/ros itself needs no permission: test_agent_tools)."""
+    text = _flat(parse("resurrector-custom-messages")[2])
     at = text.index("`/opt/ros/<distro>/share/`")
-    assert "path_not_allowed" in text[at:at + 250] and "`hint`" in text[at:at + 300]
-    assert "`RESURRECTOR_DECODERS=/opt/ros/<distro>/share`" in text[at:at + 500]
-
-    allowed, opt_ros = tmp_path / "ws", write_msg_folder(tmp_path / "opt" / "share")
-    allowed.mkdir()
-    bag = write_undecodable_bag(allowed / "u.mcap")
-    env = {**os.environ, "RESURRECTOR_ALLOWED_ROOTS": str(allowed), "RESURRECTOR_HOME": str(tmp_path / "home"),
-           "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-
-    def tool(*args, **extra):
-        r = subprocess.run([sys.executable, "-m", "resurrector", "tool", *args], cwd=allowed, env={**env, **extra},
-                           capture_output=True, text=True, timeout=120)
-        return json.loads(r.stdout)
-
-    assert tool("load_definitions", "--path", str(opt_ros))["error"]["code"] == "path_not_allowed"
-    assert tool("bag_summary", "--bag", str(bag))["undecodable"]
-    assert tool("bag_summary", "--bag", str(bag), RESURRECTOR_DECODERS=str(opt_ros))["undecodable"] == []
+    assert "path_not_allowed" in text[at:at + 250] and "`hint`" in text[at:at + 250]
