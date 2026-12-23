@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,9 +45,19 @@ def ros2_setup_script() -> str | None:
     return str(found[-1].parent.parent / "setup.bash") if found else None
 
 
-def ros2_fix() -> dict[str, str]:
+# The desktop app holds its own Python, which a sourced ROS 2 doesn't reach.
+FROZEN_ROS2_FIX = (
+    "The desktop app can't load ROS 2's Python packages. In a shell with ROS 2 sourced, run "
+    "`python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector`, "
+    "then use ~/resurrector-venv/bin/resurrector for live mode."
+)
+
+
+def ros2_fix() -> dict[str, Any]:
     """How to get rclpy here: source an installed ROS 2, else install it.
     Not the [bridge-live] extra: pip can't install rclpy."""
+    if getattr(sys, "frozen", False):
+        return {"install_command": FROZEN_ROS2_FIX, "restart_applies": False}
     setup = ros2_setup_script()
     if setup is None:
         return {"install_command": ROS2_INSTALL}

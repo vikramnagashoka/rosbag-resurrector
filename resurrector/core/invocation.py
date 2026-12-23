@@ -133,6 +133,24 @@ def self_command() -> list[str]:
     return [*cmd, "-m", "resurrector"]
 
 
+def restore_library_path() -> None:
+    """Give the programs this process starts the user's LD_LIBRARY_PATH back.
+
+    On Linux the frozen executable's launcher points it at the bundled
+    libraries, and child processes inherit that: ``ros2`` and ``mcap`` would
+    load the bundled libstdc++, which is older than the one a newer system's
+    programs need, and stop. This process read the variable when it started,
+    so its own libraries still load. A no-op for every other install.
+    """
+    if not getattr(sys, "frozen", False) or sys.platform != "linux":
+        return
+    original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)  # set only when the user had one
+    if original is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = original
+
+
 # PowerShell single-quoted strings also end at the typographic single quotes.
 _PS_QUOTES = "'\u2018\u2019\u201a\u201b"
 
