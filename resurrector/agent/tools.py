@@ -1797,6 +1797,10 @@ def _bucket_width(span_ns: int, buckets: int) -> int:
     return -(-width // step) * step
 
 
+_FINER = 4  # _Summary keeps this many buckets per bucket asked for, so a result over the
+#             budget loses a fifth of its buckets at a time, not half
+
+
 class _Summary:
     """What read_series returns when the samples don't fit, built in one pass over the chunks:
     numeric fields as exact min and max per time bucket, bools and strings as their changes."""
@@ -1805,7 +1809,7 @@ class _Summary:
         self.numbers, self.values = numbers, values
         self.start_ns = start_ns
         self.span = end_ns - start_ns
-        self.width = _bucket_width(self.span, buckets)
+        self.width = _bucket_width(self.span, buckets * _FINER)
         self.last_bucket = max(0, -(-self.span // self.width) - 1)
         self.buckets: dict[int, list] = {}  # number -> [count, [(min, max) per field]]
         self.changes: list[tuple[int, str, Any]] = []  # (time, field, new value), up to CHANGE_CAP
@@ -1849,7 +1853,7 @@ class _Summary:
             fresh.sort(key=lambda x: x[0])
             self.changes = (self.changes + fresh)[:CHANGE_CAP + 1]
 
-    def columns(self, single: set[str], t0: int, join: int = 1) -> dict[str, list]:
+    def columns(self, single: set[str], t0: int, join: int = _FINER) -> dict[str, list]:
         """The buckets as columns, ``join`` neighbours made one."""
         rows: dict[int, list] = {}
         for bucket in sorted(self.buckets):
@@ -1991,7 +1995,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
             reserve=budget.max_bytes() // 2 if numbers else 600)
         out["changes_total"] = summary.changes_total
     if numbers:
-        join = 1
+        join = _FINER
         while True:
             columns = summary.columns(single, t0, join)
             spare = room - size({**out, "bucket_sec": 0.123456789, "buckets": len(columns["count"])})
@@ -2001,6 +2005,8 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
                 raise ToolError("invalid_arguments", f"{len(numbers)} fields don't fit in one result.",
                                 hint="Pass fewer fields=[...] per call.")
             join = max(join + 1, math.ceil(join * used / max(spare, 1) * 0.98))
+        if join > _FINER:
+            out["truncated"] = True  # wider buckets than max_points asked for, to fit the output budget
         out.update(bucket_sec=_sec(summary.width * join), buckets=len(columns["count"]), columns=columns)
     what = "Each bucket has the exact min and max." if numbers else "Only changes are listed."
     if n <= min(fits, MAX_POINTS_CAP):
