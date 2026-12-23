@@ -830,8 +830,9 @@ class BagFrame:
             start: Start time, in seconds from the bag's start: a number, or
                 text such as ``"10s"``, ``"5 seconds"``, ``"500ms"``,
                 ``"1.5min"`` or ``"2h"``. ``None`` is the bag's start.
-            end: End time, in the same forms. The message at ``end`` itself
-                isn't in the slice. ``None`` goes through the last message.
+            end: End time, in the same forms. A message exactly at ``end``
+                isn't in the slice, so slices that meet share none. ``None``,
+                or the bag's own end, goes through the last message.
 
         Returns:
             :class:`TimeslicedBagFrame`. A range that misses the bag gives an
@@ -860,6 +861,8 @@ class BagFrame:
             raise ValueError(f"{what} ends before it starts. {bag}.")
         if lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
             logger.warning("%s holds no messages. %s.", what, bag)
+        elif end_sec is not None and round(hi * 1e9) >= round(duration * 1e9):
+            end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         return TimeslicedBagFrame(self, start_sec, end_sec)
 
     def health_report(self, progress: Callable[[int], None] | None = None) -> BagHealthReport:

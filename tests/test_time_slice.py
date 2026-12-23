@@ -174,6 +174,23 @@ def test_open_ends(bf):
     assert bf.time_slice(float("-inf"), float("inf"))["/imu/data"].message_count == n
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "mcap"])
+def test_an_end_at_the_bags_end_keeps_the_last_message(bf, bag, tmp_path, fmt):
+    # Would have caught: time_slice(0, bf.duration_sec) and a trim to the end losing one message.
+    assert bf.time_slice(0, bf.duration_sec)["/imu/data"].message_count == 1000
+    halves = [bf.time_slice(*w)["/imu/data"].message_count for w in ((0, 2.5), (2.5, bf.duration_sec))]
+    assert halves == [500, 500]
+    inner = bf.time_slice(1, 3)
+    assert inner.time_slice(0, inner.duration_sec)["/imu/data"].message_count == 400
+
+    from resurrector.core.trim import trim_to_format
+    out = tmp_path / ("t.mcap" if fmt == "mcap" else "t")
+    trim_to_format(bag, out, 2.5, bf.duration_sec, ["/imu/data"], fmt)
+    rows = (BagFrame(out)["/imu/data"].message_count if fmt == "mcap"
+            else pl.read_parquet(out / "imu_data.parquet").height)
+    assert rows == 500
+
+
 def test_a_reversed_range_is_an_error_with_the_bags_range(bf):
     # Would have caught: time_slice(3, 1) giving an empty table and no word why.
     with pytest.raises(ValueError, match=r"time_slice\(3 s, 1 s\) ends before it starts\. "

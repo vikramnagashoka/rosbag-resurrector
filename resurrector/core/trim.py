@@ -48,7 +48,8 @@ def trim_to_mcap(
         output_path: Destination .mcap path.
         start_sec: Inclusive start, in seconds from the source's
             ``start_time_ns``.
-        end_sec: Exclusive end, same reference.
+        end_sec: Exclusive end, same reference. At the bag's end or past it,
+            the last message is included.
         topics: Optional allowlist. If None, every topic is preserved.
 
     The output appears only once it is complete. Raises ValueError when it
@@ -75,8 +76,10 @@ def trim_to_mcap(
     partial = output.with_name(f".{output.name}.partial")
     metadata = parser.get_metadata()
     bag_start_ns = metadata.start_time_ns
-    target_start_ns = bag_start_ns + int(start_sec * 1e9)
-    target_end_ns = bag_start_ns + int(end_sec * 1e9)
+    target_start_ns = bag_start_ns + round(start_sec * 1e9)
+    target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
+    if target_end_ns >= metadata.end_time_ns:
+        target_end_ns = None  # as BagFrame.time_slice, which the other formats use
 
     topic_filter = set(topics) if topics else None
     written = 0
