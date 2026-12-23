@@ -183,18 +183,19 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
     rows = topics[:12]
     max_count = max((t["count_in_window"] for t in rows), default=1) or 1
     bar_h, gap, label_w = 18, 8, 200
-    chart_w = width - label_w - 60
+    counts = [f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'], 0)})" for t in rows]
+    # The longest bar's own count still fits after it, at 6.7 px a character.
+    chart_w = width - label_w - 6 - int(6.7 * max(map(len, counts))) - 1
     height = len(rows) * (bar_h + gap) + gap
     parts = [f"<svg width='{width}' height='{height}' xmlns='http://www.w3.org/2000/svg' font-family='monospace' font-size='11'>"]
     y = gap
-    for t in rows:
+    for t, count in zip(rows, counts):
         w = max(1, int(chart_w * t["count_in_window"] / max_count))
         name = _html.escape(t["topic"][:28])
         parts.append(
             f"<text x='0' y='{y + bar_h - 5}' fill='#8b949e'>{name}</text>"
             f"<rect x='{label_w}' y='{y}' width='{w}' height='{bar_h}' fill='#1f6feb' rx='2'/>"
-            f"<text x='{label_w + w + 6}' y='{y + bar_h - 5}' fill='#e1e4e8'>"
-            f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'], 0)})</text>"
+            f"<text x='{label_w + w + 6}' y='{y + bar_h - 5}' fill='#e1e4e8'>{count}</text>"
         )
         y += bar_h + gap
     parts.append("</svg>")

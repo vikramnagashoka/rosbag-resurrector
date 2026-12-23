@@ -11,12 +11,14 @@ Covers:
 
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from resurrector.core.report import (
+    _activity_svg,
     build_incident_report,
     generate_incident_report,
     render_html,
@@ -89,6 +91,16 @@ class TestRenderHtml:
         # No external asset references.
         assert 'src="http' not in html
         assert "<script" not in html.lower()  # no JS
+
+    @pytest.mark.parametrize("count, rate", [(242, 100.0), (12_345_678, 10_000.0), (3, None)])
+    def test_the_longest_bars_label_fits(self, count, rate):
+        """Catches '242 (100' : the count after the longest bar ran off the chart."""
+        svg = _activity_svg([
+            {"topic": "/imu/data", "count_in_window": count, "rate_in_window_hz": rate},
+            {"topic": "/odom", "count_in_window": 1, "rate_in_window_hz": 1.0},
+        ], width=520)
+        for x, label in re.findall(r"<text x='(\d+)'[^>]*>([^<]*)</text>", svg):
+            assert int(x) + 6.6 * len(label) <= 520, label  # 11 px monospace: 6.6 px a character
 
     def test_attribution_footer(self, clean_bag):
         data = build_incident_report(clean_bag, 0.0, 3.0, include_thumbnail=False)

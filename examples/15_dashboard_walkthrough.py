@@ -112,8 +112,8 @@ def main() -> None:
         proc.terminate()
         sys.exit(1)
 
-    explorer_url = f"http://localhost:8080/bag/{bag_id}"
-    compare_url = f"http://localhost:8080/compare-runs"
+    explorer_url = f"http://localhost:8080/classic/bag/{bag_id}"
+    compare_url = "http://localhost:8080/classic/compare-runs"
     print(f"  [OK] Server up at http://localhost:8080\n")
     print(f"  Opening {explorer_url}...\n")
     webbrowser.open(explorer_url)
@@ -135,8 +135,8 @@ def main() -> None:
     print(f"      → switch to Expression tab, try:")
     print(f'        pl.col("linear_acceleration.x").abs()')
     print(f"")
-    print(f"   4. Trim & export (shift-drag selection)")
-    print(f"      → hold SHIFT and drag horizontally on the chart")
+    print(f"   4. Trim & export (Select range…)")
+    print(f"      → click 'Select range…' above the chart, then drag across it")
     print(f"      → trim popover appears; pick MCAP, click Export")
     print(f"")
     print(f"   5. Open in Jupyter (header button)")
