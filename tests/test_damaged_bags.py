@@ -125,9 +125,11 @@ def test_the_rest_of_the_bag_still_reads(tmp_path, compression):
 @pytest.mark.parametrize("compression", CODECS)
 def test_a_damaged_message_index_costs_nothing(tmp_path, compression):
     """The records are all there; the index only says where. Would have caught:
-    one topic unreadable in a bag that reads fine as a whole."""
+    one topic unreadable in a bag that reads fine as a whole, and a health
+    check, which takes each topic's usual rate from the index, stopping at it."""
     path = write_bag(tmp_path / "run.mcap", compression=compression)
     good = {t: BagFrame(path)[t].to_polars() for t in ("/a", "/b")}
+    health = BagFrame(path).health_report()
     ci = summary(path).chunk_indexes[1]
     data = bytearray(path.read_bytes())
     index = ci.chunk_start_offset + ci.chunk_length
@@ -135,6 +137,7 @@ def test_a_damaged_message_index_costs_nothing(tmp_path, compression):
         (range(index, index + 200), b"\xff"),  # not index records at all
         (range(index + 11, index + 12), b"\x20"),  # /a's holds 2 messages, says one of its two lengths
         (range(index + 23, index + 24), b"\x01"),  # its first message starts a byte further
+        (range(index + 26, index + 27), b"\xff"),  # or past the chunk's end
     ):
         broken = bytearray(data)
         for i in damage_at:
@@ -142,6 +145,8 @@ def test_a_damaged_message_index_costs_nothing(tmp_path, compression):
         path.write_bytes(bytes(broken))
         for topic, table in good.items():
             assert BagFrame(path)[topic].to_polars().equals(table), (topic, damage_at)
+        report = BagFrame(path).health_report()
+        assert (report.score, report.issues) == (health.score, health.issues), damage_at
 
 
 def test_a_bag_without_checksums_says_so(bag, tmp_path):
