@@ -180,7 +180,7 @@ class TestWhatFailsAGate:
         assert message.startswith("About 2950 of 5950 messages missing (49.6%), in 59 gaps")
 
     def test_one_gap_over_a_fifth_of_a_short_topic(self):
-        assert len(self.errors(silent(every(10, 3), 1, 1.9))) == 1
+        assert self.errors(silent(every(10, 3), 1, 1.7)) == ["Gap of 800.0ms detected (~7 missing messages)"]
 
     def test_the_first_messages_before_a_node_gets_going(self):
         """Would catch: /diagnostics, which sends one message a second until it's
@@ -190,6 +190,7 @@ class TestWhatFailsAGate:
         assert {i.severity for i in issues} == {Severity.WARNING}
         assert issues[0].message == ("Gap of 1000.0ms detected (~49 missing messages, "
                                      "before the topic reached its usual rate)")
+        assert self.errors(t[:300]) == []  # nor for the 98 of 398 it "lost" that way
         assert len(self.errors(silent(every(50, 30), 0.1, 2))) == 1  # it was running: an outage
 
     def test_thresholds(self):
@@ -312,9 +313,9 @@ class TestSizes:
         th = report({"/camera": t}, sizes={"/camera": sizes}).topic_scores["/camera"]
         assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
         assert "drifts" in th.issues[0].message
-        cut = np.where(np.arange(1200) < 900, 150_000, 256_000)  # a changed setting, at a block's edge or not
-        for at in (0, 4):
-            th = report({"/camera": t}, sizes={"/camera": np.roll(cut, at)}).topic_scores["/camera"]
+        for at in (900, 1024):  # a changed setting, in the middle of a block of messages or between two
+            cut = np.where(np.arange(1200) < at, 150_000, 256_000)
+            th = report({"/camera": t}, sizes={"/camera": cut}).topic_scores["/camera"]
             assert th.score < 100 and th.issues[0].severity is Severity.ERROR
 
 
@@ -333,7 +334,9 @@ def test_one_topics_dropout_is_no_clock_fault():
     """Would catch: a 200 Hz IMU silent for 1.5 s also reported as "Clock jump of
     1.50s detected", which sends the user looking at time sync."""
     imu = silent(every(200, 30), 10, 11.5)
-    for topics in ({"/imu": imu}, {**REF, "/imu": imu}, {"/cam": every(30, 30), **REF, "/imu": imu}):
+    slow = {"/status": every(0.5, 30)}  # too slow to tell whether it was silent then
+    for topics in ({"/imu": imu}, {**REF, "/imu": imu}, {"/cam": every(30, 30), **REF, "/imu": imu},
+                   {**slow, "/imu": imu}):
         r = report(topics)
         assert [i.check_name for i in r.issues] == ["time_gaps"]
         (order,) = [x for x in r.topic_scores["/imu"].results if x.check_name == "timestamp_ordering"]
@@ -615,13 +618,23 @@ class TestOneLinePerTopicAndCheck:
 
     def test_gaps(self):
         t = every(100, 60)
-        t = silent(silent(np.delete(t, [100, 200]), 20, 22), 40, 40.1)
+        t = silent(silent(np.delete(t, [100, 200]), 20, 22), 10, 10.1)
         assert self.lines({"/a": t}) == [("error", "/a", "time_gaps", (
             "2 gaps, the longest 2.0s at 19.99s, and 2 short drops: about 212 of 6000 messages missing (3.5%)"))]
         assert self.lines({"/a": silent(every(100, 60), 20, 20.5)}) == [("warning", "/a", "time_gaps", (
             "1 gap of 510ms at 19.99s: about 50 of 6000 messages missing (0.8%)"))]
         assert self.lines({"/a": np.delete(every(100, 60), 100)}) == [("info", "/a", "time_gaps", (
             "1 short drop: about 1 of 6000 messages missing (0.017%)"))]
+
+    def test_the_worst_first_and_the_bags_own_at_its_place(self):
+        """Would catch: a silence of the whole recording left out, or errors under the warnings."""
+        a, b = silent(every(100, 60), 20, 30), silent(every(10, 60), 20, 30)
+        shown = self.lines({"/late": every(100, 48, start=12), "/a": a, "/b": b})
+        assert [(sev, topic) for sev, topic, *_ in shown] == [
+            ("error", "/a"), ("error", "/b"), ("warning", "/late")]
+        shown = self.lines({"/small": silent(silent(every(100, 60), 20, 30), 40, 40.1), "/b": b})
+        assert [(sev, topic, check) for sev, topic, check, _ in shown] == [
+            ("error", "/small", "time_gaps"), ("error", "/b", "time_gaps"), ("warning", None, "timestamp_ordering")]
 
     def test_counts_past_the_100_listed(self):
         t = every(100, 600)
