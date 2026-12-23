@@ -51,6 +51,7 @@ def ok(name, args, ctx):
 def err(name, args, ctx):
     r = tools.call(name, {k: str(v) if isinstance(v, Path) else v for k, v in args.items()}, ctx)
     assert "error" in r, r
+    assert r["error"]["hint"], r
     return r["error"]
 
 
@@ -662,6 +663,21 @@ def test_every_tool_error_has_a_hint():
                 assert not (isinstance(hint, ast.Constant) and not hint.value), f"{module.__name__}:{n.lineno}"
                 calls += 1
     assert calls > 50
+
+
+@pytest.mark.parametrize("name,args", [
+    ("bag_summary", {}), ("bag_summary", {"bag": "no.mcap"}), ("bag_summary", {"bag": "/etc/x.mcap"}),
+    ("topic_stats", {"topic": "/nope"}), ("topic_stats", {"topic": "/x", "start": 5, "end": 1}),
+    ("read_series", {"topic": "/x", "fields": []}), ("find_events", {"topic": "/x", "where": "data >"}),
+    ("find_events", {"topic": "/x", "where": "data.shift(1) > 0"}), ("sync_topics", {"topics": ["/x"]}),
+    ("sync_topics", {"topics": ["/x", "/fix"], "tolerance_ms": -5}), ("sync_topics", {"topics": ["/x", "/fix"], "method": "m"}),
+    ("sync_topics", {"topics": ["/x", "/fix"], "anchor": "/mode"}), ("export", {"format": "foo"}),
+    ("export", {"topics": ["/nope"]}), ("get_frame", {"topic": "/x", "time_sec": 1}),
+    ("explain_window", {"start": 90, "end": 99}), ("compare_bags", {"a": "no.mcap", "b": "no.mcap"}),
+    ("run_qc", {"path": "nowhere"}), ("load_definitions", {"path": "nowhere"}), ("find_bags", {"path": "nowhere"})])
+def test_errors_as_agents_meet_them_have_a_hint(robot, ctx, name, args):
+    takes_a_bag = "bag" in inspect.signature(tools.REGISTRY[name].fn).parameters
+    err(name, {**({"bag": robot} if takes_a_bag and args else {}), **args}, ctx)
 
 
 @pytest.mark.parametrize("words,says", [
