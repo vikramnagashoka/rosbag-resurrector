@@ -264,10 +264,12 @@ export default function TopicPlot({
   // The first click of a double-click looks like any other. Its note dialog
   // waits this long, or it would cover the chart before the second one.
   const clickTimer = useRef<number | undefined>(undefined)
+  const lastDoubleClick = useRef(-Infinity)
   useEffect(() => () => window.clearTimeout(clickTimer.current), [])
 
   const handleDoubleClick = useCallback(() => {
     window.clearTimeout(clickTimer.current)
+    lastDoubleClick.current = performance.now()
     setResets(n => n + 1)
     onZoom?.(null, null)
   }, [onZoom])
@@ -277,6 +279,9 @@ export default function TopicPlot({
   const handleClick = useCallback(
     (event: any) => {
       if (!event?.points?.length || event.event?.detail > 1) return
+      // Plotly reports the double-click first and its click after. It also
+      // counts a drag and a quick click as one, whose click has detail 1.
+      if (performance.now() - lastDoubleClick.current < DOUBLE_CLICK_MS) return
       const p = event.points[0]
       const xSec = Number(p.x)
       if (!isFinite(xSec)) return
