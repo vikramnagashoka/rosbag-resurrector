@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 import numpy as np
 
 from resurrector.core.exceptions import MissingExtraError
+from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display
 
 if TYPE_CHECKING:
@@ -462,7 +463,7 @@ class FrameSearchEngine:
 def save_search_results(
     results: list[FrameSearchResult] | list[ClipSearchResult],
     query: str,
-    save_dir: Path,
+    save_dir: str | Path,
     extract_clips: bool = False,
 ) -> Path:
     """Save search results to disk with extracted frames/clips and metadata.
@@ -479,6 +480,7 @@ def save_search_results(
     from resurrector.core.bag_frame import BagFrame
     from resurrector.core.export import Exporter
 
+    save_dir = user_path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     exporter = Exporter()
     metadata_entries = []

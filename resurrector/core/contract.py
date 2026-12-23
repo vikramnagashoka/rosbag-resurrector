@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from resurrector.core.exceptions import ContractError
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 # How many /tf messages to sample when discovering frames. Frames are
@@ -238,7 +239,7 @@ def infer_contract(
 
     Raises ``ValueError`` if no bags are given.
     """
-    paths = [Path(b) for b in bags]
+    paths = [user_path(b) for b in bags]
     if not paths:
         raise ValueError("infer_contract needs at least one good bag")
 
@@ -290,6 +291,7 @@ def infer_contract(
 def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
     """Validate a bag against a contract. Collects all violations (doesn't
     stop at the first), so a CI run reports everything wrong at once."""
+    bag_path = user_path(bag_path)
     result = ContractResult(bag_path=str(bag_path))
     try:
         meta = parse_bag(bag_path).get_metadata()
@@ -375,7 +377,7 @@ def _is_yaml(path: Path) -> bool:
 
 
 def save_contract(contract: Contract, path: str | Path) -> Path:
-    path = Path(path)
+    path = user_path(path)
     data = contract.to_dict()
     if _is_yaml(path):
         try:
@@ -399,7 +401,7 @@ def load_contract(path: str | Path) -> Contract:
             value of the wrong type, or a contract that requires nothing.
         RuntimeError: a .yaml contract without pyyaml installed.
     """
-    path = Path(path)
+    path = user_path(path)
     try:
         text = path.read_text(encoding="utf-8-sig")  # -sig: PowerShell 5 writes a BOM
     except UnicodeDecodeError as e:

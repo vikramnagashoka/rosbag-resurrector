@@ -31,6 +31,8 @@ from typing import BinaryIO, Iterator
 import numpy as np
 from mcap.writer import Writer
 
+from resurrector.core.paths import user_path
+
 # Written into every generated bag's MCAP header; stale_sample_reason()
 # uses it to recognise a bag as ours before regenerating it.
 GENERATOR_LIBRARY = "rosbag-resurrector-testgen"
@@ -391,7 +393,7 @@ def generate_bag(output_path: str | Path, config: BagConfig | None = None) -> Pa
     if config is None:
         config = BagConfig()
 
-    output_path = Path(output_path)
+    output_path = user_path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if config.include_compressed:
         _require_pillow()
@@ -635,7 +637,7 @@ def written_by_generator(path: str | Path) -> bool:
     from mcap.reader import make_reader
 
     try:
-        with open(path, "rb") as f:
+        with open(user_path(path), "rb") as f:
             return make_reader(f).get_header().library == GENERATOR_LIBRARY
     except Exception:
         return False
@@ -653,7 +655,7 @@ def stale_sample_reason(path: str | Path) -> str | None:
     """
     from resurrector.ingest.parser import MCAPParser, get_compressed_image_array
 
-    path = Path(path)
+    path = user_path(path)
     if path.stat().st_size == 0:
         return "it is empty"
     if not written_by_generator(path):
@@ -688,7 +690,7 @@ def stale_sample_reason(path: str | Path) -> str | None:
 
 def generate_test_suite(output_dir: str | Path = "tests/fixtures") -> dict[str, Path]:
     """Generate a complete suite of test bags."""
-    output_dir = Path(output_dir)
+    output_dir = user_path(output_dir)
 
     bags = {}
 

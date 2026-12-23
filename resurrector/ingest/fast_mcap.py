@@ -147,11 +147,14 @@ def iter_raw(
         yield RawMessage(e[2], e[3], e[0], e[4], e[5], e[6], e[7])
 
 
-def iter_file_order(f: IO[bytes], summary, prefix: dict[int, int] | None = None) -> Iterator[_Entry]:
+def iter_file_order(
+    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
+    prefix: dict[int, int] | None = None,
+) -> Iterator[_Entry]:
     """Every message as ``(log_time, position, channel_id, sequence, publish_time,
     data, size, data_offset)``, in the order they were written. Otherwise like
     :func:`iter_raw`; a log time that steps back shows here and not there."""
-    return _iterate(f, summary, None, None, None, prefix, file_order=True)
+    return _iterate(f, summary, None, start_time, end_time, prefix, file_order=True)
 
 
 def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=False) -> Iterator[_Entry]:
@@ -249,9 +252,12 @@ _SAMPLE_TOTAL = 2 ** 18
 _SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
 
 
-def typical_timing(f: IO[bytes], summary) -> dict[str, tuple[float, float]]:
+def typical_timing(
+    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
+) -> dict[str, tuple[float, float]]:
     """``{topic: (median interval in ns, median payload size)}``, from the
-    message indexes of up to 256 chunks spread over the recording.
+    message indexes of up to 256 chunks spread over the recording, or over
+    its messages in ``[start_time, end_time)``.
 
     A topic's messages can be judged against its usual rate from the first
     one on, without a pass over the messages to learn that rate. A topic
@@ -260,7 +266,10 @@ def typical_timing(f: IO[bytes], summary) -> dict[str, tuple[float, float]]:
     """
     import numpy as np
 
-    chunks = sorted(summary.chunk_indexes, key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
+    lo = 0 if start_time is None else start_time
+    hi = 2 ** 63 - 1 if end_time is None else end_time
+    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= lo and ci.message_start_time < hi]
+    chunks.sort(key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
     n = _SAMPLE_RUN_CHUNKS
     if len(chunks) <= _SAMPLE_RUNS * n:
         starts = range(0, len(chunks), n)
@@ -281,6 +290,11 @@ def typical_timing(f: IO[bytes], summary) -> dict[str, tuple[float, float]]:
         for ci in chunks[start:end]:
             try:
                 for topic, t, size in _chunk_index(f.fileno(), summary, ci):
+                    if ci.message_start_time < lo or ci.message_end_time >= hi:
+                        inside = (t >= lo) & (t < hi)
+                        t, size = t[inside], size[inside]
+                    if not len(t):
+                        continue
                     times.setdefault(topic, []).append(t)
                     lengths.setdefault(topic, []).append(size)
             except (ValueError, KeyError, struct.error):

@@ -12,12 +12,14 @@ safely share one BagIndex instance.
 
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.migrations import apply_pending
 from resurrector.ingest.parser import BagMetadata, TopicInfo
 from resurrector.ingest.scanner import ScannedFile
@@ -44,9 +46,7 @@ class BagIndex:
         across processes only when every process opens it read-only, so a
         read-only open still fails while another process holds it read-write.
         """
-        from resurrector.core.paths import default_index_path
-
-        self.db_path = Path(db_path) if db_path else default_index_path()
+        self.db_path = user_path(db_path) if db_path else default_index_path()
         self._lock = threading.Lock()
         if read_only:
             self.conn = duckdb.connect(str(self.db_path), read_only=True)
@@ -271,7 +271,7 @@ class BagIndex:
         """Get a bag by file path."""
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM bags WHERE path = ?", [str(path)]
+                "SELECT * FROM bags WHERE path = ?", [str(user_path(path))]
             ).fetchone()
             if row is None:
                 return None
@@ -369,7 +369,7 @@ class BagIndex:
 
         Supported syntax:
             - topic:/camera/rgb — has this topic
-            - health:>80 — health score above 80
+            - health:>80 — health score above 80 (also >=, <, <= and a plain number)
             - tag:task:pick_and_place — has this tag
             - after:2025-01-01 — recorded after date
             - before:2025-06-01 — recorded before date
@@ -384,19 +384,13 @@ class BagIndex:
                 conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
                 params.append(topic)
             elif token.startswith("health:"):
-                expr = token[7:]
-                if expr.startswith(">"):
-                    conditions.append("b.health_score > ?")
-                    params.append(int(expr[1:]))
-                elif expr.startswith("<"):
-                    conditions.append("b.health_score < ?")
-                    params.append(int(expr[1:]))
-                elif expr.startswith(">="):
-                    conditions.append("b.health_score >= ?")
-                    params.append(int(expr[2:]))
-                else:
-                    conditions.append("b.health_score = ?")
-                    params.append(int(expr))
+                compare = re.fullmatch(r"(>=|<=|>|<|=?)(\d+)", token[7:])
+                if compare is None:
+                    raise ValueError(f"Can't read {token!r}. Write a score from 0 to 100, "
+                                     f"such as health:>80, health:<=50 or health:100.")
+                op, score = compare.groups()
+                conditions.append(f"b.health_score {op or '='} ?")  # one of the five above
+                params.append(int(score))
             elif token.startswith("tag:"):
                 tag = token[4:]
                 key, _, value = tag.partition(":")
@@ -417,7 +411,7 @@ class BagIndex:
                 params.append(f"%{token}%")
 
         # SAFETY: see list_bags — `conditions` is constructed from string
-        # literals only; user input flows through `params`.
+        # literals and a whitelisted operator; user input flows through `params`.
         where = " AND ".join(conditions) if conditions else "1=1"
         with self._lock:
             rows = self.conn.execute(f"""
@@ -727,4 +721,5 @@ def _parse_date_to_ns(date_str: str) -> int:
             return int(dt.timestamp() * 1e9)
         except ValueError:
             continue
-    raise ValueError(f"Cannot parse date: {date_str}")
+    raise ValueError(f"Can't read the date {date_str!r}. Write it as 2025-01-31, 2025-01 "
+                     f"or 2025-01-31T12:00:00 (UTC).")

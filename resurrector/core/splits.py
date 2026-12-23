@@ -24,6 +24,9 @@ import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from resurrector.core.paths import user_path
+from resurrector.core.transforms import check_rate
+
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
 
@@ -131,6 +134,8 @@ def split_export(
     check_topics(bag_frame, topics)
     if not topics:
         raise ValueError("No topics selected, so nothing was exported.")
+    if downsample_hz is not None:
+        check_rate(downsample_hz, "The downsample rate")
     if strategy == "stratified":
         raise NotImplementedError(
             "stratified split is not yet supported (v0.6+ candidate). "
@@ -148,7 +153,7 @@ def split_export(
             "contiguous run of frames, and a random split scatters them. "
             "Use --split-strategy time."
         )
-    output = Path(output)
+    output = user_path(output)
     created = first_missing_dir(output)
     output.mkdir(parents=True, exist_ok=True)
     run = _split_export_time if strategy == "time" else _split_export_random
@@ -190,7 +195,9 @@ def _split_export_time(
     cursor_sec = 0.0
     written = 0
     for split_name, end_sec in boundaries:
-        sliced = bag_frame.time_slice(cursor_sec, end_sec)
+        # A slice leaves out the message at its end, so the last split is open.
+        last = split_name == boundaries[-1][0]
+        sliced = bag_frame.time_slice(cursor_sec, None if last else end_sec)
         try:
             Exporter().export(
                 bag_frame=sliced,
@@ -254,16 +261,18 @@ def _split_export_random(
     """
     import numpy as np
     import polars as pl
-    from resurrector.core.exceptions import EmptyExportError, LargeTopicError
+    from resurrector.core.exceptions import EmptyExportError
     from resurrector.core.export import (
-        NUMPY_HARD_CAP,
         Exporter,
         bag_label,
+        check_numpy_cap,
         nonempty_chunks,
         synced_chunks,
         topic_chunks,
     )
 
+    if format == "numpy":
+        check_numpy_cap(bag_frame, topics, downsample_hz)
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
 
@@ -273,12 +282,6 @@ def _split_export_random(
         streams = []
         for topic in topics:
             view = bag_frame[topic]
-            if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
-                raise LargeTopicError(
-                    topic_name=view.name,
-                    message_count=view.message_count,
-                    threshold=NUMPY_HARD_CAP,
-                )
             streams.append((
                 topic.lstrip("/").replace("/", "_"),
                 lambda view=view: topic_chunks(view, downsample_hz),

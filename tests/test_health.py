@@ -129,7 +129,7 @@ class TestEmptyTopicAndTimesOnEverySurface:
         bf.info()
         out = capsys.readouterr().out
         assert "EMPTY" in self.line(out, "/tf") and "OK" in self.line(out, "/joint_states")
-        row = next(r for r in bf._repr_html_().split("<tr") if ">/tf<" in r)
+        row = next(r for r in bf._repr_html_().replace("<wbr>", "").split("<tr") if ">/tf<" in r)
         assert "empty" in row and "\u2705" not in row
 
     @pytest.mark.parametrize("command", ["info", "quicklook"])

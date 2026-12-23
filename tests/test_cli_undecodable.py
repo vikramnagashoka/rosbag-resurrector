@@ -50,11 +50,12 @@ class TestExportWithoutATerminal:
         assert "--decoders PATH" in r.output and "--skip-undecodable" in r.output
         assert _files(out) == []
 
-    def test_skip_undecodable(self, bag, tmp_path):
+    def test_skip_undecodable(self, bag, tmp_path, caplog):
         out = tmp_path / "out"
         r = runner.invoke(app, ["export", str(bag), "-o", str(out), "--skip-undecodable"])
         assert r.exit_code == 0, r.output
         assert "Left out /gizmo" in r.output
+        assert "Left out" not in caplog.text  # said once, not again by the library
         assert _files(out) == ["widget.parquet"]
 
     def test_skip_with_nothing_left(self, bag, tmp_path):

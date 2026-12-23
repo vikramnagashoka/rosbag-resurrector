@@ -53,6 +53,30 @@ class TestClassifyTopics:
         names = {g.name for g in groups}
         assert "MySensors" in names
 
+    def test_custom_patterns_win_over_the_built_in_groups(self):
+        # Would have caught: the README's own override example having no effect.
+        groups = classify_topics(
+            ["/my_sensor/imu", "/custom_lidar/points", "/scan", "/zzz"],
+            custom_patterns={"MyRobot Sensors": ["/my_sensor", "/custom_lidar"]},
+        )
+        assert groups == [
+            TopicGroup("MyRobot Sensors", ["/custom_lidar/points", "/my_sensor/imu"]),
+            TopicGroup("Perception", ["/scan"]),
+            TopicGroup("Other", ["/zzz"]),
+        ]
+
+    def test_a_custom_group_named_like_a_built_in_replaces_it(self):
+        custom = {"State": ["/arm"], "Other": ["/scratch"]}
+        assert get_topic_group("/arm/joint", custom) == "State"
+        assert get_topic_group("/imu/data", custom) == "Other"
+        assert classify_topics(["/scratch", "/imu/data"], custom) == [
+            TopicGroup("Other", ["/imu/data", "/scratch"])]
+
+    def test_a_single_pattern_needs_no_list(self):
+        # Would have caught: a string read as letters, so that "/" matched every topic.
+        assert get_topic_group("/arm/x", {"Arm": "/arm"}) == "Arm"
+        assert get_topic_group("/leg/x", {"Arm": "/arm"}) == "Other"
+
     def test_tf_group(self):
         topics = ["/tf", "/tf_static"]
         groups = classify_topics(topics)
@@ -72,3 +96,21 @@ class TestGetTopicGroup:
 
     def test_unknown(self):
         assert get_topic_group("/random_thing") == "Other"
+
+    @pytest.mark.parametrize("topic, group", [
+        # Would have caught: /hand found inside /handheld_cam, /tf inside /tflite.
+        ("/handheld_cam", "Other"), ("/tflite/out", "Other"), ("/clockwise", "Other"),
+        ("/hand", "Control"), ("/hands", "Control"), ("/left/hand_state", "Control"), ("/hand2", "Control"),
+        ("/scan", "Perception"), ("/robot/scan_filtered", "Perception"), ("/scanner/status", "Other"),
+        ("/camera0/image_raw", "Perception"), ("/cameraFront/x", "Perception"), ("/IMU/Data", "State"),
+        ("/rgbd/points2", "Perception"), ("/navigation/status", "Navigation"),
+        ("/navsat/fix", "Navigation"), ("/planner/plan", "Navigation"), ("/goal_pose", "Navigation"),
+        ("/controller_manager/x", "Control"), ("/odometry/filtered", "State"), ("/tf_static", "Transforms"),
+        ("/diagnostics_agg", "Diagnostics"),
+    ])
+    def test_patterns_match_whole_words(self, topic, group):
+        assert get_topic_group(topic) == group
+
+    def test_a_pattern_without_a_slash_matches_a_word_anywhere(self):
+        assert get_topic_group("/front_wrist/x", {"Arm": ["wrist"]}) == "Arm"
+        assert get_topic_group("/wristwatch", {"Arm": ["wrist"]}) == "Other"

@@ -3,7 +3,7 @@
 Demonstrates: end-to-end use of the v0.3.1 dashboard.
 
 Run:
-    python examples/05_dashboard_walkthrough.py
+    python examples/15_dashboard_walkthrough.py
 
 What you'll see: the dashboard server starts in a subprocess, the
 sample bag gets indexed, your browser opens to the bag's Explorer page,

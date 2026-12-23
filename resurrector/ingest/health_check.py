@@ -225,6 +225,10 @@ class TopicHealthState:
     # The caller named the rate: a topic that never reaches it is slow, not irregular.
     expected: bool = False
 
+    # Judging a time slice: the topic has messages before it, or after it.
+    runs_before: bool = False
+    runs_after: bool = False
+
     count: int = 0
     first_ts: int = 0
     last_ts: int = 0  # latest log time
@@ -625,6 +629,7 @@ def finalize_state(
     bag_end_ns: int,
     config: HealthConfig,
     expected_hz: float | None = None,
+    part: str = "bag",
 ) -> TopicHealth:
     """Judge what's left in the buffer and turn a topic's state into its result.
 
@@ -637,7 +642,8 @@ def finalize_state(
     if state.count == 0:
         return TopicHealth(topic=topic, score=100, empty=True, issues=[HealthIssue(
             check_name="topic_completeness", severity=Severity.INFO,
-            message="Recorded no messages", topic=topic,
+            message=("No messages in this time slice" if state.runs_before or state.runs_after
+                     else "Recorded no messages"), topic=topic,
         )])
     if state.count < 2 or _is_latched(topic):
         return TopicHealth(topic=topic, score=100)
@@ -650,7 +656,7 @@ def finalize_state(
         else _result("message_rate_stability", 100, []),
         _gap_result(state, topic) if has_rate else _result("time_gaps", 100, []),
         _order_result(state, topic),
-        _completeness_result(state, topic, bag_start_ns, bag_end_ns, config, bool(has_rate))
+        _completeness_result(state, topic, bag_start_ns, bag_end_ns, config, bool(has_rate), part)
         if uneven is None else _result("topic_completeness", 100, []),
         _size_result(state, topic, config) if uneven is None else _result("message_size_anomalies", 100, []),
     ]
@@ -789,7 +795,7 @@ def _order_result(state: TopicHealthState, topic: str) -> tuple[HealthResult, fl
 
 def _completeness_result(
     state: TopicHealthState, topic: str, bag_start_ns: int, bag_end_ns: int,
-    config: HealthConfig, has_rate: bool,
+    config: HealthConfig, has_rate: bool, part: str,
 ) -> tuple[HealthResult, float]:
     """Whether the topic covers the recording, give or take its own interval.
 
@@ -806,23 +812,23 @@ def _completeness_result(
     unsure = not has_rate or (state.last_ts - bag_start_ns <= tolerance and state.count < 20)
     severity = Severity.INFO if unsure else Severity.WARNING
     issues, uncovered = [], 0
-    if delay > tolerance and not unsure:
+    if delay > tolerance and not unsure and not state.runs_before:
         uncovered += delay
         issues.append(HealthIssue(
             check_name=check,
             severity=severity,
-            message=f"Topic starts {delay / 1e9:.1f}s after bag start",
+            message=f"Topic starts {delay / 1e9:.1f}s after {part} start",
             topic=topic,
             start_time_sec=bag_start_ns / 1e9,
             end_time_sec=state.first_ts / 1e9,
             details={"delay_sec": delay / 1e9},
         ))
-    if early > tolerance:
+    if early > tolerance and not state.runs_after:
         uncovered += early
         issues.append(HealthIssue(
             check_name=check,
             severity=severity,
-            message=(f"Topic ends {early / 1e9:.1f}s before bag end"
+            message=(f"Topic ends {early / 1e9:.1f}s before {part} end"
                      + (f". With {state.count} messages, that may be all it had to send" if unsure else "")),
             topic=topic,
             start_time_sec=state.last_ts / 1e9,
@@ -961,11 +967,13 @@ class HealthChecker:
         bag_start_ns: int,
         bag_end_ns: int,
         expected_frequencies: dict[str, float] | None = None,
+        part: str = "bag",
     ) -> BagHealthReport:
         """Turn states filled with ``update_state`` into the report.
 
         The bag's score is the average of its topics', leaving out those
         that recorded nothing. A bag without a single message scores 0.
+        ``part`` is what the messages call it: a bag, or a time slice.
         """
         all_results: list[HealthResult] = []
         all_issues: list[HealthIssue] = []
@@ -978,6 +986,7 @@ class HealthChecker:
                 bag_end_ns=bag_end_ns,
                 config=self.config,
                 expected_hz=expected_frequencies.get(topic) if expected_frequencies else None,
+                part=part,
             )
             topic_healths[topic] = th
             all_results.extend(th.results)
@@ -990,7 +999,7 @@ class HealthChecker:
         else:
             bag_score = 0
             all_issues.insert(0, HealthIssue(
-                "topic_completeness", Severity.ERROR, "The bag has no messages"))
+                "topic_completeness", Severity.ERROR, f"The {part} has no messages"))
 
         return BagHealthReport(
             score=bag_score,

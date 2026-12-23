@@ -112,6 +112,18 @@ def test_a_field_named_timestamp_ns_does_not_replace_the_bag_time(tmp_path):
     assert synced["cam__v"].to_list() == pytest.approx(times)
 
 
+def test_a_registered_decoder_can_return_timestamp_ns(tmp_path):
+    from resurrector.ingest.parser import register_decoder, unregister_decoder
+
+    bag = write(tmp_path / "r.mcap", {"/f": scalars([0, 1])})
+    register_decoder("t/msg/F", lambda raw: {"timestamp_ns": 5, "data": 1.0})
+    try:
+        df = BagFrame(bag)["/f"].to_polars()
+    finally:
+        unregister_decoder("t/msg/F")
+    assert df["timestamp_ns"].to_list() == [T0, T0 + S] and df["msg.timestamp_ns"].to_list() == [5, 5]
+
+
 def test_imu_covariances_are_in_the_message_not_the_table(tmp_path):
     imu = {"header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "abc"},
            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}, "orientation_covariance": [-1.0] + [0.0] * 8,
@@ -142,6 +154,22 @@ class TestCountsAndRates:
         assert {n: t.frequency_hz for n, t in info.items()} == {
             "/whole": 100.0, "/late": 10.0, "/early": 50.0, "/slow": 0.0667, "/latched": None, "/once": None}
         assert (info["/late"].first_time_ns, info["/late"].last_time_ns) == (T0 + 20 * S, T0 + 30 * S)
+
+    def test_chunks_that_overlap_in_time(self, tmp_path):
+        """Would catch: taking a topic's first message from the first chunk
+        that has it, when a later chunk holds an earlier one."""
+        buf = io.BytesIO()
+        w = Writer(buf, chunk_size=60)  # a chunk is written once it holds two messages
+        w.start()
+        sid = w.register_schema("t/msg/F", "ros2msg", F64.encode())
+        a, b = (w.register_channel(topic, "cdr", sid) for topic in ("/a", "/b"))
+        for cid, sec in [(b, 0), (a, 5), (b, 1), (a, 2), (a, 9), (b, 3), (a, 6), (b, 10)]:
+            w.add_message(cid, T0 + sec * S, b"\0\1\0\0" + bytes(8), T0 + sec * S)
+        w.finish()
+        (tmp_path / "o.mcap").write_bytes(buf.getvalue())
+        info = {t.name: t for t in BagFrame(tmp_path / "o.mcap").topics}
+        assert [(t.first_time_ns - T0) // S for t in info.values()] == [2, 0]
+        assert [(t.last_time_ns - T0) // S for t in info.values()] == [9, 10]
 
     def raw(self, path, channels, per_channel, **kw):
         buf = io.BytesIO()

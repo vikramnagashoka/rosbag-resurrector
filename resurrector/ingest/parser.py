@@ -25,6 +25,7 @@ from mcap.exceptions import McapError
 from mcap.reader import make_reader
 
 from resurrector.core.exceptions import UndecodableTopic, UnreadableBagError
+from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
@@ -152,7 +153,7 @@ class MCAPParser:
     """Parser for MCAP format files (ROS2 default)."""
 
     def __init__(self, path: str | Path):
-        self.path = Path(path)
+        self.path = user_path(path)
         if not self.path.exists():
             raise FileNotFoundError(f"MCAP file not found: {self.path}")
         self._bodies: dict[str, str] | None = None
@@ -177,7 +178,7 @@ class MCAPParser:
             summary = _summary(f, _reader(f))
         if summary is None:
             return []
-        wanted = None if topics is None else set(topics)
+        wanted = None if topics is None else {topics} if isinstance(topics, str) else set(topics)
         found: dict[str, UndecodableTopic] = {}
         for channel in summary.channels.values():
             if wanted is not None and channel.topic not in wanted:
@@ -393,7 +394,9 @@ class MCAPParser:
         ):
             yield channel.topic, log_time, size
 
-    def iter_timing(self) -> Iterator[tuple[str, int, int, int | None]]:
+    def iter_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> Iterator[tuple[str, int, int, int | None]]:
         """Yield ``(topic, log_time_ns, payload_size, header_stamp_ns)`` in file order.
 
         For the health checks: like :meth:`iter_sizes`, but in the order the
@@ -415,20 +418,28 @@ class MCAPParser:
             topics = {cid: ch.topic for cid, ch in summary.channels.items()}
             if fast_mcap.can_read(summary):
                 prefix = {cid: _STAMP_BYTES if s else 0 for cid, s in stamped.items()}
-                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(f, summary, prefix):
+                for log_time, _, cid, _, _, data, size, _ in fast_mcap.iter_file_order(
+                    f, summary, start_time_ns, end_time_ns, prefix,
+                ):
                     yield topics[cid], log_time, size, _header_stamp_ns(data) if stamped[cid] else None
                 return
-            for _, channel, msg in reader.iter_messages(log_time_order=False):
+            for _, channel, msg in reader.iter_messages(
+                start_time=start_time_ns, end_time=end_time_ns, log_time_order=False,
+            ):
                 yield (channel.topic, msg.log_time, len(msg.data),
                        _header_stamp_ns(msg.data) if stamped.get(channel.id) else None)
 
-    def typical_timing(self) -> dict[str, tuple[float, float]]:
+    def typical_timing(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> dict[str, tuple[float, float]]:
         """``{topic: (median interval in ns, median payload size)}`` from a
         sample of the message index (no messages are read). Topics with few
         messages in the sample, and files without an index, are left out."""
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            return fast_mcap.typical_timing(f, summary) if fast_mcap.can_read(summary) else {}
+            if not fast_mcap.can_read(summary):
+                return {}
+            return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
 
     def iter_rows(
         self,
@@ -1335,7 +1346,7 @@ def resolve_bag_path(path: str | Path) -> Path:
     """The file to open for ``path``.
 
     A rosbag2 directory recorded with MCAP storage opens as the ``.mcap``
-    file inside it. Anything else is returned unchanged.
+    file inside it. Anything else is returned with ``~`` expanded.
 
     Raises:
         ValueError: the directory is split into several MCAP files; each
@@ -1343,7 +1354,7 @@ def resolve_bag_path(path: str | Path) -> Path:
     """
     from resurrector.ingest.scanner import ros2_mcap_files
 
-    path = Path(path)
+    path = user_path(path)
     if not path.is_dir():
         return path
     files = ros2_mcap_files(path)

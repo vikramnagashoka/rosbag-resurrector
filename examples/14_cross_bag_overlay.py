@@ -3,7 +3,7 @@
 Demonstrates: ``resurrector/core/cross_bag.py`` :func:`align_bags_by_offset`.
 
 Run:
-    python examples/04_cross_bag_overlay.py
+    python examples/14_cross_bag_overlay.py
 
 What you'll see: two synthetic bags overlaid on a relative time axis,
 then the same overlay with a 0.5s offset applied to the second bag —
@@ -22,7 +22,7 @@ from resurrector.core.cross_bag import align_bags_by_offset
 
 
 def main() -> None:
-    header("04 — Cross-bag overlay")
+    header("14 — Cross-bag overlay")
     out = ensure_output_dir()
 
     # Make a second bag so we have something to overlay.

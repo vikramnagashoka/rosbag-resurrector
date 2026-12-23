@@ -584,8 +584,10 @@ async def get_topic_data(
                 view = bf[topic_name]
         except KeyError:
             raise HTTPException(404, f"Topic '{topic_name}' not found")
+        except ValueError as e:  # a window that ends before it starts
+            raise HTTPException(400, str(e))
 
-        # Use the index-recorded message_count as `total` instead of
+        # message_count counts headers at most (for a window), instead of
         # materializing the topic just to count rows. This is the
         # streaming hot path — never call view.to_polars() here.
         total = view.message_count

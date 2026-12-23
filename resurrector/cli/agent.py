@@ -17,9 +17,10 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
+from resurrector.cli.app import App
 from resurrector.cli.jsonout import emit_json, json_option
 
-agent_app = typer.Typer(
+agent_app = App(
     help="Add Resurrector's MCP server and skills to Claude Code, Codex, Cursor or VS Code Copilot.",
     no_args_is_help=True,
     rich_markup_mode="markdown",

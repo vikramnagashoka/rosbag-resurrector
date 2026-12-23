@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from resurrector.core.copilot import explain_time_range
+from resurrector.core.paths import user_path
 
 
 @dataclass
@@ -321,7 +322,7 @@ def generate_incident_report(
     content = render_html(data) if fmt == "html" else render_markdown(data)
     out = None
     if output_path is not None:
-        out = str(output_path)
+        out = str(user_path(output_path))
         Path(out).write_text(content, encoding="utf-8")
     return IncidentReportResult(
         content=content, format=fmt,

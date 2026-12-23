@@ -401,6 +401,62 @@ class TestTypicalTiming:
         assert th.issues[-1].details["missing"] == 60
 
 
+@pytest.fixture(scope="module", params=["uncompressed", "no index"])
+def sliceable(request, tmp_path_factory):
+    topics = {
+        "/ref": every(100, 60),
+        "/quiet": silent(every(100, 60), 18, 32),   # silent over 20 s and 30 s
+        "/late": every(100, 35, start=25),
+        "/died": every(100, 25),
+        "/faster": np.concatenate([every(100, 30), every(200, 30, start=30)]),
+        "/once": every(1, 2),
+    }
+    messages = sorted((int(t), topic) for topic, times in topics.items() for t in times)
+    return BagFrame(write_bag(tmp_path_factory.mktemp("slice") / "b.mcap",
+                              [(topic, t, None) for t, topic in messages], **FILES[request.param]))
+
+
+class TestTimeSlices:
+    """``bf.time_slice(a, b).health_report()`` judges what lies in the slice."""
+
+    def test_an_edge_is_not_a_late_start_or_an_early_end(self, sliceable):
+        """Would catch: a slice whose edge falls in a topic's silence told that the
+        topic started late, with 'Start all nodes before recording begins'."""
+        for a, b in [(0, 20), (30, 60), (5, 15)]:
+            r = sliceable.time_slice(a, b).health_report()
+            assert r.topic_scores["/quiet"].score == 100 and r.topic_scores["/quiet"].issues == []
+            assert r.topic_scores["/ref"].issues == [] and r.recommendations == []
+
+    def test_a_topic_that_began_or_ended_inside_is_told(self, sliceable):
+        r = sliceable.time_slice(20, 40).health_report()
+        messages = {t: [i.message for i in r.topic_scores[t].issues] for t in ("/late", "/died")}
+        if sliceable.metadata.topics[0].first_time_ns is None:  # no index to tell when a topic began
+            assert messages == {"/late": [], "/died": []}
+        else:
+            assert messages == {"/late": ["Topic starts 5.0s after time slice start"],
+                                "/died": ["Topic ends 15.0s before time slice end"]}
+
+    def test_the_slice_has_its_own_usual_interval(self, sliceable):
+        """Would catch: a slice judged by the rate of the whole bag: the first half
+        of a topic that later doubles its rate read as 30 s of rate drop."""
+        for a, b in [(0, 29), (31, 60)]:
+            assert sliceable.time_slice(a, b).health_report().topic_scores["/faster"].issues == []
+
+    def test_a_topic_with_messages_elsewhere_did_record_some(self, sliceable):
+        r = sliceable.time_slice(10, 15).health_report()
+        assert [i.message for i in r.topic_scores["/once"].issues] == ["No messages in this time slice"]
+        assert r.topic_scores["/once"].empty and r.score == 100
+
+    def test_reads_only_the_slice(self, sliceable):
+        lo, hi = T0 + 20 * SEC, T0 + 31 * SEC
+        parser = sliceable._parser
+        got = list(parser.iter_timing(lo, hi))
+        assert got == [m for m in parser.iter_timing() if lo <= m[1] < hi] and got
+        if typical := parser.typical_timing(lo, hi):
+            assert {t: ns for t, (ns, _) in typical.items()} == dict.fromkeys(
+                ("/ref", "/late", "/died", "/faster"), 10_000_000.0)
+
+
 @pytest.fixture(scope="module")
 def suite(tmp_path_factory):
     bags = generate_test_suite(tmp_path_factory.mktemp("suite"))
