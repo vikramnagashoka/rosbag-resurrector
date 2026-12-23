@@ -310,6 +310,19 @@ class TestWithoutRclpy:
         text = live.rclpy_problem()
         assert "Python 3.8" in text and "venv" in text
 
+    def test_the_desktop_app_cannot_use_a_sourced_ros(self, monkeypatch):
+        """Would catch: app users told to source ROS 2 and try again. The app's own
+        Python never sees it, so the second try fails too."""
+        from resurrector.core.capabilities import get_capabilities
+        (self.root / "jazzy/share/rclpy").mkdir(parents=True)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        for sourced in (False, True):
+            if sourced:
+                monkeypatch.setenv("ROS_DISTRO", "jazzy")
+                monkeypatch.setenv("AMENT_PREFIX_PATH", "/opt/ros/jazzy")
+            for text in (live.rclpy_problem(), get_capabilities()["bridge_live"].install_command):
+                assert "desktop app can't load" in text and "pip install rosbag-resurrector" in text
+
     def test_the_server_refuses_to_start(self):
         with pytest.raises(ImportError, match="Live mode requires rclpy"):
             with TestClient(create_bridge_app(mode="live")):

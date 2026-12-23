@@ -50,14 +50,20 @@ Optional extras unlock specific features (vision/CLIP, live ROS 2 bridge, additi
 
 ### Standalone binaries
 
-Pre-built single-file binaries are attached to every [GitHub release](https://github.com/vikramnagashoka/rosbag-resurrector/releases) — useful if you want to install without setting up Python at all.
+Every [GitHub release](https://github.com/vikramnagashoka/rosbag-resurrector/releases) has two downloads that need no Python:
+
+| Download | Runs on |
+|---|---|
+| `.deb` | Ubuntu 22.04 or later and Debian 12 or later, on x86-64 |
+| `.dmg` | macOS 14 or later, on Apple silicon (M1 and newer) |
+
+On anything else (an Intel Mac, ARM Linux, Windows, an older release) install with pip as above. The standalone copies can't load the [optional extras](#optional-extras), and the bridge's live mode doesn't work in them; `resurrector doctor` prints the command that installs a copy that can.
 
 **Ubuntu / Debian (`.deb`):**
 
 ```bash
 curl -LO https://github.com/vikramnagashoka/rosbag-resurrector/releases/latest/download/rosbag-resurrector_amd64_latest.deb
-sudo dpkg -i rosbag-resurrector_amd64_latest.deb
-sudo apt-get install -f   # resolve any missing system libraries
+sudo apt install ./rosbag-resurrector_amd64_latest.deb
 ```
 
 The `_latest` filename always points to the newest release. For a specific version, browse the [releases page](https://github.com/vikramnagashoka/rosbag-resurrector/releases) and download the version-tagged `rosbag-resurrector_X.Y.Z_amd64.deb`.
@@ -80,20 +86,29 @@ sudo mkdir -p /usr/local/bin
 sudo ln -sf "/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector" /usr/local/bin/resurrector
 ```
 
-> **Note:** the macOS binary isn't notarized yet, so on first launch you'll need to right-click → Open and confirm.
+> **If macOS won't open the app:** it isn't notarized by Apple, so a copy downloaded with a browser is blocked the first time. Try to open it, close the message, then go to System Settings > Privacy & Security, scroll down and choose **Open Anyway**. Each version you download asks once.
 
-For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance. The standalone binaries shine when you want a one-file deployable.
+The first start after installing can take up to 20 seconds while macOS checks the app. After that, commands start in about a second.
 
-To build them from a checkout, run these from the repo root in a venv:
+For repeated installs across many machines, `pip install rosbag-resurrector` is still the path of least resistance.
+
+To build them from a checkout you need Node.js 18 or newer, and on macOS `brew install create-dmg`. On Ubuntu 24.04, this installs everything:
+
+```bash
+sudo apt install python3-venv libpython3-dev binutils make ruby nodejs npm
+sudo gem install fpm
+```
+
+Then run these from the repo root, in a venv:
 
 ```bash
 (cd resurrector/dashboard/app && npm ci && npm run build)   # the dashboard
 pip install -e . pyinstaller
-make -C packaging macos    # on macOS; needs brew install create-dmg
-make -C packaging ubuntu   # on Linux; needs sudo gem install fpm
+make -C packaging macos    # on macOS
+make -C packaging ubuntu   # on Linux
 ```
 
-The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
+The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`. That `.deb` is for your machine's processor and runs on your release or a newer one. The one we publish is built on Ubuntu 22.04 so that it starts there too: after building the dashboard, `make -C packaging ubuntu-release` does that in Docker and needs no other package. `make -C packaging test-deb` then installs and starts it on Ubuntu 22.04, 24.04 and Debian 12.
 
 ## Use with your agent
 
