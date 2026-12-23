@@ -37,12 +37,15 @@ from resurrector.core.paths import (
     resurrector_home, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
+from resurrector.dashboard.docs_page import add_docs
 
 app = FastAPI(
     title="RosBag Resurrector",
     description="Interactive dashboard for rosbag analysis",
     version="0.1.0",
+    docs_url=None, redoc_url=None,
 )
+add_docs(app)
 
 app.add_middleware(
     CORSMiddleware,
@@ -2038,14 +2041,12 @@ def _get_bridge_state():
 def _bridge_log_path(port: int) -> Path:
     """File that receives a dashboard-launched bridge's stderr.
 
-    ``~/.resurrector/logs/bridge-<port>.log`` unless
+    ``logs/bridge-<port>.log`` in Resurrector's folder, unless
     ``RESURRECTOR_BRIDGE_LOG_DIR`` points elsewhere. One file per port,
     truncated on every start, so it holds a single session's startup
     errors, tracebacks and warnings.
     """
-    log_dir = os.environ.get(
-        "RESURRECTOR_BRIDGE_LOG_DIR", str(Path.home() / ".resurrector" / "logs"),
-    )
+    log_dir = os.environ.get("RESURRECTOR_BRIDGE_LOG_DIR") or resurrector_home() / "logs"
     return Path(log_dir) / f"bridge-{port}.log"
 
 
@@ -2074,13 +2075,13 @@ def _open_bridge_log(port: int) -> tuple[Path, Any]:
         return Path(fallback), os.fdopen(fd, "wb")
 
 
-def _last_error_line(path: Path, max_bytes: int = 8192) -> str:
-    """Last line of ``path`` that isn't uvicorn INFO/DEBUG chatter.
+def _startup_error(path: Path, max_bytes: int = 8192) -> str:
+    """Why the bridge that logged to ``path`` exited, as it said it.
 
-    For a crash that's the exception line of the traceback; for a port
-    bind failure it's uvicorn's ERROR line, which is followed by INFO
-    shutdown lines. Rich box borders are stripped. Returns "" if the
-    file is missing or nothing qualifies.
+    A crash's exception without its traceback, else uvicorn's last ERROR
+    line, else everything the command printed: its messages can have several
+    lines, and the last one alone can be about something else. uvicorn's
+    INFO and DEBUG lines are left out. Returns "" if nothing is left.
     """
     try:
         with open(path, "rb") as f:
@@ -2089,11 +2090,14 @@ def _last_error_line(path: Path, max_bytes: int = 8192) -> str:
             tail = f.read().decode(errors="replace")
     except OSError:
         return ""
-    for line in reversed(tail.splitlines()):
-        line = line.strip(" \t│╭╮╰╯─")
-        if line and not line.startswith(("INFO:", "DEBUG:")):
-            return line[:500]
-    return ""
+    lines = [line.rstrip() for line in tail.splitlines()
+             if line.strip() and not line.startswith(("INFO:", "DEBUG:"))]
+    if "Traceback (most recent call last):" in lines:
+        after = len(lines) - lines[::-1].index("Traceback (most recent call last):")
+        lines = lines[next((i for i in range(after, len(lines)) if not lines[i].startswith(" ")), after):]
+    elif errors := [line for line in lines if line.startswith("ERROR:")]:
+        lines = errors[-1:]
+    return "\n".join(lines).strip()[:1000]
 
 
 async def _stop_bridge_process(proc: Any, grace_s: float) -> None:
@@ -2136,12 +2140,18 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         "mode": "playback" | "live",
         "bag_path": "..."          # required for playback
         "topics": ["/imu/data"]    # required for live
-        "speed": 1.0               # optional for playback
-        "port": 9090               # optional
+        "speed": 1.0               # optional for playback, 0.1 to 20
+        "port": 9090               # optional, 1024 to 65535
       }
+
+    The bridge listens on 127.0.0.1: like the dashboard it has no password.
+    To let another machine connect, run ``resurrector bridge ... --host
+    0.0.0.0`` in a terminal.
     """
     import subprocess
     import socket
+    from resurrector.bridge.playback import check_speed
+    from resurrector.bridge.server import port_problem
     payload = payload or {}
     mode = payload.get("mode")
     if mode not in {"playback", "live"}:
@@ -2154,6 +2164,7 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         from resurrector.core.capabilities import get_capabilities
         cap = get_capabilities()["bridge_live"]
         if not cap.available:
+            from resurrector.bridge.live import rclpy_problem
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2161,14 +2172,17 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
                     "capability": "bridge_live",
                     "install_command": cap.install_command,
                     "description": cap.description,
-                    "message": (
-                        "Live mode requires rclpy (ROS 2 Python client). "
-                        "Install ROS 2 first."
-                    ),
+                    "message": rclpy_problem() or "Live mode requires rclpy, the ROS 2 Python client.",
                 },
             )
 
-    port = int(payload.get("port", _BRIDGE_DEFAULT_PORT))
+    port = payload.get("port", _BRIDGE_DEFAULT_PORT)
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise HTTPException(400, "Give the bridge a port from 1024 to 65535, e.g. 9090.")
+    try:
+        speed = check_speed(float(payload.get("speed", 1.0)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Give a playback speed from 0.1 to 20, e.g. 2.")
 
     state = _get_bridge_state()
     if state["process"] and state["process"].poll() is None:
@@ -2178,14 +2192,8 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
             f"Stop it first.",
         )
 
-    # Pre-flight: is the port already bound by something else?
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError as e:
-            raise HTTPException(
-                409, f"Port {port} is already in use: {e}",
-            )
+    if problem := port_problem("127.0.0.1", port):
+        raise HTTPException(409, problem)
 
     cmd = _bridge_command(mode)
     if mode == "playback":
@@ -2194,8 +2202,7 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
             raise HTTPException(400, "'bag_path' is required for playback mode")
         _validate_path(bag_path)
         cmd.append(str(bag_path))
-        if "speed" in payload:
-            cmd.extend(["--speed", str(payload["speed"])])
+        cmd.extend(["--speed", str(speed)])
         # No terminal to ask in: stream what can be decoded, with the
         # definitions this dashboard has loaded.
         from resurrector.ingest.custom_decoders import loaded_paths
@@ -2209,16 +2216,15 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         for t in topics:
             cmd.extend(["--topic", str(t)])
 
-    cmd.extend(["--port", str(port)])
+    cmd.extend(["--host", "127.0.0.1", "--port", str(port)])
     cmd.append("--no-browser")  # don't open a viewer; the dashboard IS the viewer
 
-    # Plain traceback instead of typer's Rich box, so the log's last line
-    # is the exception itself.
-    env = {**os.environ, "_TYPER_STANDARD_TRACEBACK": "1"}
+    # Plain traceback instead of typer's Rich box, and no line breaks in the
+    # middle of a message, so the log can be quoted as it is.
+    env = {**os.environ, "_TYPER_STANDARD_TRACEBACK": "1", "COLUMNS": "1000"}
     # Nothing in the dashboard reads the bridge's output, so it must never
-    # go to a PIPE: uvicorn writes an access-log line per request to
-    # stdout, and once ~64 KB sat undrained the bridge's next write()
-    # blocked its event loop for good. stdout (access log + banner) is
+    # go to a PIPE: once ~64 KB sat undrained there, the bridge's next
+    # write() blocked its event loop for good. stdout (the banner) is
     # discarded; stderr (startup errors, tracebacks, warnings) goes to a
     # file, which can't back up.
     try:
@@ -2240,10 +2246,10 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     while time.time() < deadline:
         rc = proc.poll()
         if rc is not None:
-            cause = _last_error_line(log_path) or "no error output"
+            cause = _startup_error(log_path) or "no error output"
             raise HTTPException(
                 500,
-                f"Bridge exited during startup (exit code {rc}): {cause}. "
+                f"Bridge exited during startup (exit code {rc}): {cause}\n"
                 f"Full log: {log_path}",
             )
         try:
