@@ -24,6 +24,8 @@ import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from resurrector.core.topic_names import safe_names
+
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
 
@@ -271,6 +273,7 @@ def _split_export_random(
         streams = [("synced", lambda: synced_chunks(bag_frame, topics, sync_method, downsample_hz))]
     else:
         streams = []
+        names = safe_names(topics, files=True)
         for topic in topics:
             view = bag_frame[topic]
             if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
@@ -280,7 +283,7 @@ def _split_export_random(
                     threshold=NUMPY_HARD_CAP,
                 )
             streams.append((
-                topic.lstrip("/").replace("/", "_"),
+                names[topic],
                 lambda view=view: topic_chunks(view, downsample_hz),
             ))
 

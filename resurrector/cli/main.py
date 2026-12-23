@@ -858,7 +858,8 @@ def export(
     )] = Path("./export"),
     sync: Annotated[Optional[str], typer.Option("--sync",
         help="Sync method to time-align selected topics: 'nearest', "
-             "'interpolate', 'sample_and_hold'. Overrides the preset's "
+             "'interpolate', 'sample_and_hold'. 'nearest' matches samples "
+             "within 50 ms; the others have no limit. Overrides the preset's "
              "sync_method if --preset is set. Ignored for lerobot, which "
              "always resamples onto its fps grid. e.g. --sync nearest",
     )] = None,
@@ -2120,7 +2121,7 @@ def dataset_add_version(
     )] = "parquet",
     sync_method: Annotated[Optional[str], typer.Option("--sync",
         help="Optional time-alignment method for the included topics: "
-             "nearest, interpolate, sample_and_hold. Ignored for lerobot "
+             "nearest (within 50 ms), interpolate, sample_and_hold. Ignored for lerobot "
              "(always resampled onto its fps grid). e.g. --sync nearest",
     )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
@@ -2409,7 +2410,7 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb \
               -f jpeg --every-n 5 -o ./frames_thin
     """
-    from resurrector.core.export import Exporter
+    from resurrector.core.export import Exporter, frames_name
 
     bf = _open_bag(path)
     images = [t.name for t in bf.metadata.topics if bf[t.name].is_image_topic]
@@ -2425,7 +2426,7 @@ def export_frames_cmd(
     exporter = Exporter()
     try:
         if video:
-            target = output if output.suffix else output / f"{topic.lstrip('/').replace('/', '_')}.mp4"
+            target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
             result = exporter.export_video(
                 bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
             console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
