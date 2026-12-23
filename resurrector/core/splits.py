@@ -192,7 +192,9 @@ def _split_export_time(
     cursor_sec = 0.0
     written = 0
     for split_name, end_sec in boundaries:
-        sliced = bag_frame.time_slice(cursor_sec, end_sec)
+        # A slice leaves out the message at its end, so the last split is open.
+        last = split_name == boundaries[-1][0]
+        sliced = bag_frame.time_slice(cursor_sec, None if last else end_sec)
         try:
             Exporter().export(
                 bag_frame=sliced,

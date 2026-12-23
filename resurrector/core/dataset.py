@@ -47,7 +47,7 @@ class BagRef:
         path: Filesystem path to the source bag.
         topics: Topics to include from this bag, or ``None`` for all topics.
         start_time: Time-slice start, e.g. ``"10s"`` or ``5.0``. ``None`` = bag start.
-        end_time: Time-slice end, same format.
+        end_time: Time-slice end, same format. ``None`` = bag end.
 
     Example::
 
@@ -516,8 +516,11 @@ class DatasetManager:
                 bf.metadata  # reads the MCAP summary, where a file that isn't one fails
             except UnreadableBagError as e:  # name it as the version does
                 raise UnreadableBagError(ref_dict["path"], e.reason) from e
-            if ref_dict.get("start_time") and ref_dict.get("end_time"):
-                bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
+            # Either end may be open; 0 is a time, an empty text isn't one.
+            start, end = (None if ref_dict.get(k) == "" else ref_dict.get(k)
+                          for k in ("start_time", "end_time"))
+            if start is not None or end is not None:
+                bf = bf.time_slice(start, end)
             bags.append(bf)
 
         def ref_topics(ref_dict: dict[str, Any], bf) -> list[str]:
