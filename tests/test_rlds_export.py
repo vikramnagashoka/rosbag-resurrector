@@ -89,7 +89,8 @@ def test_missing_values_and_late_fields(tf, tmp_path):
     starts late missing from the steps before it, which tfds can't read."""
     chunks = [
         pl.DataFrame({"timestamp_ns": [0, 1], "f": [None, 1.5], "s": [None, "a"], "i": [None, 7], "n": [None, None]}),
-        pl.DataFrame({"timestamp_ns": [2], "late": [9.0], "late_text": ["z"], "n": [3.0]}),
+        pl.DataFrame({"timestamp_ns": [2], "late": [9.0], "late_text": ["z"], "n": [3.0],
+                      "late_int": [5], "late_bool": [True]}),
     ]
     assert _write(chunks, tmp_path / "d") == []
     [episode] = read_rlds(tmp_path / "d")
@@ -100,6 +101,9 @@ def test_missing_values_and_late_fields(tf, tmp_path):
     _same(steps["observation/n"], [NAN, NAN, 3.0])
     _same(steps["observation/late"], [NAN, NAN, 9.0])
     assert steps["observation/late_text"] == ["", "", "z"]
+    # Integers and booleans have no "missing", so they become floats.
+    _same(steps["observation/late_int"], [NAN, NAN, 5.0])
+    _same(steps["observation/late_bool"], [NAN, NAN, 1.0])
 
 
 def test_columns_no_type_holds_are_reported(tf, tmp_path):
@@ -188,6 +192,32 @@ def test_an_episode_too_big_for_a_record_writes_nothing(tf, bags, tmp_path, monk
     with pytest.raises(EpisodeTooLargeError, match=r"fewer topics.*--downsample.*--format parquet"):
         BagFrame(bags[0]).export(topics=["/imu/data"], format="rlds", output=tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_a_too_big_episode_stops_while_the_bag_is_read(tf, tmp_path, monkeypatch):
+    """Would catch: reading a whole 100 GB bag to disk before saying it
+    can't fit in one record."""
+    monkeypatch.setattr(rlds_export, "MAX_RECORD_BYTES", 10_000)
+    read = []
+
+    def chunks():
+        for i in range(100):
+            read.append(i)
+            yield pl.DataFrame({"timestamp_ns": range(i * 100, i * 100 + 100)})
+
+    with pytest.raises(EpisodeTooLargeError):
+        _write(chunks(), tmp_path / "d")
+    assert len(read) < 20
+
+
+def test_the_size_check_counts_the_encoded_values(tf, tmp_path, monkeypatch):
+    """Would catch: a record over the limit because negative integers take
+    10 bytes each, not the 1 byte counted while reading."""
+    monkeypatch.setattr(rlds_export, "MAX_RECORD_BYTES", 9_000)
+    chunks = [pl.DataFrame({"timestamp_ns": range(500), "v": [-1] * 500})]
+    with pytest.raises(EpisodeTooLargeError):
+        _write(chunks, tmp_path / "d")
+    _write([c.with_columns(v=pl.lit(1)) for c in chunks], tmp_path / "e")
 
 
 def test_no_messages_is_an_error(tf, bags, tmp_path):
