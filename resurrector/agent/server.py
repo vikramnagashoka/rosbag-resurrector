@@ -670,8 +670,7 @@ def parse_skill(text: str) -> tuple[dict[str, Any], str]:
 
     Reads the YAML subset skills use: ``key: value`` (plain or quoted),
     block scalars (``>``, ``|``, with ``-``), and one level of nested keys
-    (``metadata:``). PyYAML isn't a dependency. Raises ``ValueError``
-    without frontmatter.
+    (``metadata:``). Raises ``ValueError`` without frontmatter.
     """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
