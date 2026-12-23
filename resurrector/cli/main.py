@@ -156,7 +156,7 @@ def _index_reason(path: Path, e: Exception) -> str:
     msg = str(e)
     who = index_holder(e)
     if who:
-        return (f"{who} has it open, such as resurrector watch or the dashboard. "
+        return (f"{who} has it open, such as a Python session or a dataset export. "
                 f"Try again when it's done, or pass another index with --db.")
     if path.is_dir():
         return (f"it's a folder. Pass an index file with --db, "
@@ -166,18 +166,28 @@ def _index_reason(path: Path, e: Exception) -> str:
     return (msg.removeprefix("IO Error: ").splitlines() or [type(e).__name__])[0]
 
 
+# How long a command waits for an index another program has open: on its way
+# in, and with a bag already read (minutes, for a big one) and only its row to write.
+_INDEX_WAIT_SEC = 2.0
+_INDEX_WRITE_WAIT_SEC = 30.0
+
+
+def _db_path(db: Path | None) -> Path:
+    from resurrector.core.paths import default_index_path
+
+    return Path(db) if db else default_index_path()
+
+
 def _open_db(cls, db: Path | None, **options):
     """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
     one-line error on stderr and exit 1 when its DuckDB file can't be
     opened: locked by another process, a folder, damaged, not a DuckDB file."""
     import duckdb
 
-    from resurrector.core.paths import default_index_path
-
     try:
         return cls(db, **options) if db else cls(**options)
     except (duckdb.Error, OSError) as e:
-        path = Path(db) if db else default_index_path()
+        path = _db_path(db)
         err_console.print(
             f"[red]Can't open the index {rich_escape(str(path))}: "
             f"{rich_escape(_index_reason(path, e))}[/red]"
@@ -330,7 +340,7 @@ def scan(
     import duckdb
 
     from resurrector.core.exceptions import bag_problem
-    from resurrector.ingest.indexer import index_bag
+    from resurrector.ingest.indexer import BagIndex, index_bag
     from resurrector.ingest.scanner import BAG_EXTENSIONS
     from resurrector.cli.formatters import create_progress
 
@@ -357,7 +367,9 @@ def scan(
     total_bags = len(files) + skipped
     console.print(f"Found [cyan]{total_bags}[/cyan] bag file(s)")
 
-    index = _open_index(db)
+    # Open only while a bag is written, never while one is read: that takes
+    # minutes, and the dashboard and other commands need the index meanwhile.
+    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
     failed = skipped
     indexed = 0
     try:
@@ -365,10 +377,17 @@ def scan(
             task = progress.add_task("Indexing bags...", total=len(files))
             for scanned_file in files:
                 try:
-                    index_bag(index, scanned_file, frame_offsets=not skip_frame_index)
+                    index_bag(lambda: BagIndex(db, wait_sec=_INDEX_WRITE_WAIT_SEC), scanned_file,
+                              frame_offsets=not skip_frame_index)
                     indexed += 1
                 except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
                     raise KeyboardInterrupt from None
+                except duckdb.IOException as e:  # the next bag couldn't be written either
+                    err_console.print(f"[red]Can't write to the index: "
+                                      f"{rich_escape(_index_reason(_db_path(db), e))}[/red]")
+                    err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
+                                      "run it again for the rest.[/yellow]")
+                    raise typer.Exit(1)
                 except Exception as e:
                     failed += 1
                     err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
@@ -376,10 +395,10 @@ def scan(
                     _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
                 progress.advance(task)
     except KeyboardInterrupt:
-        index.close()
         console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); run it again for the rest.[/yellow]")
         raise typer.Exit(130)
 
+    index = _open_index(db, wait_sec=_INDEX_WRITE_WAIT_SEC)
     total = index.count()
     index.close()
     _log_to_file(logging.INFO, f"Indexed {total_bags - failed} of {total_bags} bag(s). The index holds {total}.")
@@ -2222,6 +2241,7 @@ def watch(
     import duckdb
 
     from resurrector.core.exceptions import bag_problem
+    from resurrector.ingest.indexer import BagIndex, OnDemandIndex, index_holder
     from resurrector.ingest.indexer import index_bag as write_bag
     from resurrector.ingest.scanner import scan_path
     from resurrector.cli.formatters import health_badge
@@ -2242,18 +2262,28 @@ def watch(
             err_console.print(f"[yellow]Can't read {rich_escape(str(p))}: {rich_escape(_os_reason(e))}. "
                               f"Trying again every {interval}s.[/yellow]")
 
+    # Open only while a bag is written: held for as long as watch runs, the
+    # index would be closed to the dashboard and every other command.
+    def open_index() -> BagIndex:
+        return BagIndex(db, wait_sec=_INDEX_WRITE_WAIT_SEC)
+
     def index_bag(scanned) -> None:
         try:
-            _, report = write_bag(index, scanned)
+            _, report = write_bag(open_index, scanned)
             console.print(f"  Indexed: {len(report.topic_scores)} topics, health: ", end="")
             console.print(health_badge(report.score))
         except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
             raise KeyboardInterrupt from None
+        except duckdb.IOException as e:
+            tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
+            who = index_holder(e)
+            why = f"{who} has it open." if who else _index_reason(_db_path(db), e)
+            err_console.print(f"  [yellow]Can't write to the index: {rich_escape(why)} Trying again.[/yellow]")
         except Exception as e:
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
 
     def up_to_date(scanned) -> bool:
-        bag = index.get_bag_by_path(scanned.path)
+        bag = OnDemandIndex(open_index).get_bag_by_path(scanned.path)
         return (bag is not None and bag["health_score"] is not None
                 and bag["fingerprint"] == scanned.fingerprint and bag["mtime"] == scanned.mtime)
 
@@ -2261,7 +2291,7 @@ def watch(
         return scanned.fingerprint, scanned.mtime, scanned.size_bytes
 
     existing, _ = _scan_path(path, on_skip=skip)
-    index = _open_index(db)
+    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
     # What each bag looked like when it was last indexed or tried. A bag that
     # failed (cut off mid-write, still recording) is tried again once it changes.
     tried = {str(f.path): signature(f) for f in existing}
@@ -2311,8 +2341,6 @@ def watch(
                 index_bag(scanned)
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
-    finally:
-        index.close()
 
 
 from resurrector.cli.agent import agent_app  # noqa: E402  (`resurrector agent install / uninstall / status`)
@@ -2955,11 +2983,6 @@ def index_frames_cmd(
         raise typer.Exit(1)
     if total_frames:
         console.print(f"[green]Indexed {total_frames} frames from {indexed_bags} bag(s).[/green]")
-
-
-# How long a command waits for another program to let go of the index. The
-# dashboard holds it for the length of a request.
-_INDEX_WAIT_SEC = 2.0
 
 
 def _index_result(r) -> str:

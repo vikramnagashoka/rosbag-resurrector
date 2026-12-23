@@ -764,7 +764,7 @@ test.describe('Copy-paste commands name this install', () => {
 })
 
 test.describe('Index open in another process', () => {
-  const HELD = 'The index is open in Python (PID 4242), such as resurrector watch or a Python session.'
+  const HELD = 'The index is open in Python (PID 4242), such as a Python session or a dataset export.'
   const PAGES = [
     { path: '/classic', empty: 'No bags indexed yet' },
     { path: '/classic/compare-runs', empty: /No bags indexed/ },

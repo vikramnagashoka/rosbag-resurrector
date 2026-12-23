@@ -374,6 +374,80 @@ def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag,
         index.close()
 
 
+def _other_program_opens(db) -> None:
+    """Another process opens the index to write; raises if it can't."""
+    done = subprocess.run(
+        [sys.executable, "-c", "import duckdb, sys; duckdb.connect(sys.argv[1]).close()", str(db)],
+        capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("command", ["watch", "scan"])
+def test_other_programs_can_use_the_index_meanwhile(command, tmp_path, good_bag, monkeypatch):
+    # Would catch: watch holding the index for as long as it runs, and scan
+    # while it reads a bag, so the dashboard and every other command said it
+    # was busy for minutes or days.
+    from resurrector.core.bag_frame import BagFrame
+
+    db = tmp_path / "index.db"
+    during = []
+
+    def meanwhile(*args):
+        _other_program_opens(db)
+        during.append(args)
+
+    report = BagFrame.health_report
+
+    def reading_a_bag(self, *args, **kwargs):
+        meanwhile("reading")
+        return report(self, *args, **kwargs)
+
+    monkeypatch.setattr(BagFrame, "health_report", reading_a_bag)
+    if command == "watch":
+        _stop_after_polls(monkeypatch, 2, between=meanwhile)
+    result = _run(command, good_bag.parent, "--db", db)
+    assert result.exit_code == 0, result.output
+    assert len(during) == (2 if command == "watch" else 1), result.output
+
+
+def test_watch_tries_again_when_the_index_was_busy(tmp_path, good_bag, monkeypatch):
+    # Would catch: a bag that settled while a dataset export had the index
+    # never being indexed, because watch marks each version of it as tried.
+    import resurrector.cli.main as cli
+    from resurrector.ingest.indexer import BagIndex
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    db = tmp_path / "index.db"
+    monkeypatch.setattr(cli, "_INDEX_WRITE_WAIT_SEC", 0.0)
+    holder = None
+
+    def between(n):
+        nonlocal holder
+        if n == 1:
+            shutil.copy(good_bag, folder / "new.mcap")
+        elif n == 2:  # the next check finds it settled, and the index taken
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import duckdb, sys; c = duckdb.connect(sys.argv[1]); "
+                                       "print('ready', flush=True); sys.stdin.read()", str(db)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            assert holder.stdout.readline().strip() == "ready"
+        elif n == 3:
+            holder.stdin.close()
+            holder.wait()  # with a timeout it would poll with the sleep this test counts
+
+    _stop_after_polls(monkeypatch, 6, between=between)
+    result = _run("watch", folder, "--db", db, "--interval", "0")
+    assert result.exit_code == 0, result.output
+    assert result.stderr.count("Can't write to the index: ") == 1
+    assert result.stdout.count("Indexed: ") == 1
+    index = BagIndex(db)
+    try:
+        assert index.get_bag_by_path((folder / "new.mcap").resolve())["health_score"] is not None
+    finally:
+        index.close()
+
+
 def _watch(monkeypatch, polls):
     """Run `watch` with scan_path answering from ``polls`` (the first scan,
     then one per poll) and Ctrl+C after the last poll."""

@@ -344,7 +344,7 @@ def _index_problem(exc: duckdb.IOException) -> str:
     holder = index_holder(exc)
     if holder is None:
         return f"Can't open the index: {str(exc).splitlines()[0]}"
-    return (f"The index is open in {holder}, such as resurrector watch or a Python session. "
+    return (f"The index is open in {holder}, such as a Python session or a dataset export. "
             f"Close that, or try again when it's done.")
 
 
