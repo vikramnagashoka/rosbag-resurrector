@@ -13,9 +13,6 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 
 interface Props {
   bagId: number
-  // First-message timestamp of the bag in nanoseconds; bookmarks are
-  // timestamp_ns absolute, but we display them relative to first.
-  firstTimestampNs: number
   // Callback when a user clicks a bookmark to jump to its location.
   // The parent decides how wide a window to render around the click.
   onJumpToTimestampSec?: (relativeSec: number) => void
@@ -29,7 +26,6 @@ interface Props {
 
 export default function BookmarksPanel({
   bagId,
-  firstTimestampNs,
   onJumpToTimestampSec,
   annotations,
   loading = false,
@@ -58,9 +54,7 @@ export default function BookmarksPanel({
   }
 
   function handleJump(a: Annotation) {
-    if (onJumpToTimestampSec) {
-      onJumpToTimestampSec((a.timestamp_ns - firstTimestampNs) / 1e9)
-    }
+    onJumpToTimestampSec?.(a.t_sec)
   }
 
   return (
@@ -72,7 +66,7 @@ export default function BookmarksPanel({
         padding: 12,
         height: 'fit-content',
         position: 'sticky',
-        top: 12,
+        top: 64,   // under the navigation bar
       }}
     >
       <div
@@ -96,6 +90,7 @@ export default function BookmarksPanel({
         value={search}
         onChange={e => setSearch(e.target.value)}
         placeholder="Search bookmarks..."
+        aria-label="Search bookmarks"
         style={{
           width: '100%',
           background: '#0d1117',
@@ -129,7 +124,15 @@ export default function BookmarksPanel({
           {filtered.map(a => (
             <div
               key={a.id}
+              role="button"
+              tabIndex={0}
               onClick={() => handleJump(a)}
+              onKeyDown={e => {
+                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault()
+                  handleJump(a)
+                }
+              }}
               style={{
                 padding: '6px 8px',
                 borderLeft: '3px solid #f85149',
@@ -144,7 +147,7 @@ export default function BookmarksPanel({
             >
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
-                  t={((a.timestamp_ns - firstTimestampNs) / 1e9).toFixed(3)}s
+                  t={a.t_sec.toFixed(3)}s
                 </span>
                 <button
                   onClick={e => handleDelete(a.id, e)}
@@ -157,6 +160,7 @@ export default function BookmarksPanel({
                     padding: 0,
                   }}
                   title="Delete bookmark"
+                  aria-label={`Delete bookmark ${a.text}`}
                 >
                   ✕
                 </button>
