@@ -121,7 +121,7 @@ jobs:
         run: make ubuntu-release VERSION=${{ steps.version.outputs.version }}
 
       - name: Smoke the frozen executable (MCP handshake, agent install --print)
-        run: python packaging/smoke_frozen.py dist/ubuntu/resurrector
+        run: python packaging/smoke_frozen.py dist/ubuntu/resurrector/resurrector
 
       - name: Install and start the .deb on Ubuntu 22.04, 24.04 and Debian 12
         working-directory: packaging

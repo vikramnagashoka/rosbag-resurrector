@@ -69,15 +69,16 @@ obfuscate:
 # naming them keeps `resurrector mcp` working if an import moves behind
 # importlib. `make smoke-frozen` checks the result.
 #
-# The .deb ships one file. The macOS app is a folder: a onefile executable
-# unpacks its libraries on every start and macOS scans each new copy, which
-# took 11 to 21 s per command. --windowed is what makes PyInstaller lay that
-# folder out as an .app codesign accepts (libraries in Contents/Frameworks,
-# data in Contents/Resources); the command still uses the terminal.
-LAYOUT_macos := --onedir --windowed --noconfirm
-LAYOUT_ubuntu := --onefile
+# --onedir, because a onefile executable unpacks its libraries (400 MB) into
+# the temp folder on every start: 2 to 5 s per command on Linux, and 11 to 21 s
+# on macOS, which also scans each new copy. --windowed is what makes
+# PyInstaller lay the folder out as an .app codesign accepts (libraries in
+# Contents/Frameworks, data in Contents/Resources); the command still uses
+# the terminal.
+LAYOUT_macos := --onedir --noconfirm --windowed
+LAYOUT_ubuntu := --onedir --noconfirm
 EXE_macos := $(DIST)/macos/resurrector.app/Contents/MacOS/resurrector
-EXE_ubuntu := $(DIST)/ubuntu/resurrector
+EXE_ubuntu := $(DIST)/ubuntu/resurrector/resurrector
 
 check-dashboard:
 	@test -f "$(SRC)/dashboard/static/index.html" || { \

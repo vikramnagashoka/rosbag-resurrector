@@ -73,6 +73,23 @@ class TestSelfCommand:
         assert invocation.self_command() == [sys.executable]
         assert invocation.this_executable() == Path(sys.executable)
 
+    def test_the_deb_names_its_usr_bin_link(self, tmp_path, monkeypatch):
+        """Would catch: an agent's server entry naming /usr/lib/rosbag-resurrector/..., which
+        stops working if a later package moves its files."""
+        exe = tmp_path / "lib" / "rosbag-resurrector" / "resurrector"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", str(exe))
+        link = tmp_path / "resurrector"
+        monkeypatch.setattr(invocation, "FROZEN_LINK", link)
+        assert invocation.self_command() == [str(exe)]
+        link.symlink_to(exe)
+        assert invocation.self_command() == [str(link)] and invocation.this_executable() == link
+        link.unlink()
+        link.symlink_to(tmp_path / "gone")
+        assert invocation.this_executable() == exe
+
     @pytest.mark.parametrize("theirs", ["/opt/ros/jazzy/lib", None])
     def test_programs_the_deb_starts_get_the_users_library_path(self, monkeypatch, theirs):
         """Would catch: `ros2` and `mcap` started from the .deb loading its bundled, older

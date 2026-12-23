@@ -1,9 +1,8 @@
 #!/bin/bash
 # Create an Ubuntu .deb package from the PyInstaller output.
 #
-# Prerequisites, besides the ones for the build itself (see ../Makefile):
-#   sudo apt install ruby && sudo gem install fpm
-#   python must be the one PyInstaller is installed in (libc_needed.py uses it)
+# Prerequisites:
+#   sudo apt install binutils ruby && sudo gem install fpm
 #
 # Usage:
 #   bash packaging/ubuntu/build_deb.sh [version]   # default: pyproject.toml's
@@ -24,29 +23,29 @@ DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/([0-9])[.-]?(a|b|rc|dev)([0-9]
 
 echo "=== Building Ubuntu DEB: rosbag-resurrector_${VERSION} ==="
 
-# Check that the binary exists
-if [ ! -f "$DIST_DIR/resurrector" ]; then
-    echo "Error: $DIST_DIR/resurrector not found."
+# Check that PyInstaller's folder exists
+BUILT="$DIST_DIR/resurrector"
+if [ ! -x "$BUILT/resurrector" ]; then
+    echo "Error: $BUILT/resurrector not found."
     echo "Build it first, on Linux: make -C packaging build-base (from the repo root)."
     exit 1
 fi
 
-# Ensure binary is executable
-chmod +x "$DIST_DIR/resurrector"
-
-# Stage the command at /usr/bin: Debian packages must not install files under
+# The program and its libraries go to /usr/lib, linked from /usr/bin: Debian packages must not install files under
 # /usr/local (Policy 9.1.2). Releases up to 0.9.0 used /usr/local/bin; dpkg
 # removes that file when this package upgrades one of them, because the new
 # version no longer ships it (Policy 6.6). postinst.sh keeps the folder.
 STAGING="$DIST_DIR/deb-staging"
 rm -rf "$STAGING"
-mkdir -p "$STAGING/usr/bin"
-cp "$DIST_DIR/resurrector" "$STAGING/usr/bin/resurrector"
+mkdir -p "$STAGING/usr/bin" "$STAGING/usr/lib"
+cp -R "$BUILT" "$STAGING/usr/lib/rosbag-resurrector"
+ln -s ../lib/rosbag-resurrector/resurrector "$STAGING/usr/bin/resurrector"
+chmod -R a+rX "$STAGING"  # every user runs it, whatever this shell's umask is
 
 # PyInstaller builds for the machine it runs on, so the package is for that
 # machine's architecture and for its glibc or newer.
 ARCH="$(dpkg --print-architecture)"
-LIBC="$(python "$SCRIPT_DIR/libc_needed.py" "$DIST_DIR/resurrector")"
+LIBC="$(python3 "$SCRIPT_DIR/libc_needed.py" "$BUILT")"
 echo "Architecture: $ARCH, needs glibc $LIBC or newer"
 
 DEB="$DIST_DIR/rosbag-resurrector_${VERSION}_${ARCH}.deb"

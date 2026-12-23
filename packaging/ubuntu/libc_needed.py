@@ -1,15 +1,12 @@
-"""Print the glibc version a PyInstaller executable needs, e.g. ``2.35``.
+"""Print the glibc version a PyInstaller folder needs, e.g. ``2.35``.
 
-    python packaging/ubuntu/libc_needed.py dist/ubuntu/resurrector
+    python3 packaging/ubuntu/libc_needed.py dist/ubuntu/resurrector
 
 build_deb.sh writes it into the package's dependency on libc6, so dpkg
 refuses a machine whose glibc is too old instead of installing a command
-that can't start. The version comes from every library packed inside the
-executable, not only the executable itself: the libraries of the build
-machine (libpython, libstdc++) usually need the newest one.
-
-Needs PyInstaller (to read the archive) and objdump, which PyInstaller
-itself needs on Linux.
+that can't start. The version comes from every library in the folder, not
+only the executable: the build machine's own (libstdc++) usually need the
+newest one. Uses objdump, which PyInstaller needs on Linux too.
 """
 
 from __future__ import annotations
@@ -17,7 +14,6 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 
@@ -29,26 +25,21 @@ def versions(objdump: str) -> set[tuple[int, int]]:
     return found
 
 
-def _objdump(path: Path) -> str:
-    return subprocess.run(["objdump", "-p", str(path)], check=True, capture_output=True, text=True).stdout
+def _is_elf(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as f:
+        return f.read(4) == b"\x7fELF"
 
 
-def libc_needed(exe: Path) -> tuple[int, int]:
-    from PyInstaller.archive.readers import CArchiveReader
-
-    found = versions(_objdump(exe))
-    archive = CArchiveReader(str(exe))
-    with tempfile.TemporaryDirectory() as tmp:
-        lib = Path(tmp) / "lib"
-        for name, entry in archive.toc.items():
-            if entry[-1] not in ("b", "x"):  # packed as a library or as a data file
-                continue
-            data = archive.extract(name)
-            if data[:4] == b"\x7fELF":
-                lib.write_bytes(data)
-                found |= versions(_objdump(lib))
+def libc_needed(folder: Path) -> tuple[int, int]:
+    found: set[tuple[int, int]] = set()
+    for path in folder.rglob("*"):
+        if _is_elf(path):
+            found |= versions(subprocess.run(["objdump", "-p", str(path)], check=True, capture_output=True,
+                                             text=True).stdout)
     if not found:
-        raise SystemExit(f"Error: {exe} names no glibc version; is it a Linux executable?")
+        raise SystemExit(f"Error: no Linux program or library in {folder} names a glibc version.")
     return max(found)
 
 

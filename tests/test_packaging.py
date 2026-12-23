@@ -12,7 +12,6 @@ above the checkout.
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import re
 import shlex
@@ -21,7 +20,6 @@ import signal
 import subprocess
 import sys
 import time
-import types
 from pathlib import Path
 
 import pytest
@@ -52,22 +50,22 @@ _PACKAGING_FILES = (
 _PACKAGE_SCRIPT = {"macos": "macos/create_dmg.sh", "ubuntu": "ubuntu/build_deb.sh"}
 
 _STUBS = {
-    # Records its arguments, then writes a fake executable where --distpath says:
-    # one file, or with --onedir a folder (and with --windowed the .app beside it).
-    # Like PyInstaller, it won't replace that folder without --noconfirm.
+    # Records its arguments, then writes a fake --onedir folder where --distpath
+    # says, and with --windowed the .app beside it. Like PyInstaller, it won't
+    # replace that folder without --noconfirm.
     "pyinstaller": """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/pyinstaller.args"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --distpath) dist="$2" ;; --onedir) dir=1 ;; --windowed) app=1 ;; --noconfirm) yes=1 ;;
+    --distpath) dist="$2" ;; --windowed) app=1 ;; --noconfirm) yes=1 ;;
   esac
   shift
 done
 exe() { mkdir -p "$(dirname "$1")" && printf '#!/bin/sh\\n' > "$1" && chmod +x "$1"; }
-if [ -z "$dir" ]; then exe "$dist/resurrector"; exit; fi
 if [ -d "$dist/resurrector" ] && [ -z "$yes" ]; then echo "ERROR: The output directory is not empty" >&2; exit 1; fi
 rm -rf "$dist/resurrector" "$dist/resurrector.app"
 exe "$dist/resurrector/resurrector"
+mkdir -p "$dist/resurrector/_internal" && echo lib > "$dist/resurrector/_internal/libduckdb.so"
 [ -n "$app" ] || exit 0
 in="$dist/resurrector.app/Contents"
 exe "$in/MacOS/resurrector"
@@ -101,8 +99,8 @@ case "$1" in --force) cp "$app/Contents/Info.plist" "$STUB_LOG/signed.plist" ;; 
 [ "$1" = --print-architecture ] && echo "${STUB_ARCH:-amd64}"
 """,
     # build_deb.sh asks libc_needed.py, which has its own tests.
-    "python": """#!/bin/sh
-case "$1" in */libc_needed.py) echo 2.34 ;; *) echo "unexpected: python $*" >&2; exit 1 ;; esac
+    "python3": """#!/bin/sh
+case "$1" in */libc_needed.py) echo 2.34 ;; *) echo "unexpected: python3 $*" >&2; exit 1 ;; esac
 """,
     "docker": """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/docker.args"
@@ -258,8 +256,8 @@ def test_pyinstaller_writes_where_the_package_script_reads(checkout, env, target
         assert dest in data, args
         assert _same(cwd / data[dest], checkout / dest)
     assert {"mcp", "mcp_types", "cryptography"} <= set(_values(args, "--hidden-import")), args
-    # A onefile app unpacks itself on every start: 11 to 21 s per command on macOS.
-    assert ("--onedir" in args) == (package == "macos") and ("--onefile" in args) == (package == "ubuntu"), args
+    # A onefile executable unpacks itself on every start: 11 to 21 s per command on macOS, 2 to 5 on Linux.
+    assert "--onedir" in args and "--onefile" not in args
 
     scripts = [argv[1] for argv in _commands(result.stdout) if argv[0] == "bash"]
     if target == "build-base":
@@ -298,7 +296,9 @@ def test_package_target_packages_the_executable_it_built(checkout, env, stub_log
         # A copy that followed this link would hold the data twice and break the signature.
         assert (app / "Contents" / "Frameworks" / "skills").is_symlink()
     else:
-        assert os.access(stub_log / "fpm-staging" / "usr" / "bin" / "resurrector", os.X_OK)
+        # Through the link, with the libraries beside the program.
+        command = (stub_log / "fpm-staging" / "usr" / "bin" / "resurrector").resolve(strict=True)
+        assert os.access(command, os.X_OK) and (command.parent / "_internal" / "libduckdb.so").is_file()
         args = (stub_log / "fpm.args").read_text().splitlines()
         assert _values(args, "-v") == ["1.2.3"]
 
@@ -473,7 +473,7 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
     root = tmp_path / "repo"
     shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
     (root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1.2.3"\n')
-    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
 
     result = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
@@ -482,7 +482,8 @@ def test_deb_installs_the_command_at_usr_bin(tmp_path, env, stub_log):
 
     staged = stub_log / "fpm-staging"
     tree = sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*"))
-    assert tree == ["usr", "usr/bin", "usr/bin/resurrector"]
+    assert tree == ["usr", "usr/bin", "usr/bin/resurrector", "usr/lib", "usr/lib/rosbag-resurrector",
+                    "usr/lib/rosbag-resurrector/resurrector"]
     assert os.access(staged / "usr" / "bin" / "resurrector", os.X_OK)
 
     args = (stub_log / "fpm.args").read_text().splitlines()
@@ -504,7 +505,7 @@ def test_deb_of_a_release_candidate_sorts_before_the_release(tmp_path, env, stub
     root = tmp_path / "repo"
     shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
     (root / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
-    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
     r = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")],
                        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -521,7 +522,7 @@ def test_deb_is_for_the_machine_it_was_built_on(tmp_path, env, stub_log, arch):
     root = tmp_path / "repo"
     shutil.copytree(REPO_ROOT / "packaging" / "ubuntu", root / "packaging" / "ubuntu")
     (root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1.2.3"\n')
-    _write_exe(root / "dist" / "ubuntu" / "resurrector", "#!/bin/sh\n")
+    _write_exe(root / "dist" / "ubuntu" / "resurrector" / "resurrector", "#!/bin/sh\n")
     r = subprocess.run([BASH, str(root / "packaging" / "ubuntu" / "build_deb.sh")], cwd=tmp_path,
                        env={**env, "STUB_ARCH": arch}, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -543,37 +544,27 @@ def test_upgrade_keeps_usr_local_bin(tmp_path):
 # ---------------------------------------------------------------- the release .deb
 
 
-def _load_libc_needed():
-    spec = importlib.util.spec_from_file_location("libc_needed", REPO_ROOT / "packaging/ubuntu/libc_needed.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_libc_dependency_covers_the_packed_libraries(tmp_path, monkeypatch):
+def test_libc_dependency_covers_the_bundled_libraries(tmp_path):
     """Would catch: a dependency read from the executable alone (or typed in: it said 2.17).
     dpkg then installs a command that stops with "GLIBC_2.38 not found"."""
-    class Archive:
-        def __init__(self, path):
-            self.toc = {"libpython3.12.so.1.0": (0, 0, 0, 1, "b"), "x/data.so": (0, 0, 0, 1, "x"),
-                        "notes.txt": (0, 0, 0, 1, "x"), "main": (0, 0, 0, 1, "s")}
+    elf = b"\x7fELF"
+    for name, content in {
+        "resurrector": elf + b" GLIBC_2.2.5 GLIBC_2.17", "_internal/libstdc++.so.6": elf + b" GLIBC_2.9 GLIBC_2.35",
+        "_internal/x/ext.so": elf + b" GLIBC_2.17", "_internal/notes.txt": b"built with GLIBC_2.99",
+    }.items():
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_bytes(content)
+    # Prints the file, like objdump prints its version references.
+    _write_exe(tmp_path / "bin" / "objdump", '#!/bin/sh\nshift; tail -c +5 "$1"\n')
 
-        def extract(self, name):
-            return {"libpython3.12.so.1.0": b"\x7fELF GLIBC_2.9 GLIBC_2.35", "x/data.so": b"\x7fELF GLIBC_2.17",
-                    "notes.txt": b"built with GLIBC_2.99"}[name]
+    def needed() -> str:
+        return subprocess.run([sys.executable, str(REPO_ROOT / "packaging/ubuntu/libc_needed.py"), str(tmp_path / "app")],
+                              env={**os.environ, "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"},
+                              check=True, capture_output=True, text=True, timeout=60).stdout.strip()
 
-    monkeypatch.setitem(sys.modules, "PyInstaller", types.ModuleType("PyInstaller"))
-    monkeypatch.setitem(sys.modules, "PyInstaller.archive", types.ModuleType("PyInstaller.archive"))
-    readers = types.ModuleType("PyInstaller.archive.readers")
-    readers.CArchiveReader = Archive
-    monkeypatch.setitem(sys.modules, "PyInstaller.archive.readers", readers)
-    module = _load_libc_needed()
-    monkeypatch.setattr(module, "_objdump", lambda path: path.read_bytes().decode("latin-1"))
-    exe = tmp_path / "resurrector"
-    exe.write_bytes(b"\x7fELF GLIBC_2.2.5 GLIBC_2.17")
-    assert module.libc_needed(exe) == (2, 35)
-    exe.write_bytes(b"\x7fELF GLIBC_2.17 GLIBC_ABI_DT_RELR")
-    assert module.libc_needed(exe) == (2, 36)
+    assert needed() == "2.35"
+    (tmp_path / "app" / "_internal" / "new.so").write_bytes(elf + b" GLIBC_ABI_DT_RELR")
+    assert needed() == "2.36"
 
 
 @needs_make

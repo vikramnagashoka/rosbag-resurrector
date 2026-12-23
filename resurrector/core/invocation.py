@@ -13,7 +13,8 @@ version. So these commands name the install by full path.
 Where a running process finds itself:
 
 =====================  ==============================================
-frozen (DMG, DEB)      ``sys.executable`` is the binary
+frozen (DMG, DEB)      ``sys.executable`` is the binary, or the DEB's
+                       ``/usr/bin`` link to it
 console script         ``sys.argv[0]`` is the script, or the uv / pipx
                        link to it in their bin folder (kept unresolved:
                        the link is the path that survives an upgrade)
@@ -41,6 +42,7 @@ from pathlib import Path
 
 COMMAND = "resurrector"
 DIST = "rosbag-resurrector"
+FROZEN_LINK = Path("/usr/bin/resurrector")  # made by packaging/ubuntu/build_deb.sh
 
 # PowerShell on Windows (the default terminal there), POSIX sh elsewhere.
 WINDOWS = os.name == "nt"
@@ -72,6 +74,16 @@ def _package_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _frozen_executable() -> Path:
+    """The standalone executable, or the ``/usr/bin`` link to it where the .deb made one:
+    the path that survives an upgrade which moves the files behind it."""
+    exe = Path(sys.executable)
+    try:
+        return FROZEN_LINK if FROZEN_LINK.is_symlink() and FROZEN_LINK.samefile(exe) else exe
+    except OSError:  # a broken link
+        return exe
+
+
 def this_executable() -> Path | None:
     """The file that runs this install as ``resurrector``: the frozen binary or the console script.
 
@@ -81,7 +93,7 @@ def this_executable() -> Path | None:
     with ``python -m``).
     """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable)
+        return _frozen_executable()
     script = self_script()
     if script is not None:
         return script
@@ -116,7 +128,7 @@ def self_command() -> list[str]:
     the command runs this install even when another one is on PATH.
     """
     if getattr(sys, "frozen", False):
-        return [sys.executable]
+        return [str(_frozen_executable())]
     script = self_script()
     if script is not None:
         return [str(script)]

@@ -27,6 +27,7 @@ gem install --no-document fpm
 
 make -C /build/packaging ubuntu VERSION="$VERSION"
 
-cp /build/dist/ubuntu/resurrector /build/dist/ubuntu/*.deb /out/
+rm -rf /out/resurrector
+cp -R /build/dist/ubuntu/resurrector /build/dist/ubuntu/*.deb /out/
 # Root owns them otherwise, and the next build on the host couldn't replace them.
-chown --reference=/src /out/resurrector /out/*.deb
+chown -R --reference=/src /out/resurrector /out/*.deb
