@@ -968,6 +968,7 @@ export default function NotebookWorkspace() {
             .map(t => t.name)
             .filter(t => !(active.undecodableTopics ?? []).includes(t))}
           undecodableTopics={active.undecodableTopics ?? []}
+          imageTopics={imageTopics(active)}
           onClose={() => setExportOpen(false)}
         />
       )}

@@ -4,6 +4,7 @@ import TopicPlot from '../components/TopicPlot'
 import Timeline from '../components/Timeline'
 import HealthBadge from '../components/HealthBadge'
 import ExportDialog from '../components/ExportDialog'
+import { IMAGE_TYPES } from '../lib/imageTypes'
 import SyncView from '../components/SyncView'
 import ImageViewer from '../components/ImageViewer'
 import SceneViewer from '../components/SceneViewer'
@@ -21,10 +22,6 @@ import {
   Line, defaultColumn, drawnLine, leftOutLine, shownLines, signalsFirst, toLines,
 } from '../lib/plotSeries'
 
-const IMAGE_TYPES = new Set([
-  'sensor_msgs/msg/Image',
-  'sensor_msgs/msg/CompressedImage',
-])
 
 function formatSize(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -580,6 +577,7 @@ export default function Explorer() {
           bagId={bagId}
           availableTopics={bag.topics.map(t => t.name).filter(t => !undecodable.includes(t))}
           undecodableTopics={undecodable}
+          imageTopics={bag.topics.filter(t => IMAGE_TYPES.has(t.message_type)).map(t => t.name)}
           onClose={() => setShowExport(false)}
         />
       )}

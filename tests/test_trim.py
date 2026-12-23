@@ -113,6 +113,11 @@ class TestNothingToWrite:
                                  json={**body, "topics": ["/imu/data"], "start_sec": 50, "end_sec": 60})
         assert r.status_code == 400 and "/imu/data" in r.json()["detail"], r.text
         assert not out.parent.exists()
+        # Would catch: a camera trimmed to a table with no word about its pixels.
+        r = TestClient(app).post(f"/api/bags/{bag_id}/trim", json={**body, "topics": ["/camera/rgb"]})
+        left = [(f["topic"], f["fields"]) for f in r.json()["fields_left_out"]]
+        assert left == ([] if fmt == "mcap" else [("/camera/rgb", ["data"])]), r.text
+        assert Path(r.json()["output"]) == (out if fmt == "mcap" else out.with_suffix("")).resolve()
 
 
 class TestTrimToFormat:
@@ -139,6 +144,21 @@ class TestTrimToFormat:
             sample_bag, out_dir, 0.5, 1.5, ["/imu/data"], format="csv",
         )
         assert (out_dir / "imu_data.csv").exists()
+
+    @pytest.mark.parametrize(("fmt", "name", "folder"), [
+        ("parquet", "clip.parquet", "clip"), ("hdf5", "clip.hdf5", "clip"), ("numpy", "clip.npz", "clip"),
+        ("csv", "run_1.5s", "run_1.5s"),
+    ])
+    def test_a_table_format_gets_a_folder_of_its_own(self, sample_bag, tmp_dir, fmt, name, folder):
+        """Would catch: a trim to out/clip.parquet replacing the full
+        out/imu_data.parquet with its few rows, and out/run_1.5s taken for a
+        file, so its tables landed in out/."""
+        out = tmp_dir / "out"
+        BagFrame(sample_bag).export(topics=["/imu/data"], format=fmt, output=str(out))
+        before = {p.name: p.read_bytes() for p in out.glob("[!.]*")}
+        got = trim_to_format(sample_bag, out / name, 0.5, 1.5, ["/imu/data"], fmt)
+        assert got == out / folder and [p.stem for p in got.glob("[!.]*")] == ["imu_data"]
+        assert {p.name: p.read_bytes() for p in out.glob("[!.]*") if p.is_file()} == before
 
     def test_unsupported_format_raises(self, sample_bag, tmp_dir):
         with pytest.raises(ValueError, match="Unsupported"):

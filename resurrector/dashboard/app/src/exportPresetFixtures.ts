@@ -9,7 +9,19 @@
 // Shared by exportOptions.test.ts, exportDialogs.test.tsx and
 // e2e/interactions.spec.ts.
 
-import type { Capability, ExportPreset } from './api'
+import type { Capability, ExportLeftovers, ExportPreset } from './api'
+
+// What export, trim and dataset export add to their answer
+// (_export_leftovers in api.py): when nothing is missing, and for a topic
+// with no messages and a camera in a table.
+export const NOTHING_LEFT_OUT: ExportLeftovers = { skipped_topics: [], fields_left_out: [] }
+export const PIXELS_NOTE =
+  '1 field is not in the export: data (the pixels). The lerobot format stores the pictures as video; ' +
+  'to write them as image files: /venv/bin/resurrector export-frames /data/run.mcap -t /front'
+export const LEFT_OUT: ExportLeftovers = {
+  skipped_topics: [{ topic: '/tf', reason: 'no messages' }],
+  fields_left_out: [{ topic: '/front', fields: ['data'], note: PIXELS_NOTE }],
+}
 
 const VENV_PYTHON = '/venv/bin/python'
 // extra_install(): the command that adds the extra to this install. It is

@@ -11,7 +11,9 @@ import { ErrorToastProvider, runWithToast, useErrorToast } from './ErrorToast'
 import TrimExportPopover from './components/TrimExportPopover'
 import ClassicDatasets from './pages/Datasets'
 import NotebookDatasetsPage from './notebook/pages/DatasetsPage'
-import { EXPORT_COLUMN_FAILURES_BODY, EXPORT_COLUMN_FAILURES_MESSAGE } from './exportPresetFixtures'
+import {
+  EXPORT_COLUMN_FAILURES_BODY, EXPORT_COLUMN_FAILURES_MESSAGE, LEFT_OUT, NOTHING_LEFT_OUT, PIXELS_NOTE,
+} from './exportPresetFixtures'
 
 const failure = (url: string) => new ApiError(422, EXPORT_COLUMN_FAILURES_BODY, `POST ${url} failed (422)`)
 
@@ -46,6 +48,7 @@ function expectShownOnce(inline: HTMLElement, text: string, toastText: string) {
 describe('trim popover', () => {
   const TRIM_RESPONSE = {
     bag_id: 7, format: 'csv', start_sec: 0, end_sec: 1, output: '/data/exports/trim_1',
+    ...NOTHING_LEFT_OUT,
   }
 
   function popover(): HTMLElement {
@@ -91,6 +94,29 @@ describe('trim popover', () => {
     expect(await within(popover()).findByText('✓ /data/exports/trim_1')).toBeInTheDocument()
     expect(within(popover()).queryByTestId('export-failure')).toBeNull()
     expect(trim).toHaveBeenCalledTimes(3)
+  })
+
+  it('asks for a folder when the format writes a file per topic', async () => {
+    // Would catch: ./trimmed.csv typed, and imu_data.csv written loose in
+    // the folder around it, over a full export's file of that name. And a
+    // folder called run_1.5 losing its ".5".
+    const trim = vi.spyOn(api, 'trimRange').mockResolvedValue({ ...TRIM_RESPONSE, ...LEFT_OUT })
+    renderPopover()
+    const format = within(popover()).getByLabelText('Format')
+    const file = within(popover()).getByLabelText<HTMLInputElement>('Output file')
+    expect(file.value).toBe('./trimmed.mcap')
+    fireEvent.change(format, { target: { value: 'csv' } })
+    const folder = within(popover()).getByLabelText<HTMLInputElement>('Output folder (one file per topic)')
+    expect(folder.value).toBe('./trimmed')
+    fireEvent.change(format, { target: { value: 'mp4' } })
+    expect(file.value).toBe('./trimmed.mp4')
+    fireEvent.change(file, { target: { value: './run_1.5' } })
+    fireEvent.change(format, { target: { value: 'numpy' } })
+    expect(folder.value).toBe('./run_1.5')
+
+    fireEvent.click(exportButton())
+    expect(await within(popover()).findByTestId('export-leftovers')).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
+    expect(trim.mock.calls[0][1].output_path).toBe('./run_1.5')
   })
 
   it('announces a failure once when the popover was closed before it', async () => {
@@ -151,7 +177,7 @@ describe.each([
     vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET, OTHER] })
     vi.spyOn(api, 'exportDatasetVersion')
       .mockRejectedValueOnce(failure('/api/datasets/pick-place/versions/1.0/export'))
-      .mockResolvedValueOnce({ output: '/data/datasets/pick-place/1.0' })
+      .mockResolvedValueOnce({ output: '/data/datasets/pick-place/1.0', ...NOTHING_LEFT_OUT })
     renderPage()
     fireEvent.click(await screen.findByText('pick-place'))
     fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
@@ -167,9 +193,30 @@ describe.each([
     expectShownOnce(inline, ERROR_TEXT, ERROR_TEXT)
 
     fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
-    expect(await screen.findByText('Exported to /data/datasets/pick-place/1.0')).toBeInTheDocument()
+    expect(await screen.findByTestId('export-result')).toHaveTextContent('Exported to /data/datasets/pick-place/1.0')
     expect(screen.queryByTestId('export-failure')).toBeNull()
     expect(api.exportDatasetVersion).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps on the page where the files went and what they do not hold', async () => {
+    // Would catch: both said only by a toast that's gone in seconds, and a
+    // topic missing from some bags listed once per bag.
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    vi.spyOn(api, 'exportDatasetVersion').mockResolvedValue({
+      output: '/data/datasets/pick-place/1.0',
+      skipped_topics: [
+        ...[1, 2, 3, 4].map(i => ({ topic: '/tf', reason: 'no messages', bag: `run_${i}.mcap` })),
+        { topic: '/map', reason: 'no messages', bag: 'run_2.mcap' },
+      ],
+      fields_left_out: LEFT_OUT.fields_left_out,
+    })
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    fireEvent.click(within(versionRow('1.0')).getByRole('button', { name: 'Export' }))
+    expect(await screen.findByTestId('export-result')).toHaveTextContent('Exported to /data/datasets/pick-place/1.0')
+    const left = screen.getByTestId('export-leftovers')
+    expect(left).toHaveTextContent('No messages, so no data: /tf in 4 bags; /map in run_2.mcap.')
+    expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
   })
 
   it('keeps the error on screen when another dataset is selected', async () => {

@@ -37,6 +37,7 @@ logger = logging.getLogger("resurrector.core.trim")
 
 
 SUPPORTED_FORMATS = {"mcap", "parquet", "csv", "hdf5", "numpy", "zarr", "mp4"}
+_FILE_ENDINGS = {".mcap", ".parquet", ".csv", ".h5", ".hdf5", ".npz", ".zarr", ".mp4"}
 
 
 # rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
@@ -250,6 +251,11 @@ def trim_to_format(
     keeps what latched topics published before the window. Every other
     format time-slices the BagFrame and runs the existing Exporter, so it
     holds the window's own rows only.
+
+    ``mcap`` and ``mp4`` write the file ``output_path``. The others write one
+    file per topic, into the folder ``output_path``; one named like a file
+    (``clip.csv``) becomes the folder ``clip``, not files loose beside it.
+    Returns the file or the folder.
     """
     if format not in SUPPORTED_FORMATS:
         raise ValueError(
@@ -288,14 +294,6 @@ def trim_to_format(
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
     output_dir = user_path(output_path)
-    named_a_file = bool(output_dir.suffix)
-    if named_a_file:
-        # Caller passed a file path; we need a directory for the multi-topic
-        # exporter. Use the parent and let it write per-topic files.
-        output_dir = output_dir.parent
-    # The folder of a named file holds other things too, so it isn't
-    # treated as one export's own.
-    Exporter()._export(
-        sliced, topics, format, output_dir, tracked=not named_a_file, sync=False, downsample_hz=None,
-    )
-    return output_dir
+    if output_dir.suffix.lower() in _FILE_ENDINGS and not output_dir.is_dir():
+        output_dir = output_dir.with_suffix("")
+    return Exporter()._export(sliced, topics, format, output_dir, sync=False, downsample_hz=None)

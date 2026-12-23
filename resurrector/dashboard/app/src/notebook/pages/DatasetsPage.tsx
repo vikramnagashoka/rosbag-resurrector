@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { api, Dataset } from '../../api'
+import { api, Dataset, type ExportLeftovers as Leftovers } from '../../api'
 import { runWithToast, useErrorToast } from '../../ErrorToast'
 import { addVersionHint, useCliPrefix } from '../../lib/cliCommand'
 import NotebookPageShell from '../NotebookPageShell'
 import ExportFailure, { type DatasetExportError } from '../../components/ExportFailure'
+import ExportLeftovers, { exportedMessage } from '../../components/ExportLeftovers'
 
 // Warm-themed port of the classic Datasets page. Same workflow (list /
 // create / delete / versions / export) in the notebook paper palette.
@@ -17,6 +18,7 @@ export default function DatasetsPage() {
   const [newDesc, setNewDesc] = useState('')
   const [exportPath, setExportPath] = useState('./datasets')
   const [exportError, setExportError] = useState<DatasetExportError | null>(null)
+  const [exported, setExported] = useState<({ output: string } & Leftovers) | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const toast = useErrorToast()
 
@@ -66,6 +68,7 @@ export default function DatasetsPage() {
 
   async function handleExport(name: string, version: string) {
     setExportError(null)
+    setExported(null)
     const prefix = `Export of ${name}@${version} failed`
     const r = await runWithToast(
       toast, () => api.exportDatasetVersion(name, version, exportPath),
@@ -73,7 +76,10 @@ export default function DatasetsPage() {
       // each column and what to do.
       { errorPrefix: prefix, onError: m => setExportError({ name, version, message: `${prefix}: ${m}` }) },
     )
-    if (r) toast.push('info', `Exported to ${r.output}`)
+    if (r) {
+      setExported(r)
+      toast.push('info', exportedMessage(r.output, r))
+    }
   }
 
   return (
@@ -85,6 +91,12 @@ export default function DatasetsPage() {
       {/* Page level, not in the selected dataset's panel, so it stays on
           screen whichever dataset is selected. */}
       {exportError && <ExportFailure className="nb-export-error nb-ds-export-error" message={exportError.message} />}
+      {exported && (
+        <div className="nb-ds-export-error">
+          <div className="nb-export-result" data-testid="export-result">Exported to {exported.output}</div>
+          <ExportLeftovers className="nb-export-left" result={exported} />
+        </div>
+      )}
       <div className="nb-ds-grid">
         <div>
           {datasets.length === 0 ? (

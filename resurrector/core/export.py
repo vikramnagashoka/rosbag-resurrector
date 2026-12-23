@@ -834,7 +834,7 @@ class Exporter:
         )
 
     def _export(
-        self, bag_frame, topics, format, output_dir, *, overwrite=False, tracked=True, **settings,
+        self, bag_frame, topics, format, output_dir, *, overwrite=False, **settings,
     ) -> Path:
         from resurrector.core.output_folder import output_folder
 
@@ -843,7 +843,7 @@ class Exporter:
         about = export_about(format, topics, [bag_frame])
         with output_folder(
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
-            about=about, alone=format == "lerobot", tracked=tracked,
+            about=about, alone=format == "lerobot",
         ) as folder:
             empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
             about["skipped_topics"] = skipped_topics(empty)
@@ -1342,11 +1342,15 @@ def warn_left_out_of_export(views: Iterable) -> None:
         if not fields or key in _WARNED:
             continue
         _WARNED.add(key)
-        logger.warning(
-            "%s: %s not in the export: %s. %s", view.name,
-            "1 field is" if len(fields) == 1 else f"{len(fields)} fields are",
-            "; ".join(f"{name} ({what})" for name, what in fields.items()), _how_to_get(view),
-        )
+        logger.warning("%s: %s", view.name, left_out_text(view, fields))
+
+
+def left_out_text(view, fields: dict[str, str]) -> str:
+    """What an export of ``view`` leaves out (its :func:`fields_left_out`)
+    and what gets it, in one or two sentences."""
+    count = "1 field is" if len(fields) == 1 else f"{len(fields)} fields are"
+    named = "; ".join(f"{name} ({what})" for name, what in fields.items())
+    return f"{count} not in the export: {named}. {_how_to_get(view)}"
 
 
 def _how_to_get(view) -> str:

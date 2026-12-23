@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react'
-import { api, Dataset } from '../api'
+import { api, Dataset, type ExportLeftovers as Leftovers } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { addVersionHint, useCliPrefix } from '../lib/cliCommand'
 import ExportFailure, {
   CLASSIC_EXPORT_FAILURE_STYLE,
   type DatasetExportError,
 } from '../components/ExportFailure'
+import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE, exportedMessage } from '../components/ExportLeftovers'
 
 export default function Datasets() {
   const cliPrefix = useCliPrefix()
@@ -16,6 +17,7 @@ export default function Datasets() {
   const [newDesc, setNewDesc] = useState('')
   const [exportPath, setExportPath] = useState('./datasets')
   const [exportError, setExportError] = useState<DatasetExportError | null>(null)
+  const [exported, setExported] = useState<({ output: string } & Leftovers) | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const toast = useErrorToast()
 
@@ -80,6 +82,7 @@ export default function Datasets() {
 
   async function handleExport(name: string, version: string) {
     setExportError(null)
+    setExported(null)
     const prefix = `Export of ${name}@${version} failed`
     const r = await runWithToast(
       toast,
@@ -91,7 +94,10 @@ export default function Datasets() {
         onError: m => setExportError({ name, version, message: `${prefix}: ${m}` }),
       },
     )
-    if (r) toast.push('info', `Exported to ${r.output}`)
+    if (r) {
+      setExported(r)
+      toast.push('info', exportedMessage(r.output, r))
+    }
   }
 
   return (
@@ -133,6 +139,14 @@ export default function Datasets() {
           message={exportError.message}
           style={{ ...CLASSIC_EXPORT_FAILURE_STYLE, marginBottom: 24 }}
         />
+      )}
+      {exported && (
+        <div style={{ marginBottom: 24 }}>
+          <div data-testid="export-result" style={{ color: '#3fb950', fontSize: 13, overflowWrap: 'anywhere', marginBottom: 6 }}>
+            Exported to {exported.output}
+          </div>
+          <ExportLeftovers result={exported} style={CLASSIC_LEFTOVERS_STYLE} />
+        </div>
       )}
 
       <div

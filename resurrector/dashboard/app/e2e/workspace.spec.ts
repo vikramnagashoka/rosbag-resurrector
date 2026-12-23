@@ -302,6 +302,21 @@ test.describe('notebook: scanning a folder', () => {
     await page.getByRole('button', { name: 'Scan folder' }).click()
     await expect(page.getByRole('status')).toContainText(`No bags in ${empty}.`)
     await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toHaveCount(0)
+
+    // The classic Library said "Indexed 0 of 1 bag(s)." in a toast, and
+    // "No bags indexed yet" when a search matched none.
+    await page.goto('/classic')
+    await page.getByRole('button', { name: '+ Scan folder' }).click()
+    await page.getByPlaceholder(/^\/path\/to\/bags/).fill(broken)
+    await page.getByRole('button', { name: 'Scan', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('Indexed 0 of 1 bag. One couldn’t be read:')
+    await expect(page.getByRole('list', { name: /couldn’t be read/ }).getByRole('listitem'))
+      .toContainText(/^cut_off\.mcap: .*mcap recover/)
+    await page.getByPlaceholder(/^topic:/).fill('topic:/nope')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByText('No bags match “topic:/nope”.')).toBeVisible()
+    await page.getByRole('button', { name: 'Show all bags' }).click()
+    await expect(page.getByText(/known_values\.mcap/).first()).toBeVisible()
   })
 })
 
@@ -485,7 +500,7 @@ test.describe('classic Explorer', () => {
     expect(Math.abs(end - 18.8)).toBeLessThan(0.1)
 
     await page.getByLabel('Format').selectOption('csv')
-    await page.getByLabel('Output path').fill(join(bag.root, 'trim-out', 'late.csv'))
+    await page.getByLabel('Output folder').fill(join(bag.root, 'trim-out'))
     const trimmed = page.waitForRequest(/\/trim$/)
     await page.getByRole('button', { name: 'Export', exact: true }).last().click()
     expect((await trimmed).postDataJSON()).toMatchObject({ start_sec: start, end_sec: end, topics: ['/late_ramp'] })
@@ -563,6 +578,28 @@ test.describe('classic Explorer', () => {
     await expect(dialog).toContainText('Not exportable (no decoder): /gizmo')
     await expect(dialog.getByRole('checkbox', { name: '/gizmo' })).toHaveCount(0)
   })
+
+  for (const [name, url] of [['Explorer', '/classic/bag/'], ['notebook', '/n/nb-bag-']]) {
+    test(`${name}: an export says what it left out, and presets know the cameras`, async ({ page }) => {
+      // Would catch: /cam_a exported to a table as sizes and encodings with
+      // no word about the pixels, and a camera-only preset that picks its
+      // topics by name (neither "/cam_a" nor "/cam_b" says camera or image).
+      await page.goto(`${url}${bag.id}`)
+      await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+      const dialog = page.getByRole('dialog', { name: 'Export data' })
+      await dialog.locator('select:has(option[value="camera-only"])').selectOption('camera-only')
+      for (const [topic, on] of [['/cam_a', true], ['/cam_b', true], ['/ramp', false]] as const) {
+        await expect(dialog.getByRole('checkbox', { name: topic })).toBeChecked({ checked: on })
+      }
+      const out = join(bag.root, `cameras-${name}`)
+      await dialog.getByLabel('Output directory').fill(out)
+      await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+      await expect(dialog.getByTestId('export-result')).toContainText(`cameras-${name}`)
+      const left = dialog.getByTestId('export-leftovers')
+      await expect(left).toContainText('/cam_a: 1 field is not in the export: data (the pixels).')
+      await expect(left).toContainText('export-frames')
+    })
+  }
 
   test('one bad frame doesn’t stop the viewer, and another camera starts over', async ({ page }) => {
     // Would catch: "Could not load frame 10" staying up for every later
