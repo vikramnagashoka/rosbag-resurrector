@@ -619,9 +619,10 @@ class BagFrame:
 
     Args:
         path: Path to a bag file. Supports ``.mcap`` natively;
-            ``.bag`` (ROS 1) and ``.db3`` (ROS 2 SQLite) are
-            auto-converted to MCAP via the official ``mcap`` and
-            ``ros2 bag convert`` CLIs respectively.
+            a ``.bag`` (ROS 1), and a ``.db3`` file or its folder
+            (ROS 2 SQLite), are converted to an MCAP copy beside them the
+            first time. A ``.bag`` needs the ``[ros1]`` extra or the
+            ``mcap`` command-line tool, a ``.db3`` needs ROS 2.
 
     Example::
 
