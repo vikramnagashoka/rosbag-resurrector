@@ -98,6 +98,10 @@ class TestExactNumbers:
         for n in c["count"]:
             edges.append(edges[-1] + n)
         assert c["latitude.max"] == [latitude(b - 1) for b in edges[1:]]
+        # Exact numbers are long: when the buckets asked for don't fit, there are fewer and the result says so.
+        r = ok("read_series", {"bag": robot, "topic": "/fix", "fields": self.FIELDS, "max_points": 1000}, ctx)
+        assert r["truncated"] is True and 60 < r["buckets"] < 500 and sum(r["columns"]["count"]) == 2000
+        assert r["columns"]["ticks.max"][-1] == 2**60 + 1999
 
     def test_times_give_back_the_messages_nanoseconds(self, tmp_path, ctx):
         """AGT-09's float seconds since the epoch were up to 64 ns off, so joining on them found no row."""
