@@ -1,6 +1,7 @@
 """Tests for multi-stream temporal synchronization."""
 
 import logging
+import struct
 import tempfile
 from pathlib import Path
 
@@ -98,6 +99,106 @@ def _write_strings(path, topics: dict[str, list[float]]) -> Path:
                 w.add_message(cid, ns, b"\x00\x01\x00\x00" + len(text).to_bytes(4, "little") + text, ns, i)
         w.finish()
     return path
+
+
+def _write_int64(path, topics: dict[str, list[tuple[int, int]]]) -> Path:
+    """std_msgs/Int64 topics of (nanoseconds from the start, value)."""
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2")
+        sid = w.register_schema("std_msgs/msg/Int64", "ros2msg", b"int64 data")
+        for topic, samples in topics.items():
+            cid = w.register_channel(topic, "cdr", sid)
+            for ns, value in samples:
+                t = 1_700_000_000 * 10**9 + ns
+                w.add_message(cid, t, b"\x00\x01\x00\x00" + struct.pack("<q", value), t)
+        w.finish()
+    return path
+
+
+class TestExactNumbers:
+    BIG = 1_700_000_000_000_000_123
+
+    @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
+    def test_rounded_integers_are_named(self, tmp_dir, engine, method, caplog):
+        """EXP-09: a 64-bit id came out of a synced table changed, with no word."""
+        ms = 10**6
+        bag = _write_int64(tmp_dir / "ids.mcap", {
+            "/tick": [(i * ms, i) for i in range(50)],
+            "/ids": [(i * 10 * ms, self.BIG + i) for i in range(5)],
+            "/small": [(i * 10 * ms, 2**53) for i in range(5)],
+        })
+        bf = BagFrame(bag)
+        with caplog.at_level(logging.WARNING):
+            df = bf.sync(["/tick", "/ids", "/small"], method=method, engine=engine)
+        assert df["ids__data"][0] != self.BIG
+        named = [r.getMessage() for r in caplog.records if "2**53" in r.getMessage()]
+        assert len(named) == 1 and named[0].startswith("/ids has integers beyond +/-2**53 in data"), named
+        # The way out the warning names.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            df = bf.sync(["/tick", "/ids"], method=method, engine=engine, anchor="/ids")
+        assert df["ids__data"].to_list() == [self.BIG + i for i in range(5)]
+        assert "2**53" not in caplog.text
+
+    def test_a_synced_parquet_export_warns_too(self, tmp_dir, caplog):
+        bag = _write_int64(tmp_dir / "ids.mcap", {
+            "/tick": [(i * 10**6, i) for i in range(50)], "/ids": [(0, self.BIG)]})
+        with caplog.at_level(logging.WARNING):
+            BagFrame(bag).export(topics=["/tick", "/ids"], format="parquet", output=str(tmp_dir / "o"), sync=True)
+        assert "/ids has integers beyond +/-2**53 in data" in caplog.text
+
+    def test_interpolate_uses_exact_times(self, tmp_dir, engine):
+        """EXP-14: epoch nanoseconds as float64 step by 256 ns, so a 1 kHz ramp gave 0.3499904 for 0.35."""
+        bag = _write_int64(tmp_dir / "ramp.mcap", {
+            "/ramp": [(i * 10**6, i) for i in range(1000)],
+            "/anchor": [(i * 10**6 + 350_000, i) for i in range(999)],
+        })
+        df = BagFrame(bag).sync(["/anchor", "/ramp"], method="interpolate", anchor="/anchor", engine=engine)
+        assert df["ramp__data"].to_list() == [i + 0.35 for i in range(999)]
+
+
+class TestSlices:
+    @pytest.mark.parametrize("tolerance_ms", [None, 0, 25, 400])
+    @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
+    def test_a_slice_syncs_like_a_bag_of_only_those_messages(self, tmp_dir, engine, method, tolerance_ms):
+        """Would catch: a slice matching samples outside its range, or a method or tolerance
+        that a slice's sync ignores."""
+        ms = 10**6
+        topics = {
+            "/a": [(i * 10 * ms, i) for i in range(100)],
+            "/b": [(i * 37 * ms, i) for i in range(27) if not 10 <= i < 15],
+        }
+        lo, hi = 200 * ms, 700 * ms
+        whole = BagFrame(_write_int64(tmp_dir / "whole.mcap", topics))
+        cut = BagFrame(_write_int64(tmp_dir / "cut.mcap", {
+            t: [(ns, v) for ns, v in samples if lo <= ns < hi] for t, samples in topics.items()}))
+        args = (["/a", "/b"], method, tolerance_ms)
+        got = whole.time_slice(0.2, 0.7).sync(*args, engine=engine)
+        assert got.height == 50 and got.equals(cut.sync(*args, engine=engine))
+        # A slice of a slice too.
+        assert got.equals(whole.time_slice(0.1, 0.9).time_slice(0.1, 0.6).sync(*args, engine=engine))
+
+    def test_auto_picks_the_engine_and_anchor_by_the_slice(self, tmp_dir, monkeypatch):
+        """message_count on a slice counts the slice. Would catch: a short slice of a long topic
+        sent to the streaming engine, or anchored to a topic that is quiet in it."""
+        from resurrector.core import sync as sync_module
+        bag = write_two_joint_topics(tmp_dir / "s.mcap", 100, 0, topics=("/short", "/long"))
+        quiet = tmp_dir / "quiet.mcap"
+        _copy_without(bag, quiet, "/short", 0.0, 0.5)
+        used = []
+        for name in ("_iter_eager", "_streaming_chunks"):
+            real = getattr(sync_module, name)
+            monkeypatch.setattr(sync_module, name,
+                                lambda *a, _n=name, _r=real, **k: used.append(_n) or _r(*a, **k))
+        monkeypatch.setattr(sync_module, "LARGE_TOPIC_THRESHOLD", 60)
+        bf = BagFrame(quiet)
+        assert bf.sync(["/short", "/long"]).height == 100
+        assert bf.time_slice(0.0, 0.3).sync(["/short", "/long"]).height == 30
+        assert used == ["_streaming_chunks", "_iter_eager"]
+        for engine in ("eager", "streaming"):
+            df = bf.time_slice(0.2, 0.52).sync(["/short", "/long"], engine=engine)
+            assert df.height == 32 and df.columns[1].startswith("long__")
 
 
 class TestTolerance:

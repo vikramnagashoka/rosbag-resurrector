@@ -36,7 +36,8 @@ when the bag has messages of it elsewhere, and is left out when it has
 none; a warning names it either way. Anchor columns keep their dtype
 (Float32, UInt and Int32 included). A non-anchor integer (signed or
 unsigned) or float column (Float32 included) is Float64, with NaN,
-never null, where a row has no match or the source value is null;
+never null, where a row has no match or the source value is null; a
+warning names one with integers past 2**53, which Float64 rounds.
 ``interpolate`` makes non-anchor Booleans Float64 too. Other non-anchor
 columns (Boolean, String, List, ...) keep their dtype, null where
 unmatched.
@@ -77,9 +78,6 @@ Where the streaming engine differs from eager:
 - ``nearest`` with duplicate timestamps in a non-anchor topic:
   streaming takes the last of the duplicates; eager takes the first
   when the anchor is at or before them.
-- With no ``anchor`` given, both take the topic with the most messages:
-  eager counts those in the time range, streaming those in the whole bag
-  (skipping topics with none in the range).
 - ``out_of_order``, ``max_buffer_messages`` and ``max_lateness_ms`` apply
   to streaming only. Eager sorts each non-anchor topic and keeps anchor
   rows in recorded order. Bags are read in log-time order, so neither
@@ -429,7 +427,8 @@ def _start(
             boundary=boundary,
             chunk_size=chunk_size,
         ), None
-    anchor = anchor or _default_anchor(topic_views)
+    # The most messages in the time range, a proxy for the highest frequency.
+    anchor = anchor or max(topic_views, key=lambda t: topic_views[t].message_count)
     return _streaming_chunks(
         topic_views, names,
         anchor=anchor,
@@ -474,17 +473,29 @@ def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
 def _columns_elsewhere(view: "TopicView") -> pl.Schema | None:
     """The columns of a topic with no messages in its view's time range,
     from its first messages in the bag. None when it has none there."""
-    if not _has_range(view):
+    if not isinstance(view, TopicView) or (view._start_time_ns is None and view._end_time_ns is None):
         return None
     whole = TopicView(view._bag_path, view.name, view._topic_info)
     first = next(whole.iter_chunks(_COLUMNS_PROBE), None)
     return first.schema if first is not None and first.height else None
 
 
-def _has_range(view) -> bool:
-    return isinstance(view, TopicView) and (
-        view._start_time_ns is not None or view._end_time_ns is not None
-    )
+def _warn_rounded(topic: str, df: pl.DataFrame, warned: set[str]) -> None:
+    """Name a non-anchor topic's integer fields that Float64 can't hold
+    exactly, once each: IDs and nanosecond times come out changed."""
+    from resurrector.core.export import _beyond_float64_exact
+
+    for col, dtype in df.schema.items():
+        if (
+            dtype.is_integer() and col != "timestamp_ns" and col not in warned
+            and _beyond_float64_exact(df[col])
+        ):
+            warned.add(col)
+            log.warning(
+                "%s has integers beyond +/-2**53 in %s, and the synced table rounds them "
+                "(its columns are Float64). To keep them exact, make %s the anchor or read "
+                "it without sync.", topic, col, topic,
+            )
 
 
 def _warn_too_few(
@@ -563,6 +574,8 @@ def _iter_eager(
         anchor = max(rows, key=lambda k: rows[k])
 
     for name, df in dfs.items():
+        if name != anchor:
+            _warn_rounded(name, df, set())
         dfs[name] = df.rename({c: f"{names[name]}__{c}" for c in df.columns if c != "timestamp_ns"})
     anchor_df = dfs[anchor]
     anchor_timestamps = anchor_df["timestamp_ns"].to_numpy()
@@ -764,18 +777,6 @@ class _InterpolatePlan(_GatherPlan):
 # ---------------------------------------------------------------------------
 
 
-def _default_anchor(topic_views: dict[str, "TopicView"]) -> str:
-    """The topic with the most messages in the bag (a proxy for the highest
-    frequency) that has any in its time range. The eager engine, which has
-    read every topic, counts the messages in the range."""
-    by_count = sorted(topic_views, key=lambda k: topic_views[k].message_count, reverse=True)
-    for name in by_count:
-        view = topic_views[name]
-        if not _has_range(view) or next(view.iter_chunks(1), None) is not None:
-            return name
-    return by_count[0]
-
-
 def _streaming_chunks(
     topic_views: dict[str, "TopicView"],
     names: dict[str, str],
@@ -792,10 +793,13 @@ def _streaming_chunks(
 ) -> Iterator[pl.DataFrame]:
     """Streaming sync: bounded-memory per-topic buffers."""
     rows_read = dict.fromkeys(topic_views, 0)
+    rounded: dict[str, set[str]] = {name: set() for name in topic_views}
 
     def read(name: str) -> Iterator[pl.DataFrame]:
         for chunk in topic_views[name].iter_chunks(max(chunk_size, _MIN_READ_CHUNK)):
             rows_read[name] += chunk.height
+            if name != anchor:
+                _warn_rounded(name, chunk, rounded[name])
             yield chunk
 
     # Read ahead on each topic so the output schema is fixed before the
