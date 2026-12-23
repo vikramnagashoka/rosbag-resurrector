@@ -2019,17 +2019,16 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     out = {"bag": str(bf.path), "format": format, "path": str(final), "files": kept,
            "files_total": meta["total"], "bytes": total_bytes}
     listing = read_listing(final)
-    left = {
-        "skipped_topics": listing.get("skipped_topics", []),
-        "fields_left_out": [
-            {"topic": t, "fields": budget.cap_list(list(fields), LEFT_OUT_CAP, hint="")[0], "fields_total": len(fields)}
-            for t in listing.get("topics", []) if (fields := fields_left_out(bf[t], format))
-        ],
-    }
-    for key, entries in left.items():
+    fields = [{"topic": t, "field": f, "holds": what}
+              for t in listing.get("topics", []) for f, what in fields_left_out(bf[t], format).items()]
+    for key, entries, cap in (("skipped_topics", listing.get("skipped_topics", []), TOPIC_CAP),
+                              ("fields_left_out", fields, LEFT_OUT_CAP)):
         if entries:
-            out[key], meta = budget.cap_list(entries, TOPIC_CAP, hint="")
+            out[key], meta = budget.cap_list(entries, cap, hint="Export fewer topics at a time to see the rest.")
             out[f"{key}_total"] = meta["total"]
+            if meta.get("truncated"):
+                out[f"{key}_truncated"] = True
+                out[f"{key}_hint"] = meta["hint"]
     return {**out, **_payload_note(bf, topics, format, preset)}
 
 
