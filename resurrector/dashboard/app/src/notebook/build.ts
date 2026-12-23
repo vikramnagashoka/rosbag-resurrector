@@ -1,4 +1,5 @@
 import { Bag } from '../api'
+import { fmtDuration } from '../lib/format'
 import { bagHealth, Notebook } from './types'
 
 function basename(path: string): string {
@@ -11,13 +12,6 @@ function prettyTitle(filename: string): string {
   return filename.replace(/\.(mcap|bag|db3)$/i, '')
 }
 
-function formatDuration(sec: number): string {
-  if (sec < 60) return `${sec.toFixed(1)}s`
-  const m = Math.floor(sec / 60)
-  const s = Math.round(sec % 60)
-  return `${m}m ${String(s).padStart(2, '0')}s`
-}
-
 // The bag-derived fields of a notebook (everything except id / folderId /
 // title / cells). Shared by the starter-notebook builder and by attaching a
 // bag to a blank investigation.
@@ -27,7 +21,7 @@ export function bagFields(b: Bag) {
     bagPath: b.path,
     bagId: b.id,
     health: bagHealth(b),
-    durationLabel: formatDuration(b.duration_sec),
+    durationLabel: fmtDuration(b.duration_sec),
     durationSec: b.duration_sec,
     startNs: b.start_time_ns ?? 0,
     topicCount: b.topics.length,

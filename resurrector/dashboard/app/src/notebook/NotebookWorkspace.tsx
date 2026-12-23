@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, UndecodableTopicInfo } from '../api'
+import { api, CapabilityMap, Bag, ApiError, ScanError, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
@@ -15,6 +15,8 @@ import { buildCatalog, matchCommands, CommandEntry } from './commands'
 import CommandPalette, { PALETTE_ROWS, paletteRowId } from './CommandPalette'
 import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
+import { scanLine } from '../lib/scanSummary'
+import ScanErrors from '../components/ScanErrors'
 import CellFeed from './CellFeed'
 import ExportDialog from './ExportDialog'
 import DecoderNotice from './DecoderNotice'
@@ -77,6 +79,7 @@ export default function NotebookWorkspace() {
   const [scanPath, setScanPath] = useState('')
   const [scanBusy, setScanBusy] = useState(false)
   const [scanMsg, setScanMsg] = useState<string | null>(null)
+  const [scanErrors, setScanErrors] = useState<ScanError[]>([])
   // Bag-picker single-file upload state (per active notebook attach flow).
   const [uploadBusy, setUploadBusy] = useState(false)
   const [uploadErr, setUploadErr] = useState<string | null>(null)
@@ -360,13 +363,13 @@ export default function NotebookWorkspace() {
     ev.preventDefault()
     const path = scanPath.trim()
     if (!path || scanBusy) return
-    setScanBusy(true); setScanMsg(null)
+    setScanBusy(true); setScanMsg(null); setScanErrors([])
     try {
       const res = await api.triggerScan(path)
       const loaded = await api.listBags()
       mergeBags(loaded)
-      const failed = res.errors.length ? `, ${res.errors.length} failed` : ''
-      setScanMsg(`Indexed ${res.indexed} of ${res.scanned} bag(s)${failed}.`)
+      setScanMsg(scanLine(path, res))
+      setScanErrors(res.errors)
       if (res.indexed > 0) setScanPath('')
     } catch (e) {
       setScanMsg(e instanceof ApiError ? e.message : `Scan failed: ${String(e)}`)
@@ -600,7 +603,7 @@ export default function NotebookWorkspace() {
           <form className="nb-scan-form" onSubmit={runScan}>
             <div className="nb-scan-head">
               <span>Scan a folder for bags</span>
-              <button type="button" className="nb-scan-x" title="Close" onClick={() => { setScanOpen(false); setScanMsg(null) }}>×</button>
+              <button type="button" className="nb-scan-x" title="Close" onClick={() => { setScanOpen(false); setScanMsg(null); setScanErrors([]) }}>×</button>
             </div>
             <input
               className="nb-scan-input"
@@ -613,7 +616,8 @@ export default function NotebookWorkspace() {
             <button type="submit" className="nb-scan-go" disabled={scanBusy || !scanPath.trim()}>
               {scanBusy ? 'Scanning…' : 'Scan + import all'}
             </button>
-            {scanMsg && <div className="nb-scan-msg">{scanMsg}</div>}
+            {scanMsg && <div className="nb-scan-msg" role="status">{scanMsg}</div>}
+            <ScanErrors errors={scanErrors} className="nb-scan-errors" />
           </form>
         )}
 

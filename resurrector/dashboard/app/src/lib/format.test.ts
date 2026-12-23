@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { axisLabels, fmtValue, fmtWindow, justAfter, snapWindow } from './format'
+import { axisLabels, fmtValue, fmtWindow, justAfter, snapWindow, fmtDuration } from './format'
 
 describe('values', () => {
   it('keeps four digits of small ones and never prints NaN', () => {
@@ -29,5 +29,10 @@ describe('times', () => {
   it('ends a window just after the last message, so it is in it', () => {
     // Would catch: "Trim" on a whole topic losing its last message.
     expect([20, 4.995, 0.0005].map(justAfter)).toEqual([20.001, 4.996, 0.001])
+  })
+
+  it('never writes 60 seconds or 60 minutes', () => {
+    // Would catch: 119.7 s shown as "1m 60s".
+    expect([4.21, 59.97, 119.7, 3599.7, 11050].map(fmtDuration)).toEqual(['4.2s', '1m 00s', '2m 00s', '1h 00m', '3h 04m'])
   })
 })

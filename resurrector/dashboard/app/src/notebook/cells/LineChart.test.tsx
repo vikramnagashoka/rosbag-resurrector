@@ -32,6 +32,13 @@ it('a brush on a topic that starts at 8 s gives seconds of the bag', () => {
   wrap.getBoundingClientRect = () => ({ left: 0, width: 1000 }) as DOMRect
   fireEvent.mouseDown(wrap, { clientX: 500 })
   fireEvent.mouseMove(wrap, { clientX: 600 })
-  fireEvent.mouseUp(wrap)
+  fireEvent.mouseUp(wrap, { clientX: 600 })
   expect(onSelect).toHaveBeenCalledWith([14, 15.2])
+
+  // Would catch: a quick drag off the edge ending at its last move, so
+  // "to the end" left the end out.
+  fireEvent.mouseDown(wrap, { clientX: 500 })
+  fireEvent.mouseMove(wrap, { clientX: 900 })
+  fireEvent.mouseLeave(wrap, { clientX: 1300 })
+  expect(onSelect).toHaveBeenLastCalledWith([14, 20])
 })

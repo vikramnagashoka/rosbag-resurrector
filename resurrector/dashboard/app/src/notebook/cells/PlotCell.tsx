@@ -3,6 +3,7 @@ import { api, ExplainResult, TopicSeriesResponse } from '../../api'
 import { fmtValue, fmtWindow } from '../../lib/format'
 import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
+import FirstFew from '../FirstFew'
 import LineChart, { TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -178,11 +179,13 @@ export default function PlotCell({
                 {explain.evidence.totals.messages_in_window.toLocaleString()} msgs ·{' '}
                 {explain.evidence.totals.active_topics} active topics
               </div>
-              {explain.evidence.health_issues.slice(0, 3).map((h, i) => (
-                <div className="nb-explain-finding" key={i}>
-                  {h.severity.toUpperCase()} {h.check}{h.topic ? ` [${h.topic}]` : ''}: {h.message}
-                </div>
-              ))}
+              <FirstFew items={explain.evidence.health_issues} count={3} what="findings">
+                {(h, i) => (
+                  <div className="nb-explain-finding" key={i}>
+                    {h.severity.toUpperCase()} {h.check}{h.topic ? ` [${h.topic}]` : ''}: {h.message}
+                  </div>
+                )}
+              </FirstFew>
             </>
           )}
         </div>

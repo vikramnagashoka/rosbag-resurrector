@@ -1,3 +1,4 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { knownBag } from './knownBag'
@@ -270,6 +271,37 @@ test.describe('notebook: around the cells', () => {
     await expect(links).toHaveCount(5)
     await page.goto('/n/help')
     await expect(page.locator('#tour').getByRole('link', { name: 'Classic pages' })).toHaveAttribute('href', '/classic')
+  })
+})
+
+test.describe('notebook: scanning a folder', () => {
+  test('names each bag it couldn’t read and why, and says when there are none', async ({ page }) => {
+    // Would catch: "Indexed 0 of 1 bag(s), 1 failed." with no word on which
+    // file or how to repair it, and "Indexed 0 of 0" for a folder of photos.
+    const broken = join(bag.root, 'broken')
+    const empty = join(bag.root, 'no-bags')
+    mkdirSync(broken, { recursive: true })
+    mkdirSync(empty, { recursive: true })
+    writeFileSync(join(broken, 'cut_off.mcap'), readFileSync(join(bag.root, 'known_values.fixture')).subarray(0, 5000))
+
+    await page.goto('/n')
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /Scan folder/ }).click()
+    const form = page.locator('.nb-scan-form')
+    await form.locator('.nb-scan-input').fill(broken)
+    await form.locator('.nb-scan-go').click()
+    await expect(form.getByRole('status')).toHaveText('Indexed 0 of 1 bag. One couldn’t be read:')
+    await expect(form.getByRole('listitem')).toContainText(/^cut_off\.mcap: .*mcap recover/)
+
+    await page.goto('/n/library')
+    const path = page.getByPlaceholder(/scan a folder/)
+    await path.fill(broken)
+    await page.getByRole('button', { name: 'Scan folder' }).click()
+    await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toContainText(/^cut_off\.mcap: /)
+    await path.fill(empty)
+    await page.getByRole('button', { name: 'Scan folder' }).click()
+    await expect(page.getByRole('status')).toContainText(`No bags in ${empty}.`)
+    await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toHaveCount(0)
   })
 })
 

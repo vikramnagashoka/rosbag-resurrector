@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
 import { fmtSec, fmtValue } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
+import { isMac } from '../CopyCommand'
 import LineChart from './LineChart'
 
 // `query` cell body — the free-form exploration cell. The user writes their
@@ -128,7 +129,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
           Polars: <code>pl.col()</code>, <code>pl.lit()</code>, arithmetic, <code>.abs()</code>, <code>.diff()</code>, <code>.rolling_mean(N)</code>, <code>.pow(2)</code>… (imports + IO blocked)
         </span>
         <button className="nb-search-go" onClick={() => run()} disabled={running || !draft.trim()}>
-          {running ? 'Running…' : 'Run ⌘⏎'}
+          {running ? 'Running…' : `Run ${isMac() ? '⌘' : 'Ctrl+'}⏎`}
         </button>
       </div>
 

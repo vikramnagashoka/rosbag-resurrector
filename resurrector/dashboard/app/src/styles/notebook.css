@@ -252,7 +252,13 @@
   border: none; border-radius: 6px; padding: 7px 10px; cursor: pointer;
 }
 .nb-scan-go:disabled { opacity: 0.5; cursor: not-allowed; }
-.nb-scan-msg { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); }
+.nb-scan-msg { font-size: 10.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faint); overflow-wrap: anywhere; }
+.nb-scan-errors {
+  margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto;
+  font-size: 11px; line-height: 1.45; color: var(--nb-text-2); overflow-wrap: anywhere;
+}
+.nb-scan-errors li + li { margin-top: 6px; }
+.nb-lib-scan-errors { flex-basis: 100%; font-size: 12.5px; }
 
 /* Folder groups */
 .nb-folder { margin-bottom: 2px; }
@@ -578,6 +584,11 @@
 .nb-issues { flex: 1; display: flex; flex-direction: column; gap: 7px; }
 .nb-issue { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--nb-text-2); }
 .nb-issue-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex: 0 0 7px; }
+.nb-more {
+  align-self: flex-start; padding: 2px 0; border: 0; background: none; cursor: pointer;
+  font-size: 12px; color: var(--nb-accent);
+}
+.nb-more:hover { text-decoration: underline; }
 .nb-issue-none { font-size: 12.5px; color: var(--nb-health-good); }
 
 /* Health cell — enriched sections (v0.8) */

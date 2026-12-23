@@ -93,10 +93,14 @@ export default function LineChart({ lines, cursor, onCursor, selection, onSelect
     if (dragFrom === null) onCursor?.(sec)
     else setDragging([Math.min(dragFrom, sec), Math.max(dragFrom, sec)])
   }
-  function finish() {
+  // Ends where the mouse is, not at its last move: a quick drag past the
+  // edge would stop short of it.
+  function finish(e: React.MouseEvent) {
     if (dragFrom === null) return
+    const sec = secAt(e)
+    const width = Math.abs(sec - dragFrom)
     // A near-zero drag is a click, which clears the selection.
-    onSelect?.(dragging && dragging[1] - dragging[0] > span * 0.01 ? snapWindow(dragging) : null)
+    onSelect?.(width > span * 0.01 ? snapWindow([Math.min(dragFrom, sec), Math.max(dragFrom, sec)]) : null)
     setDragFrom(null); setDragging(null)
   }
 
