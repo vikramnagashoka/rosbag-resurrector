@@ -725,6 +725,18 @@ test.describe('Copy-paste commands name this install', () => {
     await expect(copy).toHaveAttribute('title', want)
     await copy.click()
     await expect.poll(copied).toEqual([want])
+
+    // Over plain http from another machine there is no clipboard. Would
+    // catch: a TypeError, and a button that says Copied with nothing copied.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      document.execCommand = () => false
+    })
+    await copy.click()   // back from "Copied" after 1.5 s
+    const command = page.getByLabel(/Press (⌘C|Ctrl\+C) to copy this command/)
+    await expect(command).toBeFocused()
+    await expect(command).toHaveValue(want)
+    expect(await command.evaluate((el: HTMLInputElement) => el.selectionEnd! - el.selectionStart!)).toBe(want.length)
   })
 
   test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
