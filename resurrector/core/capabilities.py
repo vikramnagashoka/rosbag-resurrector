@@ -16,17 +16,43 @@ clutters the response shape.
 """
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 from dataclasses import dataclass
 from typing import Any
 
+from resurrector.core.paths import ROS_INSTALL_ROOT
 
-ROS2_INSTALL = (
-    "Install ROS 2 (which provides rclpy). See "
-    "https://docs.ros.org/en/jazzy/Installation.html"
-)
+ROS2_INSTALL_DOCS = "https://docs.ros.org/en/jazzy/Installation.html"
+ROS2_INSTALL = f"Install ROS 2 (which provides rclpy). See {ROS2_INSTALL_DOCS}"
 MCAP_RELEASES = "https://github.com/foxglove/mcap/releases"
+
+
+def sourced_ros_distro() -> str | None:
+    """The ROS 2 this shell has sourced, e.g. "humble", or None. ROS_DISTRO
+    alone doesn't tell: the ros:* Docker images set it without sourcing."""
+    return os.environ.get("ROS_DISTRO") if os.environ.get("AMENT_PREFIX_PATH") else None
+
+
+def ros2_setup_script() -> str | None:
+    """The ``setup.bash`` to source for live mode: of the newest ROS 2 under
+    /opt/ros, or None when there is none or this shell has ROS sourced."""
+    if sourced_ros_distro():
+        return None
+    found = sorted(ROS_INSTALL_ROOT.glob("*/share/rclpy"))
+    return str(found[-1].parent.parent / "setup.bash") if found else None
+
+
+def ros2_fix() -> dict[str, str]:
+    """How to get rclpy here: source an installed ROS 2, else install it.
+    Not the [bridge-live] extra: pip can't install rclpy."""
+    setup = ros2_setup_script()
+    if setup is None:
+        return {"install_command": ROS2_INSTALL}
+    return {"install_command": f"source {setup}",
+            "install_note": "ROS 2 is installed but not sourced. Run this, then start Resurrector again "
+                            "from the same shell."}
 
 
 @dataclass(frozen=True)
@@ -194,9 +220,8 @@ def get_capabilities() -> dict[str, Capability]:
         Capability(
             name="bridge_live",
             available=_bridge_live_available(),
-            # Not the [bridge-live] extra: pip can't install a working rclpy.
-            install_command=ROS2_INSTALL,
             description="Record / relay topics from a running ROS 2 system in real time",
+            **ros2_fix(),
         ),
         Capability(
             name="ros1_convert",

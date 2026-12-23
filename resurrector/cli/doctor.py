@@ -478,7 +478,7 @@ def _check_rlds() -> CheckResult:
 
 def run_all_checks() -> list[CheckResult]:
     """Run every check and return results."""
-    from resurrector.core.capabilities import ROS2_INSTALL
+    from resurrector.core.capabilities import ros2_fix
 
     return [
         # --- core ---
@@ -500,8 +500,7 @@ def run_all_checks() -> list[CheckResult]:
         _check_extra("cv2", "Video export", "vision-lite"),
         _check_extra("sentence_transformers", "CLIP semantic search (local)", "vision"),
         _check_extra("openai", "CLIP semantic search (OpenAI)", "vision-openai"),
-        # Not the [bridge-live] extra: pip can't install a working rclpy.
-        _check_module("rclpy", "Live ROS 2 bridge", ROS2_INSTALL, tier="optional"),
+        _check_module("rclpy", "Live ROS 2 bridge", ros2_fix()["install_command"], tier="optional"),
         _check_extra("watchdog", "Watch mode (auto-index new bags)", "watch"),
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),

@@ -45,6 +45,10 @@ class TopicInfo:
     schema_data: str = ""
     first_time_ns: int | None = None  # None when only a full read would tell
     last_time_ns: int | None = None
+    message_encoding: str = "cdr"
+    # The channel's own metadata: rosbag2 keeps the publishers' QoS in
+    # "offered_qos_profiles", which `ros2 bag play` publishes with.
+    channel_metadata: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -230,6 +234,8 @@ class MCAPParser:
                     schema_data=schema.data.decode("utf-8", errors="replace") if schema else "",
                     first_time_ns=first,
                     last_time_ns=last,
+                    message_encoding=channels[name][0].message_encoding,
+                    channel_metadata=dict(channels[name][0].metadata),
                 ))
 
             # Read MCAP-level metadata

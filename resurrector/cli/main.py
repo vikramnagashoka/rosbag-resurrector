@@ -2748,21 +2748,115 @@ def search_frames_cmd(
 bridge_app = App(help="Resurrector Bridge — stream bag data over WebSocket.")
 app.add_typer(bridge_app, name="bridge")
 
+_HOST_HELP = (
+    "Address to listen on. Default 127.0.0.1: only this machine can connect. "
+    "With 0.0.0.0 any machine on your network can read the data and control "
+    "playback; there is no password. e.g. --host 0.0.0.0"
+)
+_BRIDGE_PORT_HELP = (
+    "Port to listen on. Default 9090, which PlotJuggler's dialog suggests. "
+    "e.g. -p 9091"
+)
+_MAX_RATE_HELP = (
+    "Send at most this many messages per second of each topic, evenly "
+    "spaced, e.g. 20 for a 1 kHz IMU on a slow network. Default: every "
+    "message. e.g. --max-rate 20"
+)
+
+
+def _stop_with(message: str) -> None:
+    err_console.print(f"[red]{rich_escape(message)}[/red]")
+    raise typer.Exit(1)
+
+
+def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
+                          record: Optional[Path], source: Optional[Path] = None) -> None:
+    """Exit 1 with one line about the first option that can't work."""
+    from resurrector.bridge.server import port_problem
+    from resurrector.core.transforms import check_rate
+
+    if problem := port_problem(host, port):
+        _stop_with(problem)
+    if max_rate is not None:
+        try:
+            check_rate(max_rate, "--max-rate")
+        except ValueError as e:
+            _stop_with(str(e))
+    if record is None:
+        return
+    if record.is_dir():
+        _stop_with(f"--record {record} is a folder. Give a file name, e.g. {record / 'session.mcap'}.")
+    if source is not None and record.exists() and record.samefile(source):
+        _stop_with(f"--record {record} is the bag being played, so recording would erase it. Give another file name.")
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        with open(record, "ab"):  # permission, read-only drive
+            pass
+        if record.stat().st_size == 0:
+            record.unlink()
+    except OSError as e:
+        _stop_with(f"Can't write --record {record}: {_os_reason(e)}.")
+
+
+def _lan_address() -> str | None:
+    """This machine's address on its network, or None without one. A UDP
+    connect picks the outgoing interface and sends nothing."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def _bridge_banner(host: str, port: int) -> str:
+    """Print where to connect. Returns ``host:port`` as this machine reaches it."""
+    everywhere = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host)
+    here = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+
+    def line(text: str) -> None:
+        console.print(f"  {text}", soft_wrap=True, highlight=False)
+
+    line(f"Viewer:      [cyan]http://{here}/[/cyan]")
+    line(f"WebSocket:   [cyan]ws://{here}/ws[/cyan]")
+    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{here}[/cyan] (3.16 or newer)")
+    if everywhere:
+        lan = _lan_address()
+        there = f"{lan}:{port}" if lan else f"<this machine's address>:{port}"
+        line(f"From another machine: [cyan]http://{there}/[/cyan], PlotJuggler [cyan]ws://{there}[/cyan]")
+        line("[yellow]Anyone on your network can read this data and control playback.[/yellow]")
+    elif host in ("127.0.0.1", "localhost", "::1"):
+        line("[dim]Only this machine can connect. Add --host 0.0.0.0 to let others on your network in.[/dim]")
+    return here
+
+
+def _run_bridge(bridge, host: str, port: int) -> None:
+    import copy
+
+    import uvicorn
+    from uvicorn.config import LOGGING_CONFIG
+
+    from resurrector.bridge.server import websocket_options
+
+    # The bridge's own messages (topics found, clients, drops) in uvicorn's
+    # format. No access log: the viewer asks for the status twice a second.
+    log_config = copy.deepcopy(LOGGING_CONFIG)
+    log_config["loggers"]["resurrector.bridge"] = {
+        "handlers": ["default"], "level": "INFO", "propagate": False,
+    }
+    uvicorn.run(bridge, host=host, port=port, log_level="info", log_config=log_config,
+                access_log=False, **websocket_options())
+
 
 @bridge_app.command("playback")
 def bridge_playback(
     bag: Annotated[Path, typer.Argument(
         help="Path to MCAP bag file. e.g. resurrector bridge playback experiment.mcap",
     )],
-    port: Annotated[int, typer.Option("--port", "-p",
-        help="WebSocket server port. Default 9090 (PlotJuggler's expected port). "
-             "e.g. -p 9091",
-    )] = 9090,
-    host: Annotated[str, typer.Option("--host",
-        help="Bind address. Default 0.0.0.0 — accepts connections from any "
-             "host on the LAN, since PlotJuggler often runs on a different "
-             "machine. e.g. --host 127.0.0.1",
-    )] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
+    host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
     speed: Annotated[float, typer.Option("--speed", "-s",
         help="Playback speed multiplier. 1.0 = real-time, 2.0 = 2× faster, "
              "0.5 = half-speed. Range 0.1–20. e.g. -s 2.0",
@@ -2772,26 +2866,25 @@ def bridge_playback(
              "When omitted, all topics are streamed. "
              "e.g. -t /imu/data -t /joint_states",
     )] = None,
+    play: Annotated[bool, typer.Option("--play",
+        help="Start playing at once. Without it playback waits at the start "
+             "of the bag for Play in the viewer or POST /api/playback/play, "
+             "so a client that connects later misses nothing. e.g. --play",
+    )] = False,
     loop: Annotated[bool, typer.Option("--loop",
         help="Restart playback from the beginning when the bag ends, "
-             "indefinitely. Stops with a warning if the --topic filter "
-             "matches no messages. Useful for live demos. e.g. --loop",
+             "indefinitely. Useful for live demos. e.g. --loop",
     )] = False,
     no_browser: Annotated[bool, typer.Option("--no-browser",
         help="Skip opening the built-in viewer in the default browser at "
              "startup. e.g. --no-browser",
     )] = False,
-    max_rate: Annotated[float, typer.Option("--max-rate",
-        help="Per-topic maximum message rate in Hz, applied as a sliding "
-             "window. Caps a 1 kHz topic at the given rate so the WebSocket "
-             "doesn't saturate. e.g. --max-rate 100",
-    )] = 50.0,
+    max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
     record: Annotated[Optional[Path], typer.Option("--record",
-        help="Write every relayed message to a fresh MCAP at this path "
-             "(in addition to streaming over WebSocket). Useful when the "
-             "bridge applies server-side filters/transforms and you want "
-             "to capture the post-processing stream. Parent dir is "
-             "created. e.g. --record session.mcap",
+        help="Also write every message played to an MCAP file at this path, "
+             "with each topic's QoS, so `ros2 bag play` treats it like the "
+             "original. --topic applies, --max-rate doesn't. A file already "
+             "there is replaced. e.g. --record session.mcap",
     )] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -2800,23 +2893,36 @@ def bridge_playback(
         help=SKIP_HELP,
     )] = False,
 ):
-    """Stream a recorded bag over WebSocket — PlotJuggler-compatible.
+    """Replay a recorded bag over WebSocket, for the built-in viewer and PlotJuggler.
 
-    Replays the bag's messages over WebSocket at the requested speed.
-    The built-in HTML viewer at http://host:port/ shows a simple
-    plot for sanity checks. PlotJuggler users connect via "WebSocket
-    Client" → ws://host:port/ws.
+    Playback waits at the start of the bag: press Play in the viewer, or
+    pass ``--play``. At the end it stops, and Play starts it again from the
+    beginning.
+
+    The viewer opens in your browser and needs no internet. In PlotJuggler
+    3.16 or newer choose Streaming > PlotJuggler Bridge, press Start and
+    connect to the address printed here.
 
     Pass ``--record path.mcap`` to also write every relayed message to
     a fresh MCAP file. The recording is closed cleanly on shutdown
     (Ctrl+C); if the process dies hard, the file is still readable
     but lacks a summary index.
     """
-    import uvicorn
+    from resurrector.bridge.playback import check_speed
     from resurrector.bridge.server import create_bridge_app
     from resurrector.cli import undecodable
+    from resurrector.core.paths import user_path
 
+    bag, record = user_path(bag), user_path(record) if record else None
     bf = _open_bag(bag)
+    missing = [t for t in topics or [] if t not in bf.topic_names]
+    if missing:
+        _stop_with(f"Not in {bag.name}: {', '.join(missing)}. Topics in it: {', '.join(bf.topic_names) or 'none'}.")
+    try:
+        applied = check_speed(speed)
+    except ValueError as e:
+        _stop_with(str(e))
+    _check_bridge_options(host, port, max_rate, record, source=bf.metadata.path)
     undecodable.load_paths(decoders)
     while problems := bf.undecodable_topics(topics):
         if skip_undecodable or undecodable.ask(problems) == undecodable.SKIP:
@@ -2829,79 +2935,90 @@ def bridge_playback(
             break
 
     bridge = create_bridge_app(
-        mode="playback", bag_path=bag, speed=speed,
+        mode="playback", bag_path=bag, speed=applied,
         topics=topics, loop_playback=loop, max_rate_hz=max_rate,
-        record_path=record,
+        record_path=record, autoplay=play,
     )
 
-    console.print(f"[bold]Resurrector Bridge — Playback Mode[/bold]")
-    console.print(f"  WebSocket: [cyan]ws://{host}:{port}/ws[/cyan]")
-    console.print(f"  Viewer:    [cyan]http://{host}:{port}/[/cyan]")
-    console.print(f"  PlotJuggler: connect WebSocket Client to ws://{host}:{port}/ws")
+    console.print(f"[bold]Resurrector Bridge: {rich_escape(bag.name)}[/bold]")
+    here = _bridge_banner(host, port)
+    note = "" if applied == speed else f" ({speed:g}x is outside 0.1x to 20x)"
+    rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
+    console.print(f"  Speed {applied:g}x{note}, {'looping' if loop else 'once'}, {rate}", highlight=False)
     if record:
-        console.print(f"  Recording: [cyan]{record}[/cyan]")
-    console.print(f"  Speed: {speed}x | Loop: {loop}")
+        console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan] "
+                      f"{'from the start' if play else 'once playback starts'}", soft_wrap=True, highlight=False)
+    if not play:
+        console.print("  [bold]Waiting at the start of the bag.[/bold] Press Play in the viewer, or run:", highlight=False)
+        console.print(f"    curl -X POST http://{here}/api/playback/play", soft_wrap=True, highlight=False)
     console.print()
 
     if not no_browser:
-        try:
-            import webbrowser
-            webbrowser.open(f"http://localhost:{port}/")
-        except Exception:
-            pass
+        import threading
+        import webbrowser
 
-    uvicorn.run(bridge, host=host, port=port, log_level="info")
+        # A moment later, when the server below answers.
+        opener = threading.Timer(1.0, webbrowser.open, [f"http://{here}/"])
+        opener.daemon = True
+        opener.start()
+
+    _run_bridge(bridge, host, port)
 
 
 @bridge_app.command("live")
 def bridge_live(
-    port: Annotated[int, typer.Option("--port", "-p",
-        help="WebSocket server port. Default 9090 (PlotJuggler's default). "
-             "e.g. -p 9091",
-    )] = 9090,
-    host: Annotated[str, typer.Option("--host",
-        help="Bind address. Default 0.0.0.0 — accepts connections from any "
-             "host on the LAN. e.g. --host 127.0.0.1",
-    )] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
+    host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
     topics: Annotated[Optional[list[str]], typer.Option("--topic", "-t",
         help="ROS 2 topic to subscribe to. Pass --topic multiple times for "
-             "several. When omitted, every active topic is auto-discovered. "
-             "e.g. -t /imu/data -t /joint_states",
+             "several. When omitted, every topic being published is relayed, "
+             "and new ones as they appear, except hidden topics, /rosout and "
+             "/parameter_events. e.g. -t /imu/data -t /joint_states",
     )] = None,
-    max_rate: Annotated[float, typer.Option("--max-rate",
-        help="Per-topic max forward rate in Hz to throttle high-frequency "
-             "publishers (e.g. a 1 kHz IMU). e.g. --max-rate 100",
-    )] = 50.0,
+    max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
+    record: Annotated[Optional[Path], typer.Option("--record",
+        help="Also write every relayed message to an MCAP file at this path, "
+             "with each publisher's QoS. --max-rate doesn't apply. A file "
+             "already there is replaced. e.g. --record session.mcap",
+    )] = None,
     no_browser: Annotated[bool, typer.Option("--no-browser",
         help="Accepted for API parity with `bridge playback`; live mode "
              "never opens a browser. e.g. --no-browser",
     )] = False,
 ):
-    """Relay LIVE ROS 2 topics over WebSocket — PlotJuggler-compatible.
+    """Relay LIVE ROS 2 topics over WebSocket, for the built-in viewer and PlotJuggler.
 
-    Subscribes to the requested topics on a running ROS 2 system and
-    forwards messages over WebSocket to a connected PlotJuggler (or the
-    built-in viewer). Requires rclpy in the active Python — install via
-    `pip install 'rosbag-resurrector[bridge-live]'` AND have a ROS 2
-    distribution sourced in the shell. For replaying recorded bags
-    instead, use `bridge playback`.
+    Subscribes to the topics of a running ROS 2 system and forwards their
+    messages. Needs a shell where ROS 2 is sourced, and Resurrector
+    installed for the Python that ROS 2 uses:
+
+        source /opt/ros/humble/setup.bash
+        python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
+        ~/resurrector-venv/bin/resurrector bridge live
+
+    For message types of your own workspace, source its install/setup.bash
+    too. For replaying recorded bags instead, use `bridge playback`.
     """
-    from resurrector.bridge.live import is_rclpy_available
-
-    if not is_rclpy_available():
-        err_console.print("[red]Live mode requires rclpy (ROS2). Use 'bridge playback' instead.[/red]")
-        raise typer.Exit(1)
-
-    import uvicorn
+    from resurrector.bridge.live import rclpy_problem
     from resurrector.bridge.server import create_bridge_app
+    from resurrector.core.paths import user_path
 
-    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate)
+    if problem := rclpy_problem():
+        _stop_with(problem)
+    record = user_path(record) if record else None
+    _check_bridge_options(host, port, max_rate, record)
 
-    console.print(f"[bold]Resurrector Bridge — Live Mode[/bold]")
-    console.print(f"  WebSocket: [cyan]ws://{host}:{port}/ws[/cyan]")
-    console.print(f"  Topics: {topics or 'all (auto-discover)'}")
+    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate, record_path=record)
 
-    uvicorn.run(bridge, host=host, port=port, log_level="info")
+    console.print("[bold]Resurrector Bridge: live ROS 2 topics[/bold]")
+    _bridge_banner(host, port)
+    rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
+    console.print(f"  Topics: {', '.join(topics) if topics else 'all, as they appear'}; {rate}", highlight=False)
+    if record:
+        console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan]", soft_wrap=True, highlight=False)
+    console.print()
+
+    _run_bridge(bridge, host, port)
 
 
 @app.command()
