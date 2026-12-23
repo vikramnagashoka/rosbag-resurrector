@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from resurrector.core.bag_frame import BagFrame
+from resurrector.core.export import Exporter
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 
 # Frame export requires Pillow
