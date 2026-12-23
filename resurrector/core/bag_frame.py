@@ -26,6 +26,7 @@ from resurrector.ingest.parser import (
     _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
+from resurrector.ingest.scanner import recording_size
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
@@ -618,9 +619,10 @@ class BagFrame:
 
     Args:
         path: Path to a bag file. Supports ``.mcap`` natively;
-            ``.bag`` (ROS 1) and ``.db3`` (ROS 2 SQLite) are
-            auto-converted to MCAP via the official ``mcap`` and
-            ``ros2 bag convert`` CLIs respectively.
+            a ``.bag`` (ROS 1), and a ``.db3`` file or its folder
+            (ROS 2 SQLite), are converted to an MCAP copy beside them the
+            first time. A ``.bag`` needs the ``[ros1]`` extra or the
+            ``mcap`` command-line tool, a ``.db3`` needs ROS 2.
 
     Example::
 
@@ -666,6 +668,14 @@ class BagFrame:
     def path(self) -> Path:
         """Filesystem path to the bag file."""
         return self._path
+
+    @property
+    def has_checksums(self) -> bool:
+        """Whether the file stores checksums of its data. A read then raises
+        :class:`~resurrector.core.exceptions.DamagedBagError` on data that
+        changed since it was recorded; without them (rosbag2 writes none by
+        default) only damage that breaks the file's structure is noticed."""
+        return self._parser.has_checksums()
 
     @property
     def metadata(self) -> BagMetadata:
@@ -810,7 +820,7 @@ class BagFrame:
 
     def _overview(self) -> list[tuple[str, str]]:
         """The facts above the table in :meth:`info` and in a notebook."""
-        size, facts = _format_size(self._path.stat().st_size), []
+        size, facts = _format_size(recording_size(self._path)), []
         if isinstance(self, TimeslicedBagFrame):
             facts.append(("Slice", f"{_window_text(self._bag, *self._window_ns)} "
                                    f"of {self._bag.duration_sec:.1f}s"))
