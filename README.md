@@ -228,7 +228,7 @@ Click into the bag. From the Explorer page you can:
 - **Export button** — opens the dialog for Parquet / HDF5 / CSV / NumPy / Zarr export
 
 Other pages worth trying:
-- **Search** — semantic frame search across all your indexed bags ("robot dropping object" → matching clips with thumbnails). Requires `pip install 'rosbag-resurrector[vision]'` for the local CLIP backend, OR `[vision-openai]` for the OpenAI API backend
+- **Search** — semantic frame search across all your indexed bags ("robot dropping object" → matching clips with thumbnails). Needs `pip install 'rosbag-resurrector[vision]'` and one `resurrector index-frames` run per bag; the page lists the bags still to do, with the command
 - **Datasets** — create versioned dataset collections for ML training pipelines
 - **Bridge** — start a PlotJuggler-compatible WebSocket bridge from any bag in one click
 - **Compare** — side-by-side topic / health comparison between two bags
@@ -236,7 +236,7 @@ Other pages worth trying:
 ### Path B — CLI
 
 ```bash
-# scan a folder (also pre-builds video frame index for fast image access)
+# scan a folder: lists its bags in the index
 resurrector scan ~/.resurrector/
 
 # quick visual summary with sparklines and grouped topics
@@ -245,16 +245,22 @@ resurrector quicklook ~/.resurrector/demo_sample.mcap
 # detailed health report
 resurrector health ~/.resurrector/demo_sample.mcap
 
-# semantic search (after you've indexed frames)
-resurrector index-frames ~/.resurrector/
-resurrector search-frames "robot arm reaching"
-
 # export to ML training format
 resurrector export ~/.resurrector/demo_sample.mcap \
   --topics /imu/data --topics /joint_states \
   --format parquet \
   --sync nearest \
   --output ./training_data/
+```
+
+Two more steps need the `[vision]` extra (`pip install 'rosbag-resurrector[vision]'`), in this order after `scan`:
+
+```bash
+# make the bags' camera frames searchable (downloads the CLIP model, about 600 MB, once)
+resurrector index-frames ~/.resurrector/
+
+# find frames by describing them
+resurrector search-frames "robot arm reaching"
 ```
 
 Run `resurrector --help` for the full command list — see [CLI Reference](#cli-reference) below for details on each.
@@ -311,7 +317,7 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
 - **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
-- **Semantic search returns nothing** — frames are only indexed for bags you ran `resurrector index-frames` on, OR if your bags were scanned with v0.2.2+ (which pre-builds the frame index during `scan`)
+- **Semantic search returns nothing** — `resurrector scan` alone doesn't make frames searchable. Run `resurrector index-frames <bag-or-folder>` after it, once per bag
 - **`.bag` or `.db3` raises NotImplementedError** — make sure `mcap` (for ROS 1) or `ros2` (for ROS 2 SQLite) is on your PATH; we shell out to them for auto-conversion
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)
 
@@ -320,8 +326,7 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 Install only what you need:
 
 ```bash
-pip install 'rosbag-resurrector[vision]'        # local CLIP semantic search (~2GB model)
-pip install 'rosbag-resurrector[vision-openai]' # OpenAI-backed semantic search (lighter)
+pip install 'rosbag-resurrector[vision]'        # semantic frame search with CLIP, on your machine (downloads a ~600 MB model once)
 pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (image decoding needs no extra)
 pip install 'rosbag-resurrector[watch]'         # auto-index new bags as they appear
 pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
@@ -357,7 +362,7 @@ Each script:
 - Auto-skips with install instructions when an optional extra (CLIP, OpenCV, etc.) isn't installed
 - Has a one-line "what this is and why" header so you can decide whether to keep reading
 
-Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 26 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or a CLIP backend, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
+Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/README.md). Running them in sequence also serves as a smoke test. On a fresh install with no extras, all 26 exit 0: `04`, `05` and `07` print what to install and skip the parts that need `[vision-lite]`, `[lerobot]`, tensorflow (RLDS) or `[vision]`, and `15_dashboard_walkthrough.py` keeps the dashboard running until you press Ctrl+C.
 
 ## Features
 
@@ -468,48 +473,51 @@ resurrector export-frames experiment.mcap --topic /camera/rgb --video --output v
 Search your bag collection by describing what's happening — no manual scrubbing:
 
 ```bash
-# Index frames for semantic search
-resurrector index-frames /path/to/bags/ --sample-hz 5
+pip install 'rosbag-resurrector[vision]'
 
-# Search by natural language
+# 1. List the bags in the index
+resurrector scan /path/to/bags/
+
+# 2. Make their camera frames searchable (once per bag)
+resurrector index-frames /path/to/bags/
+
+# 3. Search by natural language
 resurrector search-frames "robot fails to catch ball"
-resurrector search-frames "gripper collision with table" --clips --clip-duration 5
+resurrector search-frames "gripper collision with table" --clips
 
 # Save matching frames + metadata to disk
 resurrector search-frames "robot arm reaching" --save ./results
 ```
 
-Uses CLIP embeddings stored in DuckDB for fast cosine similarity search. Supports two backends:
+Frames are matched by a CLIP model that runs on your machine; nothing is sent anywhere. The model (about 600 MB) downloads on first use, and works offline after that.
 
-```bash
-# Option 1: Local CLIP (recommended, ~2GB model download)
-pip install 'rosbag-resurrector[vision]'
-
-# Option 2: OpenAI API (lighter install, requires API key)
-pip install 'rosbag-resurrector[vision-openai]'
-```
+- **What gets indexed:** every camera in the bag, or the one you name with `--topic`. `index-frames` looks at 5 frames per second (`--sample-hz`) and leaves out a frame that looks the same as the last one, but indexes at least one per second. A small object that enters a still scene counts as a change.
+- **What a result says:** the bag, the camera, and the time in seconds from the start of the bag, as `trim` and the plots use. `--clips` joins matching frames into one result per moment; a pause longer than `--clip-duration` (2 s by default) starts a new clip.
+- **Rebuilding an index:** `resurrector index-frames <bag-or-folder> --force`. Do this once for bags indexed before v0.10.0: they have one camera each, and few frames from a camera that doesn't move. Searches keep working on the old embeddings until the new ones are ready.
 
 **Python API:**
 
 ```python
-from resurrector.core.vision import FrameSearchEngine, CLIPEmbedder
+from resurrector.core.vision import FrameSearchEngine
 from resurrector.ingest.indexer import BagIndex
 
 index = BagIndex()
 engine = FrameSearchEngine(index)
 
-# Index a bag's image frames
-engine.index_bag(bag_id=1, bag_path="experiment.mcap", sample_hz=5.0)
+# Index a bag's image frames (after `resurrector scan`)
+bag = index.get_bag_by_path("~/bags/experiment.mcap")
+engine.index_bag(bag_id=bag["id"], bag_path=bag["path"], sample_hz=5.0)
 
-# Search by text
+# Search by text. Times are seconds from the start of the bag
 results = engine.search("robot drops the object", top_k=10)
+print(f"best {len(results)} of {results.total} matching frames")
 for r in results:
-    print(f"{r.bag_path} @ {r.timestamp_sec:.1f}s — similarity: {r.similarity:.3f}")
+    print(f"{r.bag_path} {r.topic} @ {r.offset_sec:.1f}s, similarity {r.similarity:.3f}")
 
-# Search for temporal clips
-clips = engine.search_temporal("grasping attempt", clip_duration_sec=5.0)
+# Search for clips: matching frames at most 2 seconds apart
+clips = engine.search_temporal("grasping attempt", clip_duration_sec=2.0)
 for c in clips:
-    print(f"{c.bag_path} [{c.start_sec:.1f}s - {c.end_sec:.1f}s] — {c.frame_count} frames")
+    print(f"{c.bag_path} [{c.start_offset_sec:.1f}s - {c.end_offset_sec:.1f}s], {c.frame_count} frames")
 ```
 
 ### Resurrector Bridge (PlotJuggler-compatible WebSocket Streaming)
@@ -725,7 +733,7 @@ Pages:
 
 - **Library** — Browse, search, and filter all indexed bags. Header has a one-click "+ Scan folder" button + "Generate demo bag" so you can index data without leaving the page.
 - **Explorer** — Plotly-based topic plots with brush-to-zoom, linked cursors, click-to-annotate. Tabs for plotting / multi-stream sync / image-video scrubbing. Side rails: bookmarks panel (right), topic list with density ribbon above the chart.
-- **Search** — Semantic frame search by natural language ("robot drops object"); thumbnails link back to the matched frame in Explorer.
+- **Search** — Semantic frame search by natural language ("robot drops object"), as frames or clips; each result names its bag, camera and time, and its thumbnail opens that frame in Explorer.
 - **Datasets** — Full CRUD on versioned dataset collections with one-click export.
 - **Compare** — Side-by-side topic / health comparison between two bags.
 - **Compare runs** *(v0.3.1)* — Cross-bag overlay: pick 2+ bags + a topic, see them aligned on one chart with per-bag offset sliders, optional diff trace (B − A), and per-bag summary stats.
@@ -977,7 +985,8 @@ npm install && npm run build
 | test_topic_groups | Topic classification, custom patterns |
 | test_compressed_image | CompressedImage CDR parsing, decoding, iter_images |
 | test_export_frames | PNG/JPEG sequences, MP4 video, subsampling |
-| test_vision | FrameSampler, CLIPEmbedder, FrameSearchEngine (auto-skip) |
+| test_vision | FrameSampler, CLIPEmbedder, FrameSearchEngine with the real CLIP model (auto-skip) |
+| test_frame_search | Which frames are indexed, clips, index-frames / search-frames, the dashboard's search (no CLIP needed) |
 | test_bridge_protocol | Flat JSON encoding, key format, list expansion, NaN, what is left out |
 | test_bridge_plotjuggler | PlotJuggler's bridge protocol: replies, schemas, binary frames, time over loops |
 | test_bridge_buffer | Per-client queue: even thinning, drop counts, bounds, rate cap |

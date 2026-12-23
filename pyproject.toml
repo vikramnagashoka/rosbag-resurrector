@@ -94,7 +94,9 @@ all-exports = [
 ]
 vision-lite = ["Pillow>=10.0.0", "opencv-python-headless>=4.8.0"]
 vision = ["Pillow>=10.0.0", "opencv-python-headless>=4.8.0", "sentence-transformers>=2.2.0"]
-vision-openai = ["Pillow>=10.0.0", "opencv-python-headless>=4.8.0", "openai>=1.0.0"]
+# Kept so old install commands work: OpenAI has no image embedding model, so
+# there is no OpenAI search. The same packages as [vision].
+vision-openai = ["Pillow>=10.0.0", "opencv-python-headless>=4.8.0", "sentence-transformers>=2.2.0"]
 # Empty: rclpy comes with ROS 2, not from PyPI, and naming it here made pip
 # refuse the whole install. `resurrector bridge live` says what to source.
 bridge-live = []

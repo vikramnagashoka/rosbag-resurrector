@@ -555,12 +555,11 @@ class TestMissingExtraError:
         assert e.python_where == "" and e.fix == e.install_command
         assert str(e).endswith("Install with: uv tool install --python 3.13 'rosbag-resurrector[all-exports]'")
 
-    def test_note_and_alternative_follow_the_command(self, at):
+    def test_note_follows_the_command(self, at):
         at(".cache", "uv", "archive-v0", "Ab")
-        e = MissingExtraError("vision", "Semantic search", or_extra="vision-openai")
-        first, alt, note = str(e).split("\n")
+        e = MissingExtraError("vision", "Semantic search")
+        first, note = str(e).split("\n")
         assert first.endswith("Install with: uvx --from 'rosbag-resurrector[vision]' resurrector")
-        assert alt == "Or, for the [vision-openai] extra: uvx --from 'rosbag-resurrector[vision-openai]' resurrector"
         assert note == e.install_note and "temporary copy" in note
 
     @pytest.mark.parametrize("kind", ["venv", "uv tool", "uvx", "pipx run", "pipx"])
@@ -620,14 +619,22 @@ class TestLibraryMessages:
         with pytest.raises(MissingExtraError, match=r"Install with: uv tool install 'rosbag-resurrector\[all-exports,watch\]'$"):
             _stream_zarr(iter(()), tmp_path, "t")
 
-    @pytest.mark.parametrize("backend,extra", [("local", "vision"), ("openai", "vision-openai"), ("auto", "vision")])
-    def test_clip_backends(self, uv_tool, monkeypatch, backend, extra):
+    def test_clip_model(self, uv_tool, monkeypatch):
         from resurrector.core.vision import CLIPEmbedder
-        _blocked(monkeypatch, "sentence_transformers", "openai")
+        _blocked(monkeypatch, "sentence_transformers")
         with pytest.raises(MissingExtraError) as ei:
-            CLIPEmbedder(backend=backend)._ensure_loaded()
-        assert ei.value.extra == extra and uv_tool(extra) in str(ei.value)
+            CLIPEmbedder()._ensure_loaded()
+        assert ei.value.extra == "vision" and uv_tool("vision") in str(ei.value)
         assert "pip install" not in str(ei.value)
+
+    def test_openai_backend_names_the_local_one(self, uv_tool):
+        """Would catch: ``backend="openai"`` accepted, then failing for every frame
+        (OpenAI has no image embedding model)."""
+        from resurrector.core.vision import CLIPEmbedder
+        with pytest.raises(ValueError) as ei:
+            CLIPEmbedder(backend="openai")
+        assert "OpenAI has no image embedding model" in str(ei.value)
+        assert uv_tool("vision") in str(ei.value) and "\n" not in str(ei.value)
 
     def test_publish(self, uv_tool, monkeypatch, tmp_path):
         from resurrector.core.publish import publish_dataset

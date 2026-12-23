@@ -498,8 +498,7 @@ def run_all_checks() -> list[CheckResult]:
         # Each fix is the command that adds the extra to this install
         # (shell-quoted, so zsh doesn't glob the [extras] brackets).
         _check_extra("cv2", "Video export", "vision-lite"),
-        _check_extra("sentence_transformers", "CLIP semantic search (local)", "vision"),
-        _check_extra("openai", "CLIP semantic search (OpenAI)", "vision-openai"),
+        _check_extra("sentence_transformers", "CLIP semantic search", "vision"),
         _check_module("rclpy", "Live ROS 2 bridge", ros2_fix()["install_command"], tier="optional"),
         _check_extra("watchdog", "Watch mode (auto-index new bags)", "watch"),
         _check_extra("zarr", "Zarr export", "all-exports"),
