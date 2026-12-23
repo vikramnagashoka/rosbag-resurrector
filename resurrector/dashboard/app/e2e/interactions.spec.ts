@@ -750,6 +750,29 @@ test.describe('Copy-paste commands name this install', () => {
   })
 })
 
+test.describe('Index open in another process', () => {
+  const HELD = 'The index is open in Python (PID 4242), such as resurrector watch or a Python session.'
+  const PAGES = [
+    { path: '/classic', empty: 'No bags indexed yet' },
+    { path: '/classic/compare-runs', empty: /No bags indexed/ },
+    { path: '/classic/datasets', empty: /No datasets yet/ },
+    { path: '/n/library', empty: /No indexed bags yet\. Scan a folder/ },
+    { path: '/n/datasets', empty: /No datasets yet/ },
+  ]
+  for (const { path, empty } of PAGES) {
+    test(`${path} says so, not that there is nothing`, async ({ page }) => {
+      // Would catch: a library full of bags shown as "No bags indexed yet"
+      // because the list couldn't be read, with the reason gone in a toast.
+      await page.route(/\/api\/(bags|datasets)(\?.*)?$/, route => route.fulfill({
+        status: 503, json: { detail: { kind: 'index_busy', message: HELD } },
+      }))
+      await page.goto(path)
+      await expect(page.getByText(/Couldn.t read the (library|datasets)\./)).toContainText(HELD)
+      await expect(page.getByText(empty)).toHaveCount(0)
+    })
+  }
+})
+
 test.describe('Frame search results', () => {
   const NO_MODEL = {
     status: 503,

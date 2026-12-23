@@ -17,11 +17,12 @@ export default function DatasetsPage() {
   const [newDesc, setNewDesc] = useState('')
   const [exportPath, setExportPath] = useState('./datasets')
   const [exportError, setExportError] = useState<DatasetExportError | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const toast = useErrorToast()
 
   async function refresh() {
-    const r = await runWithToast(toast, () => api.listDatasets())
-    if (r) setDatasets(r.datasets)
+    const r = await runWithToast(toast, () => api.listDatasets(), { onError: setLoadError })
+    if (r) { setDatasets(r.datasets); setLoadError(null) }
   }
   useEffect(() => { refresh() /* eslint-disable-next-line */ }, [])
 
@@ -87,7 +88,9 @@ export default function DatasetsPage() {
       <div className="nb-ds-grid">
         <div>
           {datasets.length === 0 ? (
-            <div className="nb-panel nb-panel-empty">No datasets yet. Click “New dataset” to create one.</div>
+            <div className="nb-panel nb-panel-empty">
+              {loadError ? `Couldn’t read the datasets. ${loadError}` : 'No datasets yet. Click “New dataset” to create one.'}
+            </div>
           ) : (
             datasets.map(d => (
               <button
