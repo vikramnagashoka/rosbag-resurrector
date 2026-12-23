@@ -1230,7 +1230,7 @@ class BagFrame:
         chosen = list(topic_names) if topic_names is not None else self.topic_names
         self._warn_unused(
             resolved["format"], n_topics=len(set(chosen)), sync=bool(sync or sync_method),
-            split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+            synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
         )
 
         # Split path: compute splits, export each into its own subdir
@@ -1265,7 +1265,7 @@ class BagFrame:
         )
 
     @staticmethod
-    def _warn_unused(format: str, *, n_topics: int, sync: bool, split_strategy: str,
+    def _warn_unused(format: str, *, n_topics: int, sync: bool, synced: bool, split_strategy: str,
                      task: str | None, action_topics: list[str] | None) -> None:
         """One warning for the export options given that this export doesn't use."""
         unused = []
@@ -1274,6 +1274,8 @@ class BagFrame:
                        for name, value in (("task", task), ("action_topics", action_topics)) if value]
         if sync and format == "lerobot":
             unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
+        elif sync and not synced:
+            unused.append("sync_method only applies with sync=True")
         elif sync and n_topics < 2:
             unused.append("sync needs two topics or more")
         if split_strategy != "time":
