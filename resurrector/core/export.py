@@ -66,6 +66,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -791,6 +792,8 @@ class Exporter:
         check_topics(bag_frame, topics)
         if not topics:
             raise ValueError("No topics selected, so nothing was exported.")
+        if downsample_hz is not None:
+            check_rate(downsample_hz, "The downsample rate")
         output_path = user_path(output_dir)
 
         if format == "lerobot":

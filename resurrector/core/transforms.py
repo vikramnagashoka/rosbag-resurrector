@@ -26,28 +26,40 @@ def quaternion_to_euler(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert quaternion (x, y, z, w) to Euler angles (roll, pitch, yaw) in radians.
 
-    Uses the ZYX (yaw-pitch-roll) convention common in robotics.
+    Uses the ZYX (yaw-pitch-roll) convention common in robotics. The
+    quaternion needn't have unit length; an all-zero one, which is no
+    rotation, gives NaN. At a pitch of +/-90 degrees only roll and yaw
+    together are defined: roll is 0 and yaw carries both, so the angles
+    still rebuild the same rotation.
     """
-    qx, qy, qz, qw = (np.asarray(v, dtype=float) for v in (qx, qy, qz, qw))
+    q = np.stack(np.broadcast_arrays(
+        *(np.asarray(v, dtype=float) for v in (qx, qy, qz, qw))))
+    with np.errstate(invalid="ignore"):  # 0/0 is the NaN described above
+        qx, qy, qz, qw = q / np.sqrt((q * q).sum(axis=0))
 
     # Roll (x-axis rotation)
     sinr_cosp = 2.0 * (qw * qx + qy * qz)
     cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
     roll = np.arctan2(sinr_cosp, cosr_cosp)
 
-    # Pitch (y-axis rotation)
-    sinp = 2.0 * (qw * qy - qz * qx)
-    pitch = np.where(
-        np.abs(sinp) >= 1.0,
-        np.copysign(np.pi / 2, sinp),
-        np.arcsin(sinp),
-    )
+    # Pitch (y-axis rotation). arctan2, because arcsin loses precision near
+    # 90 degrees and fails when rounding takes its argument past 1.
+    cosp = np.hypot(sinr_cosp, cosr_cosp)
+    pitch = np.arctan2(2.0 * (qw * qy - qz * qx), cosp)
 
     # Yaw (z-axis rotation)
     siny_cosp = 2.0 * (qw * qz + qx * qy)
     cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
     yaw = np.arctan2(siny_cosp, cosy_cosp)
 
+    # Near +/-90 degrees both arctan2 calls above see only rounding noise.
+    locked = cosp < 1e-7
+    roll = np.where(locked, 0.0, roll)[()]  # [()] keeps scalars scalar
+    yaw = np.where(
+        locked,
+        np.arctan2(2.0 * (qw * qz - qx * qy), 1.0 - 2.0 * (qx * qx + qz * qz)),
+        yaw,
+    )[()]
     return roll, pitch, yaw
 
 
@@ -104,6 +116,12 @@ def add_euler_columns(df: pl.DataFrame, prefix: str = "orientation") -> pl.DataF
     ])
 
 
+def check_rate(hz: float, name: str = "target_hz") -> None:
+    """Raise ValueError unless ``hz`` is a rate something can be resampled to."""
+    if not 0 < hz < math.inf:
+        raise ValueError(f"{name} must be above 0 messages per second, got {hz:g}.")
+
+
 def downsample_temporal(
     df: pl.DataFrame,
     target_hz: float,
@@ -113,6 +131,7 @@ def downsample_temporal(
 
     Selects the nearest message to each target timestamp.
     """
+    check_rate(target_hz)
     if df.height == 0:
         return df
 
@@ -160,6 +179,7 @@ def iter_downsample_temporal(
     Empty chunks are skipped. If no row is selected, one empty frame
     with the input schema is yielded, so a writer still creates its file.
     """
+    check_rate(target_hz)
     interval_ns = int(1e9 / target_hz)
     start: int | None = None
     next_k = 0  # grid index of the first unresolved target
@@ -231,13 +251,28 @@ def laser_scan_to_cartesian(
 ) -> np.ndarray:
     """Convert laser scan polar coordinates to Cartesian (x, y) points.
 
+    Args:
+        ranges: One range per ray (``sensor_msgs/LaserScan.ranges``).
+        angle_min: Angle of the first ray, in radians.
+        angle_max: Angle of the last ray, in radians.
+        angle_increment: Angle between rays. Pass the message's own value
+            when you have it; by default the rays are spread evenly from
+            ``angle_min`` to ``angle_max``.
+
     Returns:
         Array of shape (N, 2) with x, y coordinates.
+
+    Example::
+
+        scan = next(bf["/lidar/scan"].iter_messages()).data
+        points = laser_scan_to_cartesian(
+            scan["ranges"], scan["angle_min"], scan["angle_max"], scan["angle_increment"])
     """
+    ranges = np.asarray(ranges, dtype=float)
     n = len(ranges)
     if angle_increment is None:
-        angle_increment = (angle_max - angle_min) / n
-    angles = np.arange(angle_min, angle_min + n * angle_increment, angle_increment)[:n]
+        angle_increment = (angle_max - angle_min) / max(n - 1, 1)
+    angles = angle_min + np.arange(n) * angle_increment
 
     x = ranges * np.cos(angles)
     y = ranges * np.sin(angles)

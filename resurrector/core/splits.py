@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from resurrector.core.paths import user_path
+from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -133,6 +134,8 @@ def split_export(
     check_topics(bag_frame, topics)
     if not topics:
         raise ValueError("No topics selected, so nothing was exported.")
+    if downsample_hz is not None:
+        check_rate(downsample_hz, "The downsample rate")
     if strategy == "stratified":
         raise NotImplementedError(
             "stratified split is not yet supported (v0.6+ candidate). "
