@@ -20,6 +20,12 @@ A common cutoff is |modified_z| > 3.5. Robust statistics (median/MAD rather
 than mean/std) are deliberate — a single broken bag shouldn't move the mean
 enough to hide itself. With MAD, one outlier can't mask another.
 
+A z-score needs spread to mean something, so two rules go with it. A value
+within 5% of the median is never an outlier: bags recorded at 10.0001 and
+10.0003 Hz agree, however many σ apart they are. And when at least half the
+fleet has the same value the MAD is 0, so anything further off than that 5%
+is an outlier.
+
 Metrics scored per topic across the fleet:
 - recording frequency (Hz)
 - message count
@@ -39,11 +45,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.bag_text import rates_apart
+from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.qc import QCIssue, Severity
 
 # Iglewicz-Hoaglin modified z-score cutoff. 3.5 is the textbook default;
 # we expose it so callers (and tests) can tighten/loosen.
 MODIFIED_Z_CUTOFF = 3.5
+
+# Smallest difference from the median, as a fraction of it, worth a report.
+MIN_RELATIVE_DIFFERENCE = 0.05
 
 # 0.6745 is the 0.75 quantile of the standard normal — it makes the MAD a
 # consistent estimator of the standard deviation for normally distributed
@@ -86,6 +97,24 @@ def _modified_zscores(values: list[float]) -> list[float]:
         return [0.0] * n
     # 1.253314 makes meanAD a consistent std estimator under normality.
     return [(v - med) / (1.253314 * mean_ad) for v in values]
+
+
+def _outliers(values: list[float]) -> dict[int, tuple[str, str]]:
+    """The values that stand out (see the module docstring), by position:
+    how to say it in a sentence, and how far off in short."""
+    med = _median(values)
+    mad = _median([abs(v - med) for v in values])
+    found = {}
+    for i, (v, z) in enumerate(zip(values, _modified_zscores(values))):
+        if abs(v - med) <= MIN_RELATIVE_DIFFERENCE * abs(med) or v == med:
+            continue
+        if mad > 0:
+            if abs(z) > MODIFIED_Z_CUTOFF:
+                found[i] = f"a {abs(z):.1f}σ outlier", f"{abs(z):.1f}σ"
+        else:
+            # No σ to give: most of the fleet has exactly the median.
+            found[i] = "an outlier", f"{(v - med) / abs(med):+.0%}" if med else "others 0"
+    return found
 
 
 @dataclass
@@ -148,13 +177,11 @@ def detect_fleet_anomalies(bag_metas: list[tuple[str, Any]]) -> AnomalyReport:
     scores: dict[str, BagAnomalyScore] = {}
 
     # --- Per-topic metrics: frequency + message count -------------------
-    # topic -> list of (path, hz, msg_count)
-    per_topic: dict[str, list[tuple[str, float | None, int]]] = {}
+    # topic -> list of (path, the topic there)
+    per_topic: dict[str, list[tuple[str, Any]]] = {}
     for path, meta in bag_metas:
         for ti in meta.topics:
-            per_topic.setdefault(ti.name, []).append(
-                (path, ti.frequency_hz, ti.message_count)
-            )
+            per_topic.setdefault(ti.name, []).append((path, ti))
 
     for topic, observations in per_topic.items():
         # Only score topics present in (almost) the whole fleet — a topic
@@ -164,46 +191,45 @@ def detect_fleet_anomalies(bag_metas: list[tuple[str, Any]]) -> AnomalyReport:
             continue
 
         # Frequency outliers
-        freq_obs = [(p, hz) for p, hz, _ in observations if hz is not None and hz > 0]
-        if len(freq_obs) >= 3:
+        freq_obs = [(p, ti.frequency_hz) for p, ti in observations if ti.frequency_hz]
+        if len(freq_obs) >= 3 and most_have_a_typical_rate([ti for _, ti in observations]):
             paths_f = [p for p, _ in freq_obs]
             vals_f = [hz for _, hz in freq_obs]
-            zs = _modified_zscores(vals_f)
             med = _median(vals_f)
-            for p, hz, z in zip(paths_f, vals_f, zs):
-                if abs(z) > MODIFIED_Z_CUTOFF:
-                    direction = "faster" if hz > med else "slower"
-                    issues.append(QCIssue(
-                        severity="warning",
-                        code="anomaly_rate",
-                        bag=p, topic=topic,
-                        message=(
-                            f"{hz:.1f} Hz is a {abs(z):.1f}σ outlier ({direction}) "
-                            f"vs fleet median {med:.1f} Hz across {len(vals_f)} bags"
-                        ),
-                    ))
-                    _flag(scores, p, f"{topic} rate {hz:.1f}Hz ({abs(z):.1f}σ)")
+            for i, (outlier, off) in _outliers(vals_f).items():
+                p, hz = paths_f[i], vals_f[i]
+                direction = "faster" if hz > med else "slower"
+                rate, usual = rates_apart(hz, med)
+                issues.append(QCIssue(
+                    severity="warning",
+                    code="anomaly_rate",
+                    bag=p, topic=topic,
+                    message=(
+                        f"{rate} Hz is {outlier} ({direction}) "
+                        f"vs fleet median {usual} Hz across {len(vals_f)} bags"
+                    ),
+                ))
+                _flag(scores, p, f"{topic} rate {rate}Hz ({off})")
 
         # Message-count outliers
-        count_obs = [(p, c) for p, _, c in observations if c > 0]
+        count_obs = [(p, ti.message_count) for p, ti in observations if ti.message_count > 0]
         if len(count_obs) >= 3:
             paths_c = [p for p, _ in count_obs]
             vals_c = [float(c) for _, c in count_obs]
-            zs = _modified_zscores(vals_c)
             med = _median(vals_c)
-            for p, c, z in zip(paths_c, vals_c, zs):
-                if abs(z) > MODIFIED_Z_CUTOFF:
-                    direction = "more" if c > med else "fewer"
-                    issues.append(QCIssue(
-                        severity="info",
-                        code="anomaly_msg_count",
-                        bag=p, topic=topic,
-                        message=(
-                            f"{int(c):,} messages is a {abs(z):.1f}σ outlier "
-                            f"({direction}) vs fleet median {int(med):,}"
-                        ),
-                    ))
-                    _flag(scores, p, f"{topic} count {int(c):,} ({abs(z):.1f}σ)")
+            for i, (outlier, off) in _outliers(vals_c).items():
+                p, c = paths_c[i], vals_c[i]
+                direction = "more" if c > med else "fewer"
+                issues.append(QCIssue(
+                    severity="info",
+                    code="anomaly_msg_count",
+                    bag=p, topic=topic,
+                    message=(
+                        f"{int(c):,} messages is {outlier} "
+                        f"({direction}) vs fleet median {int(med):,}"
+                    ),
+                ))
+                _flag(scores, p, f"{topic} count {int(c):,} ({off})")
 
     # --- Per-bag scalar metrics: duration, total messages, topic count --
     scalar_specs = [
@@ -217,23 +243,22 @@ def detect_fleet_anomalies(bag_metas: list[tuple[str, Any]]) -> AnomalyReport:
     for label, code, unit, getter in scalar_specs:
         paths_s = [p for p, _ in bag_metas]
         vals_s = [getter(m) for _, m in bag_metas]
-        zs = _modified_zscores(vals_s)
         med = _median(vals_s)
-        for p, v, z in zip(paths_s, vals_s, zs):
-            if abs(z) > MODIFIED_Z_CUTOFF:
-                direction = "high" if v > med else "low"
-                pretty = f"{v:,.1f}{unit}" if unit == "s" else f"{int(v):,}{unit}"
-                pretty_med = f"{med:,.1f}{unit}" if unit == "s" else f"{int(med):,}{unit}"
-                issues.append(QCIssue(
-                    severity="warning",
-                    code=code,
-                    bag=p, topic=None,
-                    message=(
-                        f"{label} {pretty} is a {abs(z):.1f}σ outlier "
-                        f"({direction}) vs fleet median {pretty_med}"
-                    ),
-                ))
-                _flag(scores, p, f"{label} {pretty} ({abs(z):.1f}σ)")
+        for i, (outlier, off) in _outliers(vals_s).items():
+            p, v = paths_s[i], vals_s[i]
+            direction = "high" if v > med else "low"
+            pretty = f"{v:,.1f}{unit}" if unit == "s" else f"{int(v):,}{unit}"
+            pretty_med = f"{med:,.1f}{unit}" if unit == "s" else f"{int(med):,}{unit}"
+            issues.append(QCIssue(
+                severity="warning",
+                code=code,
+                bag=p, topic=None,
+                message=(
+                    f"{label} {pretty} is {outlier} "
+                    f"({direction}) vs fleet median {pretty_med}"
+                ),
+            ))
+            _flag(scores, p, f"{label} {pretty} ({off})")
 
     ranking = sorted(scores.values(), key=lambda s: -s.score)
     return AnomalyReport(issues=issues, ranking=ranking)
