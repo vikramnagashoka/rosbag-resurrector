@@ -1240,6 +1240,8 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .nb-lib-card:hover { border-color: var(--nb-accent); background: #fffdf9; }
+.nb-lib-card.is-missing { cursor: default; border-style: dashed; overflow-wrap: anywhere; }
+.nb-lib-card.is-missing .nb-btn { margin-top: 10px; }
 .nb-lib-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .nb-lib-name { font-size: 13.5px; font-weight: 600; color: var(--nb-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-lib-badge {

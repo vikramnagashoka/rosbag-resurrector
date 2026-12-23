@@ -1630,11 +1630,14 @@ def _scan_job_worker(root: Path):
     stops between two bags once the job is cancelled."""
     def worker(progress) -> dict[str, Any]:
         progress(0.0, "looking for bags")
-        done = {"scanned": 0, "indexed": 0, "errors": []}
+        # ``scanned`` is how many it got to, of ``total`` in the folder.
+        done = {"scanned": 0, "indexed": 0, "errors": [], "total": 0}
         for event in _scan_events(root):
             kind = event["event"]
+            if kind == "start":
+                done["total"] = event["total"]
             if kind == "complete":
-                return {k: event[k] for k in done}
+                return {**{k: event[k] for k in ("scanned", "indexed", "errors")}, "total": done["total"]}
             if kind == "reading":
                 i, total = event["progress"], event["total"]
                 if not progress((i - 1) / total, f"{i} of {total}: {Path(event['file']).name}"):
@@ -1655,7 +1658,7 @@ def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """Submit a directory scan as a background job. Returns ``{job_id}``.
 
     The alternative to ``POST /api/scan`` for folders that take minutes, and
-    what the classic Library's Scan button uses. Poll ``GET /api/jobs/{id}``
+    what the Library pages use. Poll ``GET /api/jobs/{id}``
     for progress; ``POST /api/jobs/{id}/cancel`` stops it after the bag it's
     on, and its ``result`` then counts what was done until there.
     """

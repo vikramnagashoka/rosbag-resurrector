@@ -1,47 +1,16 @@
 import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
-import HealthBadge from '../components/HealthBadge'
 import VirtualizedBagList from '../components/VirtualizedBagList'
 import { InstallBanner, useCapabilities } from '../components/InstallBanner'
 import ScanErrors from '../components/ScanErrors'
-import { api, Bag, ScanError } from '../api'
-import { scanLine } from '../lib/scanSummary'
+import ScanProgress from '../components/ScanProgress'
+import { api, Bag } from '../api'
+import { useRemoveBag } from '../lib/useRemoveBag'
+import { useScan } from '../lib/useScan'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-
-const cardStyle: React.CSSProperties = {
-  background: '#161b22',
-  border: '1px solid #30363d',
-  borderRadius: '8px',
-  padding: '16px',
-  marginBottom: '12px',
-  display: 'flex',
-  justifyContent: 'space-between',
-  alignItems: 'center',
-  transition: 'border-color 0.2s',
-}
-
-const statStyle: React.CSSProperties = {
-  color: '#8b949e',
-  fontSize: '13px',
-}
 
 const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
   margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 6,
   maxHeight: 220, overflowY: 'auto', color: '#8b949e', overflowWrap: 'anywhere',
-}
-
-function formatSize(bytes: number): string {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let size = bytes
-  for (const unit of units) {
-    if (size < 1024) return `${size.toFixed(1)} ${unit}`
-    size /= 1024
-  }
-  return `${size.toFixed(1)} PB`
-}
-
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path
 }
 
 export default function Library() {
@@ -51,15 +20,17 @@ export default function Library() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
-  const [scanning, setScanning] = useState(false)
+  const [makingDemo, setMakingDemo] = useState(false)
   // Header scan form is collapsed by default once any bags exist —
   // it'd be loud to show a permanent input above the list. The
   // empty state already exposes the same form prominently.
   const [showHeaderScan, setShowHeaderScan] = useState(false)
-  // What the last scan did and the bags it couldn't read, which stay on the
-  // page until the next one. A ROS 1 bag also gets an install banner.
-  const [scanMsg, setScanMsg] = useState<string | null>(null)
-  const [scanErrors, setScanErrors] = useState<ScanError[]>([])
+  const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors } = useScan(() => {
+    setSearch('')  // the list shows every bag again, the new ones too
+    return fetchBags()
+  })
+  const removeBag = useRemoveBag(() => fetchBags(searched || undefined))
+  const scanning = scanRuns || makingDemo
   const caps = useCapabilities()
   const toast = useErrorToast()
 
@@ -90,25 +61,12 @@ export default function Library() {
   async function handleScan(e: React.FormEvent) {
     e.preventDefault()
     if (!scanPath.trim()) return
-    setScanning(true)
-    setScanMsg(null)
-    setScanErrors([])
-    const result = await runWithToast(
-      toast,
-      () => api.triggerScan(scanPath),
-      { errorPrefix: 'Scan failed' },
-    )
-    if (result) {
-      setScanMsg(scanLine(scanPath, result))
-      setScanErrors(result.errors)
-      setSearch('')  // the list shows every bag again, the new ones too
-      await fetchBags()
-    }
-    setScanning(false)
+    setShowHeaderScan(false)
+    await scan(scanPath.trim())
   }
 
   async function handleGenerateDemo() {
-    setScanning(true)
+    setMakingDemo(true)
     const r = await runWithToast(
       toast,
       () =>
@@ -122,7 +80,7 @@ export default function Library() {
       toast.push('info', `Generated demo bag at ${r.path}`)
       await fetchBags()
     }
-    setScanning(false)
+    setMakingDemo(false)
   }
 
   return (
@@ -132,11 +90,13 @@ export default function Library() {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
           marginBottom: '24px',
         }}
       >
         <h1 style={{ fontSize: '24px', fontWeight: 600 }}>Bag Library</h1>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', minWidth: 0 }}>
           <button
             onClick={() => setShowHeaderScan(prev => !prev)}
             title="Scan a folder for bag files and add them to the index"
@@ -152,12 +112,13 @@ export default function Library() {
           >
             {showHeaderScan ? '✕ Close scan' : '+ Scan folder'}
           </button>
-          <form onSubmit={handleSearch} style={{ display: 'flex', gap: '8px' }}>
+          <form onSubmit={handleSearch} style={{ display: 'flex', gap: '8px', minWidth: 0 }}>
             <input
               type="text"
               value={search}
               onChange={e => setSearch(e.target.value)}
               placeholder="topic:/camera/rgb health:>80 after:2025-01"
+              aria-label="Search bags"
               style={{
                 background: '#0d1117',
                 border: '1px solid #30363d',
@@ -165,6 +126,7 @@ export default function Library() {
                 padding: '8px 12px',
                 color: '#e1e4e8',
                 width: '400px',
+                minWidth: 0,
                 fontSize: '14px',
               }}
             />
@@ -200,10 +162,7 @@ export default function Library() {
           }}
         >
           <form
-            onSubmit={async e => {
-              await handleScan(e)
-              if (!scanning) setShowHeaderScan(false)
-            }}
+            onSubmit={handleScan}
             style={{ display: 'flex', gap: 8, alignItems: 'center' }}
           >
             <input
@@ -212,8 +171,10 @@ export default function Library() {
               onChange={e => setScanPath(e.target.value)}
               placeholder="/path/to/bags  (or a single .mcap file)"
               autoFocus
+              aria-label="Folder or bag to scan"
               style={{
                 flex: 1,
+                minWidth: 0,
                 background: '#0d1117',
                 border: '1px solid #30363d',
                 borderRadius: 6,
@@ -265,12 +226,13 @@ export default function Library() {
               {scanning ? 'Working...' : 'Generate demo bag'}
             </button>
             <span style={{ color: '#484f58' }}>
-              · creates ~/.resurrector/demo_TIMESTAMP.mcap and indexes it
+              · a 5-second bag with an IMU, joints and a camera
             </span>
           </div>
         </div>
       )}
 
+      <ScanProgress job={job} stopping={stopping} onStop={stop} style={{ marginBottom: 16, color: '#c9d1d9' }} />
       {scanMsg && (
         <div style={{ marginBottom: 16, fontSize: 13, color: '#c9d1d9' }}>
           <p role="status" style={{ margin: '0 0 6px', overflowWrap: 'anywhere' }}>{scanMsg}</p>
@@ -289,6 +251,9 @@ export default function Library() {
           }
         />
       )}
+
+      {/* A filter the server can't read, with the last list still there. */}
+      {loadError && bags.length > 0 && <p style={{ color: '#ffa198', marginBottom: 12 }}>{loadError}</p>}
 
       {loading ? (
         <p style={{ color: '#8b949e' }}>Loading...</p>
@@ -335,6 +300,7 @@ export default function Library() {
               value={scanPath}
               onChange={e => setScanPath(e.target.value)}
               placeholder="/path/to/bags"
+              aria-label="Folder or bag to scan"
               style={{
                 background: '#0d1117',
                 border: '1px solid #30363d',
@@ -342,6 +308,7 @@ export default function Library() {
                 padding: '8px 12px',
                 color: '#e1e4e8',
                 width: '400px',
+                minWidth: 0,
                 fontSize: '14px',
               }}
             />
@@ -387,7 +354,7 @@ export default function Library() {
         // its threshold (~100), virtualizes above. Library scrolls
         // smoothly past thousands of indexed bags without re-rendering
         // every row.
-        <VirtualizedBagList bags={bags} />
+        <VirtualizedBagList bags={bags} onRemove={removeBag} />
       )}
     </div>
   )

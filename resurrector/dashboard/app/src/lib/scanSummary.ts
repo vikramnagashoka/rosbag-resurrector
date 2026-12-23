@@ -8,9 +8,14 @@ export interface ScanResult {
   scanned: number
   indexed: number
   errors: ScanError[]
+  total?: number   // bags in the folder; more than scanned when it was stopped
 }
 
-export function scanLine(path: string, { scanned, indexed, errors }: ScanResult): string {
+export function scanLine(path: string, result: ScanResult, stopped = false): string {
+  const { indexed, errors } = result
+  const scanned = result.total ?? result.scanned
+  if (stopped && scanned === 0) return 'Stopped before any bag was indexed.'
+  if (stopped) return `Stopped. ${scanLine(path, result)}`
   if (scanned === 0) return `No bags in ${path}. Bags are .mcap, .bag and .db3 files, and ROS 2 bag folders.`
   const n = scanned.toLocaleString('en-US')
   const line = `Indexed ${indexed.toLocaleString('en-US')} of ${n} bag${scanned === 1 ? '' : 's'}.`

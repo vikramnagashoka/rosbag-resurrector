@@ -91,7 +91,7 @@ def test_cancelling_a_scan_stops_it_after_the_bag_it_is_on(client, folder, monke
     go.set()
     job = _finished(client, job_id)
     assert job["status"] == "cancelled"
-    assert job["result"] == {"scanned": 2, "indexed": 2, "errors": []}
+    assert job["result"] == {"scanned": 2, "indexed": 2, "errors": [], "total": 4}
     assert len(client.get("/api/bags").json()) == 2
     assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 409
 

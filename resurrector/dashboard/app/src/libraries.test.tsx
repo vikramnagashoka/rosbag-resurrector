@@ -1,0 +1,113 @@
+// The two Library pages (classic and notebook) scan, list and remove bags
+// the same way. The API is stubbed at the module boundary.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { api, ApiError, type Bag, type ScanJob } from './api'
+import { ErrorToastProvider } from './ErrorToast'
+import NotebookLibrary from './notebook/pages/LibraryPage'
+import ClassicLibrary from './pages/Library'
+
+function bag(id: number, more: Partial<Bag> = {}): Bag {
+  return {
+    id, path: `/data/run_${id}.mcap`, duration_sec: 10, size_bytes: 1000, message_count: 10,
+    health_score: 95, topics: [], tags: [], ...more,
+  }
+}
+
+const job = (more: Partial<ScanJob>): ScanJob => ({
+  id: 'j1', status: 'running', progress: 0, message: '', result: null, error: null, ...more,
+})
+
+describe.each([
+  ['classic', ClassicLibrary, 'Scan'],
+  ['notebook', NotebookLibrary, 'Scan folder'],
+])('%s Library', (name, Page, scanButton) => {
+  beforeEach(() => {
+    vi.spyOn(api, 'getCapabilities').mockRejectedValue(new Error('not needed here'))
+    vi.spyOn(api, 'listScanJobs').mockResolvedValue({ jobs: [] })
+    vi.spyOn(api, 'listBags').mockResolvedValue([bag(1)])
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  const open = () => render(
+    <MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
+
+  async function scan(path: string) {
+    await screen.findByText('run_1.mcap')
+    if (name === 'classic') fireEvent.click(screen.getByRole('button', { name: '+ Scan folder' }))
+    fireEvent.change(screen.getByPlaceholderText(/^\/path\/to\/bags/), { target: { value: path } })
+    fireEvent.click(screen.getByRole('button', { name: scanButton }))
+  }
+
+  it('says which bag a scan is on, stops it, and counts what it did', async () => {
+    // Would catch: "Scanning…" for minutes with no way to stop, and a
+    // stopped scan that doesn't say what's in the library now.
+    vi.spyOn(api, 'startScan').mockResolvedValue({ job_id: 'j1' })
+    let status = job({ progress: 0.25, message: '2 of 4: run_2.mcap' })
+    vi.spyOn(api, 'getScanJob').mockImplementation(async () => status)
+    const cancel = vi.spyOn(api, 'cancelJob').mockImplementation(async () => {
+      status = job({
+        status: 'cancelled',
+        result: { scanned: 2, indexed: 1, total: 4, errors: [{ file: '/d/bad.mcap', error: 'the file is empty', kind: 'unknown' }] },
+      })
+      return { cancelled: true }
+    })
+    open()
+    await scan('/d')
+    expect(await screen.findByText('Reading 2 of 4: run_2.mcap')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(await screen.findByText('Stopping after this bag 2 of 4: run_2.mcap')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('status'))
+      .toHaveTextContent('Stopped. Indexed 1 of 4 bags. One couldn’t be read:'))
+    expect(screen.getByRole('listitem')).toHaveTextContent('bad.mcap: the file is empty')
+    expect(cancel).toHaveBeenCalledWith('j1')
+    expect(api.listBags).toHaveBeenCalledTimes(2)  // the bags it did index
+  })
+
+  it('picks up a scan that was running when the page was left', async () => {
+    // Would catch: coming back to a page with no sign of the scan it started.
+    vi.mocked(api.listScanJobs).mockResolvedValue({ jobs: [job({ id: 'j0', status: 'succeeded' }), job({})] })
+    vi.spyOn(api, 'getScanJob').mockResolvedValue(job({ message: '3 of 9: run_3.mcap' }))
+    open()
+    expect(await screen.findByText('Reading 3 of 9: run_3.mcap')).toBeInTheDocument()
+    expect(api.getScanJob).toHaveBeenCalledWith('j1')
+  })
+
+  it('keeps why a scan did not start on the page', async () => {
+    vi.spyOn(api, 'startScan').mockRejectedValue(new ApiError(400, { detail: "There's no file or folder at /nope." }, ''))
+    open()
+    await scan('/nope')
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("There's no file or folder at /nope."))
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+  })
+
+  it('marks a bag whose file is gone and removes it when told to', async () => {
+    // Would catch: a dead entry that looks like the others and stays for good,
+    // and two run.mcap that look the same.
+    vi.mocked(api.listBags).mockResolvedValueOnce([
+      bag(1), bag(2, { path: '/a/run.mcap', label: 'a/run.mcap' }),
+      bag(3, { path: '/b/run.mcap', label: 'b/run.mcap', missing: true }),
+    ])
+    const remove = vi.spyOn(api, 'removeBag').mockResolvedValue({ removed: '/b/run.mcap' })
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    open()
+    expect(await screen.findByText('a/run.mcap')).toBeInTheDocument()
+    expect(screen.getByText(/isn.t at \/b\/run\.mcap any more/)).toBeInTheDocument()
+    const button = screen.getByRole('button', { name: /^Remove/ })  // the others have none
+    expect(button).toHaveAccessibleName('Remove b/run.mcap from the library')
+    fireEvent.click(button)
+    expect(ask.mock.calls[0][0]).toBe(
+      'Remove b/run.mcap from the library? Its tags and notes are deleted too. No file is touched.')
+    expect(remove).not.toHaveBeenCalled()
+    ask.mockReturnValue(true)
+    fireEvent.click(button)
+    await waitFor(() => expect(screen.queryByText('b/run.mcap')).toBeNull())
+    expect(remove).toHaveBeenCalledWith(3)
+  })
+})

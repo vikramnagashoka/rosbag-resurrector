@@ -9,6 +9,8 @@
 // Every page in the dashboard imports from this module. When we add a
 // new endpoint, it goes here first; pages only deal with typed helpers.
 
+import type { ScanResult } from './lib/scanSummary'
+
 export class ApiError extends Error {
   readonly status: number
   readonly detail: unknown
@@ -450,12 +452,6 @@ export interface ScanError {
   kind: 'ros1_convert_unavailable' | 'ros2_convert_unavailable' | 'unknown'
 }
 
-export interface ScanResult {
-  scanned: number
-  indexed: number
-  errors: ScanError[]
-}
-
 export interface ScanJob {
   id: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
@@ -619,8 +615,9 @@ export const api = {
 
   // Scan
   triggerScan: (path: string) => request<ScanResult>('POST', `/api/scan`, { query: { path } }),
-  // The same as a job, which reports progress and can be stopped (src/lib/scan.ts).
+  // The same as a job, which reports progress and can be stopped (src/lib/useScan.ts).
   startScan: (path: string) => request<{ job_id: string }>('POST', `/api/jobs/scan`, { body: { path } }),
+  listScanJobs: () => request<{ jobs: ScanJob[] }>('GET', `/api/jobs`, { query: { kind: 'scan' } }),
   getScanJob: (id: string) => request<ScanJob>('GET', `/api/jobs/${id}`),
   cancelJob: (id: string) => request<{ cancelled: boolean }>('POST', `/api/jobs/${id}/cancel`),
 
