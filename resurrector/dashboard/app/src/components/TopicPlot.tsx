@@ -1,5 +1,5 @@
 // Plotly-based multi-topic plot with linked cursors, brush zoom,
-// and user annotations.
+// and user annotations. Every time here is seconds from the bag's start.
 //
 // Architecture
 // ════════════
@@ -17,6 +17,8 @@
 //     ├── onHover(x) ──▶ rAF-throttled cursor lines drawn across
 //     │                  every subplot (linked cursors)
 //     │
+//     ├── onDoubleClick ──▶ parent goes back to the whole topic
+//     │
 //     └── onClick(x, y) ──▶ opens annotation popup; POST to
 //                           /api/bags/{id}/annotations; re-render
 //                           as pinned note.
@@ -29,26 +31,23 @@ import Plot from 'react-plotly.js'
 import Plotly from 'plotly.js-cartesian-dist-min'
 import { api, Annotation } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-
-export interface PlotSeries {
-  label: string
-  timestamps_ns: number[]
-  values: number[]
-}
+import { hasLonePoint, Line } from '../lib/plotSeries'
+import { useDialog } from '../lib/useDialog'
 
 interface Props {
   bagId: number
   topicName: string
-  series: PlotSeries[]
+  series: Line[]
   // Optional derived series (from the TransformEditor). They render as
   // an extra subplot at the bottom, dashed line so the user can tell
   // which is the original.
-  derivedSeries?: PlotSeries[]
+  derivedSeries?: Line[]
+  // The zoomed window, or null for the whole topic.
+  range?: { start: number; end: number } | null
   onZoom?: (startSec: number | null, endSec: number | null) => void
   // Shift-drag range selection (separate from zoom). The parent uses
   // this to drive the trim-export popover.
   onRangeSelected?: (startSec: number, endSec: number) => void
-  firstTimestampNs: number
   // Lifted annotations state — managed by the parent (Explorer) so
   // TopicPlot and BookmarksPanel see the same source of truth. When
   // either component mutates, the parent updates these and both
@@ -61,35 +60,42 @@ interface Props {
   selectMode?: boolean
 }
 
-function formatSec(ts_ns: number, first_ns: number): number {
-  return (ts_ns - first_ns) / 1e9
-}
+// Plotly's own limit between the two clicks of a double-click, and a bit.
+const DOUBLE_CLICK_MS = 320
+
+// A missing value is a null, which Plotly draws as a gap. A value alone
+// between two gaps has no line to sit on, so such a series gets dots.
+const drawMode = (s: Line) => (hasLonePoint(s) ? 'lines+markers' as const : 'lines' as const)
 
 export default function TopicPlot({
   bagId,
   topicName,
   series,
   derivedSeries,
+  range,
   onZoom,
   onRangeSelected,
-  firstTimestampNs,
   annotations,
   onAnnotationsChanged,
   selectMode = false,
 }: Props) {
   const toast = useErrorToast()
-  const [pendingNote, setPendingNote] = useState<{ ts_ns: number; label: string } | null>(null)
+  const [pendingNote, setPendingNote] = useState<{ t_sec: number; label: string } | null>(null)
   const [noteText, setNoteText] = useState('')
   const hoverRef = useRef<number | null>(null) // rAF id
+  // Bumped by a double-click: a fresh layout drops a y zoom, which the
+  // parent never hears of.
+  const [resets, setResets] = useState(0)
 
   const plotData = useMemo(() => {
     const all = [
       ...series.map((s, i) => ({
         type: 'scattergl' as const,
-        mode: 'lines' as const,
+        mode: drawMode(s),
+        marker: { size: 4 },
         name: s.label,
-        x: s.timestamps_ns.map(t => formatSec(t, firstTimestampNs)),
-        y: s.values,
+        x: s.t,
+        y: s.v,
         xaxis: 'x',
         yaxis: i === 0 ? 'y' : `y${i + 1}`,
         hovertemplate: `<b>${s.label}</b><br>t=%{x:.3f}s<br>v=%{y:.4f}<extra></extra>`,
@@ -99,10 +105,11 @@ export default function TopicPlot({
       // don't visually compete with the primary series.
       ...(derivedSeries ?? []).map((s, i) => ({
         type: 'scattergl' as const,
-        mode: 'lines' as const,
+        mode: drawMode(s),
+        marker: { size: 4 },
         name: s.label,
-        x: s.timestamps_ns.map(t => formatSec(t, firstTimestampNs)),
-        y: s.values,
+        x: s.t,
+        y: s.v,
         xaxis: 'x',
         yaxis: `y${series.length + i + 1}`,
         hovertemplate: `<b>${s.label} (derived)</b><br>t=%{x:.3f}s<br>v=%{y:.4f}<extra></extra>`,
@@ -110,7 +117,7 @@ export default function TopicPlot({
       })),
     ]
     return all
-  }, [series, derivedSeries, firstTimestampNs])
+  }, [series, derivedSeries])
 
   const plotLayout = useMemo(() => {
     const totalRows = series.length + (derivedSeries?.length ?? 0)
@@ -154,23 +161,19 @@ export default function TopicPlot({
       }
     })
     // Translate annotations to shapes (vertical dashed lines).
-    const shapes = annotations.map(a => {
-      const x = formatSec(a.timestamp_ns, firstTimestampNs)
-      return {
-        type: 'line' as const,
-        xref: 'x' as const,
-        yref: 'paper' as const,
-        x0: x,
-        x1: x,
-        y0: 0,
-        y1: 1,
-        line: { color: '#f85149', width: 1, dash: 'dash' as const },
-      }
-    })
+    const shapes = annotations.map(a => ({
+      type: 'line' as const,
+      xref: 'x' as const,
+      yref: 'paper' as const,
+      x0: a.t_sec,
+      x1: a.t_sec,
+      y0: 0,
+      y1: 1,
+      line: { color: '#f85149', width: 1, dash: 'dash' as const },
+    }))
     const annotationLabels = annotations.map(a => {
-      const x = formatSec(a.timestamp_ns, firstTimestampNs)
       return {
-        x,
+        x: a.t_sec,
         y: 1,
         xref: 'x' as const,
         yref: 'paper' as const,
@@ -196,11 +199,16 @@ export default function TopicPlot({
       paper_bgcolor: '#161b22',
       plot_bgcolor: '#0d1117',
       font: { color: '#e1e4e8', size: 11 },
-      margin: { l: leftMargin, r: 12, t: 12, b: 40 },
+      margin: { l: leftMargin, r: 12, t: annotations.length ? 32 : 12, b: 40 },   // room for the note labels
       height: Math.max(200, totalRows * perRowHeight),
       hovermode: 'x unified' as const,
       xaxis: {
-        title: { text: 'seconds', font: { size: 11 } },
+        // Under the last subplot, not the first.
+        anchor: (totalRows > 1 ? `y${totalRows}` : 'y') as 'y',
+        title: { text: "seconds from the bag's start", font: { size: 11 } },
+        // The window asked for, not the span of what came back: a gap at its
+        // edge is information.
+        ...(range ? { range: [range.start, range.end] } : { autorange: true as const }),
         gridcolor: '#30363d',
         zerolinecolor: '#30363d',
         color: '#8b949e',
@@ -218,7 +226,8 @@ export default function TopicPlot({
       dragmode: (selectMode ? 'select' : 'zoom') as 'select' | 'zoom',
       selectdirection: 'h' as const,
     }
-  }, [series, derivedSeries, annotations, firstTimestampNs, selectMode])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [series, derivedSeries, annotations, range, selectMode, resets])
 
   // onRelayout fires on zoom/brush AND on box-select (Plotly 2.x emits
   // a `selections` array on relayout for the new persistent selections).
@@ -252,19 +261,37 @@ export default function TopicPlot({
     [onZoom, onRangeSelected],
   )
 
-  // Click-to-annotate: Plotly emits plotly_click events with x/y; we
-  // translate back to nanoseconds.
+  // The first click of a double-click looks like any other. Its note dialog
+  // waits this long, or it would cover the chart before the second one.
+  const clickTimer = useRef<number | undefined>(undefined)
+  const lastDoubleClick = useRef(-Infinity)
+  useEffect(() => () => window.clearTimeout(clickTimer.current), [])
+
+  const handleDoubleClick = useCallback(() => {
+    window.clearTimeout(clickTimer.current)
+    lastDoubleClick.current = performance.now()
+    setResets(n => n + 1)
+    onZoom?.(null, null)
+  }, [onZoom])
+
+  // Click-to-annotate. The server turns the time into the message's
+  // nanosecond timestamp, which wouldn't survive as a JS number.
   const handleClick = useCallback(
     (event: any) => {
-      if (!event?.points?.length) return
+      if (!event?.points?.length || event.event?.detail > 1) return
+      // Plotly reports the double-click first and its click after. It also
+      // counts a drag and a quick click as one, whose click has detail 1.
+      if (performance.now() - lastDoubleClick.current < DOUBLE_CLICK_MS) return
       const p = event.points[0]
       const xSec = Number(p.x)
       if (!isFinite(xSec)) return
-      const ts_ns = Math.round(xSec * 1e9) + firstTimestampNs
-      setPendingNote({ ts_ns, label: p.data.name })
-      setNoteText('')
+      window.clearTimeout(clickTimer.current)
+      clickTimer.current = window.setTimeout(() => {
+        setPendingNote({ t_sec: xSec, label: p.data.name })
+        setNoteText('')
+      }, DOUBLE_CLICK_MS)
     },
-    [firstTimestampNs],
+    [],
   )
 
   // Throttle hover events via rAF for linked-cursor performance.
@@ -304,7 +331,7 @@ export default function TopicPlot({
     }
     const created = await runWithToast(toast, () =>
       api.createAnnotation(bagId, {
-        timestamp_ns: pendingNote.ts_ns,
+        t_sec: pendingNote.t_sec,
         text: noteText.trim(),
         topic: topicName,
       }),
@@ -356,10 +383,13 @@ export default function TopicPlot({
           responsive: true,
           // Leave 'select2d' visible — paired with the "Select range"
           // toolbar button it gives users two ways to enter select mode.
-          modeBarButtonsToRemove: ['lasso2d', 'autoScale2d'],
+          // Plotly's own resets go back to the zoomed window it was given.
+          modeBarButtonsToRemove: ['lasso2d', 'autoScale2d', 'resetScale2d'],
+          doubleClick: false,
         }}
         onRelayout={handleRelayout}
         onClick={handleClick}
+        onDoubleClick={handleDoubleClick}
         onHover={handleHover}
         onSelected={handleSelected}
       />
@@ -368,81 +398,103 @@ export default function TopicPlot({
           duplicate would show the same data twice. */}
 
       {pendingNote && (
-        <div
-          onClick={() => setPendingNote(null)}
+        <NoteDialog
+          at={pendingNote}
+          text={noteText}
+          onText={setNoteText}
+          onSave={saveAnnotation}
+          onClose={() => setPendingNote(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+function NoteDialog({ at, text, onText, onSave, onClose }: {
+  at: { t_sec: number; label: string }
+  text: string
+  onText: (text: string) => void
+  onSave: () => void
+  onClose: () => void
+}) {
+  const dialog = useDialog(onClose)
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0,0,0,0.7)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 100,
+      }}
+    >
+      <div
+        {...dialog}
+        aria-label="Add annotation"
+        onClick={e => e.stopPropagation()}
+        style={{
+          background: '#161b22',
+          border: '1px solid #30363d',
+          borderRadius: 8,
+          padding: 20,
+          width: 360,
+        }}
+      >
+        <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>Add annotation</h3>
+        <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 12 }}>
+          t={at.t_sec.toFixed(3)}s on{' '}
+          <span style={{ color: '#58a6ff' }}>{at.label}</span>
+        </div>
+        <textarea
+          autoFocus
+          aria-label="Note"
+          value={text}
+          onChange={e => onText(e.target.value)}
+          placeholder="What happened here?"
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.7)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 100,
+            width: '100%',
+            background: '#0d1117',
+            border: '1px solid #30363d',
+            borderRadius: 6,
+            padding: 8,
+            color: '#e1e4e8',
+            fontSize: 13,
+            minHeight: 72,
+            fontFamily: 'inherit',
           }}
-        >
-          <div
-            onClick={e => e.stopPropagation()}
+        />
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12 }}>
+          <button
+            onClick={onClose}
             style={{
-              background: '#161b22',
+              background: '#21262d',
               border: '1px solid #30363d',
-              borderRadius: 8,
-              padding: 20,
-              width: 360,
+              borderRadius: 6,
+              padding: '6px 14px',
+              color: '#e1e4e8',
+              cursor: 'pointer',
             }}
           >
-            <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>Add annotation</h3>
-            <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 12 }}>
-              t={formatSec(pendingNote.ts_ns, firstTimestampNs).toFixed(3)}s on{' '}
-              <span style={{ color: '#58a6ff' }}>{pendingNote.label}</span>
-            </div>
-            <textarea
-              autoFocus
-              value={noteText}
-              onChange={e => setNoteText(e.target.value)}
-              placeholder="What happened here?"
-              style={{
-                width: '100%',
-                background: '#0d1117',
-                border: '1px solid #30363d',
-                borderRadius: 6,
-                padding: 8,
-                color: '#e1e4e8',
-                fontSize: 13,
-                minHeight: 72,
-                fontFamily: 'inherit',
-              }}
-            />
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12 }}>
-              <button
-                onClick={() => setPendingNote(null)}
-                style={{
-                  background: '#21262d',
-                  border: '1px solid #30363d',
-                  borderRadius: 6,
-                  padding: '6px 14px',
-                  color: '#e1e4e8',
-                  cursor: 'pointer',
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={saveAnnotation}
-                style={{
-                  background: '#238636',
-                  border: 'none',
-                  borderRadius: 6,
-                  padding: '6px 14px',
-                  color: '#fff',
-                  cursor: 'pointer',
-                }}
-              >
-                Save
-              </button>
-            </div>
-          </div>
+            Cancel
+          </button>
+          <button
+            onClick={onSave}
+            style={{
+              background: '#238636',
+              border: 'none',
+              borderRadius: 6,
+              padding: '6px 14px',
+              color: '#fff',
+              cursor: 'pointer',
+            }}
+          >
+            Save
+          </button>
         </div>
-      )}
+      </div>
     </div>
   )
 }

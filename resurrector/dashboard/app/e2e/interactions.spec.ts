@@ -350,10 +350,10 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
 
-    // Stats — table with the sampled-points footer.
+    // Stats — the footer says how many messages the numbers come from.
     await page.getByRole('button', { name: /Statistics/ }).click()
     await expect(page.locator('.nb-table').first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(/sampled points/)).toBeVisible()
+    await expect(page.getByText(/^From all \d+ messages/)).toBeVisible()
 
     // Sync — aligned head() via /api/bags/:id/sync.
     await page.getByRole('button', { name: /Synchronize/ }).click()
@@ -725,6 +725,18 @@ test.describe('Copy-paste commands name this install', () => {
     await expect(copy).toHaveAttribute('title', want)
     await copy.click()
     await expect.poll(copied).toEqual([want])
+
+    // Over plain http from another machine there is no clipboard. Would
+    // catch: a TypeError, and a button that says Copied with nothing copied.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      document.execCommand = () => false
+    })
+    await copy.click()   // back from "Copied" after 1.5 s
+    const command = page.getByLabel(/Press (⌘C|Ctrl\+C) to copy this command/)
+    await expect(command).toBeFocused()
+    await expect(command).toHaveValue(want)
+    expect(await command.evaluate((el: HTMLInputElement) => el.selectionEnd! - el.selectionStart!)).toBe(want.length)
   })
 
   test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
@@ -1944,10 +1956,10 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText('resurrector agent install --for claude')
   })
 
-  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser }) => {
+  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser, baseURL }) => {
     // Would catch: the pick lost on reload, or a blocked localStorage
     // (private window, policy) throwing and blanking the Help page.
-    const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const ctx = await browser.newContext({ baseURL })
     const page = await ctx.newPage()
     await page.goto('/n/help')
     await card(page).getByRole('tab', { name: 'Codex' }).click()
@@ -1957,7 +1969,7 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page)).toContainText('only in projects you trust')
     await ctx.close()
 
-    const blocked = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const blocked = await browser.newContext({ baseURL })
     await blocked.addInitScript(() => {
       Object.defineProperty(window, 'localStorage', {
         configurable: true,

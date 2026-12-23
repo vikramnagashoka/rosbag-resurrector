@@ -51,8 +51,10 @@ export default function HealthCell({
   if (error) return <div className="nb-cell-loading">{error}</div>
   if (!report) return <div className="nb-cell-loading">Running health report…</div>
 
+  // A bag without messages has nothing to score, so its 0 isn't a bad mark.
+  const empty = Object.values(report.topic_scores).every(t => t.empty)
   const color = TIER_COLOR[tierForScore(report.score)]
-  const deg = Math.round((report.score / 100) * 360)
+  const deg = empty ? 0 : Math.round((report.score / 100) * 360)
   const summary = report.summary
   const checks = report.checks ?? []
   // Worst topics first — surface the problem children, not the healthy ones.
@@ -68,9 +70,9 @@ export default function HealthCell({
           className="nb-ring"
           style={{ background: `conic-gradient(${color} ${deg}deg, #ece6da 0)` }}
           role="img"
-          aria-label={`Health score ${report.score} of 100`}
+          aria-label={empty ? 'Not scored: this bag has no messages' : `Health score ${report.score} of 100`}
         >
-          <div className="nb-ring-inner">{report.score}</div>
+          <div className="nb-ring-inner">{empty ? '—' : report.score}</div>
         </div>
         <div className="nb-issues">
           {report.issues.length === 0 ? (

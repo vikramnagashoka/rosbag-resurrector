@@ -6,25 +6,274 @@ it streams ``view.iter_chunks()`` through a single-pass aggregator that
 emits a fixed number of representative points regardless of input size.
 
 The chosen aggregator is **bucketed min/max**: divide the requested
-time range into N buckets, track per-column running min and max within
-each bucket. Emit two points per bucket per column (the min and max
-with their original timestamps). For a line chart this preserves the
-visual envelope of the signal — drops, spikes, and clipping are all
-visible. Cheaper and more robust than streaming LTTB, which needs
-out-of-band area computations.
+time range into N buckets and track each column's lowest and highest
+value in each bucket, with the time it happened. Drops, spikes and
+clipping all stay visible. Cheaper and more robust than streaming LTTB,
+which needs out-of-band area computations.
+
+A chart is only right if those points sit where the values were
+recorded. :func:`stream_series` gives every column its own times, so a
+falling line falls and a spike stands at its own second, and it returns
+the messages as recorded when they fit in ``max_points``.
+:func:`stream_bucketed_minmax` is the same aggregation as one table, for
+callers that need rows.
+
+:func:`stream_field_stats` is the other half: mean, sigma, min, max and
+count over every message. Statistics are never computed from plot
+points, which are picked for being extreme.
 
 Memory footprint: O(num_buckets × num_columns × constant). Independent
-of chunk count and topic size. The bucket structures hold a few
-floats and ints each.
+of chunk count and topic size.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Iterable
 
 import numpy as np
 import polars as pl
+
+
+def _plottable(dtype: pl.DataType) -> bool:
+    return dtype.is_numeric() or dtype == pl.Boolean
+
+
+def _values(chunk: pl.DataFrame, col: str) -> np.ndarray:
+    """A column as float64, NaN where there's no value. Booleans are 0 and 1."""
+    return chunk[col].cast(pl.Float64, strict=False).to_numpy()
+
+
+class _Buckets:
+    """Each column's lowest and highest value per time bucket, and when each happened."""
+
+    def __init__(self, time_range: tuple[int, int], num_buckets: int,
+                 time_col: str = "timestamp_ns", value_cols: list[str] | None = None):
+        self.start, end = int(time_range[0]), int(time_range[1])
+        self.end = max(end, self.start + 1)
+        self.n = num_buckets
+        self.width = (self.end - self.start) / num_buckets
+        self.time_col = time_col
+        self.value_cols = value_cols
+        # First and last message in each bucket, whatever its columns hold.
+        self.first = np.full(num_buckets, np.iinfo(np.int64).max, dtype=np.int64)
+        self.last = np.full(num_buckets, np.iinfo(np.int64).min, dtype=np.int64)
+        # col -> [low, low's time, high, high's time], one value per bucket
+        self.cols: dict[str, list[np.ndarray]] = {}
+        # col -> its first and last value in the range, with their times
+        self.ends: dict[str, list[tuple[int, float]]] = {}
+
+    def add(self, chunk: pl.DataFrame) -> None:
+        if chunk.height == 0:
+            return
+        ts = chunk[self.time_col].to_numpy()
+        inside = (ts >= self.start) & (ts <= self.end)
+        if not inside.all():
+            chunk, ts = chunk.filter(pl.Series(inside)), ts[inside]
+            if not len(ts):
+                return
+        if (ts[1:] < ts[:-1]).any():
+            chunk = chunk.sort(self.time_col, maintain_order=True)
+            ts = chunk[self.time_col].to_numpy()
+
+        bucket = np.minimum(((ts - self.start) / self.width).astype(np.int64), self.n - 1)
+        # Times ascend, so each bucket is one run of rows: ``begin`` is where
+        # the runs start, ``run`` the run each row is in.
+        new = np.concatenate(([True], bucket[1:] != bucket[:-1]))
+        begin, run = np.flatnonzero(new), np.cumsum(new) - 1
+        at = bucket[begin]
+        self.first[at] = np.minimum(self.first[at], ts[begin])
+        self.last[at] = np.maximum(self.last[at], ts[np.concatenate((begin[1:], [len(ts)])) - 1])
+
+        # Columns are found chunk by chunk: a joint added an hour into the
+        # recording isn't in the first chunk.
+        for col in self.value_cols or chunk.columns:
+            if col == self.time_col or col not in chunk.columns or not _plottable(chunk.schema[col]):
+                continue
+            v = _values(chunk, col)
+            ok = np.isfinite(v)
+            if not ok.any():
+                self._state(col)
+                continue
+            v = np.where(ok, v, np.nan)  # an infinity can't be drawn
+            low, low_t, high, high_t = self._state(col)
+            self._keep(np.fmin.reduceat(v, begin), v, run, at, ts, low, low_t, np.less)
+            self._keep(np.fmax.reduceat(v, begin), v, run, at, ts, high, high_t, np.greater)
+            hits = np.flatnonzero(ok)
+            head, tail = ((int(ts[i]), float(v[i])) for i in (hits[0], hits[-1]))
+            seen = self.ends.get(col)
+            self.ends[col] = [head, tail] if seen is None else [
+                min(seen[0], head, key=lambda p: p[0]), max(tail, seen[1], key=lambda p: p[0]),
+            ]
+
+    def _state(self, col: str) -> list[np.ndarray]:
+        if col not in self.cols:
+            self.cols[col] = [
+                np.full(self.n, np.inf), np.zeros(self.n, dtype=np.int64),
+                np.full(self.n, -np.inf), np.zeros(self.n, dtype=np.int64),
+            ]
+        return self.cols[col]
+
+    @staticmethod
+    def _keep(best, v, run, at, ts, kept, kept_t, better) -> None:
+        """Fold each run's extreme ``best`` into the bucket's ``kept`` one."""
+        rows = np.flatnonzero(v == best[run])  # NaN equals nothing
+        runs, first = np.unique(run[rows], return_index=True)
+        won = better(best[runs], kept[at[runs]])
+        kept[at[runs[won]]] = best[runs[won]]
+        kept_t[at[runs[won]]] = ts[rows[first[won]]]
+
+    def _ordered(self, col: str):
+        """Buckets with messages, and each one's two extremes, earlier one first.
+        NaN where the bucket has no value for ``col``."""
+        low, low_t, high, high_t = self._state(col)
+        used = np.flatnonzero(self.last >= self.first)
+        low, low_t, high, high_t = low[used], low_t[used], high[used], high_t[used]
+        none = low > high  # still inf and -inf
+        low_first = low_t <= high_t
+        a, b = np.where(low_first, low, high), np.where(low_first, high, low)
+        a_t, b_t = np.where(low_first, low_t, high_t), np.where(low_first, high_t, low_t)
+        a[none] = b[none] = np.nan
+        a_t[none] = b_t[none] = self.first[used][none]
+        return used, a_t, a, b_t, b
+
+    def series(self, col: str, ends: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """One column's points at the times they were recorded; NaN is a gap.
+        ``ends`` adds the first and last value, which the line starts and ends on."""
+        _, a_t, a, b_t, b = self._ordered(col)
+        t = np.column_stack((a_t, b_t)).ravel()
+        v = np.column_stack((a, b)).ravel()
+        for i, (at, value) in enumerate(self.ends.get(col, ()) if ends else ()):
+            k = int(np.searchsorted(t, at, side="right" if i else "left"))
+            near = k - i  # the point with this time, if there is one
+            if not (0 <= near < len(t) and t[near] == at and v[near] == value):
+                t, v = np.insert(t, k, at), np.insert(v, k, value)
+        if len(t) > 1:
+            # One message in a bucket, or a bucket with one value throughout,
+            # is one point; so is a run of gaps.
+            same = (v[1:] == v[:-1]) & (t[1:] == t[:-1])
+            gap = np.isnan(v[1:]) & np.isnan(v[:-1])
+            fresh = np.concatenate(([True], ~(same | gap)))
+            t, v = t[fresh], v[fresh]
+        return t, v
+
+    def frame(self) -> pl.DataFrame:
+        """All columns in one table, at most two rows per bucket."""
+        cols = self.value_cols if self.value_cols is not None else list(self.cols)
+        schema = {self.time_col: pl.Int64, **{c: pl.Float64 for c in cols}}
+        used = np.flatnonzero(self.last >= self.first)
+        if not len(used) or not cols:
+            return pl.DataFrame({name: [] for name in schema}, schema=schema)
+        if len(cols) == 1:
+            t, v = self.series(cols[0], ends=False)
+            return pl.DataFrame({self.time_col: t, cols[0]: v}, schema=schema)
+        # Columns peak at different times, but a row has one: the bucket's
+        # first and last message. Which value goes on which row is per column.
+        two = self.last[used] > self.first[used]
+        rows = np.column_stack((np.ones_like(two), two)).ravel()
+        data = {self.time_col: np.column_stack((self.first[used], self.last[used])).ravel()[rows]}
+        for col in cols:
+            _, _, a, _, b = self._ordered(col)
+            data[col] = np.column_stack((a, b)).ravel()[rows]
+        return pl.DataFrame(data, schema=schema)
+
+
+def stream_series(
+    chunks: Iterable[pl.DataFrame],
+    *,
+    max_points: int,
+    time_range: tuple[int, int],
+    message_count: int,
+    time_col: str = "timestamp_ns",
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Every numeric column as a line to draw: ``{column: (times_ns, values)}``.
+
+    With at most ``max_points`` messages, the messages as recorded.
+    Otherwise at most ``max_points`` points per column: each time bucket's
+    lowest and highest value at the times they were recorded, plus the
+    column's first and last value. NaN is a gap: messages without a value
+    for the column, or whose value is NaN or infinite. Booleans are 0 and 1.
+
+    Args:
+        chunks: DataFrames in time order, e.g. ``view.iter_chunks()``.
+            Columns may differ between chunks.
+        max_points: Most points per column. Must be >= 4 to bucket.
+        time_range: ``(start_ns, end_ns)``, both ends included. Pass the
+            topic's own first and last time: buckets over an empty stretch
+            are wasted.
+        message_count: Messages the chunks hold.
+        time_col: Name of the timestamp column.
+    """
+    if message_count <= max_points:
+        rows = [c for c in chunks if c.height]
+        if not rows:
+            return {}
+        df = pl.concat(rows, how="diagonal_relaxed") if len(rows) > 1 else rows[0]
+        t = df[time_col].to_numpy()
+        out = {}
+        for col in df.columns:
+            if col != time_col and _plottable(df.schema[col]):
+                v = _values(df, col)
+                out[col] = (t, np.where(np.isfinite(v), v, np.nan))
+        return out
+    buckets = _Buckets(time_range, max(1, (max_points - 2) // 2), time_col)
+    for chunk in chunks:
+        buckets.add(chunk)
+    return {col: buckets.series(col) for col in buckets.cols}
+
+
+@dataclass
+class FieldStats:
+    """Running statistics of one column (Welford, merged chunk by chunk)."""
+
+    count: int = 0       # finite values, the ones the statistics cover
+    infinite: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+    min: float = math.inf
+    max: float = -math.inf
+
+    @property
+    def std(self) -> float:
+        """Population standard deviation (divides by ``count``)."""
+        return math.sqrt(self.m2 / self.count) if self.count else math.nan
+
+    def add(self, values: np.ndarray) -> None:
+        """Fold in float64 ``values``; NaN is a missing value."""
+        self.infinite += int(np.isinf(values).sum())
+        values = values[np.isfinite(values)]
+        n = len(values)
+        if not n:
+            return
+        mean = float(values.mean())
+        total, delta = self.count + n, mean - self.mean
+        self.m2 += float(((values - mean) ** 2).sum()) + delta * delta * self.count * n / total
+        self.mean += delta * n / total
+        self.count = total
+        self.min = min(self.min, float(values.min()))
+        self.max = max(self.max, float(values.max()))
+
+
+def stream_field_stats(
+    chunks: Iterable[pl.DataFrame], *, time_col: str = "timestamp_ns",
+) -> tuple[int, dict[str, FieldStats]]:
+    """Count, mean, sigma, min and max of every numeric column, over every message.
+
+    One pass; memory is one chunk plus a few numbers per column.
+
+    Returns:
+        ``(messages, {column: FieldStats})``. A message without a value for
+        a column (or with NaN) isn't in that column's ``count``.
+    """
+    messages = 0
+    stats: dict[str, FieldStats] = {}
+    for chunk in chunks:
+        messages += chunk.height
+        for col in chunk.columns:
+            if col != time_col and _plottable(chunk.schema[col]):
+                stats.setdefault(col, FieldStats()).add(_values(chunk, col))
+    return messages, stats
 
 
 def stream_bucketed_minmax(
@@ -35,41 +284,36 @@ def stream_bucketed_minmax(
     num_buckets: int,
     time_range: tuple[int, int] | None = None,
 ) -> pl.DataFrame:
-    """Single-pass min/max aggregation over time-bucketed chunks.
+    """Single-pass min/max aggregation over time-bucketed chunks, as one table.
 
     Produces a DataFrame with at most ``2 * num_buckets`` rows, sorted
-    by ``time_col`` ascending. For each bucket and each value column,
-    two rows are emitted: one at the timestamp of the bucket's min and
-    one at the timestamp of the bucket's max.
-
-    The output is a multi-column wide frame compatible with the existing
-    dashboard wire format (timestamp_ns + value columns). Only numeric
-    value columns are supported; non-numeric columns are dropped.
+    by ``time_col`` ascending: per bucket, every column's lowest and
+    highest value, the one that happened first on the first row. With one
+    value column each row has the time its value was recorded. With
+    several, which peak at different times, the rows have the times of the
+    bucket's first and last message; :func:`stream_series` keeps each
+    column's own times.
 
     Args:
-        chunks: iterator of DataFrames, each containing the time column
-            and at least the requested value columns. Empty chunks are
-            skipped.
+        chunks: iterator of DataFrames, each containing the time column.
+            Empty chunks are skipped, and columns may differ between them.
         time_col: name of the timestamp column. Defaults to
-            ``"timestamp_ns"``. Must contain monotonically-increasing
-            integers within each chunk (cross-chunk order is not
-            assumed; we sort the final output).
+            ``"timestamp_ns"``.
         value_cols: list of value columns to track. If ``None``, every
-            numeric column found in the first non-empty chunk is used.
+            numeric (or boolean) column found in any chunk is used.
         num_buckets: how many time buckets to divide the range into.
-            Output has at most ``2 * num_buckets`` points per column.
             Must be >= 1.
         time_range: optional (start_ns, end_ns) bounds. If provided,
             buckets span this range exactly; values outside the range
             are dropped. If None, the range is taken from the first and
             last timestamps observed across the stream — meaning we
-            need a peek-ahead pass. To avoid that, callers that know
-            the bag's bounds should pass them in.
+            need a peek-ahead pass that holds every chunk. To avoid that,
+            callers that know the bag's bounds should pass them in.
 
     Returns:
-        Polars DataFrame with columns ``[time_col, *value_cols]``,
-        rows sorted ascending by time. Empty input → empty frame with
-        the schema preserved.
+        Polars DataFrame with columns ``[time_col, *value_cols]``. NaN
+        where a bucket has messages but no value for the column. Empty
+        input gives an empty frame with the schema preserved.
 
     Raises:
         ValueError: if ``num_buckets < 1``.
@@ -77,170 +321,39 @@ def stream_bucketed_minmax(
     if num_buckets < 1:
         raise ValueError(f"num_buckets must be >= 1, got {num_buckets}")
 
-    # Materialize the iterator if we need a two-pass strategy (no
-    # time_range supplied). For the dashboard's case we always have the
-    # bounds from the bag's start/end, so this is the common path.
     if time_range is None:
-        chunks = list(chunks)
-        seen: int | None = None
-        last: int | None = None
-        for chunk in chunks:
-            if chunk.height == 0:
-                continue
-            ts = chunk[time_col]
-            seen = int(ts.min()) if seen is None else min(seen, int(ts.min()))
-            last = int(ts.max()) if last is None else max(last, int(ts.max()))
-        if seen is None or last is None:
+        chunks = [c for c in chunks if c.height]
+        if not chunks:
             return pl.DataFrame({time_col: [], **{c: [] for c in (value_cols or [])}})
-        time_range = (seen, last)
-
-    start_ns, end_ns = time_range
-    if end_ns <= start_ns:
-        # Degenerate range — emit at most one bucket.
-        end_ns = start_ns + 1
-    bucket_width_ns = (end_ns - start_ns) / num_buckets
-
-    # Per-bucket per-column running min/max + timestamps. Stored sparsely
-    # (only buckets that have data) to keep wide-but-sparse topics cheap.
-    # State shape: bucket_idx -> {col: (min_val, min_ts, max_val, max_ts)}
-    state: dict[int, dict[str, tuple[float, int, float, int]]] = {}
-
-    resolved_cols: list[str] | None = value_cols
-
-    for chunk in chunks:
-        if chunk.height == 0:
-            continue
-
-        # Resolve columns lazily from the first non-empty chunk if the
-        # caller didn't pre-specify.
-        if resolved_cols is None:
-            resolved_cols = [
-                c for c in chunk.columns
-                if c != time_col and chunk.schema[c].is_numeric()
-            ]
-            if not resolved_cols:
-                # Nothing to plot.
-                return pl.DataFrame({time_col: []})
-
-        # Skip if the chunk doesn't have any of the value columns
-        # (e.g. cross-chunk schema drift on a topic that changed).
-        present = [c for c in resolved_cols if c in chunk.columns]
-        if not present:
-            continue
-
-        ts_arr = chunk[time_col].to_numpy()
-        # Compute bucket index for every row at once.
-        bucket_idx = np.floor((ts_arr - start_ns) / bucket_width_ns).astype(np.int64)
-        np.clip(bucket_idx, 0, num_buckets - 1, out=bucket_idx)
-
-        # Drop rows outside [start_ns, end_ns] explicitly so a clipped
-        # bucket index doesn't get attributed to bucket 0 / last bucket.
-        in_range = (ts_arr >= start_ns) & (ts_arr <= end_ns)
-        if not in_range.all():
-            keep = np.where(in_range)[0]
-            if keep.size == 0:
-                continue
-            bucket_idx = bucket_idx[keep]
-            row_indices = keep
-        else:
-            row_indices = None  # use all rows
-
-        for col in present:
-            col_vals = chunk[col].to_numpy()
-            if col_vals.dtype.kind not in ("f", "i", "u"):
-                continue
-            vals_f = col_vals.astype(np.float64) if col_vals.dtype.kind != "f" else col_vals
-            if row_indices is not None:
-                vals_f = vals_f[row_indices]
-                ts_for_col = ts_arr[row_indices]
-            else:
-                ts_for_col = ts_arr
-
-            # Group by bucket — this is the only per-row work that
-            # scales with chunk size, but it's vectorized via numpy.
-            unique_b, inverse = np.unique(bucket_idx, return_inverse=True)
-            for b_pos, b in enumerate(unique_b):
-                mask = inverse == b_pos
-                if not mask.any():
-                    continue
-                bucket_vals = vals_f[mask]
-                bucket_ts = ts_for_col[mask]
-
-                # NaN-safe min/max — np.nanargmin/nanargmax raises on
-                # an all-NaN slice, so guard.
-                if np.all(np.isnan(bucket_vals)):
-                    continue
-                min_pos = int(np.nanargmin(bucket_vals))
-                max_pos = int(np.nanargmax(bucket_vals))
-                local_min = float(bucket_vals[min_pos])
-                local_min_ts = int(bucket_ts[min_pos])
-                local_max = float(bucket_vals[max_pos])
-                local_max_ts = int(bucket_ts[max_pos])
-
-                cell = state.get(int(b), {})
-                prev = cell.get(col)
-                if prev is None:
-                    cell[col] = (
-                        local_min, local_min_ts,
-                        local_max, local_max_ts,
-                    )
-                else:
-                    pmin, pmin_ts, pmax, pmax_ts = prev
-                    if local_min < pmin:
-                        pmin, pmin_ts = local_min, local_min_ts
-                    if local_max > pmax:
-                        pmax, pmax_ts = local_max, local_max_ts
-                    cell[col] = (pmin, pmin_ts, pmax, pmax_ts)
-                state[int(b)] = cell
-
-    if resolved_cols is None:
-        return pl.DataFrame({time_col: []})
-
-    if not state:
-        # Time range supplied but no rows fell in it — return empty
-        # frame with the right schema.
-        return pl.DataFrame(
-            {time_col: [], **{c: [] for c in resolved_cols}},
-            schema={time_col: pl.Int64, **{c: pl.Float64 for c in resolved_cols}},
+        time_range = (
+            min(int(c[time_col].min()) for c in chunks), max(int(c[time_col].max()) for c in chunks),
         )
 
-    # Emit exactly 2 rows per bucket: one at the bucket's start time
-    # carrying every column's min, one at the bucket's end time
-    # carrying every column's max. This keeps the output bounded at
-    # 2 * num_buckets regardless of how many value columns there are
-    # — a wide topic with 14 columns would otherwise emit up to 28
-    # timestamps per bucket if every column's extrema land at
-    # distinct timestamps. Using bucket-aligned timestamps trades
-    # exact min/max location fidelity for predictable output size,
-    # which is what plotting needs (the visual envelope is preserved).
-    bucket_width = (end_ns - start_ns) / num_buckets
+    buckets = _Buckets(time_range, num_buckets, time_col, value_cols)
+    for chunk in chunks:
+        buckets.add(chunk)
+    return buckets.frame()
 
-    timestamps: list[int] = []
-    cols_data: dict[str, list[float]] = {c: [] for c in resolved_cols}
 
-    for b in sorted(state.keys()):
-        cell = state[b]
-        bucket_t_start = int(start_ns + b * bucket_width)
-        bucket_t_end = int(start_ns + (b + 1) * bucket_width) - 1
-        if bucket_t_end <= bucket_t_start:
-            bucket_t_end = bucket_t_start + 1
-
-        # Min row.
-        timestamps.append(bucket_t_start)
-        for col in resolved_cols:
-            entry = cell.get(col)
-            cols_data[col].append(entry[0] if entry is not None else float("nan"))
-
-        # Max row.
-        timestamps.append(bucket_t_end)
-        for col in resolved_cols:
-            entry = cell.get(col)
-            cols_data[col].append(entry[2] if entry is not None else float("nan"))
-
-    return pl.DataFrame(
-        {time_col: timestamps, **cols_data},
-        schema={time_col: pl.Int64, **{c: pl.Float64 for c in resolved_cols}},
+def series_of_view(
+    view, *, max_points: int, bag_start_ns: int, bag_end_ns: int, chunk_size: int = 50_000,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """:func:`stream_series` of a TopicView, over the time it has messages for."""
+    return stream_series(
+        view.iter_chunks(chunk_size=chunk_size), max_points=max_points,
+        time_range=_view_range(view, bag_start_ns, bag_end_ns), message_count=view.message_count,
     )
+
+
+def _view_range(view, bag_start_ns: int, bag_end_ns: int) -> tuple[int, int]:
+    """First and last message time of the view, or its time range where the
+    bag's summary doesn't say."""
+    info = view._info  # noqa: SLF001
+    if info.first_time_ns is not None and info.last_time_ns is not None:
+        return int(info.first_time_ns), int(info.last_time_ns)
+    start = view._start_time_ns if view._start_time_ns is not None else bag_start_ns  # noqa: SLF001
+    end = view._end_time_ns if view._end_time_ns is not None else bag_end_ns  # noqa: SLF001
+    return int(start), int(end)
 
 
 def stream_bucketed_minmax_from_view(
@@ -253,19 +366,14 @@ def stream_bucketed_minmax_from_view(
 ) -> pl.DataFrame:
     """Convenience wrapper for a TopicView.
 
-    Pulls the time range from the parent bag (passed in by the caller,
-    since TopicView's own start/end_time_ns are only set when the view
-    was produced by a time_slice). Streams ``view.iter_chunks(chunk_size)``
-    through ``stream_bucketed_minmax``. Saves dashboard endpoints from
-    re-implementing the wiring at every callsite.
+    Pulls the time range from the topic's first and last message, or the
+    parent bag's (passed in by the caller). Streams
+    ``view.iter_chunks(chunk_size)`` through ``stream_bucketed_minmax``.
+    Saves dashboard endpoints from re-implementing the wiring at every
+    callsite.
     """
-    # Prefer the time-slice bounds when set, fall back to the bag's
-    # full bounds.
-    start = view._start_time_ns if view._start_time_ns is not None else bag_start_ns  # noqa: SLF001
-    end = view._end_time_ns if view._end_time_ns is not None else bag_end_ns  # noqa: SLF001
-
     return stream_bucketed_minmax(
         view.iter_chunks(chunk_size=chunk_size),
         num_buckets=num_buckets,
-        time_range=(int(start), int(end)),
+        time_range=_view_range(view, bag_start_ns, bag_end_ns),
     )

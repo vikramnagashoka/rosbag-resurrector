@@ -17,7 +17,9 @@ import numpy as np
 import polars as pl
 import pytest
 
-from resurrector.core.streaming import stream_bucketed_minmax
+from resurrector.core.streaming import (
+    stream_bucketed_minmax, stream_field_stats, stream_series,
+)
 
 
 def _synth_chunks(n_total: int, n_chunks: int, value_fn) -> list[pl.DataFrame]:
@@ -134,3 +136,87 @@ class TestBucketedMinmax:
         # Both bounded by 2 * num_buckets
         assert small.height <= 100
         assert big.height <= 100
+
+
+def _chunks(df: pl.DataFrame, rows: int) -> list[pl.DataFrame]:
+    return [df[i:i + rows] for i in range(0, df.height, rows)]
+
+
+class TestTrueTimes:
+    """Points sit where their values were recorded."""
+
+    def _random_walk(self) -> pl.DataFrame:
+        rng = np.random.default_rng(3)
+        n = 20_000
+        return pl.DataFrame({
+            "timestamp_ns": np.cumsum(rng.integers(1, 2_000_000, n)) + 1_700_000_000_000_000_000,
+            "a": np.cumsum(rng.normal(size=n)), "b": -np.arange(n, dtype=float),
+        })
+
+    @pytest.mark.parametrize("chunk_rows", [1, 77, 5_000, 20_000])
+    def test_series_points_are_recorded_ones(self, chunk_rows):
+        # Would catch: extremes put at bucket edges, or lost between chunks.
+        df = self._random_walk()
+        if chunk_rows == 1:
+            df = df[:600]
+        ts = df["timestamp_ns"]
+        got = stream_series(
+            _chunks(df, chunk_rows), max_points=200, message_count=df.height,
+            time_range=(ts[0], ts[-1]),
+        )
+        for col in ("a", "b"):
+            t, v = got[col]
+            recorded = dict(zip(ts.to_list(), df[col].to_list()))
+            assert len(t) <= 200 and (np.diff(t) > 0).all()
+            assert [recorded[x] for x in t.tolist()] == v.tolist()
+            assert (t[0], t[-1]) == (ts[0], ts[-1])
+            assert (v.min(), v.max()) == (df[col].min(), df[col].max())
+        assert (np.diff(got["b"][1]) < 0).all()  # a falling line falls
+
+    def test_table_keeps_each_columns_order(self):
+        # Would catch: every bucket's lows on one row and highs on the next,
+        # which draws a falling column as a sawtooth.
+        df = self._random_walk()
+        ts = df["timestamp_ns"]
+        out = stream_bucketed_minmax(_chunks(df, 3_000), num_buckets=50, time_range=(ts[0], ts[-1]))
+        assert (np.diff(out["b"].to_numpy()) < 0).all()
+        assert out["timestamp_ns"].is_sorted() and out.height <= 100
+
+    def test_late_column_and_gaps(self):
+        chunks = [
+            pl.DataFrame({"timestamp_ns": [0, 1, 2, 3], "x": [1.0, None, float("nan"), 4.0]}),
+            pl.DataFrame({"timestamp_ns": [4, 5], "x": [5.0, float("inf")], "late": [True, False]}),
+        ]
+        got = stream_series(chunks, max_points=10, time_range=(0, 5), message_count=6)
+        assert np.isnan(got["x"][1]).tolist() == [False, True, True, False, False, True]
+        assert np.isnan(got["late"][1]).tolist() == [True] * 4 + [False, False]
+        assert got["late"][1][-2:].tolist() == [1.0, 0.0]
+        few = stream_series(chunks, max_points=4, time_range=(0, 5), message_count=6)
+        assert few["late"][0].tolist()[-1] == 5 and few["x"][1][~np.isnan(few["x"][1])].max() == 5.0
+
+
+class TestFieldStats:
+    @pytest.mark.parametrize("rows", [1, 13, 4_000])
+    def test_matches_polars(self, rows):
+        # Would catch: per-chunk means averaged without their counts.
+        rng = np.random.default_rng(5)
+        n = 400 if rows == 1 else 4_000
+        df = pl.DataFrame({
+            "timestamp_ns": np.arange(n), "v": rng.normal(1e6, 3.0, n),
+            "flag": rng.random(n) > 0.5, "text": ["x"] * n,
+        })
+        messages, stats = stream_field_stats(_chunks(df, rows))
+        assert messages == n and set(stats) == {"v", "flag"}
+        v = stats["v"]
+        assert (v.count, v.min, v.max) == (n, df["v"].min(), df["v"].max())
+        assert v.mean == pytest.approx(df["v"].mean(), rel=1e-12)
+        assert v.std == pytest.approx(df["v"].std(ddof=0), rel=1e-6)
+        assert stats["flag"].mean == pytest.approx(df["flag"].mean())
+
+    def test_missing_and_infinite_values_are_left_out(self):
+        df = pl.DataFrame({"timestamp_ns": range(5), "v": [1.0, None, float("nan"), float("inf"), 3.0]})
+        messages, stats = stream_field_stats([df])
+        v = stats["v"]
+        assert (messages, v.count, v.infinite, v.mean, v.std) == (5, 2, 1, 2.0, 1.0)
+        _, empty = stream_field_stats([df[1:3]])
+        assert empty["v"].count == 0 and math.isnan(empty["v"].std)

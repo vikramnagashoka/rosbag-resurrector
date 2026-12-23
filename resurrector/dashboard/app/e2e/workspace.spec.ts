@@ -1,0 +1,548 @@
+import { join } from 'node:path'
+import { test, expect, type Locator, type Page } from '@playwright/test'
+import { knownBag } from './knownBag'
+
+// What the notebook and the classic Explorer show, checked against a bag
+// whose values say when they were recorded (knownBag.ts): /ramp and
+// /late_ramp hold their own time in seconds, and /late_ramp starts at 8 s.
+
+let bag: { id: number; root: string }
+test.beforeAll(async ({ request }) => { bag = await knownBag(request) })
+
+async function openNotebook(page: Page) {
+  await page.goto(`/n/nb-bag-${bag.id}`)
+  await expect(page.locator('.nb-title')).toHaveText('known_values', { timeout: 10_000 })
+}
+
+// Type a command into the bar and run it; returns the cell it adds.
+async function run(page: Page, command: string): Promise<Locator> {
+  const cells = page.locator('.nb-cell')
+  const before = await cells.count()
+  const input = page.locator('.nb-cmd-input')
+  await input.fill(command)
+  await input.press('Enter')
+  await expect(cells).toHaveCount(before + 1)
+  return cells.nth(before)
+}
+
+async function dragOver(page: Page, target: Locator, from: number, to: number) {
+  await target.scrollIntoViewIfNeeded()
+  const box = (await target.boundingBox())!
+  const y = box.y + box.height / 2
+  await page.mouse.move(box.x + box.width * from, y)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * to, y, { steps: 8 })
+  await page.mouse.up()
+}
+
+const numbersIn = (text: string) => (text.match(/\d+(\.\d+)?/g) ?? []).map(Number)
+
+test.describe('notebook: the bag’s time axis', () => {
+  test('brushing a topic that starts late gives the same window everywhere', async ({ page }) => {
+    // Would catch: the header, the readout, Explain and Export range each
+    // naming a different window, all of them wrong, for a topic that starts
+    // at 8 s of 20 (12-14.4 s instead of 14-15.2 s).
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/late_ramp"].plot()')
+    await expect(cell.locator('.nb-chart-xaxis')).toHaveText('8.0s11.0s14.0s17.0s20.0s', { timeout: 10_000 })
+
+    await dragOver(page, cell.locator('.nb-chart-wrap'), 0.5, 0.6)
+    const [from, to] = numbersIn(await cell.locator('.nb-sel-readout').innerText())
+    expect(Math.abs(from - 14)).toBeLessThan(0.05)
+    expect(Math.abs(to - 15.2)).toBeLessThan(0.05)
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText(`bf["/late_ramp"].select(${from}, ${to})`)
+
+    const explained = page.waitForResponse(/\/explain\?/)
+    await cell.getByRole('button', { name: /Explain/ }).click()
+    const { evidence } = await (await explained).json()
+    expect([evidence.window.start_sec, evidence.window.end_sec]).toEqual([from, to])
+    const late = evidence.topics.find((t: { topic: string }) => t.topic === '/late_ramp')
+    expect(Math.abs(late.count_in_window - (to - from) * 100)).toBeLessThan(2)
+
+    await page.evaluate(() => { window.open = (url => { (window as any).opened = url; return null }) as typeof window.open })
+    await cell.getByRole('button', { name: 'Export range' }).click()
+    expect(await page.evaluate(() => (window as any).opened)).toContain(`start_sec=${from}&end_sec=${to}`)
+
+    // The readout under the cursor is the value itself: it equals its time.
+    const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
+    await page.mouse.move(box.x + box.width * 0.25, box.y + 40)
+    const [value] = numbersIn(await cell.locator('.nb-legend-val').innerText())
+    const [cursor] = numbersIn(await cell.locator('.nb-cursor-readout').innerText())
+    expect(Math.abs(value - cursor)).toBeLessThan(0.02)
+    expect(Math.abs(cursor - 11)).toBeLessThan(0.05)
+  })
+
+  test('the camera follows the cursor by recording time', async ({ page }) => {
+    // Would catch: the frame picked by fraction of the plot under the mouse,
+    // which is another moment when that topic starts late.
+    await openNotebook(page)
+    const plot = await run(page, 'bf["/late_ramp"].plot()')
+    const camera = await run(page, 'bf["/cam_b"].frame(0)')
+    const box = await plot.locator('.nb-chart-wrap').boundingBox()
+    await page.mouse.move(box!.x + box!.width * 0.5, box!.y + 40)
+    // 1 Hz frames: the one at 14 s is number 14.
+    await expect(camera.locator('.nb-image-follow')).toHaveText(/frame 14 at 14\.00s/)
+  })
+})
+
+test.describe('notebook: what was recorded', () => {
+  test('statistics cover every message', async ({ page }) => {
+    // Would catch: mean and sigma of the plot's min/max points (50.00 and
+    // 50.00) shown as the topic's statistics.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/spiky"].stats()')
+    await expect(cell.locator('tbody tr')).toHaveText(/data\s*10,001\s*0\s*2\.500\s*100\s*15\.61/)
+    await expect(cell.locator('.nb-table-foot')).toContainText('From all 10,001 messages')
+  })
+
+  test('missing values are gaps, and a field that appears later is there', async ({ page }) => {
+    // Would catch: NaN drawn as 0, and a third joint left out because the
+    // first message had two.
+    await openNotebook(page)
+    const nan = await run(page, 'bf["/with_nan"].plot()')
+    await expect(nan.locator('.nb-chart polyline').first()).toBeAttached({ timeout: 10_000 })
+    const firstX = numbersIn((await nan.locator('.nb-chart polyline').first().getAttribute('points'))!)[0]
+    expect(firstX).toBeGreaterThan(95)   // NaN until 2 of 20 s: the first tenth of 1000 is empty
+    const joints = await run(page, 'bf["/joints_grow"].plot()')
+    await expect(joints.getByRole('button', { name: /position\.2/ })).toBeVisible({ timeout: 10_000 })
+  })
+
+  test('header stamps start hidden, and names hide and show their line', async ({ page }) => {
+    // Would catch: header.stamp_sec (1.6e9) on the shared axis, flattening
+    // every signal, with no way to turn it off.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/joints_grow"].plot()')
+    const line = (name: string) => cell.locator(`[data-series="${name}"]`)
+    await expect(line('position.0')).toBeAttached({ timeout: 10_000 })
+    await expect(line('header.stamp_sec')).toHaveCount(0)
+    await cell.getByRole('button', { name: 'header.stamp_sec' }).click()
+    await expect(line('header.stamp_sec')).toBeAttached()
+    await cell.getByRole('button', { name: /^position\.0/ }).click()
+    await expect(line('position.0')).toHaveCount(0)
+    await cell.getByRole('button', { name: 'Default' }).click()
+    await expect(line('header.stamp_sec')).toHaveCount(0)
+    await expect(line('position.0')).toBeAttached()
+  })
+
+  test('a field with no column is named under the plot', async ({ page }) => {
+    // Would catch: a laser scan's ranges missing without a word.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/wide"].plot()')
+    await expect(cell).toContainText('Not plotted: data (200 numbers).', { timeout: 10_000 })
+  })
+
+  test('compare starts with a bag that has the topic, and says which others don’t', async ({ page, request }) => {
+    // Would catch: a new Compare cell opening on "Bag '...' does not contain
+    // topic '...'", and a topic list that offers what the bags don't share.
+    const bags = await (await request.get('/api/bags')).json() as { id: number; path: string }[]
+    const paths = ['/undecodable_demo.mcap', '/known_values.mcap', '/scene_run_b.mcap', '/scene_demo.mcap']
+    const ids = paths.map(p => bags.find(b => b.path.endsWith(p))!.id)
+    // Bags without the topic first in the list, as in a library of mixed recordings.
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const all = await (await route.fetch()).json() as { id: number }[]
+      await route.fulfill({ json: ids.map(id => all.find(b => b.id === id)) })
+    })
+    await page.goto(`/n/nb-bag-${ids[3]}`)
+    await page.locator('.nb-chip', { hasText: 'Compare bags' }).click()
+    const cell = page.locator('.nb-compare')
+    await expect(cell.locator('.nb-cmp-bagchip.on')).toHaveText(['scene_run_b.mcap', 'scene_demo.mcap'])
+    await expect(cell.locator('.nb-chart polyline')).toHaveCount(2, { timeout: 15_000 })
+    await cell.getByRole('button', { name: 'known_values.mcap' }).click()
+    await expect(cell).toContainText('known_values.mcap has no /lidar/points.')
+    await expect(cell.getByRole('option', { name: '/ramp (in 1 of 3 bags)' })).toHaveAttribute('disabled')
+  })
+
+  test('sync shows exact timestamps and the column names of bf.sync', async ({ page }) => {
+    // Would catch: nanoseconds rounded by JavaScript, ramp__data printed as
+    // ramp..data, and a value held for 8 s before a topic starts.
+    await openNotebook(page)
+    const cell = await run(page, '.sync(["/ramp", "/late_ramp"])')
+    await expect(cell.getByRole('columnheader')).toHaveText(
+      ['time in bag', 'timestamp_ns', 'ramp__data', 'late_ramp__data'], { timeout: 10_000 })
+    await expect(cell.locator('tbody tr').nth(3).locator('td')).toHaveText(
+      ['0.030s', '1600000000030000000', '0.03', '—'])
+  })
+
+  test('a damaged frame doesn’t hide the next one, and 4:3 frames fit', async ({ page }) => {
+    // Would catch: one broken JPEG blanking the viewer until a reload, and
+    // the top and bottom of every 4:3 picture cut off.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/cam_a"].frame(10)')
+    await expect(cell.getByRole('alert')).toHaveText(/Frame 10 on '\/cam_a' is damaged/, { timeout: 10_000 })
+    await cell.getByLabel('Frame scrubber').fill('11')
+    const picture = cell.locator('.nb-image-frame img')
+    await expect(picture).toBeVisible()
+    await expect(cell.getByRole('alert')).toHaveCount(0)
+    await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth / (img.naturalHeight || 1))).toBeCloseTo(4 / 3, 1)
+    expect(await picture.evaluate(img => getComputedStyle(img).objectFit)).toBe('contain')
+    const [inner, outer] = [await picture.boundingBox(), await cell.locator('.nb-image-frame').boundingBox()]
+    expect(inner!.height).toBeLessThanOrEqual(outer!.height)
+    expect(inner!.width).toBeLessThanOrEqual(outer!.width)
+  })
+})
+
+test.describe('notebook: around the cells', () => {
+  test('a bag without a score is gray and says why, not red', async ({ page }) => {
+    // Would catch: a bag that is empty or not scored yet shown as a score of
+    // 0: a red dot in the rail and the bag list, a red 0 in the header.
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const known = (await (await route.fetch()).json() as { id: number }[]).find(b => b.id === bag.id)!
+      const row = (id: number, name: string, health_score: number | null, message_count: number) =>
+        ({ ...known, id, path: `/data/${name}.mcap`, health_score, message_count })
+      await route.fulfill({ json: [
+        row(9001, 'good', 98, 10), row(9002, 'bad', 40, 10), row(9003, 'new', null, 10), row(9004, 'silent', 0, 0)] })
+    })
+    const titles = ['Health score 98 of 100', 'Health score 40 of 100',
+      'Not scored yet: a Health report shows its score', 'Empty: this bag has no messages to score']
+    const dots = (scope: string) => page.locator(`${scope} .nb-dot`).evaluateAll(all =>
+      all.map(el => ({ title: (el as HTMLElement).title, color: getComputedStyle(el).backgroundColor })))
+    const good = 'rgb(47, 143, 95)', bad = 'rgb(199, 92, 75)', none = 'rgb(107, 100, 87)'
+    const expected = [good, bad, none, none].map((color, i) => ({ title: titles[i], color }))
+
+    await page.goto('/n/nb-bag-9003')
+    await expect(page.locator('.nb-health-pill')).toHaveText('NOT SCORED')
+    expect(await dots('.nb-list-item')).toEqual(expected)
+    await page.getByRole('button', { name: /silent/ }).click()
+    await expect(page.locator('.nb-health-pill')).toHaveText('EMPTY')
+    await expect(page.locator('.nb-health-pill')).toHaveAttribute('title', titles[3])
+
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /New notebook/ }).click()
+    await expect(page.locator('.nb-bagpick-item')).toHaveCount(4)
+    expect(await dots('.nb-bagpick-item')).toEqual(expected)
+
+    await page.goto('/n/library')
+    await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])
+    await expect(page.locator('.nb-lib-badge.bad')).toHaveText(['40'])
+  })
+
+  test('the rail names where each link goes, and the older pages are one of them', async ({ page }) => {
+    // Would catch: "(classic view)" on links to notebook pages, and no way
+    // from the notebook to bookmarks, trim, Compare runs or cross-bag search.
+    await page.goto('/n')
+    const links = page.locator('.nb-railnav-item')
+    await expect(links).toHaveCount(5)
+    expect(await links.evaluateAll(all => all.map(a => [(a as HTMLElement).title, a.getAttribute('href')]))).toEqual([
+      ['Open Library', '/n/library'], ['Open Datasets', '/n/datasets'], ['Open Bridge', '/n/bridge'],
+      ['Open Help & Docs', '/n/help'],
+      ['Open the older pages: Explorer with bookmarks and trim, Compare runs, search across all bags', '/classic'],
+    ])
+    await page.getByRole('link', { name: 'Classic pages' }).click()
+    await page.waitForURL(/\/classic$/)
+    await expect(page.getByRole('link', { name: 'Compare runs' })).toBeVisible()
+    await page.getByRole('link', { name: '✦ Notebook' }).click()
+    await expect(links).toHaveCount(5)
+    await page.goto('/n/help')
+    await expect(page.locator('#tour').getByRole('link', { name: 'Classic pages' })).toHaveAttribute('href', '/classic')
+  })
+})
+
+test.describe('notebook: the command bar', () => {
+  test('a wrong topic is a sentence, not a broken cell; arrows pick a command', async ({ page }) => {
+    // Would catch: a typo running as a Polars expression ("Internal server
+    // error"), and ArrowDown doing nothing in the palette.
+    await openNotebook(page)
+    const input = page.locator('.nb-cmd-input')
+    await input.fill('bf["/rampp"].plot()')
+    await expect(page.locator('.nb-palette')).toContainText('This bag has no topic /rampp.')
+    await input.press('Enter')
+    await expect(page.locator('.nb-cell')).toHaveCount(0)
+    await expect(input).toHaveValue('bf["/rampp"].plot()')
+
+    await input.fill('')
+    await input.press('ArrowDown')   // opens the whole list
+    await expect(page.getByRole('option').first()).toHaveAttribute('aria-selected', 'true')
+    await input.press('ArrowDown')
+    await expect(page.getByRole('option').nth(1)).toHaveAttribute('aria-selected', 'true')
+    const picked = await page.getByRole('option').nth(1).locator('.nb-palette-cmd').innerText()
+    await input.press('Enter')
+    await expect(page.locator('.nb-cell-cmd')).toHaveText(picked)
+  })
+
+  test('query: an aggregate is one value, a mistake is a sentence', async ({ page }) => {
+    // Would catch: pl.col("data").mean() answered with a 500, and Polars
+    // internals on screen.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/spiky"].query(pl.col("data").mean())')
+    await expect(cell.locator('.nb-query-scalar')).toContainText('2.500', { timeout: 10_000 })
+    await expect(cell.locator('.nb-query-scalar')).toContainText('one value for all 10,001 messages')
+    await cell.locator('.nb-query-editor').fill('pl.col("dta") * 2')
+    await cell.getByRole('button', { name: /Run/ }).click()
+    await expect(cell.getByRole('alert')).toContainText('dta')
+    await expect(cell.getByRole('alert')).not.toContainText(/Internal|Traceback|\d{3} /)
+  })
+})
+
+test.describe('notebook: kept in the browser', () => {
+  test('cells, folders and a notebook of your own survive Library and a reload', async ({ page }) => {
+    // Would catch: a visit to Library or a reload emptying every notebook.
+    await openNotebook(page)
+    const plot = await run(page, 'bf["/late_ramp"].plot()')
+    await dragOver(page, plot.locator('.nb-chart-wrap'), 0.5, 0.6)
+    const command = await plot.locator('.nb-cell-cmd').innerText()
+    await run(page, 'bf["/spiky"].stats()')
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /New folder/ }).click()
+    await page.locator('.nb-folder-rename').fill('Drops')
+    await page.locator('.nb-folder-rename').press('Enter')
+    await page.locator('.nb-folder-btn[title="New notebook in folder"]').click()
+    await page.locator('.nb-bagpick-item', { hasText: 'known_values.mcap' }).click()
+    await expect(page).toHaveURL(/\/n\/nb-\d+$/)
+    await run(page, 'bf["/ramp"].plot()')
+
+    await page.getByRole('link', { name: 'Library' }).click()
+    await page.waitForURL(/\/n\/library$/)
+    await page.goto('/n')
+    // It comes back to the notebook that was open.
+    await expect(page.locator('.nb-folder-kids .nb-list-item.active')).toContainText('1 cell')
+    await expect(page.locator('.nb-cell-cmd')).toHaveText('bf["/ramp"].plot()')
+    await page.goto(`/n/nb-bag-${bag.id}`)
+    await expect(page.locator('.nb-cell-cmd')).toHaveText([command, 'bf["/spiky"].stats()'])
+    await page.reload()
+    await expect(page.locator('.nb-cell-cmd')).toHaveText([command, 'bf["/spiky"].stats()'])
+
+    // A notebook of your own can go again.
+    page.on('dialog', d => d.accept())
+    await page.locator('.nb-folder-kids .nb-list-item').hover()
+    await page.locator('.nb-folder-kids .nb-item-del').click()
+    await page.reload()
+    await expect(page.locator('.nb-folder-name')).toHaveText('Drops')
+    await expect(page.locator('.nb-folder-kids .nb-list-item')).toHaveCount(0)
+  })
+
+  test('a share link opens the notebook in another browser', async ({ page, browser, baseURL }) => {
+    // Would catch: a link that opens an empty workspace, or one whose cells
+    // are only in the browser that made it.
+    await openNotebook(page)
+    await run(page, 'bf["/late_ramp"].plot()')
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (t: string) => { (window as any).copied = t } }, configurable: true })
+    })
+    await page.getByRole('button', { name: 'Share', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Copied ✓' })).toBeVisible()
+    const link = await page.evaluate(() => (window as any).copied as string)
+
+    const other = await browser.newContext({ baseURL })   // its own, empty storage
+    const theirs = await other.newPage()
+    await theirs.goto(link)
+    await expect(theirs.locator('.nb-title')).toHaveText('known_values', { timeout: 10_000 })
+    await expect(theirs.locator('.nb-cell-cmd')).toHaveText('bf["/late_ramp"].plot()')
+    await expect(theirs).toHaveURL(new RegExp(`/n/nb-bag-${bag.id}$`))
+    await theirs.goto('/n/nb-404')
+    await expect(theirs.getByText('This browser has no notebook “nb-404”')).toBeVisible()
+    await other.close()
+  })
+
+  test('Share shows the link when the browser won’t copy', async ({ page }) => {
+    // Would catch: "Copied ✓" with nothing on the clipboard over plain http.
+    await openNotebook(page)
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      document.execCommand = () => false
+    })
+    await page.getByRole('button', { name: 'Share', exact: true }).click()
+    const link = page.getByLabel(/Press (⌘C|Ctrl\+C) to copy this link/)
+    await expect(link).toBeFocused()
+    await expect(link).toHaveValue(new RegExp(`/n/nb-bag-${bag.id}#nb=`))
+    await expect(page.getByRole('button', { name: 'Copied ✓' })).toHaveCount(0)
+  })
+})
+
+test.describe('classic Explorer', () => {
+  const topicRow = (page: Page, name: string) => page.getByRole('button', { name: new RegExp(`^${name} `) })
+  // The ribbon above it is a Plotly chart too, in a scroll box of its own.
+  const plotArea = (page: Page) => page.locator('div:not([role=region]) > .js-plotly-plot .nsewdrag').first()
+  const zoomed = (page: Page) => page.getByText(/zoomed to/)
+
+  async function plot(page: Page, name: string) {
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, name).click()
+    await expect(plotArea(page)).toBeVisible({ timeout: 15_000 })
+  }
+
+  test('zooming twice and back out stays on the bag’s clock', async ({ page }) => {
+    // Would catch: the axis starting over at 0 after a zoom, so the second
+    // one lands seconds away, and a double-click that does nothing.
+    await plot(page, '/ramp')
+    await dragOver(page, plotArea(page), 0.5, 0.6)
+    await expect(zoomed(page)).toBeVisible()
+    const [a, b] = numbersIn((await zoomed(page).innerText()).split('zoomed to')[1])
+    expect(Math.abs(a - 10)).toBeLessThan(0.1)
+    expect(Math.abs(b - 12)).toBeLessThan(0.1)
+
+    // The line is drawn at those seconds, not from 0 again.
+    const drawn = () => page.locator('div:not([role=region]) > .js-plotly-plot')
+      .evaluate((el: any) => [el.data[0].x[0], el.data[0].x.at(-1)] as number[])
+    await expect.poll(async () => Math.abs((await drawn())[0] - a)).toBeLessThan(0.05)
+    expect(Math.abs((await drawn())[1] - b)).toBeLessThan(0.05)
+
+    const again = page.waitForResponse(r => /topics\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
+    await dragOver(page, plotArea(page), 0.25, 0.75)
+    const { series } = await (await again).json()
+    // /ramp's value is its time: 10.5 to 11.5.
+    expect(Math.abs(series.data.v[0] - 10.5)).toBeLessThan(0.1)
+    expect(Math.abs(series.data.v.at(-1) - 11.5)).toBeLessThan(0.1)
+
+    const box = (await plotArea(page).boundingBox())!
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+    await expect(zoomed(page)).toHaveCount(0)
+    await page.waitForTimeout(500)
+    await expect(page.getByRole('dialog')).toHaveCount(0)   // nor does it start a note
+  })
+
+  test('Select range on a topic that starts late exports what was selected', async ({ page }) => {
+    // Would catch: 17.6-18.8 s picked on screen and 9.6-10.8 s exported.
+    await plot(page, '/late_ramp')
+    await page.getByRole('button', { name: 'Select range…' }).click()
+    await dragOver(page, plotArea(page), 0.8, 0.9)
+    const start = Number(await page.getByLabel('Start (sec)').inputValue())
+    const end = Number(await page.getByLabel('End (sec)').inputValue())
+    expect(Math.abs(start - 17.6)).toBeLessThan(0.1)
+    expect(Math.abs(end - 18.8)).toBeLessThan(0.1)
+
+    await page.getByLabel('Format').selectOption('csv')
+    await page.getByLabel('Output path').fill(join(bag.root, 'trim-out', 'late.csv'))
+    const trimmed = page.waitForRequest(/\/trim$/)
+    await page.getByRole('button', { name: 'Export', exact: true }).last().click()
+    expect((await trimmed).postDataJSON()).toMatchObject({ start_sec: start, end_sec: end, topics: ['/late_ramp'] })
+    await expect(page.getByText(/^✓ .*trim-out/)).toBeVisible()
+  })
+
+  test('a bookmark keeps its time through zoom, another topic and a reload', async ({ page }) => {
+    // Would catch: one bookmark reading 10.000, 5.016, 2.000 and
+    // 1700000010.000 s, and a click on it jumping to the wrong place.
+    await plot(page, '/ramp')
+    const box = (await plotArea(page).boundingBox())!
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+    const dialog = page.getByRole('dialog', { name: 'Add annotation' })
+    const [t] = numbersIn(await dialog.innerText())
+    expect(Math.abs(t - 10)).toBeLessThan(0.1)
+    await dialog.getByLabel('Note').fill('halfway')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    const mark = page.getByRole('button', { name: /halfway/ }).first()
+    const label = `t=${t.toFixed(3)}s`
+    await expect(mark).toContainText(label)
+    await dragOver(page, plotArea(page), 0.5, 0.8)
+    await expect(zoomed(page)).toBeVisible()
+    await expect(mark).toContainText(label)
+    await topicRow(page, '/late_ramp').click()
+    await expect(mark).toContainText(label)
+    await page.reload()
+    await expect(mark).toContainText(label)
+    await mark.press('Enter')
+    const [from, to] = numbersIn((await zoomed(page).innerText()).split('zoomed to')[1])
+    expect(from).toBeLessThan(t)
+    expect(to).toBeGreaterThan(t)
+    await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
+  })
+
+  test('the transform preview is on the same axis', async ({ page }) => {
+    // Would catch: a preview x axis of epoch seconds (1.6B), and an editor
+    // that starts on header.stamp_sec.
+    await plot(page, '/joints_grow')
+    await page.getByRole('button', { name: 'Transform…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Transform editor' })
+    await expect(dialog.getByLabel('Column')).toHaveValue('position.0')
+    const preview = dialog.locator('.js-plotly-plot')
+    await expect(preview).toBeVisible({ timeout: 10_000 })
+    const x = await preview.evaluate((el: any) => [el.data[0].x[0], el.data[0].x.at(-1)])
+    expect(x[0]).toBeCloseTo(0, 1)
+    expect(x[1]).toBeCloseTo(19.9, 1)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+  })
+
+  test('a topic that can’t be read replaces the last chart with the reason', async ({ page, request }) => {
+    // Would catch: the last topic's chart left standing under the new
+    // topic's name, with the reason only in a toast that goes away; and an
+    // export dialog that ticks the topic the export then fails on.
+    const bags = await (await request.get('/api/bags')).json() as { id: number; path: string }[]
+    const id = bags.find(b => b.path.endsWith('undecodable_demo.mcap'))!.id
+    // Its definitions are loaded for the whole server by the decoder-notice
+    // spec, so the server's refusal is replayed here.
+    const reason = 'Topic \'/gizmo\' has no decoder for acme_msgs/msg/Gizmo.'
+    await page.route(/\/decoders$/, r => r.fulfill({ json: {
+      undecodable: [{ topic: '/gizmo', message_type: 'acme_msgs/msg/Gizmo', reason: 'no .msg' }], loaded_paths: [] } }))
+    await page.route(/\/topics\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
+    await page.goto(`/classic/bag/${id}`)
+    const rows = page.getByRole('button', { name: /msgs/ })
+    await expect(rows.first()).toBeVisible()
+    await rows.filter({ hasNotText: 'no decoder' }).first().click()
+    await expect(plotArea(page)).toBeVisible({ timeout: 15_000 })
+    await rows.filter({ hasText: 'no decoder' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: reason }).last()).toBeVisible()
+    await expect(plotArea(page)).toHaveCount(0)
+    await expect(page.getByRole('link', { name: 'Open this bag\'s notebook' })).toHaveAttribute('href', `/n/nb-bag-${id}`)
+
+    await page.getByRole('button', { name: 'Export', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Export data' })
+    await expect(dialog).toContainText('Not exportable (no decoder): /gizmo')
+    await expect(dialog.getByRole('checkbox', { name: '/gizmo' })).toHaveCount(0)
+  })
+
+  test('one bad frame doesn’t stop the viewer, and another camera starts over', async ({ page }) => {
+    // Would catch: "Could not load frame 10" staying up for every later
+    // frame, and /cam_b opening at /cam_a's frame.
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, '/cam_a').click()
+    await page.getByLabel('Frame', { exact: true }).fill('10')
+    await expect(page.getByText(/Frame 10 on '\/cam_a' is damaged/)).toBeVisible()
+    await page.getByRole('button', { name: 'Next' }).click()
+    await expect(page.getByAltText('Frame 11')).toBeVisible()
+    await topicRow(page, '/cam_b').click()
+    await expect(page.getByText('Frame 1 / 20')).toBeVisible()
+  })
+
+  test('keyboard: pick a topic, open and close a dialog', async ({ page }) => {
+    // Would catch: topic rows that never take the focus, and an export
+    // dialog that ignores Escape and leaves the focus behind it.
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, '/cam_a').focus()
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('ArrowDown')
+    await expect(topicRow(page, '/fall')).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(plotArea(page)).toBeVisible({ timeout: 15_000 })
+    const opener = page.getByRole('button', { name: 'Export', exact: true })
+    await opener.focus()
+    await page.keyboard.press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Export data' })
+    await expect(dialog).toBeFocused()
+    await page.keyboard.press('Shift+Tab')
+    expect(await dialog.evaluate(el => el.contains(document.activeElement))).toBe(true)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(opener).toBeFocused()
+  })
+
+  test('with 300 topics, the one clicked shows its chart in view', async ({ page }) => {
+    // Would catch: a page 27,000 px tall where a click far down changes a
+    // chart nobody can see.
+    await page.route(/\/api\/bags\/\d+$/, async route => {
+      const real = await (await route.fetch()).json()
+      const ramp = real.topics.find((t: { name: string }) => t.name === '/ramp')
+      const filler = Array.from({ length: 299 }, (_, i) => ({ ...ramp, name: `/a/sub_${i}` }))
+      await route.fulfill({ json: { ...real, topics: [...filler, ramp] } })
+    })
+    await page.goto(`/classic/bag/${bag.id}`)
+    await expect(page.getByLabel('Filter topics')).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThan(2000)
+    await topicRow(page, '/ramp').click()
+    await expect(plotArea(page)).toBeInViewport({ ratio: 0.9, timeout: 15_000 })
+    await page.getByLabel('Filter topics').fill('sub_29')
+    await expect(page.getByRole('button', { name: /msgs$/ })).toHaveCount(10)   // 29 and 290 to 298
+  })
+
+  test('the Sync tab shows every column and says which rows it shows', async ({ page }) => {
+    // Would catch: 12 columns and 50 rows shown as if that were all.
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, '/ramp').click()
+    await page.getByRole('button', { name: 'Sync', exact: true }).click()
+    await page.getByLabel('/ramp', { exact: true }).check()
+    await page.getByLabel('/joints_grow', { exact: true }).check()
+    await page.getByRole('button', { name: 'Synchronize' }).click()
+    await expect(page.getByRole('columnheader', { name: 'joints_grow__position.2' })).toBeAttached({ timeout: 10_000 })
+    await expect(page.getByText(/^First 200 of .* rows, \d+ columns/)).toBeVisible()
+  })
+})

@@ -1,0 +1,120 @@
+// Topic data as lines, shared by the notebook's cells and the classic
+// Explorer. Times are seconds from the bag's start everywhere; the server
+// converts them (resurrector/dashboard/series.py), since a nanosecond
+// timestamp doesn't fit a JavaScript number.
+
+import type { SeriesLine, TransformPreviewResponse } from '../api'
+
+export interface Line extends SeriesLine {
+  label: string
+}
+
+export function toLines(series: Record<string, SeriesLine>): Line[] {
+  return Object.entries(series).map(([label, { t, v }]) => ({ label, t, v }))
+}
+
+// Columns that count time or messages rather than measure something:
+// header stamps, sequence numbers, byte offsets. One of them on a shared y
+// axis (1.7e9 seconds) flattens every signal into a line.
+const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|_ns$|_offset$|^data_length$)/i
+const EPOCH_SEC = 1e9
+
+export function isClockName(label: string): boolean {
+  return CLOCK_NAME.test(label)
+}
+
+function risesFromEpoch(line: Line): boolean {
+  let prev = EPOCH_SEC, first: number | null = null, n = 0
+  for (const v of line.v) {
+    if (v === null) continue
+    if (v < prev) return false
+    if (first === null) first = v
+    prev = v
+    n++
+  }
+  return n > 1 && first !== null && prev > first
+}
+
+export function isClock(line: Line): boolean {
+  return isClockName(line.label) || risesFromEpoch(line)
+}
+
+// Signals in the topic's order, then the clock-like columns.
+export function signalsFirst(lines: Line[]): Line[] {
+  const clocks = new Set(lines.filter(isClock))
+  return [...lines.filter(l => !clocks.has(l)), ...clocks]
+}
+
+// A chart opens on at most this many lines; the rest are one click away.
+export const MAX_SHOWN = 12
+
+// The lines a plot opens on: signals only, or everything there is when a
+// topic has nothing but clocks.
+export function defaultShown(lines: Line[]): string[] {
+  const signals = lines.filter(l => !isClock(l))
+  return (signals.length ? signals : lines).slice(0, MAX_SHOWN).map(l => l.label)
+}
+
+// The user's choice where they made one, and it still names columns here.
+export function shownLines(lines: Line[], chosen: string[] | undefined): Set<string> {
+  const known = new Set(lines.map(l => l.label))
+  const kept = chosen?.filter(c => known.has(c))
+  return new Set(kept && (kept.length || chosen!.length === 0) ? kept : defaultShown(lines))
+}
+
+// The column a picker starts on: the first signal whose values change, so a
+// transform or overlay opens on something to see.
+export function defaultColumn(lines: Line[]): string | undefined {
+  const ranked = signalsFirst(lines)
+  const varies = ranked.filter(l => !isClock(l)).find(l => {
+    const first = l.v.find(v => v !== null)
+    return l.v.some(v => v !== null && v !== first)
+  })
+  return (varies ?? ranked[0])?.label
+}
+
+// A value with a gap on both sides. A line can't show it; a dot can.
+export function hasLonePoint({ v }: SeriesLine): boolean {
+  return v.some((value, i) => value !== null && (v[i - 1] ?? null) === null && (v[i + 1] ?? null) === null)
+}
+
+// Index of the point nearest `sec`; times ascend.
+export function nearestIndex(t: number[], sec: number): number {
+  let lo = 0, hi = t.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (t[mid] < sec) lo = mid + 1
+    else hi = mid
+  }
+  return lo > 0 && sec - t[lo - 1] < t[lo] - sec ? lo - 1 : lo
+}
+
+// "Not plotted: ranges (360 numbers), names (6 texts)." for the fields that
+// have no column, or null when every field does.
+export function leftOutLine(leftOut: Record<string, string> | undefined, what = 'Not plotted'): string | null {
+  const fields = Object.entries(leftOut ?? {})
+  if (!fields.length) return null
+  const named = fields.slice(0, 4).map(([name, holds]) => `${name} (${holds})`).join(', ')
+  return `${what}: ${named}${fields.length > 4 ? ` and ${fields.length - 4} more` : ''}.`
+}
+
+// "2,001 messages", or how many points stand for them.
+export function drawnLine(total: number, downsampled: boolean, lines: Line[]): string {
+  const messages = `${total.toLocaleString('en-US')} message${total === 1 ? '' : 's'}`
+  if (!downsampled) return messages
+  const points = Math.max(0, ...lines.map(l => l.t.length))
+  return `${messages}, drawn as ${points.toLocaleString('en-US')} points (lows and highs)`
+}
+
+// A transform's or query's result as a line. Missing values stay gaps:
+// Number(null) would draw them as zeros.
+export function resultLine(resp: TransformPreviewResponse): Line {
+  return {
+    label: resp.label,
+    t: resp.t_sec ?? [],
+    v: resp.data.map(row => {
+      const value = row[resp.label]
+      return typeof value === 'number' ? value : null
+    }),
+  }
+}

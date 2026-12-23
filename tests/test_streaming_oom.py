@@ -28,7 +28,7 @@ import pytest
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import LargeTopicError
 from resurrector.core.export import Exporter
-from resurrector.core.streaming import stream_bucketed_minmax
+from resurrector.core.streaming import series_of_view, stream_bucketed_minmax, stream_field_stats
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 
@@ -153,6 +153,22 @@ def test_stream_bucketed_minmax_bounded(large_bag):
     assert delta_mb < 100, (
         f"stream_bucketed_minmax RSS delta {delta_mb:.1f} MB > 100 MB"
     )
+
+
+@pytest.mark.parametrize("what", ["series", "stats"])
+def test_plot_series_and_stats_bounded(large_bag, what):
+    """The dashboard's plots and Statistics cell read a whole topic in one bounded pass."""
+    bf = BagFrame(large_bag)
+    view = bf["/imu/data"]
+    if what == "series":
+        delta_mb, out = _peak_rss_delta_mb(lambda: series_of_view(
+            view, max_points=800,
+            bag_start_ns=int(bf.metadata.start_time_ns), bag_end_ns=int(bf.metadata.end_time_ns)))
+        assert out and all(len(t) <= 800 for t, _ in out.values())
+    else:
+        delta_mb, (messages, out) = _peak_rss_delta_mb(lambda: stream_field_stats(view.iter_chunks()))
+        assert messages == view.message_count and out
+    assert delta_mb < 100, f"{what} RSS delta {delta_mb:.1f} MB > 100 MB"
 
 
 def test_streaming_sync_bounded(large_bag):

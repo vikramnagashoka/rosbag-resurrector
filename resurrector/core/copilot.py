@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.exceptions import InvalidTimeWindowError
+
 # Model used when the anthropic SDK + key are available.
 _DEFAULT_MODEL = "claude-sonnet-4-6"
 
@@ -153,8 +155,9 @@ def window_activity(bf, start_sec: float, end_sec: float):
 
     Returns:
         ``(start_sec, end_sec, duration_sec, topics, total)``: the clamped
-        window, its length (at least 1e-9), one dict per active topic
-        (most active first), and the total message count in the window.
+        window, its length, one dict per active topic (most active first;
+        ``rate_in_window_hz`` is None in a window of no length), and the
+        total message count in the window.
     """
     meta = bf.metadata
     bag_start_ns = meta.start_time_ns
@@ -165,7 +168,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
     end_sec = max(start_sec, min(end_sec, bag_dur))
     win_start_ns = bag_start_ns + int(start_sec * 1e9)
     win_end_ns = bag_start_ns + int(end_sec * 1e9)
-    win_dur = max(end_sec - start_sec, 1e-9)
+    win_dur = end_sec - start_sec
 
     topic_activity: list[dict[str, Any]] = []
     total_in_window = 0
@@ -182,7 +185,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
                 "topic": ti.name,
                 "message_type": ti.message_type,
                 "count_in_window": count,
-                "rate_in_window_hz": round(count / win_dur, 2),
+                "rate_in_window_hz": round(count / win_dur, 2) if win_dur > 0 else None,
                 "overall_rate_hz": round(ti.frequency_hz, 2) if ti.frequency_hz else None,
             })
             total_in_window += count
@@ -209,14 +212,16 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
     topics = evidence["topics"]
     if topics:
         top = topics[0]
+        rate = top["rate_in_window_hz"]
         lines.append(
-            f"Most active: {top['topic']} "
-            f"({top['count_in_window']:,} msgs, {top['rate_in_window_hz']:.1f} Hz)."
+            f"Most active: {top['topic']} ({top['count_in_window']:,} msgs"
+            + ("" if rate is None else f", {rate:.1f} Hz") + ")."
         )
         # Call out topics running notably below their overall rate.
         slowed = [
             t for t in topics
-            if t["overall_rate_hz"] and t["rate_in_window_hz"] < 0.5 * t["overall_rate_hz"]
+            if t["overall_rate_hz"] and t["rate_in_window_hz"] is not None
+            and t["rate_in_window_hz"] < 0.5 * t["overall_rate_hz"]
         ]
         for t in slowed[:3]:
             lines.append(
@@ -301,7 +306,19 @@ def explain_time_range(
     (``use_llm`` + anthropic installed + ``ANTHROPIC_API_KEY`` set, or an
     injected ``client``); otherwise falls back to the deterministic
     rule-based summary. The result always includes the raw evidence.
+
+    Raises:
+        InvalidTimeWindowError: the window ends at or before its start, or
+            holds no part of the bag: it has no rates and no story. One that
+            runs past the bag is cut to it.
     """
+    from resurrector.core.bag_frame import BagFrame
+
+    duration = BagFrame(bag_path).metadata.duration_sec
+    lo, hi = max(start_sec, 0.0), min(end_sec, duration)  # NaN stays NaN and fails both tests
+    # A bag of one message has no length; any window that covers it is fine.
+    if not (lo < hi or (duration == 0 and lo <= hi)):
+        raise InvalidTimeWindowError(start_sec, end_sec, duration)
     evidence = gather_evidence(bag_path, start_sec, end_sec)
 
     want_llm = use_llm and (

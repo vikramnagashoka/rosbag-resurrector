@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, Bag, ApiError } from '../../api'
 import NotebookPageShell from '../NotebookPageShell'
+import { bagHealth } from '../types'
 
 // Warm-themed bag browser — the notebook-native Library. Scan a folder,
 // browse indexed bags as cards, click one to open it in the notebook
@@ -16,9 +17,6 @@ function fmtSize(bytes: number): string {
 function fmtDur(sec: number): string {
   if (sec < 60) return `${sec.toFixed(1)}s`
   const m = Math.floor(sec / 60); return `${m}m ${String(Math.round(sec % 60)).padStart(2, '0')}s`
-}
-function tier(score: number | null): 'good' | 'warn' | 'bad' {
-  const s = score ?? 0; return s >= 90 ? 'good' : s >= 80 ? 'warn' : 'bad'
 }
 
 export default function LibraryPage() {
@@ -85,12 +83,12 @@ export default function LibraryPage() {
       ) : (
         <div className="nb-lib-grid">
           {bags.map(b => {
-            const t = tier(b.health_score)
+            const health = bagHealth(b)
             return (
               <button key={b.id} className="nb-lib-card" onClick={() => nav(`/n/nb-bag-${b.id}`)}>
                 <div className="nb-lib-card-head">
                   <span className="nb-lib-name">{basename(b.path)}</span>
-                  <span className={`nb-lib-badge ${t}`}>{b.health_score ?? '—'}</span>
+                  <span className={`nb-lib-badge ${health.tier}`} title={health.title}>{health.label}</span>
                 </div>
                 <div className="nb-lib-meta">
                   {fmtDur(b.duration_sec)} · {b.topics.length} topics · {b.message_count.toLocaleString()} msgs

@@ -11,7 +11,7 @@
     "test:watch": "vitest",
     "e2e": "playwright test",
     "e2e:ui": "playwright test --ui",
-    "e2e:behavioural": "playwright test e2e/smoke.spec.ts e2e/interactions.spec.ts e2e/bridge.spec.ts e2e/walkthrough/",
+    "e2e:behavioural": "playwright test e2e/smoke.spec.ts e2e/interactions.spec.ts e2e/bridge.spec.ts e2e/workspace.spec.ts e2e/walkthrough/",
     "e2e:visual": "playwright test e2e/visual.spec.ts",
     "e2e:walkthrough": "playwright test --project=walkthrough",
     "e2e:update-snapshots": "playwright test --update-snapshots"
