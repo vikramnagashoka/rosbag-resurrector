@@ -65,6 +65,13 @@ def test_typer_requirement_needs_no_extra(pyproject):
     assert typer.specifier.contains("0.16.0")
 
 
+def test_yaml_contracts_need_no_extra_and_watch_still_installs(pyproject):
+    """Would have caught: `contract init`, which writes YAML by default, failing on a plain install;
+    and `pip install 'rosbag-resurrector[watch]'` pulling in a package nothing imports."""
+    _requirement(pyproject["project"]["dependencies"], "pyyaml")
+    assert pyproject["project"]["optional-dependencies"]["watch"] == []
+
+
 def test_dunder_version_matches_pyproject(pyproject):
     """Would catch: a release bump that edits one of the two, so the wheel
     says 0.8.6 and `resurrector --version` says 0.8.5."""

@@ -168,6 +168,22 @@ class TestToolInstallers:
         assert shlex.split(install.command) == [*head, "rosbag-resurrector[vision,watch]", "resurrector"]
         assert "temporary copy" in install.note and "#" not in install.command
 
+    @pytest.mark.parametrize("parts,xdg", [
+        ((".cache", "pipx", "d059dc3"), None),
+        (("Library", "Caches", "pipx", "d059dc3"), None),
+        (("scratch", "pipx", "d059dc3"), "scratch"),
+        (("pipx", "Cache", "d059dc3"), None),  # Windows
+        ((".local", "pipx", "venvs", "rosbag-resurrector"), "scratch"),
+    ])
+    def test_pipx_run_is_found_in_the_user_cache(self, at, tmp_path, monkeypatch, parts, xdg):
+        """Would have caught: pipx 1.x's `pipx run` taken for a venv, so the install command
+        it was told to run changed a folder pipx deletes."""
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        if xdg:
+            monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / xdg))
+        at(*parts)
+        assert invocation.install_kind() == ("pipx" if "venvs" in parts else "pipx-run")
+
     def test_pixi_adds_to_the_project_manifest(self, at, tmp_path, monkeypatch):
         at("rosproj", ".pixi", "envs", "default")
         (tmp_path / "rosproj" / "pixi.toml").write_text("")
@@ -649,7 +665,7 @@ class TestLibraryMessages:
         _blocked(monkeypatch, "anthropic")
         with pytest.raises(MissingExtraError) as ei:
             _llm_narrative({}, "model")
-        assert str(ei.value) == f"The copilot needs the anthropic SDK. Install with: {uv_tool('copilot')}"
+        assert str(ei.value) == f"The AI summary needs the anthropic SDK. Install with: {uv_tool('copilot')}"
 
     @pytest.mark.parametrize("python", [(3, 12), (3, 11)], ids=["py312", "py311"])
     def test_lerobot(self, uv_tool, monkeypatch, python):

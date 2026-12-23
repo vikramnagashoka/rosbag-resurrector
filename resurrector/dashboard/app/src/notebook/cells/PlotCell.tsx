@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
 import { fmtValue, fmtWindow } from '../../lib/format'
 import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { ExplainNote } from '../../components/ExplainNote'
 import LineChart, { TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -63,7 +64,7 @@ export default function PlotCell({
   function runExplain() {
     if (bagId == null || !selected) return
     setExplainState('loading'); setExplain(null); setExplainErr(null)
-    api.explainTimeRange(bagId, selected[0], selected[1], true)
+    api.explainTimeRange(bagId, selected[0], selected[1])
       .then(r => { setExplain(r); setExplainState('done') })
       .catch(e => { setExplainErr(String(e?.message ?? e)); setExplainState('error') })
   }
@@ -171,6 +172,7 @@ export default function PlotCell({
                   {explain.source === 'llm' ? 'AI narrative' : 'rule-based'}
                 </span>
               </div>
+              <ExplainNote result={explain} className="nb-explain-note" />
               <div className="nb-explain-body">{explain.narrative}</div>
               <div className="nb-explain-evidence">
                 {explain.evidence.totals.messages_in_window.toLocaleString()} msgs ·{' '}

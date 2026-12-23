@@ -2404,7 +2404,7 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     for t in topics or []:
         _topic_info(bf, t)
     s, e, _, _ = _window(bf, start, end)
-    if e <= s:  # clamped to the bag's end: a 0 s window has no rates
+    if e <= s and bf.metadata.duration_sec > 0:  # clamped to the bag's end: a 0 s window has no rates
         raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
                         hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)

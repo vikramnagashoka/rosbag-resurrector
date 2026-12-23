@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
 import { fmtWindow } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
+import { ExplainNote } from './ExplainNote'
 
 interface Props {
   bagId: number
@@ -99,6 +100,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
               }}>
                 {result.source === 'llm' ? 'AI narrative' : 'rule-based summary'}
               </span>
+              <ExplainNote result={result} style={{ color: '#8b949e', fontSize: 12, marginTop: 6 }} />
             </div>
 
             <div style={{

@@ -35,6 +35,18 @@ async function dragOver(page: Page, target: Locator, from: number, to: number) {
   await page.mouse.up()
 }
 
+const REJECTED = 'No AI summary: Anthropic didn\'t accept the API key. Check ANTHROPIC_API_KEY.'
+const SENT = 'Written by a Claude model from the evidence below, sent to Anthropic’s API.'
+
+// The dashboard's own answer, with the outcome of the AI summary replaced.
+async function answerExplain(page: Page, outcome: { source: string; note: string | null }) {
+  await page.unroute(/\/explain\?/)
+  await page.route(/\/explain\?/, async route => {
+    const answer = await (await route.fetch()).json()
+    await route.fulfill({ json: { ...answer, ...outcome } })
+  })
+}
+
 const numbersIn = (text: string) => (text.match(/\d+(\.\d+)?/g) ?? []).map(Number)
 
 test.describe('notebook: the bag’s time axis', () => {
@@ -70,6 +82,30 @@ test.describe('notebook: the bag’s time axis', () => {
     const [cursor] = numbersIn(await cell.locator('.nb-cursor-readout').innerText())
     expect(Math.abs(value - cursor)).toBeLessThan(0.02)
     expect(Math.abs(cursor - 11)).toBeLessThan(0.05)
+  })
+
+  test('an AI summary that failed says why, and one that worked says what was sent', async ({ page }) => {
+    // Would catch: a rejected API key that looks like "no AI set up": the
+    // rule-based text with nothing about the key.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/ramp"].plot()')
+    await expect(cell.locator('.nb-chart')).toBeVisible({ timeout: 10_000 })
+    await dragOver(page, cell.locator('.nb-chart-wrap'), 0.5, 0.6)
+
+    const explain = cell.getByRole('button', { name: /Explain/ })
+    await explain.click()
+    await expect(cell.locator('.nb-explain-body')).toContainText('messages were recorded')
+    await expect(cell.locator('.nb-explain-note')).toHaveCount(0)   // nothing went wrong: no note
+
+    await answerExplain(page, { source: 'rule_based', note: REJECTED })
+    await explain.click()
+    await expect(cell.locator('.nb-explain-note')).toHaveText(`${REJECTED} This is the rule-based summary.`)
+    await expect(cell.locator('.nb-explain-badge')).toHaveText('rule-based')
+
+    await answerExplain(page, { source: 'llm', note: null })
+    await explain.click()
+    await expect(cell.locator('.nb-explain-note')).toHaveText(SENT)
+    await expect(cell.locator('.nb-explain-badge')).toHaveText('AI narrative')
   })
 
   test('the camera follows the cursor by recording time', async ({ page }) => {
@@ -389,6 +425,21 @@ test.describe('classic Explorer', () => {
     await expect(zoomed(page)).toHaveCount(0)
     await page.waitForTimeout(500)
     await expect(page.getByRole('dialog')).toHaveCount(0)   // nor does it start a note
+  })
+
+  test('Explain says why there is no AI summary', async ({ page }) => {
+    // Would catch: the panel hiding the reason the notebook's card gives.
+    await plot(page, '/ramp')
+    await dragOver(page, plotArea(page), 0.5, 0.6)
+    await expect(zoomed(page)).toBeVisible()
+    await answerExplain(page, { source: 'rule_based', note: REJECTED })
+    await page.getByRole('button', { name: /^Explain/ }).click()
+    const panel = page.getByRole('dialog')
+    await expect(panel).toContainText(`${REJECTED} This is the rule-based summary.`)
+    await panel.getByRole('button', { name: 'Close' }).click()
+    await answerExplain(page, { source: 'llm', note: null })
+    await page.getByRole('button', { name: /^Explain/ }).click()
+    await expect(panel).toContainText(SENT)
   })
 
   test('Select range on a topic that starts late exports what was selected', async ({ page }) => {

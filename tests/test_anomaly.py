@@ -21,6 +21,7 @@ from resurrector.core.anomaly import (
     AnomalyReport,
     _median,
     _modified_zscores,
+    _outliers,
     detect_fleet_anomalies,
 )
 from resurrector.core.qc import run_qc
@@ -176,3 +177,23 @@ class TestRunQCIntegration:
         import json
         parsed = json.loads(report.to_json())
         assert isinstance(parsed["anomaly_ranking"], list)
+
+
+class TestWhatCountsAsAnOutlier:
+    """The fleet's own spread decides, but never for a difference under 5%."""
+
+    def test_one_short_bag_among_identical_ones(self):
+        # Would catch: three bags of 10 s and one of 2 s giving "no
+        # anomalies": when most are identical there is no spread to divide
+        # by, and the fallback's cutoff can't be reached with four bags.
+        assert list(_outliers([10.0, 10.0, 10.0, 2.0])) == [3]
+
+    def test_a_difference_nobody_can_see_is_not_one(self):
+        # Would catch: "10.0 Hz is a 7.1σ outlier vs fleet median 10.0 Hz":
+        # recorders with a stable clock differ in the fourth decimal.
+        assert _outliers([10.0, 10.0001, 9.9999, 10.0, 10.002]) == {}
+        assert _outliers([10.0, 10.0, 10.0, 10.001]) == {}
+
+    def test_an_outlier_from_zero(self):
+        # Control: a relative difference from a median of 0 doesn't divide by it.
+        assert _outliers([0.0, 0.0, 0.0, 4.0]) == {3: ("an outlier", "others 0")}

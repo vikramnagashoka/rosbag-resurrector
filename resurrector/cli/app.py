@@ -1,26 +1,42 @@
 """The ``typer.Typer`` every command is registered on.
 
-The shell expands ``~`` only where a word starts with it: ``-o ~/out`` is
-fine, but ``--output=~/out``, a quoted path, a Makefile and
-``subprocess.run`` hand it over as typed, and the command would then look for
-(or create) a folder named ``~``. Doing it here, for every ``Path``
-parameter, means a new command can't forget to.
+What every command needs is done here, so a new command can't forget it:
+
+- ``~`` in a ``Path`` value. The shell expands it only where a word starts
+  with it: ``-o ~/out`` is fine, but ``--output=~/out``, a quoted path, a
+  Makefile and ``subprocess.run`` hand it over as typed, and the command
+  would then look for (or create) a folder named ``~``.
+- An exception the command lets out: one or two sentences on stderr and
+  exit 1, from :mod:`resurrector.cli.errors`.
+- The examples in ``--help``: one command per line. Markdown, which Typer
+  reads docstrings as, runs them together into one paragraph.
+- Output a stream can't encode (:func:`~resurrector.cli.console.tolerant_streams`).
 """
 
 from __future__ import annotations
 
+import errno
 import functools
+import inspect
+import re
+import textwrap
 from pathlib import Path
 from typing import Any, Callable
 
 import typer
-from rich.console import Console
 from rich.markup import escape
 
-from resurrector.core.exceptions import ConversionError, UnreadableBagError
+from resurrector.cli.console import Console, tolerant_streams
 from resurrector.core.paths import user_path
 
-err_console = Console(stderr=True, soft_wrap=True)
+err_console = Console(stderr=True, soft_wrap=True, highlight=False)
+
+# How a command ends on purpose. Typer brings its own copy of Click or uses
+# the installed one, so the base of its usage errors is looked up, not imported.
+_ON_PURPOSE = (typer.Exit, typer.Abort,
+               next(c for c in typer.BadParameter.__mro__ if c.__name__ == "ClickException"))
+
+_EXAMPLES = re.compile(r"^(Examples?):\n((?:[ \t]+\S.*\n?|[ \t]*\n)+)", re.M)
 
 
 def _expanded(value: Any) -> Any:
@@ -31,24 +47,45 @@ def _expanded(value: Any) -> Any:
     return value
 
 
+def _help(doc: str | None) -> str | None:
+    """``doc`` with its indented examples as a Markdown code block, which keeps their lines."""
+    if doc is None:
+        return None
+    return _EXAMPLES.sub(
+        lambda m: f"{m[1]}:\n\n{textwrap.indent(textwrap.dedent(m[2]), '    ')}", inspect.cleandoc(doc))
+
+
+def _fail(e: Exception, values: dict[str, Any]) -> None:
+    from resurrector.cli.errors import explain
+
+    err_console.print(f"[red]{escape(explain(e, values))}[/red]")
+    raise typer.Exit(1)
+
+
 class App(typer.Typer):
-    """``typer.Typer`` whose commands get their ``Path`` values with ``~``
-    expanded, and answer a bag that turns out to be damaged while it's read
-    with one line on stderr and exit 1."""
+    """``typer.Typer`` with this project's paths, errors and help text (see the module)."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        tolerant_streams()
+        return super().__call__(*args, **kwargs)
 
     def command(self, *args: Any, **kwargs: Any) -> Callable[[Callable], Callable]:
-        register = super().command(*args, **kwargs)
-
         def decorate(fn: Callable) -> Callable:
             @functools.wraps(fn)  # Typer reads the options from fn's signature
             def run(*a: Any, **kw: Any) -> Any:
-                try:
-                    return fn(*a, **{name: _expanded(value) for name, value in kw.items()})
-                except (UnreadableBagError, ConversionError) as e:
-                    err_console.print(f"[red]{escape(str(e))}[/red]")
-                    raise typer.Exit(1)
+                from resurrector.cli.errors import debug
 
-            register(run)
+                kw = {name: _expanded(value) for name, value in kw.items()}
+                try:
+                    return fn(*a, **kw)
+                except _ON_PURPOSE:
+                    raise
+                except Exception as e:
+                    if debug() or (isinstance(e, OSError) and e.errno == errno.EPIPE):
+                        raise  # EPIPE: `| head` closed the pipe, which Click ends quietly
+                    _fail(e, kw)
+
+            super(App, self).command(*args, **{"help": _help(fn.__doc__), **kwargs})(run)
             return fn
 
         return decorate

@@ -728,6 +728,22 @@ class ContractError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+class BenchmarkFileError(ResurrectorError, ValueError):
+    """A metric spec or baseline file that can't be used: not valid JSON, or
+    an entry that would make a metric pass without being compared.
+
+    Attributes:
+        problem: What's wrong, one line.
+        path: The file, or None when it came from a dict.
+    """
+
+    def __init__(self, problem: str, path: str | None = None):
+        self.problem = problem
+        self.path = None if path is None else str(path)
+        self.message = f"{path}: {problem}" if path else problem
+        super().__init__(self.message)
+
+
 class UnreadableBagError(ResurrectorError, ValueError):
     """A bag that can't be read: empty, not an MCAP file, cut off mid-write,
     or without the index every reader needs.

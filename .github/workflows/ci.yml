@@ -68,7 +68,7 @@ jobs:
           - vision-lite     # PIL + opencv-python-headless
           - vision          # vision-lite + sentence-transformers (downloads CLIP model)
           - all-exports     # zarr + tensorflow (heavy: TF wheel ~600 MB)
-          - watch           # watchdog (tiny)
+          - watch           # empty: kept so old install commands work
           - ros1            # rosbags (for legacy .bag reading)
           - publish         # huggingface_hub (v0.7 dataset publishing)
           - copilot         # anthropic SDK (v0.7 "Ask your bag"; no API key needed for tests)

@@ -124,10 +124,13 @@ def build_incident_report(
     end_sec: float,
     *,
     baseline_bag: str | Path | None = None,
-    use_llm: bool = False,
+    use_llm: bool | None = False,
     include_thumbnail: bool = True,
 ) -> dict[str, Any]:
-    """Assemble all report sections from existing primitives. Pure data."""
+    """Assemble all report sections from existing primitives. Pure data.
+
+    ``use_llm`` as in :func:`explain_time_range`, but off by default.
+    """
     explain = explain_time_range(bag_path, start_sec, end_sec, use_llm=use_llm)
     evidence = explain.evidence
     verdict, reasons = _probable_cause(evidence)
@@ -147,11 +150,13 @@ def build_incident_report(
         "bag_path": str(bag_path),
         "narrative": explain.narrative,
         "narrative_source": explain.source,
+        "narrative_note": explain.note,
         "window": evidence.get("window", {}),
         "totals": evidence.get("totals", {}),
         "topics": evidence.get("topics", []),
         "health_issues": evidence.get("health_issues", []),
         "health_score": evidence.get("health_score"),
+        "health_note": evidence.get("health_note"),
         "probable_cause": verdict,  # how sure; the cause itself is probable_cause_text
         "probable_cause_text": _cause_text(evidence),
         "probable_cause_reasons": reasons,
@@ -224,7 +229,17 @@ def _diff_lines(d: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
-_NO_CAUSE = "none found; no health finding overlaps this window"
+_SOURCE = {"llm": "AI narrative", "rule_based": "rule-based"}
+
+
+def _cause(data: dict[str, Any]) -> str:
+    if data.get("probable_cause_text"):
+        return data["probable_cause_text"]
+    return "none found; " + ("health wasn't checked" if data.get("health_note") else "no health finding overlaps this window")
+
+
+def _no_findings(data: dict[str, Any]) -> str:
+    return data.get("health_note") or "No health findings overlap this window."
 
 
 def render_html(data: dict[str, Any]) -> str:
@@ -246,12 +261,14 @@ def render_html(data: dict[str, Any]) -> str:
         f"{'#f85149' if h['severity']=='error' else '#d29922'}'>{e(h['severity'].upper())}</strong> "
         f"{e(h['check'])}{(' [' + e(h['topic']) + ']') if h.get('topic') else ''}: {e(h['message'])}</li>"
         for h in data["health_issues"]
-    ) or "<li style='color:#8b949e'>No health findings overlap this window.</li>"
+    ) or f"<li style='color:#8b949e'>{e(_no_findings(data))}</li>"
 
     reasons_html = ""
     if data["probable_cause_reasons"]:
         items = "".join(f"<li>{e(r)}</li>" for r in data["probable_cause_reasons"])
         reasons_html = f"<ul>{items}</ul>"
+
+    note_html = f"<p class='meta'>{e(data['narrative_note'])}</p>\n" if data.get("narrative_note") else ""
 
     thumb_html = (
         f"<h3>Camera frame</h3><img src='{data['thumbnail']}' "
@@ -290,10 +307,10 @@ a{{color:#58a6ff}}
 <h1>Incident Report</h1>
 <p class="meta">{e(Path(data['bag_path']).name)} &middot; window {win.get('start_sec',0):.2f}s–{win.get('end_sec',0):.2f}s
 of {win.get('bag_duration_sec',0):.1f}s &middot; health score {data.get('health_score') if data.get('health_score') is not None else '—'}</p>
-<p><strong>Probable cause:</strong> {e(data.get('probable_cause_text') or _NO_CAUSE)} <span class="badge">{label}</span></p>
+<p><strong>Probable cause:</strong> {e(_cause(data))} <span class="badge">{label}</span></p>
 {reasons_html}
-<div class="card"><h3 style="margin-top:0">Summary <span class="meta">({e(data['narrative_source'])})</span></h3>
-<div class="narrative">{e(data['narrative'])}</div></div>
+<div class="card"><h3 style="margin-top:0">Summary <span class="meta">({_SOURCE[data['narrative_source']]})</span></h3>
+{note_html}<div class="narrative">{e(data['narrative'])}</div></div>
 <h3>Topic activity in window</h3>
 {_activity_svg(data['topics'])}
 <table><thead><tr><th>Topic</th><th style="text-align:right">Count</th><th style="text-align:right">Rate (window)</th><th style="text-align:right">Rate (overall)</th></tr></thead>
@@ -315,11 +332,14 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"of {win.get('bag_duration_sec',0):.1f}s  |  "
         f"**Health score:** {data.get('health_score') if data.get('health_score') is not None else '—'}",
         "",
-        f"**Probable cause:** {data.get('probable_cause_text') or _NO_CAUSE} ({label.lower()})",
+        f"**Probable cause:** {_cause(data)} ({label.lower()})",
     ]
     for r in data["probable_cause_reasons"]:
         lines.append(f"- {r}")
-    lines += ["", f"## Summary ({data['narrative_source']})", "", data["narrative"], ""]
+    lines += ["", f"## Summary ({_SOURCE[data['narrative_source']]})", ""]
+    if data.get("narrative_note"):
+        lines += [f"*{data['narrative_note']}*", ""]
+    lines += [data["narrative"], ""]
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
         overall = f"{t['overall_rate_hz']:.1f} Hz" if t.get("overall_rate_hz") else "—"
@@ -330,7 +350,7 @@ def render_markdown(data: dict[str, Any]) -> str:
             topic = f" [{h['topic']}]" if h.get("topic") else ""
             lines.append(f"- **{h['severity'].upper()}** {h['check']}{topic}: {h['message']}")
     else:
-        lines.append("- No health findings overlap this window.")
+        lines.append(f"- {_no_findings(data)}")
     if data.get("diff"):
         d = data["diff"]; s = d["summary"]
         lines += ["", "## Diff vs baseline", "",
@@ -351,7 +371,7 @@ def generate_incident_report(
     output_path: str | Path | None = None,
     fmt: str = "html",
     baseline_bag: str | Path | None = None,
-    use_llm: bool = False,
+    use_llm: bool | None = False,
     include_thumbnail: bool = True,
 ) -> IncidentReportResult:
     """Build + render an incident report. Writes to ``output_path`` if given."""
