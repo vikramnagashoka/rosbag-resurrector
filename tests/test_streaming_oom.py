@@ -652,11 +652,11 @@ def agent_bags(tmp_path_factory):
     yield bags
 
 
-def _run_agent_tool(name, args, tmp_path, label, warm_bag=None):
+def _run_agent_tool(name, args, tmp_path, label, warm_bag=None, child=_AGENT_TOOL_CHILD):
     env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / f"home_{label}")}
     env.pop("RESURRECTOR_AGENT_LOG", None)
     proc = subprocess.run(
-        [sys.executable, "-c", _AGENT_TOOL_CHILD, name, json.dumps(args), str(tmp_path / f"out_{label}"),
+        [sys.executable, "-c", child, name, json.dumps(args), str(tmp_path / f"out_{label}"),
          *([str(warm_bag)] if warm_bag else [])],
         capture_output=True, text=True, env=env, timeout=600,
     )
@@ -664,9 +664,9 @@ def _run_agent_tool(name, args, tmp_path, label, warm_bag=None):
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def _fill(template, bag):
-    return {k: (str(bag) if v == "{bag}" else str(Path(bag).parent) if v == "{dir}" else v)
-            for k, v in template.items()}
+def _fill(template, bag, contract=None):
+    values = {"{bag}": str(bag), "{dir}": str(Path(bag).parent), "{contract}": str(contract)}
+    return {k: values.get(v, v) if isinstance(v, str) else v for k, v in template.items()}
 
 
 # The other tools, so every tool has a case or a reason (DA-E2E-13). Not here:
@@ -681,10 +681,14 @@ def _fill(template, bag):
     ("compare_bags", {"a": "{bag}", "b": "{bag}"}, 150),
     ("find_bags", {"path": "{dir}"}, 150),
     ("run_qc", {"path": "{bag}"}, 150),
+    ("run_qc", {"path": "{bag}", "contract": "{contract}"}, 150),
     ("export", {"bag": "{bag}", "topics": ["/imu/data"]}, 200),
 ])
 def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb):
-    runs = {label: _run_agent_tool(name, _fill(template, path), tmp_path, label, warm_bag=path)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"version": 1, "topics": {"/imu/data": {"type": "sensor_msgs/msg/Imu"}, "/gone": {
+        "type": "std_msgs/msg/Bool"}}, "tf_frames": []}))
+    runs = {label: _run_agent_tool(name, _fill(template, path, contract), tmp_path, label, warm_bag=path)
             for label, path in agent_bags.items()}
     for label, r in runs.items():
         assert r["error"] is None, f"{name} on {label}: {r['error']}"
@@ -751,6 +755,53 @@ def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, t
     assert big - small < 40, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
 
 
+@pytest.fixture(scope="session")
+def text_agent_bags(tmp_path_factory):
+    """/mode (a new string in every message) and /flag (a bool that flips every message) at 1 kHz, 100 s and 800 s."""
+    from mcap.writer import Writer
+
+    root = tmp_path_factory.mktemp("oom_text")
+    bags = {}
+    for label, seconds in (("1x", 100), ("8x", 800)):
+        path = root / f"text_{label}.mcap"
+        with open(path, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="resurrector-tests")
+            chans = [w.register_channel(topic, "cdr", w.register_schema(f"std_msgs/msg/{kind}", "ros2msg", f"{t} data\n".encode()))
+                     for topic, kind, t in (("/mode", "String", "string"), ("/flag", "Bool", "bool"))]
+            for k in range(seconds * 1000):
+                text = b"state %08d of the arm" % k + b"\0"
+                for ch, data in zip(chans, (len(text).to_bytes(4, "little") + text, bytes([k % 2]))):
+                    t = 1_700_000_000_000_000_000 + k * 1_000_000
+                    w.add_message(ch, log_time=t, publish_time=t, data=b"\0\1\0\0" + data, sequence=k)
+            w.finish()
+        bags[label] = path
+    yield bags
+
+
+# Bools and strings are counted and listed by change (AGT-11). Here every message is a change and
+# every string a new one, so a tool that kept either would grow with the bag.
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("name,extra,cap_mb", [
+    ("topic_stats", {"topic": "/mode"}, 150),
+    ("topic_stats", {"topic": "/flag"}, 150),
+    ("read_series", {"topic": "/mode", "fields": ["data"]}, 150),
+    ("read_series", {"topic": "/flag", "fields": ["data"], "max_points": 2000}, 150),
+    ("find_events", {"topic": "/flag", "where": "data == true", "limit": 200}, 150),
+    ("find_events", {"topic": "/mode", "where": 'data != "x"'}, 150),
+])
+def test_agent_tool_bounded_text_and_bools(text_agent_bags, tmp_path, name, extra, cap_mb):
+    child = _AGENT_TOOL_CHILD.replace('"/imu/data"', '"/mode"').replace('["linear_acceleration.x"]', '["data"]')
+    runs = {label: _run_agent_tool(name, {"bag": str(path), **extra}, tmp_path, label, child=child)
+            for label, path in text_agent_bags.items()}
+    for label, r in runs.items():
+        assert r["error"] is None, f"{name} on {label}: {r['error']}"
+        assert r["bytes"] <= r["max_bytes"], f"{name} on {label}: {r['bytes']} B over the output budget"
+    small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
+    assert big < cap_mb, f"{name} peak RSS delta {big:.1f} MB > {cap_mb} MB on the 8x bag"
+    assert big - small < 40, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
 # Measured on macOS (1x -> 8x): health_check and explain_window 3 MB (they
 # read timestamps only); topic_stats, read_series and find_events 105-121 MB,
@@ -759,6 +810,9 @@ def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, t
     ("health_check", {}, 150),
     ("topic_stats", {"topic": "/imu/data"}, 150),
     ("read_series", {"topic": "/imu/data", "fields": ["linear_acceleration.x", "angular_velocity.z"]}, 150),
+    # Exact 17-digit values are twice as long as rounded ones: fewer buckets must fit, never fewer digits.
+    ("read_series", {"topic": "/imu/data", "max_points": 2000, "fields": [
+        f"{v}.{a}" for v in ("linear_acceleration", "angular_velocity") for a in "xyz"]}, 150),
     ("find_events", {"topic": "/imu/data", "where": 'pl.col("linear_acceleration.x") > 0.0'}, 150),
     ("explain_window", {"start": 10.0, "end": 20.0}, 150),
     ("sync_topics", {"topics": ["/joint_states", "/imu/data"], "anchor": "/joint_states"}, 200),

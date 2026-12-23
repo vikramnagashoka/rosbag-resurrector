@@ -139,15 +139,15 @@ Then restart the agent (Claude Code: approve the `resurrector` server when it as
 | `find_bags` | Bags under a folder: duration, start time, size, topic count |
 | `bag_summary` | One bag's topics (type, count, rate, decodable), duration, start and end, size |
 | `health_check` | Score 0-100 and the problems: dropped messages, gaps, rate drops, out-of-order times |
-| `topic_stats` | Per-field count, min, max, mean, std and nulls for one topic, plus its rate and gaps |
-| `read_series` | Fields of one topic over a time window, downsampled to `max_points` (default 500) |
-| `find_events` | Time intervals where a Polars condition on one topic holds |
+| `topic_stats` | One topic's fields: count, exact min and max, mean, std and nulls; true and false counts for bools, the commonest values for strings; plus its rate and gaps |
+| `read_series` | Fields of one topic over a time window: exact samples when they fit in `max_points` (default 500), else the min and max per time bucket (for bools and strings, each change) |
+| `find_events` | Time intervals where a condition on one topic holds: `linear.x > 0.5`, `data == true`, `data == "ESTOP"` or a Polars expression |
 | `explain_window` | Which topics were active or silent in a window, and the health issues that overlap it |
 | `get_frame` | The camera frame nearest a time, saved as a JPEG (attached as an image over MCP) |
 | `sync_topics` | Two or more topics time-aligned into one Parquet file, with match rates and a preview |
 | `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS |
 | `compare_bags` | Topics added or removed between two bags, and count, rate and duration changes |
-| `run_qc` | Pass or fail for one bag or a folder, optionally against a contract |
+| `run_qc` | Pass or fail for one bag or a folder, with the reasons, optionally against a contract |
 | `load_definitions` | Loads a folder of `.msg` files so undecodable topics can be read |
 
 The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages`, `-python`) tell the agent which tools to chain for incident triage, building a training set, gating CI on bag quality, custom message types, and writing bounded-memory Python against `BagFrame`.
@@ -165,8 +165,9 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 
 - The server entry runs this install's `resurrector mcp` by full path, because hosts started from the Dock or an editor often lack your shell's PATH. `--command uvx` writes a version-pinned `uvx` command instead.
 - The tools read bags under your home folder, the temp folder and the project folder. Add others with `resurrector agent install --allow /path/to/bags` (with `--user` if you installed with it). `load_definitions` also reads `.msg` files under `/opt/ros`.
-- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out` (or `--out`). `RESURRECTOR_OUT` overrides all of these.
-- Skills are copied with a `.resurrector-managed` marker. A skill you edited is never overwritten without `--force`.
+- Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out`. `--out` moves the folder in each of them (`resurrector agent install --out DIR`, `resurrector mcp --out DIR`, `resurrector tool NAME --out DIR`); `RESURRECTOR_OUT` is used when `--out` isn't given, so it does nothing for an entry `agent install` wrote.
+- Skills are copied with a `.resurrector-managed` marker. A skill you edited, or one that `npx skills add` put there, stays as it is: install writes everything else, names it at the end, and `--force` replaces it.
+- A project install run in your home folder is refused, because it would set up a second copy there: run it in the project, name the project with `--workspace DIR`, or use `--user`.
 - `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.
 - The server entries (`.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`) and the installed skills hold absolute paths from your machine, so don't commit them; teammates run `agent install` themselves. Install lists the files it wrote; add them and `resurrector_out/` to `.gitignore`.
 
@@ -185,11 +186,13 @@ Host notes:
 
 ### Bounded output, and other rules the tools follow
 
-- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A trimmed list says `truncated: true` with the total and the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
-- Times in arguments are seconds from the bag's first message. Every result names its bag, topic and time window.
+- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A list `topics` that was cut comes with `topics_total`, `topics_truncated: true` and `topics_hint`, which names the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- Numbers are the bag's own: integers, samples, minimums and maximums are exact. Computed values (means, rates) are rounded, to no fewer than 10 significant digits.
+- Times in arguments are seconds from the bag's first message. A window includes `start` and not `end`, except that one ending at the bag's end keeps the last message. Every result names its bag, topic and time window.
+- NaN matches no comparison in `find_events`, and messages that don't decode are left out; the result says how many of each there were.
 - A topic with no usable message definition doesn't fail silently: hosts that support MCP elicitation ask you to load `.msg` definitions, go on with health only, or stop. Other hosts get an `undecodable_topics` error with the same choices and the exact follow-up call.
 - Text from bags (frame ids, log messages, string fields) is cut to 200 characters and the server tells the agent it's data, not instructions. No tool sends anything off your machine.
-- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP on 127.0.0.1). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
+- `resurrector mcp` serves the tools over stdio (`--http` for streamable HTTP at `http://127.0.0.1:8765/mcp`; `--port` changes the port). `resurrector tool NAME` runs one tool from a shell, and `info`, `health`, `list`, `quicklook`, `export`, `report` and `dataset list` take `--json -`. See [examples/27_agent_tools.py](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/examples/27_agent_tools.py) for the tools from Python and over MCP.
 
 ## First 10 minutes
 

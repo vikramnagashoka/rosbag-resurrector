@@ -19,6 +19,7 @@ recently used entries; a corrupt entry is dropped and recomputed.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -36,6 +37,14 @@ def _version() -> str:
     from resurrector import __version__
 
     return __version__
+
+
+def _remove(p: Path) -> None:
+    """Delete a cache file; one that can't be deleted (a read-only disk) stays."""
+    try:
+        p.unlink(missing_ok=True)
+    except OSError as e:
+        logger.debug("agent cache: can't delete %s: %s", p, e)
 
 
 class AgentCache:
@@ -77,7 +86,7 @@ class AgentCache:
             value = json.loads(text)
         except json.JSONDecodeError:
             logger.warning("agent cache: dropping corrupt entry %s", f.name)
-            f.unlink(missing_ok=True)
+            _remove(f)
             self.misses += 1
             return None
         try:
@@ -102,7 +111,9 @@ class AgentCache:
                 json.dump(value, fh, separators=(",", ":"), default=str)
             os.replace(tmp, self._file(key))
         except OSError as e:
-            logger.warning("agent cache: can't write %s: %s", key, e)
+            # In a read-only sandbox (`codex exec`) that's the setup, on every call; the result is still right.
+            expected = e.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+            logger.log(logging.DEBUG if expected else logging.WARNING, "agent cache: can't write %s: %s", key, e)
             return
         self._evict()
 
@@ -122,4 +133,4 @@ class AgentCache:
 
         entries.sort(key=mtime)
         for p in entries[: len(entries) - self.max_entries]:
-            p.unlink(missing_ok=True)
+            _remove(p)

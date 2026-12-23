@@ -174,19 +174,18 @@ class TestSeries:
         assert env["t_start_sec"][0] >= 0 and env["t_end_sec"][-1] <= 5.0 + 1e-6
         assert all(lo <= hi for lo, hi in zip(env["linear_acceleration.x.min"], env["linear_acceleration.x.max"]))
 
-    def test_500_raw_rows_of_three_fields_fit_the_budget(self, ctx, demo_bag):
-        r = ok(tools.call("read_series", {"bag": str(demo_bag), "topic": "/imu/data",
-                                          "fields": ["linear_acceleration.x", "linear_acceleration.y",
-                                                     "angular_velocity.z"], "start": 0.0, "end": 2.49}, ctx))
-        assert r["kind"] == "samples" and len(r["columns"]["t_sec"]) >= 495
+    def test_samples_past_the_budget_become_fewer_points_not_fewer_digits(self, ctx, demo_bag):
+        """500 rows of three float64 fields are 30 KB at full precision. Would catch rounding them to fit."""
+        args = {"bag": str(demo_bag), "topic": "/imu/data",
+                "fields": ["linear_acceleration.x", "linear_acceleration.y", "angular_velocity.z"], "start": 0.0}
+        r = ok(tools.call("read_series", {**args, "end": 2.49}, ctx))
+        assert r["kind"] == "minmax_envelope" and r["truncated"] is True and r["messages_in_window"] >= 495
         assert len(json.dumps(r)) <= budget.max_bytes()
-        assert not r.get("truncated")
-
-    def test_string_fields_are_skipped(self, ctx, demo_bag):
-        r = ok(tools.call("read_series", {"bag": str(demo_bag), "topic": "/imu/data", "start": 1, "end": 1.1,
-                                          "fields": ["header.frame_id", "linear_acceleration.x"]}, ctx))
-        assert r["skipped_fields"] == ["header.frame_id"]
-        assert "header.frame_id" not in r["columns"]
+        rows = int(re.search(r"about (\d+) of", r["hint"]).group(1))
+        # The hint is right: a window with that many messages returns every sample.
+        r = ok(tools.call("read_series", {**args, "end": (rows - 5) / 200}, ctx))
+        assert r["kind"] == "samples" and len(r["columns"]["t_sec"]) == r["messages_in_window"] >= rows - 6
+        assert len(json.dumps(r)) <= budget.max_bytes() and "truncated" not in r
 
     def test_topic_stats_matches_the_data(self, ctx, demo_bag):
         import polars as pl
@@ -211,7 +210,7 @@ class TestEvents:
         whole = ok(tools.call("find_events", args, ctx))
         monkeypatch.setattr(tools, "CHUNK_SIZE", 7)
         chunked = ok(tools.call("find_events", args, ctx))
-        assert whole["total"] > 1
+        assert whole["events_total"] > 1
         assert chunked["events"] == whole["events"]
 
     def test_min_duration_drops_short_intervals(self, ctx, demo_bag):
@@ -304,8 +303,8 @@ class TestFramesSyncExport:
         bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
         assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
-        assert r["left_out_total"] == 1 and "left_out_truncated" not in r
-        assert "sync a window" in r["left_out_note"]
+        assert r["left_out_columns_total"] == 1 and "left_out_columns_truncated" not in r
+        assert "sync a window" in r["left_out_columns_note"]
         got = pl.read_parquet(r["path"])
         assert got.height == r["rows"] == 100 and "b__velocity.0" not in got.columns
 
@@ -326,8 +325,8 @@ class TestFramesSyncExport:
         monkeypatch.setattr(tools, "LEFT_OUT_CAP", 3)
         bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=5)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
-        assert len(r["left_out_columns"]) == 3 and r["left_out_total"] == 5
-        assert r["left_out_truncated"] is True and "starts_sec" in r["left_out_hint"]
+        assert len(r["left_out_columns"]) == 3 and r["left_out_columns_total"] == 5
+        assert r["left_out_columns_truncated"] is True and "start=" in r["left_out_columns_hint"]
 
     def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):
         """PY-08: the result said tolerance_ms 50 while holding a value of any age. ``tolerance_ms``
@@ -743,7 +742,7 @@ class TestFindBags:
         folder.mkdir()
         (folder / "a.mcap").write_bytes(demo_bag.read_bytes())
         r = ok(tools.call("find_bags", {"path": str(folder)}, ctx))
-        assert r["total"] == 1 and r["bags"][0]["topic_count"] >= 5
+        assert r["bags_total"] == 1 and r["bags"][0]["topic_count"] >= 5
         misses = ctx.cache.misses
         ok(tools.call("find_bags", {"path": str(folder)}, ctx))
         assert ctx.cache.misses == misses
@@ -764,7 +763,7 @@ class TestFindBags:
         for i in range(5):
             (folder / f"b{i}.bag").write_bytes(b"")
         r = ok(tools.call("find_bags", {"path": str(folder)}, ctx))
-        assert r["scan_truncated"] and r["total"] == 3
+        assert r["scan_truncated"] and r["bags_total"] == 3
 
     def test_index_filters_skipped_while_another_process_holds_the_index(self, ctx, tmp_path, demo_bag,
                                                                           monkeypatch):
@@ -786,7 +785,7 @@ class TestFindBags:
             folder.mkdir()
             (folder / "a.mcap").write_bytes(demo_bag.read_bytes())
             r = ok(tools.call("find_bags", {"path": str(folder), "query": "health:>10"}, ctx))
-            assert r["filters_skipped"] == ["health:>10"] and r["total"] == 1
+            assert r["filters_skipped"] == ["health:>10"] and r["bags_total"] == 1
         finally:
             holder.kill()
             holder.wait()
@@ -993,8 +992,9 @@ class TestBudget:
         big = {"items": list(range(20_000)), "small": [1, 2]}
         out = budget.finalize(big, budget=4096)
         assert out["truncated"] and len(json.dumps(out)) <= 4096
-        assert out["budget"]["trimmed"]["items"]["total"] == 20_000
-        assert out["small"] == [1, 2]
+        assert out["budget"]["trimmed"]["items"]["total"] == out["items_total"] == 20_000
+        assert out["items_truncated"] is True and out["items_hint"]
+        assert out["small"] == [1, 2] and "small_truncated" not in out
 
     def test_finalize_trims_column_dicts_together(self):
         out = budget.finalize({"columns": {"a": list(range(5000)), "b": list(range(5000))}}, budget=4096)
@@ -1008,8 +1008,9 @@ class TestBudget:
         assert len(out["nested"][0]["bag_text"]) == budget.STRING_CAP
 
     def test_round_sig(self):
-        assert budget.round_sig(1.2345678) == 1.23457
-        assert budget.round_sig(-0.000123456789) == -0.000123457
+        """AGT-01: six digits put a latitude 11 m off. Ten is the least a computed value gets."""
+        assert budget.round_sig(1.23456789012) == 1.23456789
+        assert budget.round_sig(-0.000123456789012) == -0.000123456789
         assert budget.round_sig(float("nan")) is None
         assert budget.round_sig(3) == 3
 
