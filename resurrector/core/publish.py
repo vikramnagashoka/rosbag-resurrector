@@ -54,7 +54,7 @@ _CONFIG_FILE = "dataset_config.json"
 # Our own hidden files (an export's listing) and the system's. Not every
 # dotfile: a Zarr 2 store's metadata is .zarray and .zgroup.
 _NOT_UPLOADED = [f"{prefix}{name}" for prefix in ("", "*/") for name in (".resurrector-*", ".DS_Store", ".git/*")]
-# huggingface_hub's own rule for each half of a repo id.
+# huggingface_hub's own rule for each half of a repo id, ASCII only like the Hub.
 _REPO_PART = re.compile(r"[A-Za-z0-9_]([A-Za-z0-9_.-]{0,94}[A-Za-z0-9_])?")
 
 # License ids the Hub knows (https://huggingface.co/docs/hub/repositories-licenses).

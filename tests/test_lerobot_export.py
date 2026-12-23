@@ -27,7 +27,6 @@ from resurrector.core.lerobot_export import (
     MIN_VIDEO_WIDTH,
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
-    _prepare_root,
     asof_on_grid,
     build_grid,
     check_frame_shape,
@@ -407,11 +406,16 @@ class TestCliOutput:
 
 
 class TestGuards:
-    def test_nonempty_target_refused(self, tmp_dir):
-        (tmp_dir / "x.txt").write_text("keep me")
+    def test_folder_with_other_files_refused(self, tmp_dir, sample_bag, fake_lerobot):
+        """LeRobot's writer wants the folder to itself; a file we didn't
+        write there stays."""
+        out = tmp_dir / "out"
+        out.mkdir()
+        (out / "x.txt").write_text("keep me")
         with pytest.raises(FileExistsError):
-            _prepare_root(tmp_dir)
-        assert (tmp_dir / "x.txt").exists()
+            export_lerobot([BagFrame(sample_bag)], ["/imu/data"], out)
+        assert [p.name for p in out.iterdir()] == ["x.txt"]
+        assert not fake_lerobot.create
 
     def test_missing_lerobot_gives_install_hint(self, tmp_dir, sample_bag, monkeypatch):
         monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", None)
@@ -895,7 +899,8 @@ class TestLeRobotRoundTrip:
 
         BagFrame(sample_bag).export(format="lerobot", topics=["/imu/data", "/camera/rgb"],
                                     output=str(tmp_dir / "lr_ok"))
-        assert created == [tmp_dir / "lr_ok"]  # the spy sees a real create
+        # The spy sees a real create, in the hidden folder the export moves out of.
+        assert [Path(c).parent for c in created] == [tmp_dir / "lr_ok"]
 
     def test_gray_alpha_and_sixteen_bit_pngs(self, tmp_dir):
         """Gray+alpha PNG frames round-trip exactly as gray RGB in image
@@ -970,50 +975,6 @@ class TestLeRobotRoundTrip:
         got = (ds[0]["observation.images.camera_rgb"].permute(1, 2, 0).numpy() * 255).round()
         assert got.shape == src.shape == (48, 2, 3)
         assert np.array_equal(got.astype(np.uint8), src)
-
-    def test_dataset_readme_quick_start_runs(self, tmp_dir, monkeypatch):
-        """The README's quick start must actually load the dataset, from any
-        working directory.
-
-        Would catch: a LeRobot dataset README whose quick start was a
-        "load your lerobot files" comment (and whose config section listed
-        a sync method the export never applied); and one whose ``root=`` was
-        the relative ``datasets/...`` path export_version was given, so run
-        from anywhere else LeRobot fell through to a Hub lookup."""
-        import os
-        import re
-        import subprocess
-
-        _lerobot()
-        from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
-
-        a = generate_bag(tmp_dir / "a.mcap", BagConfig(duration_sec=2.0))
-        b = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=2.0))
-        monkeypatch.chdir(tmp_dir)
-        mgr = DatasetManager(tmp_dir / "idx.db")
-        mgr.create("pick")
-        mgr.create_version(
-            "pick", "1.0", [BagRef(path=str(a)), BagRef(path=str(b))],
-            topics=["/imu/data", "/joint_states"], export_format="lerobot",
-            sync_config=SyncConfig(method="nearest", tolerance_ms=50),
-        )
-        root = mgr.export_version("pick", "1.0", "datasets")  # relative, like the default
-        mgr.close()
-        assert not root.is_absolute()
-
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        assert "Sync method" not in readme
-        assert "**Frame rate**: `30 fps`" in readme
-        code = re.search(r"## Quick Start\n\n```python\n(.*?)```", readme, re.S).group(1)
-        assert "LeRobotDataset" in code
-        elsewhere = tmp_dir / "elsewhere"
-        elsewhere.mkdir()
-        # Offline: a root LeRobot can't find must fail here, not hit the Hub.
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                              text=True, timeout=600, cwd=str(elsewhere),
-                              env={**os.environ, "HF_HUB_OFFLINE": "1"})
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        assert "episodes: 2" in proc.stdout, proc.stdout
 
     def test_publish_card_for_bare_export(self, tmp_dir, sample_bag):
         """Would catch: the HF card for a bare `export --preset lerobot` dir

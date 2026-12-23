@@ -6,8 +6,7 @@ copied to another machine, so bags go by name (``dataset_config.json`` has
 their paths) and the snippet reads from the README's own folder.
 
 LeRobot exports are described on their own terms: they ignore
-``sync_config`` and per-bag topic filters, write one episode per bag, and
-put every frame on a causal uniform grid whose fps is ``downsample_hz``
+``sync_config``, write one episode per bag, and put every frame on a causal uniform grid whose fps is ``downsample_hz``
 (default 30). Their README says that instead of listing tabular-export
 settings that were never applied.
 """
@@ -167,8 +166,7 @@ def generate_dataset_readme(
         start, end = _bound(ref.get("start_time")), _bound(ref.get("end_time"))
         if start or end:
             line += f" (slice: {start or '0s'} → {end or 'end'})"
-        # LeRobot applies the dataset-level topic list to every episode.
-        if ref.get("topics") and not is_lerobot:
+        if ref.get("topics"):
             line += f" — topics: {', '.join(ref['topics'])}"
         lines.append(line)
     lines.append("")
