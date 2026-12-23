@@ -26,6 +26,7 @@ from resurrector.ingest.parser import (
     _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
+from resurrector.ingest.scanner import recording_size
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
@@ -668,6 +669,14 @@ class BagFrame:
         return self._path
 
     @property
+    def has_checksums(self) -> bool:
+        """Whether the file stores checksums of its data. A read then raises
+        :class:`~resurrector.core.exceptions.DamagedBagError` on data that
+        changed since it was recorded; without them (rosbag2 writes none by
+        default) only damage that breaks the file's structure is noticed."""
+        return self._parser.has_checksums()
+
+    @property
     def metadata(self) -> BagMetadata:
         """Cached :class:`BagMetadata` — start/end time, topics, schemas, etc."""
         if self._metadata is None:
@@ -808,7 +817,7 @@ class BagFrame:
 
     def _overview(self) -> list[tuple[str, str]]:
         """The facts above the table in :meth:`info` and in a notebook."""
-        size, facts = _format_size(self._path.stat().st_size), []
+        size, facts = _format_size(recording_size(self._path)), []
         if isinstance(self, TimeslicedBagFrame):
             facts.append(("Slice", f"{_window_text(self._bag, *self._window_ns)} "
                                    f"of {self._bag.duration_sec:.1f}s"))

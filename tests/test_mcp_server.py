@@ -1588,7 +1588,7 @@ class TestDamagedChunk:
         ctx = tools.make_context(tmp_path / "out")
         assert "error" not in tools.call("bag_summary", {"bag": str(bag)}, ctx)
         e = tools.call("health_check", {"bag": str(bag)}, ctx)["error"]
-        assert e["code"] == "tool_failed" and "mcap recover" in e["hint"], e
+        assert e["code"] == "tool_failed" and "still read the rest" in e["hint"], e
 
     @pytest.mark.parametrize("exc", [
         "zstd", RuntimeError("LZ4F_decompress failed with code: ERROR_contentChecksum_invalid"), "struct",
@@ -1604,7 +1604,7 @@ class TestDamagedChunk:
         elif exc == "struct":  # a message index cut short, as the chunk reader meets it
             ci = NS(chunk_start_offset=0, chunk_length=0, message_index_offsets={1: 0})
             with pytest.raises(__import__("struct").error) as info:
-                fast_mcap._index_offsets(b"\x07", ci, None)
+                fast_mcap._index_offsets(b"\x07", ci, {1})
             exc = info.value
         for e in (exc, fast_mcap._Unreadable("chunk records overrun their length")):
             err = tools._map_exception(e)["error"]

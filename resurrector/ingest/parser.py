@@ -1,7 +1,9 @@
-"""Unified parser for MCAP (ROS2) and legacy rosbag (ROS1) formats.
+"""Read topics, metadata and messages from any supported bag, without ROS.
 
-Provides a common interface to read topics, metadata, and messages
-from any supported bag format without requiring a ROS installation.
+MCAP is read directly. A ROS 1 ``.bag`` or ROS 2 ``.db3`` recording is
+converted to MCAP first (:mod:`resurrector.ingest.convert`). ROS 1 topics in
+an MCAP file come out of here in their ROS 2 form, name, definition and bytes
+(:mod:`resurrector.ingest.ros1msg`), so nothing downstream has two cases.
 """
 
 from __future__ import annotations
@@ -9,11 +11,13 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import shlex
 import struct
 import threading
+import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -23,10 +27,11 @@ logger = logging.getLogger("resurrector.ingest.parser")
 
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
+from mcap.records import Channel
 
-from resurrector.core.exceptions import UndecodableTopic, UnreadableBagError
+from resurrector.core.exceptions import DecodeFailedError, UndecodableTopic, UnreadableBagError
 from resurrector.core.paths import user_path
-from resurrector.ingest import custom_decoders, fast_mcap
+from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
@@ -83,20 +88,28 @@ class Message:
 
 
 _METADATA_DECODERS: set = set()  # filled with the built-in metadata-only decoders
+_BUILTIN_DECODERS: set = set()   # and with every built-in one
 _SUMMARIES: "OrderedDict[tuple, Any]" = OrderedDict()
 _CHANNEL_STATS: "OrderedDict[tuple, dict]" = OrderedDict()
 _SUMMARIES_LOCK = threading.Lock()
 _SUMMARIES_MAX = 2
 
 
+@dataclass
+class _Ros1Channel(Channel):
+    """A ROS 1 channel, whose schema :func:`_ros1_to_ros2` has rewritten."""
+    to_cdr: "ros1msg.Transcoder | None" = None  # makes a payload the CDR the schema describes
+
+
 def _summary(f, reader):
-    """``reader.get_summary()``, cached for the last couple of files.
+    """``reader.get_summary()`` with ROS 1 topics in their ROS 2 form,
+    cached for the last couple of files.
 
     Iterating topic by topic opens the file once per topic, and a summary
     with thousands of chunk indexes takes tens of milliseconds to parse
     each time. Keyed on size, mtime and inode, so a rewritten file is
     read again. Raises :class:`UnreadableBagError` for a file that isn't
-    an MCAP, was cut off, or has no index.
+    an MCAP, was cut off, or has no index or a damaged one.
     """
     key = _file_key(f)
     with _SUMMARIES_LOCK:
@@ -106,13 +119,53 @@ def _summary(f, reader):
             return hit
     with _unreadable(f):
         summary = reader.get_summary()
+        if summary is not None and not _summary_intact(f):
+            raise ValueError("the index doesn't match its checksum")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
+    _ros1_to_ros2(summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
         while len(_SUMMARIES) > _SUMMARIES_MAX:
             _SUMMARIES.popitem(last=False)
     return summary
+
+
+_FOOTER = struct.Struct("<BQQQI8s")  # opcode, length, summary start, summary offsets, CRC, magic
+
+
+def _summary_intact(f) -> bool:
+    """Whether the index matches the CRC in the file's footer (True if it stores none)."""
+    end = f.seek(-_FOOTER.size, os.SEEK_END)
+    footer = f.read(_FOOTER.size)
+    _, _, start, _, crc, _ = _FOOTER.unpack(footer)
+    if not crc or not start:
+        return True
+    f.seek(start)
+    # The CRC covers the footer too, up to the CRC itself.
+    return zlib.crc32(footer[:-12], zlib.crc32(f.read(end - start))) == crc
+
+
+def _ros1_to_ros2(summary) -> None:
+    """Rewrite the summary's ROS 1 channels and schemas to what
+    :meth:`MCAPParser.read_messages` yields for them: ``sensor_msgs/Imu`` is
+    ``sensor_msgs/msg/Imu``, with a ``ros2msg`` definition. One whose
+    definition can't be used stays as it is, without a ``to_cdr``."""
+    schemas = {}
+    for cid, channel in summary.channels.items():
+        if channel.message_encoding != "ros1":
+            continue
+        schema = summary.schemas.get(channel.schema_id)
+        to_cdr = None
+        if schema is not None and schema.encoding == "ros1msg":
+            try:
+                name, definition, to_cdr = ros1msg.to_ros2(schema.name, schema.data)
+            except UnsupportedSchema:
+                pass
+            else:
+                schemas[schema.id] = replace(schema, name=name, encoding="ros2msg", data=definition)
+        summary.channels[cid] = _Ros1Channel(**vars(channel), to_cdr=to_cdr)
+    summary.schemas.update(schemas)
 
 
 @contextmanager
@@ -121,6 +174,8 @@ def _unreadable(f):
     one :class:`UnreadableBagError`."""
     try:
         yield
+    except UnreadableBagError:
+        raise
     except (McapError, struct.error, ValueError) as e:
         raise UnreadableBagError(f.name, e) from e
     except OSError as e:
@@ -132,7 +187,27 @@ def _unreadable(f):
 
 def _reader(f):
     with _unreadable(f):
-        return make_reader(f)
+        return make_reader(f, validate_crcs=True)
+
+
+def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns) -> Iterator[tuple]:
+    """``(schema, channel, message)`` as the mcap reader yields them, for a
+    file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
+    try:
+        for schema, channel, msg in reader.iter_messages(
+            topics=topics, start_time=start_time_ns, end_time=end_time_ns,
+        ):
+            if msg.log_time >= fast_mcap.TIME_LIMIT:
+                raise fast_mcap.impossible_time(f.name, summary, channel.id, msg.log_time)
+            yield schema, channel, msg
+    except (UnreadableBagError, OSError, MemoryError):
+        raise
+    except Exception as e:  # each decompressor has its own error types
+        raise UnreadableBagError(f.name, e, (
+            f"part of its data is damaged ({type(e).__name__}). The mcap command-line tool "
+            "(https://mcap.dev/guides/cli) can save what comes before that part: "
+            f"mcap recover {shlex.quote(f.name)} -o fixed.mcap"
+        )) from e
 
 
 def _rate_hz(count: int, span_sec: float) -> float | None:
@@ -186,9 +261,10 @@ class MCAPParser:
                 continue
             schema = summary.schemas.get(channel.schema_id) if channel.schema_id else None
             msg_type = schema.name if schema else "unknown"
-            _, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies)
+            _, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies, channel)
             if reason is not None:
-                found[channel.topic] = UndecodableTopic(channel.topic, msg_type, reason)
+                found[channel.topic] = UndecodableTopic(
+                    channel.topic, msg_type, reason, loadable=_not_cdr(channel, schema) is None)
         return [found[t] for t in sorted(found)]
 
     def get_metadata(self) -> BagMetadata:
@@ -307,16 +383,22 @@ class MCAPParser:
                 if prefix_for is not None:
                     prefix = {cid: n for cid, (ch, sc) in info.items()
                               if (n := prefix_for(ch, sc)) is not None}
-                for m in fast_mcap.iter_raw(
-                    f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                    prefix or None,
-                ):
-                    channel, schema = info[m.channel_id]
-                    yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
+                try:
+                    for m in fast_mcap.iter_raw(
+                        f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
+                        prefix or None,
+                    ):
+                        channel, schema = info[m.channel_id]
+                        yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
+                except KeyError:
+                    raise fast_mcap.damaged(
+                        f.name, summary, ValueError("a message there is on a channel the bag doesn't have"),
+                        m.log_time, m.log_time) from None
                 return
-            for schema, channel, msg in reader.iter_messages(
-                topics=topics, start_time=start_time_ns, end_time=end_time_ns,
-            ):
+            for schema, channel, msg in _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns):
+                # The reader's schemas and channels are the file's own.
+                channel = summary.channels.get(channel.id, channel)
+                schema = summary.schemas.get(channel.schema_id, schema)
                 yield channel, schema, msg.log_time, msg.sequence, msg.data, len(msg.data), -1
 
     def read_messages(
@@ -328,7 +410,8 @@ class MCAPParser:
         """Read messages from the bag, optionally filtered.
 
         Yields raw Message objects with CDR-encoded data in raw_data
-        and a best-effort parsed dict in data, in log-time order.
+        and a best-effort parsed dict in data, in log-time order. A ROS 1
+        message's raw_data is its CDR form too, not the bytes in the file.
 
         Each topic's decoder is picked once: a registered decoder
         (built-in or :func:`register_decoder`) if there is one, else one
@@ -340,7 +423,7 @@ class MCAPParser:
         """
         warned: set[str] = set()
         failures = _FailureLog()
-        decoders: dict[int, tuple[str, DecoderFn | None, str | None]] = {}
+        decoders: dict[int, tuple[str, DecoderFn | None, str | None, ros1msg.Transcoder | None]] = {}
         try:
             for channel, schema, log_time, sequence, data, _, _ in self._raw(
                 topics, start_time_ns, end_time_ns,
@@ -348,9 +431,16 @@ class MCAPParser:
                 entry = decoders.get(channel.id)
                 if entry is None:
                     msg_type = schema.name if schema else "unknown"
-                    decoder, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies)
-                    entry = decoders[channel.id] = (msg_type, decoder, reason)
-                msg_type, decoder, reason = entry
+                    decoder, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies, channel)
+                    entry = decoders[channel.id] = (msg_type, decoder, reason, _to_cdr(channel))
+                msg_type, decoder, reason, to_cdr = entry
+                if to_cdr is not None:
+                    try:
+                        data = to_cdr(data)
+                    except CDRDecodeError as exc:
+                        yield Message(topic=channel.topic, timestamp_ns=log_time, sequence=sequence,
+                                      data=_decode_failure(msg_type, data, exc, failures))
+                        continue
                 parsed = _decode_with(decoder, msg_type, data, failures)
                 if parsed.get("_unparsed") and msg_type not in warned:
                     _warn_unparsed(channel.topic, msg_type, reason)
@@ -360,16 +450,22 @@ class MCAPParser:
         finally:
             failures.close()
 
+    def has_checksums(self) -> bool:
+        """Whether the file stores checksums of its data. Without them (rosbag2
+        writes none by default) a changed byte can't be told from a real value."""
+        with open(self.path, "rb") as f:
+            return fast_mcap.has_checksums(f, _summary(f, _reader(f)))
+
     def iter_raw(
         self,
         topics: list[str] | None = None,
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
     ) -> Iterator[tuple[str, int, bytes]]:
-        """Yield ``(topic, log_time_ns, cdr_bytes)`` without decoding anything.
+        """Yield ``(topic, log_time_ns, message_bytes)`` without decoding anything.
 
-        Same messages and order as :meth:`read_messages`, for callers that
-        only need timestamps and sizes (health checks, density).
+        Same messages and order as :meth:`read_messages`. The bytes are the
+        file's own: CDR, or ROS 1's serialization on a ROS 1 topic.
         """
         for channel, _schema, log_time, _seq, data, _, _ in self._raw(
             topics, start_time_ns, end_time_ns,
@@ -405,10 +501,15 @@ class MCAPParser:
         from :meth:`read_messages`' dict. For a type decoded from its
         embedded definition the row is generated directly, without the
         dict, which is most of what makes ``iter_chunks`` fast.
+
+        A message that doesn't decode is its timestamp alone. Raises
+        :class:`~resurrector.core.exceptions.DecodeFailedError` at the end
+        when that was every message of a topic.
         """
         warned: set[str] = set()
         failures = _FailureLog()
         makers: dict[int, Callable[[bytes, int], dict]] = {}
+        none_yet: dict[int, tuple[str, str]] = {}  # channels with no decoded message so far
         fd = -1
         try:
             for channel, schema, log_time, _seq, data, size, offset in self._raw(
@@ -417,15 +518,22 @@ class MCAPParser:
                 make = makers.get(channel.id)
                 if make is None:
                     make = makers[channel.id] = _row_maker(
-                        channel.topic, schema, warned, failures, self._bag_bodies,
+                        channel.topic, schema, warned, failures, self._bag_bodies, channel,
                     )
+                    none_yet[channel.id] = (channel.topic, schema.name if schema else "unknown")
+                failed = failures.total
                 row = make(data, log_time)
                 if len(row) == 1 and size > len(data) and offset >= 0:
                     # The metadata didn't fit in the prefix: decode it all.
                     if fd < 0:
                         fd = os.open(self.path, os.O_RDONLY)
+                    failed = failures.total
                     row = make(os.pread(fd, size, offset), log_time)
+                if none_yet and failures.total == failed:
+                    none_yet.pop(channel.id, None)
                 yield channel.topic, row
+            for topic, msg_type in none_yet.values():
+                raise DecodeFailedError(topic, msg_type, failures.errors[msg_type])
         finally:
             failures.close()
             if fd >= 0:
@@ -591,8 +699,30 @@ def _no_bodies() -> dict[str, str]:
     return {}
 
 
+def _to_cdr(channel) -> "ros1msg.Transcoder | None":
+    """What turns ``channel``'s payloads into CDR; None if they are that already."""
+    return getattr(channel, "to_cdr", None)
+
+
+def _not_cdr(channel, schema) -> str | None:
+    """Why ``channel``'s payloads aren't CDR, the one format decoders and
+    definitions here read; None if they are."""
+    encoding = channel.message_encoding if channel is not None else "cdr"
+    if encoding in ("cdr", "") or _to_cdr(channel) is not None:
+        return None
+    if encoding != "ros1":
+        return f"its messages are {encoding}, and Resurrector reads ROS messages"
+    if schema is None or schema.encoding != "ros1msg":
+        return "it's ROS 1 data, and the bag has no ros1msg definition of it"
+    try:
+        ros1msg.to_ros2(schema.name, schema.data)
+    except UnsupportedSchema as exc:
+        return f"its ROS 1 definition can't be decoded ({exc})"
+    return "it's ROS 1 data"
+
+
 def _choose_decoder(
-    msg_type: str, schema, bag_bodies: Callable[[], dict[str, str]] = _no_bodies,
+    msg_type: str, schema, bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
 ) -> tuple[DecoderFn | None, str | bytes | None, str | None]:
     """``(decoder, definition, reason)`` for one channel.
 
@@ -602,8 +732,16 @@ def _choose_decoder(
     filled in from ``bag_bodies()``. ``definition`` is the text a
     compiled decoder came from (None for a registered one). With no
     decoder, ``reason`` says why, for :class:`UndecodableTopicError`.
+
+    All of these read CDR, so ``channel`` rules them out when its payloads
+    are something else. Only a decoder the user registered still applies:
+    they know what their bytes are.
     """
     decoder = _DECODER_REGISTRY.get(msg_type)
+    not_cdr = _not_cdr(channel, schema)
+    if not_cdr is not None:
+        own = decoder is not None and decoder not in _BUILTIN_DECODERS
+        return (decoder, None, None) if own else (None, None, not_cdr)
     if decoder is not None:
         return _layout_adapter(msg_type, decoder, schema) or decoder, None, None
     embedded_error = None
@@ -688,7 +826,7 @@ def _decode_failure(
     msg_type: str, data: bytes, exc: Exception, failures: "_FailureLog | None" = None,
 ) -> dict[str, Any]:
     """Log a message that didn't decode; return its ``_parse_error`` placeholder."""
-    if failures is None or failures.first(msg_type):
+    if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     if isinstance(exc, (CDRParseError, CDRDecodeError)):
         return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
@@ -706,10 +844,15 @@ class _FailureLog:
 
     def __init__(self) -> None:
         self.counts: dict[str, int] = {}
+        self.errors: dict[str, str] = {}  # each type's first
+        self.total = 0
 
-    def first(self, msg_type: str) -> bool:
+    def first(self, msg_type: str, exc: Exception) -> bool:
         n = self.counts.get(msg_type, 0)
         self.counts[msg_type] = n + 1
+        self.total += 1
+        if n == 0:
+            self.errors[msg_type] = str(exc) or type(exc).__name__
         return n == 0
 
     def close(self) -> None:
@@ -740,6 +883,8 @@ _METADATA_PREFIX = 65536
 
 def _row_prefix(channel, schema) -> int | None:
     """How much of a channel's payload :meth:`MCAPParser.iter_rows` needs."""
+    if _to_cdr(channel) is not None:
+        return None  # it converts whole messages
     msg_type = schema.name if schema else ""
     if msg_type in _METADATA_ONLY and _DECODER_REGISTRY.get(msg_type) in _METADATA_DECODERS:
         return _METADATA_PREFIX
@@ -748,7 +893,7 @@ def _row_prefix(channel, schema) -> int | None:
 
 def _row_maker(
     topic: str, schema, warned: set[str], failures: _FailureLog,
-    bag_bodies: Callable[[], dict[str, str]] = _no_bodies,
+    bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
 ) -> Callable[[bytes, int], dict]:
     """``make(data, ts) -> row`` for one channel, as :meth:`MCAPParser.iter_rows` uses it.
 
@@ -759,8 +904,21 @@ def _row_maker(
     timestamp alone.
     """
     msg_type = schema.name if schema else "unknown"
+    to_cdr = _to_cdr(channel)
+    if to_cdr is not None:
+        make_cdr = _row_maker(topic, schema, warned, failures, bag_bodies)
+
+        def make_ros1(data: bytes, ts: int) -> dict:
+            try:
+                data = to_cdr(data)
+            except CDRDecodeError as exc:
+                _decode_failure(msg_type, data, exc, failures)
+                return {"timestamp_ns": ts}
+            return make_cdr(data, ts)
+        return make_ros1
+
     # The same choice read_messages makes.
-    decoder, definition, reason = _choose_decoder(msg_type, schema, bag_bodies)
+    decoder, definition, reason = _choose_decoder(msg_type, schema, bag_bodies, channel)
     if decoder is _decode_imu:
         decoder = _decode_imu_row
     row_fn = None
@@ -962,6 +1120,7 @@ def _register_builtin_decoders() -> None:
     register_decoder("visualization_msgs/msg/Marker", _parse_marker)
     register_decoder("visualization_msgs/msg/MarkerArray", _parse_marker_array)
     _METADATA_DECODERS.update((_decode_image, _decode_compressed_image, _parse_pointcloud2))
+    _BUILTIN_DECODERS.update(_DECODER_REGISTRY.values())
 
 
 def _read_string_unpadded(buf: bytes, offset: int, msg_type: str = "?") -> tuple[str, int]:
@@ -1274,79 +1433,97 @@ def resolve_bag_path(path: str | Path) -> Path:
     """The file to open for ``path``.
 
     A rosbag2 directory recorded with MCAP storage opens as the ``.mcap``
-    file inside it. Anything else is returned with ``~`` expanded.
+    file inside it. A bag file, and a rosbag2 directory that has to be
+    converted first, is returned with ``~`` expanded.
 
     Raises:
-        ValueError: the directory is split into several MCAP files; each
-            is a bag of its own here, so the caller names one.
+        ValueError: ``path`` isn't one bag: a directory split into several
+            MCAP files (each is a bag of its own here), a plain folder, or
+            a file of another kind. The message says what to pass instead.
     """
-    from resurrector.ingest.scanner import ros2_mcap_files
+    from resurrector.ingest import scanner
 
     path = user_path(path)
     if not path.is_dir():
+        if scanner.is_compressed_bag(path):
+            raise ValueError(_compressed(path))
         return path
-    files = ros2_mcap_files(path)
+    files = scanner.ros2_mcap_files(path)
     if len(files) == 1:
         return files[0]
     if files:
-        names = ", ".join(f.name for f in files[:3]) + (", ..." if len(files) > 3 else "")
         raise ValueError(
-            f"{path.name} is split into {len(files)} MCAP files ({names}); "
+            f"{path.resolve().name} is split into {len(files)} MCAP files ({_names([Path(f.name) for f in files])}); "
             f"open one of them"
         )
-    return path
+    name = path.resolve().name
+    if scanner.is_ros2_bag_directory(path):
+        shards = scanner.ros2_shards(path)
+        if shards and shards[0].name.lower().endswith(".mcap.zstd"):
+            raise ValueError(_compressed(shards[0], then=f"open {name}"))
+        if shards:
+            return path
+        raise ValueError(f"{name} has a metadata.yaml, but no recording beside it (.mcap or .db3)")
+    bags = scanner.bags_at(path)
+    if not bags:
+        raise ValueError(f"{name} is a folder with no bags in it ({', '.join(sorted(scanner.BAG_EXTENSIONS))})")
+    shown = [b.relative_to(path) for b in bags]
+    raise ValueError(
+        f"{name} is a folder with {len(bags)} bag{'s'[:len(bags) > 1]} in it: {_names(shown)}. Pass "
+        + ("that one" if len(bags) == 1 else "one of them") + "; scan, health and qc take a whole folder"
+    )
+
+
+def _names(paths: list[Path], limit: int = 3) -> str:
+    return ", ".join(str(p) for p in paths[:limit]) + (", ..." if len(paths) > limit else "")
+
+
+def _compressed(path: Path, then: str = "") -> str:
+    """What to do with a file ``ros2 bag record --compression-mode file`` compressed."""
+    from resurrector.ingest.scanner import is_ros2_bag_directory
+
+    if path.name.lower().endswith(".db3.zstd") and is_ros2_bag_directory(path.parent):
+        how = f"Open its folder, {path.parent.resolve().name}, instead"
+    else:
+        how = f"Decompress it, then {then or f'open {path.stem}'}: zstd -d {shlex.quote(str(path))}"
+    return f"{path.name} is compressed as a whole file, which can't be read as it is. {how}"
 
 
 def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
     """Create a parser for the given bag file.
 
-    Natively supports MCAP. For legacy ``.bag`` (ROS 1) and ``.db3``
-    (ROS 2 SQLite) files we shell out to the official converters
-    (``mcap convert`` / ``ros2 bag convert``) and open the resulting
-    MCAP. The converted file is kept alongside the original so the cost
-    is paid once.
+    Natively supports MCAP. A ROS 1 ``.bag``, a ROS 2 ``.db3`` and a ROS 2
+    bag directory of ``.db3`` files are converted to MCAP on first use, by
+    :func:`resurrector.ingest.convert.converted_mcap`, which keeps the
+    result beside the original so the cost is paid once.
 
     Args:
-        path: Path to the bag file.
+        path: Path to the bag file, or a ROS 2 bag directory.
         auto_convert: If True (default), legacy formats are converted
             automatically. Set False to force a ``NotImplementedError``
             — useful when the caller wants to handle conversion itself.
+
+    Raises:
+        ConversionError: the recording couldn't be converted (a
+            ``NotImplementedError``).
+        ValueError: ``path`` isn't a bag.
     """
+    from resurrector.ingest.convert import converted_mcap, needs_conversion
+
     path = resolve_bag_path(path)
-    ext = path.suffix.lower()
-
-    if ext == ".mcap":
+    if path.suffix.lower() == ".mcap" and not path.is_dir():
         return MCAPParser(path)
-
-    if ext in {".bag", ".db3"} and auto_convert:
-        from resurrector.ingest.convert import convert_to_mcap, ConversionError
-        converted = path.with_suffix(".mcap")
-        if not converted.exists():
-            try:
-                converted = convert_to_mcap(path)
-            except ConversionError as e:
-                raise NotImplementedError(
-                    f"Could not auto-convert {path.name}: {e}"
-                ) from e
-        return MCAPParser(converted)
-
-    if ext == ".bag":
-        # Not the [ros1] extra: it installs rosbags, which nothing here reads with.
-        from resurrector.core.invocation import shell_line
-        convert = shell_line(["mcap", "convert", path.name, f"{path.stem}.mcap"])
-        raise NotImplementedError(
-            "ROS1 .bag files are read by converting them to MCAP first: pass "
-            f"auto_convert=True, or run `{convert}` "
-            "(the mcap CLI: https://mcap.dev/guides/cli)."
+    if not needs_conversion(path):
+        raise ValueError(
+            f"Unsupported file format: {path.suffix.lower() or path.name!r} (expected .mcap, .bag or .db3)"
         )
-    if ext == ".db3":
+    if not auto_convert:
+        kind = "ROS 1 .bag" if path.suffix.lower() == ".bag" else "ROS 2 .db3 (SQLite)"
         raise NotImplementedError(
-            "ROS2 .db3 (SQLite) format requires the ros2 CLI for auto-convert "
-            "(provided by any ROS 2 install)."
+            f"{kind} recordings are read by converting them to MCAP first: pass auto_convert=True, "
+            f"or convert it with resurrector.ingest.convert.convert_to_mcap(path)."
         )
-    raise ValueError(
-        f"Unsupported file format: {ext or path.name!r} (expected .mcap, .bag or .db3)"
-    )
+    return MCAPParser(converted_mcap(path))
 
 
 # Register the built-in decoders now that all helper functions are defined.
