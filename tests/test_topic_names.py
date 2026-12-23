@@ -99,7 +99,7 @@ class TestExports:
         BagFrame(clash_bag).export(topics=["/a/b", "/a_b"], format="parquet", output=str(out),
                                    split={"train": 0.5, "test": 0.5}, split_strategy=strategy)
         rows = {n: sum(pl.read_parquet(p).height for p in out.glob(f"*/{n}.parquet")) for n in ("a_b", "a_b_2")}
-        assert rows["a_b_2"] == 60 < rows["a_b"], rows
+        assert rows == {"a_b": 100, "a_b_2": 60}
 
 
 @pytest.fixture
