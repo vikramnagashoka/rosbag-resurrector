@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import HealthBadge from '../components/HealthBadge'
-import { api, HealthReport } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import PageProblem from '../components/PageProblem'
+import { api } from '../api'
+import { fmtSec } from '../lib/format'
+import { useLoad } from '../lib/useLoad'
 
 const severityColors: Record<string, string> = {
   info: '#8b949e',
@@ -13,19 +14,11 @@ const severityColors: Record<string, string> = {
 
 export default function Health() {
   const { id } = useParams<{ id: string }>()
-  const [report, setReport] = useState<HealthReport | null>(null)
-  const [loading, setLoading] = useState(true)
-  const toast = useErrorToast()
+  const { data: report, problem, retry } = useLoad(
+    () => api.getBagAt(id).then(bag => api.getBagHealth(bag.id)), [id])
 
-  useEffect(() => {
-    runWithToast(toast, () => api.getBagHealth(Number(id))).then(r => {
-      if (r) setReport(r)
-      setLoading(false)
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id])
-
-  if (loading || !report) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
+  if (problem) return <PageProblem title="No health report" message={problem} onRetry={retry} />
+  if (!report) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
 
   return (
     <div>
@@ -99,7 +92,7 @@ export default function Health() {
                 <th style={{ padding: '10px 12px', textAlign: 'left', color: '#8b949e', fontSize: '13px' }}>Topic</th>
                 <th style={{ padding: '10px 12px', textAlign: 'left', color: '#8b949e', fontSize: '13px' }}>Check</th>
                 <th style={{ padding: '10px 12px', textAlign: 'left', color: '#8b949e', fontSize: '13px' }}>Message</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px' }}>Time</th>
+                <th style={{ padding: '10px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px', whiteSpace: 'nowrap' }}>Time into the bag</th>
               </tr>
             </thead>
             <tbody>
@@ -119,7 +112,9 @@ export default function Health() {
                   <td style={{ padding: '8px 12px', color: '#8b949e', fontSize: '13px' }}>{issue.check}</td>
                   <td style={{ padding: '8px 12px', fontSize: '13px' }}>{issue.message}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px' }}>
-                    {issue.start_time != null ? `${issue.start_time.toFixed(2)}s` : '-'}
+                    <span title={issue.start_time != null ? new Date(issue.start_time * 1000).toLocaleString() : undefined}>
+                      {issue.start_sec != null ? fmtSec(issue.start_sec) : '-'}
+                    </span>
                   </td>
                 </tr>
               ))}

@@ -1,5 +1,5 @@
-import React, { Suspense } from 'react'
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import React, { Suspense, useEffect } from 'react'
+import { BrowserRouter, Navigate, Routes, Route, useLocation, useParams } from 'react-router-dom'
 import Library from './pages/Library'
 import Health from './pages/Health'
 import Compare from './pages/Compare'
@@ -7,7 +7,10 @@ import Search from './pages/Search'
 import Datasets from './pages/Datasets'
 import Bridge from './pages/Bridge'
 import Help from './pages/Help'
+import NotFound from './pages/NotFound'
+import ErrorBoundary from './components/ErrorBoundary'
 import NavBar from './components/NavBar'
+import PageProblem from './components/PageProblem'
 import { ErrorToastProvider } from './ErrorToast'
 
 // Lazy-load Plotly-heavy pages — they pull in plotly.js-cartesian
@@ -20,10 +23,16 @@ const CompareRuns = React.lazy(() => import('./pages/CompareRuns'))
 const NotebookWorkspace = React.lazy(() => import('./notebook/NotebookWorkspace'))
 // Notebook-native warm-themed workflow pages (ports of the classic
 // Datasets + Bridge). Full-screen like the workspace, scoped `.nb` theme.
-const DatasetsPage = React.lazy(() => import('./notebook/pages/DatasetsPage'))
-const BridgePage = React.lazy(() => import('./notebook/pages/BridgePage'))
-const LibraryPage = React.lazy(() => import('./notebook/pages/LibraryPage'))
-const HelpPage = React.lazy(() => import('./notebook/pages/HelpPage'))
+const railPages = {
+  datasets: () => import('./notebook/pages/DatasetsPage'),
+  bridge: () => import('./notebook/pages/BridgePage'),
+  library: () => import('./notebook/pages/LibraryPage'),
+  help: () => import('./notebook/pages/HelpPage'),
+}
+const DatasetsPage = React.lazy(railPages.datasets)
+const BridgePage = React.lazy(railPages.bridge)
+const LibraryPage = React.lazy(railPages.library)
+const HelpPage = React.lazy(railPages.help)
 
 const loadingStyle: React.CSSProperties = {
   color: 'var(--color-text-secondary)',
@@ -49,9 +58,64 @@ function ClassicLayout() {
           <Route path="datasets" element={<Datasets />} />
           <Route path="bridge" element={<Bridge />} />
           <Route path="help" element={<Help />} />
+          <Route path="library" element={<Navigate to="/classic" replace />} />
+          <Route path="*" element={<NotFound />} />
         </Routes>
       </main>
     </>
+  )
+}
+
+// Where the pages were before 0.8 moved them under /classic and /n, for old
+// bookmarks and for addresses people guess.
+const MOVED: Record<string, string> = {
+  '/bag/:id': '/classic/bag/:id',
+  '/bag/:id/health': '/classic/bag/:id/health',
+  '/compare': '/classic/compare',
+  '/compare-runs': '/classic/compare-runs',
+  '/search': '/classic/search',
+  '/library': '/n/library',
+  '/datasets': '/n/datasets',
+  '/bridge': '/n/bridge',
+  '/help': '/n/help',
+}
+
+function Moved({ to }: { to: string }) {
+  const { id } = useParams()
+  const { search, hash } = useLocation()
+  return <Navigate to={to.replace(':id', encodeURIComponent(id ?? '')) + search + hash} replace />
+}
+
+// Browsers word a script that didn't arrive differently.
+const SCRIPT_FAILED = /dynamically imported module|importing a module script|error loading/i
+
+// A page that fails, or whose script doesn't arrive because the dashboard
+// stopped, says so. Without this the whole app went blank.
+function Pages({ children }: { children: React.ReactNode }) {
+  const { pathname } = useLocation()
+  useEffect(() => {
+    // The rail's pages are small: with their scripts already here, a stopped
+    // dashboard still opens them, and they say that it stopped.
+    const timer = setTimeout(() => Object.values(railPages).forEach(load => load().catch(() => {})), 1500)
+    return () => clearTimeout(timer)
+  }, [])
+  return (
+    <ErrorBoundary
+      resetKey={pathname}
+      fallback={error => (
+        <PageProblem
+          title="This page didn't load"
+          message={SCRIPT_FAILED.test(error.message)
+            ? 'The dashboard may have stopped, or been upgraded since you opened it. If it stopped, start it again with resurrector dashboard. Then reload this page.'
+            : `${error.message}. Reload the page. If it happens again, please report it.`}
+        >
+          <button type="button" onClick={() => window.location.reload()}>Reload</button>
+          <button type="button" onClick={() => window.history.back()}>Go back</button>
+        </PageProblem>
+      )}
+    >
+      <Suspense fallback={<div style={loadingStyle}>Loading…</div>}>{children}</Suspense>
+    </ErrorBoundary>
   )
 }
 
@@ -59,7 +123,7 @@ export default function App() {
   return (
     <ErrorToastProvider>
       <BrowserRouter>
-        <Suspense fallback={<div style={loadingStyle}>Loading…</div>}>
+        <Pages>
           <Routes>
             {/* Notebook workspace is the DEFAULT surface (at `/` and `/n`) +
                 its warm-themed workflow pages — full-screen, no NavBar/main
@@ -74,8 +138,12 @@ export default function App() {
             <Route path="/n/:notebookId" element={<NotebookWorkspace />} />
             {/* The classic dark UI, namespaced behind /classic. */}
             <Route path="/classic/*" element={<ClassicLayout />} />
+            {Object.entries(MOVED).map(([from, to]) => (
+              <Route key={from} path={from} element={<Moved to={to} />} />
+            ))}
+            <Route path="*" element={<NotFound />} />
           </Routes>
-        </Suspense>
+        </Pages>
       </BrowserRouter>
     </ErrorToastProvider>
   )

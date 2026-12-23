@@ -511,6 +511,11 @@ def get_bag_health(bag_id: int) -> dict[str, Any]:
     bf = BagFrame(bag["path"])
     report = bf.health_report()
     rank = list(Severity)  # mildest first
+    bag_start = (bf.metadata.start_time_ns or 0) / 1e9
+
+    def into_bag(recorded: float | None) -> float | None:
+        # Six decimals: an epoch time in a float is good to about a microsecond.
+        return None if recorded is None else round(recorded - bag_start, 6)
 
     return {
         "score": report.score,
@@ -520,6 +525,10 @@ def get_bag_health(bag_id: int) -> dict[str, Any]:
                 "severity": i.severity.value,
                 "message": i.message,
                 "topic": i.topic,
+                # Seconds from the bag's start, as everywhere else in the
+                # dashboard, and the recorded time (epoch seconds).
+                "start_sec": into_bag(i.start_time_sec),
+                "end_sec": into_bag(i.end_time_sec),
                 "start_time": i.start_time_sec,
                 "end_time": i.end_time_sec,
                 "details": i.details,

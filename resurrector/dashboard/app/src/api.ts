@@ -22,6 +22,7 @@ export class ApiError extends Error {
 
 // Pulls a human-readable message out of whatever the server returned.
 // FastAPI default: {detail: "string"}. Our structured 4xx/5xx: {detail: {kind, message, ...}}.
+// A value FastAPI refuses: {detail: [{loc, msg}, ...]}.
 // Bridge subprocess: {error: "string"}. Plain strings just return themselves.
 // Anything else falls back to JSON.stringify so users never see "[object Object]".
 function extractErrorMessage(detail: unknown, fallback: string): string {
@@ -29,6 +30,10 @@ function extractErrorMessage(detail: unknown, fallback: string): string {
   if (detail && typeof detail === 'object') {
     const d: any = detail
     if (typeof d.detail === 'string') return d.detail
+    if (Array.isArray(d.detail) && d.detail.length && d.detail.every((e: any) => typeof e?.msg === 'string')) {
+      // loc is ["query", "limit"]: where it was, then its name.
+      return d.detail.map((e: any) => `${(e.loc ?? []).slice(1).join('.') || 'request'}: ${e.msg}`).join('. ')
+    }
     if (d.detail && typeof d.detail === 'object' && typeof d.detail.message === 'string') {
       return d.detail.message
     }
@@ -37,6 +42,19 @@ function extractErrorMessage(detail: unknown, fallback: string): string {
     try { return JSON.stringify(detail) } catch { /* fall through */ }
   }
   return fallback
+}
+
+// Every request goes through here: the browser's own words for a server that
+// doesn't answer ("Failed to fetch") don't say what to do about it.
+export const NOT_RUNNING = "The dashboard isn't running. Start it again with resurrector dashboard, then try again."
+
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init)
+  } catch (e) {
+    if ((e as Error)?.name === 'AbortError') throw e
+    throw new ApiError(0, NOT_RUNNING, NOT_RUNNING)
+  }
 }
 
 async function request<T>(
@@ -56,7 +74,7 @@ async function request<T>(
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
   }
-  const res = await fetch(path + q, init)
+  const res = await send(path + q, init)
   if (!res.ok) {
     let detail: unknown = res.statusText
     try {
@@ -77,6 +95,10 @@ async function request<T>(
 export interface Bag {
   id: number
   path: string
+  // The file's name, with its folder when another bag in the index has the
+  // same name. Absent from backends older than the field: use bagLabel().
+  label?: string
+  missing?: boolean   // the file was moved or deleted
   duration_sec: number
   size_bytes: number
   message_count: number
@@ -85,6 +107,10 @@ export interface Bag {
   health_score: number | null
   topics: { name: string; message_type: string; message_count: number }[]
   tags: { key: string; value: string }[]
+}
+
+export function bagLabel(bag: Pick<Bag, 'path' | 'label'>): string {
+  return bag.label ?? (bag.path.split(/[/\\]/).pop() || bag.path)
 }
 
 // GET /api/bags/{id}/decoders: topics whose message type has no decoder.
@@ -174,7 +200,9 @@ export interface HealthReport {
     severity: string
     message: string
     topic?: string
-    start_time?: number
+    start_sec?: number | null   // seconds from the bag's start
+    end_sec?: number | null
+    start_time?: number         // the same moment as a recorded time, epoch seconds
     end_time?: number
     details?: unknown
   }>
@@ -407,6 +435,21 @@ export interface ScanError {
   kind: 'ros1_convert_unavailable' | 'ros2_convert_unavailable' | 'unknown'
 }
 
+export interface ScanResult {
+  scanned: number
+  indexed: number
+  errors: ScanError[]
+}
+
+export interface ScanJob {
+  id: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  progress: number   // 0 to 1
+  message: string    // "3 of 56: run_3.mcap"
+  result: ScanResult | null
+  error: string | null
+}
+
 export interface Capability {
   name: string
   available: boolean
@@ -433,6 +476,13 @@ export const api = {
   listBags: (query?: { search?: string; after?: string; before?: string; has_topic?: string; min_health?: number }) =>
     request<Bag[]>('GET', '/api/bags', { query }),
   getBag: (id: number) => request<Bag>('GET', `/api/bags/${id}`),
+  // The bag an address names (/classic/bag/12), which may be anything.
+  getBagAt: async (id: string | undefined): Promise<Bag> => {
+    if (!/^\d+$/.test(id ?? '')) throw new ApiError(404, `“${id}” isn't a bag. Open one from the Library.`, '')
+    return api.getBag(Number(id))
+  },
+  // Out of the index, with its tags and notes; its file isn't touched.
+  removeBag: (id: number) => request<{ removed: string }>('DELETE', `/api/bags/${id}`),
   getBagDecoders: (id: number) => request<BagDecoders>('GET', `/api/bags/${id}/decoders`),
   loadDecoders: (path: string) =>
     request<LoadDecodersResponse>('POST', '/api/decoders', { body: { path } }),
@@ -551,16 +601,18 @@ export const api = {
   },
 
   // Scan
-  triggerScan: (path: string) => request<{
-    scanned: number; indexed: number; errors: ScanError[]
-  }>('POST', `/api/scan`, { query: { path } }),
+  triggerScan: (path: string) => request<ScanResult>('POST', `/api/scan`, { query: { path } }),
+  // The same as a job, which reports progress and can be stopped (src/lib/scan.ts).
+  startScan: (path: string) => request<{ job_id: string }>('POST', `/api/jobs/scan`, { body: { path } }),
+  getScanJob: (id: string) => request<ScanJob>('GET', `/api/jobs/${id}`),
+  cancelJob: (id: string) => request<{ cancelled: boolean }>('POST', `/api/jobs/${id}/cancel`),
 
   // Upload a single bag file (raw body — the generic request() helper
   // JSON-encodes bodies, so this goes straight through fetch). Returns the
   // indexed Bag record so the caller can attach it to a notebook.
   uploadBag: async (file: File): Promise<Bag> => {
     const q = `?filename=${encodeURIComponent(file.name)}`
-    const res = await fetch(`/api/bags/upload${q}`, {
+    const res = await send(`/api/bags/upload${q}`, {
       method: 'POST',
       body: file,
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -746,6 +798,8 @@ export interface TransformPreviewResponse {
 }
 
 export interface CompareTopicsRequest {
+  // With two bags: also the second minus the first in this column.
+  diff?: string
   bag_ids: number[]
   topic: string
   offsets_sec?: number[]
@@ -768,6 +822,7 @@ export interface CompareSeriesResponse {
   bag_ids: number[]
   labels: string[]
   series: Record<string, SeriesLine>[]
+  diff?: SeriesLine & { column: string }
 }
 
 export interface SystemPaths {
