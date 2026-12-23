@@ -204,19 +204,15 @@ Now pick the surface you'd actually use day-to-day:
 resurrector dashboard
 ```
 
-Open `http://localhost:8080` in your browser. You'll land on an empty Library page — paste the path from step 2 (`~/.resurrector/`) into the **Scan folder** input and click **Scan folder**. The demo bag appears with a health badge.
+Open `http://localhost:8080` in your browser. The dashboard is a notebook: each investigation is a list of cells about one bag.
 
-Click into the bag. From the Explorer page you can:
-- **Plot tab** — pick a topic from the sidebar; the Plotly chart supports drag-to-zoom (server re-downsamples the narrower window) and click-to-annotate (notes persist across reloads)
-- **Sync tab** — pick 2+ topics, choose a sync method, see them aligned in a table
-- **Images tab** — automatically opens for image topics; scrub through frames with a slider
-- **Export button** — opens the dialog for Parquet / HDF5 / CSV / NumPy / Zarr export
+1. In the left rail, press **+**, choose **Scan folder…**, enter `~/.resurrector` and press **Scan + import all**. Each bag it finds appears in the rail with its health score.
+2. Click `demo_sample.mcap`.
+3. Press **+ Plot signal** at the bottom. Hover the plot to move the time cursor, and drag across it to select a time window: **✦ Explain** says what happened in it, **Export range** saves a report of it.
+4. Press **+ Camera frames**. The camera follows the plot's cursor, because both cells are on shared time.
+5. Press **+ Health report**, or type a command such as `bf["/joint_states"].stats()` in the bar at the bottom (⌘K or Ctrl+K lists them).
 
-Other pages worth trying:
-- **Search** — semantic frame search across all your indexed bags ("robot dropping object" → matching clips with thumbnails). Needs `pip install 'rosbag-resurrector[vision]'` and one `resurrector index-frames` run per bag; the page lists the bags still to do, with the command
-- **Datasets** — create versioned dataset collections for ML training pipelines
-- **Bridge** — start a PlotJuggler-compatible WebSocket bridge from any bag in one click
-- **Compare** — side-by-side topic / health comparison between two bags
+**Export** at the top right writes the bag to Parquet, HDF5, CSV, NumPy, Zarr, LeRobot or RLDS. **?** on a cell explains what it does. [Interactive Web Dashboard](#interactive-web-dashboard) lists every cell and page.
 
 ### Path B — CLI
 
@@ -729,24 +725,35 @@ df_10hz = downsample_temporal(df, target_hz=10)
 resurrector dashboard --port 8080
 ```
 
-Pages:
+It opens on the notebook. Cells share one time cursor, so hovering a plot moves the camera frame and the synced table with it.
 
-- **Library** — Browse, search, and filter all indexed bags. Header has a one-click "+ Scan folder" button + "Generate demo bag" so you can index data without leaving the page.
-- **Explorer** — Plotly-based topic plots with brush-to-zoom, linked cursors, click-to-annotate. Tabs for plotting / multi-stream sync / image-video scrubbing. Side rails: bookmarks panel (right), topic list with density ribbon above the chart.
-- **Search** — Semantic frame search by natural language ("robot drops object"), as frames or clips; each result names its bag, camera and time, and its thumbnail opens that frame in Explorer.
-- **Datasets** — Full CRUD on versioned dataset collections with one-click export.
-- **Compare** — Side-by-side topic / health comparison between two bags.
-- **Compare runs** *(v0.3.1)* — Cross-bag overlay: pick 2+ bags + a topic, see them aligned on one chart with per-bag offset sliders, optional diff trace (B − A), and per-bag summary stats.
-- **Bridge** — Start a PlotJuggler-compatible WebSocket bridge from any bag in one click; live status polling.
-- **Health** — Visual quality reports with recommendations and per-topic scores.
+| Cell | What it shows |
+|---|---|
+| **Plot signal** | A topic's numeric fields over time. Drag to select a window, then explain it or save a report of it |
+| **Transform** | A signal derived from one field: derivative, integral, moving average, low-pass, scale, absolute value, shift, or your own Polars expression |
+| **Statistics** | Min, mean, max and standard deviation of every numeric field, from every message |
+| **Health report** | The score, each check and the issues found |
+| **Synchronize** | Two or more topics aligned in time, one row per message of the fastest |
+| **Compare bags** | One topic from several bags on one chart, each from its own start |
+| **Camera frames** | A camera topic, frame by frame or following the cursor |
+| **3D scene** | A point cloud with TF frames |
+| **Semantic search** | Camera frames that match a description. Needs the `[vision]` extra and `index-frames` |
+| **Query** | A Polars expression over a topic, as a chart and a table |
 
-Power features inside Explorer *(v0.3.1)*:
+The left rail also opens:
 
-- **Bookmarks panel** — searchable annotations with click-to-jump, timeline-anchored, persists across sessions
-- **Density ribbon** — heatmap above the chart showing per-topic message density across the full bag duration; click a column to jump there
-- **Transform editor** — modal with a Common menu (derivative, integral, moving-average, low-pass, scale, abs, shift) plus a Polars expression escape hatch with sandboxed evaluation; preview live and "Add to plot" appends a new derived series
-- **Trim & export** — three entry points (Select range button, current-zoom, manual sliders) → popover with format dropdown (MCAP / Parquet / CSV / HDF5 / NumPy / Zarr / MP4) and persistent output directory
-- **Open in Jupyter** — exports the selected window as Parquet, copies a Polars `read_parquet(...)` snippet to your clipboard, opens `localhost:8888` if a Jupyter server is running
+- **Library**: search and filter the indexed bags, for example `topic:/imu/data health:>=80`
+- **Datasets**: create versioned datasets, add bags to them and export them
+- **Bridge**: stream a bag to the browser viewer or PlotJuggler
+- **Help & Docs**: setup commands for coding agents, and the install command of each optional extra
+- **Classic pages** (`/classic`): the earlier page-per-feature dashboard, for what has no cell yet
+
+The classic pages have:
+
+- **Explorer**: plots with zoom and linked cursors, a density ribbon that shows when each topic was recording, searchable bookmarks on the timeline, and **Trim & export** of a time range to MCAP, Parquet, CSV, HDF5, NumPy, Zarr or MP4. **Open in Jupyter** saves the visible range as Parquet and copies the code that loads it
+- **Search**: semantic frame search across every indexed bag, as frames or clips
+- **Compare runs**: one topic from two or more bags with a time offset for each, the difference between two of them, and statistics per bag
+- **Compare**: topics and health of two bags side by side
 
 The scan endpoint supports **Server-Sent Events** for real-time progress streaming:
 
@@ -754,7 +761,7 @@ The scan endpoint supports **Server-Sent Events** for real-time progress streami
 POST /api/scan?path=/data/bags&stream=true
 ```
 
-Returns SSE events as bags are indexed, so the UI can show bags appearing in real-time.
+It sends an event for each bag as it is indexed.
 
 ### Searchable Index
 
