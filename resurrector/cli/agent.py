@@ -2,8 +2,9 @@
 
 The work lives in :mod:`resurrector.agent.install`; this module is the
 command line around it. Every command builds the full plan first, so a
-refusal (an edited skill, a config that isn't plain JSON, a duplicate Codex
-table) stops it before anything is written.
+refusal (a config that isn't plain JSON, a duplicate Codex table) stops it
+before anything is written. A skill the user edited doesn't stop it: the
+rest is installed, and the last lines say what was left and how to replace it.
 """
 
 from __future__ import annotations
@@ -71,12 +72,20 @@ def _notes(plan) -> None:
         err.print(escape(n))
 
 
+def _kept(plan) -> None:
+    """Last, so it isn't missed: skills the install left as they are, and how to replace them."""
+    for k in plan.kept:
+        err.print("[yellow]" + escape(k) + "[/yellow]")
+
+
 @agent_app.command("install")
 def install_cmd(
     for_: Annotated[Optional[list[str]], typer.Option("--for", help=FOR_HELP)] = None,
     user: Annotated[bool, typer.Option("--user", help="Install for your user (every project) instead of this folder.")] = False,
     command: Annotated[str, typer.Option("--command", help="auto: this install's resurrector by full path (uvx when this copy runs from uv's cache). uvx: `uvx --from rosbag-resurrector==<this version>`.")] = "auto",
     allow: Annotated[Optional[list[Path]], typer.Option("--allow", help="A folder the tools may read bags from, besides home, temp and this folder. Repeatable; earlier ones are kept.")] = None,
+    workspace: Annotated[Optional[Path], typer.Option("--workspace", exists=True, file_okay=False, help="The project folder to install into. Default: this folder.")] = None,
+    output: Annotated[Optional[Path], typer.Option("--out", help="Where the tools write exports, synced tables and frames. Default: resurrector_out in the project (your home folder with --user); kept on a re-install.")] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file the server loads at start. Repeatable.")] = None,
     tool_timeout: Annotated[Optional[int], typer.Option("--tool-timeout", min=1, help="Tool timeout in seconds, written to the host (Codex, Claude Code) and the server. Codex default 900.")] = None,
     bags: Annotated[Optional[list[Path]], typer.Option("--bags", help="Where the bags are: sizes the Codex timeout from the largest bag and names the folder with --agents-md. Default: bags found in this folder.")] = None,
@@ -89,16 +98,25 @@ def install_cmd(
     The server entry runs this install by full path (hosts often lack your
     shell's PATH), writes outputs to `./resurrector_out` and may read bags
     under home, temp, this folder and each `--allow` folder. Running it
-    again updates everything and keeps earlier `--allow` folders,
-    `--tool-timeout` and `--decoders`.
+    again updates everything and keeps earlier `--allow` folders, `--out`,
+    `--tool-timeout` and `--decoders`. A skill you edited stays as it is
+    unless you pass `--force`.
     """
     from resurrector.agent.install import InstallOptions, detect_hosts, install_lock
 
-    ws = Path.cwd()
+    if user and workspace is not None:
+        err.print("--workspace names a project's folder and --user installs for every project. Pass one of them.")
+        raise typer.Exit(1)
+    ws = (workspace or Path.cwd()).resolve()
+    if not user and workspace is None and ws == Path.home().resolve():
+        # Most likely a new terminal: the hints' commands and the README's assume the project's folder.
+        err.print("This is your home folder, not a project, so nothing was installed. Go to the project's folder "
+                  "(or pass --workspace DIR), or add --user to install for every project.")
+        raise typer.Exit(1)
     scope = "user" if user else "project"
     hosts = _hosts(for_, detect_hosts(ws, scope), "install into")
     opts = InstallOptions(workspace=ws, hosts=hosts, user=user, command=command, allow=list(allow or []),
-                          decoders=list(decoders or []), tool_timeout=tool_timeout, bags=list(bags or []),
+                          decoders=list(decoders or []), out=output, tool_timeout=tool_timeout, bags=list(bags or []),
                           agents_md=agents_md, force=force)
     with contextlib.nullcontext() if print_only else install_lock(_waiting):  # --print writes nothing
         _install(opts, print_only)
@@ -126,6 +144,7 @@ def _install(opts, print_only: bool) -> None:
         _notes(plan)
         if not plan.actions:
             out.print("Nothing to change.")
+        _kept(plan)
         return
     try:
         plan.run()
@@ -138,6 +157,7 @@ def _install(opts, print_only: bool) -> None:
         out.print("Restart the agent (or reload its MCP servers) to pick this up.")
     else:
         out.print("Already installed; nothing changed.")
+    _kept(plan)
 
 
 def _show_partial_failure(plan, e: BaseException) -> None:
@@ -224,7 +244,9 @@ def status_cmd(
             if e and e.get("timeout_sec"):
                 out.print(f"    tool timeout {e['timeout_sec']} s")
             for s in info["skills"]:
-                out.print(escape(f"    skill {s['name']} {s['version']}" + (" (edited)" if s["edited"] else "")))
+                what = f"{s['version']}" + (" (edited)" if s["edited"] else "") if s["managed"] else \
+                    "(not written by agent install)"
+                out.print(escape(f"    skill {s['name']} {what}"))
     if report["timeout_overruns"]:
         out.print("\nCalls past the tool timeout (last 7 days):")
         for r in report["timeout_overruns"]:
