@@ -180,3 +180,90 @@ class TestCliTimeRange:
         r = _cli("export", bag, "-t", "/imu/data", "-o", tmp_path / "o", *args)
         assert r.exit_code == 2 and "Traceback" not in r.output, r.output
         assert not (tmp_path / "o").exists()
+
+
+def _bag(path, topics, field="float64", fmt="<d"):
+    """``topics``: name -> (rate in Hz, values of its field ``x``)."""
+    import struct
+
+    from mcap.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start("ros2", "test")
+        schema = w.register_schema("my_msgs/msg/V", "ros2msg", f"{field} x".encode())
+        for topic, (rate, values) in topics.items():
+            channel = w.register_channel(topic, "cdr", schema)
+            for i, value in enumerate(values):
+                ns = 1_700_000_000_000_000_000 + round(i * 1e9 / rate)
+                w.add_message(channel, ns, b"\0\1\0\0" + struct.pack(fmt, value), ns)
+        w.finish()
+    return path
+
+
+class TestEveryRow:
+    def test_downsampling_keeps_a_one_message_topic_and_the_last_sample(self, tmp_path):
+        """Would catch: "/goal has no messages in the exported range", and
+        999 of 1000 rows at a topic's own rate."""
+        bag = _bag(tmp_path / "b.mcap", {"/goal": (1, [1.0]), "/imu": (100, [float(i) for i in range(1000)])})
+        BagFrame(bag).export(topics=["/goal", "/imu"], downsample_hz=100, output=str(tmp_path / "o"))
+        assert pl.read_parquet(tmp_path / "o" / "goal.parquet").height == 1
+        assert pl.read_parquet(tmp_path / "o" / "imu.parquet")["x"].to_list() == [float(i) for i in range(1000)]
+
+    @pytest.mark.parametrize("strategy", ["time", "random"])
+    @pytest.mark.parametrize("sync", [False, True])
+    def test_splits_add_up(self, bag, tmp_path, strategy, sync):
+        """Would catch: a time split whose last window ends before the bag's
+        last message."""
+        topics = ["/joint_states", "/imu/data"] if sync else ["/joint_states"]
+        bf = BagFrame(bag)
+        bf.export(topics=topics, format="parquet", output=str(tmp_path / "o"), sync=sync,
+                  split={"train": 0.8, "val": 0.1, "test": 0.1}, split_strategy=strategy)
+        rows = sum(pl.read_parquet(p).height for p in (tmp_path / "o").rglob("*.parquet"))
+        want = bf.sync(topics).height if sync else bf["/joint_states"].message_count
+        assert rows == want
+
+    def test_uint64_ids_above_2_63(self, tmp_path):
+        """Would catch: "Invalid or unsupported format string: '_pli128'"."""
+        ids = [2**63 + 5, 1, 2**64 - 1]
+        bag = _bag(tmp_path / "b.mcap", {"/id": (10, ids)}, "uint64", "<Q")
+        BagFrame(bag).export(format="parquet", output=str(tmp_path / "o"))
+        got = pl.read_parquet(tmp_path / "o" / "id.parquet")["x"]
+        assert got.to_list() == ids and got.dtype == pl.UInt64
+
+
+class TestPlaces:
+    @pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
+    def test_tilde_is_the_home_folder(self, bag, tmp_path, monkeypatch, fmt):
+        """Would catch: a folder literally named '~'."""
+        home, cwd = tmp_path / "home", tmp_path / "cwd"
+        home.mkdir(), cwd.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(cwd)
+        BagFrame(bag).export(topics=["/imu/data"], format=fmt, output="~/out")
+        assert (home / "out").is_dir() and list(cwd.iterdir()) == []
+
+    @pytest.mark.parametrize("name", ["../evil", "a/b", "..", "", "x."])
+    def test_a_split_name_is_one_folder(self, bag, tmp_path, name):
+        """Would catch: `--split ../evil=0.5` writing next to the output folder."""
+        out = tmp_path / "sp" / "out"
+        with pytest.raises(ValueError, match="split name"):
+            BagFrame(bag).export(topics=["/imu/data"], output=str(out), split={name: 0.5, "train": 0.5})
+        assert not (tmp_path / "sp").exists()
+
+
+class TestReport:
+    @pytest.mark.parametrize("name", ["x.pdf", "x.docx"])
+    def test_a_name_that_promises_another_format(self, bag, tmp_path, name):
+        """Would catch: an HTML page in x.pdf, exit 0."""
+        r = _cli("report", bag, "-o", tmp_path / name)
+        assert r.exit_code == 2 and ".html" in r.output, r.output
+        assert not (tmp_path / name).exists()
+
+    def test_llm_without_a_key_says_what_it_did(self, bag, tmp_path, monkeypatch):
+        """Would catch: --llm quietly giving the rule-based text."""
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        r = _cli("report", bag, "--llm", "-o", tmp_path / "r.html")
+        assert r.exit_code == 0 and (tmp_path / "r.html").exists(), r.output
+        assert "rule-based" in r.output

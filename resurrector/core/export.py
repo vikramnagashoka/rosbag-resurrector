@@ -1209,8 +1209,8 @@ def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
     if format == "rlds":
         if len(topics) == 1 or sync:
             return ["dataset_info.json", "features.json", "rosbag-*"]
-        return list(safe_names(topics, files=True).values())
-    names = ["synced"] if sync and len(topics) > 1 else safe_names(topics, files=True).values()
+        return list(safe_names(topics, files=True, quiet=True).values())
+    names = ["synced"] if sync and len(topics) > 1 else safe_names(topics, files=True, quiet=True).values()
     return [name + _SUFFIXES[format] for name in names]
 
 
