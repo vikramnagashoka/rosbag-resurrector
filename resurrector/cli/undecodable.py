@@ -64,11 +64,13 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     Returns :data:`RETRY` after loading decoders from a path (the caller
     checks again: a definition can still be missing a type it uses) or
     :data:`SKIP` when the user chose to go on without these topics. Exits
-    1 when the user stops, and when there's no terminal to ask in.
+    1 when the user stops, and when there's no terminal to ask in or
+    nothing to choose. Loading is only offered when a definition could help.
     """
-    if not _interactive():
+    loadable = _loadable(problems)
+    if not _interactive() or not (loadable or can_skip):
         _print_problems(problems, err_console)
-        if _loadable(problems):
+        if loadable:
             err_console.print(
                 f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
                 f"register_decoder) to decode {_them(problems)}, or set {ENV_VAR}=PATH for every command."
@@ -78,17 +80,20 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
         raise typer.Exit(1)
 
     _print_problems(problems, console)
-    options = [("1", "Load decoders from a path (a folder of .msg files, or a Python file)")]
+    options = []
+    if loadable:
+        options.append((RETRY, "Load decoders from a path (a folder of .msg files, or a Python file)"))
     if can_skip:
-        options.append(("2", f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
-    options.append(("3", "Stop"))
+        options.append((SKIP, f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
+    options.append(("stop", "Stop"))
     console.print("\nThe built-in decoders can't read these message types. Choose:")
-    for key, text in options:
+    for key, (_, text) in enumerate(options, 1):
         console.print(f"  [bold]{key}[/bold]  {text}")
-    choice = Prompt.ask("Choice", choices=[k for k, _ in options], default="1", console=console)
-    if choice == "2":
+    keys = [str(k) for k in range(1, len(options) + 1)]
+    choice, _ = options[int(Prompt.ask("Choice", choices=keys, default="1", console=console)) - 1]
+    if choice == SKIP:
         return SKIP
-    if choice == "3":
+    if choice == "stop":
         raise typer.Exit(1)
 
     while True:
