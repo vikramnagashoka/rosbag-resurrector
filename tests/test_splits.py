@@ -82,7 +82,7 @@ class TestValidateSplitRatios:
             validate_split_ratios({"train": 0.0, "val": 1.0})
 
     def test_non_string_key_raises(self):
-        with pytest.raises(ValueError, match="non-empty strings"):
+        with pytest.raises(ValueError, match="None can't be a split name"):
             validate_split_ratios({None: 1.0})  # type: ignore
 
     def test_non_numeric_value_raises(self):
@@ -402,7 +402,8 @@ class TestTimeSplitEmptyWindow:
         split_export(bag_frame=bf, topics=["/camera/compressed"], output=out,
                      split={"head": 0.4, "gap": tiny, "rest": 0.6 - tiny},
                      strategy="time", format="parquet")
-        assert sorted(p.name for p in out.iterdir()) == ["head", "rest", "split_manifest.json"]
+        assert sorted(p.name for p in out.iterdir()) == [
+            ".resurrector-export.json", "head", "rest", "split_manifest.json"]
         assert "Split 'gap'" in caplog.text
 
     def test_every_split_empty_raises(self, synth_bag, tmp_dir):

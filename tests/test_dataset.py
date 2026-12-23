@@ -1,5 +1,7 @@
 """Tests for the Dataset layer."""
 
+import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -10,6 +12,7 @@ from resurrector.core.dataset import (
     DatasetManager, BagRef, SyncConfig, DatasetMetadata,
 )
 from resurrector.core.export import EXPORT_FORMATS
+from resurrector.core.output_folder import read_listing
 
 
 @pytest.fixture
@@ -28,6 +31,21 @@ def mgr(tmp_dir):
     m = DatasetManager(tmp_dir / "test.db")
     yield m
     m.close()
+
+
+def _edit_config(mgr, change) -> None:
+    """Rewrite each version's stored config, as an older release would have it."""
+    for vid, text in mgr.conn.execute("SELECT id, config_json FROM dataset_versions").fetchall():
+        config = json.loads(text)
+        change(config)
+        mgr.conn.execute("UPDATE dataset_versions SET config_json = ? WHERE id = ?", [json.dumps(config), vid])
+
+
+def _forget_fingerprints(mgr) -> None:
+    def forget(config):
+        for ref in config["bag_refs"]:
+            ref.pop("size"), ref.pop("fingerprint")
+    _edit_config(mgr, forget)
 
 
 class TestDatasetManager:
@@ -179,7 +197,8 @@ class TestMultiBagExport:
             assert rows == BagFrame(bag)["/imu/data"].message_count
         assert not (out / "imu_data.parquet").exists()
         readme = (out / "README.md").read_text()
-        assert f"- `000_run/`: `{a}`" in readme and f"- `001_run/`: `{b}`" in readme
+        assert "- `000_run/`: `run.mcap`" in readme and "- `001_run/`: `run.mcap`" in readme
+        assert str(tmp_dir) not in readme
         import json
         manifest = json.loads((out / "manifest.json").read_text())
         assert "000_run/imu_data.parquet" in manifest and "001_run/imu_data.parquet" in manifest
@@ -203,7 +222,9 @@ class TestMultiBagExport:
         assert "Skipping that bag" in caplog.text
         # The README doesn't point at a folder that wasn't written.
         readme = (out / "README.md").read_text()
-        assert f"- `{a}` (no messages to export, so no `000_run/` folder)" in readme
+        assert "- `run.mcap` (no messages to export, so no `000_run/` folder)" in readme
+        assert read_listing(out)["skipped_topics"] == [
+            {"topic": "/tf", "reason": "no messages", "bag": "run.mcap"}]
 
     def test_synced_bag_with_an_empty_slice_is_skipped(self, mgr, two_bags, tmp_dir):
         """Would catch: a synced version writing a header-only
@@ -219,13 +240,15 @@ class TestMultiBagExport:
 
     def test_unknown_topic_in_a_later_bag_writes_nothing(self, mgr, two_bags, tmp_dir):
         """Would catch: the first bag's files written before the second
-        bag's missing topic failed the export."""
+        bag's missing topic failed the export. Versions made before topics
+        were checked can still hold one."""
         from resurrector.core.exceptions import TopicNotFoundError
 
         a, b = two_bags
         mgr.create("mb")
-        mgr.create_version("mb", "1.0", [BagRef(path=str(a)), BagRef(path=str(b), topics=["/nope"])],
+        mgr.create_version("mb", "1.0", [BagRef(path=str(a)), BagRef(path=str(b), topics=["/joint_states"])],
                            topics=["/imu/data"])
+        _edit_config(mgr, lambda c: c["bag_refs"][1].update(topics=["/nope"]))
         with pytest.raises(TopicNotFoundError, match="'/nope'"):
             mgr.export_version("mb", "1.0", str(tmp_dir / "ds"))
         assert not (tmp_dir / "ds").exists()
@@ -246,8 +269,8 @@ class TestMultiBagExport:
         out = mgr.export_version("mb", "1.0", str(tmp_dir / "ds"))
         manifest = json.loads((out / "manifest.json").read_text())
         assert sorted(manifest) == ["000_run/imu_data.parquet", "001_run/imu_data.parquet"]
-        assert "outside its per-bag folders" in caplog.text and "imu_data.parquet" in caplog.text
-        assert str(out / "000_run" / "imu_data.parquet") in (out / "README.md").read_text()
+        assert "also holds data this export didn't write: imu_data.parquet" in caplog.text
+        assert (version_dir / "imu_data.parquet").read_text() == "left from 0.8.6"
 
 
 class TestFailedExportCleanup:
@@ -330,13 +353,13 @@ class TestFailedExportCleanup:
         assert not (tmp_dir / "n1").exists()
 
     def test_unknown_topic_names_the_bag(self, mgr, healthy_bag, tmp_dir):
-        from resurrector.core.exceptions import TopicNotFoundError
+        """Would catch: a typo stored in the version and found only at export."""
+        from resurrector.core.exceptions import InvalidDatasetVersionError
 
         mgr.create("ds")
-        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/nope"])
-        with pytest.raises(TopicNotFoundError, match=f"not in {healthy_bag.name}"):
-            mgr.export_version("ds", "1.0", str(tmp_dir / "exports"))
-        assert not (tmp_dir / "exports").exists()
+        with pytest.raises(InvalidDatasetVersionError, match=f"{healthy_bag.name} has no /nope"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/nope"])
+        assert mgr.get_dataset("ds")["versions"] == []
 
 
 class TestDefaultIndex:
@@ -460,17 +483,29 @@ class TestVersionValidation:
 
 
 class TestUnreadableBag:
-    """A version's bag that isn't an MCAP file passes create_version (only
-    existence is checked there) and used to fail at export_version with a
-    bare struct.error that named neither the bag nor the problem."""
+    """A bag that isn't an MCAP file is refused when the version is made. One
+    in a version from before that check fails at export, naming the bag."""
 
     @pytest.fixture
     def junk_version(self, mgr, healthy_bag, tmp_dir):
         junk = tmp_dir / "junk.mcap"
-        junk.write_text("junk")
+        shutil.copy(healthy_bag, junk)
         mgr.create("ds")
         mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag)), BagRef(path=str(junk))])
+        _forget_fingerprints(mgr)
+        junk.write_text("junk")
         return junk
+
+    def test_refused_when_the_version_is_made(self, mgr, healthy_bag, tmp_dir):
+        """Would catch: a version stored that can never be exported."""
+        from resurrector.core.dataset import UnreadableBagError
+
+        junk = tmp_dir / "junk.mcap"
+        junk.write_text("junk")
+        mgr.create("ds")
+        with pytest.raises(UnreadableBagError, match="junk.mcap: it isn't an MCAP file"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag)), BagRef(path=str(junk))])
+        assert mgr.get_dataset("ds")["versions"] == []
 
     def test_export_names_the_bag(self, mgr, junk_version, tmp_dir):
         from resurrector.core.dataset import UnreadableBagError
@@ -622,16 +657,18 @@ class TestDashboardDatasetRoutes:
         assert r.status_code == 400, r.text
         assert "Unknown sync method 'nearset'" in r.json()["detail"]
 
-    def test_export_with_an_unreadable_bag_is_a_400(self, client, tmp_dir):
+    def test_export_with_an_unreadable_bag_is_a_400(self, client, tmp_dir, healthy_bag):
         # Would catch: the bare struct.error answered as a 500 "Export
         # failed: unpack requires a buffer of 8 bytes".
         junk = tmp_dir / "junk.mcap"
-        junk.write_text("junk")
+        shutil.copy(healthy_bag, junk)
         client.post("/api/datasets", json={"name": "ds"})
         body = {"version": "1.0", "bag_refs": [{"path": str(junk)}]}
         assert client.post("/api/datasets/ds/versions", json=body).status_code == 200
-        r = client.post("/api/datasets/ds/versions/1.0/export",
-                        json={"output_dir": str(tmp_dir / "out")})
+        junk.write_text("junk")
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(tmp_dir / "out")})
+        assert r.status_code == 400 and "junk.mcap" in r.json()["detail"], r.text
+        r = client.post("/api/datasets/ds/versions", json={**body, "version": "2.0"})
         assert r.status_code == 400, r.text
         assert f"Can't read {junk}: it isn't an MCAP file" in r.json()["detail"]
 

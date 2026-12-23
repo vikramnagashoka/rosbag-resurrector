@@ -673,5 +673,8 @@ def test_export_json_lists_only_this_runs_files(bags, tmp_path):
     first = json.loads(run("export", bags["a"], "-t", "/imu/data", "-o", out, "--json", "-").stdout)
     assert [f["file"] for f in first["files"]] == ["imu_data.parquet"] and first["files_total"] == 1
     assert first["bytes"] == (out / "imu_data.parquet").stat().st_size
-    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", "-").stdout)
+    second = json.loads(run("export", bags["a"], "-t", "/joint_states", "-o", out, "--overwrite",
+                            "--json", "-").stdout)
     assert [f["file"] for f in second["files"]] == ["joint_states.parquet"]
+    # Only what the first export wrote was replaced.
+    assert sorted(p.name for p in out.iterdir() if p.name[0] != ".") == ["joint_states.parquet", "notes.txt", "old"]
