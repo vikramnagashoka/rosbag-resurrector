@@ -66,6 +66,15 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - The dashboard's Help page has the install command for each host, with
   copy buttons that work over plain http too.
 - `examples/27_agent_tools.py` calls the tools from Python and over MCP.
+- Five robotics evaluations exercise CLI and MCP on independently generated
+  drive, wrist IMU and force recordings. See the [field report](bench/agent_eval/robotics/index.html).
+- Agent tools now pick up late joint fields across chunks, distinguish
+  sample frequency from messages per window second, and preserve the log
+  clock when custom messages carry their own `timestamp_ns` field. That
+  payload column is available as `@timestamp_ns` in flattened tables.
+- Sync refuses topic names that would overwrite each other's columns.
+  Its preview preserves ROS clock precision. Fleet QC checks the contract
+  on every bag even when the response only shows a short list.
 
 ### Install and setup
 

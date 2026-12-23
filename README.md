@@ -99,6 +99,8 @@ The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`.
 
 Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) tools that read your bags directly: summaries, health checks, field statistics, event search, time-aligned tables, camera frames and ML exports. Every result is bounded in size, so the agent can work on a bag far bigger than its context.
 
+Try the [robotics evaluations](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/bench/agent_eval/README.md#robotics-quick-start) on three new ROS 2 recordings generated locally. The [offline HTML report](https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/bench/agent_eval/robotics/index.html) covers wheel feedback, wrist IMU alignment, contact forces and fleet quality checks. Download the HTML file or open it from a checkout to view it.
+
 Pick one, in your project folder:
 
 ```bash
