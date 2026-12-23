@@ -512,6 +512,31 @@ class SyncBoundaryError(ResurrectorError):
         )
 
 
+class InvalidTimeWindowError(ResurrectorError, ValueError):
+    """Raised when a time window to explain or report on holds no time.
+
+    It ends at or before its start, or lies outside the bag. A ValueError
+    too, so existing ``except ValueError`` handlers keep working.
+    """
+
+    def __init__(self, start_sec: float, end_sec: float, duration_sec: float):
+        self.start_sec = start_sec
+        self.end_sec = end_sec
+        self.duration_sec = duration_sec
+        if start_sec > duration_sec:
+            problem = f"The window starts at {start_sec:g} s, after the bag ends"
+        elif end_sec < 0:
+            problem = f"The window ends at {end_sec:g} s, before the bag starts"
+        elif end_sec <= start_sec:
+            problem = f"The window ends at {end_sec:g} s, which isn't after its start at {start_sec:g} s"
+        else:
+            problem = f"The window {start_sec:g} to {end_sec:g} s isn't in the bag"
+        super().__init__(
+            f"{problem}. Pick a window between 0 and {duration_sec:.3f} s, "
+            f"counted from the bag's first message."
+        )
+
+
 class AgentInstallError(ResurrectorError):
     """``resurrector agent install / uninstall`` refused, or a host CLI it ran failed.
 

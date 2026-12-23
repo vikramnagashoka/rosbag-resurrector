@@ -151,6 +151,11 @@ def build_incident_report(
 # ---------------------------------------------------------------------------
 
 
+def _hz(rate: float | None, digits: int = 1) -> str:
+    """A rate, or a dash for a window too short to have one."""
+    return "—" if rate is None else f"{rate:.{digits}f} Hz"
+
+
 def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
     """Horizontal bar chart of per-topic in-window message counts."""
     if not topics:
@@ -169,7 +174,7 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
             f"<text x='0' y='{y + bar_h - 5}' fill='#8b949e'>{name}</text>"
             f"<rect x='{label_w}' y='{y}' width='{w}' height='{bar_h}' fill='#1f6feb' rx='2'/>"
             f"<text x='{label_w + w + 6}' y='{y + bar_h - 5}' fill='#e1e4e8'>"
-            f"{t['count_in_window']:,} ({t['rate_in_window_hz']:.0f}Hz)</text>"
+            f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'], 0)})</text>"
         )
         y += bar_h + gap
     parts.append("</svg>")
@@ -196,7 +201,7 @@ def render_html(data: dict[str, Any]) -> str:
     topic_rows = "".join(
         f"<tr><td style='font-family:monospace;color:#58a6ff'>{e(t['topic'])}</td>"
         f"<td style='text-align:right'>{t['count_in_window']:,}</td>"
-        f"<td style='text-align:right'>{t['rate_in_window_hz']:.1f} Hz</td>"
+        f"<td style='text-align:right'>{_hz(t['rate_in_window_hz'])}</td>"
         f"<td style='text-align:right;color:#8b949e'>"
         f"{(str(round(t['overall_rate_hz'],1)) + ' Hz') if t.get('overall_rate_hz') else '—'}</td></tr>"
         for t in data["topics"]
@@ -282,7 +287,7 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
         overall = f"{t['overall_rate_hz']:.1f} Hz" if t.get("overall_rate_hz") else "—"
-        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {t['rate_in_window_hz']:.1f} Hz | {overall} |")
+        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_hz(t['rate_in_window_hz'])} | {overall} |")
     lines += ["", "## Health findings", ""]
     if data["health_issues"]:
         for h in data["health_issues"]:

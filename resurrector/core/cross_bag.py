@@ -26,11 +26,64 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
-from resurrector.core.streaming import stream_bucketed_minmax
+from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_from_view
+
+
+def _checked_offsets(bag_paths: list, offsets_sec: list[float] | None) -> list[float]:
+    if not bag_paths:
+        raise ValueError("bag_paths must contain at least one path")
+    n = len(bag_paths)
+    offsets_sec = offsets_sec if offsets_sec is not None else [0.0] * n
+    if len(offsets_sec) != n:
+        raise ValueError(
+            f"offsets_sec length {len(offsets_sec)} != bag_paths length {n}"
+        )
+    return offsets_sec
+
+
+def _open_topic(path: Path, topic: str):
+    """``(view, bag start, bag end)`` of one bag's topic, times in ns."""
+    bf = BagFrame(path)
+    try:
+        view = bf[topic]
+    except KeyError:
+        raise ValueError(
+            f"Bag {path.name!r} does not contain topic {topic!r}"
+        )
+    start = int(bf.metadata.start_time_ns or 0)
+    return view, start, int(bf.metadata.end_time_ns or start + 1)
+
+
+def series_of_bags(
+    bag_paths: list[str | Path],
+    topic: str,
+    offsets_sec: list[float] | None = None,
+    max_points_per_bag: int = 2000,
+) -> list[tuple[dict[str, tuple[np.ndarray, np.ndarray]], int, float]]:
+    """The same topic from several bags as lines to draw, for an overlay.
+
+    Like :func:`align_bags_by_offset`, but every column keeps the times its
+    values were recorded at instead of sharing rows. Memory is bounded per
+    bag.
+
+    Returns:
+        Per bag, ``(series, start_ns, offset_sec)``: ``series`` as
+        :func:`resurrector.core.streaming.stream_series` returns it, and
+        what turns its times into the common axis,
+        ``(t - start_ns) / 1e9 + offset_sec``.
+    """
+    out = []
+    for raw_path, offset in zip(bag_paths, _checked_offsets(bag_paths, offsets_sec)):
+        view, start, end = _open_topic(user_path(raw_path), topic)
+        series = series_of_view(
+            view, max_points=max(4, max_points_per_bag), bag_start_ns=start, bag_end_ns=end)
+        out.append((series, start, float(offset)))
+    return out
 
 
 def align_bags_by_offset(
@@ -58,8 +111,9 @@ def align_bags_by_offset(
     Returns:
         Long-format DataFrame with columns:
             - ``bag_label`` (str): for Plotly's color/group axis
-            - ``relative_t_sec`` (float): seconds from the first bag's
-              first message, with offsets applied
+            - ``relative_t_sec`` (float): seconds from the row's own bag's
+              start, with its offset applied. A topic that starts 8 s into
+              its bag starts at 8
             - all numeric columns from the topic, flattened by dot
               notation (whatever the BagFrame produces)
 
@@ -67,14 +121,8 @@ def align_bags_by_offset(
         ValueError: if ``bag_paths`` is empty, lengths don't match, or
             a bag is missing the topic.
     """
-    if not bag_paths:
-        raise ValueError("bag_paths must contain at least one path")
+    offsets_sec = _checked_offsets(bag_paths, offsets_sec)
     n = len(bag_paths)
-    offsets_sec = offsets_sec if offsets_sec is not None else [0.0] * n
-    if len(offsets_sec) != n:
-        raise ValueError(
-            f"offsets_sec length {len(offsets_sec)} != bag_paths length {n}"
-        )
     if labels is not None and len(labels) != n:
         raise ValueError(
             f"labels length {len(labels)} != bag_paths length {n}"
@@ -85,35 +133,21 @@ def align_bags_by_offset(
     pieces: list[pl.DataFrame] = []
     for i, raw_path in enumerate(bag_paths):
         path = user_path(raw_path)
-        bf = BagFrame(path)
-        try:
-            view = bf[topic]
-        except KeyError:
-            raise ValueError(
-                f"Bag {path.name!r} does not contain topic {topic!r}"
-            )
-
+        view, bag_start, bag_end = _open_topic(path, topic)
         # Stream-aggregate this bag's topic to bucketed min/max points.
-        # Time range is the bag's full bounds — we want the visual
-        # envelope across the whole recording, not just whatever
-        # window happens to be active.
-        bag_start = int(bf.metadata.start_time_ns or 0)
-        bag_end = int(bf.metadata.end_time_ns or bag_start + 1)
-        df = stream_bucketed_minmax(
-            view.iter_chunks(),
-            num_buckets=num_buckets,
-            time_range=(bag_start, bag_end),
+        df = stream_bucketed_minmax_from_view(
+            view, num_buckets=num_buckets, bag_start_ns=bag_start, bag_end_ns=bag_end,
         )
         if df.height == 0:
             continue
 
-        # Normalize the (already-aggregated) timestamps to
-        # relative-to-this-bag's-first-message, then apply user offset.
-        first_ns = int(df.get_column("timestamp_ns").min())
+        # Seconds from this bag's start, then the user's offset. Not from the
+        # topic's first message: that would slide a topic that starts late
+        # out of line with everything else in its bag.
         offset_ns = int(offsets_sec[i] * 1e9)
         df = df.with_columns(
             (
-                (pl.col("timestamp_ns") - first_ns + offset_ns)
+                (pl.col("timestamp_ns") - bag_start + offset_ns)
                 / 1e9
             ).alias("relative_t_sec")
         )

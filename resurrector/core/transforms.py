@@ -11,7 +11,9 @@ Provides utilities for:
 
 from __future__ import annotations
 
+import difflib
 import math
+import re
 from typing import Any, Iterable, Iterator
 
 import numpy as np
@@ -420,8 +422,8 @@ def validate_polars_expression(expr_str: str):
         if isinstance(node, ast.Name):
             if node.id != "pl":
                 raise ValueError(
-                    f"Disallowed name in expression: {node.id!r}. "
-                    f"Only 'pl' is allowed at the top level."
+                    f"Disallowed name in expression: {node.id!r}. Write a "
+                    f"column as pl.col(\"{node.id}\"); 'pl' is the only name there is."
                 )
         if isinstance(node, ast.Attribute):
             # pl.col, pl.col().rolling_mean, etc. — allow attribute walks but
@@ -445,9 +447,9 @@ def validate_polars_expression(expr_str: str):
                 and node.func.attr not in _SAFE_PL_NAMES
             ):
                 raise ValueError(
-                    f"pl.{node.func.attr!r} is not in the allowlist. "
-                    f"Allowed top-level Polars functions: {sorted(_SAFE_PL_NAMES)}. "
-                    f"You can still chain methods on a pl.col(...) result."
+                    f"pl.{node.func.attr} is not in the allowlist: "
+                    f"{', '.join('pl.' + n for n in sorted(_SAFE_PL_NAMES))}. "
+                    f"Methods chained on pl.col(...) all work, like pl.col(\"x\").mean()."
                 )
     return tree
 
@@ -479,16 +481,37 @@ def apply_polars_expression(
         expr = eval(compile(tree, "<expression>", "eval"), safe_globals, {})
         result_df = df.select(expr)
     except Exception as e:  # noqa: BLE001
-        raise ValueError(f"expression error: {type(e).__name__}: {e}") from e
+        raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 
     if result_df.width != 1:
         raise ValueError(
-            f"expression must produce a single column; got {result_df.width}"
+            f"expression must produce a single column; got {result_df.width}. "
+            f"Name one with pl.col(\"...\")."
         )
     series = result_df.to_series(0)
     if alias:
         series = series.alias(alias)
     return series
+
+
+def _expression_problem(e: Exception, df: pl.DataFrame) -> str:
+    """What's wrong with an expression polars refused, in a sentence or two."""
+    text = str(e)
+    if isinstance(e, pl.exceptions.ColumnNotFoundError):
+        asked = re.search(r'"([^"]*)"', text)
+        name = asked.group(1) if asked else ""
+        columns = [c for c in df.columns if c != "timestamp_ns"]
+        close = difflib.get_close_matches(name, columns, n=3, cutoff=0.5) or [
+            c for c in columns if name and name.lower() in c.lower()][:3]
+        hint = (f"Did you mean {' or '.join(close)}?" if close else
+                f"It has {', '.join(columns[:8])}{' and more' if len(columns) > 8 else ''}.")
+        return f"there's no column {name!r} here. {hint}"
+    if isinstance(e, AttributeError):
+        asked = re.search(r"has no attribute '(\w+)'", text)
+        if asked:
+            return f"Polars has no .{asked.group(1)} to use there. Check the spelling of the method."
+    # The first line says what; the rest repeats the expression.
+    return text.strip().split("\n")[0] or type(e).__name__
 
 
 def _flatten_for_filter(d: dict, out: dict, prefix: str = "") -> None:
