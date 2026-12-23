@@ -52,15 +52,15 @@ tasks:
     prompt: >-
       The ROS 2 bag {bag} has exactly one topic that drops messages. A drop is
       an interval between two consecutive messages on a topic that is longer
-      than 2.5 times that topic's median interval between consecutive
+      than 1.5 times that topic's median interval between consecutive
       messages. Which topic drops messages, and over what span? The span runs
       from the log time of the last message before the topic's first drop to
       the log time of the first message after its last drop.
     answer: "topic=<topic name> start=<seconds> end=<seconds>"
-    truth: {fn: drop_window, factor: 2.5}
-    # 1.5x and 2.5x both clear the float margin; 2.5x was picked partly because
-    # health_check's time_gaps (messages missing by the median interval) give the same
-    # span on this bag. NEEDS USER: keep, or pick the factor from the margin alone.
+    truth: {fn: drop_window, factor: 1.5}
+    # Messages are dropped from 7.3 to 9.9 s. 1.5x finds all of it; 2.5x misses the
+    # single drops at the end. health_check gives the same span, as gaps and a rate
+    # drop. NEEDS USER: keep, or reword so the tool's own terms don't fit it as well.
     agrees_with: health_check
     check:
       kind: fields
