@@ -381,6 +381,8 @@ for issue in report.issues:
 
 "Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
 
+Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. `resurrector qc --fail-on-error` fails on errors only. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one.
+
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
 ```python
@@ -391,6 +393,8 @@ config = HealthConfig(
     gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
+    gap_error_min_sec=0.5,        # a gap is an error from 0.5 s (default: 1 s)
+    loss_error_threshold=0.1,     # or when 10% of the topic is missing (default: 20%)
 )
 report = bf.health_report(config=config)
 ```

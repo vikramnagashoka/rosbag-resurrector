@@ -362,7 +362,7 @@ def crowded(tmp_path_factory) -> dict[str, Path]:
 CROWDED = [
     ("find_bags", {"path": "fleet"}, {"bags"}),
     ("bag_summary", {"bag": "many"}, {"topics"}),
-    ("health_check", {"bag": "many"}, {"topic_scores", "issues", "recommendations"}),
+    ("health_check", {"bag": "many"}, {"topic_scores", "issues"}),
     ("topic_stats", {"bag": "wide", "topic": "/wide"}, {"fields"}),
     ("find_events", {"bag": "many", "topic": "/clock", "where": "data == 1", "limit": 5}, {"events"}),
     ("explain_window", {"bag": "many", "start": 0.7, "end": 1.0}, {"silent_topics", "health_issues"}),
@@ -488,7 +488,7 @@ class TestRunQC:
         folder.mkdir()
         for k in range(n):
             write_typed_bag(folder / f"r{k}.mcap", {"/x": FLOAT}, [
-                (i * 10 * MS, "/x", {"data": 1.0}) for i in range(300) if not (k in gappy and 100 < i < 160)])
+                (i * 10 * MS, "/x", {"data": 1.0}) for i in range(300) if not (k in gappy and 100 < i < 260)])
         return folder
 
     def test_says_pass_or_fail_and_why(self, tmp_path, ctx):

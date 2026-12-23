@@ -898,7 +898,10 @@ class BagFrame:
         Returns:
             ``BagHealthReport`` with ``.score`` (0-100), ``.issues`` (list
             of typed findings), ``.recommendations`` (suggested next steps),
-            and ``.topic_scores`` (per-topic breakdown).
+            ``.topic_scores`` (per-topic breakdown) and
+            ``.issues_by_check()`` (one line per topic and check, as the
+            terminal shows them). A gap is an error when it lasts a second
+            or the topic lost a fifth of its messages, else a warning.
 
         Example::
 

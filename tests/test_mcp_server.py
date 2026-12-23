@@ -1349,12 +1349,15 @@ class TestManyTopics:
         bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
                                  silent=lambda i: i % 80 >= 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
-        shown = [i["start_sec"] for i in r["health_issues"]]
+
+        def gap_starts(r):  # not the topic's summary, which spans every window
+            return [i["start_sec"] for i in r["health_issues"] if i["message"].startswith("Gap of")]
+
         assert r["health_issues_truncated"] and "shorter start=/end=" in r["health_issues_hint"]
         assert "health_check" not in r["health_issues_hint"]
         late = tools.call("explain_window", {"bag": bag, "start": 280, "end": 300}, ctx)
         assert "health_issues_truncated" not in late
-        assert min(i["start_sec"] for i in late["health_issues"]) > max(shown)
+        assert min(gap_starts(late)) > max(gap_starts(r))
 
     def test_cut_lists_keep_what_their_hints_say(self, tmp_path, monkeypatch):
         """Would catch: "Busiest first" or "Most severe first" over a list in another order."""
@@ -1403,9 +1406,12 @@ class TestManyTopics:
             args = {"offset": int(re.search(r"offset=(\d+)", s["topics_hint"]).group(1))}
         assert seen == tools._open_bag(bag).topic_names
 
-    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path):
+    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path, monkeypatch):
         bag = _write_gap_bag(tmp_path / "gaps.mcap", [f"/arm/j{i:02d}" for i in range(20)], keeps_going="/base")
         ctx = tools.make_context(tmp_path / "out")
+        real = tools._health
+        recs = [f"Topic /arm/j{i:02d} has time gaps." for i in range(20)]  # health_check itself writes one per kind
+        monkeypatch.setattr(tools, "_health", lambda bf: {**real(bf), "recommendations": recs})
         h = tools.call("health_check", {"bag": str(bag)}, ctx)
         assert len(h["recommendations"]) == 10 and h["recommendations_total"] >= 20
         assert h["recommendations_truncated"]
