@@ -976,7 +976,7 @@ def _health(bf: BagFrame) -> dict[str, Any]:
     issues.sort(key=lambda x: (_SEVERITY_ORDER.get(x["severity"], 9), x["start_sec"] if x["start_sec"] is not None else -1))
     value = {
         "score": rep.score,
-        "topic_scores": {t: th.score for t, th in rep.topic_scores.items()},
+        "topic_scores": {t: None if th.empty else th.score for t, th in rep.topic_scores.items()},
         "issues": issues,
         "recommendations": list(rep.recommendations),
     }
@@ -1253,9 +1253,11 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     """Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
     One streaming pass over message headers (no decoding), cached per bag, so
-    repeat calls are instant. Works on topics that can't be decoded. Issues
-    come most severe first, with start_sec/end_sec from the bag's first
-    message; pass ``topics`` to keep only those topics.
+    repeat calls are instant. Works on topics that can't be decoded. Each
+    topic is judged against its own typical interval; one with no steady rate
+    gets an info issue instead of gaps, and one with no messages scores null.
+    Issues come most severe first, with start_sec/end_sec from the bag's
+    first message; pass ``topics`` to keep only those topics.
     """
     bf = _open_bag(bag)
     for t in topics or []:

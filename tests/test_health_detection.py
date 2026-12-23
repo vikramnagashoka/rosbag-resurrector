@@ -1,0 +1,498 @@
+"""What the health check finds, and what it must leave alone.
+
+Most tests feed planted timestamps to ``HealthChecker.run_all_checks``, which
+runs the same code as ``bf.health_report()`` (tests/test_health_streaming.py
+holds the two together). The ones about file order, ``header.stamp`` and
+empty topics write a bag.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+import pytest
+from mcap.writer import CompressionType, IndexType, Writer
+
+from resurrector.core.bag_frame import BagFrame
+from resurrector.demo.sample_bag import BagConfig, generate_bag, generate_test_suite
+from resurrector.ingest.health_check import (
+    MAX_INLINE_ISSUES, HealthChecker, HealthConfig, Severity,
+)
+from resurrector.ingest.parser import parse_bag
+
+T0 = 1_700_000_000_000_000_000
+SEC = 1_000_000_000
+
+
+def every(hz: float, sec: float, start: float = 0.0) -> np.ndarray:
+    """Log times of a topic at ``hz`` for ``sec`` seconds from ``start``."""
+    return T0 + ((start + np.arange(round(hz * sec)) / hz) * SEC).round().astype(np.int64)
+
+
+def silent(times: np.ndarray, start: float, end: float) -> np.ndarray:
+    """``times`` without the messages in ``[start, end)``."""
+    t = (times - T0) / SEC
+    return times[(t < start) | (t >= end)]
+
+
+def report(topics: dict, config: HealthConfig | None = None, sizes: dict | None = None, sec: float | None = None):
+    """The report of a bag holding these topics, ``sec`` long (else as long as they are)."""
+    full = [t for t in topics.values() if len(t)]
+    end = T0 + int(sec * SEC) if sec else int(max(t[-1] for t in full))
+    return HealthChecker(config).run_all_checks(topics, sizes, T0, end)
+
+
+def found(th, check: str) -> list:
+    return [i for i in th.issues if i.check_name == check]
+
+
+REF = {"/ref": every(10, 30)}
+
+
+class TestMissingMessages:
+    def test_single_drops_are_counted_and_cost_their_share(self):
+        """Would catch: 5% of a 100 Hz topic lost one message at a time, of which
+        11 of 137 places were found, for a score of 99."""
+        rng = np.random.default_rng(0)
+        t = every(100, 30)
+        keep = rng.random(len(t)) > 0.05
+        keep[[0, -1]] = True
+        lost = int((~keep).sum())
+        th = report({"/a": t[keep]}).topic_scores["/a"]
+        summary = th.issues[-1]
+        assert summary.details["missing"] == lost == 160
+        assert "About 160 of 3000 messages missing (5.3%)" in summary.message
+        assert summary.severity is Severity.WARNING
+        assert th.score == 94
+
+    def test_jitter_is_not_loss(self):
+        """Would catch: an interval over 1.5x the usual called a missing message
+        when the next one is short by as much."""
+        rng = np.random.default_rng(1)
+        t = every(100, 30) + (rng.uniform(-0.45, 0.45, 3000) * 0.01 * SEC).astype(np.int64)
+        th = report({"/a": np.sort(t)}).topic_scores["/a"]
+        assert (th.score, th.issues) == (100, [])
+
+    @pytest.mark.parametrize("held", [5, 40])
+    def test_messages_that_came_late_are_not_missing(self, held):
+        """Would catch: a queue that was held up and then flushed (seen on every
+        real robot bag) reported as a hole full of missing messages."""
+        t = every(100, 30)
+        t[1000:1000 + held] = t[1000 + held] - np.arange(held, 0, -1) * 10_000
+        th = report({"/a": t}).topic_scores["/a"]
+        assert (th.score, th.issues) == (100, [])
+
+    def test_a_hold_up_over_the_window_is_told_apart_from_a_gap(self):
+        t = every(100, 30)
+        t[1000:1080] = t[1080] - np.arange(80, 0, -1) * 10_000
+        th = report({"/a": t}).topic_scores["/a"]
+        (issue,) = th.issues
+        assert "none missing" in issue.message and issue.severity is Severity.WARNING
+        assert th.score == 100
+
+    def test_early_messages_make_up_for_a_long_interval_after_them(self):
+        """Would catch: 18 drops on a tactile sensor that lost nothing: its timer
+        fires 10 ms early now and then, and 30 ms after that."""
+        d = np.full(1500, 20)
+        d[10::50], d[12::50] = 10, 30
+        t = T0 + np.concatenate([[0], np.cumsum(d)]) * 1_000_000
+        assert report({"/a": t}).topic_scores["/a"].issues == []
+
+    def test_same_damage_same_score_at_any_length(self):
+        """Would catch: 60 s with a hole every second scoring 76 and 600 s of the
+        same scoring 96, because only the first 100 gaps counted."""
+        def holed(sec):
+            t = every(100, sec)
+            return t[np.arange(len(t)) % 100 < 70]
+
+        short, long = (report({"/a": holed(sec)}).topic_scores["/a"] for sec in (60, 600))
+        assert short.score == long.score == 70
+        assert len(found(short, "time_gaps")) == 59
+        *listed, summary = found(long, "time_gaps")
+        assert len(listed) == MAX_INLINE_ISSUES
+        assert summary.details["gaps"] == 599
+        assert "in 599 gaps, of which the 100 longest are listed" in summary.message
+        assert report({"/a": holed(600)}).recommendations[0].startswith("Topic /a has 599 time gaps.")
+
+    def test_the_longest_gaps_are_the_ones_listed(self):
+        """Would catch: a 20 s outage left out because 100 small gaps came first."""
+        t = every(100, 600)
+        t = silent(t[np.arange(len(t)) % 100 < 90], 550, 570)
+        worst = max(found(report({"/a": t}).topic_scores["/a"], "time_gaps")[:-1],
+                    key=lambda i: i.details["gap_duration_ms"])
+        assert worst.details["gap_duration_ms"] == pytest.approx(20_100, abs=20)
+        assert worst.severity is Severity.ERROR
+
+    def test_a_hole_in_a_topic_that_started_late_is_found(self):
+        """Would catch: /late, 10 Hz from the middle of the bag, hiding a 0.6 s
+        hole because its rate was averaged over the whole recording."""
+        th = report({**REF, "/late": silent(every(10, 6, start=24), 26, 26.6)}).topic_scores["/late"]
+        (gap,) = found(th, "time_gaps")
+        assert gap.details["estimated_missing"] == 6
+        assert gap.start_time_sec == pytest.approx(T0 / SEC + 25.9, abs=0.01)
+
+    def test_a_gap_counts_every_message_it_swallowed(self):
+        """Would catch: '~20 missing messages' where 30 were cut out."""
+        th = report({"/a": silent(every(100, 30), 10, 10.3)}).topic_scores["/a"]
+        (gap,) = th.issues
+        assert gap.message == "Gap of 310.0ms detected (~30 missing messages)"
+
+
+class TestRateDrops:
+    def test_a_slow_stretch_is_one_issue(self):
+        """Would catch: 5 s at half rate reported as 100 gaps and rate drops."""
+        t = every(100, 30)
+        i = np.arange(len(t))
+        t = t[(i < 1000) | (i >= 1500) | (i % 2 == 0)]
+        r = report({"/a": t})
+        (issue,) = r.topic_scores["/a"].issues
+        assert issue.check_name == "message_rate_stability"
+        assert issue.message == "Message rate dropped to 50.0Hz (expected ~100.0Hz) for 5000ms"
+        assert "the rate dropped" in r.recommendations[0]
+        assert r.topic_scores["/a"].score == 91
+
+    def test_a_gap_is_not_also_a_rate_drop(self):
+        """Would catch: one 2 s outage listed twice, as a gap and as a rate of 0.5 Hz."""
+        th = report({"/a": silent(every(100, 30), 10, 12)}).topic_scores["/a"]
+        assert [i.check_name for i in th.issues] == ["time_gaps"]
+
+
+class TestNoFalseAlarms:
+    def test_events_get_one_note_and_no_gaps(self):
+        """Would catch: a topic of events scoring 48 with 'increase buffer size'."""
+        bursts = np.concatenate([every(20, 0.5, start=2 * k) for k in range(15)])
+        r = report({**REF, "/events": bursts})
+        th = r.topic_scores["/events"]
+        (note,) = th.issues
+        assert note.severity is Severity.INFO and "15 bursts of about 10" in note.message
+        assert th.score == r.score == 100 and r.recommendations == []
+
+    def test_an_irregular_topic_gets_one_note_and_no_gaps(self):
+        """Would catch: /rosout scoring 49 because log lines don't come at a rate."""
+        t = T0 + (np.sort(np.random.default_rng(3).uniform(0, 30, 80)) * SEC).astype(np.int64)
+        r = report({**REF, "/rosout": t})
+        (note,) = r.topic_scores["/rosout"].issues
+        assert note.severity is Severity.INFO and "steady rate" in note.message
+        assert r.topic_scores["/rosout"].score == 100 and r.recommendations == []
+
+    @pytest.mark.parametrize("topic", ["/tf_static", "/map", "/robot_description", "/robot1/tf_static"])
+    @pytest.mark.parametrize("n", [1, 3, 12])
+    def test_latched_topics(self, topic, n):
+        """Would catch: three /tf_static messages at the start scoring 85 for not
+        spanning the recording."""
+        th = report({**REF, topic: every(20, n / 20)}).topic_scores[topic]
+        assert (th.score, th.issues) == (100, [])
+
+    @pytest.mark.parametrize("hz,n", [(1, 3), (1, 10), (0.2, 6)])
+    def test_the_last_message_of_a_slow_topic_comes_before_the_end(self, hz, n):
+        """Would catch: a 1 Hz topic of a 10 s bag that 'ends 1.0s before bag end',
+        and a 3-message one with 'rate dropped' and a score of 75."""
+        slow = every(hz, n / hz)
+        th = report({"/ref": every(100, n / hz), "/slow": slow}).topic_scores["/slow"]
+        assert (th.score, th.issues) == (100, [])
+
+    def test_the_demo_bag_is_clean(self, tmp_path):
+        """Would catch: `resurrector demo` scoring 99 with no issue to say why."""
+        r = BagFrame(generate_bag(tmp_path / "demo.mcap", BagConfig(duration_sec=5.0))).health_report()
+        assert r.score == 100 and r.recommendations == []
+        assert [(i.topic, i.message, i.severity) for i in r.issues] == [
+            ("/tf", "Recorded no messages", Severity.INFO)]
+
+
+class TestPartialTopics:
+    def test_ends_early_and_starts_late_get_their_own_advice(self):
+        """Would catch: a sensor that died told to 'start all nodes' first."""
+        r = report({**REF, "/died": every(100, 3), "/late": every(100, 15, start=15)})
+        died, late = r.topic_scores["/died"], r.topic_scores["/late"]
+        assert "ends 27.0s before bag end" in died.issues[0].message
+        assert "starts 15.0s after bag start" in late.issues[0].message
+        assert died.score < late.score < 100
+        (about_late, about_died) = r.recommendations
+        assert "/late started late" in about_late and "Start all nodes" in about_late
+        assert "/died stopped" in about_died and "Start all nodes" not in about_died
+
+    def test_a_topic_without_messages_is_noted_and_left_out_of_the_average(self):
+        """Would catch: a sensor dead for the whole recording scoring 100, unmentioned,
+        and raising the bag's average."""
+        r = report({"/dead": np.array([], dtype=np.int64), "/a": silent(every(100, 30), 10, 20)})
+        dead = r.topic_scores["/dead"]
+        assert dead.empty and [(i.message, i.severity) for i in dead.issues] == [
+            ("Recorded no messages", Severity.INFO)]
+        assert r.score == r.topic_scores["/a"].score == 66
+
+    def test_a_bag_without_messages_scores_zero(self):
+        r = HealthChecker().run_all_checks({"/a": []}, None, 0, 0)
+        assert r.score == 0 and r.errors[0].message == "The bag has no messages"
+
+
+class TestSizes:
+    def test_one_odd_message_is_named_and_a_lasting_change_costs_more(self):
+        t = every(10, 30)
+        odd, step = np.full(300, 1000), np.full(300, 1000)
+        odd[150], step[200:] = 9, 100
+        r = report({"/odd": t, "/step": t}, sizes={"/odd": odd, "/step": step})
+        assert "1 message with abnormal size (9 to 1000 bytes" in r.topic_scores["/odd"].issues[0].message
+        assert "100 messages with abnormal size" in r.topic_scores["/step"].issues[0].message
+        assert r.topic_scores["/step"].score < r.topic_scores["/odd"].score < 100
+
+    def test_a_type_with_lists_changes_size_all_the_time(self):
+        """Would catch: diagnostics and markers called corrupt for having more to say."""
+        sizes = np.where(np.arange(300) % 7 == 0, 1600, 800)
+        th = report({"/diagnostics": every(10, 30)}, sizes={"/diagnostics": sizes}).topic_scores["/diagnostics"]
+        assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
+
+
+def test_a_silence_shared_by_every_topic_is_the_recorder():
+    """Would catch: a paused recorder told as N sensor faults, or one sensor's gap
+    called a clock jump."""
+    a, b = every(100, 60), every(10, 60)
+    shared = report({"/a": silent(a, 20, 30), "/b": silent(b, 20, 30)})
+    (jump,) = [i for i in shared.issues if i.topic is None]
+    assert "Clock jump of 10.01s" in jump.message and "every topic is silent" in jump.message
+    alone = report({"/a": silent(a, 20, 30), "/b": b})
+    assert [i for i in alone.issues if i.topic is None] == []
+
+
+DAMAGE = {
+    "clean": every(100, 30),
+    "one drop": np.delete(every(100, 30), 1500),
+    "many drops": np.delete(every(100, 30), slice(5, 2900, 40)),
+    "gap": silent(every(100, 30), 10, 12),
+    "slow": np.delete(every(100, 30), slice(1001, 1500, 2)),
+    "late": every(100, 20, start=10),
+    "early": every(100, 20),
+    "backwards": np.concatenate([every(100, 15), every(100, 15, start=14.9)]),
+    "few": every(1, 8),
+}
+
+
+@pytest.mark.parametrize("name", DAMAGE)
+def test_under_100_there_is_always_an_issue(name):
+    """Would catch: 99/100 with nothing to explain it."""
+    r = report({**REF, "/a": DAMAGE[name]}, sec=30)
+    th = r.topic_scores["/a"]
+    assert (th.score < 100) == (name not in ("clean", "few"))
+    assert any(i.severity is not Severity.INFO for i in th.issues) == (th.score < 100) or name == "one drop"
+    assert th.issues or th.score == 100
+    for result in th.results:
+        assert result.passed == (result.score == 100)
+
+
+# ---------------------------------------------------------------- bags
+
+
+HEADER_DEF = b"""std_msgs/Header header
+float64 x
+================================================================================
+MSG: std_msgs/Header
+builtin_interfaces/Time stamp
+string frame_id
+"""
+
+
+def write_bag(path, messages, *, stamped=(), channels=None, **writer):
+    """``messages``: ``(topic, log_time, stamp or None)`` in the order to write
+    them. ``channels`` maps a topic to a list picking each message's channel."""
+    with open(path, "wb") as f:
+        w = Writer(f, **writer)
+        w.start(profile="ros2", library="test")
+        plain = w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data\n")
+        header = w.register_schema("test_msgs/msg/Stamped", "ros2msg", HEADER_DEF)
+        ids: dict = {}
+        for k, (topic, t, stamp) in enumerate(messages):
+            key = (topic, channels[topic][k] if channels and topic in channels else 0)
+            if key not in ids:
+                ids[key] = w.register_channel(topic, "cdr", header if topic in stamped else plain)
+            data = b"\x00\x01\x00\x00"
+            if topic in stamped:
+                data += struct.pack("<iII", stamp // SEC, stamp % SEC, 1) + b"\x00" * 4
+            w.add_message(ids[key], int(t), data + struct.pack("<d", 0.0), int(t))
+        w.finish()
+    return path
+
+
+FILES = {
+    "chunked": {"chunk_size": 4096},
+    "uncompressed": {"chunk_size": 4096, "compression": CompressionType.NONE},
+    "no chunks": {"use_chunking": False},
+    "no index": {"index_types": IndexType.NONE},
+}
+
+
+class TestOrder:
+    @pytest.mark.parametrize("kind", FILES)
+    def test_log_times_that_step_back_in_the_file(self, tmp_path, kind):
+        """Would catch: the check reading messages sorted by log time, where none
+        can step back: 10 swapped pairs scored 100 with no issue."""
+        t = every(100, 30).tolist()
+        for i in range(500, 1500, 100):
+            t[i], t[i + 1] = t[i + 1], t[i]
+        bag = write_bag(tmp_path / "ooo.mcap", [("/a", x, None) for x in t], **FILES[kind])
+        r = BagFrame(bag).health_report()
+        issues = r.topic_scores["/a"].issues
+        assert [i.message for i in issues] == ["Out-of-order timestamp: jumped backwards by 10.0ms"] * 10
+        assert issues[0].start_time_sec == pytest.approx(T0 / SEC + 5.01)
+        assert r.score < 100 and "out-of-order" in r.recommendations[0]
+
+    @pytest.mark.parametrize("kind", FILES)
+    def test_header_stamps_that_step_back(self, tmp_path, kind):
+        """Would catch: header.stamp never read: a clock set back 0.5 s, 30 times,
+        scored 100 with no issue."""
+        t = every(100, 30).tolist()
+        bag = write_bag(tmp_path / "stamp.mcap", [
+            ("/imu", x, x - (SEC // 2 if i % 100 == 50 else 0)) for i, x in enumerate(t)],
+            stamped={"/imu"}, **FILES[kind])
+        r = BagFrame(bag).health_report()
+        (issue,) = r.topic_scores["/imu"].issues
+        assert issue.message == "header.stamp went backwards 30 times, by up to 490.0ms"
+        assert issue.check_name == "timestamp_ordering" and issue.severity is Severity.WARNING
+        assert r.score < 100 and "header.stamp" in r.recommendations[0]
+
+    def test_microseconds_and_unset_stamps_are_not_faults(self, tmp_path):
+        """Would catch: a multi-threaded recorder's 0.1 ms swaps (248 on /tf of one
+        real bag) or stamps left at 0 called a clock fault."""
+        t = every(100, 30).tolist()
+        t[1000] = t[1001] + 100_000
+        bag = write_bag(tmp_path / "b.mcap", [("/a", x, 0 if i % 2 else x) for i, x in enumerate(t)],
+                        stamped={"/a"})
+        assert BagFrame(bag).health_report().topic_scores["/a"].issues == []
+
+    def test_each_publisher_of_a_topic_has_its_own_clock(self, tmp_path):
+        """Would catch: two nodes on one topic, one with a stale clock, called a
+        stamp going back 1,500 times."""
+        t = every(100, 30).tolist()
+        messages = [("/tf", x, x - (SEC // 10 if i % 2 else 0)) for i, x in enumerate(t)]
+        two = write_bag(tmp_path / "two.mcap", messages, stamped={"/tf"},
+                        channels={"/tf": [i % 2 for i in range(len(t))]})
+        assert BagFrame(two).health_report().score == 100
+        # On one channel nothing says they are two: a note, without a cost.
+        one = write_bag(tmp_path / "one.mcap", messages, stamped={"/tf"})
+        r = BagFrame(one).health_report()
+        assert r.score == 100 and [i.severity for i in r.issues] == [Severity.INFO]
+        assert "several nodes" in r.issues[0].message
+
+    def test_iter_timing_is_file_order_with_stamps(self, tmp_path):
+        t = every(100, 1).tolist()
+        t[50], t[51] = t[51], t[50]
+        wrote = [(topic, x, x - 5 if topic == "/imu" else None) for x in t for topic in ("/imu", "/x")]
+        for kind, options in FILES.items():
+            bag = write_bag(tmp_path / f"{kind}.mcap", wrote, stamped={"/imu"}, **options)
+            got = [(topic, x, stamp) for topic, x, _, stamp in parse_bag(bag).iter_timing()]
+            assert got == wrote, kind
+
+
+class TestTypicalTiming:
+    @pytest.mark.parametrize("kind", FILES)
+    def test_is_the_median_interval_and_size(self, tmp_path, kind):
+        t = silent(every(200, 60), 20, 35).tolist()
+        bag = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
+        want = {"/a": (5_000_000.0, 12.0)} if kind in ("chunked", "uncompressed") else {}
+        assert parse_bag(bag).typical_timing() == want  # no index: the pass itself finds it
+
+    def test_a_topic_that_starts_slow_is_judged_by_its_usual_rate(self, tmp_path):
+        """Would catch: the first 1,024 intervals taken for the whole topic: a
+        minute at 40 Hz, then 100 Hz, where 20 ms intervals went unseen."""
+        slow, fast = every(40, 60), every(100, 60, start=60)
+        fast = np.delete(fast, slice(50, None, 100))
+        bag = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in [*slow, *fast]], chunk_size=4096)
+        th = BagFrame(bag).health_report().topic_scores["/a"]
+        assert th.issues[0].details["expected_hz"] == pytest.approx(100)
+        assert th.issues[-1].details["missing"] == 60
+
+
+@pytest.fixture(scope="module", params=["uncompressed", "no index"])
+def sliceable(request, tmp_path_factory):
+    topics = {
+        "/ref": every(100, 60),
+        "/quiet": silent(every(100, 60), 18, 32),   # silent over 20 s and 30 s
+        "/late": every(100, 35, start=25),
+        "/died": every(100, 25),
+        "/faster": np.concatenate([every(100, 30), every(200, 30, start=30)]),
+        "/once": every(1, 2),
+    }
+    messages = sorted((int(t), topic) for topic, times in topics.items() for t in times)
+    return BagFrame(write_bag(tmp_path_factory.mktemp("slice") / "b.mcap",
+                              [(topic, t, None) for t, topic in messages], **FILES[request.param]))
+
+
+class TestTimeSlices:
+    """``bf.time_slice(a, b).health_report()`` judges what lies in the slice."""
+
+    def test_an_edge_is_not_a_late_start_or_an_early_end(self, sliceable):
+        """Would catch: a slice whose edge falls in a topic's silence told that the
+        topic started late, with 'Start all nodes before recording begins'."""
+        for a, b in [(0, 20), (30, 60), (5, 15)]:
+            r = sliceable.time_slice(a, b).health_report()
+            assert r.topic_scores["/quiet"].score == 100 and r.topic_scores["/quiet"].issues == []
+            assert r.topic_scores["/ref"].issues == [] and r.recommendations == []
+
+    def test_a_topic_that_began_or_ended_inside_is_told(self, sliceable):
+        r = sliceable.time_slice(20, 40).health_report()
+        messages = {t: [i.message for i in r.topic_scores[t].issues] for t in ("/late", "/died")}
+        if sliceable.metadata.topics[0].first_time_ns is None:  # no index to tell when a topic began
+            assert messages == {"/late": [], "/died": []}
+        else:
+            assert messages == {"/late": ["Topic starts 5.0s after time slice start"],
+                                "/died": ["Topic ends 15.0s before time slice end"]}
+
+    def test_the_slice_has_its_own_usual_interval(self, sliceable):
+        """Would catch: a slice judged by the rate of the whole bag: the first half
+        of a topic that later doubles its rate read as 30 s of rate drop."""
+        for a, b in [(0, 29), (31, 60)]:
+            assert sliceable.time_slice(a, b).health_report().topic_scores["/faster"].issues == []
+
+    def test_a_topic_with_messages_elsewhere_did_record_some(self, sliceable):
+        r = sliceable.time_slice(10, 15).health_report()
+        assert [i.message for i in r.topic_scores["/once"].issues] == ["No messages in this time slice"]
+        assert r.topic_scores["/once"].empty and r.score == 100
+
+    def test_reads_only_the_slice(self, sliceable):
+        lo, hi = T0 + 20 * SEC, T0 + 31 * SEC
+        parser = sliceable._parser
+        got = list(parser.iter_timing(lo, hi))
+        assert got == [m for m in parser.iter_timing() if lo <= m[1] < hi] and got
+        if typical := parser.typical_timing(lo, hi):
+            assert {t: ns for t, (ns, _) in typical.items()} == dict.fromkeys(
+                ("/ref", "/late", "/died", "/faster"), 10_000_000.0)
+
+
+@pytest.fixture(scope="module")
+def suite(tmp_path_factory):
+    bags = generate_test_suite(tmp_path_factory.mktemp("suite"))
+    return {name: BagFrame(path).health_report() for name, path in bags.items()}
+
+
+class TestPlantedFaults:
+    """Each fault resurrector.demo.sample_bag plants is found, and only there."""
+
+    @staticmethod
+    def topics_with_faults(r) -> set[str]:
+        return {i.topic for i in r.issues if i.severity is not Severity.INFO}
+
+    def test_dropped_lidar(self, suite):
+        th = suite["dropped"].topic_scores["/lidar/scan"]
+        assert self.topics_with_faults(suite["dropped"]) == {"/lidar/scan"}
+        # 21 of 100 dropped at random between 3 and 6 s: 15 in gaps and drops, the rest in a slow stretch.
+        assert {i.check_name for i in th.issues} == {"message_rate_stability", "time_gaps"}
+        assert th.score == 79
+
+    def test_imu_gap(self, suite):
+        (gap,) = suite["gap"].topic_scores["/imu/data"].issues
+        assert self.topics_with_faults(suite["gap"]) == {"/imu/data"}
+        assert gap.details["estimated_missing"] == 300 and gap.severity is Severity.ERROR
+
+    def test_out_of_order(self, suite):
+        """Would catch: the bag made to show the ordering check scoring 100."""
+        r = suite["ooo"]
+        assert self.topics_with_faults(r) == {t for t in r.topic_scores if t != "/tf"}
+        assert {i.check_name for i in r.issues if i.topic != "/tf"} == {"timestamp_ordering"}
+        assert r.score < 100
+
+    def test_partial_lidar(self, suite):
+        th = suite["partial"].topic_scores["/lidar/scan"]
+        assert self.topics_with_faults(suite["partial"]) == {"/lidar/scan"}
+        assert [i.message.split()[1] for i in th.issues] == ["starts", "ends"]
+
+    def test_healthy_ones(self, suite):
+        assert suite["healthy"].score == suite["short"].score == 100
