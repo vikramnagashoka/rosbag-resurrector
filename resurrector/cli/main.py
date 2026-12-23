@@ -1538,8 +1538,10 @@ def report(
         help="A known-good bag to diff against. Adds a 'diff vs baseline' "
              "section. e.g. --baseline good_run.mcap")] = None,
     use_llm: Annotated[bool, typer.Option("--llm",
-        help="Use the AI copilot for the narrative (needs [copilot] + "
-             "ANTHROPIC_API_KEY). Falls back to rule-based otherwise.")] = False,
+        help="Have a Claude model write the summary (needs [copilot] + "
+             "ANTHROPIC_API_KEY). Sends topic names and types, counts, rates, health issues and "
+             "the bag's file name to Anthropic. If it can't, the summary is rule-based "
+             "and a line says why.")] = False,
     json_output: Annotated[Optional[Path], json_option(
         "Also write the report's findings as JSON: the window, the probable "
         "cause, how sure it is and why, per-topic activity, health issues, the baseline diff "
@@ -1601,6 +1603,8 @@ def report(
         f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
         f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
     )
+    if result.sections["narrative_note"]:
+        err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])}[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
 

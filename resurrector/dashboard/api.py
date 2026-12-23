@@ -484,18 +484,21 @@ async def diff_bags_api(
 
 
 @app.get("/api/bags/{bag_id}/explain")
-async def explain_time_range_api(
+def explain_time_range_api(
     bag_id: int,
     start_sec: float = Query(description="Window start, seconds from bag start"),
     end_sec: float = Query(description="Window end, seconds from bag start"),
-    use_llm: bool = Query(default=True, description="Use the LLM narrative if available"),
+    use_llm: bool | None = Query(default=None, description=(
+        "Leave out to use the AI narrative when it's set up; true to be told what's missing; false for the rule-based one")),
 ) -> dict[str, Any]:
     """Grounded 'explain this time range' for the Scene/Plot brush selection.
 
     Gathers real per-topic activity + overlapping health findings for the
     window and returns a narrative grounded in that evidence (LLM when the
     [copilot] extra + ANTHROPIC_API_KEY are present, otherwise a deterministic
-    rule-based summary). The raw evidence is included for citation display.
+    rule-based summary, with ``note`` saying why if the LLM failed). The raw
+    evidence is included for citation display. Not ``async``: waiting for the
+    LLM must not hold up the other pages.
     A window that ends before it starts, or lies outside the bag, is a 400.
     """
     index = _get_index()
@@ -516,12 +519,13 @@ async def explain_time_range_api(
 
 
 @app.get("/api/bags/{bag_id}/report")
-async def incident_report_api(
+def incident_report_api(
     bag_id: int,
     start_sec: float = Query(description="Window start, seconds from bag start"),
     end_sec: float = Query(description="Window end, seconds from bag start"),
     fmt: str = Query(default="html", description="html | md"),
-    use_llm: bool = Query(default=True, description="Use the LLM narrative if available"),
+    use_llm: bool | None = Query(default=None, description=(
+        "Leave out to use the AI narrative when it's set up; true to be told what's missing; false for the rule-based one")),
 ) -> Any:
     """Generate a shareable incident report for the brushed window.
 

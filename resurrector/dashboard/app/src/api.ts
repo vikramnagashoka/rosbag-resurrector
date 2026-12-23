@@ -373,6 +373,7 @@ export interface ExplainEvidenceTopic {
 export interface ExplainResult {
   narrative: string
   source: 'llm' | 'rule_based'
+  note: string | null  // why there's no AI narrative though it's set up, or that it's cut short
   start_sec: number
   end_sec: number
   evidence: {
@@ -593,9 +594,10 @@ export const api = {
     request<SearchIndexStatus>('GET', `/api/search/index-status`),
   getCapabilities: () =>
     request<CapabilityMap>('GET', `/api/system/capabilities`),
-  explainTimeRange: (bagId: number, startSec: number, endSec: number, useLlm = true) =>
+  // The server uses the AI narrative when it's set up there.
+  explainTimeRange: (bagId: number, startSec: number, endSec: number) =>
     request<ExplainResult>('GET', `/api/bags/${bagId}/explain`, {
-      query: { start_sec: startSec, end_sec: endSec, use_llm: useLlm },
+      query: { start_sec: startSec, end_sec: endSec },
     }),
 
   // Annotations
