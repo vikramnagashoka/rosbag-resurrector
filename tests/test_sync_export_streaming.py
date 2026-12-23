@@ -315,6 +315,162 @@ def test_synced_hdf5_zarr_bool_column_unmatched_after_first_chunk(
 
 
 # ---------------------------------------------------------------------------
+# A field that starts after the messages the synced table takes its columns
+# from. Same outcome as without sync: HDF5, Zarr and .npz keep it, CSV and
+# Parquet name it and fail.
+# ---------------------------------------------------------------------------
+
+LATE_ROWS = 120
+LATE_FROM = 75  # velocity is [] before this message
+LATE_TOPICS = ["/imu/data", "/joint_states"]
+
+
+@pytest.fixture(scope="module")
+def late_bag(tmp_path_factory) -> Path:
+    from mcap.writer import Writer
+
+    from resurrector.demo.sample_bag import _encode_joint_state
+
+    path = tmp_path_factory.mktemp("late") / "late.mcap"
+    with open(path, "wb") as f:
+        writer = Writer(f)
+        writer.start(profile="ros2", library="resurrector-test")
+        channels = {}
+        for topic, msg_type in [("/imu/data", "sensor_msgs/msg/Imu"),
+                                ("/joint_states", "sensor_msgs/msg/JointState")]:
+            sid = writer.register_schema(
+                name=msg_type, encoding="ros2msg", data=SCHEMAS[msg_type]["data"].encode(),
+            )
+            channels[topic] = writer.register_channel(
+                topic=topic, message_encoding="cdr", schema_id=sid,
+            )
+        for i in range(LATE_ROWS):
+            t = BASE_TIME_NS + i * 10_000_000
+            writer.add_message(channels["/imu/data"], log_time=t, publish_time=t, data=_encode_imu_at(t))
+            writer.add_message(
+                channels["/joint_states"], log_time=t, publish_time=t,
+                data=_encode_joint_state(t // 10**9, t % 10**9, ["a"], [float(i)],
+                                         [i * 2.0] if i >= LATE_FROM else [], [1.0]),
+            )
+        writer.finish()
+    return path
+
+
+@pytest.fixture
+def late_setup(monkeypatch):
+    """Streaming engine, 16-row chunks, columns from the first 32 messages."""
+    monkeypatch.setattr(sync_module, "LARGE_TOPIC_THRESHOLD", 5)
+    monkeypatch.setattr(sync_module, "_MIN_READ_CHUNK", 1)
+    monkeypatch.setattr(sync_module, "SYNC_CHUNK_SIZE", 16)
+    monkeypatch.setattr(sync_module, "SCHEMA_ROWS", 32)
+    monkeypatch.setattr(export_module, "CHUNK_SIZE", 50)
+
+
+VEL = "joint_states__velocity.0"
+
+
+@pytest.mark.parametrize("hz", [None, 50.0])
+@pytest.mark.parametrize("fmt", ["hdf5", "zarr", "numpy"])
+def test_synced_export_keeps_a_field_that_starts_late(late_bag, tmp_path, late_setup, fmt, hz):
+    """Would catch: the field dropped with a log line and exit 0, or the
+    downsampler failing where the chunks gain a column."""
+    if fmt == "zarr":
+        pytest.importorskip("zarr")
+    bf = BagFrame(late_bag)
+    expected = bf.sync(LATE_TOPICS, engine="eager")
+    if hz:
+        expected = downsample_temporal(expected, hz)
+    Exporter().export(
+        bag_frame=bf, topics=LATE_TOPICS, format=fmt, output_dir=str(tmp_path),
+        sync=True, downsample_hz=hz,
+    )
+    if fmt == "numpy":
+        with np.load(tmp_path / "synced.npz") as z:
+            got = {k: z[k] for k in z.files}
+    else:
+        got = _read_columns(tmp_path, fmt)
+    assert set(got) == set(expected.columns)
+    assert np.isfinite(got[VEL]).sum() == expected[VEL].is_not_nan().sum() > 0
+    _assert_written_like(got, expected, {c for c, dt in expected.schema.items() if dt == pl.String})
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "csv"])
+def test_synced_table_export_fails_naming_a_field_that_starts_late(late_bag, tmp_path, late_setup, fmt):
+    """The README's promise for CSV and Parquet. Would catch: exit 0 with
+    the column missing."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    result = CliRunner().invoke(app, [
+        "export", str(late_bag), "-t", LATE_TOPICS[0], "-t", LATE_TOPICS[1],
+        "-f", fmt, "-o", str(tmp_path / "out"), "--sync", "nearest",
+    ])
+    flat = " ".join(result.output.split())
+    assert result.exit_code == 1, result.output
+    assert VEL in result.output.replace("\n", "")
+    assert f"first appears at row {LATE_FROM}," in flat
+    assert "export to HDF5 or Zarr" in flat
+    path = tmp_path / "out" / f"synced.{fmt}"
+    got = pl.read_parquet(path) if fmt == "parquet" else pl.read_csv(path)
+    assert got.height == LATE_ROWS and VEL not in got.columns
+
+
+def test_random_split_of_a_synced_table_keeps_a_late_field(late_bag, tmp_path, late_setup):
+    BagFrame(late_bag).export(
+        topics=LATE_TOPICS, format="hdf5", output=str(tmp_path), sync=True,
+        split={"train": 0.5, "val": 0.5}, split_strategy="random",
+    )
+    values = np.concatenate([_read_columns(tmp_path / s, "hdf5")[VEL] for s in ("train", "val")])
+    assert sorted(values[np.isfinite(values)]) == [i * 2.0 for i in range(LATE_FROM, LATE_ROWS)]
+
+
+# ---------------------------------------------------------------------------
+# Zarr: small chunks are gathered to whole Zarr chunks before appending.
+# ---------------------------------------------------------------------------
+
+
+def test_in_chunks_of_recuts_rows_and_never_joins_different_columns():
+    from resurrector.core.export import _in_chunks_of
+
+    def frame(start, n, **extra):
+        return pl.DataFrame({"i": list(range(start, start + n)), **{k: [v] * n for k, v in extra.items()}},
+                            schema={"i": pl.Int64, **{k: pl.Float64 for k in extra}})
+
+    chunks = [frame(0, 3), frame(3, 0), frame(3, 4), frame(7, 12), frame(19, 2), frame(21, 6, y=1.0)]
+    out = list(_in_chunks_of(chunks, 5))
+    assert [c.height for c in out] == [5, 5, 5, 5, 1, 5, 1]
+    assert [i for c in out for i in c["i"]] == list(range(27))
+    assert [c.columns for c in out][-3:] == [["i"], ["i", "y"], ["i", "y"]]
+    assert [c.height for c in _in_chunks_of([frame(0, 0)], 5)] == [0]  # its columns still reach the file
+    assert list(_in_chunks_of([], 5)) == []
+
+
+def test_zarr_appends_whole_chunks_for_a_synced_export(bag, tmp_path, monkeypatch, small_chunks):
+    """Would catch: a 64-row append five times into each 320-row Zarr
+    chunk, which rewrites the chunk file each time (21% slower on a
+    1M-row bag)."""
+    pytest.importorskip("zarr")
+    monkeypatch.setattr(export_module, "CHUNK_SIZE", 320)
+    heights: list[int] = []
+    real = export_module._write_numpy_columns
+
+    def spy(chunks, append):
+        def tap():
+            for chunk in chunks:
+                heights.append(chunk.height)
+                yield chunk
+        return real(tap(), append)
+
+    monkeypatch.setattr(export_module, "_write_numpy_columns", spy)
+    bf = BagFrame(bag)
+    Exporter().export(bag_frame=bf, topics=TOPICS, format="zarr", output_dir=str(tmp_path), sync=True)
+    rows = bf.sync(TOPICS).height
+    assert heights == [320] * (rows // 320) + ([rows % 320] if rows % 320 else [])
+    assert len(_read_columns(tmp_path, "zarr")["timestamp_ns"]) == rows
+
+
+# ---------------------------------------------------------------------------
 # iter_downsample_temporal == downsample_temporal on the concatenation,
 # for any chunking. Duplicate timestamps on chunk boundaries are the
 # tricky case: the nearest-row pick must still land on the first of a
@@ -379,3 +535,25 @@ def test_iter_downsample_is_lazy():
     first = next(it)
     assert first.height > 0
     assert pulled == [0]
+
+
+def test_sync_error_is_one_line_from_the_cli(late_bag, tmp_path, late_setup, monkeypatch):
+    """Would catch: a traceback when a sync error stops an export, and
+    nothing said about the file it had started."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from resurrector.core.exceptions import SyncSchemaDriftError
+
+    def stop(*args, **kwargs):
+        raise SyncSchemaDriftError(topic_name="/joint_states", column="mode", expected="String", got="Int64")
+        yield
+
+    monkeypatch.setattr(sync_module, "_streaming_chunks", stop)
+    out = tmp_path / "out"
+    result = CliRunner().invoke(app, ["export", str(late_bag), "-t", LATE_TOPICS[0], "-t", LATE_TOPICS[1],
+                                      "-f", "hdf5", "-o", str(out), "--sync", "nearest"])
+    flat = " ".join(result.output.split())
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Export failed: Topic '/joint_states' column 'mode' changed dtype" in flat
+    assert "Leave '/joint_states' out of the sync" in flat and "may be incomplete" in flat

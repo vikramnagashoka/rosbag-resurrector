@@ -10,19 +10,21 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ### Performance
 
-Synced exports and the streaming sync engine use about a quarter of the
-memory, at the same speed or faster. Four 1 kHz topics from a 1.6 GB
-manipulation bag, streaming engine, MacBook Air M5:
+Syncing topics of over 1M messages takes about a quarter of the memory, at
+the same speed. Four 1 kHz topics of 1.05M messages each, MacBook Air M5,
+memory added by the call:
 
-| | Peak memory | Time |
+| | v0.9.0 | Now |
 |---|---|---|
-| `iter_synchronize` | 826 MB to 198 MB | 3.73 s to 3.30 s |
-| `export(sync=True)`, Parquet | 831 MB to 292 MB | 3.88 s to 3.40 s |
-| `export(sync=True)`, HDF5 | 781 MB to 232 MB | 4.07 s to 3.65 s |
+| `iter_synchronize` | 1,400 MB | 340 MB |
+| `export(sync=True)`, Parquet | 1,480 MB | 350 MB |
+| `export(sync=True)`, HDF5 | 1,460 MB | 350 MB |
+| `export(sync=True)`, Zarr | 1,450 MB | 400 MB |
 
-- The synced table now streams in chunks of 10,000 rows
-  (`SYNC_CHUNK_SIZE`, was 50,000). The rows are the same; only the chunk
-  boundaries move. Pass `chunk_size=` to `iter_synchronize` to change it.
+- The streaming sync engine, which these topics use, works in chunks of
+  10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
+  same; only the chunk boundaries move. Pass `chunk_size=` to
+  `iter_synchronize` to change it.
 
 ### Coding agents
 
@@ -93,6 +95,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   until a bag stops changing before indexing it, and tries again a bag
   that failed once it changes, so a bag being recorded is indexed when
   it's done.
+- `bf.sync()` and synced HDF5 and Zarr exports keep a field that starts late
+  in a topic of over 1M messages. A CSV or Parquet export can't: it now
+  exits 1 and names the field, as it does without `--sync`.
+- `export` and `dataset export` print one line for every sync error.
 - An index stays readable when the first command that creates it is
   killed before it finishes.
 - `health --format json` writes valid JSON when piped, whatever the
@@ -110,6 +116,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - `scan_path()` and `scan()` take `on_error=` and skip a file or folder
   they can't read instead of raising.
+- `iter_synchronize(late_columns="add")` adds a field that starts late to
+  the later chunks. The default leaves it out with a warning.
 - `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
   errors (`DatasetNotFoundError`, `DatasetExistsError`,
   `InvalidDatasetVersionError`, `UnreadableBagError`) live in

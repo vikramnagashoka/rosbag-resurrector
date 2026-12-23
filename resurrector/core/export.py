@@ -1056,13 +1056,17 @@ def synced_chunks(
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
     :mod:`resurrector.core.sync`) and downsampled as one stream when
-    ``downsample_hz`` is set."""
+    ``downsample_hz`` is set. A column that starts too late for the
+    table's fixed columns is added to the later chunks, so each format's
+    writer treats it as it does without sync: HDF5, Zarr and ``.npz`` keep
+    it, CSV and Parquet report it."""
     from resurrector.core import sync as sync_module
     from resurrector.core.transforms import iter_downsample_temporal
 
     views = {name: bag_frame[name] for name in topics}
     chunks = sync_module.iter_synchronize(
         views, method=sync_method, chunk_size=sync_module.SYNC_CHUNK_SIZE,
+        late_columns="add",
     )
     if downsample_hz:
         chunks = iter_downsample_temporal(chunks, downsample_hz)
@@ -1133,6 +1137,30 @@ def _transform_chunks(chunks: Iterable, downsample_hz: float | None) -> Iterator
     from resurrector.core.transforms import downsample_temporal
     for chunk in chunks:
         yield downsample_temporal(chunk, downsample_hz)
+
+
+def _in_chunks_of(chunks: Iterable, rows: int) -> Iterator:
+    """The same rows re-cut into frames of ``rows`` rows.
+
+    A frame is shorter only at the end or where the columns change, since
+    frames with different columns are never joined. Holds less than one
+    full frame plus the chunk being read.
+    """
+    held: list = []
+    n = 0
+    for chunk in chunks:
+        if held and held[0].schema != chunk.schema:
+            yield pl.concat(held)
+            held, n = [], 0
+        held.append(chunk)
+        n += chunk.height
+        while n >= rows:
+            whole = pl.concat(held)
+            yield whole[:rows]
+            n -= rows
+            held = [whole[rows:]] if n else []
+    if held:
+        yield pl.concat(held)
 
 
 def _with_final_flag(chunks: Iterable) -> Iterator[tuple]:
@@ -2110,8 +2138,10 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     ``""``; ``zarr.open(path)[col][:]`` reads them back as text. Every
     array has one row per ``timestamp_ns`` (see
     :func:`_write_numpy_columns`) and ``CHUNK_SIZE``-row Zarr chunks,
-    whatever the size of the chunk that created it. Columns that fail to
-    serialize are removed from the store and reported.
+    whatever the size of the chunk that created it. Smaller chunks (synced
+    or downsampled exports) are gathered up to that size first: Zarr
+    rewrites the last chunk file on every append that doesn't fill it.
+    Columns that fail to serialize are removed from the store and reported.
     """
     try:
         import zarr
@@ -2160,7 +2190,9 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
         if len(arr):
             arrays[col].append(arr)
 
-    rows_written, failures = _write_numpy_columns(chunks, append)
+    rows_written, failures = _write_numpy_columns(
+        _in_chunks_of(chunks, CHUNK_SIZE), append,
+    )
     for failure in failures:
         if failure.column in arrays:
             del root[failure.column]
