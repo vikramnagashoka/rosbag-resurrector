@@ -29,6 +29,7 @@ from pathlib import Path
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.paths import user_path
 from resurrector.core.streaming import stream_bucketed_minmax
 
 
@@ -83,7 +84,7 @@ def align_bags_by_offset(
 
     pieces: list[pl.DataFrame] = []
     for i, raw_path in enumerate(bag_paths):
-        path = Path(raw_path)
+        path = user_path(raw_path)
         bf = BagFrame(path)
         try:
             view = bf[topic]

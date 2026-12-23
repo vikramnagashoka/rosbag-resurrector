@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 # A rate change below this fraction is treated as noise, not a real shift.
@@ -124,7 +125,7 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         (unlike fleet QC, a pairwise diff with a missing operand is a hard
         error — there's no partial result worth returning).
     """
-    bag_a, bag_b = Path(bag_a), Path(bag_b)
+    bag_a, bag_b = user_path(bag_a), user_path(bag_b)
     if not bag_a.exists():
         raise FileNotFoundError(f"Baseline bag not found: {bag_a}")
     if not bag_b.exists():

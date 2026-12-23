@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 
 from resurrector.core.export import refuse_to_overwrite_source
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -64,8 +65,8 @@ def trim_to_mcap(
             f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
         )
 
-    source = Path(source_path)
-    output = Path(output_path)
+    source = user_path(source_path)
+    output = user_path(output_path)
 
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
@@ -200,7 +201,7 @@ def trim_to_format(
 
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
-    output_dir = Path(output_path)
+    output_dir = user_path(output_path)
     if output_dir.suffix:
         # Caller passed a file path; we need a directory for the multi-topic
         # exporter. Use the parent and let it write per-topic files.

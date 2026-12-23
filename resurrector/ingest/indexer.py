@@ -18,6 +18,7 @@ from typing import Any
 
 import duckdb
 
+from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.migrations import apply_pending
 from resurrector.ingest.parser import BagMetadata, TopicInfo
 from resurrector.ingest.scanner import ScannedFile
@@ -44,9 +45,7 @@ class BagIndex:
         across processes only when every process opens it read-only, so a
         read-only open still fails while another process holds it read-write.
         """
-        from resurrector.core.paths import default_index_path
-
-        self.db_path = Path(db_path) if db_path else default_index_path()
+        self.db_path = user_path(db_path) if db_path else default_index_path()
         self._lock = threading.Lock()
         if read_only:
             self.conn = duckdb.connect(str(self.db_path), read_only=True)
@@ -271,7 +270,7 @@ class BagIndex:
         """Get a bag by file path."""
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM bags WHERE path = ?", [str(path)]
+                "SELECT * FROM bags WHERE path = ?", [str(user_path(path))]
             ).fetchone()
             if row is None:
                 return None

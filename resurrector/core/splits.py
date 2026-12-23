@@ -24,6 +24,8 @@ import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from resurrector.core.paths import user_path
+
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
 
@@ -148,7 +150,7 @@ def split_export(
             "contiguous run of frames, and a random split scatters them. "
             "Use --split-strategy time."
         )
-    output = Path(output)
+    output = user_path(output)
     created = first_missing_dir(output)
     output.mkdir(parents=True, exist_ok=True)
     run = _split_export_time if strategy == "time" else _split_export_random

@@ -21,6 +21,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from resurrector.core.paths import user_path
+
 # Public, CC-BY-NC-4.0 sample. ~844 MB, real urban campus footage with
 # people, buildings, and indoor/outdoor scenes — CLIP-friendly content.
 DEFAULT_SAMPLE_URL = (
@@ -82,7 +84,7 @@ def download_sample(
     if target is None:
         target = Path.home() / ".resurrector" / "samples" / DEFAULT_SAMPLE_FILENAME
 
-    target = Path(target).expanduser()
+    target = user_path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if target.exists() and not force:

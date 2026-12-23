@@ -30,6 +30,7 @@ from typing import Iterator
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import Message, TopicInfo
 
 
@@ -133,7 +134,7 @@ class ConcatenatedBagFrame:
                 f"mode must be 'time' or 'index'; got {mode!r}"
             )
         self._mode = mode
-        self._bag_paths = [Path(p) for p in bag_paths]
+        self._bag_paths = [user_path(p) for p in bag_paths]
         self._bag_frames = [BagFrame(p) for p in self._bag_paths]
         self._bag_ids = list(bag_ids) if bag_ids else list(range(len(self._bag_paths)))
         self._labels = (

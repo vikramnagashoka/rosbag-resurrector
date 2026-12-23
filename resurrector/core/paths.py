@@ -31,6 +31,18 @@ ALLOWED_ROOTS_ENV = "RESURRECTOR_ALLOWED_ROOTS"
 ROS_INSTALL_ROOT = Path("/opt/ros")
 
 
+def user_path(path: str | os.PathLike) -> Path:
+    """``path`` as a :class:`~pathlib.Path`, with a leading ``~`` as the home folder.
+
+    Every public function and CLI option that takes a path goes through
+    this. Only a shell expands ``~``, and not in ``--output=~/out``: a
+    notebook or a config passes it on, and opening it as is fails or, for
+    an output, writes into a new folder named ``~``. A name that only
+    starts with the character (``~$draft.mcap``) is left alone.
+    """
+    return Path(os.path.expanduser(path))
+
+
 def resurrector_home() -> Path:
     """The folder Resurrector keeps its state in (``RESURRECTOR_HOME``, default ``~/.resurrector``)."""
     raw = os.environ.get(HOME_ENV, "").strip()

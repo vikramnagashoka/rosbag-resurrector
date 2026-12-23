@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import parse_bag
 from resurrector.core.exceptions import (
@@ -789,7 +790,7 @@ class Exporter:
         check_topics(bag_frame, topics)
         if not topics:
             raise ValueError("No topics selected, so nothing was exported.")
-        output_path = Path(output_dir)
+        output_path = user_path(output_dir)
 
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
@@ -941,7 +942,7 @@ class Exporter:
             raise ValueError(_no_frames(topic_view))
 
         safe_name = topic_view.name.lstrip("/").replace("/", "_")
-        frames_dir = Path(output_dir) / safe_name
+        frames_dir = user_path(output_dir) / safe_name
         frames_dir.mkdir(parents=True, exist_ok=True)
         listing = frames_dir / "timestamps.csv"
         _remove_listed_frames(listing)
@@ -1010,7 +1011,7 @@ class Exporter:
         first = next(frames, None)
         if first is None:
             raise ValueError(_no_frames(topic_view))
-        output_file = Path(output_path)
+        output_file = user_path(output_path)
         refuse_to_overwrite_source(output_file, topic_view._bag_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
         if fps is None:
@@ -1084,7 +1085,7 @@ def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None
 
     Opening it for writing would empty the recording before it was read.
     """
-    out = Path(output)
+    out = user_path(output)
     for source in sources:
         try:
             same = out.exists() and os.path.samefile(out, source)
