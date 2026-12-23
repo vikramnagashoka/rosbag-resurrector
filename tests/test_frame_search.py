@@ -9,6 +9,7 @@ test_vision.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import threading
 import time
 import types
 
+import httpx
 import numpy as np
 import pytest
 from typer.testing import CliRunner
@@ -412,3 +414,113 @@ class TestCommands:
         monkeypatch.setattr(vision, "CLIPEmbedder", Offline)
         err = run("index-frames", bag, exit_code=1).stderr
         assert err.startswith("The CLIP model clip-ViT-B-32 (about 600 MB) isn't on this machine")
+
+
+class TestDashboard:
+    @pytest.fixture
+    def db(self, tmp_path, monkeypatch, bag):
+        db = tmp_path / "index.db"
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        monkeypatch.setattr(vision, "CLIPEmbedder", ColourClip)
+        monkeypatch.setattr(vision, "_shared", None)
+        monkeypatch.setattr("resurrector.dashboard.api._index_no_wait_until", 0.0)
+        index = BagIndex(db)
+        bag_id = add_to_index(index, bag)
+        FrameSearchEngine(index, ColourClip()).index_bag(bag_id, bag, topic="/front")
+        index.close()
+        return db
+
+    @pytest.fixture
+    def get(self, db):
+        from fastapi.testclient import TestClient
+
+        from resurrector.dashboard.api import app
+        return TestClient(app).get
+
+    def test_frames_and_clips(self, get):
+        body = get("/api/search/frames", params={"q": "red", "top_k": 2, "min_similarity": 0.8}).json()
+        assert len(body["results"]) == 2 < body["total"]
+        r = body["results"][0]
+        assert (r["bag_name"], r["topic"]) == ("bag.mcap", "/front") and 8 <= r["offset_sec"] < 11
+        assert r["timestamp_ns"] == T0 + round(r["offset_sec"] * 1e9)
+        assert get(r["thumbnail_url"]).status_code == 200
+        body = get("/api/search/frames", params={"q": "red", "clips": True}).json()
+        [c] = body["results"]
+        assert body["total"] == 1 and c["start_offset_sec"] == 8.0 and c["end_offset_sec"] < 11
+        assert get(c["thumbnail_url"]).status_code == 200
+
+    def test_a_partly_indexed_bag_is_still_to_do(self, get):
+        """Would catch: a bag with one camera of two indexed listed as done, so a search
+        that can't see the other camera looks complete."""
+        status = get("/api/search/index-status").json()
+        assert [b["missing_topics"] for b in status["unindexed_bags"]] == [["/rear"]]
+        assert len(status["indexed_bags"]) == 1
+        bag_id = status["indexed_bags"][0]["bag_id"]
+        assert get(f"/api/bags/{bag_id}/frame-index-status").json()["topics_missing"] == ["/rear"]
+
+    def test_model_not_downloaded(self, get, monkeypatch):
+        """Would catch: a 500 "Internal Server Error" for a machine without internet."""
+        class Offline(ColourClip):
+            def embed_text(self, text):
+                raise ClipModelError("clip-ViT-B-32")
+
+        monkeypatch.setattr(vision, "CLIPEmbedder", Offline)
+        r = get("/api/search/frames", params={"q": "red"})
+        assert r.status_code == 503 and r.json()["detail"]["kind"] == "clip_model_unavailable"
+        assert "Connect to the internet" in r.json()["detail"]["message"]
+
+    def test_a_slow_search_doesnt_hold_up_other_requests(self, db, monkeypatch):
+        """Would catch: every page frozen while the first search loads CLIP."""
+        from resurrector.dashboard.api import app
+
+        started, other_done = threading.Event(), threading.Event()
+
+        class Slow(ColourClip):
+            def embed_text(self, text):
+                started.set()
+                assert other_done.wait(20), "the other request had to wait for the search"
+                return super().embed_text(text)
+
+        monkeypatch.setattr(vision, "CLIPEmbedder", Slow)
+
+        async def both():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1") as c:
+                search = asyncio.create_task(c.get("/api/search/frames", params={"q": "red"}))
+                while not started.is_set():
+                    await asyncio.sleep(0.01)
+                bags = await c.get("/api/bags")
+                other_done.set()
+                return bags.status_code, (await search).status_code
+
+        assert asyncio.run(both()) == (200, 200)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the PID comes from DuckDB on POSIX")
+    def test_an_index_in_use_is_named_and_a_brief_hold_is_waited_out(self, get, db):
+        """Would catch: 500s on every page while another command has the index, even for
+        the moment `index-frames` stores a camera."""
+        def hold(sec):
+            p = subprocess.Popen([sys.executable, "-c",
+                                  "import duckdb, sys, time; c = duckdb.connect(sys.argv[1]); print('ready', flush=True); "
+                                  "time.sleep(float(sys.argv[2]))", str(db), str(sec)], stdout=subprocess.PIPE, text=True)
+            assert p.stdout.readline().strip() == "ready"
+            return p
+
+        with hold(0.7):
+            assert get("/api/bags").status_code == 200
+        with hold(60) as holder:
+            try:
+                for path in ("/api/bags", "/api/datasets", "/api/search/index-status", "/api/search/frames?q=red"):
+                    r = get(path)
+                    assert r.status_code == 503, path
+                    detail = r.json()["detail"]
+                    assert detail["kind"] == "index_busy" and f"(PID {holder.pid})" in detail["message"]
+            finally:
+                holder.kill()
+
+    def test_a_search_term_it_cant_read(self, get):
+        """Would catch: 500 for health:abc in the Library's search box."""
+        for path in ("/api/bags?search=health:abc", "/api/search?q=health:abc"):
+            r = get(path)
+            assert r.status_code == 400 and "health:abc" in r.json()["detail"]
+        assert get("/api/bags", params={"search": "health:>=80"}).status_code == 200

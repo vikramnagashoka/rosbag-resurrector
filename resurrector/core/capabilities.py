@@ -19,6 +19,7 @@ from __future__ import annotations
 import platform
 import shutil
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import Any
 
 
@@ -62,17 +63,12 @@ class Capability:
 
 
 def _vision_available() -> bool:
-    """True if either the local CLIP backend or the OpenAI backend is importable."""
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
-        pass
-    try:
-        import openai  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    """CLIP search needs sentence-transformers.
+
+    Presence-only: importing it pulls in torch, several seconds in which the
+    dashboard would answer nothing, and every page load asks.
+    """
+    return find_spec("sentence_transformers") is not None
 
 
 def _bridge_live_available() -> bool:

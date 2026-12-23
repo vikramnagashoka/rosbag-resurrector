@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import json
 
 logger = logging.getLogger("resurrector.dashboard.api")
 
+import duckdb
 import polars as pl
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +27,7 @@ from starlette.responses import StreamingResponse
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import (
+    ClipModelError,
     DatasetExistsError,
     InvalidDatasetVersionError,
     LeRobotFrameShapeError,
@@ -165,10 +168,44 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
         raise HTTPException(400 if e.reason == "traversal" else 403, str(e)) from e
 
 
+# How long a request waits while another process has the index open. The wait
+# holds up the other requests, so after one that failed the next ones don't
+# wait for a while.
+_INDEX_WAIT_SEC = 2.0
+_index_no_wait_until = 0.0
+
+
+def _open_index_db(cls):
+    """``cls`` (BagIndex, DatasetManager) on this dashboard's index."""
+    global _index_no_wait_until
+    db_path = os.environ.get("RESURRECTOR_DB_PATH")
+    wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
+    try:
+        return cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
+    except duckdb.IOException:
+        _index_no_wait_until = time.monotonic() + 5.0
+        raise
+
+
 def _get_index():
     from resurrector.ingest.indexer import BagIndex
-    db_path = os.environ.get("RESURRECTOR_DB_PATH")
-    return BagIndex(db_path) if db_path else BagIndex()
+    return _open_index_db(BagIndex)
+
+
+@app.exception_handler(duckdb.IOException)
+async def _index_busy_handler(request: Request, exc: duckdb.IOException) -> JSONResponse:
+    """503 naming the process that has the index open. Without it every page
+    got "Internal Server Error" and looked like an empty library."""
+    from resurrector.ingest.indexer import index_holder
+
+    holder = index_holder(exc)
+    if holder is None:
+        raise exc
+    return JSONResponse(status_code=503, content={"detail": {
+        "kind": "index_busy",
+        "message": f"The index is open in {holder}, such as resurrector watch or a Python session. "
+                   f"Close that, or try again when it's done.",
+    }})
 
 
 # --- API Routes ---
@@ -282,6 +319,13 @@ async def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[s
     }
 
 
+def _search_or_400(index, query: str) -> list[dict[str, Any]]:
+    try:
+        return index.search(query)
+    except ValueError as e:  # names the term it can't read and how to write it
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/bags")
 async def list_bags(
     search: str | None = None,
@@ -305,7 +349,7 @@ async def list_bags(
     index = _get_index()
     try:
         if search:
-            return index.search(search)
+            return _search_or_400(index, search)
         return index.list_bags(
             after=after,
             before=before,
@@ -1029,11 +1073,11 @@ async def search_bags(q: str = Query(description="Search query")) -> list[dict[s
     ``topic:/imu/data``, ``health:>=80``, ``tag:robot:digit``,
     ``after:2026-04-01``, free text against the file path.
 
-    Returns a list of bag records.
+    Returns a list of bag records. 400 when a term can't be read.
     """
     index = _get_index()
     try:
-        return index.search(q)
+        return _search_or_400(index, q)
     finally:
         index.close()
 
@@ -1491,56 +1535,57 @@ async def get_topic_thumbnail(bag_id: int, topic_name: str) -> Any:
     return await get_frame_image(bag_id, topic_name, frame_index=0, width=320)
 
 
+def _vision_missing(e: ImportError) -> HTTPException:
+    return HTTPException(503, {"kind": "vision_not_installed", "message": str(e), **_vision_install()})
+
+
+# A plain def, so it runs in a worker thread: loading CLIP takes seconds, and
+# in an async handler every other request waited for it.
 @app.get("/api/search/frames")
-async def search_frames_api(
-    q: str = Query(description="Natural language search query"),
-    top_k: int = Query(default=20, le=100),
+def search_frames_api(
+    q: str = Query(min_length=1, description="Natural language search query"),
+    top_k: int = Query(default=20, ge=1, le=100),
     bag_id: int | None = Query(default=None),
     min_similarity: float = Query(default=0.15),
     clips: bool = Query(default=False),
-    clip_duration: float = Query(default=5.0),
+    clip_duration: float = Query(default=2.0, ge=0),
 ) -> dict[str, Any]:
     """CLIP-powered natural-language search across indexed frame embeddings.
 
     Backs the Search page. ``q`` is plain English; results are ranked
     by cosine similarity. ``clips=true`` groups consecutive matches
-    into temporal segments instead of returning isolated frames.
+    into temporal segments, with pauses of at most ``clip_duration``
+    seconds, instead of returning isolated frames.
+
+    ``total`` is how many frames (or clips) matched; ``results`` holds the
+    ``top_k`` best. Times: ``*offset_sec`` is seconds from the start of the
+    bag, ``*timestamp_ns`` the exact recorded time.
 
     Preconditions: bags must be ``index-frames``-d first; the
-    ``[vision]`` or ``[vision-openai]`` extra must be installed.
+    ``[vision]`` extra must be installed.
     """
-    index = _get_index()
+    from resurrector.core.vision import FrameSearchEngine, shared_embedder
+    from resurrector.ingest.indexer import OnDemandIndex
+
+    index = OnDemandIndex(_get_index)
+    # If no bag has indexed frames yet, return early with a clear hint
+    # so the frontend can render an actionable empty state (which bags
+    # need indexing) instead of an opaque "no results" message.
+    if index.count_frame_embeddings() == 0:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "kind": "no_indexed_frames",
+                "message": (
+                    "No bags have CLIP frame embeddings yet. Index a bag with "
+                    f"`{_cli_command()} index-frames <bag-path>`."
+                ),
+            },
+        )
+
     try:
-        try:
-            from resurrector.core.vision import FrameSearchEngine
-        except ImportError as e:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "kind": "vision_not_installed",
-                    "message": str(e),
-                    **_vision_install(),
-                },
-            )
-
-        engine = FrameSearchEngine(index)
-
-        # If no bag has indexed frames yet, return early with a clear hint
-        # so the frontend can render an actionable empty state (which bags
-        # need indexing) instead of an opaque "no results" message.
-        if index.count_frame_embeddings() == 0:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "kind": "no_indexed_frames",
-                    "message": (
-                        "No bags have CLIP frame embeddings yet. Index a bag with "
-                        f"`{_cli_command()} index-frames <bag-path>`."
-                    ),
-                },
-            )
-
-        try:
+        with shared_embedder() as embedder:
+            engine = FrameSearchEngine(index, embedder)
             if clips:
                 results = engine.search_temporal(
                     q, clip_duration_sec=clip_duration,
@@ -1550,115 +1595,101 @@ async def search_frames_api(
                 results = engine.search(
                     q, top_k=top_k, bag_id=bag_id, min_similarity=min_similarity,
                 )
-        except ImportError as e:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "kind": "vision_not_installed",
-                    "message": str(e),
-                    **_vision_install(),
-                },
-            )
+    except ImportError as e:
+        raise _vision_missing(e)
+    except ClipModelError as e:
+        raise HTTPException(503, {"kind": "clip_model_unavailable", "message": str(e)})
 
-        if clips:
-            return {
-                "query": q,
-                "mode": "clips",
-                "results": [
-                    {
-                        "bag_id": r.bag_id,
-                        "bag_path": r.bag_path,
-                        "topic": r.topic,
-                        "start_timestamp_sec": round(r.start_sec, 2),
-                        "end_timestamp_sec": round(r.end_sec, 2),
-                        "duration_sec": round(r.duration_sec, 2),
-                        "avg_similarity": round(r.avg_similarity, 4),
-                        "peak_similarity": round(r.peak_similarity, 4),
-                        "frame_count": r.frame_count,
-                    }
-                    for r in results
-                ],
-            }
+    def where(r: Any, frame_index: int) -> dict[str, Any]:
         return {
-            "query": q,
-            "mode": "frames",
-            "results": [
-                {
-                    "bag_id": r.bag_id,
-                    "bag_path": r.bag_path,
-                    "topic": r.topic,
-                    "timestamp_sec": round(r.timestamp_sec, 2),
-                    "frame_index": r.frame_index,
-                    "similarity": round(r.similarity, 4),
-                    "thumbnail_url": f"/api/bags/{r.bag_id}/topics/{r.topic.lstrip('/')}/frame/{r.frame_index}?width=320",
-                }
-                for r in results
-            ],
+            "bag_id": r.bag_id,
+            "bag_path": r.bag_path,
+            "bag_name": Path(r.bag_path).name,
+            "topic": r.topic,
+            "thumbnail_url": f"/api/bags/{r.bag_id}/topics/{r.topic.lstrip('/')}/frame/{frame_index}?width=320",
         }
-    finally:
-        index.close()
+
+    if clips:
+        found = [
+            {
+                **where(r, r.peak_frame_index),
+                "start_offset_sec": round(r.start_offset_sec, 3),
+                "end_offset_sec": round(r.end_offset_sec, 3),
+                "start_timestamp_ns": r.start_timestamp_ns,
+                "end_timestamp_ns": r.end_timestamp_ns,
+                "start_timestamp_sec": round(r.start_sec, 2),
+                "end_timestamp_sec": round(r.end_sec, 2),
+                "duration_sec": round(r.duration_sec, 2),
+                "avg_similarity": round(r.avg_similarity, 4),
+                "peak_similarity": round(r.peak_similarity, 4),
+                "peak_frame_index": r.peak_frame_index,
+                "peak_timestamp_ns": r.peak_timestamp_ns,
+                "frame_count": r.frame_count,
+            }
+            for r in results
+        ]
+    else:
+        found = [
+            {
+                **where(r, r.frame_index),
+                "offset_sec": round(r.offset_sec, 3),
+                "timestamp_ns": r.timestamp_ns,
+                "timestamp_sec": round(r.timestamp_sec, 2),
+                "frame_index": r.frame_index,
+                "similarity": round(r.similarity, 4),
+            }
+            for r in results
+        ]
+    return {"query": q, "mode": "clips" if clips else "frames", "total": results.total, "results": found}
+
+
+def _camera_topics(topics: list[dict[str, Any]]) -> list[str]:
+    """The image topics of an indexed bag that recorded something."""
+    from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES
+    return [t["name"] for t in topics if t["message_type"] in IMAGE_TOPIC_TYPES and t["message_count"]]
 
 
 @app.get("/api/search/index-status")
 async def get_search_index_status() -> dict[str, Any]:
     """Cross-bag summary used by the Search page to render a useful empty
-    state: shows which bags already have CLIP embeddings vs which have
-    image topics but no embeddings yet (the "ready to index" set).
+    state: which bags have CLIP embeddings, and which have image topics that
+    ``index-frames`` hasn't covered. A bag with some cameras indexed and some
+    not is in both lists; its entry's ``missing_topics`` names the rest.
 
     Also reports whether the optional vision deps are importable so the
     UI can suggest the right install command up front.
     """
-    try:
-        from resurrector.core.vision import CLIPEmbedder  # noqa: F401
-        try:
-            import sentence_transformers  # noqa: F401
-            vision_available = True
-        except ImportError:
-            try:
-                import openai  # noqa: F401
-                vision_available = True
-            except ImportError:
-                vision_available = False
-    except ImportError:
-        vision_available = False
+    from resurrector.core.capabilities import get_capabilities
 
     index = _get_index()
     try:
-        IMAGE_TYPES = ("sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage")
-
-        # Pull every bag with its topics; classify by whether it has frame
-        # embeddings already vs has image topics that could be indexed.
-        rows = index.conn.execute(
-            "SELECT id, path FROM bags ORDER BY path"
-        ).fetchall()
-
+        counts = index.frame_embedding_counts()
         indexed: list[dict[str, Any]] = []
         unindexed: list[dict[str, Any]] = []
-
+        rows = index.conn.execute("SELECT id, path FROM bags ORDER BY path").fetchall()
         for bag_id, path in rows:
-            embed_count = index.count_frame_embeddings(bag_id)
-            image_topics = [
-                t["name"] for t in index._get_topics(bag_id)
-                if t["message_type"] in IMAGE_TYPES
-            ]
-
+            done = counts.get(bag_id, {})
+            cameras = _camera_topics(index._get_topics(bag_id))
+            missing = [t for t in cameras if t not in done]
             entry = {
                 "bag_id": bag_id,
                 "name": Path(path).name,
                 "path": path,
-                "image_topics": image_topics,
-                "frame_count": embed_count,
+                "image_topics": cameras,
+                "missing_topics": missing,
+                "frame_count": sum(done.values()),
             }
-
-            if embed_count > 0:
+            if done:
                 indexed.append(entry)
-            elif image_topics:
+            if missing:
                 unindexed.append(entry)
             # Bags with no image topics aren't surfaced — nothing to index.
 
+        vision = get_capabilities()["vision"]
         return {
-            "vision_available": vision_available,
-            **_vision_install(),
+            "vision_available": vision.available,
+            "install_command": vision.install_command,
+            "install_note": vision.install_note,
             "indexed_bags": indexed,
             "unindexed_bags": unindexed,
         }
@@ -1670,9 +1701,9 @@ async def get_search_index_status() -> dict[str, Any]:
 async def get_frame_index_status(bag_id: int) -> dict[str, Any]:
     """Report whether a bag has CLIP frame embeddings, and how many.
 
-    Used by the Search page to decide whether to show "index this bag
-    first" vs querying directly. Returns ``{indexed: bool, count: int,
-    topics: [...]}``.
+    Used by the notebook's search cell to decide whether to show "index this
+    bag first" vs querying directly. Returns ``{indexed: bool, frame_count: int,
+    topics_indexed: [...], topics_missing: [...]}``.
     """
     index = _get_index()
     try:
@@ -1680,18 +1711,13 @@ async def get_frame_index_status(bag_id: int) -> dict[str, Any]:
         if bag is None:
             raise HTTPException(404, "Bag not found")
 
-        count = index.count_frame_embeddings(bag_id)
-        # Get indexed topics
-        rows = index.conn.execute(
-            "SELECT DISTINCT topic FROM frame_embeddings WHERE bag_id = ?", [bag_id]
-        ).fetchall()
-        topics = [r[0] for r in rows]
-
+        done = index.frame_embedding_counts().get(bag_id, {})
         return {
             "bag_id": bag_id,
-            "indexed": count > 0,
-            "frame_count": count,
-            "topics_indexed": topics,
+            "indexed": bool(done),
+            "frame_count": sum(done.values()),
+            "topics_indexed": list(done),
+            "topics_missing": [t for t in _camera_topics(bag["topics"]) if t not in done],
         }
     finally:
         index.close()
@@ -1796,8 +1822,7 @@ async def delete_annotation_api(annotation_id: int) -> dict[str, Any]:
 
 def _get_dataset_manager():
     from resurrector.core.dataset import DatasetManager
-    db_path = os.environ.get("RESURRECTOR_DB_PATH")
-    return DatasetManager(db_path=Path(db_path)) if db_path else DatasetManager()
+    return _open_index_db(DatasetManager)
 
 
 @app.get("/api/datasets")
