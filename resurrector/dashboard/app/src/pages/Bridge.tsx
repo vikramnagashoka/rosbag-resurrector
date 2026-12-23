@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { api, BridgeStatus } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
+import { playbackText, useBridgePlayback } from '../components/useBridgePlayback'
 
 // Polled every 3s when we have a bridge running so the UI notices
 // unexpected subprocess death (E2 in the plan review).
@@ -12,12 +13,14 @@ export default function Bridge() {
   const [mode, setMode] = useState<'playback' | 'live'>('playback')
   const [bagPath, setBagPath] = useState('')
   const [topics, setTopics] = useState('')
-  const [speed, setSpeed] = useState(1.0)
-  const [port, setPort] = useState(9090)
+  // As typed, so an emptied field stays empty; the server checks both.
+  const [speed, setSpeed] = useState('1')
+  const [port, setPort] = useState('9090')
   const [starting, setStarting] = useState(false)
   const liveCap = useCapability('bridge_live')
   const toast = useErrorToast()
   const prevRunning = useRef(false)
+  const [playback, refreshPlayback] = useBridgePlayback(status.running)
 
   async function refreshStatus(showToast = false) {
     const s = await runWithToast(toast, () => api.bridgeStatus())
@@ -45,7 +48,7 @@ export default function Bridge() {
 
   async function startBridge() {
     setStarting(true)
-    const body: Parameters<typeof api.startBridge>[0] = { mode, port }
+    const body: Parameters<typeof api.startBridge>[0] = { mode, port: Number(port) }
     if (mode === 'playback') {
       if (!bagPath.trim()) {
         toast.push('error', 'Bag path is required for playback')
@@ -53,7 +56,7 @@ export default function Bridge() {
         return
       }
       body.bag_path = bagPath.trim()
-      body.speed = speed
+      body.speed = Number(speed)
     } else {
       const topicList = topics.split(',').map(t => t.trim()).filter(Boolean)
       if (!topicList.length) {
@@ -83,7 +86,7 @@ export default function Bridge() {
       () => api.bridgeProxy('POST', `api/playback/${cmd}`),
       { errorPrefix: cmd },
     )
-    if (r) toast.push('info', `Sent ${cmd}`)
+    if (r) await refreshPlayback()
   }
 
   const panelStyle: React.CSSProperties = {
@@ -202,7 +205,7 @@ export default function Bridge() {
                 <input
                   type="number"
                   value={speed}
-                  onChange={e => setSpeed(Number(e.target.value))}
+                  onChange={e => setSpeed(e.target.value)}
                   min={0.1}
                   max={20}
                   step={0.1}
@@ -243,7 +246,7 @@ export default function Bridge() {
             <input
               type="number"
               value={port}
-              onChange={e => setPort(Number(e.target.value))}
+              onChange={e => setPort(e.target.value)}
               min={1024}
               max={65535}
               style={{
@@ -286,9 +289,14 @@ export default function Bridge() {
         </div>
       ) : (
         <div style={panelStyle}>
-          <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>Playback control</h3>
+          <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+            {status.mode === 'live' ? 'Live topics' : 'Playback control'}
+          </h3>
+          <p role="status" style={{ fontSize: 13, marginBottom: 12 }}>
+            {playback ? playbackText(playback) : 'Asking the bridge…'}
+          </p>
           <div style={{ display: 'flex', gap: 8 }}>
-            {['play', 'pause'].map(cmd => (
+            {status.mode !== 'live' && ['play', 'pause'].map(cmd => (
               <button
                 key={cmd}
                 onClick={() => sendControl(cmd)}
@@ -306,8 +314,11 @@ export default function Bridge() {
             ))}
           </div>
           <p style={{ color: '#8b949e', fontSize: 13, marginTop: 16 }}>
-            For seek / speed changes in detail, open the standalone bridge viewer at{' '}
-            <code>http://localhost:{status.port}/</code>.
+            For plots, seek and speed, open the bridge's viewer at{' '}
+            <a href={`http://127.0.0.1:${status.port}/`} target="_blank" rel="noreferrer" style={{ color: '#58a6ff' }}>
+              http://127.0.0.1:{status.port}/
+            </a>. In PlotJuggler 3.16 or newer: Streaming, PlotJuggler Bridge, Start, URL{' '}
+            <code>ws://127.0.0.1:{status.port}</code>. Only this computer can connect.
           </p>
         </div>
       )}

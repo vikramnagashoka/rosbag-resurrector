@@ -5,10 +5,13 @@ interface Props {
   bagId: number
   topic: string
   totalFrames: number
+  initialFrame?: number
 }
 
-export default function ImageViewer({ bagId, topic, totalFrames }: Props) {
-  const [currentFrame, setCurrentFrame] = useState(0)
+export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 0 }: Props) {
+  const [currentFrame, setCurrentFrame] = useState(
+    () => Math.min(Math.max(0, Math.trunc(initialFrame) || 0), Math.max(0, totalFrames - 1)),
+  )
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 

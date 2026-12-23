@@ -214,3 +214,21 @@ class TestFrameSearchEngine:
         assert clips[0].duration_sec >= 0
 
         index.close()
+
+    def test_a_small_object_on_a_fixed_camera(self, tmp_dir):
+        """Would catch: a red square (2% of the picture, in view for 3 of 20 s) not
+        indexed because the picture as a whole hardly changed, or a clip that takes
+        in the frames without it."""
+        from resurrector.core.vision import FrameSearchEngine
+        from resurrector.ingest.indexer import BagIndex
+        from tests.test_frame_search import add_to_index, camera
+        from tests.test_images import write_images
+
+        bag = write_images(tmp_dir / "fixed.mcap", {"/cam": camera(20, 10, [("red", 8, 11)])})
+        index = BagIndex(tmp_dir / "test.db")
+        engine = FrameSearchEngine(index)
+        engine.index_bag(add_to_index(index, bag), bag)
+        [clip] = engine.search_temporal("a red square")
+        assert (clip.start_offset_sec, clip.end_offset_sec) == (8.0, 10.8)
+        assert engine.search("a red square", top_k=1)[0].offset_sec in (8.0, 9.0, 10.0, 10.8)
+        index.close()

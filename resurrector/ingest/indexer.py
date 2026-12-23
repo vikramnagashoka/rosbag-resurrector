@@ -12,19 +12,56 @@ safely share one BagIndex instance.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import numpy as np
+import pyarrow as pa
 
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.migrations import apply_pending
 from resurrector.ingest.parser import BagMetadata, TopicInfo
 from resurrector.ingest.scanner import ScannedFile
 
+logger = logging.getLogger("resurrector.ingest.indexer")
+
 DEFAULT_INDEX_PATH = Path.home() / ".resurrector" / "index.db"
+
+
+def index_holder(error: Exception) -> str | None:
+    """Who has the index open, when that's why DuckDB couldn't open it:
+    "another process (PID 123)", or "another process" where the PID isn't
+    known. None for any other error."""
+    text = str(error)
+    if not any(s in text for s in ("Conflicting lock", "Could not set lock", "being used by another process")):
+        return None
+    pid = re.search(r"\(PID (\d+)\)", text)
+    return f"another process (PID {pid[1]})" if pid else "another process"
+
+
+def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
+    """``duckdb.connect``, trying again for ``wait_sec`` while another process
+    has the file open. DuckDB lets one process at a time open it for writing,
+    and most hold it for well under a second."""
+    start = time.monotonic()
+    said = False
+    while True:
+        try:
+            return duckdb.connect(str(path), read_only=read_only)
+        except duckdb.IOException as e:
+            holder, waited = index_holder(e), time.monotonic() - start
+            if holder is None or waited >= wait_sec:
+                raise
+            if waited > 3 and not said:
+                logger.warning("Waiting for the index: %s has %s open.", holder, path)
+                said = True
+        time.sleep(0.05)
 
 
 class BagIndex:
@@ -34,7 +71,7 @@ class BagIndex:
     around the shared connection.
     """
 
-    def __init__(self, db_path: str | Path | None = None, read_only: bool = False):
+    def __init__(self, db_path: str | Path | None = None, read_only: bool = False, wait_sec: float = 0.0):
         """Open (and, unless ``read_only``, create and migrate) the index.
 
         ``db_path`` defaults to :func:`resurrector.core.paths.default_index_path`:
@@ -45,14 +82,17 @@ class BagIndex:
         callers that only search (the agent tools). DuckDB shares a file
         across processes only when every process opens it read-only, so a
         read-only open still fails while another process holds it read-write.
+
+        ``wait_sec`` is how long to keep trying while another process has the
+        index open. By default the open fails at once.
         """
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self._lock = threading.Lock()
         if read_only:
-            self.conn = duckdb.connect(str(self.db_path), read_only=True)
+            self.conn = connect_index(self.db_path, read_only=True, wait_sec=wait_sec)
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = duckdb.connect(str(self.db_path))
+        self.conn = connect_index(self.db_path, wait_sec=wait_sec)
         self._init_schema()
 
     def _init_schema(self):
@@ -193,6 +233,11 @@ class BagIndex:
                     metadata.message_count, scanned.mtime, bag_id,
                 ])
                 self.conn.execute("DELETE FROM topics WHERE bag_id = ?", [bag_id])
+                if existing[1] != scanned.fingerprint:
+                    # Another recording at the same path, or one that grew:
+                    # its frames aren't the ones these rows describe.
+                    self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
+                    self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
             else:
                 bag_id = self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
                 self.conn.execute("""
@@ -475,18 +520,59 @@ class BagIndex:
         frame_indices: list[int],
         embeddings: list[list[float]],
     ) -> int:
-        """Bulk insert frame embeddings. Returns count inserted."""
+        """Add frame embeddings, keeping any already stored for the same
+        times. Returns how many were given."""
+        if not timestamps_ns:
+            return 0
         with self._lock:
-            count = 0
-            for ts, idx, emb in zip(timestamps_ns, frame_indices, embeddings):
-                eid = self.conn.execute("SELECT nextval('frame_embedding_id_seq')").fetchone()[0]
-                self.conn.execute("""
-                    INSERT INTO frame_embeddings (id, bag_id, topic, timestamp_ns, frame_index, embedding)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT DO NOTHING
-                """, [eid, bag_id, topic, ts, idx, emb])
-                count += 1
-            return count
+            cur = self.conn.cursor()
+            try:
+                _insert_embeddings(cur, bag_id, topic, np.asarray(timestamps_ns), np.asarray(frame_indices),
+                                   np.asarray(embeddings, dtype=np.float64), "ON CONFLICT DO NOTHING")
+            finally:
+                cur.close()
+        return len(timestamps_ns)
+
+    def replace_frame_embeddings(
+        self, bag_id: int, topic: str, batches: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    ) -> int:
+        """Store a topic's embeddings in place of the ones it has.
+
+        One transaction, so the old ones go only if all the new ones get in.
+        DuckDB holds about 13 KB per embedding until it ends: 230 MB for an
+        hour of a moving camera at 5 Hz, within DuckDB's own memory limit.
+
+        ``batches`` gives (timestamps_ns, frame_indices, embeddings) arrays,
+        and may be read twice. Returns how many embeddings were stored.
+        """
+        delete = "DELETE FROM frame_embeddings WHERE bag_id = ? AND topic = ?"
+        with self._lock:
+            # A cursor: DuckDB 2 won't take an Arrow table while the
+            # connection still has a half-read result.
+            cur = self.conn.cursor()
+            try:
+                for in_one_step in (True, False):
+                    try:
+                        cur.execute("BEGIN")
+                        cur.execute(delete, [bag_id, topic])
+                        if not in_one_step:
+                            cur.execute("COMMIT")
+                            cur.execute("BEGIN")
+                        count = 0
+                        for timestamps_ns, frame_indices, embeddings in batches:
+                            _insert_embeddings(cur, bag_id, topic, timestamps_ns, frame_indices, embeddings)
+                            count += len(timestamps_ns)
+                        cur.execute("COMMIT")
+                        return count
+                    except duckdb.ConstraintException:
+                        # DuckDB before 1.2 refuses a key that the same
+                        # transaction deleted.
+                        cur.execute("ROLLBACK")
+                        if not in_one_step:
+                            raise
+            finally:
+                cur.close()  # rolls back what isn't committed
+        raise AssertionError("unreachable")
 
     def has_frame_embeddings(self, bag_id: int, topic: str | None = None) -> bool:
         """Check if a bag already has frame embeddings indexed."""
@@ -503,14 +589,24 @@ class BagIndex:
                 ).fetchone()
             return row[0] > 0
 
-    def count_frame_embeddings(self, bag_id: int | None = None) -> int:
-        """Count frame embeddings, optionally filtered to a bag."""
+    def count_frame_embeddings(self, bag_id: int | None = None, topic: str | None = None) -> int:
+        """Count frame embeddings, optionally of one bag, or one topic of it."""
         with self._lock:
-            if bag_id is not None:
-                return self.conn.execute(
-                    "SELECT COUNT(*) FROM frame_embeddings WHERE bag_id = ?", [bag_id]
-                ).fetchone()[0]
-            return self.conn.execute("SELECT COUNT(*) FROM frame_embeddings").fetchone()[0]
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM frame_embeddings WHERE bag_id = coalesce(?, bag_id) AND topic = coalesce(?, topic)",
+                [bag_id, topic],
+            ).fetchone()[0]
+
+    def frame_embedding_counts(self) -> dict[int, dict[str, int]]:
+        """Embeddings per topic for every bag that has any: ``{bag_id: {topic: count}}``."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT bag_id, topic, COUNT(*) FROM frame_embeddings GROUP BY bag_id, topic ORDER BY bag_id, topic"
+            ).fetchall()
+        counts: dict[int, dict[str, int]] = {}
+        for bag_id, topic, n in rows:
+            counts.setdefault(bag_id, {})[topic] = n
+        return counts
 
     def search_embeddings(
         self,
@@ -519,47 +615,76 @@ class BagIndex:
         bag_id: int | None = None,
         min_similarity: float = 0.15,
     ) -> list[dict[str, Any]]:
-        """Cosine similarity search against frame embeddings."""
-        # Params must match the textual order of `?` placeholders in the SQL
-        # below. The SELECT's similarity expression comes first textually,
-        # then WHERE's similarity expression, then the threshold, then the
-        # optional bag_id filter, then LIMIT.
-        params: list[Any] = [
-            query_embedding,    # SELECT  list_cosine_similarity(fe.embedding, ?::DOUBLE[512])
-            query_embedding,    # WHERE   list_cosine_similarity(fe.embedding, ?::DOUBLE[512])
-            min_similarity,     # WHERE   ... >= ?
-            query_embedding,    # WHERE   NOT isnan(list_cosine_similarity(...))
-        ]
-        # DuckDB 2.0 returns NaN for a zero-norm embedding (1.x returned -1),
-        # and NaN compares greater than every number, so without the isnan
-        # check it passes any threshold and sorts first.
-        conditions = [
-            "list_cosine_similarity(fe.embedding, ?::DOUBLE[512]) >= ?",
-            "NOT isnan(list_cosine_similarity(fe.embedding, ?::DOUBLE[512]))",
-        ]
+        """The frames closest to a query by cosine similarity, best first.
 
-        if bag_id is not None:
-            conditions.append("fe.bag_id = ?")
-            params.append(bag_id)
-
-        params.append(top_k)    # LIMIT  ?
-        where = " AND ".join(conditions)
-
+        Each row has ``total_matches``, how many frames reached
+        ``min_similarity`` before the ``top_k`` cut.
+        """
         with self._lock:
-            rows = self.conn.execute(f"""
-                SELECT
-                    fe.bag_id, fe.topic, fe.timestamp_ns, fe.frame_index,
-                    list_cosine_similarity(fe.embedding, ?::DOUBLE[512]) AS similarity,
-                    b.path AS bag_path
-                FROM frame_embeddings fe
-                JOIN bags b ON b.id = fe.bag_id
-                WHERE {where}
-                ORDER BY similarity DESC
+            return _rows(self.conn.execute(f"""
+                WITH scored AS ({_SCORED})
+                SELECT s.*, b.path AS bag_path, coalesce(b.start_time_ns, 0) AS bag_start_ns,
+                       COUNT(*) OVER () AS total_matches
+                FROM scored s JOIN bags b ON b.id = s.bag_id
+                WHERE similarity >= ?
+                ORDER BY similarity DESC, bag_id, topic, timestamp_ns
                 LIMIT ?
-            """, params).fetchall()
+            """, [query_embedding, bag_id, min_similarity, top_k]))
 
-            cols = [desc[0] for desc in self.conn.description]
-            return [dict(zip(cols, row)) for row in rows]
+    def search_clips(
+        self,
+        query_embedding: list[float],
+        max_gap_ns: int,
+        top_k: int = 10,
+        bag_id: int | None = None,
+        min_similarity: float = 0.15,
+        share_of_best: float = 0.9,
+    ) -> list[dict[str, Any]]:
+        """Runs of frames that match a query, best average similarity first.
+
+        A frame matches when it reaches ``min_similarity`` and
+        ``share_of_best`` of its topic's best similarity. Matching frames on a
+        topic join one clip while they are at most ``max_gap_ns`` apart, or
+        1.5 times the topic's usual spacing between indexed frames if that is
+        longer. Each row has ``total_clips``, the count before the ``top_k`` cut.
+        """
+        with self._lock:
+            return _rows(self.conn.execute(f"""
+                WITH scored AS ({_SCORED}),
+                spaced AS (
+                    SELECT *, timestamp_ns - lag(timestamp_ns) OVER (
+                        PARTITION BY bag_id, topic ORDER BY timestamp_ns) AS step
+                    FROM scored
+                ),
+                topics AS (
+                    SELECT bag_id, topic, max(similarity) AS best, coalesce(median(step), 0) AS spacing
+                    FROM spaced GROUP BY bag_id, topic
+                ),
+                matching AS (
+                    SELECT s.*, t.spacing, s.timestamp_ns - lag(s.timestamp_ns) OVER (
+                        PARTITION BY s.bag_id, s.topic ORDER BY s.timestamp_ns) AS gap
+                    FROM scored s JOIN topics t ON t.bag_id = s.bag_id AND t.topic = s.topic
+                    WHERE s.similarity >= greatest(?, ? * t.best)
+                ),
+                numbered AS (
+                    SELECT *, count(CASE WHEN gap > greatest(?, 1.5 * spacing) THEN 1 END) OVER (
+                        PARTITION BY bag_id, topic ORDER BY timestamp_ns) AS clip
+                    FROM matching
+                ),
+                clips AS (
+                    SELECT bag_id, topic, min(timestamp_ns) AS start_ns, max(timestamp_ns) AS end_ns,
+                           avg(similarity) AS avg_similarity, max(similarity) AS peak_similarity,
+                           first(timestamp_ns ORDER BY similarity DESC, timestamp_ns) AS peak_ns,
+                           first(frame_index ORDER BY similarity DESC, timestamp_ns) AS peak_frame_index,
+                           count(*) AS frame_count
+                    FROM numbered GROUP BY bag_id, topic, clip
+                )
+                SELECT c.*, b.path AS bag_path, coalesce(b.start_time_ns, 0) AS bag_start_ns,
+                       count(*) OVER () AS total_clips
+                FROM clips c JOIN bags b ON b.id = c.bag_id
+                ORDER BY avg_similarity DESC, c.bag_id, c.topic, start_ns
+                LIMIT ?
+            """, [query_embedding, bag_id, min_similarity, share_of_best, max_gap_ns, top_k]))
 
     def delete_frame_embeddings(self, bag_id: int, topic: str | None = None):
         """Delete embeddings for a bag (used for re-indexing)."""
@@ -711,6 +836,65 @@ class BagIndex:
         """Close the database connection."""
         with self._lock:
             self.conn.close()
+
+
+class OnDemandIndex:
+    """The methods of a :class:`BagIndex` that is open only while one runs.
+
+    For a job that takes minutes and touches the index twice, such as running
+    CLIP over a bag. DuckDB lets one process at a time have the file open for
+    writing, so holding it all along would stop the dashboard and every other
+    command. ``open_index`` opens the index, e.g.
+    ``lambda: BagIndex(path, wait_sec=120)``.
+    """
+
+    def __init__(self, open_index: Callable[[], BagIndex]):
+        self._open_index = open_index
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            index = self._open_index()
+            try:
+                return getattr(index, name)(*args, **kwargs)
+            finally:
+                index.close()
+        return call
+
+
+# Every indexed frame's similarity to a query (parameters: the query, a bag id
+# or NULL). DuckDB 2.0 gives NaN for an all-zero embedding (1.x gave -1), and
+# NaN compares greater than every number, so it would pass any threshold.
+_SCORED = """
+    SELECT * FROM (
+        SELECT bag_id, topic, timestamp_ns, frame_index,
+               list_cosine_similarity(embedding, ?::DOUBLE[512]) AS similarity
+        FROM frame_embeddings WHERE bag_id = coalesce(?, bag_id)
+    ) WHERE NOT isnan(similarity)
+"""
+
+
+def _rows(result: Any) -> list[dict[str, Any]]:
+    cols = [d[0] for d in result.description]
+    return [dict(zip(cols, row)) for row in result.fetchall()]
+
+
+def _insert_embeddings(
+    cur: Any, bag_id: int, topic: str, timestamps_ns: np.ndarray, frame_indices: np.ndarray,
+    embeddings: np.ndarray, on_conflict: str = "",
+) -> None:
+    """One INSERT for a batch, read from Arrow: a thousand rows take 30 ms,
+    against several seconds for a statement per row."""
+    cur.register("new_embeddings", pa.table({
+        "timestamp_ns": np.ascontiguousarray(timestamps_ns),
+        "frame_index": np.ascontiguousarray(frame_indices),
+        "embedding": pa.FixedSizeListArray.from_arrays(pa.array(np.ascontiguousarray(embeddings).ravel()), 512),
+    }))
+    cur.execute(f"""
+        INSERT INTO frame_embeddings (id, bag_id, topic, timestamp_ns, frame_index, embedding)
+        SELECT nextval('frame_embedding_id_seq'), ?, ?, timestamp_ns, frame_index, embedding
+        FROM new_embeddings {on_conflict}
+    """, [bag_id, topic])
+    cur.unregister("new_embeddings")
 
 
 def _parse_date_to_ns(date_str: str) -> int:

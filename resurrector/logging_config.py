@@ -6,6 +6,22 @@ import sys
 from resurrector.core.paths import user_path
 
 
+class _StderrHandler(logging.StreamHandler):
+    """Writes to whatever ``sys.stderr`` is when a line is logged.
+
+    The handler outlives the command that set it up. One that kept the stream
+    it was made with would print "--- Logging error ---" once a notebook or a
+    test had swapped and closed it.
+    """
+
+    def __init__(self):
+        logging.Handler.__init__(self)
+
+    @property
+    def stream(self):
+        return sys.stderr
+
+
 def setup_logging(
     level: str = "WARNING",
     log_file: str | None = None,
@@ -50,7 +66,7 @@ def setup_logging(
     )
 
     # Always log to stderr (doesn't interfere with Rich CLI output)
-    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler = _StderrHandler()
     stderr_handler.setFormatter(formatter)
     root_logger.addHandler(stderr_handler)
 

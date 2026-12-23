@@ -16,11 +16,15 @@ export default function Datasets() {
   const [newDesc, setNewDesc] = useState('')
   const [exportPath, setExportPath] = useState('./datasets')
   const [exportError, setExportError] = useState<DatasetExportError | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const toast = useErrorToast()
 
   async function refresh() {
-    const r = await runWithToast(toast, () => api.listDatasets())
-    if (r) setDatasets(r.datasets)
+    const r = await runWithToast(toast, () => api.listDatasets(), { onError: setLoadError })
+    if (r) {
+      setDatasets(r.datasets)
+      setLoadError(null)
+    }
   }
 
   useEffect(() => {
@@ -150,7 +154,7 @@ export default function Datasets() {
                 textAlign: 'center',
               }}
             >
-              No datasets yet. Click "New dataset" to create one.
+              {loadError ? `Couldn't read the datasets. ${loadError}` : 'No datasets yet. Click "New dataset" to create one.'}
             </div>
           ) : (
             datasets.map(d => (
