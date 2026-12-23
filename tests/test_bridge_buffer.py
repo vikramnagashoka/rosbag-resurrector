@@ -1,175 +1,140 @@
-"""Tests for the ring buffer."""
+"""What waits for a slow client: bounded, thinned evenly, and counted."""
+
+from __future__ import annotations
 
 import threading
 
-import pytest
-
-from resurrector.bridge.buffer import RingBuffer, BufferedMessage
+from resurrector.bridge.buffer import ClientQueue, Outgoing, RateCap
 
 
-def _make_msg(topic: str, ts: float) -> BufferedMessage:
-    return BufferedMessage(topic=topic, timestamp_sec=ts, encoded={}, raw_json=f'{{"t":{ts}}}')
+def _put(queue: ClientQueue, topic: str, count: int, start: int = 0, payload: str = "x") -> None:
+    for i in range(start, start + count):
+        queue.put(Outgoing(topic, i, payload))
 
 
-class TestRingBuffer:
-    def test_basic_put_get(self):
-        buf = RingBuffer(capacity=100)
-        buf.register_consumer("c1")
-        buf.put(_make_msg("/imu", 1.0))
-        buf.put(_make_msg("/imu", 2.0))
-
-        messages = buf.get_since("c1")
-        assert len(messages) == 2
-        assert messages[0].timestamp_sec == 1.0
-        assert messages[1].timestamp_sec == 2.0
-
-    def test_consumer_catches_up(self):
-        buf = RingBuffer(capacity=100)
-        buf.register_consumer("c1")
-        buf.put(_make_msg("/imu", 1.0))
-
-        # First read
-        msgs = buf.get_since("c1")
-        assert len(msgs) == 1
-
-        # No new messages — should be empty
-        msgs = buf.get_since("c1")
-        assert len(msgs) == 0
-
-        # New message arrives
-        buf.put(_make_msg("/imu", 2.0))
-        msgs = buf.get_since("c1")
-        assert len(msgs) == 1
-        assert msgs[0].timestamp_sec == 2.0
-
-    def test_overflow_eviction(self):
-        buf = RingBuffer(capacity=5)
-        buf.register_consumer("c1")
-
-        for i in range(10):
-            buf.put(_make_msg("/imu", float(i)))
-
-        assert buf.size == 5
-
-        # Consumer should get the latest 5 (skipping evicted ones)
-        msgs = buf.get_since("c1")
-        assert len(msgs) == 5
-        assert msgs[0].timestamp_sec == 5.0
-        assert msgs[-1].timestamp_sec == 9.0
-
-    def test_multi_consumer(self):
-        buf = RingBuffer(capacity=100)
-        buf.register_consumer("c1")
-        buf.register_consumer("c2")
-
-        buf.put(_make_msg("/imu", 1.0))
-        buf.put(_make_msg("/imu", 2.0))
-
-        # Both consumers get all messages independently
-        msgs_c1 = buf.get_since("c1")
-        msgs_c2 = buf.get_since("c2")
-        assert len(msgs_c1) == 2
-        assert len(msgs_c2) == 2
-
-        # c1 reads next message, c2 doesn't
-        buf.put(_make_msg("/imu", 3.0))
-        msgs_c1 = buf.get_since("c1")
-        assert len(msgs_c1) == 1
-
-        msgs_c2 = buf.get_since("c2")
-        assert len(msgs_c2) == 1
-
-    def test_unregister_consumer(self):
-        buf = RingBuffer(capacity=100)
-        buf.register_consumer("c1")
-        assert buf.consumer_count == 1
-        buf.unregister_consumer("c1")
-        assert buf.consumer_count == 0
-        # Should return empty for unregistered consumer
-        msgs = buf.get_since("c1")
-        assert len(msgs) == 0
-
-    def test_max_count_limit(self):
-        buf = RingBuffer(capacity=100)
-        buf.register_consumer("c1")
-
-        for i in range(20):
-            buf.put(_make_msg("/imu", float(i)))
-
-        # Request only 5
-        msgs = buf.get_since("c1", max_count=5)
-        assert len(msgs) == 5
-        assert msgs[0].timestamp_sec == 0.0
-
-        # Next batch
-        msgs = buf.get_since("c1", max_count=5)
-        assert len(msgs) == 5
-        assert msgs[0].timestamp_sec == 5.0
-
-    def test_thread_safety(self):
-        """Basic thread safety test — concurrent put and get."""
-        buf = RingBuffer(capacity=1000)
-        buf.register_consumer("c1")
-        errors = []
-
-        def writer():
-            try:
-                for i in range(500):
-                    buf.put(_make_msg("/imu", float(i)))
-            except Exception as e:
-                errors.append(e)
-
-        def reader():
-            try:
-                total = 0
-                for _ in range(100):
-                    msgs = buf.get_since("c1", max_count=50)
-                    total += len(msgs)
-            except Exception as e:
-                errors.append(e)
-
-        t1 = threading.Thread(target=writer)
-        t2 = threading.Thread(target=reader)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-
-        assert len(errors) == 0
+def _drain(queue: ClientQueue) -> list[Outgoing]:
+    out = []
+    while batch := queue.take(100):
+        out += batch
+    return out
 
 
-class TestLagWarning:
-    def test_warns_when_consumer_falls_behind(self, caplog):
-        """A consumer that doesn't read for >50% capacity should trigger a warning."""
-        import logging
-        buf = RingBuffer(capacity=10)
-        buf.register_consumer("slow")
+def _gaps(items: list[Outgoing], topic: str) -> list[int]:
+    times = [i.timestamp_ns for i in items if i.topic == topic]
+    return [b - a for a, b in zip(times, times[1:])]
 
-        # Fill the buffer past the warn threshold
-        for i in range(8):
-            buf.put(_make_msg("/imu", float(i)))
 
-        with caplog.at_level(logging.WARNING, logger="resurrector.bridge.buffer"):
-            # Slow consumer reads — should trip the lag warning
-            buf.get_since("slow", max_count=1)
+class TestClientQueue:
+    def test_a_client_that_keeps_up_gets_everything_in_order(self):
+        queue = ClientQueue(capacity=100)
+        got = []
+        for i in range(500):
+            queue.put(Outgoing("/imu", i, "x"))
+            got += queue.take(100)
+        assert [m.timestamp_ns for m in got] == list(range(500))
+        assert queue.dropped_total == 0
+        assert queue.take_dropped() == {}
 
-        warns = [r for r in caplog.records if "behind" in r.message]
-        assert warns, "Expected a lag warning when consumer is >50% behind"
+    def test_a_full_queue_is_thinned_evenly_and_counted(self):
+        # Would catch: dropping the oldest messages in one block (BRG-04), or
+        # thinning the old ones again and again, which left holes of 4 s in
+        # a 16 s bag.
+        queue = ClientQueue(capacity=1000)
+        _put(queue, "/imu", 50_000)
+        assert len(queue) <= 1000
+        got = _drain(queue)
+        assert got[0].timestamp_ns == 0
+        assert got[-1].timestamp_ns >= 50_000 - 128
+        assert len(set(_gaps(got, "/imu"))) == 1, "every message kept is as far from the next"
+        assert queue.dropped_total == 50_000 - len(got)
+        assert queue.take_dropped() == {"/imu": 50_000 - len(got)}
+        assert queue.take_dropped() == {}, "told once"
 
-    def test_warning_resets_after_catchup(self, caplog):
-        """Once the consumer catches up, the warning re-arms for next time."""
-        import logging
-        buf = RingBuffer(capacity=10)
-        buf.register_consumer("slow")
-        for i in range(8):
-            buf.put(_make_msg("/imu", float(i)))
+    def test_slow_topics_stay_whole_beside_a_busy_one(self):
+        # Would catch: every topic halved alike, which left one message of a
+        # 1 Hz topic for each 16 of a 2 kHz one.
+        queue = ClientQueue(capacity=1000)
+        for i in range(40_000):
+            queue.put(Outgoing("/imu", i, "x"))
+            if i % 2000 == 0:
+                queue.put(Outgoing("/battery", i, "x"))
+        got = _drain(queue)
+        assert sum(m.topic == "/battery" for m in got) == 20
+        assert set(queue.take_dropped()) == {"/imu"}
 
-        with caplog.at_level(logging.WARNING, logger="resurrector.bridge.buffer"):
-            buf.get_since("slow", max_count=8)  # catch up
-            caplog.clear()
-            for i in range(8):
-                buf.put(_make_msg("/imu", float(10 + i)))
-            buf.get_since("slow", max_count=1)  # fall behind again
+    def test_a_latched_topics_only_message_is_never_dropped(self):
+        queue = ClientQueue(capacity=50)
+        queue.put(Outgoing("/tf_static", 0, "x"))
+        _put(queue, "/imu", 5000)
+        assert [m.topic for m in _drain(queue)].count("/tf_static") == 1
 
-        warns = [r for r in caplog.records if "behind" in r.message]
-        assert warns, "Expected a fresh warning after re-falling-behind"
+    def test_bounded_by_bytes_too(self):
+        # Would catch: 10,000 waiting camera frames of 1 MB each.
+        queue = ClientQueue(capacity=10_000, max_bytes=1_000_000)
+        for i in range(2000):
+            queue.put(Outgoing("/camera", i, b"x" * 10_000))
+            assert sum(len(m.payload) for _, m in queue._items) <= 1_000_000
+
+    def test_one_message_bigger_than_the_bound_still_gets_through(self):
+        queue = ClientQueue(capacity=10, max_bytes=100)
+        queue.put(Outgoing("/map", 0, b"x" * 1000))
+        assert len(queue.take(10)) == 1
+
+    def test_catching_up_ends_the_thinning(self):
+        queue = ClientQueue(capacity=100)
+        _put(queue, "/imu", 5000)
+        for _ in range(20):  # the client is fast again
+            queue.take(1000)
+        queue.take_dropped()
+        _put(queue, "/imu", 50, start=5000)
+        assert len(queue.take(1000)) == 50
+        assert queue.take_dropped() == {}
+
+    def test_clear_is_not_a_drop(self):
+        queue = ClientQueue()
+        _put(queue, "/imu", 10)
+        queue.clear()
+        assert len(queue) == 0
+        assert queue.take(10) == []
+        assert queue.dropped_total == 0
+
+    def test_a_producer_thread_loses_nothing(self):
+        # Live mode puts from the ROS thread while the server takes.
+        queue = ClientQueue(capacity=100_000)
+        producer = threading.Thread(target=_put, args=(queue, "/imu", 20_000))
+        producer.start()
+        got = []
+        while producer.is_alive() or len(queue):
+            got += queue.take(200)
+        assert [m.timestamp_ns for m in got] == list(range(20_000))
+
+
+class TestRateCap:
+    def _passed(self, hz: float, cap: float | None, sec: float = 5.0) -> list[float]:
+        rate_cap = RateCap(cap)
+        return [t for i in range(int(hz * sec)) if rate_cap.allows("/imu", t := i / hz)]
+
+    def test_caps_each_topic_at_the_rate_evenly(self):
+        # Would catch: --max-rate only slowing the send loop, so a 200 Hz
+        # topic stayed at 200 Hz (BRG-05, CLI-13).
+        passed = self._passed(200, 10)
+        assert 49 <= len(passed) <= 51
+        gaps = [b - a for a, b in zip(passed, passed[1:])]
+        assert max(gaps) < 0.12 and min(gaps) > 0.08
+
+    def test_a_topic_at_or_below_the_cap_is_whole(self):
+        assert len(self._passed(10, 10)) == 50
+        assert len(self._passed(3, 10)) == 15
+
+    def test_no_cap(self):
+        assert len(self._passed(200, None)) == 1000
+
+    def test_topics_are_capped_apart(self):
+        rate_cap = RateCap(1)
+        assert rate_cap.allows("/a", 0.0) and rate_cap.allows("/b", 0.0)
+        assert not rate_cap.allows("/a", 0.5)
+
+    def test_after_a_silence_it_does_not_catch_up_in_a_burst(self):
+        rate_cap = RateCap(10)
+        assert rate_cap.allows("/a", 0.0)
+        assert [rate_cap.allows("/a", 60 + i / 1000) for i in range(50)].count(True) == 1
