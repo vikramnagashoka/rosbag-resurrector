@@ -2023,6 +2023,10 @@ def watch(
         index.close()
 
 
+from resurrector.cli.agent import agent_app  # noqa: E402  (`resurrector agent install / uninstall / status`)
+app.add_typer(agent_app, name="agent")
+
+
 # --- Dataset commands ---
 
 dataset_app = typer.Typer(help="Manage reproducible datasets.")

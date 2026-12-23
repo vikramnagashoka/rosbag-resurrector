@@ -483,6 +483,22 @@ class SyncBoundaryError(ResurrectorError):
         )
 
 
+class AgentInstallError(ResurrectorError):
+    """``resurrector agent install / uninstall`` refused, or a host CLI it ran failed.
+
+    The installer plans every change before it writes, so a refusal means
+    nothing was written; the message names the file and what to do next.
+    """
+
+
+class AgentConfigError(AgentInstallError):
+    """A host config ``agent install`` won't edit: not valid JSON or TOML, JSON
+    with comments, or a ``resurrector`` definition it can't change without
+    touching the user's settings. The message carries the entry to paste
+    by hand when there is one.
+    """
+
+
 class PathNotAllowedError(ResurrectorError, ValueError):
     """A path is outside the folders Resurrector may read or write.
 
