@@ -1,0 +1,79 @@
+"""Names made from topic names: column prefixes, file names, dataset keys.
+
+``/imu/data`` becomes ``imu_data``. That isn't unique: ``/a/b`` and
+``/a_b`` both give ``a_b``, and the second used to overwrite the first's
+columns or file. :func:`safe_names` names a whole list of topics at once,
+so every topic in it keeps its own data.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Callable, Iterable
+
+log = logging.getLogger("resurrector.core.topic_names")
+
+
+def safe_name(topic: str) -> str:
+    """``/imu/data`` -> ``imu_data``. For one topic on its own; use
+    :func:`safe_names` when several topics share a table or a folder."""
+    return topic.lstrip("/").replace("/", "_")
+
+
+def safe_names(
+    topics: Iterable[str],
+    *,
+    files: bool = False,
+    flatten: Callable[[str], str] = safe_name,
+    quiet: bool = False,
+) -> dict[str, str]:
+    """A name for each topic, no two the same.
+
+    Each is ``flatten(topic)``, unless topics clash. Then the first of them
+    in alphabetical order keeps it and the others get ``_2``, ``_3``, ...,
+    and a warning says which topic got which name. The names depend on
+    which topics are in the list, not on their order, so exporting the same
+    topics again gives the same names.
+
+    Args:
+        topics: Topic names. Repeats are fine.
+        files: The names become files or folders. Names that differ only in
+            case clash too (they are one file on macOS and Windows), and one
+            that is empty or only dots becomes ``topic``.
+        flatten: How to turn one topic into a name.
+        quiet: Don't log the warning (the caller already did).
+    """
+    topics = list(dict.fromkeys(topics))
+    names = {t: flatten(t) for t in topics}
+    if files:
+        names = {t: n if n.strip(".") else "topic" for t, n in names.items()}
+    key = str.casefold if files else str
+    wanted: dict[str, list[str]] = {}
+    for topic in sorted(topics):
+        wanted.setdefault(key(names[topic]), []).append(topic)
+    taken = set(wanted)
+    for clashing in wanted.values():
+        n = 1
+        for topic in clashing[1:]:
+            n += 1
+            while key(f"{names[topic]}_{n}") in taken:  # a topic is called that
+                n += 1
+            names[topic] = f"{names[topic]}_{n}"
+            taken.add(key(names[topic]))
+        if len(clashing) > 1 and not quiet:
+            log.warning(
+                "%s would get the same %sname, so they are named: %s.",
+                " and ".join(clashing), "file " if files else "", ", ".join(f"{t} -> {names[t]}" for t in clashing),
+            )
+    return names
+
+
+def topic_of_column(column: str, names: dict[str, str]) -> str | None:
+    """The topic a synced column belongs to, or None (``timestamp_ns``).
+
+    ``names`` is what :func:`safe_names` gave the synced topics. The longest
+    matching prefix wins: ``/a`` owns ``a__x`` but not ``a__b__x`` when
+    ``/a/_b`` is there too.
+    """
+    found = [t for t, name in names.items() if column.startswith(f"{name}__")]
+    return max(found, key=lambda t: len(names[t]), default=None)

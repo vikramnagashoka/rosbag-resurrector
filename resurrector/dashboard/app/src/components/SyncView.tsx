@@ -110,7 +110,7 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
       {error && <div role="alert" style={{ color: '#f85149', fontSize: 13 }}>Couldn’t align these topics: {error}</div>}
       {data && (data.data.length
         ? <SyncTable resp={data} tableClass="sync-table" scrollClass="sync-table-scroll" footClass="sync-table-foot" />
-        : <div style={{ color: '#8b949e', fontSize: 13 }}>No rows: no two messages lie within the tolerance of each other.</div>
+        : <div style={{ color: '#8b949e', fontSize: 13 }}>No rows: these topics have no messages.</div>
       )}
     </div>
   )

@@ -2,53 +2,61 @@
   "bags": [
     {
       "bag_path": "<BAGS>/a.mcap",
-      "health_score": 99,
+      "health_score": 100,
       "duration_sec": 1.995,
       "message_count": 700,
       "n_topics": 6,
-      "issues": []
+      "issues": [
+        {
+          "severity": "info",
+          "code": "topic_completeness",
+          "bag": "<BAGS>/a.mcap",
+          "topic": "/tf",
+          "message": "Recorded no messages"
+        }
+      ]
     },
     {
       "bag_path": "<BAGS>/b.mcap",
-      "health_score": 84,
+      "health_score": 86,
       "duration_sec": 1.995,
       "message_count": 674,
       "n_topics": 6,
       "issues": [
         {
-          "severity": "warning",
-          "code": "message_rate_stability",
+          "severity": "error",
+          "code": "time_gaps",
           "bag": "<BAGS>/b.mcap",
           "topic": "/camera/rgb",
-          "message": "Message rate dropped to 1.6Hz (expected ~20.9Hz) for 633ms"
+          "message": "Gap of 633.3ms detected (~18 missing messages)"
+        },
+        {
+          "severity": "warning",
+          "code": "time_gaps",
+          "bag": "<BAGS>/b.mcap",
+          "topic": "/lidar/scan",
+          "message": "Gap of 400.0ms detected (~3 missing messages)"
         },
         {
           "severity": "error",
           "code": "time_gaps",
           "bag": "<BAGS>/b.mcap",
-          "topic": "/camera/rgb",
-          "message": "Gap of 633.3ms detected (~12 missing messages)"
-        },
-        {
-          "severity": "warning",
-          "code": "message_rate_stability",
-          "bag": "<BAGS>/b.mcap",
           "topic": "/lidar/scan",
-          "message": "Message rate dropped to 2.2Hz (expected ~5.8Hz) for 900ms"
+          "message": "Gap of 500.0ms detected (~4 missing messages)"
         },
         {
           "severity": "warning",
           "code": "time_gaps",
           "bag": "<BAGS>/b.mcap",
           "topic": "/lidar/scan",
-          "message": "Gap of 400.0ms detected (~1 missing messages)"
+          "message": "About 8 of 20 messages missing (40.0%), in 1 short drop and 2 gaps. Typical interval: 100.0ms"
         },
         {
-          "severity": "warning",
-          "code": "time_gaps",
+          "severity": "info",
+          "code": "topic_completeness",
           "bag": "<BAGS>/b.mcap",
-          "topic": "/lidar/scan",
-          "message": "Gap of 500.0ms detected (~1 missing messages)"
+          "topic": "/tf",
+          "message": "Recorded no messages"
         }
       ]
     }
@@ -65,7 +73,7 @@
   "anomaly_ranking": [],
   "summary": {
     "n_bags": 2,
-    "n_errors": 1,
-    "n_warnings": 5
+    "n_errors": 2,
+    "n_warnings": 3
   }
 }

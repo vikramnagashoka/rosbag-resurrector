@@ -65,7 +65,7 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
       </div>
       <div className={footClass}>
         {rows < resp.total ? `First ${rows} of ${resp.total.toLocaleString('en-US')} rows` : `${resp.total.toLocaleString('en-US')} rows`}
-        {`, ${resp.columns.length} columns. — means no match within the tolerance, or no value in the message.`}
+        {`, ${resp.columns.length} columns. — means no match at that time, or no value in the message.`}
       </div>
       {resp.notes?.map(note => <div key={note} className={footClass}>{note}</div>)}
     </div>

@@ -49,7 +49,7 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
     what: 'Time-aligns 2+ topics with nearest-neighbor matching and shows the first aligned rows.',
     rows: [
       { label: 'Method', text: 'nearest unless you type another in the command bar: bf.sync(["/a", "/b"], method="interpolate", tolerance_ms=20). Ties prefer the later sample.' },
-      { label: 'Rows', text: 'The first 50 aligned rows with every column, under its name in Python. Scroll sideways for more. A note says where a topic’s values are held before its first message or after its last.' },
+      { label: 'Rows', text: 'The first 50 aligned rows with every column, under its name in Python. Scroll sideways for more. A note says where sample_and_hold repeats a topic’s last value after it ends.' },
       { label: 'Time', text: 'Seconds from the bag’s start; hover a row for the exact nanosecond timestamp.' },
       { label: 'Cursor', text: 'On Shared time, the row nearest the linked cursor highlights.' },
     ],

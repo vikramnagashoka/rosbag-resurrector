@@ -290,13 +290,25 @@ class TestTransformPreview:
 
 @pytest.mark.asyncio
 async def test_sync_says_where_values_are_held(client, known):
-    # Would catch: 8 s of a topic's first value, repeated before it was ever
-    # recorded, shown like measurements; or the note on rows left blank.
-    url = f"/api/bags/{known[1]}/sync"
+    # Would catch: a topic's last value repeated after it stopped, or its
+    # first before it was ever recorded, shown like measurements; or the note
+    # on rows left blank.
+    noted = {}
     for method in ("nearest", "interpolate", "sample_and_hold"):
-        body = (await client.get(url, params={
-            "topics": "/ramp,/late_ramp", "method": method, "limit": 10_000})).json()
-        held = [row for row, t in zip(body["data"], body["t_sec"])
-                if t < 7.9 and row["late_ramp__data"] is not None]
-        assert bool(held) == (
-            "Rows before /late_ramp starts (8.00 s) show its first value." in body["notes"]), method
+        body = (await client.get(f"/api/bags/{known[1]}/sync", params={
+            "topics": "/ramp,/late_ramp,/joints_grow", "method": method, "limit": 10_000})).json()
+        for col, first, last, before, after in (
+            ("late_ramp__data", 8, 20, "Rows before /late_ramp starts (8.00 s) show its first value.", None),
+            ("joints_grow__position.0", 0, 19.9, None,
+             "Rows after /joints_grow ends (19.90 s) show its last value."),
+        ):
+            rows = [(t, row[col]) for row, t in zip(body["data"], body["t_sec"])]
+            for held, note in (
+                (any(v is not None for t, v in rows if t < first - 0.051), before),
+                (any(v is not None for t, v in rows if t > last + 0.051), after),
+            ):
+                assert held == (note in body["notes"]), (method, col, body["notes"])
+        noted[method] = body["notes"]
+    # Only holding a sample repeats it; the other two leave the row without a value.
+    assert noted == {"nearest": [], "interpolate": [], "sample_and_hold": [
+        "Rows after /joints_grow ends (19.90 s) show its last value."]}

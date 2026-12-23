@@ -95,17 +95,20 @@ Time-aligning topics recorded at different rates is the workhorse operation
 behind cross-topic analysis and ML export. There are two implementations
 behind one API: an **eager** engine (vectorized `np.searchsorted`, fastest
 when topics fit the 1M-message threshold) and a **streaming** engine
-(per-topic lookahead buffers bounded at `max_topic_rate × 2 × tolerance`,
-default tolerance 50ms). `engine="auto"` picks per-bag.
+(per-topic lookahead buffers bounded at `max_topic_rate × 2 × tolerance`
+for `nearest`, default tolerance 50ms, and two samples for the other
+methods). `engine="auto"` picks per-bag.
 
-Two engines invite drift, so the test suite runs both against the same nine
-edge-case fixture bags and asserts identical `nearest` and `sample_and_hold`
-output, dtypes included — covering the subtle cases (tie-breaking prefers
+Two engines invite drift, so the test suite runs both against nine edge-case
+fixture bags and random topics with gaps, late starts and early ends, and
+asserts identical output for every method, with and without a tolerance,
+dtypes included — covering the subtle cases (tie-breaking prefers
 the later sample to match `searchsorted` semantics; out-of-order handling is
-tested at the row-iterator level because MCAP readers re-sort on read). The
-differences that remain (mainly `interpolate` at a topic's edges, and columns
-and dtypes fixed from each topic's first 50,000 messages) are listed in `sync.py`'s module
-docstring.
+tested at the row-iterator level because MCAP readers re-sort on read).
+`nearest` and `sample_and_hold` are also checked against
+`pandas.merge_asof`, so both engines can't be wrong together. The
+differences that remain (mainly columns and dtypes fixed from each topic's
+first 50,000 messages) are listed in `sync.py`'s module docstring.
 
 *Tradeoff:* double maintenance. Accepted because each engine wins its regime
 by a wide margin, and the equivalence tests turn "two implementations" from a
@@ -223,8 +226,8 @@ corrupts the dashboard's index.
 - Benchmarked on three public ROS 2 datasets up to 55.7 GB (`bench/`):
   streaming every topic peaks at 239 to 264 MB from a 17.5 GB to a
   55.7 GB bag
-- 5 streaming health dimensions: rate stability, size anomalies, time gaps,
-  timestamp ordering, topic completeness
+- 5 streaming health dimensions: rate stability, size anomalies, missing
+  messages and time gaps, timestamp ordering, topic completeness
 
 ## What I'd do differently
 
