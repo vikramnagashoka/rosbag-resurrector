@@ -167,6 +167,8 @@ Use it around an event ("why did the robot stop at 222 s?"): pass a
 window a few seconds either side. Counts messages per topic in the window
 without decoding, and lists health issues whose time range overlaps it.
 Uses the cached health report (one full pass per bag, then instant).
+Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
+has its full count in ``*_total`` and says how to get the rest.
 
 | Argument | Type | Default |
 |---|---|---|

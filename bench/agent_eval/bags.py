@@ -94,16 +94,13 @@ def _write_spec(path: Path, spec: dict) -> None:
 
 
 def complete_schemas(path: Path) -> None:
-    """Rewrite ``path`` so every ros2msg schema carries its dependency blocks.
+    """Rewrite ``path`` with every ros2msg schema taken from rosbags' ROS 2 Humble types.
 
-    sample_bag (and the sync fixtures, which reuse its SCHEMAS) writes
-    ``std_msgs/Header header`` without the ``MSG: std_msgs/Header`` block a
-    rosbag2 recording embeds, so mcap-ros2-support (and Foxglove) can't
-    decode those bags; only Resurrector's built-in decoders can. Left as is,
-    the shell arm would fail on a defect real bags don't have. The full
-    definitions come from rosbags' ROS 2 Humble type store, the same text
-    rosbag2 writes. Messages, times, channels and sequence numbers are
-    copied unchanged.
+    A schema without its dependency blocks (sample_bag wrote those before
+    0.10.0) decodes only with Resurrector's built-in decoders, so the shell
+    arm would fail on a defect real bags don't have. Taking the text from
+    rosbags keeps the eval's bags right whatever the generators write.
+    Messages, times, channels and sequence numbers are copied unchanged.
     """
     from mcap.reader import make_reader
     from mcap.writer import Writer

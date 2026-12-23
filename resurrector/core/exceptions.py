@@ -521,7 +521,7 @@ class PathNotAllowedError(ResurrectorError, ValueError):
         if reason == "traversal":
             message = "Path must not contain '..' components"
         else:
-            roots_str = ", ".join(str(r) for r in self.allowed_roots)
+            roots_str = ", ".join(str(r) for r in self.allowed_roots) or "none"
             message = (
                 f"Path '{path}' is outside the allowed roots. "
                 f"Currently allowed: {roots_str}. "

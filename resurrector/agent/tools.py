@@ -64,7 +64,10 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, resurrector_home, validate_path, working_folder
+from resurrector.core.paths import (
+    ALLOWED_ROOTS_ENV, HOME_ENV, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home, validate_path,
+    working_folder,
+)
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
 logger = logging.getLogger("resurrector.agent")
@@ -890,11 +893,14 @@ def _shell_env() -> dict[str, str]:
     A relative value names a folder under this server's working folder,
     and the terminal command runs from another one. ``~`` is expanded
     first: inside an absolute path it would be a literal folder name. The
-    roots and decoders are os.pathsep-separated lists.
+    roots and decoders are os.pathsep-separated lists. A ``.`` root this
+    server drops (it runs in ``/``) is left out, not written as ``/``.
     """
     env = {}
     for var in _SHELL_ENV:
         parts = os.environ.get(var, "").split(os.pathsep) if var != HOME_ENV else [os.environ.get(var, "")]
+        if var == ALLOWED_ROOTS_ENV:
+            parts = [p for p in parts if p.strip() and not lands_on_filesystem_root(p.strip())]
         value = os.pathsep.join(os.path.abspath(os.path.expanduser(p.strip())) for p in parts if p.strip())
         if value:
             env[var] = value
@@ -1091,6 +1097,11 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     """
     ctx = _ctx()
     limit = max(1, min(int(limit), 200))
+    if not path and ctx.surface != COMMAND_SURFACE and working_folder() is None:
+        # path_not_allowed here would suggest allowing "/".
+        raise ToolError("invalid_arguments", "This process runs in / or a deleted folder, so there is no "
+                        "working folder to search.", hint="Pass path: a folder under one of allowed_roots.",
+                        allowed_roots=[str(r) for r in resolve_allowed_roots()])
     root = _resolve(path or os.getcwd())
     if not root.exists():
         raise ToolError("not_found", f"No such folder: {root}")
@@ -1603,6 +1614,8 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
     window a few seconds either side. Counts messages per topic in the window
     without decoding, and lists health issues whose time range overlaps it.
     Uses the cached health report (one full pass per bag, then instant).
+    Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
+    has its full count in ``*_total`` and says how to get the rest.
     """
     from resurrector.core.copilot import window_activity
 
@@ -1625,17 +1638,28 @@ def explain_window(bag: str, start: float, end: float) -> dict[str, Any]:
         b = b if b is not None else e
         if not (b < s or a > e):
             overlapping.append(i)
-    topics_kept, tmeta = budget.cap_list(active, 30, hint="Narrow the window to see fewer topics.")
-    issues_kept, imeta = budget.cap_list(overlapping, 30, hint="health_check(topics=[...]) lists one topic's issues.")
-    return {
+    # Narrowing the window can't shorten the topic lists when every topic runs throughout.
+    one_topic = "topic_stats with this start and end covers any one topic that decodes."
+    topics_kept, tmeta = budget.cap_list(active, 30, hint=f"The 30 busiest topics; {one_topic}")
+    silent_kept, smeta = budget.cap_list(silent, 50, hint=f"The first 50 in bag order; {one_topic}")
+    issues_kept, imeta = budget.cap_list(
+        overlapping, 30, hint="The 30 most severe; health_check(topics=[...]) lists one topic's issues.")
+    out = {
         "bag": str(bf.path), "window": {"start_sec": round(s, 6), "end_sec": round(e, 6),
                                          "duration_sec": round(win_dur, 6)},
         "messages_in_window": total,
         "active_topics": topics_kept, "active_topics_total": tmeta["total"],
-        "silent_topics": silent[:50],
+        "silent_topics": silent_kept, "silent_topics_total": smeta["total"],
         "health_issues": issues_kept, "health_issues_total": imeta["total"],
         "health_score": h["score"],
     }
+    if tmeta.get("truncated"):
+        out["active_topics_truncated"], out["active_topics_hint"] = True, tmeta["hint"]
+    if smeta.get("truncated"):
+        out["silent_topics_truncated"], out["silent_topics_hint"] = True, smeta["hint"]
+    if imeta.get("truncated"):
+        out["health_issues_truncated"], out["health_issues_hint"] = True, imeta["hint"]
+    return out
 
 
 @_tool(read_only=False)

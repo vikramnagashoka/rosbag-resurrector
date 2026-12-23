@@ -54,6 +54,24 @@ def working_folder() -> Path | None:
     return None if cwd == Path(cwd.anchor) else cwd
 
 
+def lands_on_filesystem_root(entry: str) -> bool:
+    """True for a relative allowed-roots entry that names no usable folder here.
+
+    ``agent install --user`` writes ``.``, the folder the host starts the
+    server in. When that is ``/`` (or was deleted), the entry is dropped for
+    the reason :func:`working_folder` gives. An absolute ``/`` is the user's
+    own choice and stays.
+    """
+    p = Path(entry).expanduser()
+    if p.root:
+        return False
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return True
+    return resolved == Path(resolved.anchor)
+
+
 # Read the env var on every call rather than at import time so tests (and
 # users) can override it after the module is loaded.
 def resolve_allowed_roots() -> list[Path]:
@@ -63,12 +81,14 @@ def resolve_allowed_roots() -> list[Path]:
     replaces the defaults: the home folder, the OS temp folder, the working
     folder (unless it is ``/``, see :func:`working_folder`) and
     ``RESURRECTOR_HOME``, where the dashboard's Jupyter button writes its
-    exports.
+    exports. A relative entry follows the working folder and is dropped when
+    that lands on ``/`` (see :func:`lands_on_filesystem_root`); if nothing
+    is left, nothing is allowed.
     """
     raw = os.environ.get(ALLOWED_ROOTS_ENV, "")
     parts = [r.strip() for r in raw.split(os.pathsep) if r.strip()]
     if parts:
-        return [Path(r).expanduser().resolve() for r in parts]
+        return [Path(r).expanduser().resolve() for r in parts if not lands_on_filesystem_root(r)]
     defaults = {
         Path.home().resolve(),
         Path(tempfile.gettempdir()).resolve(),

@@ -721,3 +721,12 @@ def test_dataset_skill_routes_images_to_lerobot_or_export_frames():
     prose = " ".join(strip_fences(parse("resurrector-dataset")[2])[0].split())
     assert "Only LeRobot exports camera images" in prose and "not the pixels or points" in prose
     assert any(x.startswith("resurrector export-frames ") for x in commands_in("resurrector-dataset"))
+
+
+def test_custom_messages_skill_says_opt_ros_needs_allowing():
+    """The default folders leave out /opt/ros. Would catch: the skill listing it as a place to load
+    from, which ends in path_not_allowed."""
+    _, _, body = parse("resurrector-custom-messages")
+    text = _flat(body)
+    at = text.index("/opt/ros/<distro>/share/")
+    assert "path_not_allowed" in text[at:at + 250] and "agent install --allow /opt/ros" in text[at:at + 350]

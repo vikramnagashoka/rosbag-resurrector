@@ -214,3 +214,42 @@ class TestDemoCommand:
         assert "pip install Pillow" in result.output
         assert not isinstance(result.exception, ImportError)
         assert list(tmp_path.iterdir()) == []
+
+
+class TestReadableWithoutResurrector:
+    """Would catch: definitions that name std_msgs/Header without including it, which only
+    Resurrector's built-in decoders can read."""
+
+    def test_mcap_ros2_reads_every_topic_with_the_same_values(self, tmp_path):
+        from mcap_ros2.reader import read_ros2_messages
+
+        from resurrector.core.bag_frame import BagFrame
+
+        bag = generate_bag(tmp_path / "d.mcap", BagConfig(duration_sec=0.5))
+        first = {}
+        for m in read_ros2_messages(str(bag)):
+            first.setdefault(m.channel.topic, m.ros_msg)
+        bf = BagFrame(bag)
+        ours = {t: bf[t].to_polars().row(0, named=True) for t in first}
+        assert set(first) == {t.name for t in bf.metadata.topics if t.message_count}
+        imu, js, scan = first["/imu/data"], first["/joint_states"], first["/lidar/scan"]
+        assert imu.header.frame_id == "imu_link" and imu.linear_acceleration.z == (
+            ours["/imu/data"]["linear_acceleration.z"])
+        assert list(js.position) == [ours["/joint_states"][f"position.{i}"] for i in range(len(js.name))]
+        assert scan.angle_min == ours["/lidar/scan"]["angle_min"] and len(scan.ranges) == 360
+        rgb = first["/camera/rgb"]
+        assert (rgb.encoding, rgb.step, len(rgb.data)) == ("rgb8", 192, 192 * 48)
+        jpeg = first["/camera/compressed"]
+        assert jpeg.format == "jpeg" and bytes(jpeg.data)[:2] == b"\xff\xd8"
+
+    def test_definitions_are_the_ones_ros2_ships(self):
+        rosbags = pytest.importorskip("rosbags.typesys")
+        store = rosbags.get_typestore(rosbags.Stores.ROS2_HUMBLE)
+        for name, schema in sample_bag.SCHEMAS.items():
+            assert schema["data"].strip() == store.generate_msgdef(name, ros_version=2)[0].strip(), name
+
+    def test_sample_from_before_is_regenerated(self, tmp_path, monkeypatch):
+        with monkeypatch.context() as m:
+            m.setattr(sample_bag, "CDR_LAYOUT", "2")
+            old = generate_bag(tmp_path / "d.mcap", BagConfig(duration_sec=0.5))
+        assert "earlier version" in stale_sample_reason(old)

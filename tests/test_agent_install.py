@@ -1014,6 +1014,20 @@ class TestManifests:
         assert at == sorted(at)  # the tag check and PyPI wait come before the publish
 
 
+    @pytest.mark.parametrize("tag, publishes", [
+        ("v0.10.0", True), ("v1.0.0", True), ("v0.10.0rc1", False), ("v0.10.0a1", False),
+        ("v0.10.0b2", False), ("v0.10.0.dev3", False)])
+    def test_registry_lists_final_versions_only(self, tag, publishes):
+        """Would catch: a release candidate published to the MCP Registry like a final version."""
+        text = (REPO / ".github" / "workflows" / "publish-pypi.yml").read_text()
+        job = text.split("\n  publish-mcp-registry:\n", 1)[1]
+        cond = re.search(r"^    if: >-\n((?:      .*\n)+)", job, re.M).group(1)
+        terms = [t.strip() for t in " ".join(cond.split()).split("&&")]
+        assert terms[0] == "startsWith(github.ref, 'refs/tags/v')"
+        excluded = [re.fullmatch(r"!contains\(github\.ref_name, '(\w+)'\)", t).group(1) for t in terms[1:]]
+        assert (not any(x in tag for x in excluded)) is publishes
+
+
 def test_cli_hints_name_agent_install():
     """tools.py names `agent install --allow` / `--tool-timeout` only once the command exists."""
     import typer.main
