@@ -92,17 +92,24 @@ def test_codex_export_prompt_snippet_survives_reinstall(ws):
     assert cfg.read_text().count("[mcp_servers.resurrector.tools.export]") == 1
 
 
-def test_output_folder_sentences_match_the_defaults(ws, monkeypatch):
+def test_output_folder_sentences_match_the_defaults(ws, monkeypatch, tmp_path):
     # Would catch (DA-E2E-28): README saying outputs always land in the
     # project's resurrector_out/, while --user entries write to the home
     # folder and an entry started in / falls back to RESURRECTOR_HOME/out.
+    # And (AGT-24): "RESURRECTOR_OUT overrides all of these", when --out wins.
     section = _agent_section()
     assert "`~/resurrector_out/`" in section and "`~/.resurrector/out`" in section
-    assert "`RESURRECTOR_OUT` overrides" in section
+    assert "`RESURRECTOR_OUT` is used when `--out` isn't given" in section
+    assert "`resurrector agent install --out DIR`" in section
     project = inst.Settings(workspace=ws, scope="project", launcher=["x"])
     user = inst.Settings(workspace=ws, scope="user", launcher=["x"])
-    assert project.out_dir == str((ws / "resurrector_out").resolve())
-    assert user.out_dir == str((Path.home() / "resurrector_out").resolve())
+    new = inst.ExistingEntry()
+    assert project.out_dir(new) == str((ws / "resurrector_out").resolve())
+    assert user.out_dir(new) == str((Path.home() / "resurrector_out").resolve())
+    monkeypatch.setenv(tools.OUT_ENV, str(tmp_path / "from_env"))
+    assert tools.make_context(tmp_path / "given").out_dir == (tmp_path / "given").resolve()
+    assert tools.make_context().out_dir == (tmp_path / "from_env").resolve()
+    monkeypatch.delenv(tools.OUT_ENV)
     monkeypatch.chdir("/")
     monkeypatch.delenv("RESURRECTOR_HOME")
     assert tools.default_out_dir() == Path.home() / ".resurrector" / "out"
