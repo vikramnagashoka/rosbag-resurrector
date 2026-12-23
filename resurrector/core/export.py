@@ -351,8 +351,9 @@ PRESETS: dict[str, ExportPreset] = {
         downsample_hz=10.0,
         topic_filter=None,
         description=(
-            "RLDS / TFRecord for RT-2 / OpenX-style training pipelines. "
-            "Time-synced, 10 Hz."
+            "RLDS dataset for RT-2 / OpenX-style training, opened with "
+            "tensorflow_datasets. Time-synced, 10 Hz, numbers and text only "
+            "(no pixels)."
         ),
         extras_required=("all-exports",),
     ),
@@ -376,7 +377,8 @@ PRESETS: dict[str, ExportPreset] = {
         downsample_hz=None,
         topic_filter="images",
         description=(
-            "Image topics only, native rates. HDF5 for CV training data prep."
+            "Image topics only: each frame's time, size and encoding at "
+            "native rate, in HDF5. No pixels: `export-frames` writes those."
         ),
     ),
     "multimodal": ExportPreset(
@@ -387,7 +389,8 @@ PRESETS: dict[str, ExportPreset] = {
         downsample_hz=None,
         topic_filter=None,
         description=(
-            "All topics, time-synced, Zarr for chunked multimodal datasets."
+            "All topics, time-synced, in chunked Zarr. Numbers and text only "
+            "(no pixels)."
         ),
         extras_required=("all-exports",),
     ),

@@ -101,7 +101,7 @@ export function exportPresetsFor(env: ExportEnv): ExportPreset[] {
     }),
     preset({
       name: 'rlds', format: 'rlds', downsample_hz: 10,
-      description: 'RLDS / TFRecord for RT-2 / OpenX-style training pipelines. Time-synced, 10 Hz.',
+      description: 'RLDS dataset for RT-2 / OpenX-style training, opened with tensorflow_datasets. Time-synced, 10 Hz, numbers and text only (no pixels).',
       extras_required: ['all-exports'], ...gate(rldsReason, env === 'tensorflow-missing'),
     }),
     preset({
@@ -110,11 +110,11 @@ export function exportPresetsFor(env: ExportEnv): ExportPreset[] {
     }),
     preset({
       name: 'camera-only', format: 'hdf5', sync: false, topic_filter: 'images',
-      description: 'Image topics only, native rates. HDF5 for CV training data prep.',
+      description: "Image topics only: each frame's time, size and encoding at native rate, in HDF5. No pixels: `export-frames` writes those.",
     }),
     preset({
       name: 'multimodal', format: 'zarr',
-      description: 'All topics, time-synced, Zarr for chunked multimodal datasets.',
+      description: 'All topics, time-synced, in chunked Zarr. Numbers and text only (no pixels).',
       extras_required: ['all-exports'], ...gate(zarrReason, true),
     }),
   ]
