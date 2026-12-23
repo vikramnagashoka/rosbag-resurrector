@@ -249,7 +249,9 @@ class TestCli:
         assert isinstance(result.exception, SystemExit), repr(result.exception)
         assert written == [out / failed_file]
         assert result.stdout == ""
-        assert _flat(result.stderr).startswith("Export failed: ")
+        # Warnings logged on the way there (a field with no column) may come first.
+        assert any(line.startswith("Export failed: ") for line in result.stderr.splitlines()), result.stderr
+        assert "Traceback" not in result.stderr and "Logging error" not in result.stderr
         _assert_explains(result.stderr, written[0], CSV_FAILURES)
 
     @pytest.mark.parametrize(("extra_args", "writer_error", "exit_code", "expected"), [
