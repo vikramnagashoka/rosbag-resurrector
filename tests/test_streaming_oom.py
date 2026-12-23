@@ -287,6 +287,49 @@ def test_synced_export_bounded(sync_export_bag, tmp_path, fmt, downsample):
     )
 
 
+_SYNC_SMALL_CHUNK_CHILD = """
+import json, resource, sys
+import polars as pl
+from resurrector.core.sync import iter_synchronize
+
+class Text:
+    \"\"\"60,000 messages of 4 KB text, made as they are read.\"\"\"
+    message_type, undecodable_reason, message_count = "std_msgs/msg/String", None, 60_000
+    def __init__(self, name): self.name = name
+    def iter_chunks(self, chunk_size=50_000):
+        for start in range(0, self.message_count, chunk_size):
+            r = range(start, min(start + chunk_size, self.message_count))
+            yield pl.DataFrame({"timestamp_ns": [i * 1000 for i in r], "data": [f"{i:08d}" * 512 for i in r]})
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+views = {t: Text(t) for t in ("/a", "/b", "/c", "/d")}
+for c in views["/a"].iter_chunks(1000): pass
+before, rows = peak_bytes(), 0
+for c in iter_synchronize(views, engine="streaming", tolerance_ms=1e-6, chunk_size=1000): rows += c.height
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "rows": rows}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+def test_sync_memory_follows_a_small_chunk_size():
+    """Would catch: the 50,000 messages read for the columns held in
+    memory whatever ``chunk_size`` is (about 800 MB of text here)."""
+    import resurrector
+
+    src_root = str(Path(resurrector.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src_root, env.get("PYTHONPATH")) if p)
+    proc = subprocess.run([sys.executable, "-c", _SYNC_SMALL_CHUNK_CHILD],
+                          capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["rows"] == 60_000
+    assert result["delta_mb"] < 300, f"small-chunk sync peak RSS delta {result['delta_mb']:.1f} MB > 300 MB"
+
+
 def test_parquet_export_bounded(large_bag):
     """Streaming parquet export should stay bounded."""
     # The export's first call imports pyarrow.parquet, which is ~20 MB of

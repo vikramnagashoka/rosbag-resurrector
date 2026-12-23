@@ -184,7 +184,12 @@ def iter_downsample_temporal(
         if carry is None:
             work, ts, index = chunk, chunk_ts, chunk_index
         else:
-            work = pl.concat([carry, chunk], how="vertical")
+            # A column that starts partway through the stream (a synced
+            # export adds one, late_columns="add") is null in the carried rows.
+            work = pl.concat(
+                [carry, chunk],
+                how="vertical" if carry.columns == chunk.columns else "diagonal",
+            )
             ts = np.concatenate([carry[timestamp_col].to_numpy(), chunk_ts])
             index = np.concatenate([carry_index, chunk_index])
 

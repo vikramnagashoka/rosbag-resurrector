@@ -100,8 +100,8 @@ edge-case fixture bags and asserts identical `nearest` and `sample_and_hold`
 output, dtypes included — covering the subtle cases (tie-breaking prefers
 the later sample to match `searchsorted` semantics; out-of-order handling is
 tested at the row-iterator level because MCAP readers re-sort on read). The
-differences that remain (mainly `interpolate` at a topic's edges, and dtypes
-fixed from each topic's first chunk) are listed in `sync.py`'s module
+differences that remain (mainly `interpolate` at a topic's edges, and columns
+and dtypes fixed from each topic's first 50,000 messages) are listed in `sync.py`'s module
 docstring.
 
 *Tradeoff:* double maintenance. Accepted because each engine wins its regime
