@@ -22,9 +22,11 @@ offset, then position in the chunk) with less work:
   rosbag2 layout) is read chunk by chunk with no per-message heap work.
 
 Memory is bounded by the chunks open at once: one, unless chunks overlap in
-time. Files without a summary or chunk index, chunks without a message index,
-and unknown compression are left to the mcap reader: :func:`iter_raw`
-returns None for them and the caller falls back.
+time. A file without a chunk index (rosbag2's ``fastwrite`` preset writes no
+chunks at all) gets one made up on its first read, from a pass over its record
+headers (:func:`_find_chunks`): the mcap reader would hold every message of the
+topic to sort them. Chunks without a message index and unknown compression are
+left to the mcap reader, which is bounded there: :func:`can_read` is False.
 
 Damage: a chunk whose every message is wanted is checked against the CRC its
 writer stored, also when only record headers are needed (health checks). So is
@@ -44,13 +46,18 @@ import struct
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import IO, Iterable, Iterator, NamedTuple
+
+from mcap.records import ChunkIndex
 
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError
 
+_OP_FOOTER = 0x02
 _OP_MESSAGE = 0x05
 _OP_CHUNK = 0x06
 _OP_MESSAGE_INDEX = 0x07
+_OP_DATA_END = 0x0F
 
 _RECORD = struct.Struct("<BQ")              # opcode, content length
 _MESSAGE = struct.Struct("<HIQQ")           # channel_id, sequence, log_time, publish_time
@@ -69,6 +76,10 @@ _Entry = tuple
 
 # A record is read only up to its prefix when that saves more than this.
 _PREFIX_SLACK = 4096
+
+_MAGIC_SIZE = 8           # before the first record and after the last
+_SPAN_BYTES = 2 * 2**20   # a :class:`_Span` ends with the message that fills it
+_WINDOW = 16 * 2**10      # how much is read at a time to look at record headers
 
 # How many chunks ahead to ask the OS to read in the background. For a bag
 # bigger than the page cache this keeps the disk busy while the caller
@@ -142,18 +153,140 @@ class _BadTime(ValueError):
         super().__init__(f"log time {self.first[0]}")
 
 
+@dataclass
+class _Span:
+    """Consecutive records outside any chunk, read like an uncompressed chunk
+    (the names are ``ChunkIndex``'s)."""
+    chunk_start_offset: int
+    chunk_length: int
+    message_start_time: int
+    message_end_time: int
+    message_index_offsets: frozenset[int]  # the channels with messages here
+    damage: str = ""  # why it can't be read
+    message_index_length = 0
+    compression = ""
+
+
 def can_read(summary) -> bool:
     """Whether :func:`iter_raw` can read this file (else use the mcap reader)."""
     if not hasattr(os, "pread"):
         # Windows has no positional reads, which the chunk cursors and
         # read-ahead threads share one descriptor through.
         return False
-    if summary is None or not summary.chunk_indexes:
+    if summary is None:
         return False
     return all(
         ci.message_index_offsets and ci.compression in SUPPORTED_COMPRESSION
         for ci in summary.chunk_indexes
     )
+
+
+def _chunks(f: IO[bytes], summary) -> list:
+    """The file's chunk index, or what :func:`_find_chunks` makes up for it (once)."""
+    if summary.chunk_indexes:
+        return summary.chunk_indexes
+    found = getattr(summary, "found_chunks", None)
+    if found is None:
+        found = summary.found_chunks = _find_chunks(f, summary)
+    return found
+
+
+def _find_chunks(f: IO[bytes], summary) -> list:
+    """An index for a file without one: a :class:`_Span` for every
+    :data:`_SPAN_BYTES` of messages outside chunks, and each chunk it does have.
+
+    Reads record headers only. What follows a damaged header can't be found
+    again, so it becomes a last span that no read gets past.
+    """
+    fd = f.fileno()
+    out: list = []
+    n_messages = 0
+    start, first, last, channels = -1, 0, 0, set()  # the open span; start -1: none
+    damage = ""
+    pos = _MAGIC_SIZE
+
+    def close(end: int) -> None:
+        nonlocal start, channels
+        if start >= 0:
+            out.append(_Span(start, end - start, first, last, frozenset(channels)))
+            start, channels = -1, set()
+
+    try:
+        for op, at, length, buf, i in _headers(fd, pos, os.fstat(fd).st_size - _MAGIC_SIZE):
+            pos = at + _RECORD.size + length
+            if op == _OP_MESSAGE:
+                cid, _, t, _ = _MESSAGE.unpack_from(buf, i + _RECORD.size)
+                n_messages += 1
+                if start < 0:
+                    start, first, last = at, t, t
+                elif t < first:
+                    first = t
+                elif t > last:
+                    last = t
+                channels.add(cid)
+                if pos - start >= _SPAN_BYTES:
+                    close(pos)
+            elif op == _OP_CHUNK:
+                close(at)
+                out.append(_chunk_at(fd, at, length, summary))
+            elif op in (_OP_DATA_END, _OP_FOOTER):
+                break
+    except _Unreadable as e:
+        damage = str(e)
+    close(pos)
+    since = max((c.message_end_time for c in out), default=0)
+    stats = summary.statistics
+    if (not damage and stats and stats.message_count != n_messages
+            and all(isinstance(c, _Span) for c in out)):
+        damage = f"it holds {n_messages:,} messages where its index counts {stats.message_count:,}"
+        since = 0
+    if damage:
+        if stats:
+            since, until = max(since, stats.message_start_time), stats.message_end_time
+        else:
+            until = since
+        out.append(_Span(pos, 0, since, max(since, until), frozenset(summary.channels), damage))
+    return out
+
+
+def _headers(fd: int, pos: int, end: int) -> Iterator[tuple[int, int, int, bytes, int]]:
+    """``(opcode, file offset, content length, buffer, offset in it)`` of every
+    record in ``[pos, end)``. The buffer holds the start of the record, enough
+    for a message's fixed fields; the rest of a long one is skipped unread."""
+    buf, base = b"", pos
+    while pos < end:
+        i = pos - base
+        if i + _MESSAGE_HEAD > len(buf):
+            buf, base, i = os.pread(fd, min(_WINDOW, end - pos), pos), pos, 0
+        if len(buf) - i < _RECORD.size:
+            raise _Unreadable("it is cut short")
+        op, length = _RECORD.unpack_from(buf, i)
+        after = pos + _RECORD.size + length
+        if op == 0 or after > end or (op == _OP_MESSAGE and length < _MESSAGE.size):
+            raise _Unreadable("its bytes don't parse")
+        yield op, pos, length, buf, i
+        pos = after
+
+
+def _chunk_at(fd: int, pos: int, length: int, summary) -> ChunkIndex:
+    """The index entry for the chunk record at ``pos``. Its message indexes
+    aren't looked for: they're marked missing, so all of it is read."""
+    size = _RECORD.size + length
+    head = os.pread(fd, min(size, _WINDOW), pos)
+    try:
+        start, end, uncompressed, _, n = _CHUNK.unpack_from(head, _RECORD.size)
+        at = _RECORD.size + _CHUNK.size
+        compression = head[at:at + n].decode()
+        (compressed,) = struct.unpack_from("<Q", head, at + n)
+    except (struct.error, UnicodeDecodeError):
+        raise _Unreadable("its bytes don't parse") from None
+    if compression not in SUPPORTED_COMPRESSION:
+        raise _Unreadable(f"it is compressed with {compression!r}, which isn't supported")
+    return ChunkIndex(
+        chunk_length=size, chunk_start_offset=pos, compressed_size=compressed, compression=compression,
+        message_end_time=end, message_index_length=0,
+        message_index_offsets=dict.fromkeys(summary.channels, pos + size),
+        message_start_time=start, uncompressed_size=uncompressed)
 
 
 def iter_raw(
@@ -193,10 +326,10 @@ def iter_file_order(
 
 def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=False) -> Iterator[_Entry]:
     if not can_read(summary):
-        raise ValueError("file has no usable chunk index; use the mcap reader")
+        raise ValueError("file has no usable message index; use the mcap reader")
     wanted = None if channel_ids is None else frozenset(channel_ids)
     chunks = [
-        ci for ci in summary.chunk_indexes
+        ci for ci in _chunks(f, summary)
         if (start_time is None or ci.message_end_time >= start_time)
         and (end_time is None or ci.message_start_time < end_time)
         and (wanted is None or not wanted.isdisjoint(ci.message_index_offsets))
@@ -265,7 +398,8 @@ def impossible_time(path: str, summary, channel_id: int, log_time: int,
                     last_good: int | None = None) -> ImpossibleTimeError:
     """The error for a message past :data:`TIME_LIMIT`. ``last_good`` is the
     latest usable time known in its chunk."""
-    ends = [ci.message_end_time for ci in summary.chunk_indexes if ci.message_end_time < TIME_LIMIT]
+    chunks = summary.chunk_indexes or getattr(summary, "found_chunks", ())
+    ends = [ci.message_end_time for ci in chunks if ci.message_end_time < TIME_LIMIT]
     last = max(ends + ([] if last_good is None else [last_good]), default=None)
     channel = summary.channels.get(channel_id)
     return ImpossibleTimeError(
@@ -484,6 +618,8 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
 
 def _chunk_entries(fd: int, ci, wanted, prefix=None) -> list[_Entry]:
     """One chunk's wanted messages, in no particular order."""
+    if isinstance(ci, _Span):
+        return _span_entries(fd, ci, wanted, prefix)
     compression = ci.compression
     head = _RECORD.size + _CHUNK.size + len(compression.encode()) + 8
     records_at = ci.chunk_start_offset + head
@@ -518,6 +654,34 @@ def _chunk_entries(fd: int, ci, wanted, prefix=None) -> list[_Entry]:
     if prefix and not compression:
         return _scan_prefixes(records, wanted, records_at, prefix)
     return _scan(records, wanted, records_at if not compression else None)
+
+
+def _span_entries(fd: int, span: _Span, wanted, prefix=None) -> list[_Entry]:
+    """:func:`_chunk_entries` for a :class:`_Span`. Of a message that isn't
+    wanted, or past its prefix, no more is read than its header's window."""
+    if span.damage:
+        raise _Unreadable(span.damage)
+    start, length = span.chunk_start_offset, span.chunk_length
+    if not prefix and (wanted is None or wanted.issuperset(span.message_index_offsets)):
+        records = os.pread(fd, length, start)
+        if len(records) != length:
+            raise _Unreadable("it is cut short")
+        return _scan(memoryview(records), wanted, start)
+    out = []
+    for op, pos, length, buf, i in _headers(fd, start, start + length):
+        if op != _OP_MESSAGE:
+            continue
+        cid, seq, log_time, publish_time = _MESSAGE.unpack_from(buf, i + _RECORD.size)
+        if wanted is not None and cid not in wanted:
+            continue
+        size = length - _MESSAGE.size
+        keep = min(size, prefix.get(cid, size)) if prefix else size
+        i += _MESSAGE_HEAD
+        data = buf[i:i + keep] if i + keep <= len(buf) else os.pread(fd, keep, pos + _MESSAGE_HEAD)
+        if len(data) != keep:
+            raise _Unreadable("it is cut short")
+        out.append((log_time, pos - start, cid, seq, publish_time, data, size, pos + _MESSAGE_HEAD))
+    return out
 
 
 def _chunk_crc(fd: int, ci) -> int:

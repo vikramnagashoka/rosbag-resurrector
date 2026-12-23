@@ -128,6 +128,12 @@ def _summary(f, reader):
             raise ValueError("the index doesn't match its checksum")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
+    if summary.statistics and summary.statistics.channel_count > len(summary.channels):
+        raise UnreadableBagError(f.name, ValueError("its index leaves out its topics"), (
+            "its index leaves out its topics (it was recorded with the noRepeatedChannels storage "
+            "option). The mcap command-line tool (https://mcap.dev/guides/cli) can write a copy "
+            f"with a full index: mcap recover {shlex.quote(f.name)} -o fixed.mcap"
+        ))
     _ros1_to_ros2(summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary

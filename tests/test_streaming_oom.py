@@ -872,3 +872,42 @@ def test_index_frames_bounded(tmp_path):
         assert runs[label]["frames"] == frames
     small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
     assert big - small < 20, f"index-frames peak RSS grew {small:.1f} -> {big:.1f} MB with 8x the frames"
+
+
+_NO_CHUNKS_CHILD = """
+import json, resource, sys
+from resurrector.ingest.parser import parse_bag
+
+def peak_bytes():
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return ru if sys.platform == "darwin" else ru * 1024
+
+parser = parse_bag(sys.argv[1])
+parser.get_metadata()
+before = peak_bytes()
+frames = sum(1 for _ in parser.iter_raw(["/cam"]))
+print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "frames": frames}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.pread is POSIX-only")
+def test_reading_a_file_without_chunks_bounded(tmp_path):
+    """rosbag2's ``fastwrite`` preset writes no chunks. A topic is still read
+    a few frames at a time, not held whole to put it in log-time order."""
+    from mcap.writer import Writer
+
+    path = tmp_path / "fastwrite.mcap"
+    frame = bytes(1_000_000)
+    with open(path, "wb") as f:
+        w = Writer(f, use_chunking=False)
+        w.start(profile="ros2", library="resurrector-tests")
+        cam = w.register_channel("/cam", "cdr", 0)
+        for i in range(200):
+            w.add_message(cam, 10**18 + i * 33_000_000, frame, 0)
+        w.finish()
+    proc = subprocess.run([sys.executable, "-c", _NO_CHUNKS_CHILD, str(path)],
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    run = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert run["frames"] == 200
+    assert run["delta_mb"] < 40, f"reading 200 MB of frames took {run['delta_mb']:.0f} MB"
