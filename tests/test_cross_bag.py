@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
-from resurrector.core.cross_bag import align_bags_by_offset
+from resurrector.core.cross_bag import (
+    _interpolated, align_bags_by_offset, difference_of_bags, unique_labels,
+)
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
+from tests.fixtures.run_bags import write_run
 
 
 @pytest.fixture
@@ -89,3 +94,88 @@ class TestAlignBagsByOffset:
         for label in ("run_a", "run_b"):
             sub = df.filter(pl.col("bag_label") == label)
             assert sub.height <= 50
+
+
+class TestUniqueLabels:
+    def test_names_are_never_shared(self):
+        # Would catch: run_a/run.mcap and run_b/run.mcap both called "run", so
+        # a chart grouped by label draws and averages the two as one bag.
+        assert unique_labels(["/d/run_a/run.mcap", "/d/run_b/run.mcap", "/d/other.mcap"]) == [
+            "run_a/run", "run_b/run", "other"]
+        assert unique_labels(["/a/s/run.mcap", "/b/s/run.mcap", "/c/t/run.mcap"]) == ["a/s/run", "b/s/run", "t/run"]
+        assert unique_labels(["/d/run.bag", "/d/run.mcap"]) == ["run.bag", "run.mcap"]
+        assert unique_labels(["/d/rec_2024.01", "/d/rec_2024.02"]) == ["rec_2024.01", "rec_2024.02"]
+        assert unique_labels(["/d/run.mcap", "/d/run.mcap"]) == ["run", "run (2)"]
+        assert unique_labels([]) == []
+
+    def test_overlay_keeps_two_bags_with_one_name_apart(self, tmp_dir):
+        a = write_run(tmp_dir / "run_a" / "run.mcap", [(i / 10, 1.0) for i in range(10)])
+        b = write_run(tmp_dir / "run_b" / "run.mcap", [(i / 10, 5.0) for i in range(10)])
+        df = align_bags_by_offset([a, b], topic="/signal")
+        means = dict(df.group_by("bag_label").agg(pl.col("data").mean()).iter_rows())
+        assert means == {"run_a/run": 1.0, "run_b/run": 5.0}
+
+
+class TestDifferenceOfBags:
+    @staticmethod
+    def _wave(n: int = 1000, hz: float = 100.0, skip=lambda sec: False):
+        return [(i / hz, math.sin(i / hz)) for i in range(n) if not skip(i / hz)]
+
+    @pytest.mark.parametrize("max_points", [50, 5000])
+    def test_zero_where_the_runs_match(self, tmp_dir, max_points):
+        # Would catch: subtracting two min/max envelopes, whose buckets differ
+        # per bag, which showed 0.05 between identical recordings.
+        a = write_run(tmp_dir / "a.mcap", self._wave())
+        b = write_run(tmp_dir / "b.mcap", self._wave(700))
+        t, v = difference_of_bags(a, b, "/signal", "data", max_points=max_points)
+        assert np.nanmax(np.abs(v)) == 0.0
+        # Would catch: b's last value held to the end of a, seconds after b stopped.
+        assert np.isfinite(v[t <= 6.98]).all() and np.isnan(v[t > 7.0]).all()
+        assert t[0] == 0.0
+
+    def test_second_minus_first_whichever_has_more_messages(self, tmp_dir):
+        low = write_run(tmp_dir / "low.mcap", [(i / 10, 1.0) for i in range(100)])
+        high = write_run(tmp_dir / "high.mcap", [(i / 50, 4.0) for i in range(400)])
+        for a, b, expected in ((low, high, 3.0), (high, low, -3.0)):
+            _, v = difference_of_bags(a, b, "/signal", "data")
+            assert set(v[np.isfinite(v)]) == {expected}
+
+    def test_nothing_where_one_has_no_data(self, tmp_dir):
+        # Would catch: a difference drawn across a dropout or a run of NaN.
+        a = write_run(tmp_dir / "a.mcap", self._wave())
+        b = write_run(tmp_dir / "b.mcap", self._wave(skip=lambda s: 3 < s < 5))
+        t, v = difference_of_bags(a, b, "/signal", "data")
+        assert np.isnan(v[(t > 3.01) & (t < 4.99)]).all() and np.isfinite(v[(t < 3) | (t > 5)]).all()
+        c = write_run(tmp_dir / "c.mcap", [(s, math.nan if 3 < s < 5 else x) for s, x in self._wave()])
+        for pair in ((a, c), (c, a)):
+            t, v = difference_of_bags(*pair, "/signal", "data")
+            assert np.isnan(v[(t > 3.01) & (t < 4.99)]).all() and np.nanmax(np.abs(v)) == 0.0
+
+    def test_offsets_move_the_bags_like_the_overlay(self, tmp_dir):
+        a = write_run(tmp_dir / "a.mcap", [(i / 10, i / 10) for i in range(100)])
+        t, v = difference_of_bags(a, a, "/signal", "data", offsets_sec=(0.0, 2.0))
+        inside = np.isfinite(v)
+        assert v[inside] == pytest.approx(-2.0) and t[inside].min() == pytest.approx(2.0)
+
+    def test_the_same_whatever_the_chunks(self, tmp_dir):
+        # Reads two topics side by side: a boundary of one falls inside a chunk of the other.
+        rng = np.random.default_rng(3)
+        bt, at = np.sort(rng.uniform(0, 10, 900)), np.sort(rng.uniform(1, 9, 500))
+        base = (np.round(bt * 1e9).astype(np.int64), rng.normal(size=900))
+        other = (np.round(at * 1e9).astype(np.int64), rng.normal(size=500))
+        expected = np.interp(base[0], *other, left=np.nan, right=np.nan)
+
+        def cut(series, size):
+            return ((series[0][i:i + size], series[1][i:i + size]) for i in range(0, len(series[0]), size))
+
+        for m, n in ((900, 500), (1, 7), (64, 1), (100, 499)):
+            pieces = list(_interpolated(cut(base, m), cut(other, n), np.inf))
+            assert np.array_equal(np.concatenate([p[0] for p in pieces]), base[0])
+            np.testing.assert_allclose(np.concatenate([p[2] for p in pieces]), expected)
+
+    def test_names_the_bag_without_the_field(self, tmp_dir):
+        a = write_run(tmp_dir / "a.mcap", self._wave(10))
+        with pytest.raises(ValueError, match="a.mcap.*'nope'"):
+            difference_of_bags(a, a, "/signal", "nope")
+        with pytest.raises(ValueError, match="does not contain topic '/nope'"):
+            difference_of_bags(a, a, "/nope", "data")

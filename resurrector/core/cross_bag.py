@@ -24,6 +24,8 @@ e.g. when one run was started a beat earlier than the other.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +33,34 @@ import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
-from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_from_view
+from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_from_view, stream_series
+from resurrector.ingest.scanner import BAG_EXTENSIONS
+
+
+def unique_labels(bag_paths: list[str | Path]) -> list[str]:
+    """A name for each bag that no other one has: the file's name without its
+    extension, with as many folders before it as it takes (``run_a/run``).
+
+    Recordings often share a file name, and an overlay that calls two bags
+    ``run`` draws and averages them as one.
+    """
+    paths = [Path(p) for p in bag_paths]
+    bags = list(dict.fromkeys(paths))
+    names = [p.with_suffix("") if p.suffix.lower() in BAG_EXTENSIONS else p for p in bags]
+    # run.bag and run.mcap in one folder keep their extensions.
+    twins = Counter(names)
+    parts = [(p if twins[name] > 1 else name).parts for name, p in zip(names, bags)]
+    labels = [p[-1] if p else "" for p in parts]
+    for depth in range(2, max(map(len, parts), default=0) + 1):
+        shared = Counter(labels)
+        labels = ["/".join(p[-depth:]) if shared[label] > 1 else label for p, label in zip(parts, labels)]
+    label_of = dict(zip(bags, labels))
+    picked: Counter[Path] = Counter()  # the same bag twice
+    out = []
+    for p in paths:
+        picked[p] += 1
+        out.append(label_of[p] if picked[p] == 1 else f"{label_of[p]} ({picked[p]})")
+    return out
 
 
 def _checked_offsets(bag_paths: list, offsets_sec: list[float] | None) -> list[float]:
@@ -86,6 +115,104 @@ def series_of_bags(
     return out
 
 
+# How many of its usual intervals a topic may go without a message before a
+# difference leaves the stretch out: interpolating across it would compare
+# the other bag with values nobody recorded.
+_GAP_INTERVALS = 10
+
+
+def difference_of_bags(
+    bag_a: str | Path,
+    bag_b: str | Path,
+    topic: str,
+    column: str,
+    offsets_sec: tuple[float, float] = (0.0, 0.0),
+    max_points: int = 2000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``bag_b`` minus ``bag_a``, for one numeric column of a topic both have.
+
+    Compared at the messages of the bag that has more of them, with the other
+    one interpolated to those times: 0 where the two recorded the same. NaN
+    where either has no data: before or after its topic runs, in a dropout,
+    or without a value. Reads both bags side by side, one chunk of each in
+    memory at a time.
+
+    Returns:
+        ``(seconds, values)`` on the axis of :func:`series_of_bags`, at most
+        ``max_points`` points: past that, each time bucket's lowest and
+        highest difference.
+
+    Raises:
+        ValueError: A bag doesn't have the topic or the column.
+    """
+    sides = []
+    for path, offset in zip((bag_a, bag_b), offsets_sec):
+        view, start, _ = _open_topic(user_path(path), topic)
+        # On one axis: nanoseconds from the bag's start, shifted by its offset.
+        sides.append((view, start - round(offset * 1e9), Path(path).name))
+    flip = sides[0][0].message_count < sides[1][0].message_count
+    if flip:
+        sides.reverse()
+    (base, base_zero, _), (other, _, _) = sides
+    has_column = set()
+
+    def chunks(view, zero: int, name: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        for chunk in view.iter_chunks(chunk_size=50_000):
+            if chunk.height and column in chunk.columns:
+                has_column.add(name)
+                v = chunk[column].cast(pl.Float64, strict=False).to_numpy()
+                yield chunk["timestamp_ns"].to_numpy() - zero, np.where(np.isfinite(v), v, np.nan)
+
+    info = other._info  # noqa: SLF001
+    span = (info.last_time_ns or 0) - (info.first_time_ns or 0)
+    gap = _GAP_INTERVALS * span / max(other.message_count - 1, 1) if span else np.inf
+
+    def frames() -> Iterator[pl.DataFrame]:
+        for t, v, at in _interpolated(chunks(*sides[0]), chunks(*sides[1]), gap):
+            yield pl.DataFrame({"timestamp_ns": t, column: (v - at) if flip else (at - v)})
+
+    first, last = base._info.first_time_ns, base._info.last_time_ns  # noqa: SLF001
+    t, v = stream_series(
+        frames(), max_points=max(4, max_points), message_count=base.message_count,
+        time_range=((first or 0) - base_zero, (last or 0) - base_zero),
+    ).get(column, (np.array([], dtype=np.int64), np.array([])))
+    for _, _, name in sides:
+        if name not in has_column:
+            raise ValueError(f"Bag {name!r} has no numbers in {column!r} on {topic!r}")
+    return t / 1e9, v
+
+
+def _interpolated(base, other, gap: float) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """``base``'s chunks ``(times, values)``, in pieces, each with ``other``
+    interpolated to its times. Both come in time order. NaN outside ``other``,
+    and between two of its samples more than ``gap`` apart."""
+    ot, ov = np.array([], dtype=np.int64), np.array([])
+    more = True
+    for t, v in base:
+        while len(t):
+            # Everything up to other's newest sample can be answered now.
+            ready = len(t) if not more else int(np.searchsorted(t, ot[-1], side="right")) if len(ot) else 0
+            if ready:
+                yield t[:ready], v[:ready], _at(t[:ready], ot, ov, gap)
+                t, v = t[ready:], v[ready:]
+                continue
+            nt, nv = next(other, (None, None))
+            if nt is None:
+                more = False
+            else:
+                ot, ov = np.concatenate((ot[-1:], nt)), np.concatenate((ov[-1:], nv))
+
+
+def _at(t: np.ndarray, ot: np.ndarray, ov: np.ndarray, gap: float) -> np.ndarray:
+    if not len(ot):
+        return np.full(len(t), np.nan)
+    v = np.interp(t, ot, ov, left=np.nan, right=np.nan)
+    after = np.searchsorted(ot, t, side="left").clip(1, max(len(ot) - 1, 1))
+    if len(ot) > 1:
+        v[(ot[after] - ot[after - 1] > gap) & (t != ot[after]) & (t != ot[after - 1])] = np.nan
+    return v
+
+
 def align_bags_by_offset(
     bag_paths: list[str | Path],
     topic: str,
@@ -101,7 +228,8 @@ def align_bags_by_offset(
         offsets_sec: Per-bag time offsets applied AFTER the
             relative-to-start normalization. Defaults to all zeros.
             ``offsets_sec[i] > 0`` shifts ``bag_paths[i]`` to the right.
-        labels: Per-bag display labels. Defaults to the bag's filename.
+        labels: Per-bag display labels. Defaults to the bags' file names, with
+            their folders where two are the same (:func:`unique_labels`).
         max_points_per_bag: Each bag's series is bucket-downsampled to
             at most ``2 * (max_points_per_bag // 2)`` points before
             concatenation, so a 100-message bag and a 1M-message bag
@@ -128,6 +256,7 @@ def align_bags_by_offset(
             f"labels length {len(labels)} != bag_paths length {n}"
         )
 
+    labels = labels or unique_labels(bag_paths)
     num_buckets = max(1, max_points_per_bag // 2)
 
     pieces: list[pl.DataFrame] = []
@@ -151,8 +280,7 @@ def align_bags_by_offset(
                 / 1e9
             ).alias("relative_t_sec")
         )
-        label = labels[i] if labels else path.stem
-        df = df.with_columns(pl.lit(label).alias("bag_label"))
+        df = df.with_columns(pl.lit(labels[i]).alias("bag_label"))
         pieces.append(df)
 
     if not pieces:
