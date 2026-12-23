@@ -108,12 +108,12 @@ class TestMissingMessages:
 
         short, long = (report({"/a": holed(sec)}).topic_scores["/a"] for sec in (60, 600))
         assert short.score == long.score == 70
-        assert len(found(short, "time_gaps")) == 59
+        assert len([i for i in found(short, "time_gaps") if i.message.startswith("Gap of")]) == 59
         *listed, summary = found(long, "time_gaps")
         assert len(listed) == MAX_INLINE_ISSUES
         assert summary.details["gaps"] == 599
         assert "in 599 gaps, of which the 100 longest are listed" in summary.message
-        assert report({"/a": holed(600)}).recommendations[0].startswith("Topic /a has 599 time gaps.")
+        assert report({"/a": holed(600)}).recommendations[0].startswith("Topic /a has time gaps.")
 
     def test_the_longest_gaps_are_the_ones_listed(self):
         """Would catch: a 20 s outage left out because 100 small gaps came first."""
@@ -137,6 +137,74 @@ class TestMissingMessages:
         th = report({"/a": silent(every(100, 30), 10, 10.3)}).topic_scores["/a"]
         (gap,) = th.issues
         assert gap.message == "Gap of 310.0ms detected (~30 missing messages)"
+
+
+class TestWhatFailsAGate:
+    """``qc --fail-on-error`` fails on an ERROR, so it takes damage that matters."""
+
+    @staticmethod
+    def errors(times, **config) -> list[str]:
+        return [i.message for i in report({**REF, "/a": times}, HealthConfig(**config)).errors]
+
+    def test_a_few_milliseconds_are_no_error(self):
+        """Would catch: an ERROR for each 6 ms hole in a 1 kHz IMU: good robot
+        recordings scoring 93 to 98 with hundreds of errors."""
+        t = np.delete(every(1000, 20), [k + i for k in (3000, 7000, 11000, 15000) for i in range(5)])
+        r = report({f"/imu{i}": t for i in range(4)})
+        assert r.score == 99 and r.errors == []
+        assert [i.message for i in r.warnings] == ["Gap of 6.0ms detected (~5 missing messages)"] * 16
+
+    @pytest.mark.parametrize("hz", [10, 100, 1000])
+    def test_a_second_of_silence_is_an_error(self, hz):
+        assert len(self.errors(silent(every(hz, 30), 10, 11))) == 1
+        assert self.errors(silent(every(hz, 30), 10, 10.8)) == []
+
+    def test_a_slow_topic_gets_five_of_its_intervals(self):
+        """Would catch: every pair of missed messages of a 1 Hz status an ERROR."""
+        assert self.errors(silent(every(1, 60), 10, 13)) == []
+        assert len(self.errors(silent(every(1, 60), 10, 15))) == 1
+
+    @pytest.mark.parametrize("one_in, severity", [(4, Severity.ERROR), (7, Severity.WARNING)])
+    def test_losing_a_fifth_is_an_error_even_one_message_at_a_time(self, one_in, severity):
+        rng = np.random.default_rng(1)
+        keep = np.ones(6000, dtype=bool)
+        for k in range(one_in, 6000 - one_in, one_in):  # apart, so that none make a gap or a slow stretch
+            keep[k + rng.integers(0, max(1, one_in - 3))] = False
+        (summary,) = report({"/a": every(100, 60)[keep]}).topic_scores["/a"].issues
+        assert summary.severity is severity and "messages missing" in summary.message
+
+    def test_losing_a_fifth_in_short_gaps_is_an_error(self):
+        """Would catch: a topic gone for half of every second, only warned about."""
+        t = every(100, 60)
+        (message,) = self.errors(t[np.arange(len(t)) % 100 < 50])
+        assert message.startswith("About 2950 of 5950 messages missing (49.6%), in 59 gaps")
+
+    def test_one_gap_over_a_fifth_of_a_short_topic(self):
+        assert self.errors(silent(every(10, 3), 1, 1.7)) == ["Gap of 800.0ms detected (~7 missing messages)"]
+
+    def test_the_first_messages_before_a_node_gets_going(self):
+        """Would catch: /diagnostics, which sends one message a second until it's
+        up and then 50 a second, failing three good recordings."""
+        t = np.concatenate([every(1, 2), every(50, 28, start=2)])
+        issues = report({**REF, "/diag": t}).topic_scores["/diag"].issues
+        assert {i.severity for i in issues} == {Severity.WARNING}
+        assert issues[0].message == ("Gap of 1000.0ms detected (~49 missing messages, "
+                                     "before the topic reached its usual rate)")
+        assert self.errors(t[:300]) == []  # nor for the 98 of 398 it "lost" that way
+        assert len(self.errors(silent(every(50, 30), 0.1, 2))) == 1  # it was running: an outage
+
+    def test_a_topic_that_never_reaches_the_rate_you_name(self):
+        """Would catch: a TypeError, as no interval was ever about the expected one."""
+        r = HealthChecker().run_all_checks({"/a": every(0.5, 40)}, None, T0, T0 + 40 * SEC, {"/a": 100.0})
+        assert len(r.errors) == 20 and "19 gaps, the longest 2.0s" in r.issues_by_check()[0].message
+
+    def test_thresholds(self):
+        ms = np.delete(every(1000, 20), slice(5000, 5005))
+        assert len(self.errors(ms, gap_error_min_sec=0)) == 1
+        two_sec = silent(every(100, 60), 10, 12)
+        assert len(self.errors(two_sec)) == 1 and self.errors(two_sec, gap_error_min_sec=3) == []
+        half = every(100, 60)[np.arange(6000) % 100 < 50]
+        assert len(self.errors(half)) == 1 and self.errors(half, loss_error_threshold=0.6) == []
 
 
 class TestRateDrops:
@@ -242,6 +310,19 @@ class TestSizes:
         th = report({"/diagnostics": every(10, 30)}, sizes={"/diagnostics": sizes}).topic_scores["/diagnostics"]
         assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
 
+    def test_jpegs_grow_with_the_scene(self):
+        """Would catch: a good camera recording failing qc for "166 messages with
+        abnormal size", its JPEGs up to 1.7 times the median as the view filled up."""
+        t = every(30, 40)
+        sizes = np.interp(np.arange(1200), [0, 900, 1200], [150_000, 150_000, 256_000]).astype(int)
+        th = report({"/camera": t}, sizes={"/camera": sizes}).topic_scores["/camera"]
+        assert th.score == 100 and [i.severity for i in th.issues] == [Severity.INFO]
+        assert "drifts" in th.issues[0].message
+        for at in (900, 1024):  # a changed setting, in the middle of a block of messages or between two
+            cut = np.where(np.arange(1200) < at, 150_000, 256_000)
+            th = report({"/camera": t}, sizes={"/camera": cut}).topic_scores["/camera"]
+            assert th.score < 100 and th.issues[0].severity is Severity.ERROR
+
 
 def test_a_silence_shared_by_every_topic_is_the_recorder():
     """Would catch: a paused recorder told as N sensor faults, or one sensor's gap
@@ -252,6 +333,19 @@ def test_a_silence_shared_by_every_topic_is_the_recorder():
     assert "Clock jump of 10.01s" in jump.message and "every topic is silent" in jump.message
     alone = report({"/a": silent(a, 20, 30), "/b": b})
     assert [i for i in alone.issues if i.topic is None] == []
+
+
+def test_one_topics_dropout_is_no_clock_fault():
+    """Would catch: a 200 Hz IMU silent for 1.5 s also reported as "Clock jump of
+    1.50s detected", which sends the user looking at time sync."""
+    imu = silent(every(200, 30), 10, 11.5)
+    slow = {"/status": every(0.5, 30)}  # too slow to tell whether it was silent then
+    for topics in ({"/imu": imu}, {**REF, "/imu": imu}, {"/cam": every(30, 30), **REF, "/imu": imu},
+                   {**slow, "/imu": imu}):
+        r = report(topics)
+        assert [i.check_name for i in r.issues] == ["time_gaps"]
+        (order,) = [x for x in r.topic_scores["/imu"].results if x.check_name == "timestamp_ordering"]
+        assert order.passed and order.score == 100
 
 
 DAMAGE = {
@@ -333,7 +427,19 @@ class TestOrder:
         issues = r.topic_scores["/a"].issues
         assert [i.message for i in issues] == ["Out-of-order timestamp: jumped backwards by 10.0ms"] * 10
         assert issues[0].start_time_sec == pytest.approx(T0 / SEC + 5.01)
-        assert r.score < 100 and "out-of-order" in r.recommendations[0]
+        assert r.score < 100 and "out of order" in r.recommendations[0]
+
+    def test_only_a_clock_that_moved_is_an_error(self):
+        """Would catch: 21 of 71 teleop recordings failing qc because the recorder's
+        threads wrote /tf messages 1 to 9 ms out of order."""
+        t = every(100, 30)
+        swapped = np.concatenate([t[:1000], t[1001:1002], t[1000:1001], t[1002:]])
+        r = report({"/a": swapped})
+        assert r.errors == [] and len(r.warnings) == 1 and "Nothing to do" in r.recommendations[0]
+        set_back = report({"/a": np.concatenate([every(100, 15), every(100, 15, start=14.8)])})
+        assert len(set_back.errors) == 1 and "clock was set back" in set_back.recommendations[0]
+        strict = report({"/a": swapped}, HealthConfig(out_of_order_error_min_ms=5))
+        assert len(strict.errors) == 1
 
     @pytest.mark.parametrize("kind", FILES)
     def test_header_stamps_that_step_back(self, tmp_path, kind):
@@ -447,6 +553,11 @@ class TestTimeSlices:
         assert [i.message for i in r.topic_scores["/once"].issues] == ["No messages in this time slice"]
         assert r.topic_scores["/once"].empty and r.score == 100
 
+    def test_a_silence_after_the_slices_first_message_is_an_outage(self, sliceable):
+        """Would catch: a topic that runs into the slice taken for one still starting."""
+        r = sliceable.time_slice(17.985, 40).health_report()
+        assert [i.severity for i in r.topic_scores["/quiet"].issues] == [Severity.ERROR]
+
     def test_reads_only_the_slice(self, sliceable):
         lo, hi = T0 + 20 * SEC, T0 + 31 * SEC
         parser = sliceable._parser
@@ -496,3 +607,133 @@ class TestPlantedFaults:
 
     def test_healthy_ones(self, suite):
         assert suite["healthy"].score == suite["short"].score == 100
+
+
+# ---------------------------------------------------------------- what people see
+
+
+class TestOneLinePerTopicAndCheck:
+    """Would catch: 2,657 lines from ``resurrector health`` and 1,060 from ``qc``
+    on a robot bag with 75 topics, one per gap."""
+
+    @staticmethod
+    def lines(topics, sec=None, sizes=None) -> list[tuple]:
+        r = report(topics, sec=sec, sizes=sizes)
+        return [(i.severity.value, i.topic, i.check_name, i.message) for i in r.issues_by_check()]
+
+    def test_gaps(self):
+        t = every(100, 60)
+        t = silent(silent(np.delete(t, [100, 200]), 20, 22), 10, 10.1)
+        assert self.lines({"/a": t}) == [("error", "/a", "time_gaps", (
+            "2 gaps, the longest 2.0s at 19.99s, and 2 short drops: about 212 of 6000 messages missing (3.5%)"))]
+        assert self.lines({"/a": silent(every(100, 60), 20, 20.5)}) == [("warning", "/a", "time_gaps", (
+            "1 gap of 510ms at 19.99s: about 50 of 6000 messages missing (0.8%)"))]
+        assert self.lines({"/a": np.delete(every(100, 60), 100)}) == [("info", "/a", "time_gaps", (
+            "1 short drop: about 1 of 6000 messages missing (0.017%)"))]
+
+    def test_the_worst_first_and_the_bags_own_at_its_place(self):
+        """Would catch: a silence of the whole recording left out, or errors under the warnings."""
+        a, b = silent(every(100, 60), 20, 30), silent(every(10, 60), 20, 30)
+        shown = self.lines({"/late": every(100, 48, start=12), "/a": a, "/b": b})
+        assert [(sev, topic) for sev, topic, *_ in shown] == [
+            ("error", "/a"), ("error", "/b"), ("warning", "/late")]
+        shown = self.lines({"/small": silent(silent(every(100, 60), 20, 30), 40, 40.1), "/b": b})
+        assert [(sev, topic, check) for sev, topic, check, _ in shown] == [
+            ("error", "/small", "time_gaps"), ("error", "/b", "time_gaps"), ("warning", None, "timestamp_ordering")]
+
+    def test_counts_past_the_100_listed(self):
+        t = every(100, 600)
+        ((*_, message),) = self.lines({"/a": t[np.arange(len(t)) % 100 < 70]})
+        assert message.startswith("599 gaps, the longest 310ms at ") and "about 17970 of 59970" in message
+
+    def test_messages_that_came_late(self):
+        t = every(100, 30)
+        t[1000:1060] = t[1060] - np.arange(60, 0, -1) * 1000
+        ((*_, message),) = self.lines({"/a": t})
+        assert message == "1 gap of 610ms at 9.99s: none missing, the messages came late, all at once"
+
+    def test_rate_drops(self):
+        t, i = every(100, 60), np.arange(6000)
+        once = t[(i < 1000) | (i >= 1300) | (i % 2 == 0)]
+        assert self.lines({"/a": once}) == [("warning", "/a", "message_rate_stability", (
+            "The rate dropped to 50.0Hz (expected ~100.0Hz) for 3.0s at 10.00s"))]
+        twice = t[~(((i >= 1000) & (i < 1300)) | ((i >= 3000) & (i < 3200))) | (i % 2 == 0)]
+        assert self.lines({"/a": twice}) == [("warning", "/a", "message_rate_stability", (
+            "The rate dropped 2 times, for 5.0s in all, the longest time to 50.0Hz (expected ~100.0Hz) "
+            "for 3.0s at 10.00s"))]
+
+    def test_order_ends_and_sizes(self):
+        back = np.concatenate([every(100, 15), every(100, 15, start=14.7), every(100, 10, start=29.5)])
+        assert self.lines({"/a": back}) == [("error", "/a", "timestamp_ordering", (
+            "Log time jumped backwards 2 times, by up to 290.0ms at 14.99s"))]
+        assert self.lines({**REF, "/a": every(100, 15, start=5)}) == [("warning", "/a", "topic_completeness", (
+            "Topic starts 5.0s after bag start; Topic ends 9.9s before bag end"))]
+        ((*_, size),) = self.lines({"/a": every(10, 30)}, sizes={"/a": [100] * 150 + [900] + [100] * 149})
+        assert size.endswith("median: 100 bytes), first at 15.00s")
+
+    def test_everything_stays_in_issues(self):
+        r = report({"/a": every(100, 600)[np.arange(60_000) % 100 < 70]})
+        assert len(r.issues) == MAX_INLINE_ISSUES + 1 and len(r.issues_by_check()) == 1
+
+    @pytest.fixture(scope="class")
+    def bag(self, tmp_path_factory):
+        """Two topics with 80 gaps of 50 ms each, one of them after a [name] Rich would read as markup."""
+        t = every(100, 80)
+        t = t[np.arange(len(t)) % 100 >= 5]
+        return write_bag(tmp_path_factory.mktemp("gaps") / "b.mcap",
+                         [(topic, x, None) for x in t.tolist() for topic in ("/a", "/b[red]")])
+
+    @staticmethod
+    def cli(*args, columns=200):
+        from typer.testing import CliRunner
+        from resurrector.cli.main import app
+
+        return CliRunner().invoke(app, [str(a) for a in args], env={"COLUMNS": str(columns)})
+
+    @pytest.mark.parametrize("command", ["health", "qc"])
+    def test_terminal(self, bag, command):
+        out = self.cli(command, bag).output
+        told = [line for line in out.splitlines() if "79 gaps, the longest 60ms at" in line]
+        assert len(told) == 2 and "/b[red]" in told[1] and "about 395 of" in told[1]
+        assert "Gap of" not in out and "--json lists every issue" in out
+        assert len(self.cli(command, bag, columns=80).output.splitlines()) < 50
+
+    def test_json_lists_every_gap(self, bag):
+        import json
+
+        (health,) = json.loads(self.cli("health", bag, "--json", "-").output).values()
+        assert sum(i["message"].startswith("Gap of") for i in health["issues"]) == 158
+        (qc,) = json.loads(self.cli("qc", bag, "--json", "-").output)["bags"]
+        assert len(qc["issues"]) == 158 and "lines" not in qc
+
+    def test_the_gate(self, bag, tmp_path):
+        """Would catch: qc --fail-on-error failing a bag for gaps of 60 ms."""
+        assert self.cli("qc", bag, "--fail-on-error").exit_code == 0
+        dead = write_bag(tmp_path / "dead.mcap", [("/a", x, None) for x in silent(every(100, 30), 10, 12)])
+        assert self.cli("qc", dead, "--fail-on-error").exit_code == 1
+
+
+class TestShowingAReport:
+    """Would catch: a notebook cell that ends in ``bf.health_report()`` filled with
+    764,471 characters of nested dataclasses."""
+
+    @pytest.fixture(scope="class")
+    def big(self):
+        t = every(100, 300)
+        broken = t[np.arange(len(t)) % 100 < 70]
+        return report({"/ok": t} | {f"/robot/<b>{i:02d}/" + "x" * 3000: broken for i in range(75)})
+
+    def test_repr(self, big):
+        small = report({"/ok": every(100, 30), "/a": silent(every(100, 30), 10, 12)})
+        assert repr(small) == "BagHealthReport(score=96, topics=2, errors=1, warnings=0, notes=0, worst: /a 93)"
+        assert repr(small.topic_scores["/a"]) == "TopicHealth('/a', score=93, errors=1, warnings=0, notes=0)"
+        assert repr(report({"/ok": every(100, 30)})).endswith("notes=0)")
+        assert len(big.issues) > 7000 and len(repr(big)) < 600 and len(repr(big.topic_scores)) < 300_000
+        assert max(len(repr(x)) for th in big.topic_scores.values() for x in (th, *th.results)) < 200
+
+    def test_html(self, big):
+        shown = big._repr_html_()
+        assert len(shown) < 20_000 and shown.count("<tr>") == 21 and "and 55 more" in shown
+        assert "Health: 70/100" in shown and "/robot/&lt;b&gt;00/" in shown and "<b>00" not in shown
+        clean = report({"/ok": every(100, 30)})._repr_html_()
+        assert "Health: 100/100" in clean and "Nothing wrong found" in clean and "<table" not in clean

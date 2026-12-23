@@ -45,7 +45,7 @@
           "message": "Gap of 500.0ms detected (~4 missing messages)"
         },
         {
-          "severity": "warning",
+          "severity": "error",
           "code": "time_gaps",
           "bag": "<BAGS>/b.mcap",
           "topic": "/lidar/scan",
@@ -73,7 +73,7 @@
   "anomaly_ranking": [],
   "summary": {
     "n_bags": 2,
-    "n_errors": 2,
-    "n_warnings": 3
+    "n_errors": 3,
+    "n_warnings": 2
   }
 }
