@@ -59,8 +59,18 @@ jobs:
         working-directory: packaging
         run: make macos-release VERSION=${{ steps.version.outputs.version }}
 
-      - name: Smoke the frozen executable (MCP handshake, agent install --print)
-        run: python packaging/smoke_frozen.py dist/macos/resurrector
+      - name: Smoke the app in the DMG (MCP handshake, agent install --print)
+        run: python packaging/smoke_frozen.py "dist/macos/RosBag Resurrector.app/Contents/MacOS/resurrector"
+
+      - name: Check that the README names the macOS version and chip the app needs
+        # The minimum comes from the wheels pip picked today, so it can rise on its own.
+        run: |
+          app="dist/macos/RosBag Resurrector.app/Contents"
+          needs="macOS $(plutil -extract LSMinimumSystemVersion raw "$app/Info.plist" | cut -d. -f1) or later"
+          arch="$(lipo -archs "$app/MacOS/resurrector")"
+          echo "The app needs $needs on $arch"
+          grep -qF "$needs" README.md || { echo "::error::The app needs $needs, but README.md doesn't say so (Standalone binaries)"; exit 1; }
+          [ "$arch" = arm64 ] || { echo "::error::README.md says Apple silicon (arm64), but the app is $arch"; exit 1; }
 
       - name: Upload DMG
         uses: actions/upload-artifact@v4
@@ -84,21 +94,13 @@ jobs:
           node-version: '20'
 
       - name: Install Python dependencies
-        run: |
-          pip install -e ".[dev]"
-          pip install pyinstaller
+        run: pip install -e ".[dev]"
 
       - name: Build dashboard frontend
         working-directory: resurrector/dashboard/app
         run: |
           npm ci
           npm run build
-
-      - name: Install fpm
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ruby-dev build-essential
-          sudo gem install fpm
 
       - name: Determine version
         id: version
@@ -113,11 +115,17 @@ jobs:
         run: pytest tests/ --ignore=tests/test_vision.py -q
 
       - name: Build Ubuntu package
+        # Runs in an ubuntu:22.04 container: built on this runner, the
+        # executable would need its newer glibc and not start on 22.04.
         working-directory: packaging
         run: make ubuntu-release VERSION=${{ steps.version.outputs.version }}
 
       - name: Smoke the frozen executable (MCP handshake, agent install --print)
-        run: python packaging/smoke_frozen.py dist/ubuntu/resurrector
+        run: python packaging/smoke_frozen.py dist/ubuntu/resurrector/resurrector
+
+      - name: Install and start the .deb on Ubuntu 22.04, 24.04 and Debian 12
+        working-directory: packaging
+        run: make test-deb VERSION=${{ steps.version.outputs.version }}
 
       - name: Upload DEB
         uses: actions/upload-artifact@v4

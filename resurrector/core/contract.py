@@ -415,12 +415,24 @@ def _is_yaml(path: Path) -> bool:
     return path.suffix.lower() in (".yaml", ".yml")
 
 
+def _no_yaml(doing: str) -> RuntimeError:
+    """The error for a .yaml contract without pyyaml, with this install's own command:
+    a bare pip may reach another Python."""
+    from resurrector.core.invocation import package_install_command
+
+    command = package_install_command("pyyaml")
+    install = f"install it with `{command}`, or " if command else ""
+    return RuntimeError(f"{doing} a .yaml contract needs pyyaml: {install}use a .json contract, which needs nothing.")
+
+
 def save_contract(contract: Contract, path: str | Path) -> Path:
     path = user_path(path)
     data = contract.to_dict()
     if _is_yaml(path):
-        import yaml
-
+        try:
+            import yaml
+        except ImportError as e:
+            raise _no_yaml("Writing") from e
         path.write_text(yaml.safe_dump(data, sort_keys=False))
     else:
         path.write_text(json.dumps(data, indent=2))
@@ -440,8 +452,10 @@ def load_contract(path: str | Path) -> Contract:
     except UnicodeDecodeError as e:
         raise ContractError(f"not UTF-8 text ({e.reason} at byte {e.start})", path=path) from None
     if _is_yaml(path):
-        import yaml
-
+        try:
+            import yaml
+        except ImportError as e:
+            raise _no_yaml("Reading") from e
         try:
             data = yaml.safe_load(text)
         except yaml.YAMLError as e:

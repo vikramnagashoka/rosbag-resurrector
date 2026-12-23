@@ -12,16 +12,18 @@ export interface CellGuide {
 
 export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   plot: {
-    what: 'Multi-series line chart of the topic’s numeric fields, downsampled server-side (legend shows total vs plotted).',
+    what: 'Line chart of the topic’s numeric fields. A topic with more messages than the chart has pixels is drawn by its lows and highs, each at its own time; the legend says when that happens.',
     rows: [
-      { label: 'Topic', text: 'Header dropdown — any non-image topic. Numeric fields become series automatically.' },
+      { label: 'Topic', text: 'Header dropdown — any non-image topic. Numeric fields become lines; fields that can’t be drawn are named under the chart.' },
+      { label: 'Lines', text: 'Click a name to hide or show its line. Header stamps and sequence numbers start hidden: on the same axis they flatten every signal.' },
+      { label: 'Time axis', text: 'Seconds from the start of the bag, here and in every other cell. A topic that starts late starts late on the axis.' },
       { label: 'Hover', text: 'Moves the time cursor. On Shared time it drives every linked cell (plots, images, sync).' },
       { label: 'Shared / Own time', text: 'Header pill. Own time detaches this cell from the shared cursor.' },
       { label: 'Drag', text: 'Brushes a time window → toolbar with ✦ Explain (grounded explanation of the window: rates, gaps, health findings — AI narrative when the copilot extra + key are installed, rule-based otherwise), Export range (self-contained incident-report HTML), and Clear.' },
     ],
   },
   transform: {
-    what: 'Derives a new signal from one numeric column and plots it live (preview over ~400 sampled points).',
+    what: 'Derives a new signal from one numeric column and plots it live (from every message).',
     rows: [
       { label: 'Common tab', text: 'Derivative (d/dt) · Integral · Moving average (window N samples) · Low-pass (alpha 0.01–1; smaller = smoother) · Scale (factor) · Absolute value · Shift (±periods).' },
       { label: 'Expression tab', text: 'Free-form Polars — pl.col(), pl.lit(), arithmetic, chained methods (.abs(), .diff(), .rolling_mean(N), .pow(2), .sqrt()…). Imports, dunders, and IO are rejected server-side.' },
@@ -32,7 +34,7 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   stats: {
     what: 'min / mean / max / σ for every numeric field of the topic.',
     rows: [
-      { label: 'Sampling', text: 'Computed client-side over ≤500 sampled points, not the full topic — the footer states the sample size. For exact aggregates over everything, export and run offline.' },
+      { label: 'Messages', text: 'Computed by the server from every message of the topic, not from plotted points. A field’s count leaves out missing and NaN values.' },
     ],
   },
   health: {
@@ -46,8 +48,9 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   sync: {
     what: 'Time-aligns 2+ topics with nearest-neighbor matching and shows the first aligned rows.',
     rows: [
-      { label: 'Method', text: 'nearest, tolerance 50 ms — each output row pairs samples within the tolerance; ties prefer the later sample.' },
-      { label: 'Rows', text: 'First 8 aligned rows. The full engine (methods, tolerances, buffering policies) is bf.sync() in the Python API.' },
+      { label: 'Method', text: 'nearest unless you type another in the command bar: bf.sync(["/a", "/b"], method="interpolate", tolerance_ms=20). Ties prefer the later sample.' },
+      { label: 'Rows', text: 'The first 50 aligned rows with every column, under its name in Python. Scroll sideways for more. A note says where sample_and_hold repeats a topic’s last value after it ends.' },
+      { label: 'Time', text: 'Seconds from the bag’s start; hover a row for the exact nanosecond timestamp.' },
       { label: 'Cursor', text: 'On Shared time, the row nearest the linked cursor highlights.' },
     ],
   },
@@ -55,7 +58,7 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
     what: 'Frame viewer for a camera topic (Image / CompressedImage), decoded server-side.',
     rows: [
       { label: 'Scrubber', text: 'On Own time, the slider steps through frames 0…N−1 (message index).' },
-      { label: 'Shared time', text: 'The frame follows the linked cursor from other cells — brush a plot, watch the camera track it. The slider disables while following.' },
+      { label: 'Shared time', text: 'Shows the frame recorded nearest the linked cursor — hover a plot, watch the camera track it. The slider disables while following.' },
       { label: 'Topic', text: 'Header dropdown appears when the bag has multiple camera topics.' },
     ],
   },
@@ -80,16 +83,16 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   compare: {
     what: 'Overlays one topic across several bags on a shared relative-time axis — one series per bag.',
     rows: [
-      { label: 'Bags', text: 'Click chips to include 2+ bags. Topics offered are the union across the selected bags.' },
+      { label: 'Bags', text: 'Click chips to include 2+ bags. Topics every chosen bag recorded come first; the rest say how many bags have them.' },
       { label: 'Value', text: 'Which numeric column to overlay. Defaults to the first column whose values actually vary (never a timestamp).' },
-      { label: 'Time', text: 'Each bag’s clock is shifted to start at 0 s so runs align at their beginnings.' },
+      { label: 'Time', text: 'Seconds from each bag’s own start, so runs align at their beginnings and a topic that starts late still starts late.' },
     ],
   },
   query: {
     what: 'Free-form exploration: write any Polars expression over the topic and run it on demand.',
     rows: [
       { label: 'Columns', text: 'The topic’s numeric fields as chips — click to insert pl.col("…") at the cursor.' },
-      { label: 'Run', text: 'Button or ⌘⏎ / Ctrl+⏎. Result renders as a chart plus the first 8 rows as a table (≤400 sampled points).' },
+      { label: 'Run', text: 'Button or ⌘⏎ / Ctrl+⏎, over every message. The result is a chart plus the first 8 values as a table; an aggregate such as .mean() is one value.' },
       { label: 'Allowed', text: 'pl.col(), pl.lit(), arithmetic, chained methods (.abs(), .diff(), .rolling_mean(N), .pow(2)…). Imports, dunders, and IO are rejected server-side — errors surface right in the cell.' },
       { label: 'Scope', text: 'One topic per query today. Cross-topic joins: use the sync cell or bf.sync() in Python.' },
     ],

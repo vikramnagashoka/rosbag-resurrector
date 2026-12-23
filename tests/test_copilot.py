@@ -22,6 +22,8 @@ from resurrector.core.copilot import (
     gather_evidence,
     summarize_rule_based,
 )
+from resurrector.core.exceptions import InvalidTimeWindowError
+from resurrector.core.report import generate_incident_report
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
 
@@ -36,6 +38,22 @@ def bag(tmp_dir):
     p = tmp_dir / "b.mcap"
     generate_bag(p, BagConfig(duration_sec=4.0, imu_hz=100.0))
     return p
+
+
+class TestWindow:
+    @pytest.mark.parametrize("start, end", [(3, 1), (2, 2), (9999, 10000), (-2, -1), (float("nan"), 1)])
+    def test_no_time_in_the_window(self, bag, start, end):
+        # Would catch: a backwards or empty window explained (and reported)
+        # as if messages had arrived at 1,000,000,000 Hz.
+        with pytest.raises(InvalidTimeWindowError, match="Pick a window between 0 and"):
+            explain_time_range(bag, start, end, use_llm=False)
+
+    def test_one_message_bag(self, tmp_path):
+        # A bag of one message has no length, but it can still be reported on.
+        path = generate_bag(tmp_path / "one.mcap", BagConfig(
+            duration_sec=0.05, imu_hz=20.0, joint_hz=0.0, camera_hz=0.0, lidar_hz=0.0, include_tf=False))
+        assert "1 messages" in explain_time_range(path, 0, 0, use_llm=False).narrative
+        assert "Hz" not in generate_incident_report(path, 0, 0, fmt="md").content.split("| Topic |")[1].splitlines()[2]
 
 
 class TestGatherEvidence:
@@ -54,6 +72,13 @@ class TestGatherEvidence:
         ev = gather_evidence(bag, 100.0, 200.0)
         assert ev["window"]["end_sec"] <= ev["window"]["bag_duration_sec"] + 0.01
         assert ev["window"]["start_sec"] <= ev["window"]["end_sec"]
+
+    def test_window_without_length_has_no_rates(self, bag):
+        # Would catch: one message in a 0 s window reported as 1,000,000,000 Hz.
+        ev = gather_evidence(bag, 1.0, 1.0)
+        assert ev["totals"]["messages_in_window"] > 0
+        assert all(t["rate_in_window_hz"] is None for t in ev["topics"])
+        assert "Hz" not in summarize_rule_based(ev).splitlines()[1]
 
     def test_topics_sorted_by_activity(self, bag):
         ev = gather_evidence(bag, 0.0, 4.0)

@@ -23,12 +23,14 @@ What one install writes:
   the shell's PATH. ``--command uvx`` writes ``<abs uvx> --from
   rosbag-resurrector==<version> resurrector`` instead (also what ``auto``
   writes when this copy runs from uvx's cache). Args are ``mcp --out
-  <workspace>/resurrector_out``. ``env`` pins ``RESURRECTOR_ALLOWED_ROOTS``
+  <workspace>/resurrector_out`` (``--out`` moves it). ``env`` pins ``RESURRECTOR_ALLOWED_ROOTS``
   (home, temp, the workspace or with ``--user`` the server's working
   folder ``.``, RESURRECTOR_HOME and each ``--allow``),
   ``RESURRECTOR_HOME`` when the shell sets it, ``RESURRECTOR_DECODERS``
   with ``--decoders``, ``RESURRECTOR_TOOL_TIMEOUT`` equal to the host
-  timeout written, and ``RESURRECTOR_INSTALLED_BY``: the mark that tells
+  timeout written, ``RESURRECTOR_WORKSPACE`` (project entries: the folder,
+  so the server's hints can name ``agent install --workspace <it>``), and
+  ``RESURRECTOR_INSTALLED_BY``: the mark that tells
   this installer's entries from hand-written ones (it also records a
   ``--tool-timeout`` the user gave). PATH is never set: VS Code appends to
   it, Codex replaces it.
@@ -36,8 +38,10 @@ What one install writes:
   raised for big bags) and every tool approved (:data:`CODEX_PROMPT_TOOLS`
   lists tools that ask first; none by default).
 - **Skills**: every folder in ``resurrector/agent/skills/``, copied with a
-  ``.resurrector-managed`` file (version and content hash). An edited copy
-  is never overwritten or removed without ``--force``.
+  ``.resurrector-managed`` file (version and content hash). An edited copy,
+  a link, or a folder something else wrote is left as it is (the rest is
+  installed, and the plan's ``kept`` says what was left); ``--force``
+  replaces it.
 
 Merge rules: JSON configs keep every other key (and every other key of our
 own entry, and env vars we don't manage), the file's BOM and line endings;
@@ -49,8 +53,8 @@ else in the file is edited, with no TOML writer dependency, and tomllib
 (or tomli) checks that the result parses and that every other setting is
 unchanged. An entry this installer didn't write is replaced only with
 ``--force`` and never removed. A re-install keeps what the earlier one
-pinned unless a flag replaces it: allowed roots add up, the timeout and
-decoders stay.
+pinned unless a flag replaces it: allowed roots add up, the timeout,
+decoders and output folder stay.
 
 Every command first builds a :class:`Plan` of actions and refusals, so a
 refusal writes nothing and ``--print`` shows exactly what would happen.
@@ -76,7 +80,7 @@ from typing import Any, Callable, Iterator
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, home_root, resurrector_home
+from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, home_root, resurrector_home, temp_root
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
 HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "vscode": "VS Code Copilot"}
@@ -93,7 +97,11 @@ DECODERS_ENV = "RESURRECTOR_DECODERS"
 # later install can tell it from a timeout the installer chose.
 INSTALLED_BY_ENV = "RESURRECTOR_INSTALLED_BY"
 INSTALLED_BY = "resurrector agent install"
-MANAGED_ENV = (INSTALLED_BY_ENV, ALLOWED_ROOTS_ENV, HOME_ENV, DECODERS_ENV, TOOL_TIMEOUT_ENV)
+# The folder a project entry was written for. A command run to change that
+# entry (`agent install --allow DIR`) has to name it: a new terminal starts in
+# the home folder, where the same command would set up a second copy.
+WORKSPACE_ENV = "RESURRECTOR_WORKSPACE"
+MANAGED_ENV = (INSTALLED_BY_ENV, ALLOWED_ROOTS_ENV, HOME_ENV, DECODERS_ENV, TOOL_TIMEOUT_ENV, WORKSPACE_ENV)
 # Keys of a JSON server entry this installer owns; any other key the user
 # added (``disabled``, ``alwaysAllow``, ...) survives a re-install.
 MANAGED_KEYS = ("type", "command", "args", "env", "timeout")
@@ -260,7 +268,7 @@ def installed_hosts(workspace: Path, scope: str) -> list[str]:
         own_config = len(_sharers(t, workspace, "config")) == 1
         own_skills = len(_sharers(t, workspace, "skills")) == 1
         has_entry = our_entry(t) is not None
-        has_skills = bool(managed_skills(t.skills))
+        has_skills = bool(managed_skills(t.skills) or (has_entry and other_skills(t.skills)))
         if (own_config and has_entry) or (own_skills and has_skills):
             out.append(h)
     return out
@@ -329,7 +337,8 @@ def default_roots(workspace: Path, scope: str) -> list[str]:
     """
     # HOME=/ written out would be an absolute "/", which counts as the user's own choice.
     roots = [_abs(Path.home())] if home_root() else []
-    roots.append(_abs(tempfile.gettempdir()))
+    if (tmp := temp_root()) is not None:
+        roots.append(str(tmp))
     roots.append(_abs(workspace) if scope == "project" else SERVER_CWD_ROOT)
     roots.append(_abs(resurrector_home()))
     return roots
@@ -357,6 +366,8 @@ class ExistingEntry:
 
     roots: list[str] = field(default_factory=list)
     decoders: list[str] = field(default_factory=list)
+    out_dir: str | None = None  # the --out in the server's args
+    workspace: str | None = None  # the folder a project entry was written for
     timeout_sec: int | None = None  # the timeout written, whoever chose it
     user_timeout: int | None = None  # a --tool-timeout the user gave (recorded in INSTALLED_BY_ENV)
 
@@ -391,8 +402,11 @@ def existing_settings(t: Target, entry: dict | None) -> ExistingEntry:
         timeout = _int_or_none(env.get(TOOL_TIMEOUT_ENV))
     m = _INSTALLED_BY_VALUE.fullmatch(str(env.get(INSTALLED_BY_ENV) or ""))
     user_timeout = _int_or_none(m.group(1)) if m else None
-    return ExistingEntry(_split_paths(env.get(ALLOWED_ROOTS_ENV)), _split_paths(env.get(DECODERS_ENV)), timeout,
-                         user_timeout)
+    args = [a for a in entry.get("args") or [] if isinstance(a, str)]
+    out_dir = args[args.index("--out") + 1] if "--out" in args[:-1] else None
+    workspace = env.get(WORKSPACE_ENV)
+    return ExistingEntry(_split_paths(env.get(ALLOWED_ROOTS_ENV)), _split_paths(env.get(DECODERS_ENV)), out_dir,
+                         workspace if isinstance(workspace, str) else None, timeout, user_timeout)
 
 
 @dataclass
@@ -404,14 +418,22 @@ class Settings:
     launcher: list[str]
     allow: list[str] = field(default_factory=list)
     decoders: list[str] = field(default_factory=list)
+    out: str | None = None  # --out
     tool_timeout: int | None = None  # --tool-timeout
     sized_timeout: int | None = None  # from --bags / bags found in the workspace
     sized_by: dict | None = None  # which bag set sized_timeout
 
-    @property
-    def out_dir(self) -> str:
+    def out_dir(self, existing: ExistingEntry) -> str:
+        """--out, else the folder an earlier install (or a hand edit) chose, else the default.
+
+        An earlier entry's default isn't a choice: it moves with a project
+        folder that was renamed since.
+        """
         base = self.workspace if self.scope == "project" else Path.home()
-        return _abs(base / OUT_DIR_NAME)
+        default = _abs(base / OUT_DIR_NAME)
+        old_default = _abs(Path(existing.workspace) / OUT_DIR_NAME) if existing.workspace else default
+        kept = existing.out_dir if existing.out_dir not in (default, old_default) else None
+        return self.out or kept or default
 
 
 @dataclass
@@ -435,6 +457,8 @@ def server_spec(t: Target, s: Settings, existing: ExistingEntry) -> ServerSpec:
     # Dock don't have the shell's.
     if os.environ.get(HOME_ENV, "").strip():
         env[HOME_ENV] = _abs(resurrector_home())
+    if s.scope == "project":
+        env[WORKSPACE_ENV] = _abs(s.workspace)
     decoders = s.decoders or existing.decoders
     if decoders:
         env[DECODERS_ENV] = os.pathsep.join(decoders)
@@ -452,7 +476,7 @@ def server_spec(t: Target, s: Settings, existing: ExistingEntry) -> ServerSpec:
         timeout = existing.timeout_sec
     if timeout:
         env[TOOL_TIMEOUT_ENV] = str(timeout)
-    argv = [*s.launcher, "mcp", "--out", s.out_dir]
+    argv = [*s.launcher, "mcp", "--out", s.out_dir(existing)]
     return ServerSpec(command=argv[0], args=argv[1:], env=env, timeout_sec=timeout, raised_from=raised_from)
 
 
@@ -1176,6 +1200,12 @@ def managed_skills(folder: Path) -> list[SkillState]:
     return out
 
 
+def other_skills(folder: Path) -> list[SkillState]:
+    """Our skills that something else put in ``folder``: a link, or a copy without our marker (`npx skills add`)."""
+    states = (skill_state(folder / name) for name in skill_sources())
+    return [st for st in states if st.state in ("link", "foreign")]
+
+
 def _write_skill(dest: Path, files: dict[str, bytes]) -> None:
     """Write the skill into a sibling temp folder, then swap it in."""
     from resurrector import __version__
@@ -1207,7 +1237,7 @@ def _remove_path(p: Path) -> None:
 # ---------------------------------------------------------------- AGENTS.md / CLAUDE.md block
 
 
-def md_block(s: Settings, bag_dirs: list[str], launch: list[str]) -> str:
+def md_block(out_dir: str, bag_dirs: list[str], launch: list[str]) -> str:
     cmd = invocation.shell_line([*launch, "tool"])
     lines = [MD_BEGIN, "## Robot bags (Resurrector)", ""]
     if bag_dirs:
@@ -1215,7 +1245,7 @@ def md_block(s: Settings, bag_dirs: list[str], launch: list[str]) -> str:
     lines += [
         "- Read them with the resurrector tools (MCP server `resurrector`, or "
         f"`{cmd} <name> --args '{{...}}'` in a shell). Don't write scripts that load whole topics.",
-        f"- Tool outputs and exports go to `{s.out_dir}`.",
+        f"- Tool outputs and exports go to `{out_dir}`.",
         MD_END,
     ]
     return "\n".join(lines) + "\n"
@@ -1310,6 +1340,7 @@ class Plan:
     actions: list[Action] = field(default_factory=list)
     refusals: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)  # skills left as they are, and what to run to replace them
     hosts: list[str] = field(default_factory=list)
     scope: str = "project"
     after: list[Callable[[], None]] = field(default_factory=list)  # bookkeeping, not shown
@@ -1345,6 +1376,7 @@ class InstallOptions:
     command: str = "auto"
     allow: list[Path] = field(default_factory=list)
     decoders: list[Path] = field(default_factory=list)
+    out: Path | None = None
     tool_timeout: int | None = None
     bags: list[Path] = field(default_factory=list)
     agents_md: bool = False
@@ -1483,8 +1515,13 @@ def plan_install(o: InstallOptions) -> Plan:
             plan.refusals.append(f"--decoders {p}: no such file or folder.")
         decoders.append(str(p))
 
+    if o.out is not None and Path(_abs(o.out)).is_file():
+        plan.refusals.append(f"--out {_abs(o.out)} is a file. Pass a folder.")
+
     s = Settings(workspace=ws, scope=scope, launcher=launch, allow=allow, decoders=decoders,
-                 tool_timeout=o.tool_timeout)
+                 out=_abs(o.out) if o.out is not None else None, tool_timeout=o.tool_timeout)
+    first = target(o.hosts[0], scope, ws)
+    out_dir = s.out_dir(_existing_for(first, read_entry(first), our_entry(first) is not None))
     bag_dirs: list[str] = []
     if "codex" in o.hosts or o.agents_md:
         roots = [Path(_abs(b)) for b in o.bags] or ([ws] if scope == "project" else [])
@@ -1521,13 +1558,13 @@ def plan_install(o: InstallOptions) -> Plan:
             _plan_entry(plan, t, s, ws, o)
         if t.skills not in done_skills:
             done_skills.add(t.skills)
-            _plan_skills(plan, t, sources, launch, o.force, ws)
+            _plan_skills(plan, t, sources, launch, o, ws)
 
     if o.agents_md:
         if scope == "user":
             plan.notes.append("--agents-md writes to the workspace's AGENTS.md / CLAUDE.md; skipped with --user.")
         else:
-            block = md_block(s, bag_dirs, launch)
+            block = md_block(out_dir, bag_dirs, launch)
             files = (["CLAUDE.md"] if "claude" in o.hosts else []) + \
                 (["AGENTS.md"] if {"codex", "cursor", "vscode"} & set(o.hosts) else [])
             for name in files:
@@ -1546,7 +1583,7 @@ def plan_install(o: InstallOptions) -> Plan:
         plan.notes.append("Codex reads .codex/config.toml only in projects you trust (Codex asks the first time "
                           "you open the folder). In an untrusted folder, use --user instead.")
     if scope == "project":
-        plan.notes.append(_machine_paths_note(o, ws))
+        plan.notes.append(_machine_paths_note(o, ws, out_dir))
     if scope == "project" and "claude" in o.hosts and not claude_had_entry:
         plan.notes.append("Claude Code asks before it starts a server from a project's .mcp.json: start `claude` in "
                           "this folder and approve `resurrector` (`claude mcp list` shows \"Pending approval\" until "
@@ -1563,7 +1600,15 @@ def plan_install(o: InstallOptions) -> Plan:
     return plan
 
 
-def _machine_paths_note(o: InstallOptions, ws: Path) -> str:
+def _install_command(o: InstallOptions, host: str, *flags: str) -> str:
+    """The ``agent install`` command for one host of this install, as this terminal has to run it."""
+    where = ["--user"] if o.user else []
+    if not o.user and Path(_abs(o.workspace)) != Path(_abs(Path.cwd())):
+        where = ["--workspace", _abs(o.workspace)]
+    return invocation.command_line("agent", "install", *where, "--for", host, *flags)
+
+
+def _machine_paths_note(o: InstallOptions, ws: Path, out_dir: str) -> str:
     """Every file a project install writes that holds this machine's absolute paths (DA-E2E-21):
     server entries, and skills (their "This install" section names this install's command)."""
     paths: list[str] = []
@@ -1574,9 +1619,11 @@ def _machine_paths_note(o: InstallOptions, ws: Path) -> str:
         paths += (["CLAUDE.md"] if "claude" in o.hosts else []) + \
             (["AGENTS.md"] if {"codex", "cursor", "vscode"} & set(o.hosts) else [])
     listed = ", ".join(_dedupe(paths))
+    inside = ws in Path(out_dir).parents
+    outputs = f" and {_rel(Path(out_dir), ws)}/ (where the tools write their outputs)" if inside else ""
     return (f"These now hold absolute paths from this machine: {listed}. Don't commit them, or teammates get a "
-            f"server that can't start; they can run `resurrector agent install` themselves. Add them and "
-            f"{OUT_DIR_NAME}/ (where the tools write their outputs) to .gitignore.")
+            f"server that can't start; they can run `resurrector agent install` themselves. Add them{outputs} "
+            f"to .gitignore.")
 
 
 def _prewarm(argv: list[str]) -> None:
@@ -1747,9 +1794,16 @@ def _claude_add(exe: str, argv: list[str], old: dict | None) -> None:
     raise InstallError(msg)
 
 
-def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[str], force: bool,
+_WHY_KEPT = {"edited": "edited after it was installed", "link": "a link", "foreign": "not written by `agent install`"}
+
+
+def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[str], o: InstallOptions,
                  ws: Path) -> None:
+    """Add or update the shipped skills. One the user edited, or something else wrote, is left (``plan.kept``)."""
     from resurrector import __version__
+
+    force = o.force
+    kept: list[SkillState] = []
 
     if not sources:
         return  # see plan_install: no shipped skills never retires installed ones
@@ -1765,16 +1819,10 @@ def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[s
                     continue  # same version, same command: nothing to do
             except OSError:
                 pass
-        if st.state == "edited" and not force:
-            plan.refusals.append(f"{label}: {where}/{name} was edited after it was installed "
-                                 f"({st.version}). Re-run with --force to replace it.")
-            continue
-        if st.state in ("foreign", "link") and not force:
-            if st.state == "foreign" and _is_same_skill(dest, src):
-                pass  # e.g. `npx skills add` copied this same version: adopt it
-            else:
-                kind = "a link" if st.state == "link" else "a folder this installer didn't write"
-                plan.refusals.append(f"{label}: {where}/{name} is {kind}. Re-run with --force to replace it.")
+        if st.state in _WHY_KEPT and not force:
+            # A copy of this same version (`npx skills add`) is adopted.
+            if not (st.state == "foreign" and _is_same_skill(dest, src)):
+                kept.append(st)
                 continue
         verb = {"absent": "add", "managed": f"update ({st.version} -> {__version__})"}.get(st.state, "replace")
         plan.actions.append(Action(f"{verb} skill {where}/{name} ({label})", "",
@@ -1788,6 +1836,11 @@ def _plan_skills(plan: Plan, t: Target, sources: dict[str, Path], launch: list[s
             continue
         plan.actions.append(Action(f"remove skill {where}/{old.name} (no longer shipped)", "",
                                    lambda p=old.path: _remove_path(p)))
+    if kept:
+        listed = ", ".join(f"{st.name} ({_WHY_KEPT[st.state]})" for st in kept)
+        it, they = ("it", "it is") if len(kept) == 1 else ("them", "they are")
+        plan.kept.append(f"{label}: left in {where} as {they}: {listed}. To replace {it} with this version's, run "
+                         f"`{_install_command(o, t.host, '--force')}`.")
 
 
 def _is_same_skill(dest: Path, src: Path) -> bool:
@@ -2121,6 +2174,8 @@ def _overruns_in(path: Path, days: int, limit: int) -> list[dict]:
                 continue
             seconds = (rec.get("ms") or 0) / 1000.0
             configured = _int_or_none(rec.get("timeout_sec"))
+            where = rec.get("install")  # the flags that name the entry the call came through
+            where = [str(f) for f in where] if isinstance(where, list) else []
             if rec.get("over_timeout"):
                 need = tools.suggest_timeout(max(seconds, configured or 0))
             else:
@@ -2133,7 +2188,7 @@ def _overruns_in(path: Path, days: int, limit: int) -> list[dict]:
                 "ts": rec.get("ts"), "tool": rec.get("tool"), "seconds": round(seconds, 1),
                 "timeout_sec": rec.get("timeout_sec"), "code": rec.get("code"),
                 "over_timeout": bool(rec.get("over_timeout")), "cancelled": cancelled,
-                "fix": invocation.command_line("agent", "install", "--tool-timeout", str(need)),
+                "fix": invocation.command_line("agent", "install", *where, "--tool-timeout", str(need)),
             })
     return list(keep)
 
@@ -2193,13 +2248,21 @@ def status(workspace: Path, probe: bool = True) -> dict:
                 info["entry"] = e_info
             else:
                 report["problems"].append(f"{where}: skills are installed but the MCP server entry is missing.")
-            if not skills:
+            others = other_skills(t.skills)
+            if not (skills or others):
                 report["problems"].append(f"{where}: the server entry is there but the skills are missing.")
             for st in skills:
-                info["skills"].append({"name": st.name, "version": st.version, "edited": st.state == "edited"})
+                info["skills"].append({"name": st.name, "version": st.version, "edited": st.state == "edited",
+                                       "managed": True})
                 if st.version != __version__:
-                    report["problems"].append(f"{where}: skill {st.name} is {st.version}, this is {__version__}. "
-                                              f"Run install again to update it.")
+                    edited = st.state == "edited"
+                    flags = ["--for", host, *(["--user"] if scope == "user" else []), *(["--force"] if edited else [])]
+                    report["problems"].append(
+                        f"{where}: skill {st.name} is {st.version}, this is {__version__}. "
+                        + ("It was edited, so install leaves it; to replace it, run " if edited else "To update it, run ")
+                        + f"`{invocation.command_line('agent', 'install', *flags)}`.")
+            for st in others:
+                info["skills"].append({"name": st.name, "version": None, "edited": False, "managed": False})
             hosts[host] = info
         report["scopes"][scope] = hosts
     with_entry = [scope for scope, hosts in report["scopes"].items() if (hosts.get("claude") or {}).get("entry")]

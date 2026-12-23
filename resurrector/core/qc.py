@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.bag_text import rates_apart, short_names
@@ -138,8 +138,13 @@ class QCReport:
 # ---------------------------------------------------------------------------
 
 
-def qc_single_bag(bag_path: str | Path) -> BagQCResult:
-    """Run QC on one bag. Wraps health_report + adds bag-level checks."""
+def qc_single_bag(
+    bag_path: str | Path, health: Callable[[BagFrame], Any] | None = None,
+) -> BagQCResult:
+    """Run QC on one bag. Wraps health_report + adds bag-level checks.
+
+    ``health``: see :func:`run_qc`.
+    """
     bag_path = user_path(bag_path)
     if not bag_path.exists():
         # Encode the missing-file as an issue rather than raising — fleet
@@ -161,7 +166,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
 
     try:
         bf = BagFrame(bag_path)
-        report = bf.health_report()
+        report = bf.health_report() if health is None else health(bf)
         meta = bf.metadata
     except Exception as e:
         return BagQCResult(
@@ -232,7 +237,8 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
         n_topics=len(meta.topics),
         # An empty bag has just the one issue from above.
         issues=[converted(i) for i in report.issues if meta.message_count] + issues,
-        lines=[converted(i) for i in report.issues_by_check() if meta.message_count] + issues,
+        # A caller's own health result has no such lines; it reads the issues.
+        lines=[] if health else [converted(i) for i in report.issues_by_check() if meta.message_count] + issues,
     )
 
 
@@ -411,6 +417,8 @@ def bag_files(bags: list[str | Path]) -> list[Path]:
 def run_qc(
     bags: list[str | Path],
     detect_anomalies: bool = False,
+    progress: Callable[[Path, int], None] | None = None,
+    health: Callable[[BagFrame], Any] | None = None,
 ) -> QCReport:
     """Run bag-side QC across N bags.
 
@@ -421,6 +429,12 @@ def run_qc(
             cross-bag outlier pass (``resurrector.core.anomaly``) and
             attach its issues + ranked "most suspicious bag" list. No-op
             for fewer than 3 bags.
+        progress: Called with each bag's path and position before it is
+            checked. An exception it raises stops the run.
+        health: Called instead of ``BagFrame.health_report()``, for a
+            caller with a cached report or progress of its own. Returns
+            an object with ``score`` and ``issues``. An exception it raises
+            counts as a bag that can't be read.
 
     Returns:
         :class:`QCReport` with per-bag results + fleet-level findings.
@@ -432,7 +446,11 @@ def run_qc(
     resolved = bag_files(bags)
 
     # Per-bag QC
-    bag_results = [qc_single_bag(p) for p in resolved]
+    bag_results = []
+    for i, p in enumerate(resolved):
+        if progress is not None:
+            progress(p, i)
+        bag_results.append(qc_single_bag(p, health))
 
     # Cross-bag QC — only on bags that opened cleanly
     bag_metas: list[tuple[str, Any]] = []

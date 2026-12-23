@@ -1,0 +1,55 @@
+// Numbers and times as the dashboard writes them.
+
+export function fmtValue(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+  const abs = Math.abs(v)
+  if (Number.isInteger(v) && abs < 1e15) return v.toLocaleString('en-US')
+  // Four significant digits at least, so 0.00012 isn't "0.00".
+  if (abs >= 1e7 || abs < 1e-4) return v.toExponential(3)
+  const digits = Math.min(8, Math.max(2, 3 - Math.floor(Math.log10(abs))))
+  return v.toFixed(digits)
+}
+
+// Decimals that tell two times apart in a window this long.
+export function timeDigits(spanSec: number): number {
+  if (spanSec >= 1) return 2
+  if (spanSec >= 0.1) return 3
+  if (spanSec >= 0.01) return 4
+  return 6
+}
+
+export function fmtSec(sec: number, spanSec = 1): string {
+  return `${sec.toFixed(timeDigits(spanSec))}s`
+}
+
+// "14.00s – 15.20s"
+export function fmtWindow([start, end]: [number, number]): string {
+  return `${fmtSec(start, end - start)} – ${fmtSec(end, end - start)}`
+}
+
+// Five labels across an axis, with as few decimals as say the truth: 1.25,
+// never 1.3.
+export function axisLabels(start: number, end: number): string[] {
+  const at = [0, 0.25, 0.5, 0.75, 1].map(f => start + f * (end - start))
+  const span = end - start || 1
+  const digits = [1, 2, 3].find(d => at.every(s => Math.abs(Number(s.toFixed(d)) - s) < span / 1000))
+  return at.map(s => `${s.toFixed(digits ?? timeDigits(span))}s`)
+}
+
+// Microseconds are plenty, and 14.000000000000002 helps nobody.
+export function roundSec(sec: number): number {
+  return Math.round(sec * 1e6) / 1e6
+}
+
+// A dragged window at the precision it's written with, so the readout, the
+// command, Explain and the report all name the same two times.
+export function snapWindow([start, end]: [number, number]): [number, number] {
+  const digits = timeDigits(end - start)
+  return [Number(start.toFixed(digits)), Number(end.toFixed(digits))]
+}
+
+// The first whole millisecond after a message, to end a window that holds
+// it: windows leave their end time out.
+export function justAfter(sec: number): number {
+  return (Math.floor(sec * 1000 + 1e-6) + 1) / 1000
+}

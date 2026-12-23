@@ -14,6 +14,10 @@ import { defineConfig, devices } from '@playwright/test'
 // runs them as plain regression tests).
 const recordWalkthroughs = process.env.RR_WALKTHROUGH_VIDEO !== '0'
 
+// RR_E2E_PORT lets two checkouts run the suite on one machine at the same
+// time. run-dashboard.sh reads the same variable.
+const baseURL = `http://127.0.0.1:${process.env.RR_E2E_PORT || 8967}`
+
 export default defineConfig({
   testDir: './e2e',
   // Empties walkthrough-videos/ so a run's comment shows only this run's clips.
@@ -24,7 +28,7 @@ export default defineConfig({
   workers: 1,
   reporter: process.env.CI ? 'github' : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:8967',
+    baseURL,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     actionTimeout: 5000,
@@ -33,7 +37,7 @@ export default defineConfig({
     // Boots the dashboard against a hermetic fixture index. The
     // global setup script populates it before the server starts.
     command: 'bash e2e/run-dashboard.sh',
-    url: 'http://127.0.0.1:8967/api/system/capabilities',
+    url: `${baseURL}/api/system/capabilities`,
     reuseExistingServer: false,
     timeout: 60_000,
     // Without this Playwright SIGKILLs the server's process group, so

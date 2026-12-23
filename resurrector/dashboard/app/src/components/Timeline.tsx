@@ -32,14 +32,18 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
       padding: '16px',
     }}>
       <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#8b949e', marginBottom: '12px' }}>
-        Topic Timeline
+        Messages per topic
       </h3>
+      {/* A box of its own height, so a bag with hundreds of topics doesn't
+          push the chart off the screen. */}
+      <div style={{ maxHeight: 170, overflowY: 'auto' }} tabIndex={0} role="region" aria-label="Messages per topic">
       {topics.map(topic => {
         const widthPct = (topic.message_count / maxCount) * 100
         const isSelected = selectedTopic === topic.name
         return (
           <div
             key={topic.name}
+            title={`${topic.name}: ${topic.message_count.toLocaleString()} messages`}
             onClick={() => onSelectTopic(topic.name)}
             style={{
               display: 'flex',
@@ -73,12 +77,14 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
                 transition: 'width 0.3s',
               }} />
             </div>
-            <div style={{ width: '80px', fontSize: '11px', color: '#8b949e', textAlign: 'right', flexShrink: 0 }}>
-              {topic.frequency_hz ? `${topic.frequency_hz.toFixed(0)}Hz` : ''}
+            <div style={{ width: '120px', fontSize: '11px', color: '#8b949e', textAlign: 'right', flexShrink: 0 }}>
+              {topic.message_count.toLocaleString()}
+              {topic.frequency_hz ? ` · ${topic.frequency_hz.toFixed(0)}Hz` : ''}
             </div>
           </div>
         )
       })}
+      </div>
     </div>
   )
 }

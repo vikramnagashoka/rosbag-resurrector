@@ -1,5 +1,5 @@
 import { Bag } from '../api'
-import { Notebook, tierForScore } from './types'
+import { bagHealth, Notebook } from './types'
 
 function basename(path: string): string {
   return path.split(/[/\\]/).pop() || path
@@ -22,12 +22,11 @@ function formatDuration(sec: number): string {
 // title / cells). Shared by the starter-notebook builder and by attaching a
 // bag to a blank investigation.
 export function bagFields(b: Bag) {
-  const score = b.health_score ?? 0
   return {
     bag: basename(b.path),
+    bagPath: b.path,
     bagId: b.id,
-    health: score,
-    tier: tierForScore(score),
+    health: bagHealth(b),
     durationLabel: formatDuration(b.duration_sec),
     durationSec: b.duration_sec,
     startNs: b.start_time_ns ?? 0,

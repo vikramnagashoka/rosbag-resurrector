@@ -10,6 +10,7 @@
 import React, { useState } from 'react'
 import { api, TrimResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useDialog } from '../lib/useDialog'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 
 interface Props {
@@ -17,6 +18,9 @@ interface Props {
   startSec: number
   endSec: number
   availableTopics: string[]
+  // Topics with no decoder. MCAP copies their messages as they are; every
+  // other format needs their fields.
+  undecodableTopics?: string[]
   // Pre-checked topics (typically just the topic the user is plotting).
   defaultTopics?: string[]
   onClose: () => void
@@ -39,10 +43,12 @@ export default function TrimExportPopover({
   startSec,
   endSec,
   availableTopics,
+  undecodableTopics = [],
   defaultTopics,
   onClose,
 }: Props) {
   const toast = useErrorToast()
+  const dialog = useDialog(onClose)
   const [format, setFormat] = useState<FormatStr>('mcap')
   // Output directory persists across sessions via localStorage so users
   // who always export to the same place don't have to re-type it.
@@ -64,9 +70,11 @@ export default function TrimExportPopover({
     }
   })
   const [outputPath, setOutputPath] = useState(`${savedDir.replace(/\/$/, '')}/trimmed.mcap`)
-  const [topics, setTopics] = useState<string[]>(
+  const [picked, setPicked] = useState<string[]>(
     defaultTopics ?? availableTopics,
   )
+  const canTake = (t: string) => format === 'mcap' || !undecodableTopics.includes(t)
+  const topics = picked.filter(canTake)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<TrimResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -76,7 +84,7 @@ export default function TrimExportPopover({
   const [end, setEnd] = useState<number>(endSec)
 
   function toggleTopic(t: string) {
-    setTopics(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]))
+    setPicked(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]))
   }
 
   function setFormatWithDefault(newFormat: FormatStr) {
@@ -171,7 +179,7 @@ export default function TrimExportPopover({
 
   return (
     <div style={overlayStyle} onClick={onClose}>
-      <div style={dialogStyle} onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Trim and export" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>
           Trim &amp; export
         </h2>
@@ -180,6 +188,7 @@ export default function TrimExportPopover({
           <strong style={{ color: '#e1e4e8' }}>
             {(end - start).toFixed(3)}s
           </strong>
+          , in seconds from the bag's start
         </p>
 
         <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
@@ -294,9 +303,11 @@ export default function TrimExportPopover({
                 <input
                   type="checkbox"
                   checked={topics.includes(t)}
+                  disabled={!canTake(t)}
                   onChange={() => toggleTopic(t)}
                 />
                 {t}
+                {!canTake(t) && ' (no decoder: MCAP only)'}
               </label>
             ))}
           </div>

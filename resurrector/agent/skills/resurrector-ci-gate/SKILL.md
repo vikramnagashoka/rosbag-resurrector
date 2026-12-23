@@ -74,7 +74,8 @@ installed it, and stop: retrying won't help.
    run meets would fail every later run. For a folder of bags,
    `run_qc(path, contract)`
    (`resurrector tool run_qc --path recordings/ --contract contract.json`)
-   checks each one.
+   checks each one: `passed` is false, and `reasons` says why, when a bag has
+   health errors or breaks the contract.
 5. **Add it to the CI file.** In GitHub Actions:
 
    ```yaml
