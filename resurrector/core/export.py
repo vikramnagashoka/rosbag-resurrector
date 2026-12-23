@@ -66,6 +66,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.topic_names import safe_names
 from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
@@ -719,6 +720,8 @@ class Exporter:
         downsample_hz: float | None = None,
         task: str | None = None,
         action_topics: Sequence[str] = (),
+        sync_tolerance_ms: float | None = None,
+        sync_anchor: str | None = None,
     ) -> Path:
         """Stream-export selected topics to the given format.
 
@@ -754,6 +757,12 @@ class Exporter:
             task: ``lerobot`` only: task label attached to every frame.
             action_topics: ``lerobot`` only: topics whose numeric fields
                 form the ``action`` vector instead of ``observation.state``.
+            sync_tolerance_ms / sync_anchor: ``tolerance_ms`` and ``anchor``
+                of :meth:`BagFrame.sync`, for ``sync=True``.
+
+        Each unsynced topic's file is named after it (``/imu/data`` ->
+        ``imu_data.<ext>``). Topics that would share a file (``/a/b`` and
+        ``/a_b``) get different names, with a warning.
 
         Returns:
             ``Path`` to ``output_dir``.
@@ -821,7 +830,8 @@ class Exporter:
         try:
             if sync and len(topics) > 1:
                 chunks = nonempty_chunks(
-                    synced_chunks(bag_frame, topics, sync_method, downsample_hz)
+                    synced_chunks(bag_frame, topics, sync_method, downsample_hz,
+                                  sync_tolerance_ms, sync_anchor)
                 )
                 if chunks is None:
                     raise EmptyExportError(topics, bag_label(bag_frame))
@@ -829,6 +839,7 @@ class Exporter:
                 return output_path
 
             empty: list[str] = []
+            names = safe_names(topics, files=True)
             for topic in topics:
                 view = bag_frame[topic]
                 chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
@@ -841,8 +852,7 @@ class Exporter:
                     )
                     empty.append(topic)
                     continue
-                safe_name = topic.lstrip("/").replace("/", "_")
-                self._stream_dataframe_chunks(chunks, format, output_path, safe_name)
+                self._stream_dataframe_chunks(chunks, format, output_path, names[topic])
             if topics and len(empty) == len(topics):
                 raise EmptyExportError(empty, bag_label(bag_frame))
         except BaseException:
@@ -937,8 +947,7 @@ class Exporter:
         if first is None:
             raise ValueError(_no_frames(topic_view))
 
-        safe_name = topic_view.name.lstrip("/").replace("/", "_")
-        frames_dir = user_path(output_dir) / safe_name
+        frames_dir = user_path(output_dir) / frames_name(topic_view)
         frames_dir.mkdir(parents=True, exist_ok=True)
         listing = frames_dir / "timestamps.csv"
         _remove_listed_frames(listing)
@@ -1042,6 +1051,19 @@ class Exporter:
 
         logger.info("Exported %d frames as video to %s", count, output_file)
         return output_file
+
+
+def frames_name(view) -> str:
+    """The folder or video name for an image topic. Named among all of its
+    bag's image topics, so ``/cam/left`` and ``/cam_left``, exported one
+    after the other into one folder, don't replace each other."""
+    from resurrector.core.bag_frame import _IMAGE_TYPES
+
+    path = getattr(view, "_bag_path", None)
+    cameras = [
+        t.name for t in parse_bag(path).get_metadata().topics if t.message_type in _IMAGE_TYPES
+    ] if path is not None else []
+    return safe_names([*cameras, view.name], files=True)[view.name]
 
 
 def _pick_frames(view, every_n: int, max_frames: int | None):
@@ -1180,7 +1202,7 @@ def topic_chunks(view, downsample_hz: float | None) -> Iterator:
 
 def synced_chunks(
     bag_frame: "BagFrame", topics: Sequence[str], sync_method: str,
-    downsample_hz: float | None,
+    downsample_hz: float | None, tolerance_ms: float | None = None, anchor: str | None = None,
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
@@ -1194,7 +1216,8 @@ def synced_chunks(
 
     views = {name: bag_frame[name] for name in topics}
     chunks = sync_module.iter_synchronize(
-        views, method=sync_method, chunk_size=sync_module.SYNC_CHUNK_SIZE,
+        views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor,
+        chunk_size=sync_module.SYNC_CHUNK_SIZE,
         late_columns="add",
     )
     if downsample_hz:

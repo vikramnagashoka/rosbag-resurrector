@@ -363,7 +363,7 @@ export const api = {
       },
     })
   },
-  getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs = 50, limit = 5000) =>
+  getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000) =>
     request<TopicDataResponse>('GET', `/api/bags/${bagId}/sync`, {
       query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit },
     }),

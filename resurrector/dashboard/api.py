@@ -29,6 +29,7 @@ from resurrector.core.exceptions import (
     InvalidDatasetVersionError,
     LeRobotFrameShapeError,
     PathNotAllowedError,
+    ResurrectorError,
     UnsupportedImageEncodingError,
     UndecodableTopicError,
 )
@@ -655,7 +656,7 @@ async def get_synced_data(
     bag_id: int,
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
-    tolerance_ms: float = Query(default=50.0),
+    tolerance_ms: float | None = Query(default=None),
     limit: int = Query(default=1000, le=10000),
 ) -> dict[str, Any]:
     """Time-align multiple topics and return up to ``limit`` synced rows.
@@ -663,8 +664,10 @@ async def get_synced_data(
     Wraps :meth:`BagFrame.sync` over the given comma-separated topics.
     Backs the Sync tab on the Explorer page. ``method`` is one of
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
-    is the maximum match window. Returns ``total`` (full sync size) +
-    the first ``limit`` rows for inspection.
+    is the largest time difference that counts as a match (left out: 50 for
+    ``nearest``, no limit for the other two). Returns ``total`` (full sync
+    size) + the first ``limit`` rows for inspection. An unknown method or
+    negative tolerance is a 400, an unknown topic a 404.
     """
     index = _get_index()
     try:
@@ -672,11 +675,22 @@ async def get_synced_data(
         if bag is None:
             raise HTTPException(404, "Bag not found")
 
-        topic_list = [t.strip() for t in topics.split(",")]
+        topic_list = [t.strip() for t in topics.split(",") if t.strip()]
+        if not topic_list:
+            raise HTTPException(400, "Name at least one topic, separated by commas.")
 
         from resurrector.core.bag_frame import BagFrame
         bf = BagFrame(bag["path"])
-        df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
+        try:
+            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
+        except UndecodableTopicError:
+            raise  # its own handler names the topics
+        except KeyError as e:
+            raise HTTPException(404, str(e.args[0]))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except ResurrectorError as e:  # a full buffer, a type change mid-topic
+            raise HTTPException(422, str(e))
 
         total = df.height
         df = df.head(limit)
@@ -1882,7 +1896,8 @@ async def create_dataset_version_api(
       }
 
     Returns 404 for an unknown dataset, 400 for a bag path that isn't
-    there or an unknown (or null) format or sync method, and 409 for a
+    there, an unknown (or null) format or sync method, or a negative
+    tolerance, and 409 for a
     version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
@@ -1925,9 +1940,10 @@ async def create_dataset_version_api(
             # A missing bag, or an unknown format or sync method: a bad
             # request, not a conflict.
             raise HTTPException(400, str(e))
-        except ValueError as e:
-            # Chiefly a version the dataset already has (DatasetExistsError).
+        except DatasetExistsError as e:
             raise HTTPException(409, str(e))
+        except ValueError as e:  # a tolerance that isn't a number of 0 or more
+            raise HTTPException(400, str(e))
         return {"name": name, "version": version}
     finally:
         mgr.close()

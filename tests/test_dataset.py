@@ -484,6 +484,64 @@ class TestUnreadableBag:
         assert not (tmp_dir / "out").exists()
 
 
+class TestSyncSettingsApply:
+    """A version records its sync tolerance and anchor and its README card prints them; the
+    export used to ignore both."""
+
+    @pytest.fixture
+    def bag(self, tmp_dir):
+        """/a: 100 messages at 100 Hz. /b: the first 20 of them."""
+        from tests.test_agent_tools import write_two_joint_topics
+        return write_two_joint_topics(tmp_dir / "two.mcap", 100, 0, second_rows=20)
+
+    def _export(self, mgr, tmp_dir, bag, sync, version="1.0"):
+        import polars as pl
+        if mgr.get_dataset("ds") is None:
+            mgr.create("ds")
+        mgr.create_version("ds", version, [BagRef(path=str(bag))], topics=["/a", "/b"], sync_config=sync)
+        out = mgr.export_version("ds", version, str(tmp_dir / "out"))
+        return pl.read_parquet(out / "synced.parquet"), (out / "README.md").read_text()
+
+    def test_tolerance_and_anchor_reach_the_export(self, mgr, tmp_dir, bag):
+        df, card = self._export(mgr, tmp_dir, bag, SyncConfig("sample_and_hold", 100.0, "/a"))
+        # /b's last sample, at 0.19 s, holds until 0.29 s.
+        assert df.height == 100 and df["b__position.0"].is_nan().sum() == 70
+        assert "**Sync tolerance**: `100.0ms`" in card
+        df, _ = self._export(mgr, tmp_dir, bag, SyncConfig("nearest", anchor="/b"), "2.0")
+        assert df.height == 20
+
+    def test_no_tolerance_is_no_limit_for_hold(self, mgr, tmp_dir, bag):
+        df, card = self._export(mgr, tmp_dir, bag, SyncConfig("sample_and_hold", anchor="/a"))
+        assert df["b__position.0"].is_nan().sum() == 0
+        assert "**Sync tolerance**: no limit" in card
+
+    def test_an_older_version_exports_the_same_rows_as_before(self, mgr, tmp_dir, bag):
+        """Would catch: the 50 ms every old version recorded, never applied to a held topic,
+        emptying its columns on the next export of the same version."""
+        import json
+
+        import polars as pl
+        self._export(mgr, tmp_dir, bag, SyncConfig("sample_and_hold", 50.0, "/a"))
+        [text] = mgr.conn.execute("SELECT config_json FROM dataset_versions").fetchone()
+        config = json.loads(text)
+        del config["sync_config"]["tolerance_applies"]
+        mgr.conn.execute("UPDATE dataset_versions SET config_json = ?", [json.dumps(config)])
+        out = mgr.export_version("ds", "1.0", str(tmp_dir / "again"))
+        assert pl.read_parquet(out / "synced.parquet")["b__position.0"].is_nan().sum() == 0
+        assert "**Sync tolerance**: no limit" in (out / "README.md").read_text()
+
+    def test_an_anchor_the_version_does_not_take_writes_nothing(self, mgr, tmp_dir, bag):
+        with pytest.raises(ValueError, match="syncs to /imu, which isn't one of the topics"):
+            self._export(mgr, tmp_dir, bag, SyncConfig("nearest", anchor="/imu"))
+        assert not (tmp_dir / "out").exists()
+
+    def test_negative_tolerance_is_refused_when_the_version_is_made(self, mgr, bag):
+        mgr.create("ds")
+        with pytest.raises(ValueError, match="tolerance_ms must be a number, 0 or more, got -5"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(bag))], sync_config=SyncConfig("nearest", -5))
+        assert mgr.get_dataset("ds")["versions"] == []
+
+
 class TestDashboardDatasetRoutes:
     """The dashboard catches what DatasetManager raised before the typed
     errors; these pin the status codes it still answers with."""
@@ -520,6 +578,15 @@ class TestDashboardDatasetRoutes:
         r = client.post("/api/datasets/ds/versions", json=body)
         assert r.status_code == 409, r.text
         assert "already has version '1.0'" in r.json()["detail"]
+
+    @pytest.mark.parametrize("tolerance", [-1, "50"])
+    def test_a_tolerance_that_is_no_tolerance_is_a_400(self, client, healthy_bag, tolerance):
+        # Would catch: a 409 Conflict, or a 500 for text.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
+            "sync_config": {"method": "nearest", "tolerance_ms": tolerance}})
+        assert r.status_code == 400 and "0 or more" in r.json()["detail"], r.text
 
     def test_null_export_format_is_refused(self, client, healthy_bag):
         # Would catch: "export_format": null stored, failing only at export,

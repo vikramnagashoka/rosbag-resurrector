@@ -25,7 +25,8 @@ Our job is the mapping from a bag to LeRobot frames:
   value, as the as-of join does.
 - ``observation.state`` = numeric fields of non-image topics (minus header
   stamps), ``action`` = numeric fields of ``action_topics`` if given, and
-  ``observation.images.<topic>`` = one video stream per image topic.
+  ``observation.images.<topic>`` = one video stream per image topic
+  (names that would clash, ``/cam/a`` and ``/cam_a``, are told apart).
 
 Memory: the resampler streams ``iter_chunks()`` and holds one chunk plus the
 grid-shaped output; images stream one frame at a time (LeRobot spills each
@@ -54,6 +55,7 @@ from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     LeRobotFrameShapeError,
     MissingExtraError,
 )
+from resurrector.core.topic_names import safe_names
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TopicView
@@ -374,8 +376,12 @@ def _start_method_is_fork() -> bool:
     return (method or multiprocessing.get_all_start_methods()[0]) == "fork"
 
 
-def _camera_key(topic: str) -> str:
-    return "observation.images." + re.sub(r"[^A-Za-z0-9_]+", "_", topic.strip("/"))
+def _camera_keys(topics: Sequence[str]) -> dict[str, str]:
+    """Each camera topic's feature key, no two the same."""
+    names = safe_names(
+        topics, files=True, flatten=lambda t: re.sub(r"[^A-Za-z0-9_]+", "_", t.strip("/")),
+    )
+    return {t: f"observation.images.{name}" for t, name in names.items()}
 
 
 def _label(topic: str, col: str) -> str:
@@ -647,11 +653,12 @@ def export_lerobot(
             ep = _plan_episode(bf, sel, action_topics, fps)
             if first_names is not None:
                 ep = _match_field_order(ep, first_names)
-            streams = {_camera_key(v.name): frames_on_grid(v, ep.grid) for v in ep.image_views}
+            keys = _camera_keys([v.name for v in ep.image_views])
+            streams = {keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
             firsts = {k: next(it) for k, it in streams.items()}
             cam_shapes = {k: tuple(int(x) for x in f.shape) for k, f in firsts.items()}
             for v in ep.image_views:
-                check_frame_shape(v.name, cam_shapes[_camera_key(v.name)], use_videos,
+                check_frame_shape(v.name, cam_shapes[keys[v.name]], use_videos,
                                   bag=getattr(bf, "path", None))
             feats = _features(ep, cam_shapes, use_videos)
 

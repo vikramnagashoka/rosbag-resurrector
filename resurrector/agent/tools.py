@@ -70,6 +70,7 @@ from resurrector.core.paths import (
     validate_definitions_path, validate_path,
     working_folder,
 )
+from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 
 logger = logging.getLogger("resurrector.agent")
@@ -1744,7 +1745,8 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     # cut (a hash keeps cut topics apart) so the name stays under the 255-byte
     # limit. Written whole, then renamed, so a reader never sees half a file.
     bag_id = hashlib.sha1(str(bf.path).encode()).hexdigest()[:8]
-    slug = _slug(topic)
+    cameras = [t.name for t in bf.topics if t.message_type in _IMAGE_TYPES]
+    slug = safe_names(cameras, files=True, flatten=_slug, quiet=True)[topic]
     if len(slug) > 60:
         slug = slug[:51] + "_" + hashlib.sha1(topic.encode()).hexdigest()[:8]
     path = frames / f"{bf.path.stem[:60]}_{bag_id}_{slug}_{(frame_ns - t0) / 1e6:.0f}ms_{img.width}px.jpg"
@@ -1767,18 +1769,22 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
 
 
 @_tool(read_only=False, long_running=True)
-def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float = 50.0,
+def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float | None = None,
                 anchor: str | None = None, start: float | None = None,
                 end: float | None = None) -> dict[str, Any]:
     """Time-align two or more topics into one table and write it as Parquet.
 
     ``method``: ``nearest`` (default), ``interpolate`` or ``sample_and_hold``.
     ``anchor`` is the topic whose timestamps define the rows (default: the
-    highest-rate topic); ``tolerance_ms`` is the largest time difference
-    that still counts as a match. Writes the table in chunks.
+    highest-rate topic). ``tolerance_ms`` is the largest time difference
+    that still counts as a match: 50 for ``nearest`` when you leave it out,
+    no limit for the other two; set it and held samples older than it, and
+    interpolation across longer gaps, come out as NaN. Writes the table in
+    chunks.
     Returns the Parquet path, row count, ``match_rate`` (the share of rows
     where each topic has a value; NaN isn't one), and a five-row preview.
-    Columns are ``<topic>__<field>``.
+    Columns are ``<topic>__<field>``, with ``/`` in the topic as ``_``;
+    ``column_prefixes`` says which is which when two topics would share one.
     ``left_out_columns`` lists fields that started too late in a large
     topic for the table to hold.
     """
@@ -1794,6 +1800,10 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if method not in ("nearest", "interpolate", "sample_and_hold"):
         raise ToolError("invalid_arguments", f"Unknown method {method!r}.",
                         hint="Use nearest, interpolate or sample_and_hold.")
+    try:
+        tolerance_ms = sync_module.effective_tolerance_ms(method, tolerance_ms)
+    except ValueError as err:
+        raise ToolError("invalid_arguments", f"{err}.") from None
     for t in topics:
         _topic_info(bf, t)
     if anchor is not None and anchor not in topics:
@@ -1804,7 +1814,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=topics, windowed=True)
     windowed = start is not None or end is not None
     views = {t: (_view(bf, t, s_ns, e_ns + 1) if windowed else bf[t]) for t in topics}
-    # The sync leaves a topic with no messages out of the table; say which.
+    names = safe_names(topics, quiet=True)
+    # A topic with no messages in the window has no values in the table; say which.
     if windowed:
         empty = [t for t in topics if next(iter(bf._parser.iter_sizes(
             topics=[t], start_time_ns=s_ns, end_time_ns=e_ns + 1)), None) is None]
@@ -1823,12 +1834,12 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     matched: dict[str, int] = {}
     # Rows where a topic has any value. Not its first column's non-nulls:
     # an unmatched number is NaN, and any one field can be missing.
-    has_value: dict[str, pl.Expr] = {}
+    has_value: dict[str, pl.Expr] | None = None
     left_out: dict[str, dict[str, Any]] = {}
     preview: list[dict[str, Any]] = []
     try:
         try:
-            for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=float(tolerance_ms),
+            for chunk in sync_module.iter_synchronize(views, method=method, tolerance_ms=tolerance_ms,
                                                       anchor=anchor, chunk_size=sync_module.SYNC_CHUNK_SIZE,
                                                       late_columns="add"):
                 ctx.tick(rows, None, "sync_topics")
@@ -1842,16 +1853,19 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                             left_out[c] = {"column": c, "starts_sec": round(
                                 (chunk["timestamp_ns"][first] - bf.metadata.start_time_ns) / 1e9, 3)}
                     chunk = chunk.select(writer.schema.names)
-                if not has_value:
-                    for t in topics:
-                        pfx = t.lstrip("/").replace("/", "_")
-                        cols = [c for c in chunk.columns if c.startswith(f"{pfx}__")]
-                        if cols:
-                            has_value[pfx] = pl.any_horizontal([
-                                pl.col(c).is_not_null() & pl.col(c).is_not_nan()
-                                if chunk.schema[c].is_float() else pl.col(c).is_not_null()
-                                for c in cols
-                            ]).sum().alias(pfx)
+                if has_value is None:
+                    columns: dict[str, list[str]] = {t: [] for t in topics}
+                    for c in chunk.columns:
+                        if (t := topic_of_column(c, names)) is not None:
+                            columns[t].append(c)
+                    has_value = {
+                        names[t]: pl.any_horizontal([
+                            pl.col(c).is_not_null() & pl.col(c).is_not_nan()
+                            if chunk.schema[c].is_float() else pl.col(c).is_not_null()
+                            for c in cols
+                        ]).sum().alias(names[t])
+                        for t, cols in columns.items() if cols
+                    }
                 # As a list: a topic can be called /self. Empty for topics with no plain field (/tf).
                 counts = chunk.select(list(has_value.values())).row(0, named=True) if has_value else {}
                 for pfx, n in counts.items():
@@ -1877,15 +1891,22 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         _drop_partial(partial, e)
         raise
     out = {
-        "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": float(tolerance_ms),
+        "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": tolerance_ms,
         "anchor": anchor, "window": {"start_sec": s, "end_sec": e},
         "path": str(final / "synced.parquet"), "rows": rows,
         "match_rate": {p: round(n / rows, 4) for p, n in matched.items()},
         "preview": preview,
     }
+    if any(name != safe_name(t) for t, name in names.items()):
+        out["column_prefixes"] = {t: f"{name}__" for t, name in names.items()}
     if empty:
         out["no_messages"] = empty
-        out["no_messages_note"] = "These topics have no messages in the window, so the table has no columns for them."
+        kept_columns = [t for t in empty if names[t] in (has_value or {})]
+        out["no_messages_note"] = "These topics have no messages in the window, so " + (
+            "the table has no columns for them." if not kept_columns
+            else "their columns have no values (NaN or null)." if len(kept_columns) == len(empty)
+            else f"the columns of {', '.join(kept_columns)} have no values (NaN or null) and the others have no columns."
+        )
     if left_out:
         out["left_out_columns"], meta = budget.cap_list(
             sorted(left_out.values(), key=lambda c: c["starts_sec"]), LEFT_OUT_CAP,
