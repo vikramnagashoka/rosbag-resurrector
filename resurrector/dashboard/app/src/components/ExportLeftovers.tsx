@@ -1,0 +1,60 @@
+// What a finished export doesn't hold, under its "Exported to ..." line.
+//
+// Nothing failed: a topic without messages gets no file, and a table has no
+// column for pixels, points or long arrays. Without this the files look
+// complete, and the only word is in the terminal the dashboard runs in.
+
+import React from 'react'
+import type { ExportLeftovers as Leftovers } from '../api'
+
+const MANY = 3 // bags or splits named in full
+
+// "/tf", "/tf in run_3.mcap" or "/tf in 12 bags": one entry per topic.
+function skippedTopics(skipped: Leftovers['skipped_topics']): string[] {
+  const where = new Map<string, { kind: string; names: string[] }>()
+  for (const s of skipped) {
+    const at = where.get(s.topic) ?? { kind: s.bag ? 'bags' : 'splits', names: [] }
+    const name = s.bag ?? s.split
+    if (name) at.names.push(name)
+    where.set(s.topic, at)
+  }
+  return [...where].map(([topic, { kind, names }]) => {
+    if (!names.length) return topic
+    return `${topic} in ${names.length > MANY ? `${names.length} ${kind}` : names.join(', ')}`
+  })
+}
+
+/** The success toast, which may be all that's left on screen: where the
+ * files went and, in short, what isn't in them. */
+export function exportedMessage(output: string, r: Leftovers): string {
+  const topics = new Set(r.skipped_topics.map(s => s.topic)).size
+  const parts = [
+    topics && `${topics} topic${topics === 1 ? '' : 's'} with no messages`,
+    r.fields_left_out.length && `some fields of ${r.fields_left_out.map(f => f.topic).slice(0, MANY).join(', ')}` +
+      (r.fields_left_out.length > MANY ? ` and ${r.fields_left_out.length - MANY} more` : ''),
+  ].filter(Boolean)
+  return `Exported to ${output}${parts.length ? `. Not in it: ${parts.join('; ')}.` : ''}`
+}
+
+export default function ExportLeftovers({ result, className, style }: {
+  result: Leftovers
+  className?: string
+  style?: React.CSSProperties
+}) {
+  const skipped = skippedTopics(result.skipped_topics)
+  if (!skipped.length && !result.fields_left_out.length) return null
+  return (
+    <div className={className} style={{ overflowWrap: 'anywhere', ...style }} data-testid="export-leftovers">
+      {skipped.length > 0 && <p style={{ margin: 0 }}>No messages, so no data: {skipped.join('; ')}.</p>}
+      {result.fields_left_out.map(f => (
+        <p key={f.topic} style={{ margin: 0 }}><strong>{f.topic}</strong>: {f.note}</p>
+      ))}
+    </div>
+  )
+}
+
+// The classic (dark) pages' look; the notebook uses .nb-export-left.
+export const CLASSIC_LEFTOVERS_STYLE: React.CSSProperties = {
+  display: 'grid', gap: 6, maxHeight: 160, overflowY: 'auto',
+  color: '#8b949e', fontSize: 12, lineHeight: 1.45, marginBottom: 16,
+}

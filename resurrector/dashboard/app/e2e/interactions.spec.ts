@@ -9,6 +9,7 @@ import {
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
   EXPORT_FAILED_COLUMN_LINES,
+  NOTHING_LEFT_OUT,
   RLDS_NO_WHEEL_REASON,
   UVX_NOTE,
   UV_TOOL_UPGRADE_NOTE,
@@ -1237,7 +1238,7 @@ async function expectLerobotExportControlsHonest(page: Page, modal: Locator) {
   const sent: URL[] = []
   await page.route(/\/api\/bags\/\d+\/export\?/, async route => {
     sent.push(new URL(route.request().url()))
-    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot' } })
+    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot', ...NOTHING_LEFT_OUT } })
   })
   await exportButton.click()
   await expect.poll(() => sent.length).toBe(1)
@@ -1456,7 +1457,7 @@ async function expectFailureShownOnce(page: Page, inline: Locator, text: string,
 async function expectFailedColumnsExplained(page: Page, modal: Locator) {
   await page.route(
     /\/api\/bags\/\d+\/export\?/,
-    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry' }),
+    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry', ...NOTHING_LEFT_OUT }),
   )
   const exportButton = modal.getByRole('button', { name: 'Export', exact: true })
   await modal.locator('select:has(option[value="csv"])').selectOption('csv')
@@ -1548,7 +1549,7 @@ test.describe('Trim popover when columns fail to serialize', () => {
     const popover = page.locator('div:has(> h2:text-is("Trim & export"))')
     await expect(popover).toBeVisible()
     await page.route(/\/api\/bags\/\d+\/trim$/, successThenFailureThenSuccess({
-      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim',
+      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim', ...NOTHING_LEFT_OUT,
     }))
     await popover.locator('select:has(option[value="csv"])').selectOption('csv')
     const exportButton = popover.getByRole('button', { name: 'Export', exact: true })
@@ -1621,8 +1622,8 @@ test.describe('Datasets page when columns fail to serialize', () => {
     await page.route(
       new RegExp(`/api/datasets/${name}/versions/v1/export$`),
       successThenFailureThenSuccess(
-        { name, version: 'v1', output: '/tmp/e2e-ds-first' },
-        { name, version: 'v1', output: '/tmp/e2e-ds-retry' },
+        { name, version: 'v1', output: '/tmp/e2e-ds-first', ...NOTHING_LEFT_OUT },
+        { name, version: 'v1', output: '/tmp/e2e-ds-retry', ...NOTHING_LEFT_OUT },
       ),
     )
     await page.goto('/n/datasets')

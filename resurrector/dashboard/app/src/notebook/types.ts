@@ -5,6 +5,7 @@
 
 import type { Bag } from '../api'
 import { roundSec } from '../lib/format'
+import { IMAGE_TYPES } from '../lib/imageTypes'
 
 export type CellType = 'plot' | 'stats' | 'sync' | 'health' | 'image' | 'search' | 'scene' | 'transform' | 'compare' | 'query'
 
@@ -71,9 +72,6 @@ export interface Notebook {
   cells: Cell[]
 }
 
-const IMAGE_TYPES = new Set([
-  'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
-])
 const POINTCLOUD_TYPES = new Set(['sensor_msgs/msg/PointCloud2'])
 
 // Image topics aren't line-plottable, and undecodable ones have no fields;

@@ -935,6 +935,19 @@ class TestDatasetExportRoute:
         assert not Path("~").exists()
         # The topic that has no messages is in the answer.
         assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
+        assert r.json()["fields_left_out"] == []
+
+    def test_pixels_no_table_holds(self, client):
+        """Would catch: a version with a camera exported as Parquet, with a
+        word about the pixels only in the server's log."""
+        bag = client.root / "b.mcap"
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": "2.0", "bag_refs": [{"path": str(bag)}], "topics": ["/imu/data", "/camera/rgb"]})
+        assert r.status_code == 200, r.text
+        r = client.post("/api/datasets/ds/versions/2.0/export", json={"output_dir": str(client.root / "o")})
+        (left,) = r.json()["fields_left_out"]
+        assert (left["topic"], left["fields"]) == ("/camera/rgb", ["data"])
+        assert "(the pixels)" in left["note"] and f"export-frames {bag} -t /camera/rgb" in left["note"]
 
     def test_an_allowed_root_itself(self, client):
         """Would catch: 403 "outside the allowed roots" for a folder in the

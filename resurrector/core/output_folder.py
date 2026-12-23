@@ -50,7 +50,6 @@ def output_folder(
     about: dict[str, Any] | None = None,
     earlier: Iterable[str] = (),
     alone: bool = False,
-    tracked: bool = True,
 ) -> Iterator[Path]:
     """Yield an empty folder to write an export into, then move what it
     holds to ``output``.
@@ -67,9 +66,6 @@ def output_folder(
             before 0.10.0, which kept no listing).
         alone: The export only works in a folder of its own (LeRobot):
             raise ``FileExistsError`` if ``output`` holds anything else.
-        tracked: False for a folder that isn't the export's own (a trim to
-            ``~/Downloads/clip.csv``): same-named files are overwritten,
-            nothing else there is looked at and no listing is kept.
 
     An :class:`~resurrector.core.export.ExportError` (some columns couldn't
     be written; the file is otherwise complete) still puts the files in
@@ -80,7 +76,7 @@ def output_folder(
     output = user_path(output)
     if output.exists() and not output.is_dir():
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(output))
-    ours, changed = _earlier_files(output, earlier) if tracked else (set(), set())
+    ours, changed = _earlier_files(output, earlier)
     writes = list(writes)
     left = [f for f in sorted(ours | changed) if not _covered(f, writes)]
     if left and not overwrite:
@@ -101,7 +97,7 @@ def output_folder(
                 f"{output} holds a dataset with files that changed since it was exported ({_some(kept)}), and "
                 f"this export would leave them in the new one. Choose another output folder."
             )
-        _place(stage, output, ours, kept, about, tracked)
+        _place(stage, output, ours, kept, about)
 
     created = first_missing_dir(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -173,9 +169,7 @@ def _files(root: Path) -> list[str]:
     return found
 
 
-def _place(
-    stage: Path, output: Path, ours: set[str], kept: list[str], about: dict | None, tracked: bool,
-) -> None:
+def _place(stage: Path, output: Path, ours: set[str], kept: list[str], about: dict | None) -> None:
     new = _files(stage)
     if not new:
         return
@@ -183,9 +177,8 @@ def _place(
     listing = {**(about or {}), "files": stamps}
     # Until the moves are done the listing names both sets, so a machine
     # that stops halfway still knows which files are ours.
-    if tracked:
-        _write_listing(output, {**listing, "files": {**{f: _stamp(output / f) for f in ours}, **stamps}})
-    first = tracked and not ours and not kept
+    _write_listing(output, {**listing, "files": {**{f: _stamp(output / f) for f in ours}, **stamps}})
+    first = not ours and not kept
     strangers = _strangers(output, new) if first else []
 
     # A Zarr store is one thing made of many files: replace it whole, or an
@@ -205,8 +198,7 @@ def _place(
         if not _covered(name, list(stores)):
             (output / name).parent.mkdir(parents=True, exist_ok=True)
             os.replace(stage / name, output / name)
-    if tracked:
-        _write_listing(output, listing)
+    _write_listing(output, listing)
 
     if removed:
         logger.warning("Removed from %s, left from the export this one replaces: %s.", output, _some(removed))

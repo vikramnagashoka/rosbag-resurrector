@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useState } from 'react'
-import { api, ExportPreset } from '../api'
+import { api, ExportBagResponse, ExportPreset } from '../api'
 import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
+import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE, exportedMessage } from './ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useDialog } from '../lib/useDialog'
 import {
@@ -12,7 +13,9 @@ import {
   hasGap,
   installWontFix,
   isLerobot,
+  noTopicsReason,
   presetOptionLabel,
+  presetTopics,
   rateError,
   syncAndRateParams,
 } from '../exportOptions'
@@ -23,32 +26,9 @@ interface Props {
   // Topics with no decoder: left out of the list, named under it. The server
   // refuses an export that asks for one.
   undecodableTopics?: string[]
+  // The camera topics, for presets that take only or none of them.
+  imageTopics: string[]
   onClose: () => void
-}
-
-// Image-message types — matches resurrector.core.export._IMAGE_MESSAGE_TYPES.
-// Used client-side to apply preset topic filters ("images" / "non-images")
-// without an extra API call. Approximate: we infer from topic name patterns
-// when message type isn't passed in. For the dashboard's purpose
-// (pre-checking the boxes), a name-based heuristic is good enough.
-function isLikelyImageTopic(topic: string): boolean {
-  const t = topic.toLowerCase()
-  return (
-    t.includes('camera') ||
-    t.includes('image') ||
-    t.includes('rgb') ||
-    t.includes('depth')
-  )
-}
-
-function applyTopicFilterClientSide(
-  topics: string[],
-  filter: string | null,
-): string[] {
-  if (!filter) return topics
-  if (filter === 'images') return topics.filter(isLikelyImageTopic)
-  if (filter === 'non-images') return topics.filter(t => !isLikelyImageTopic(t))
-  return topics
 }
 
 // "Extras not installed" only for what installing them fixes; presets the
@@ -60,7 +40,7 @@ function allExportsTitle(fixable: number, stuck: number): string {
     `${stuck} more can't run on this interpreter.`
 }
 
-export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], onClose }: Props) {
+export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], imageTopics, onClose }: Props) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
   const caps = useCapabilities()
@@ -78,7 +58,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
   const [outputDir, setOutputDir] = useState('./export')
   const [exporting, setExporting] = useState(false)
-  const [result, setResult] = useState<string | null>(null)
+  const [result, setResult] = useState<ExportBagResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const toast = useErrorToast()
   const outputDirId = useId()
@@ -109,7 +89,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     setFormat(p.format)
     setSync(p.sync)
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
-    setSelectedTopics(applyTopicFilterClientSide(availableTopics, p.topic_filter))
+    setSelectedTopics(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
 
   function toggleTopic(topic: string) {
@@ -140,8 +120,8 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       { errorPrefix: 'Export failed', onError: setError },
     )
     if (r) {
-      setResult(r.output_path)
-      toast.push('info', `Exported to ${r.output_path}`)
+      setResult(r)
+      toast.push('info', exportedMessage(r.output_path, r))
     }
     setExporting(false)
   }
@@ -335,6 +315,11 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
               {topic}
             </label>
           ))}
+          {selectedTopics.length === 0 && (
+            <div style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
+              {noTopicsReason(selectedPresetMeta?.topic_filter, imageTopics)}
+            </div>
+          )}
           {undecodableTopics.length > 0 && (
             <div style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
               Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
@@ -383,9 +368,10 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
               marginBottom: 16,
             }}
           >
-            Exported to {result}
+            Exported to {result.output_path}
           </div>
         )}
+        {result && <ExportLeftovers result={result} style={CLASSIC_LEFTOVERS_STYLE} />}
 
         {error && (
           <ExportFailure message={`Export failed: ${error}`} style={CLASSIC_EXPORT_FAILURE_STYLE} />

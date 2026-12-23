@@ -205,15 +205,17 @@ def _export_problem(e: OSError, output: Path) -> HTTPException:
 
 def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
-    fields a table can't hold. ``topics_of`` maps a topic to its view."""
-    from resurrector.core.export import fields_left_out
+    fields a table can't hold, with a ``note`` on what gets them.
+    ``topics_of`` maps a topic to its view."""
+    from resurrector.core.export import fields_left_out, left_out_text
     from resurrector.core.output_folder import read_listing
 
     listing = read_listing(output)
     return {
         "skipped_topics": listing.get("skipped_topics", []),
         "fields_left_out": [
-            {"topic": t, "fields": list(fields)} for t in listing.get("topics", [])
+            {"topic": t, "fields": list(fields), "note": left_out_text(topics_of[t], fields)}
+            for t in listing.get("topics", [])
             if t in topics_of and (fields := fields_left_out(topics_of[t], listing.get("format")))
         ],
     }
@@ -2192,6 +2194,22 @@ async def create_dataset_version_api(
         mgr.close()
 
 
+def _version_topics(output: Path) -> dict[str, Any]:
+    """Each topic of the dataset version exported to ``output``, as a view
+    of the version's first bag that has it."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.output_folder import read_listing
+
+    wanted = set(read_listing(output).get("topics", []))
+    found: dict[str, Any] = {}
+    for ref in json.loads((output / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]:
+        if not wanted - found.keys():
+            break
+        bf = BagFrame(ref["path"])
+        found.update({t: bf[t] for t in bf.topic_names if t in wanted and t not in found})
+    return found
+
+
 @app.post("/api/datasets/{name:path}/versions/{version:path}/export")
 async def export_dataset_version_api(
     name: str, version: str, payload: dict[str, Any] | None = None,
@@ -2202,7 +2220,8 @@ async def export_dataset_version_api(
     downsample / format settings, and writes data + manifest +
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
-    as ``output``, and ``skipped_topics`` (no messages, so no data).
+    as ``output``, with ``skipped_topics`` (no messages, so no data) and
+    ``fields_left_out`` as the single-bag export route gives them.
     Synchronous; large datasets
     block the request. Returns 404 for an unknown dataset or version; 400
     when LeRobot can't store a camera's frames; 409 when the folder holds an
@@ -2254,7 +2273,7 @@ async def export_dataset_version_api(
             logger.exception("Export of dataset %s %s failed", name, version)
             raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
         return {"name": name, "version": version, "output": str(path),
-                "skipped_topics": _export_leftovers(path, {})["skipped_topics"]}
+                **_export_leftovers(path, _version_topics(path))}
     finally:
         mgr.close()
 
@@ -2725,6 +2744,11 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         "output_path": "/path/to/output"
       }
 
+    ``output_path`` is the file for ``mcap`` and ``mp4`` and a folder for the
+    others, which write one file per topic (see ``trim_to_format``). The
+    answer's ``output`` is what was written, with ``skipped_topics`` and
+    ``fields_left_out`` as the export route gives them.
+
     Columns that fail to serialize return 422 (see ``_export_error_handler``).
     """
     from resurrector.core.trim import trim_to_format
@@ -2774,12 +2798,18 @@ async def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise _export_problem(e, output_path)
     except ImportError as e:
         raise _capability_unavailable(e)
+    window = {}
+    if result_path.is_dir():
+        from resurrector.core.bag_frame import BagFrame
+        sliced = BagFrame(bag["path"]).time_slice(start_sec, end_sec)
+        window = {t: sliced[t] for t in topics_in}
     return {
         "bag_id": bag_id,
         "format": format_str,
         "start_sec": start_sec,
         "end_sec": end_sec,
         "output": str(result_path),
+        **_export_leftovers(result_path, window),
     }
 
 

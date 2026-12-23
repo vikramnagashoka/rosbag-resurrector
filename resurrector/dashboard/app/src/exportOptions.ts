@@ -19,6 +19,22 @@ export function isLerobot(format: string): boolean {
   return format === 'lerobot'
 }
 
+/** The topics a preset checks. `images` are the camera topics by message
+ * type, as the backend's resolve_preset picks them: by name, /depth/points
+ * is a camera and /front isn't. */
+export function presetTopics(topics: string[], filter: string | null, images: string[]): string[] {
+  if (filter === 'images') return topics.filter(t => images.includes(t))
+  if (filter === 'non-images') return topics.filter(t => !images.includes(t))
+  return topics
+}
+
+/** Why no topic is checked, for the line under the list. */
+export function noTopicsReason(filter: string | null | undefined, images: string[]): string {
+  return filter === 'images' && images.length === 0
+    ? 'This bag has no camera topics, which is all this preset exports.'
+    : 'Choose at least one topic.'
+}
+
 function parseRate(rate: string): number | undefined {
   return rate.trim() ? parseFloat(rate) : undefined
 }
