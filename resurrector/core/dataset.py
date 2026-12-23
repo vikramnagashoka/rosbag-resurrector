@@ -29,6 +29,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import default_index_path, user_path
+from resurrector.ingest.indexer import connect_index
 from resurrector.core.exceptions import (  # noqa: F401
     DatasetExistsError,
     DatasetNotFoundError,
@@ -140,6 +141,7 @@ class DatasetManager:
     Args:
         db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
             ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
+        wait_sec: How long to keep trying while another process has the index open.
 
     Example::
 
@@ -158,12 +160,12 @@ class DatasetManager:
         mgr.close()
     """
 
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, wait_sec: float = 0.0):
         # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
         # so datasets and scanned bags share one index.
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = duckdb.connect(str(self.db_path))
+        self.conn = connect_index(self.db_path, wait_sec=wait_sec)
         self._init_schema()
 
     def _init_schema(self):

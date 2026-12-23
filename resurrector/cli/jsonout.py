@@ -5,7 +5,8 @@ qc, diff, benchmark and contract check did before 0.10.0. ``--json -``
 prints the JSON alone on stdout: the option's callback sends everything
 else the command prints (tables, notes, prompts, stray ``print()`` calls)
 to stderr before any of it is printed, so an agent can parse stdout. The
-JSON is the same bytes either way (indent 2, as the files always were).
+JSON is the same bytes either way: indent 2, as the files always were, or
+compact when a result with an agent budget fits it only that way.
 
 A leaf module: it imports nothing from ``resurrector.cli``, so every CLI
 module (``main``, ``agent``) can declare its ``--json`` with it.
@@ -101,6 +102,9 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
     followed by "<saved> saved to <dest>" on stdout. A file that can't be
     written is a one-line error and exit 1."""
     text = json.dumps(payload, indent=2, default=_default)
+    limit = (payload.get("budget") or {}).get("max_bytes") if isinstance(payload, dict) else None
+    if limit and len(text) + 1 > limit:
+        text = json.dumps(payload, default=_default)
     if is_stdout(dest):
         out = _SAVED_STDOUT[-1] if _SAVED_STDOUT else sys.stdout
         out.write(text + "\n")

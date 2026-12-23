@@ -8,20 +8,18 @@ Use cases:
 - **Live mode** (primary): bridge subscribes to a real ROS 2 system; the
   recorder captures everything to disk for later analysis. Without this,
   you'd need a separate ros2 bag record process running in parallel.
-- **Playback mode** (secondary): mostly redundant since you have the
-  source bag, but useful when applying server-side filters or transforms
-  (the recorder captures the post-filter stream).
+- **Playback mode** (secondary): a copy of what was played, e.g. some
+  topics (``--topic``) from one time on.
 
-Schema sourcing
----------------
-For playback mode, schemas come from the source bag's parser metadata
-(``TopicInfo.schema_encoding`` + ``TopicInfo.schema_data``). The recorder
-takes the topic list at construction time and registers schemas + channels
-lazily on first message per topic.
-
-For live mode (rclpy-based), the live subscriber must populate the same
-``TopicInfo`` shape with schema info from rclpy introspection. v0.5.0
-ships the recorder layer; live wiring lands as a follow-up.
+Schema and QoS
+--------------
+Both come from ``TopicInfo``: ``schema_encoding`` + ``schema_data``, and
+``channel_metadata``, where rosbag2 keeps the publishers' QoS. In playback
+mode the topic list is the source bag's, given at construction time; in live
+mode the subscriber registers each topic as it finds it. Schemas and channels
+are written on the first message per topic. The QoS matters to ``ros2 bag
+play``: a ``/tf_static`` recorded without it is published volatile, and
+nodes that start later get no static transforms.
 
 Clean shutdown
 --------------
@@ -119,7 +117,7 @@ class BridgeRecorder:
         self._fp = open(self._output_path, "wb")
         self._writer = Writer(self._fp)
         self._writer.start()
-        logger.info("BridgeRecorder opened %s", self._output_path)
+        logger.info("Recording to %s", self._output_path)
 
     def _ensure_topic_registered(self, topic: str) -> tuple[int, int] | None:
         """Register schema + channel for ``topic`` if not already. Returns (schema_id, channel_id) or None if topic isn't known."""
@@ -162,8 +160,9 @@ class BridgeRecorder:
         # Then channel
         channel_id = self._writer.register_channel(  # type: ignore[union-attr]
             topic=topic,
-            message_encoding="cdr",  # ROS 2 default; live wiring may override
+            message_encoding=ti.message_encoding,
             schema_id=schema_id,
+            metadata=dict(ti.channel_metadata),
         )
         self._schema_id_by_topic[topic] = schema_id
         self._channel_id_by_topic[topic] = channel_id
@@ -226,10 +225,10 @@ class BridgeRecorder:
             self._fp.close()
             self._fp = None
         self._closed = True
-        logger.info(
-            "BridgeRecorder closed %s after %d messages",
-            self._output_path, self._messages_written,
-        )
+        if self._messages_written:
+            logger.info("Recorded %d messages to %s", self._messages_written, self._output_path)
+        else:
+            logger.info("Nothing to record came through, so %s wasn't written", self._output_path)
 
     def __enter__(self) -> "BridgeRecorder":
         return self

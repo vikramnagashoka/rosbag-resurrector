@@ -196,7 +196,7 @@ class TestOptionalExtraCommands:
     could install rclpy.
     """
 
-    MODULES = ("cv2", "sentence_transformers", "openai", "rclpy", "watchdog", "zarr", "lerobot", "tensorflow")
+    MODULES = ("cv2", "sentence_transformers", "rclpy", "watchdog", "zarr", "lerobot", "tensorflow")
 
     @pytest.fixture
     def uv_tool(self, tmp_path, monkeypatch):
@@ -218,8 +218,8 @@ class TestOptionalExtraCommands:
 
     def test_rows_name_this_installs_command(self, uv_tool):
         rows = {r.name: r for r in run_all_checks() if r.tier == "optional"}
-        for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search (local)", "vision"),
-                               ("CLIP semantic search (OpenAI)", "vision-openai"), ("Zarr export", "all-exports"),
+        for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search", "vision"),
+                               ("Zarr export", "all-exports"),
                                ("Watch mode (auto-index new bags)", "watch")):
             assert rows[feature].fix_hint == uv_tool(extra), feature
         assert "ROS 2" in rows["Live ROS 2 bridge"].fix_hint
