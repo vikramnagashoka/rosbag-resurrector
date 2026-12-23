@@ -715,7 +715,7 @@ def qc(
                 console.print(f"\n  [dim]{Path(b.bag_path).name}[/dim]")
                 # Topics that recorded nothing share a line: a robot stack has dozens.
                 notes: dict[tuple[str, str], list[str]] = {}
-                for issue in b.issues:
+                for issue in b.lines:
                     if issue.severity == "info" and issue.topic:
                         notes.setdefault((issue.code, issue.message), []).append(issue.topic)
                         continue
@@ -731,6 +731,8 @@ def qc(
                 for (code, message), topics in notes.items():
                     console.print(f"    [cyan]INFO[/cyan] \\[{rich_escape(code)}] "
                                   f"\\[{rich_escape(', '.join(topics))}] {rich_escape(message)}")
+            if any(len(b.lines) < len(b.issues) for b in report.bags):
+                console.print("\n  [dim]One line per topic and check. --json lists every issue.[/dim]")
 
         if not report.all_issues:
             console.print("[green]No issues found across the fleet.[/green]")
