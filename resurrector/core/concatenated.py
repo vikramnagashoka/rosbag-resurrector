@@ -235,6 +235,17 @@ class ConcatenatedBagFrame:
     def __contains__(self, topic: str) -> bool:
         return topic in self.topics
 
+    def __iter__(self) -> Iterator[str]:
+        """The topic names, as for :class:`BagFrame`."""
+        return iter(self.topics)
+
+    def __len__(self) -> int:
+        """Number of topics (:attr:`n_bags` counts bags)."""
+        return len(self.topics)
+
+    def __bool__(self) -> bool:
+        return True
+
     def iter_messages(self, topic: str) -> Iterator[Message]:
         """Stream every message on a topic from every bag in order."""
         for bf in self._bag_frames:

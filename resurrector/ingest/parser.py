@@ -177,7 +177,7 @@ class MCAPParser:
             summary = _summary(f, _reader(f))
         if summary is None:
             return []
-        wanted = None if topics is None else set(topics)
+        wanted = None if topics is None else {topics} if isinstance(topics, str) else set(topics)
         found: dict[str, UndecodableTopic] = {}
         for channel in summary.channels.values():
             if wanted is not None and channel.topic not in wanted:

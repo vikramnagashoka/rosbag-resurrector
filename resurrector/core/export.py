@@ -1123,9 +1123,17 @@ def bag_label(bag_frame) -> str | Path:
     return f"the {getattr(bag_frame, 'n_bags', 'several')} concatenated bags"
 
 
+def check_topic_list(topics: Sequence[str] | None) -> None:
+    """Raise TypeError for one name where a list of them belongs, which
+    would otherwise be read as its letters."""
+    if isinstance(topics, str):
+        raise TypeError(f"topics is a list of topic names, not one string: use topics=[{topics!r}].")
+
+
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
     bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
+    check_topic_list(topics)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]

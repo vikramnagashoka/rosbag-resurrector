@@ -7,6 +7,7 @@ Polars/Pandas DataFrames, and integrated health checking.
 
 from __future__ import annotations
 
+import html
 import logging
 import math
 import re
@@ -143,7 +144,7 @@ class TopicView:
         imu = bf["/imu/data"]                            # TopicView (lazy)
         df = imu.to_polars()                             # Polars DataFrame
         for chunk in imu.iter_chunks(chunk_size=10_000): # bounded-memory
-            process(chunk)
+            print(chunk.shape)
     """
 
     def __init__(
@@ -308,8 +309,9 @@ class TopicView:
 
         Example::
 
+            from PIL import Image
             for ts, frame in bf["/camera/rgb"].iter_images():
-                PIL.Image.fromarray(frame).save(f"frame_{ts}.png")
+                Image.fromarray(frame).save(f"frame_{ts}.png")
         """
         if not self.is_image_topic:
             raise TypeError(
@@ -357,15 +359,14 @@ class TopicView:
 
         Example::
 
-            # Streaming downsample of a large topic to 1 Hz
-            buckets = []
-            for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
-                ds = chunk.group_by_dynamic(
-                    "timestamp_ns", every=f"{10**9}i",  # integer ns index
-                ).agg(pl.exclude("timestamp_ns").mean())
-                buckets.append(ds)
-            # Chunks can have different columns, so concatenate diagonally.
-            full = pl.concat(buckets, how="diagonal_relaxed")
+            # Peak acceleration, one chunk in memory at a time
+            peak = max(chunk["linear_acceleration.z"].max()
+                       for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000))
+
+            # A large topic at 1 Hz: the message nearest each second
+            from resurrector.core.transforms import iter_downsample_temporal
+            slow = pl.concat(iter_downsample_temporal(bf["/imu/data"].iter_chunks(), 1),
+                             how="diagonal_relaxed")  # chunks can differ in columns
         """
         parser = parse_bag(self._bag_path)
         undecodable = parser.undecodable_topics([self._topic_name])
@@ -415,13 +416,13 @@ class TopicView:
         deterministically when the block exits)::
 
             with bf["/imu/data"].materialize_ipc_cache() as cache:
-                df = cache.scan().filter(pl.col("x") > 0).collect()
+                df = cache.scan().filter(pl.col("linear_acceleration.z") > 9).collect()
 
         Explicit usage::
 
             cache = bf["/imu/data"].materialize_ipc_cache()
             try:
-                df = cache.scan().filter(pl.col("x") > 0).collect()
+                df = cache.scan().filter(pl.col("linear_acceleration.z") > 9).collect()
             finally:
                 cache.close()
         """
@@ -432,7 +433,8 @@ class TopicView:
 
         def new_path() -> Path:
             tmp = tempfile.NamedTemporaryFile(
-                prefix=f"resurrector_{self._topic_name.lstrip('/').replace('/', '_')}_",
+                # Cut: a file name holds 255 bytes, a topic name can be longer.
+                prefix=f"resurrector_{self._topic_name.lstrip('/').replace('/', '_')[:50]}_",
                 suffix=".arrow",
                 delete=False,
             )
@@ -719,6 +721,21 @@ class BagFrame:
             start_time_ns=self._start_ns, end_time_ns=self._end_ns,
         )
 
+    def __contains__(self, topic_name: object) -> bool:
+        """``"/imu/data" in bf``: whether the bag has the topic."""
+        return topic_name in self.topic_names
+
+    def __iter__(self) -> Iterator[str]:
+        """``for topic in bf``: the topic names, like a DataFrame's columns."""
+        return iter(self.topic_names)
+
+    def __len__(self) -> int:
+        """Number of topics (:attr:`message_count` counts messages)."""
+        return len(self.topic_names)
+
+    def __bool__(self) -> bool:
+        return True  # also for a bag with no topics, which has len() 0
+
     def undecodable_topics(self, topics: list[str] | None = None) -> list[UndecodableTopic]:
         """Topics whose message fields can't be read, with the reason for each.
 
@@ -748,57 +765,55 @@ class BagFrame:
 
         Like ``pandas.DataFrame.info()`` — shows the bag's name, health
         score, duration, size, and a per-topic table (name, type, count,
-        frequency, health). Side effect: prints to stdout. Also returns
-        the same text as a string for convenience.
+        frequency, health). Side effect: prints to stdout.
 
         Returns:
-            The full summary as a single string (already printed).
+            The same text as a string. A notebook or the Python prompt
+            doesn't show it a second time.
 
         Example::
 
             bf.info()
+            text = bf.info()  # also keeps it
         """
-        meta = self.metadata
         health = self.health_report()
-
-        lines = []
-        lines.append(f"RosBag Resurrector — {self._path.name}")
-        lines.append(f"Health Score: {health.score}/100 ({len(health.warnings)} warnings)")
-        size, of_file = _format_size(self._path.stat().st_size), ""
-        if isinstance(self, TimeslicedBagFrame):
-            lines.append(f"Slice: {_window_text(self._bag, *self._window_ns)} of {self._bag.duration_sec:.1f}s")
-            of_file = " (whole file)"
-        lines.append(
-            f"Duration: {meta.duration_sec:.1f}s | "
-            f"Size: {size}{of_file} | "
-            f"Topics: {len(meta.topics)}"
-        )
-        lines.append("")
-
-        # Topic table
-        header = f"{'Topic':<30} {'Type':<25} {'Count':>8} {'Freq(Hz)':>10} {'Health':>8}"
-        lines.append(header)
-        lines.append("-" * len(header))
-        for topic in meta.topics:
-            freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
-            topic_health = health.topic_scores.get(topic.name)
-            if topic_health:
-                if topic_health.score >= 90:
-                    health_str = "OK"
-                elif topic_health.score >= 70:
-                    health_str = f"WARN({topic_health.score})"
-                else:
-                    health_str = f"BAD({topic_health.score})"
-            else:
+        lines = [
+            f"RosBag Resurrector — {self._path.name}",
+            f"Health Score: {health.score}/100 ({len(health.warnings)} warnings)",
+            " | ".join(f"{name}: {value}" for name, value in self._overview()),
+            "",
+        ]
+        rows = [("Topic", "Type", "Count", "Freq(Hz)", "Health")]
+        for topic in self.metadata.topics:
+            scored = health.topic_scores.get(topic.name)
+            if scored is None:
                 health_str = "?"
-            lines.append(
-                f"{topic.name:<30} {topic.message_type:<25} "
-                f"{topic.message_count:>8,} {freq:>10} {health_str:>8}"
-            )
+            elif scored.score >= 90:
+                health_str = "OK"
+            else:
+                health_str = f"{'WARN' if scored.score >= 70 else 'BAD'}({scored.score})"
+            rows.append((topic.name, topic.message_type, f"{topic.message_count:,}",
+                         _hz_text(topic), health_str))
+        widths = [max(map(len, column)) for column in zip(*rows)]
+        table = ["  ".join(f"{cell:{'<' if i < 2 else '>'}{width}}"
+                           for i, (cell, width) in enumerate(zip(row, widths))) for row in rows]
+        table.insert(1, "-" * len(table[0]))
 
-        output = "\n".join(lines)
-        print(output)
-        return output
+        text = _Printed("\n".join(lines + table))
+        print(text)
+        return text
+
+    def _overview(self) -> list[tuple[str, str]]:
+        """The facts above the table in :meth:`info` and in a notebook."""
+        size, facts = _format_size(self._path.stat().st_size), []
+        if isinstance(self, TimeslicedBagFrame):
+            facts.append(("Slice", f"{_window_text(self._bag, *self._window_ns)} "
+                                   f"of {self._bag.duration_sec:.1f}s"))
+            size += " (whole file)"
+        return facts + [
+            ("Duration", f"{self.duration_sec:.1f}s"), ("Size", size),
+            ("Topics", f"{len(self.topics)}"), ("Messages", f"{self.message_count:,}"),
+        ]
 
     def time_slice(
         self, start: str | float | None = None, end: str | float | None = None,
@@ -1097,9 +1112,12 @@ class BagFrame:
                       split_strategy="time")
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
-        from resurrector.core.export import Exporter, apply_topic_filter, resolve_preset
+        from resurrector.core.export import (
+            Exporter, apply_topic_filter, check_topic_list, resolve_preset,
+        )
         from resurrector.core.splits import split_export, validate_split_ratios
 
+        check_topic_list(topics)
         resolved = resolve_preset(
             preset_name=preset,
             format=format,
@@ -1133,9 +1151,9 @@ class BagFrame:
             topic_names = [t for t in selected if t not in left_out]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
-            logger.info(
-                "Not exporting %s: the message type can't be decoded",
-                ", ".join(sorted(left_out)),
+            logger.warning(
+                "Left out %s: the message type can't be decoded. The health checks still cover %s.",
+                ", ".join(sorted(left_out)), "it" if len(left_out) == 1 else "them",
             )
 
         # Split path: compute splits, export each into its own subdir
@@ -1175,84 +1193,79 @@ class BagFrame:
         )
 
     def _repr_html_(self) -> str:
-        """Rich HTML representation for Jupyter notebooks."""
+        """The overview and topic table a Jupyter notebook shows for the bag.
+
+        Text keeps the notebook theme's own color and lines are half
+        transparent, so both light and dark themes stay readable; only the
+        badge has a background, with its own text color.
+        """
         from resurrector.core.topic_groups import get_topic_group
 
-        meta = self.metadata
         try:
             health = self.health_report()
-            score = health.score
-            n_warnings = len(health.warnings)
         except Exception:
-            score = None
-            n_warnings = 0
+            health = None
 
-        # Health badge color
-        if score is not None:
-            if score >= 90:
-                badge_color, badge_bg = "#fff", "#28a745"
-            elif score >= 70:
-                badge_color, badge_bg = "#000", "#ffc107"
+        badge = "?"
+        if health is not None:
+            color = ("#fff;background:#1e7e34" if health.score >= 90
+                     else "#000;background:#ffc107" if health.score >= 70
+                     else "#fff;background:#c82333")
+            badge = (f'<span style="color:{color};padding:2px 8px;border-radius:4px;'
+                     f'font-weight:bold">{health.score}/100</span>')
+        facts = f"Health: {badge}" + "".join(
+            f" &nbsp;|&nbsp; {name}: <b>{value}</b>" for name, value in self._overview())
+
+        # Set on every cell: Jupyter's own CSS right-aligns cells and gives
+        # columns equal widths, which printed long names over their neighbours.
+        def cell(tag: str, content: str, align: str = "left", style: str = "") -> str:
+            line = "2px" if tag == "th" else "1px"
+            return (f'<{tag} style="text-align:{align};padding:4px 8px;vertical-align:top;'
+                    f'border-bottom:{line} solid rgba(128,128,128,0.4);{style}">{content}</{tag}>')
+
+        def name(text: str) -> str:  # may wrap after a slash, or anywhere if it must
+            return html.escape(text).replace("/", "/<wbr>")
+
+        wrap = "overflow-wrap:anywhere;"
+        rows = []
+        for topic in self.metadata.topics:
+            scored = health.topic_scores.get(topic.name) if health is not None else None
+            if scored is None:
+                icon = "?"
+            elif scored.score >= 90:
+                icon = "✅"
             else:
-                badge_color, badge_bg = "#fff", "#dc3545"
-            badge = (
-                f'<span style="background:{badge_bg};color:{badge_color};'
-                f'padding:2px 8px;border-radius:4px;font-weight:bold">'
-                f'{score}/100</span>'
-            )
-        else:
-            badge = '<span style="color:#888">?</span>'
+                icon = f"{'⚠️' if scored.score >= 70 else '❌'} {scored.score}"
+            rows.append("<tr>" + "".join((
+                cell("td", name(topic.name), style=wrap + "font-family:monospace;"),
+                cell("td", name(topic.message_type), style=wrap),
+                cell("td", get_topic_group(topic.name)),
+                cell("td", f"{topic.message_count:,}", "right"),
+                cell("td", _hz_text(topic), "right"),
+                cell("td", icon, "center", "white-space:nowrap;"),
+            )) + "</tr>")
+        header = "".join(cell("th", title, align) for title, align in (
+            ("Topic", "left"), ("Type", "left"), ("Group", "left"),
+            ("Count", "right"), ("Hz", "right"), ("Health", "center")))
+        return (
+            '<div style="font-family:sans-serif;border:1px solid rgba(128,128,128,0.4);'
+            'border-radius:8px;padding:16px;max-width:960px;overflow-x:auto">'
+            f'<h3 style="margin:0 0 8px 0;{wrap}">🤖 {html.escape(self._path.name)}</h3>'
+            f'<div style="margin-bottom:12px">{facts}</div>'
+            '<table style="border-collapse:collapse;table-layout:auto;width:100%;font-size:13px">'
+            f'<thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+        )
 
-        # Header
-        html = f"""
-        <div style="font-family:sans-serif;border:1px solid #ddd;border-radius:8px;padding:16px;max-width:800px">
-        <h3 style="margin:0 0 8px 0">🤖 {meta.path.name}</h3>
-        <div style="margin-bottom:12px">
-            Health: {badge}
-            &nbsp;|&nbsp; Duration: <b>{meta.duration_sec:.1f}s</b>
-            &nbsp;|&nbsp; Size: <b>{_format_size(self._path.stat().st_size)}</b>
-            &nbsp;|&nbsp; Topics: <b>{len(meta.topics)}</b>
-            &nbsp;|&nbsp; Messages: <b>{meta.message_count:,}</b>
-        </div>
-        <table style="border-collapse:collapse;width:100%;font-size:13px">
-        <tr style="background:#f8f9fa">
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Topic</th>
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Type</th>
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Group</th>
-            <th style="text-align:right;padding:6px;border-bottom:2px solid #dee2e6">Count</th>
-            <th style="text-align:right;padding:6px;border-bottom:2px solid #dee2e6">Hz</th>
-            <th style="text-align:center;padding:6px;border-bottom:2px solid #dee2e6">Health</th>
-        </tr>
-        """
 
-        for topic in meta.topics:
-            freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
-            group = get_topic_group(topic.name)
-            if score is not None:
-                th = health.topic_scores.get(topic.name)
-                if th and th.score >= 90:
-                    h_icon = "✅"
-                elif th and th.score >= 70:
-                    h_icon = f"⚠️ {th.score}"
-                elif th:
-                    h_icon = f"❌ {th.score}"
-                else:
-                    h_icon = "?"
-            else:
-                h_icon = "?"
+class _Printed(str):
+    """Text that was already printed: a notebook cell or the Python prompt
+    that ends in it shows nothing more."""
 
-            html += f"""
-            <tr style="border-bottom:1px solid #eee">
-                <td style="padding:4px 6px;font-family:monospace">{topic.name}</td>
-                <td style="padding:4px 6px;color:#666">{topic.message_type}</td>
-                <td style="padding:4px 6px;color:#888;font-size:12px">{group}</td>
-                <td style="padding:4px 6px;text-align:right">{topic.message_count:,}</td>
-                <td style="padding:4px 6px;text-align:right">{freq}</td>
-                <td style="padding:4px 6px;text-align:center">{h_icon}</td>
-            </tr>"""
+    def __repr__(self) -> str:
+        return ""
 
-        html += "</table></div>"
-        return html
+    def _ipython_display_(self) -> None:
+        pass
 
 
 class TimeslicedBagFrame(BagFrame):
@@ -1398,6 +1411,10 @@ def _parse_time(t: str | float | None, open_end: float = math.inf) -> float | No
 
 def _seconds(t: float | None) -> str:
     return "None" if t is None else f"{t:.12g} s"
+
+
+def _hz_text(topic: TopicInfo) -> str:
+    return f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
 
 
 def _format_size(size_bytes: int) -> str:

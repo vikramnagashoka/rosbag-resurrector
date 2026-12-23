@@ -1034,20 +1034,21 @@ def export(
     try:
         while True:
             try:
-                result_path = bf.export(
-                    topics=topics,
-                    format=format,
-                    output=str(output),
-                    sync=do_sync,
-                    sync_method=sync_method,
-                    downsample_hz=downsample,
-                    preset=preset,
-                    split=split_dict,
-                    split_strategy=split_strategy,
-                    task=task,
-                    action_topics=action_topic,
-                    skip_undecodable=skip,
-                )
+                with undecodable.own_note():
+                    result_path = bf.export(
+                        topics=topics,
+                        format=format,
+                        output=str(output),
+                        sync=do_sync,
+                        sync_method=sync_method,
+                        downsample_hz=downsample,
+                        preset=preset,
+                        split=split_dict,
+                        split_strategy=split_strategy,
+                        task=task,
+                        action_topics=action_topic,
+                        skip_undecodable=skip,
+                    )
                 break
             except UndecodableTopicError as e:
                 if skip:
