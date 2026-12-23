@@ -89,8 +89,8 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"end ({end}) is before start ({start}).")
     end = min(end, dur)
 
-    # The window in nanoseconds, both ends included. time_slice is [start, end)
-    # and truncates, so slice a little wider and filter each chunk exactly.
+    # The window in nanoseconds, both ends included. time_slice is [start, end),
+    # so slice a little wider and filter each chunk exactly.
     t0 = bf.metadata.start_time_ns
     lo = t0 + round(start * 1e9) if args.start is not None else None
     hi = t0 + round(end * 1e9) if args.end is not None else None

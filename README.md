@@ -246,7 +246,10 @@ Run `resurrector --help` for the full command list — see [CLI Reference](#cli-
 
 ### Path C — Python / Jupyter
 
+This runs as pasted on the bag `resurrector demo` makes. The other Python examples in this README continue from its `bf` and `imu_df`; bags with other names stand for your own.
+
 ```python
+import polars as pl
 from resurrector import BagFrame
 
 # Load a bag (lazy — doesn't read all data into memory)
@@ -262,15 +265,15 @@ imu_df = bf["/imu/data"].to_polars()
 imu_pd = bf["/imu/data"].to_pandas()
 
 # Stream large topics without OOM (chunked iterator)
-for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
-    process(chunk)
+for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
+    print(chunk.shape)
 
 # Lazy frame for filter/projection pushdown — lifecycle is explicit
 # (use as a context manager so the temp cache file is cleaned up).
 with bf["/imu/data"].materialize_ipc_cache() as cache:
     filtered = (
         cache.scan()
-        .filter(pl.col("linear_acceleration.x").abs() > 5.0)
+        .filter(pl.col("linear_acceleration.z").abs() > 9.8)
         .collect()
     )
 
@@ -287,7 +290,7 @@ bf.export(topics=["/imu/data", "/joint_states"],
           format="parquet", output="training_data/", sync=True)
 ```
 
-In Jupyter, just display the `bf` object — it renders a rich HTML table with health badges and topic groups.
+In Jupyter, end a cell with `bf` to show it as a table with health badges and topic groups.
 
 ### Common gotchas
 
@@ -378,12 +381,15 @@ checker = HealthChecker(config)
 Work with robotics data the way you work with any tabular data:
 
 ```python
-# Select topics
+# Topics work like columns
+"/imu/data" in bf        # True
+list(bf)                 # ['/camera/compressed', '/camera/rgb', '/imu/data', ...]
 imu = bf["/imu/data"]
-joints = bf["/joint_states"]
 
-# Time slicing
-segment = bf.time_slice("10s", "30s")
+# Time slicing: seconds from the start, or "500ms", "1.5min"; None is an open end.
+# A slice does everything a bag does: [topic], sync, export, health_report, info
+segment = bf.time_slice("1s", "3s")
+len(segment["/imu/data"])  # 400
 
 # Get as DataFrame with flattened columns
 df = imu.to_polars()
@@ -393,12 +399,12 @@ df = imu.to_polars()
 
 ### Jupyter Notebook Integration
 
-BagFrame renders rich HTML tables in Jupyter with health badges, topic groups, and styled output:
+A bag, or a time slice of one, shows as a table with health badges and topic groups, in light and dark themes:
 
 ```python
-# In a Jupyter notebook cell, just display the object:
+# In a Jupyter notebook, end a cell with the object:
 bf = BagFrame("experiment.mcap")
-bf  # Renders interactive HTML table with health badges and topic groups
+bf
 ```
 
 ### Video & Image Support
@@ -412,10 +418,13 @@ for timestamp_ns, frame in bf["/camera/rgb"].iter_images():
 
 # Works with compressed images too (JPEG/PNG)
 for ts, frame in bf["/camera/compressed"].iter_images():
-    process(frame)
+    print(frame.mean())
 
-# Export as frame sequence
 bf["/camera/rgb"].is_image_topic  # True
+
+# Export as numbered PNG files
+from resurrector.core.export import Exporter
+Exporter().export_frames(bf["/camera/rgb"], "./frames")
 ```
 
 **Export frames or video:**
@@ -582,18 +591,22 @@ Topics are automatically categorized into semantic groups for easier navigation:
 from resurrector.core.topic_groups import classify_topics
 
 groups = classify_topics(bf.topic_names)
-# [TopicGroup(name='Perception', topics=['/camera/rgb', '/lidar/scan']),
+# [TopicGroup(name='Perception', topics=['/camera/compressed', '/camera/rgb', '/lidar/scan']),
 #  TopicGroup(name='State', topics=['/imu/data', '/joint_states']),
-#  TopicGroup(name='Transforms', topics=['/tf', '/tf_static'])]
+#  TopicGroup(name='Transforms', topics=['/tf'])]
 ```
 
-Built-in groups: **Perception**, **State**, **Navigation**, **Control**, **Transforms**, **Diagnostics**. Override with custom patterns:
+Built-in groups: **Perception**, **State**, **Navigation**, **Control**, **Transforms**, **Diagnostics**. Topics no group matches go to **Other**. Override with custom patterns, which are tried first:
 
 ```python
+from resurrector.core.topic_groups import classify_topics
+
 groups = classify_topics(bf.topic_names, custom_patterns={
     "MyRobot Sensors": ["/my_sensor", "/custom_lidar"],
 })
 ```
+
+A pattern matches whole words of a topic name: `/my_sensor` matches `/my_sensor/imu` and `/robot/my_sensor_2`, not `/my_sensorhub`.
 
 ### ML-Ready Export
 
@@ -640,14 +653,17 @@ resurrector export run.mcap --preset lerobot -o ./pick_cube \
 Common operations built in:
 
 ```python
-from resurrector.core.transforms import quaternion_to_euler, add_euler_columns
+from resurrector.core.transforms import add_euler_columns
 
-# Add roll/pitch/yaw from quaternion columns
+# Add roll/pitch/yaw (radians) from quaternion columns
 df = add_euler_columns(imu_df, prefix="orientation")
 
-# Laser scan to Cartesian coordinates
+# Laser scan to Cartesian coordinates. Pass the message's angle_increment:
+# full-circle scanners differ on whether the last ray is at angle_max
 from resurrector.core.transforms import laser_scan_to_cartesian
-points = laser_scan_to_cartesian(ranges, angle_min, angle_max)
+scan = next(bf["/lidar/scan"].iter_messages()).data
+points = laser_scan_to_cartesian(scan["ranges"], scan["angle_min"],
+                                 scan["angle_max"], scan["angle_increment"])
 
 # Temporal downsampling
 from resurrector.core.transforms import downsample_temporal

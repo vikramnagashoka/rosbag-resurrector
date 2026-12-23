@@ -28,6 +28,7 @@ import duckdb
 
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
+from resurrector.core.paths import default_index_path, user_path
 from resurrector.core.exceptions import (  # noqa: F401
     DatasetExistsError,
     DatasetNotFoundError,
@@ -46,7 +47,7 @@ class BagRef:
         path: Filesystem path to the source bag.
         topics: Topics to include from this bag, or ``None`` for all topics.
         start_time: Time-slice start, e.g. ``"10s"`` or ``5.0``. ``None`` = bag start.
-        end_time: Time-slice end, same format.
+        end_time: Time-slice end, same format. ``None`` = bag end.
 
     Example::
 
@@ -160,8 +161,7 @@ class DatasetManager:
     def __init__(self, db_path: str | Path | None = None):
         # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
         # so datasets and scanned bags share one index.
-        from resurrector.core.paths import default_index_path
-        self.db_path = Path(db_path) if db_path else default_index_path()
+        self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = duckdb.connect(str(self.db_path))
         self._init_schema()
@@ -305,7 +305,7 @@ class DatasetManager:
         if self._get_version(ds["id"], version) is not None:
             raise DatasetExistsError(dataset_name, version)
         # Each of these would otherwise be stored and fail only at export.
-        missing = [br.path for br in bag_refs if not Path(br.path).exists()]
+        missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
         sync_ok = sync_config is None or sync_config.method in SYNC_METHODS
         if missing or not format_ok or not sync_ok:
@@ -322,7 +322,7 @@ class DatasetManager:
         config = {
             "bag_refs": [
                 {
-                    "path": br.path,
+                    "path": str(user_path(br.path)),
                     "topics": br.topics,
                     "start_time": br.start_time,
                     "end_time": br.end_time,
@@ -437,7 +437,7 @@ class DatasetManager:
         metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
 
         require_export_dependencies(config.get("export_format", "parquet"))
-        output_path = Path(output_dir) / dataset_name / version
+        output_path = user_path(output_dir) / dataset_name / version
         created = first_missing_dir(output_path)
         output_path.mkdir(parents=True, exist_ok=True)
         try:
@@ -526,8 +526,11 @@ class DatasetManager:
                 bf.metadata  # reads the MCAP summary, where a file that isn't one fails
             except UnreadableBagError as e:  # name it as the version does
                 raise UnreadableBagError(ref_dict["path"], e.reason) from e
-            if ref_dict.get("start_time") and ref_dict.get("end_time"):
-                bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
+            # Either end may be open; 0 is a time, an empty text isn't one.
+            start, end = (None if ref_dict.get(k) == "" else ref_dict.get(k)
+                          for k in ("start_time", "end_time"))
+            if start is not None or end is not None:
+                bf = bf.time_slice(start, end)
             bags.append(bf)
 
         def ref_topics(ref_dict: dict[str, Any], bf) -> list[str]:

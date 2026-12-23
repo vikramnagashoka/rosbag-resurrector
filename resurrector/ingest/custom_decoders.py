@@ -33,6 +33,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.ros2msg import (
     UnsupportedSchema, normalize_type_name, referenced_types, split_definitions,
 )
@@ -77,7 +78,7 @@ def load_decoders(path: str | os.PathLike) -> list[str]:
         resurrector.load_decoders("~/ros2_ws/src")
         df = resurrector.BagFrame("run.mcap")["/gizmo"].to_polars()
     """
-    p = Path(path).expanduser()
+    p = user_path(path)
     if not p.exists():
         raise FileNotFoundError(f"No such file or folder: {p}")
     p = p.resolve()

@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 import numpy as np
 import polars as pl
 
+from resurrector.core.paths import user_path
 from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
@@ -635,7 +636,7 @@ def export_lerobot(
     if fps <= 0:
         raise ValueError(f"fps must be a positive integer, got {fps}")
 
-    root = Path(output_dir)
+    root = user_path(output_dir)
     _prepare_root(root)
     repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', root.name) or 'dataset'}"
 

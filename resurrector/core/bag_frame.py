@@ -7,7 +7,12 @@ Polars/Pandas DataFrames, and integrated health checking.
 
 from __future__ import annotations
 
+import html
 import logging
+import math
+import re
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -15,9 +20,10 @@ import numpy as np
 import polars as pl
 
 from resurrector.core.exceptions import LargeTopicError, UndecodableTopic, UndecodableTopicError
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import (
     BagMetadata, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
-    flatten_into, get_image_array, get_compressed_image_array, left_out,
+    _rate_hz, flatten_into, get_image_array, get_compressed_image_array, left_out,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
 
@@ -138,7 +144,7 @@ class TopicView:
         imu = bf["/imu/data"]                            # TopicView (lazy)
         df = imu.to_polars()                             # Polars DataFrame
         for chunk in imu.iter_chunks(chunk_size=10_000): # bounded-memory
-            process(chunk)
+            print(chunk.shape)
     """
 
     def __init__(
@@ -154,8 +160,23 @@ class TopicView:
         self._topic_info = topic_info
         self._start_time_ns = start_time_ns
         self._end_time_ns = end_time_ns
+        # Counts for the time range, filled when first asked for. A slice
+        # shares one dict with every view it hands out.
+        self._counted: dict[str, TopicInfo] = {}
         self._cached_df: pl.DataFrame | None = None
         self._left_out: dict[str, tuple[str, str]] | None = None
+
+    @property
+    def _info(self) -> TopicInfo:
+        """``_topic_info`` with the count and rate of this view's time range."""
+        if self._start_time_ns is None and self._end_time_ns is None:
+            return self._topic_info
+        if self._topic_name not in self._counted:
+            self._counted.update(_count_window(
+                parse_bag(self._bag_path), [self._topic_info],
+                self._start_time_ns, self._end_time_ns,
+            ))
+        return self._counted[self._topic_name]
 
     @property
     def name(self) -> str:
@@ -169,15 +190,17 @@ class TopicView:
 
     @property
     def message_count(self) -> int:
-        """Total number of messages on this topic in the bag."""
-        return self._topic_info.message_count
+        """Number of messages on this topic: in the bag, or in the time range
+        for a view from :meth:`BagFrame.time_slice`. A slice counts them once,
+        from message headers, when first asked."""
+        return self._info.message_count
 
     @property
     def frequency_hz(self) -> float | None:
         """Average publish rate in Hz between the topic's own first and last
         message, or ``None`` if not computable (fewer than two messages, or
-        all at one time)."""
-        return self._topic_info.frequency_hz
+        all at one time). Within the time range, for a sliced view."""
+        return self._info.frequency_hz
 
     @property
     def is_image_topic(self) -> bool:
@@ -234,9 +257,10 @@ class TopicView:
         key = (str(self._bag_path), self._topic_name)
         if key in _WARNED_LEFT_OUT:
             return
-        _WARNED_LEFT_OUT.add(key)
         named = {n: what for n, (kind, what) in self._find_left_out().items()
                  if kind != "bytes" and not n.endswith("covariance")}
+        if named or (self._start_time_ns is None and self._end_time_ns is None):
+            _WARNED_LEFT_OUT.add(key)  # an empty slice says nothing about the topic
         if named:
             logger.warning(
                 "%s: %s not in the table: %s. Read %s with iter_messages().",
@@ -285,8 +309,9 @@ class TopicView:
 
         Example::
 
+            from PIL import Image
             for ts, frame in bf["/camera/rgb"].iter_images():
-                PIL.Image.fromarray(frame).save(f"frame_{ts}.png")
+                Image.fromarray(frame).save(f"frame_{ts}.png")
         """
         if not self.is_image_topic:
             raise TypeError(
@@ -334,15 +359,14 @@ class TopicView:
 
         Example::
 
-            # Streaming downsample of a large topic to 1 Hz
-            buckets = []
-            for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
-                ds = chunk.group_by_dynamic(
-                    "timestamp_ns", every=f"{10**9}i",  # integer ns index
-                ).agg(pl.exclude("timestamp_ns").mean())
-                buckets.append(ds)
-            # Chunks can have different columns, so concatenate diagonally.
-            full = pl.concat(buckets, how="diagonal_relaxed")
+            # Peak acceleration, one chunk in memory at a time
+            peak = max(chunk["linear_acceleration.z"].max()
+                       for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000))
+
+            # A large topic at 1 Hz: the message nearest each second
+            from resurrector.core.transforms import iter_downsample_temporal
+            slow = pl.concat(iter_downsample_temporal(bf["/imu/data"].iter_chunks(), 1),
+                             how="diagonal_relaxed")  # chunks can differ in columns
         """
         parser = parse_bag(self._bag_path)
         undecodable = parser.undecodable_topics([self._topic_name])
@@ -392,13 +416,13 @@ class TopicView:
         deterministically when the block exits)::
 
             with bf["/imu/data"].materialize_ipc_cache() as cache:
-                df = cache.scan().filter(pl.col("x") > 0).collect()
+                df = cache.scan().filter(pl.col("linear_acceleration.z") > 9).collect()
 
         Explicit usage::
 
             cache = bf["/imu/data"].materialize_ipc_cache()
             try:
-                df = cache.scan().filter(pl.col("x") > 0).collect()
+                df = cache.scan().filter(pl.col("linear_acceleration.z") > 9).collect()
             finally:
                 cache.close()
         """
@@ -409,7 +433,8 @@ class TopicView:
 
         def new_path() -> Path:
             tmp = tempfile.NamedTemporaryFile(
-                prefix=f"resurrector_{self._topic_name.lstrip('/').replace('/', '_')}_",
+                # Cut: a file name holds 255 bytes, a topic name can be longer.
+                prefix=f"resurrector_{self._topic_name.lstrip('/').replace('/', '_')[:50]}_",
                 suffix=".arrow",
                 delete=False,
             )
@@ -476,8 +501,9 @@ class TopicView:
 
         Raises:
             LargeTopicError: if ``message_count > LARGE_TOPIC_THRESHOLD``
-                and ``force`` is False. The exception message points at
-                the streaming alternatives.
+                and ``force`` is False. A slice counts only its own
+                messages. The exception message points at the streaming
+                alternatives.
 
         Example::
 
@@ -490,10 +516,11 @@ class TopicView:
         if (
             not force
             and self._topic_info.message_count > LARGE_TOPIC_THRESHOLD
+            and self.message_count > LARGE_TOPIC_THRESHOLD  # a slice may be small
         ):
             raise LargeTopicError(
                 topic_name=self._topic_name,
-                message_count=self._topic_info.message_count,
+                message_count=self.message_count,
                 threshold=LARGE_TOPIC_THRESHOLD,
             )
 
@@ -566,13 +593,17 @@ class TopicView:
         return result
 
     def __len__(self) -> int:
-        return self._topic_info.message_count
+        return self.message_count
 
     def __repr__(self) -> str:
-        freq = f"{self._topic_info.frequency_hz:.1f}Hz" if self._topic_info.frequency_hz else "unknown Hz"
+        freq = f"{self.frequency_hz:.1f}Hz" if self.frequency_hz else "unknown Hz"
+        window = ""
+        if self._start_time_ns is not None or self._end_time_ns is not None:
+            window = ", " + _window_text(
+                parse_bag(self._bag_path).get_metadata(), self._start_time_ns, self._end_time_ns)
         return (
             f"TopicView('{self._topic_name}', type={self._topic_info.message_type}, "
-            f"count={self._topic_info.message_count}, freq={freq})"
+            f"count={self.message_count}, freq={freq}{window})"
         )
 
 
@@ -605,6 +636,10 @@ class BagFrame:
                   output="./data")
     """
 
+    # A time slice's range on the log clock; None is open. See TimeslicedBagFrame.
+    _start_ns: int | None = None
+    _end_ns: int | None = None
+
     def __init__(self, path: str | Path):
         """Open a bag for analysis. Reads metadata only — message payloads stay on disk.
 
@@ -615,11 +650,15 @@ class BagFrame:
 
             bf = BagFrame("~/.resurrector/demo_sample.mcap")
         """
-        if not Path(path).exists():
+        path = user_path(path)
+        if not path.exists():
             raise FileNotFoundError(f"Bag file not found: {path}")
-        self._path = resolve_bag_path(path)
+        path = resolve_bag_path(path)
+        self._open(path, parse_bag(path))
 
-        self._parser = parse_bag(self._path)
+    def _open(self, path: Path, parser: MCAPParser) -> None:
+        self._path = path
+        self._parser = parser
         self._metadata: BagMetadata | None = None
         self._health_report: BagHealthReport | None = None
 
@@ -643,12 +682,25 @@ class BagFrame:
     @property
     def topic_names(self) -> list[str]:
         """List of topic names as strings — convenient for iteration."""
-        return [t.name for t in self.topics]
+        return [t.name for t in self._recorded.topics]
+
+    @property
+    def _recorded(self) -> BagMetadata:
+        """The whole recording's metadata, also on a slice of it."""
+        return self.metadata
 
     @property
     def duration_sec(self) -> float:
         """Bag duration in seconds (end - start)."""
         return self.metadata.duration_sec
+
+    @property
+    def _window_ns(self) -> tuple[int, int]:
+        """Start and end on the log clock: the bag's, cut to the slice's range."""
+        first, last = self._recorded.start_time_ns, self._recorded.end_time_ns
+        start = first if self._start_ns is None else min(max(self._start_ns, first), last)
+        end = last if self._end_ns is None else max(min(self._end_ns, last), start)
+        return start, end
 
     @property
     def message_count(self) -> int:
@@ -667,8 +719,25 @@ class BagFrame:
             imu = bf["/imu/data"]               # TopicView, no I/O yet
             df = imu.to_polars()                # actual read happens here
         """
-        topic_info = self._find_topic(topic_name)
-        return TopicView(self._path, topic_name, topic_info)
+        return TopicView(
+            self._path, topic_name, self._find_topic(topic_name),
+            start_time_ns=self._start_ns, end_time_ns=self._end_ns,
+        )
+
+    def __contains__(self, topic_name: object) -> bool:
+        """``"/imu/data" in bf``: whether the bag has the topic."""
+        return topic_name in self.topic_names
+
+    def __iter__(self) -> Iterator[str]:
+        """``for topic in bf``: the topic names, like a DataFrame's columns."""
+        return iter(self.topic_names)
+
+    def __len__(self) -> int:
+        """Number of topics (:attr:`message_count` counts messages)."""
+        return len(self.topic_names)
+
+    def __bool__(self) -> bool:
+        return True  # also for a bag with no topics, which has len() 0
 
     def undecodable_topics(self, topics: list[str] | None = None) -> list[UndecodableTopic]:
         """Topics whose message fields can't be read, with the reason for each.
@@ -688,7 +757,7 @@ class BagFrame:
 
     def _find_topic(self, name: str) -> TopicInfo:
         """Find a topic by name, raising KeyError if not found."""
-        for t in self.topics:
+        for t in self._recorded.topics:
             if t.name == name:
                 return t
         available = ", ".join(self.topic_names)
@@ -699,80 +768,104 @@ class BagFrame:
 
         Like ``pandas.DataFrame.info()`` — shows the bag's name, health
         score, duration, size, and a per-topic table (name, type, count,
-        frequency, health). Side effect: prints to stdout. Also returns
-        the same text as a string for convenience.
+        frequency, health). Side effect: prints to stdout.
 
         Returns:
-            The full summary as a single string (already printed).
+            The same text as a string. A notebook or the Python prompt
+            doesn't show it a second time.
 
         Example::
 
             bf.info()
+            text = bf.info()  # also keeps it
         """
-        meta = self.metadata
         health = self.health_report()
-
-        lines = []
-        lines.append(f"RosBag Resurrector — {self._path.name}")
-        lines.append(f"Health Score: {health.score}/100 ({len(health.warnings)} warnings)")
-        lines.append(
-            f"Duration: {meta.duration_sec:.1f}s | "
-            f"Size: {_format_size(self._path.stat().st_size)} | "
-            f"Topics: {len(meta.topics)}"
-        )
-        lines.append("")
-
-        # Topic table
-        header = f"{'Topic':<30} {'Type':<25} {'Count':>8} {'Freq(Hz)':>10} {'Health':>8}"
-        lines.append(header)
-        lines.append("-" * len(header))
-        for topic in meta.topics:
-            freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
-            topic_health = health.topic_scores.get(topic.name)
-            if topic_health:
-                if topic_health.score >= 90:
-                    health_str = "OK"
-                elif topic_health.score >= 70:
-                    health_str = f"WARN({topic_health.score})"
-                else:
-                    health_str = f"BAD({topic_health.score})"
-            else:
+        lines = [
+            f"RosBag Resurrector — {self._path.name}",
+            f"Health Score: {health.score}/100 ({len(health.warnings)} warnings)",
+            " | ".join(f"{name}: {value}" for name, value in self._overview()),
+            "",
+        ]
+        rows = [("Topic", "Type", "Count", "Freq(Hz)", "Health")]
+        for topic in self.metadata.topics:
+            scored = health.topic_scores.get(topic.name)
+            if scored is None:
                 health_str = "?"
-            lines.append(
-                f"{topic.name:<30} {topic.message_type:<25} "
-                f"{topic.message_count:>8,} {freq:>10} {health_str:>8}"
-            )
+            elif scored.score >= 90:
+                health_str = "OK"
+            else:
+                health_str = f"{'WARN' if scored.score >= 70 else 'BAD'}({scored.score})"
+            rows.append((topic.name, topic.message_type, f"{topic.message_count:,}",
+                         _hz_text(topic), health_str))
+        widths = [max(map(len, column)) for column in zip(*rows)]
+        table = ["  ".join(f"{cell:{'<' if i < 2 else '>'}{width}}"
+                           for i, (cell, width) in enumerate(zip(row, widths))) for row in rows]
+        table.insert(1, "-" * len(table[0]))
 
-        output = "\n".join(lines)
-        print(output)
-        return output
+        text = _Printed("\n".join(lines + table))
+        print(text)
+        return text
 
-    def time_slice(self, start: str | float, end: str | float) -> "BagFrame":
+    def _overview(self) -> list[tuple[str, str]]:
+        """The facts above the table in :meth:`info` and in a notebook."""
+        size, facts = _format_size(self._path.stat().st_size), []
+        if isinstance(self, TimeslicedBagFrame):
+            facts.append(("Slice", f"{_window_text(self._bag, *self._window_ns)} "
+                                   f"of {self._bag.duration_sec:.1f}s"))
+            size += " (whole file)"
+        return facts + [
+            ("Duration", f"{self.duration_sec:.1f}s"), ("Size", size),
+            ("Topics", f"{len(self.topics)}"), ("Messages", f"{self.message_count:,}"),
+        ]
+
+    def time_slice(
+        self, start: str | float | None = None, end: str | float | None = None,
+    ) -> "TimeslicedBagFrame":
         """Return a view of the bag restricted to a time range.
 
-        The returned ``TimeslicedBagFrame`` quacks like a ``BagFrame``
-        for the API surface used in analysis (``[topic]``, ``sync``,
-        ``topic_names``, etc.) but every read is bounded to the
-        ``[start, end)`` window. Useful for "I only care about the
-        manipulation segment" workflows without re-recording.
+        The slice is a ``BagFrame`` over the messages in ``[start, end)``:
+        ``[topic]``, :meth:`sync`, :meth:`export`, :meth:`health_report`,
+        :meth:`info`, counts and durations all cover that range, and it can
+        be sliced again. Nothing is copied. Useful for "I only care about
+        the manipulation segment" without re-recording.
 
         Args:
-            start: Start time, relative to bag start. Accepts a float
-                (seconds) or a string like ``"10s"``, ``"1.5min"``,
-                ``"500ms"``, ``"2h"``.
-            end: End time, same format.
+            start: Start time, in seconds from the bag's start: a number, or
+                text such as ``"10s"``, ``"5 seconds"``, ``"500ms"``,
+                ``"1.5min"`` or ``"2h"``. ``None`` is the bag's start.
+            end: End time, in the same forms. A message exactly at ``end``
+                isn't in the slice, so slices that meet share none. ``None``,
+                or the bag's own end, goes through the last message.
 
         Returns:
-            A time-restricted view that supports the standard analysis API.
+            :class:`TimeslicedBagFrame`. A range that misses the bag gives an
+            empty slice, with a warning that names the bag's range.
+
+        Raises:
+            ValueError: ``end`` is before ``start``, or a time can't be read.
 
         Example::
 
-            chunk = bf.time_slice("10s", "30s")
+            chunk = bf.time_slice("1s", "3s")
             df = chunk["/imu/data"].to_polars()
-            chunk.sync(["/imu/data", "/joint_states"])
+            synced = chunk.sync(["/imu/data", "/joint_states"])
         """
-        start_sec = _parse_time(start)
-        end_sec = _parse_time(end)
+        start_sec, end_sec = _parse_time(start, -math.inf), _parse_time(end, math.inf)
+        duration = self.duration_sec
+        lo = 0.0 if start_sec is None else start_sec
+        hi = duration if end_sec is None else end_sec
+        what = f"time_slice({_seconds(start_sec)}, {_seconds(end_sec)})"
+        part = "slice" if isinstance(self, TimeslicedBagFrame) else "bag"
+        bag = f"This {part} runs from 0 to {duration:.3f} s"
+        if max(lo, hi) >= _LOOKS_LIKE_EPOCH > duration:
+            bag += ("; times are seconds from its start, and these look like clock times, "
+                    "so subtract bf.metadata.start_time_sec")
+        if start_sec is not None and end_sec is not None and hi < lo:
+            raise ValueError(f"{what} ends before it starts. {bag}.")
+        if lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
+            logger.warning("%s holds no messages. %s.", what, bag)
+        elif end_sec is not None and round(hi * 1e9) >= round(duration * 1e9):
+            end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         return TimeslicedBagFrame(self, start_sec, end_sec)
 
     def health_report(self, progress: Callable[[int], None] | None = None) -> BagHealthReport:
@@ -826,7 +919,7 @@ class BagFrame:
 
         # Health needs timestamps and sizes only, so payloads are never read.
         seen = 0
-        for topic, timestamp_ns, size in self._parser.iter_sizes():
+        for topic, timestamp_ns, size in self._parser.iter_sizes(None, self._start_ns, self._end_ns):
             seen += 1
             if progress is not None and seen % 100_000 == 0:
                 progress(seen)
@@ -1037,9 +1130,12 @@ class BagFrame:
                       split_strategy="time")
             # Writes ./splits/train/, ./splits/val/, ./splits/test/
         """
-        from resurrector.core.export import Exporter, apply_topic_filter, resolve_preset
+        from resurrector.core.export import (
+            Exporter, apply_topic_filter, check_topic_list, resolve_preset,
+        )
         from resurrector.core.splits import split_export, validate_split_ratios
 
+        check_topic_list(topics)
         resolved = resolve_preset(
             preset_name=preset,
             format=format,
@@ -1073,9 +1169,9 @@ class BagFrame:
             topic_names = [t for t in selected if t not in left_out]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
-            logger.info(
-                "Not exporting %s: the message type can't be decoded",
-                ", ".join(sorted(left_out)),
+            logger.warning(
+                "Left out %s: the message type can't be decoded. The health checks still cover %s.",
+                ", ".join(sorted(left_out)), "it" if len(left_out) == 1 else "them",
             )
 
         # Split path: compute splits, export each into its own subdir
@@ -1115,151 +1211,226 @@ class BagFrame:
         )
 
     def _repr_html_(self) -> str:
-        """Rich HTML representation for Jupyter notebooks."""
+        """The overview and topic table a Jupyter notebook shows for the bag.
+
+        Text keeps the notebook theme's own color and lines are half
+        transparent, so both light and dark themes stay readable; only the
+        badge has a background, with its own text color.
+        """
         from resurrector.core.topic_groups import get_topic_group
 
-        meta = self.metadata
         try:
             health = self.health_report()
-            score = health.score
-            n_warnings = len(health.warnings)
         except Exception:
-            score = None
-            n_warnings = 0
+            health = None
 
-        # Health badge color
-        if score is not None:
-            if score >= 90:
-                badge_color, badge_bg = "#fff", "#28a745"
-            elif score >= 70:
-                badge_color, badge_bg = "#000", "#ffc107"
+        badge = "?"
+        if health is not None:
+            color = ("#fff;background:#1e7e34" if health.score >= 90
+                     else "#000;background:#ffc107" if health.score >= 70
+                     else "#fff;background:#c82333")
+            badge = (f'<span style="color:{color};padding:2px 8px;border-radius:4px;'
+                     f'font-weight:bold">{health.score}/100</span>')
+        facts = f"Health: {badge}" + "".join(
+            f" &nbsp;|&nbsp; {name}: <b>{value}</b>" for name, value in self._overview())
+
+        # Set on every cell: Jupyter's own CSS right-aligns cells and gives
+        # columns equal widths, which printed long names over their neighbours.
+        def cell(tag: str, content: str, align: str = "left", style: str = "") -> str:
+            line = "2px" if tag == "th" else "1px"
+            return (f'<{tag} style="text-align:{align};padding:4px 8px;vertical-align:top;'
+                    f'border-bottom:{line} solid rgba(128,128,128,0.4);{style}">{content}</{tag}>')
+
+        def name(text: str) -> str:  # may wrap after a slash, or anywhere if it must
+            return html.escape(text).replace("/", "/<wbr>")
+
+        wrap = "overflow-wrap:anywhere;"
+        rows = []
+        for topic in self.metadata.topics:
+            scored = health.topic_scores.get(topic.name) if health is not None else None
+            if scored is None:
+                icon = "?"
+            elif scored.score >= 90:
+                icon = "✅"
             else:
-                badge_color, badge_bg = "#fff", "#dc3545"
-            badge = (
-                f'<span style="background:{badge_bg};color:{badge_color};'
-                f'padding:2px 8px;border-radius:4px;font-weight:bold">'
-                f'{score}/100</span>'
+                icon = f"{'⚠️' if scored.score >= 70 else '❌'} {scored.score}"
+            rows.append("<tr>" + "".join((
+                cell("td", name(topic.name), style=wrap + "font-family:monospace;"),
+                cell("td", name(topic.message_type), style=wrap),
+                cell("td", get_topic_group(topic.name)),
+                cell("td", f"{topic.message_count:,}", "right"),
+                cell("td", _hz_text(topic), "right"),
+                cell("td", icon, "center", "white-space:nowrap;"),
+            )) + "</tr>")
+        header = "".join(cell("th", title, align) for title, align in (
+            ("Topic", "left"), ("Type", "left"), ("Group", "left"),
+            ("Count", "right"), ("Hz", "right"), ("Health", "center")))
+        return (
+            '<div style="font-family:sans-serif;border:1px solid rgba(128,128,128,0.4);'
+            'border-radius:8px;padding:16px;max-width:960px;overflow-x:auto">'
+            f'<h3 style="margin:0 0 8px 0;{wrap}">🤖 {html.escape(self._path.name)}</h3>'
+            f'<div style="margin-bottom:12px">{facts}</div>'
+            '<table style="border-collapse:collapse;table-layout:auto;width:100%;font-size:13px">'
+            f'<thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+        )
+
+
+class _Printed(str):
+    """Text that was already printed: a notebook cell or the Python prompt
+    that ends in it shows nothing more."""
+
+    def __repr__(self) -> str:
+        return ""
+
+    def _ipython_display_(self) -> None:
+        pass
+
+
+class TimeslicedBagFrame(BagFrame):
+    """A :class:`BagFrame` over part of a recording, from :meth:`BagFrame.time_slice`.
+
+    Everything reads and counts only the messages in its range. Counting
+    them takes one pass over message headers, made when something first asks
+    (``topics``, ``message_count``, ``info()``); indexing and reading don't.
+    ``topic_names`` still lists every topic of the bag.
+    """
+
+    def __init__(self, parent: BagFrame, start_sec: float | None, end_sec: float | None):
+        self._open(parent._path, parent._parser)
+        self._bag = parent._recorded
+        self._counted: dict[str, TopicInfo] = {}
+        # Times count from the parent's start and can't leave its range.
+        zero = parent._window_ns[0]
+        starts = [parent._start_ns, None if start_sec is None else zero + round(start_sec * 1e9)]
+        ends = [parent._end_ns, None if end_sec is None else zero + round(end_sec * 1e9)]
+        self._start_ns = max((t for t in starts if t is not None), default=None)
+        self._end_ns = min((t for t in ends if t is not None), default=None)
+
+    @property
+    def _recorded(self) -> BagMetadata:
+        return self._bag
+
+    @property
+    def metadata(self) -> BagMetadata:
+        """:class:`BagMetadata` of the slice: its times, and what it holds of each topic."""
+        if self._metadata is None:
+            missing = [t for t in self._bag.topics if t.name not in self._counted]
+            self._counted.update(_count_window(self._parser, missing, self._start_ns, self._end_ns))
+            topics = [self._counted[t.name] for t in self._bag.topics]
+            start, end = self._window_ns
+            self._metadata = replace(
+                self._bag, start_time_ns=start, end_time_ns=end, duration_sec=self.duration_sec,
+                message_count=sum(t.message_count for t in topics), topics=topics,
             )
-        else:
-            badge = '<span style="color:#888">?</span>'
-
-        # Header
-        html = f"""
-        <div style="font-family:sans-serif;border:1px solid #ddd;border-radius:8px;padding:16px;max-width:800px">
-        <h3 style="margin:0 0 8px 0">🤖 {meta.path.name}</h3>
-        <div style="margin-bottom:12px">
-            Health: {badge}
-            &nbsp;|&nbsp; Duration: <b>{meta.duration_sec:.1f}s</b>
-            &nbsp;|&nbsp; Size: <b>{_format_size(self._path.stat().st_size)}</b>
-            &nbsp;|&nbsp; Topics: <b>{len(meta.topics)}</b>
-            &nbsp;|&nbsp; Messages: <b>{meta.message_count:,}</b>
-        </div>
-        <table style="border-collapse:collapse;width:100%;font-size:13px">
-        <tr style="background:#f8f9fa">
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Topic</th>
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Type</th>
-            <th style="text-align:left;padding:6px;border-bottom:2px solid #dee2e6">Group</th>
-            <th style="text-align:right;padding:6px;border-bottom:2px solid #dee2e6">Count</th>
-            <th style="text-align:right;padding:6px;border-bottom:2px solid #dee2e6">Hz</th>
-            <th style="text-align:center;padding:6px;border-bottom:2px solid #dee2e6">Health</th>
-        </tr>
-        """
-
-        for topic in meta.topics:
-            freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
-            group = get_topic_group(topic.name)
-            if score is not None:
-                th = health.topic_scores.get(topic.name)
-                if th and th.score >= 90:
-                    h_icon = "✅"
-                elif th and th.score >= 70:
-                    h_icon = f"⚠️ {th.score}"
-                elif th:
-                    h_icon = f"❌ {th.score}"
-                else:
-                    h_icon = "?"
-            else:
-                h_icon = "?"
-
-            html += f"""
-            <tr style="border-bottom:1px solid #eee">
-                <td style="padding:4px 6px;font-family:monospace">{topic.name}</td>
-                <td style="padding:4px 6px;color:#666">{topic.message_type}</td>
-                <td style="padding:4px 6px;color:#888;font-size:12px">{group}</td>
-                <td style="padding:4px 6px;text-align:right">{topic.message_count:,}</td>
-                <td style="padding:4px 6px;text-align:right">{freq}</td>
-                <td style="padding:4px 6px;text-align:center">{h_icon}</td>
-            </tr>"""
-
-        html += "</table></div>"
-        return html
-
-
-class TimeslicedBagFrame:
-    """A time-filtered view of a BagFrame."""
-
-    def __init__(self, parent: BagFrame, start_sec: float, end_sec: float):
-        self._parent = parent
-        self._start_sec = start_sec
-        self._end_sec = end_sec
-        self._start_ns = parent.metadata.start_time_ns + int(start_sec * 1e9)
-        self._end_ns = parent.metadata.start_time_ns + int(end_sec * 1e9)
-
-    @property
-    def path(self) -> Path:
-        return self._parent.path
-
-    @property
-    def topics(self) -> list[TopicInfo]:
-        return self._parent.topics
-
-    @property
-    def topic_names(self) -> list[str]:
-        return self._parent.topic_names
+        return self._metadata
 
     @property
     def duration_sec(self) -> float:
-        return self._end_sec - self._start_sec
+        """Length of the slice in seconds, without what lies outside the bag."""
+        start, end = self._window_ns
+        return (end - start) / 1e9
 
     def __getitem__(self, topic_name: str) -> TopicView:
-        topic_info = self._parent._find_topic(topic_name)
-        return TopicView(
-            self._parent._path, topic_name, topic_info,
-            start_time_ns=self._start_ns,
-            end_time_ns=self._end_ns,
-        )
-
-    def sync(self, topics: list[str], *args, **kwargs) -> pl.DataFrame:
-        """Synchronize topics within the slice. Same arguments and result as
-        :meth:`BagFrame.sync`."""
-        from resurrector.core.sync import synchronize, views_of
-        return synchronize(views_of(self, topics), *args, **kwargs)
+        view = super().__getitem__(topic_name)
+        view._counted = self._counted
+        return view
 
     def __repr__(self) -> str:
         return (
-            f"TimeslicedBagFrame('{self._parent._path.name}', "
-            f"t=[{self._start_sec:.1f}s, {self._end_sec:.1f}s])"
+            f"TimeslicedBagFrame('{self._path.name}', "
+            f"{_window_text(self._bag, self._start_ns, self._end_ns)})"
         )
 
 
-def _parse_time(t: str | float) -> float:
-    """Parse a time value to seconds."""
-    if isinstance(t, (int, float)):
-        return float(t)
-    t = t.strip().lower()
-    if t.endswith("s"):
-        t = t[:-1]
-        if t.endswith("m"):
-            # "ms" — already stripped 's'
-            return float(t[:-1]) / 1000.0
-        return float(t)
-    elif t.endswith("min"):
-        return float(t[:-3]) * 60.0
-    elif t.endswith("m"):
-        return float(t[:-1]) * 60.0
-    elif t.endswith("h"):
-        return float(t[:-1]) * 3600.0
-    return float(t)
+def _count_window(
+    parser: MCAPParser, topics: list[TopicInfo], start_ns: int | None, end_ns: int | None,
+) -> dict[str, TopicInfo]:
+    """``topics`` by name, each with its count, rate and first and last time
+    in ``[start_ns, end_ns)``. Reads message headers only, and none for a
+    topic that lies wholly inside or outside the range."""
+    out: dict[str, TopicInfo] = {}
+    seen: dict[str, list[int]] = {}  # [count, first, last], for topics to count
+    for t in topics:
+        first, last = t.first_time_ns, t.last_time_ns
+        known = first is not None and last is not None
+        if not t.message_count or known and (
+            (start_ns is None or first >= start_ns) and (end_ns is None or last < end_ns)
+        ):
+            out[t.name] = t
+        elif not known or (
+            (start_ns is None or last >= start_ns) and (end_ns is None or first < end_ns)
+        ):
+            seen[t.name] = [0, 0, 0]
+    if seen:
+        for name, ts, _ in parser.iter_sizes(list(seen), start_ns, end_ns):
+            stats = seen[name]
+            if not stats[0]:
+                stats[1] = ts
+            stats[0] += 1
+            stats[2] = ts  # messages come in log-time order
+    for t in topics:
+        if t.name not in out:
+            n, first, last = seen.get(t.name, (0, 0, 0))
+            out[t.name] = replace(
+                t, message_count=n, frequency_hz=_rate_hz(n, (last - first) / 1e9),
+                first_time_ns=first if n else None, last_time_ns=last if n else None,
+            )
+    return out
+
+
+def _window_text(bag: BagMetadata, start_ns: int | None, end_ns: int | None) -> str:
+    """``t=[1.0s, 2.0s]``: a range in seconds from the start of the recording."""
+    lo = 0.0 if start_ns is None else (start_ns - bag.start_time_ns) / 1e9
+    hi = bag.duration_sec if end_ns is None else (end_ns - bag.start_time_ns) / 1e9
+    return f"t=[{round(lo, 3)}s, {round(hi, 3)}s]"
+
+
+# Three years: longer than any recording, far below any clock time in seconds.
+_LOOKS_LIKE_EPOCH = 1e8
+
+_TIME_TEXT = re.compile(r"([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-zµ]*)")
+_TIME_UNITS = {
+    1e-9: ("ns",),
+    1e-6: ("us", "µs"),
+    1e-3: ("ms", "msec", "millisecond", "milliseconds"),
+    1.0: ("", "s", "sec", "secs", "second", "seconds"),
+    60.0: ("m", "min", "mins", "minute", "minutes"),
+    3600.0: ("h", "hr", "hrs", "hour", "hours"),
+}
+
+
+def _parse_time(t: str | float | None, open_end: float = math.inf) -> float | None:
+    """A ``time_slice`` argument in seconds; None for None or ``open_end``."""
+    value = None
+    if t is None:
+        return None
+    if isinstance(t, str):
+        m = _TIME_TEXT.fullmatch(t.strip().lower())
+        factor = next((f for f, names in _TIME_UNITS.items() if m and m.group(2) in names), None)
+        if factor is not None:
+            value = float(m.group(1)) * factor
+    elif isinstance(t, timedelta):
+        value = t.total_seconds()
+    elif isinstance(t, np.timedelta64):
+        value = float(t / np.timedelta64(1, "s"))
+    elif hasattr(t, "__float__"):
+        value = float(t)
+    if value == open_end:
+        return None
+    if value is None or not math.isfinite(value):
+        raise ValueError(
+            f"{t!r} isn't a time. Use seconds from the bag's start (10, 1.5) or text "
+            f"such as '10s', '5 seconds', '500ms', '1.5min' or '2h'."
+        )
+    return value
+
+
+def _seconds(t: float | None) -> str:
+    return "None" if t is None else f"{t:.12g} s"
+
+
+def _hz_text(topic: TopicInfo) -> str:
+    return f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
 
 
 def _format_size(size_bytes: int) -> str:

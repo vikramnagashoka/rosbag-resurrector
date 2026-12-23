@@ -101,6 +101,22 @@ def test_examples_make_bags_through_the_common_helpers():
     assert not offenders, offenders
 
 
+@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("[0-9][0-9]_*.py")), ids=lambda p: p.stem)
+def test_examples_name_themselves(path):
+    """Would catch: examples 11 to 18 saying "python examples/01_..." for a
+    file that doesn't exist, and printing another example's number."""
+    text = path.read_text(encoding="utf-8")
+    assert set(re.findall(r"python (examples/\S+\.py)", text)) == {f"examples/{path.name}"}
+    assert re.findall(r"""\bheader\(["'](\d+)""", text) == [path.name[:2]]
+    assert f"`{path.name}`" in (EXAMPLES / "README.md").read_text(encoding="utf-8")
+
+
+def test_example_files_named_anywhere_exist():
+    texts = [REPO_ROOT / "README.md", EXAMPLES / "README.md", *_example_sources()]
+    named = {name for p in texts for name in re.findall(r"\b\d\d_[a-z_]+\.py", p.read_text(encoding="utf-8"))}
+    assert [n for n in sorted(named) if not (EXAMPLES / n).is_file()] == []
+
+
 def _good_sample(path: Path) -> None:
     from resurrector.demo.sample_bag import BagConfig, generate_bag
 

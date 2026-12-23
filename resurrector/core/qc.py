@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 
@@ -128,7 +129,7 @@ class QCReport:
 
 def qc_single_bag(bag_path: str | Path) -> BagQCResult:
     """Run QC on one bag. Wraps health_report + adds bag-level checks."""
-    bag_path = Path(bag_path)
+    bag_path = user_path(bag_path)
     if not bag_path.exists():
         # Encode the missing-file as an issue rather than raising — fleet
         # QC continues with the other bags.
@@ -391,7 +392,7 @@ def run_qc(
     # Resolve directories to lists of bag paths
     resolved: list[Path] = []
     for b in bags:
-        p = Path(b)
+        p = user_path(b)
         if p.is_dir():
             resolved.extend(sorted(p.rglob("*.mcap")))
         else:

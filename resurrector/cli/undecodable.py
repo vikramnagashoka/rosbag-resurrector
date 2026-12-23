@@ -11,7 +11,10 @@ nobody will type.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
@@ -101,6 +104,22 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
             f"[dim]Next time pass --decoders {rich_escape(raw)}, or export {ENV_VAR}={rich_escape(raw)}.[/dim]"
         )
         return RETRY
+
+
+@contextlib.contextmanager
+def own_note() -> Iterator[None]:
+    """Silence ``BagFrame.export``'s warning about the topics it leaves out,
+    for a command that prints :func:`left_out_note` itself."""
+    log = logging.getLogger("resurrector.core.bag_frame")
+
+    def keep(record: logging.LogRecord) -> bool:
+        return not record.getMessage().startswith("Left out ")
+
+    log.addFilter(keep)
+    try:
+        yield
+    finally:
+        log.removeFilter(keep)
 
 
 def left_out_note(problems: list[UndecodableTopic]) -> None:

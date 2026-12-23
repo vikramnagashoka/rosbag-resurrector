@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import parse_bag
 from resurrector.core.exceptions import (
@@ -66,6 +67,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.topic_names import safe_names
+from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -767,7 +769,8 @@ class Exporter:
 
         Raises:
             LargeTopicError: If ``format == "numpy"`` and a topic has
-                more than ``NUMPY_HARD_CAP`` rows.
+                more than ``NUMPY_HARD_CAP`` rows. Raised before anything
+                is written.
             ImportError: The format's optional dependency is missing.
                 Raised before ``output_dir`` is created.
             ValueError: For unknown format strings.
@@ -798,7 +801,9 @@ class Exporter:
         check_topics(bag_frame, topics)
         if not topics:
             raise ValueError("No topics selected, so nothing was exported.")
-        output_path = Path(output_dir)
+        if downsample_hz is not None:
+            check_rate(downsample_hz, "The downsample rate")
+        output_path = user_path(output_dir)
 
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
@@ -818,6 +823,8 @@ class Exporter:
                 raise
             return output_path
 
+        if format == "numpy":
+            check_numpy_cap(bag_frame, topics, downsample_hz)
         created = first_missing_dir(output_path)
         output_path.mkdir(parents=True, exist_ok=True)
         try:
@@ -835,16 +842,6 @@ class Exporter:
             names = safe_names(topics, files=True)
             for topic in topics:
                 view = bag_frame[topic]
-                # Pre-flight: NumPy export is hard-capped because .npz
-                # can't append. Refuse early with a clear pointer to
-                # Parquet rather than letting the user wait through a
-                # multi-GB materialization.
-                if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
-                    raise LargeTopicError(
-                        topic_name=view.name,
-                        message_count=view.message_count,
-                        threshold=NUMPY_HARD_CAP,
-                    )
                 chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
                 if chunks is None:
                     # Every format writes nothing for it: a header-less
@@ -950,7 +947,7 @@ class Exporter:
         if first is None:
             raise ValueError(_no_frames(topic_view))
 
-        frames_dir = Path(output_dir) / frames_name(topic_view)
+        frames_dir = user_path(output_dir) / frames_name(topic_view)
         frames_dir.mkdir(parents=True, exist_ok=True)
         listing = frames_dir / "timestamps.csv"
         _remove_listed_frames(listing)
@@ -1019,7 +1016,7 @@ class Exporter:
         first = next(frames, None)
         if first is None:
             raise ValueError(_no_frames(topic_view))
-        output_file = Path(output_path)
+        output_file = user_path(output_path)
         refuse_to_overwrite_source(output_file, topic_view._bag_path)
         output_file.parent.mkdir(parents=True, exist_ok=True)
         if fps is None:
@@ -1106,7 +1103,7 @@ def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None
 
     Opening it for writing would empty the recording before it was read.
     """
-    out = Path(output)
+    out = user_path(output)
     for source in sources:
         try:
             same = out.exists() and os.path.samefile(out, source)
@@ -1148,9 +1145,17 @@ def bag_label(bag_frame) -> str | Path:
     return f"the {getattr(bag_frame, 'n_bags', 'several')} concatenated bags"
 
 
+def check_topic_list(topics: Sequence[str] | None) -> None:
+    """Raise TypeError for one name where a list of them belongs, which
+    would otherwise be read as its letters."""
+    if isinstance(topics, str):
+        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
+
+
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
     bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
+    check_topic_list(topics)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]
@@ -1160,6 +1165,30 @@ def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     undecodable = finder(list(topics)) if finder is not None and topics else []
     if undecodable:
         raise UndecodableTopicError(undecodable)
+
+
+def check_numpy_cap(
+    bag_frame: "BagFrame", topics: Sequence[str], downsample_hz: float | None,
+) -> None:
+    """Raise :class:`LargeTopicError` for a topic of more than
+    ``NUMPY_HARD_CAP`` rows, before anything is written.
+
+    ``.npz`` can't be appended to, so all rows of a file are in memory at
+    once. A synced table has as many rows as its fastest topic, so the
+    same check covers it.
+    """
+    for topic in topics:
+        view = bag_frame[topic]
+        rows = view.message_count
+        if downsample_hz:
+            rows = min(rows, bag_frame.duration_sec * downsample_hz)
+        if rows > NUMPY_HARD_CAP:
+            raise LargeTopicError(
+                topic_name=view.name,
+                message_count=view.message_count,
+                threshold=NUMPY_HARD_CAP,
+                export_format="numpy",
+            )
 
 
 def topic_chunks(view, downsample_hz: float | None) -> Iterator:

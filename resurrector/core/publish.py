@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.paths import user_path
+
 
 @dataclass
 class PublishResult:
@@ -73,7 +75,7 @@ def read_dataset_config(dataset_dir: str | Path) -> tuple[dict[str, Any], dict[s
     ``"metadata"``. A flat hand-written file is read as the config itself.
     A missing or unreadable file gives ``({}, {})``.
     """
-    raw = _load_json(Path(dataset_dir) / "dataset_config.json")
+    raw = _load_json(user_path(dataset_dir) / "dataset_config.json")
     config = raw.get("config")
     metadata = raw.get("metadata")
     return (
@@ -203,7 +205,7 @@ def build_dataset_card(
     Returns:
         The full card markdown (YAML frontmatter + body).
     """
-    dataset_dir = Path(dataset_dir)
+    dataset_dir = user_path(dataset_dir)
     manifest = _load_json(dataset_dir / "manifest.json")
     config, metadata = read_dataset_config(dataset_dir)
     task_categories = task_categories or ["robotics"]
@@ -409,7 +411,7 @@ def publish_dataset(
         FileNotFoundError: dataset_dir doesn't exist.
         ImportError: huggingface_hub not installed (only when not dry_run).
     """
-    dataset_dir = Path(dataset_dir)
+    dataset_dir = user_path(dataset_dir)
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
 

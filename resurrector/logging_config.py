@@ -2,7 +2,8 @@
 
 import logging
 import sys
-from pathlib import Path
+
+from resurrector.core.paths import user_path
 
 
 def setup_logging(
@@ -30,7 +31,8 @@ def setup_logging(
     # written leaves logging as it was.
     file_handler = None
     if log_file:
-        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        log_file = user_path(log_file)
+        log_file.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file)
 
     root_logger = logging.getLogger("resurrector")

@@ -3,7 +3,7 @@
 Demonstrates: ``resurrector/core/trim.py`` :func:`trim_to_format`.
 
 Run:
-    python examples/02_trim_to_mcap.py
+    python examples/12_trim_to_mcap.py
 
 What you'll see: a [1.0s, 3.0s] slice of the demo bag exported four
 ways into ``./_exploration_output/``. The MCAP output is byte-identical
@@ -19,7 +19,7 @@ from resurrector.core.trim import trim_to_format
 
 
 def main() -> None:
-    header("02 — Trim a time range to MCAP / Parquet / CSV / NumPy")
+    header("12 — Trim a time range to MCAP / Parquet / CSV / NumPy")
     src = ensure_sample_bag()
     out = ensure_output_dir()
 

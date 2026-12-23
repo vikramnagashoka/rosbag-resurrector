@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from resurrector.core.paths import user_path
+
 logger = logging.getLogger(__name__)
 
 BAG_EXTENSIONS = {".mcap", ".bag", ".db3"}
@@ -194,7 +196,7 @@ def scan_path(path: str | Path, full_hash: bool = False,
     Raises:
         FileNotFoundError: If ``path`` does not exist.
     """
-    path = Path(path).expanduser()  # scan("~/recordings"), as the docs show
+    path = user_path(path)
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
     report = on_error or _log_unreadable

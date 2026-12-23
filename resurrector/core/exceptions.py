@@ -30,28 +30,41 @@ class LargeTopicError(ResurrectorError):
     not topic size" — see the README "Performance contract" section.
     Eager APIs (``to_polars``, ``to_pandas``, ``to_numpy``) refuse
     topics above ``LARGE_TOPIC_THRESHOLD`` (default 1_000_000 messages)
-    unless the caller passes ``force=True`` to opt in.
+    unless the caller passes ``force=True`` to opt in. A NumPy export of a
+    topic over ``NUMPY_HARD_CAP`` rows is refused too; that has no opt-in.
 
     Attributes
     ----------
     topic_name : str
     message_count : int
+        In the time slice, when one was read.
     threshold : int
+    export_format : str or None
+        The format that can't hold the topic, or None for an eager read.
     """
 
-    def __init__(self, topic_name: str, message_count: int, threshold: int):
+    def __init__(self, topic_name: str, message_count: int, threshold: int,
+                 export_format: str | None = None):
         self.topic_name = topic_name
         self.message_count = message_count
         self.threshold = threshold
-        super().__init__(
-            f"Topic {topic_name!r} has {message_count:,} messages "
-            f"(threshold: {threshold:,}). Eager materialization would "
-            f"likely OOM. Use one of:\n"
-            f"  - bf[{topic_name!r}].iter_chunks(chunk_size=...)\n"
-            f"  - with bf[{topic_name!r}].materialize_ipc_cache() as cache: "
-            f"cache.scan().filter(...).collect()\n"
-            f"or pass force=True to opt in (and accept the memory cost)."
-        )
+        self.export_format = export_format
+        if export_format is not None:
+            name = {"numpy": "NumPy"}.get(export_format, export_format)
+            text = (
+                f"A {name} export holds at most {threshold:,} rows of a topic, and "
+                f"{topic_name} has {message_count:,} messages. Use format=\"parquet\" "
+                f"(--format parquet), which takes any number, or export a shorter time range."
+            )
+        else:
+            text = (
+                f"{topic_name} has {message_count:,} messages, more than the {threshold:,} "
+                f"that load into memory at once. Read it in pieces with "
+                f".iter_chunks(chunk_size=...), query it on disk with "
+                f".materialize_ipc_cache(), or read less of it with bf.time_slice(start, end). "
+                f"To load it all anyway, pass force=True."
+            )
+        super().__init__(text)
 
 
 class MissingExtraError(ResurrectorError, ImportError):
