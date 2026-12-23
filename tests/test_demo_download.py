@@ -204,6 +204,7 @@ class TestPathHandling:
         # Redirect $HOME so we don't actually write to the user's
         # ~/.resurrector during tests
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("RESURRECTOR_HOME", raising=False)
         # Don't actually run the download — just verify the resolved target
         with patch(
             "resurrector.demo.download.urllib.request.urlopen",
