@@ -121,7 +121,14 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.
-- A scan names each bag it couldn't read and the reason.
+- A scan says which bag it's on and can be stopped, and names each bag it
+  couldn't read with the reason.
+- A bag whose file moved or was deleted is marked and can be taken out of
+  the library. Bags with the same file name show their folder too.
+- An export or trim asks before it replaces a file. A trim of one topic
+  goes to the file you name.
+- An empty library offers a folder scan, an upload or a demo bag. Old
+  addresses lead to the new pages, and the pages fit a phone.
 - Compare keeps bags with the same file name apart, and works out the
   difference from the recorded messages.
 - When the AI summary can't be written, Explain and the report say why.
@@ -169,6 +176,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   `--limit`.
 - `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
   they can't read and name it. Ctrl+C stops a scan.
+- `scan` and `watch` open the index only while they write a bag, so they
+  run beside the dashboard.
 - `watch` indexes the bags already in the folder, waits until a bag stops
   changing, and tries again once a failed one changes.
 - `health` and `qc` print one line per topic and check, worst first.
@@ -181,6 +190,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - `~` works in every path. A slice is a full `BagFrame` with its own
   counts, health report and exports.
 - `topic in bf`, `for topic in bf` and `len(bf)`.
+- The low-pass and integral transforms go on after a missing value.
 - `iter_synchronize(late_columns="add")` adds a field that starts late to
   the later chunks. The default leaves it out with a warning.
 - `sync(boundary=...)` works on both engines. Columns of topics whose names
