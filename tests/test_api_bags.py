@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -312,3 +315,33 @@ def test_a_recording_folder_has_a_version_too(tmp_path):
     os.utime(folder, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert before and file_version(folder) != before
     assert file_version(tmp_path / "none.mcap") == ""
+
+
+def test_a_frame_past_the_last_is_told_how_many_there_are(client, takes):
+    # Would catch: "Frame 6 not found" for a camera whose last frame is 5.
+    [bag] = _index(takes[0])
+    for url in (f"/api/bags/{bag}/topics/cam/frame/6", f"/api/bags/{bag}/scene/camera-frame-at?topic=/cam&frame=6"):
+        r = client.get(url)
+        assert r.status_code == 404 and r.json()["detail"] == "/cam has no frame 6: it has 6, counted from 0."
+
+
+def test_a_cameras_frame_times_are_read_once_for_all_who_ask(client, takes, monkeypatch):
+    # Would catch: every picture of a page that opens reading the whole camera
+    # topic, at the same time, and writing its frame times over one another's.
+    from resurrector.ingest import frame_index
+
+    [bag] = _index(takes[0])
+    built, real = [], frame_index.build_frame_offsets
+
+    def slow(*args, **kwargs):
+        built.append(threading.current_thread().name)
+        time.sleep(0.3)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(frame_index, "build_frame_offsets", slow)
+    urls = [f"/api/bags/{bag}/scene/camera-frame-at?topic=/cam&t_sec={t}" for t in (0, 2, 4)]
+    urls += [f"/api/bags/{bag}/topics/cam/frame/{n}" for n in (0, 1)]
+    with ThreadPoolExecutor(len(urls)) as pool:
+        answers = list(pool.map(client.get, urls))
+    assert [r.status_code for r in answers] == [200] * len(urls)
+    assert [r.json()["frame_index"] for r in answers[:3]] == [0, 2, 4] and len(built) == 1

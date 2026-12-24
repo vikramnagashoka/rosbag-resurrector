@@ -8,6 +8,8 @@ terminal closing, left an index every later command died on.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
 import signal
 import subprocess
@@ -88,6 +90,116 @@ def test_an_index_whose_writer_was_killed_takes_new_bags(tmp_path, before):
     datasets.create("after")
     assert {d["name"] for d in datasets.list_datasets()} == {"before", "after", *(f"old{n}" for n in range(before))}
     datasets.close()
+
+
+MAKE_THEN_DIE = textwrap.dedent("""
+    import os, signal, sys, threading, time
+    import duckdb
+    from resurrector.ingest import indexer
+
+    db, last = sys.argv[1], int(sys.argv[2])
+    seen, real = 0, duckdb.connect
+
+    def die():
+        global seen
+        seen += 1
+        if seen == last:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    class Dies:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            got = getattr(self.conn, name)
+            if name not in ("commit", "execute", "close"):
+                return got
+
+            def call(*args):
+                out = got(*args)
+                if name != "execute" or args[0].lstrip().startswith(("CREATE TABLE", "CHECKPOINT")):
+                    die()
+                return out
+            return call
+
+    def link(a, b, real=os.link):
+        real(a, b)
+        die()
+
+    indexer.duckdb.connect = lambda *a, **kw: Dies(real(*a, **kw))
+    indexer.os.link = link
+    indexer.BagIndex(db).close()
+    print(seen)
+""")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL")
+def test_a_new_index_killed_while_it_is_made_opens(tmp_path):
+    # Would catch: a first `scan` killed between the commit of the tables and the end of the checkpoint,
+    # after which every command said that the index is damaged.
+    def make(db, last):
+        return subprocess.run([sys.executable, "-c", MAKE_THEN_DIE, str(db), str(last)],
+                              capture_output=True, text=True, timeout=120)
+
+    steps = int(make(tmp_path / "whole.db", -1).stdout)
+    assert steps > 8 and [p.name for p in tmp_path.iterdir()] == ["whole.db"]
+    left = 0
+    for last in range(1, steps + 1):
+        folder = tmp_path / str(last)
+        folder.mkdir()
+        db = folder / "index.db"
+        assert make(db, last).returncode == -signal.SIGKILL, last
+        made = db.exists()
+        for p in folder.glob(".index.db.*"):  # as if a minute had passed
+            os.utime(p, (1, 1))
+            left += 1
+        index = BagIndex(db)
+        index.add_annotation(1, 1, "note")
+        index.close()
+        BagIndex(db).close()
+        assert made or [p.name for p in folder.iterdir()] == ["index.db"], last
+    assert left > 5
+
+
+def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
+    # Would catch: the second one's empty index over the first one's, with what it held by then.
+    db = tmp_path / "index.db"
+    real = os.link
+
+    def slower(a, b):
+        monkeypatch.setattr(os, "link", real)
+        with contextlib.closing(duckdb.connect(str(b))) as other:
+            other.execute("CREATE TABLE first (x INTEGER)")
+        real(a, b)
+
+    monkeypatch.setattr(os, "link", slower)
+    index = BagIndex(db)
+    assert index.conn.execute("SELECT count(*) FROM first").fetchall() == [(0,)] and index.count() == 0
+    index.close()
+    assert [p.name for p in tmp_path.iterdir()] == ["index.db"]
+
+
+def test_an_index_is_made_on_a_disk_without_links(tmp_path, monkeypatch):
+    # Would catch: no index at all on an exFAT stick.
+    def refuses(*_):
+        raise OSError(45, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", refuses)
+    index = BagIndex(tmp_path / "index.db")
+    assert index.count() == 0
+    index.close()
+    assert [p.name for p in tmp_path.iterdir()] == ["index.db"]
+
+
+def test_an_old_wal_does_not_end_up_in_a_new_index(tmp_path):
+    # Would catch: tables of an index that was deleted, without its .wal, in the one made after it.
+    old = duckdb.connect(str(tmp_path / "old.db"))
+    old.execute("CREATE TABLE ghost (x INTEGER)")
+    shutil.copy(tmp_path / "old.db.wal", tmp_path / "index.db.wal")
+    old.close()
+    index = BagIndex(tmp_path / "index.db")
+    assert "ghost" not in {name for name, in index.conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+    index.close()
 
 
 UPGRADE_THEN_DIE = textwrap.dedent("""

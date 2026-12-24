@@ -238,3 +238,15 @@ class TestTag:
         generate_bag(folder / "run_042_1.mcap", BagConfig(duration_sec=0.3))
         r = _run("tag", folder, "--add", "x:z", "--db", db)
         assert r.exit_code == 1 and "run_042_0.mcap" in r.stderr and "Traceback" not in r.output
+
+
+@pytest.mark.parametrize("command", [("list",), ("dataset", "list")], ids=" ".join)
+def test_a_look_at_an_index_that_is_not_there_yet_leaves_no_file(tmp_path, monkeypatch, command):
+    # Would catch: a file named ":memory:" in the folder where the first command was run.
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
+    (tmp_path / "here").mkdir()
+    monkeypatch.chdir(tmp_path / "here")
+    result = _run(*command)
+    assert result.exit_code == 0, result.output
+    assert list((tmp_path / "here").iterdir()) == [] and not list(tmp_path.glob("home/*.db*"))

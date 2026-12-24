@@ -15,10 +15,12 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
 import shlex
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -106,10 +108,13 @@ index_lock = threading.Lock()
 def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
     """``duckdb.connect``, trying again for ``wait_sec`` while another process
     has the file open. DuckDB lets one process at a time open it for writing,
-    and most hold it for well under a second."""
+    and most hold it for well under a second. A new index has its tables."""
     start = time.monotonic()
     said = False
-    is_new = not path.exists()
+    is_new = str(path) != ":memory:" and not path.exists()
+    if is_new and not read_only and not Path(f"{path}.wal").exists():  # DuckDB would add an old .wal to it
+        with contextlib.suppress(OSError, duckdb.Error), index_lock:
+            _make_index(path)  # what stands in its way stops the open below too, which says so
     while True:
         try:
             with index_lock:
@@ -139,6 +144,36 @@ def next_id(conn: duckdb.DuckDBPyConnection, counter: str, table: str) -> int:
     if new <= top:
         [[new]] = conn.execute(f"SELECT max(nextval('{counter}')) FROM range({top - new + 1})").fetchall()
     return new
+
+
+def _make_index(path: Path) -> None:
+    """An empty index that is whole from the moment it has its name. DuckDB
+    1.5 writes new tables beside the file first and can't always read them
+    back from there, so a first `scan` killed in those few milliseconds left
+    an index that no command could open."""
+    prefix, suffix = f".{path.name}.", ".new"
+    for left in path.parent.iterdir():
+        if left.name.startswith(prefix) and left.name.removesuffix(".wal").endswith(suffix):
+            with contextlib.suppress(OSError):
+                if time.time() - left.stat().st_mtime > 60:  # of a program killed here, not one at work
+                    left.unlink()
+    new = path.with_name(f"{prefix}{uuid.uuid4().hex[:12]}{suffix}")
+    try:
+        index = object.__new__(BagIndex)  # only its tables
+        index.conn = duckdb.connect(str(new))
+        try:
+            index._set_up()  # noqa: SLF001
+        finally:
+            index.conn.close()
+        try:
+            os.link(new, path)  # unlike a rename, never over one that another program made meanwhile
+        except FileExistsError:
+            pass
+        except OSError:  # a disk without links
+            if not path.exists():
+                new.rename(path)
+    finally:
+        _remove_index(new)
 
 
 def _remove_index(path: Path) -> None:
@@ -258,7 +293,10 @@ class BagIndex:
         into the file. DuckDB 1.5 can't replay a WAL that creates the tables
         and then writes rows, so a first `scan` or `watch` killed before
         close() (Ctrl+C on watch, a closed terminal) left an index no command
-        could open. Not on every open: a CHECKPOINT fails while another
+        could open. A kill in the 1 to 2 ms between the two still does that to
+        an index from before 0.4, whose upgrade changes a table:
+        :func:`index_problem` then says how to get it back, with everything in
+        it. Not on every open: a CHECKPOINT fails while another
         connection of this process is writing, so the Library failed to load
         during a scan. A DatasetManager can be that connection here: then
         closing the index writes the tables."""
