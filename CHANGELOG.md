@@ -144,6 +144,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type.
+- Small print in the notebook has a contrast of 4.5:1 or better.
 - Explorer has Reset zoom, a topic filter and keyboard selection. Sync
   tables show every column, exact timestamps and where a value is held.
 - An export, a trim and a dataset export say which topics had no messages,

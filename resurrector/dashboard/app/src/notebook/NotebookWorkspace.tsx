@@ -795,7 +795,7 @@ export default function NotebookWorkspace() {
       </aside>
 
       {/* -------------------------------------------------------- Column */}
-      <div className="nb-col">
+      <main className="nb-col">
         <header className="nb-header">
           <div>
             {active && renaming ? (
@@ -1076,7 +1076,7 @@ export default function NotebookWorkspace() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
 
       {exportOpen && active?.bagId != null && (
         <ExportDialog

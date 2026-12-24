@@ -7,18 +7,11 @@ import { tierForScore } from '../types'
 // `health` cell body — the conic-gradient score ring + issues list,
 // wired to the existing /api/bags/:id/health endpoint.
 
-const TIER_COLOR: Record<string, string> = {
-  good: '#2f8f5f', warn: '#bf8a2c', bad: '#c75c4b',
-}
 const SEV_COLOR: Record<string, string> = {
-  error: '#c75c4b', warning: '#bf8a2c', info: '#3f6fb0',
+  error: 'var(--nb-health-bad)', warning: 'var(--nb-health-warn)', info: '#3f6fb0',
 }
 
-function scoreColor(score: number): string {
-  if (score >= 90) return '#2f8f5f'
-  if (score >= 80) return '#bf8a2c'
-  return '#c75c4b'
-}
+const scoreColor = (score: number) => `var(--nb-health-${tierForScore(score)})`
 
 // "message_rate_stability" -> "Rate stability"
 function prettyCheck(name: string): string {
@@ -60,7 +53,7 @@ export default function HealthCell({
 
   // A bag without messages has nothing to score, so its 0 isn't a bad mark.
   const empty = Object.values(report.topic_scores).every(t => t.empty)
-  const color = TIER_COLOR[tierForScore(report.score)]
+  const color = scoreColor(report.score)
   const deg = empty ? 0 : Math.round((report.score / 100) * 360)
   const summary = report.summary
   const checks = report.checks ?? []
@@ -91,7 +84,7 @@ export default function HealthCell({
                   <div className="nb-issue" key={i}>
                     <span
                       className="nb-issue-dot"
-                      style={{ background: SEV_COLOR[iss.severity] ?? '#bf8a2c' }}
+                      style={{ background: SEV_COLOR[iss.severity] ?? SEV_COLOR.warning }}
                     />
                     <span>
                       {topic && <strong>{topic}</strong>}
@@ -116,8 +109,8 @@ export default function HealthCell({
       {/* Aggregate summary */}
       {summary && (
         <div className="nb-health-summary">
-          <span><b style={{ color: '#c75c4b' }}>{summary.errors}</b> {noun(summary.errors, 'error')}</span>
-          <span><b style={{ color: '#bf8a2c' }}>{summary.warnings}</b> {noun(summary.warnings, 'warning')}</span>
+          <span><b style={{ color: SEV_COLOR.error }}>{summary.errors}</b> {noun(summary.errors, 'error')}</span>
+          <span><b style={{ color: SEV_COLOR.warning }}>{summary.warnings}</b> {noun(summary.warnings, 'warning')}</span>
           <span><b>{summary.topics_checked}</b> {noun(summary.topics_checked, 'topic')} checked</span>
         </div>
       )}
