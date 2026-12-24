@@ -575,7 +575,7 @@ PlotJuggler gets the messages as recorded and decodes them itself. When a bag lo
 
 **What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS.
 
-**Who can connect:** only this machine. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password.
+**Who can connect:** only this machine, and in your browser only pages from this machine, so a web site you visit can't read the data. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password. The dashboard works the same way.
 
 **REST API for playback control:**
 ```

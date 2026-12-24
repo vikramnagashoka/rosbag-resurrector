@@ -78,6 +78,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - **Bridge**: `bridge playback` and `bridge live` listen on this machine
   only. `--host 0.0.0.0` opens one to your network.
+- **Web pages**: the dashboard and the bridge answer only pages from this
+  machine, or from their own address once you open them with `--host`. Any
+  other web site gets a 403. PlotJuggler, curl and Python clients connect
+  as before.
 - **Sync**: a tolerance you pass limits every method, `hold` and
   `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was

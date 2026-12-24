@@ -55,6 +55,7 @@ from resurrector.core.paths import (
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
+from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.series import (
     bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
 )
@@ -79,6 +80,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(OriginCheck)
 
 
 # Configurable allowed roots for path operations (scan, export). When the

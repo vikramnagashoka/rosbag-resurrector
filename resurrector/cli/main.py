@@ -3382,7 +3382,9 @@ def _run_bridge(bridge, host: str, port: int) -> None:
     from uvicorn.config import LOGGING_CONFIG
 
     from resurrector.bridge.server import websocket_options
+    from resurrector.dashboard.origin_check import answer_to
 
+    answer_to(bridge, host)
     # The bridge's own messages (topics found, clients, drops) in uvicorn's
     # format. No access log: the viewer asks for the status twice a second.
     log_config = copy.deepcopy(LOGGING_CONFIG)
@@ -3625,6 +3627,10 @@ def dashboard(
     if db:
         os.environ["RESURRECTOR_DB_PATH"] = str(db)
 
+    from resurrector.dashboard.api import app as dashboard_app
+    from resurrector.dashboard.origin_check import answer_to
+
+    answer_to(dashboard_app, host)
     uvicorn.run(
         "resurrector.dashboard.api:app",
         host=host,
