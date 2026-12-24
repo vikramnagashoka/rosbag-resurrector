@@ -147,6 +147,15 @@ class TestSummaryAndHealth:
         assert any(i["check"] == "time_gaps" and i["topic"] == "/camera/rgb" for i in w["health_issues"])
         assert w["window"]["start_sec"] == pytest.approx(g["start_sec"] - 0.2, abs=1e-6)
 
+    def test_advice_is_about_the_topics_asked_for(self, ctx, fault_bag):
+        """Would catch: the advice about one topic left out because another one was asked for too."""
+        def advice(*topics):
+            return ok(tools.call("health_check", {"bag": str(fault_bag), "topics": list(topics)}, ctx))["recommendations"]
+
+        camera = advice("/camera/rgb")
+        assert camera and any("/camera/rgb" in r for r in camera)
+        assert advice("/camera/rgb", "/joint_states") == camera and advice("/joint_states") == []
+
     def test_window_past_the_end_is_refused_with_the_bag_range(self, ctx, demo_bag):
         e = err(tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data", "start": 1.7e9}, ctx),
                 "invalid_arguments")

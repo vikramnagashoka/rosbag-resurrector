@@ -134,6 +134,21 @@ class TestColour:
         inside[6:10] = inside[:, W // 2 - 2:W // 2 + 2] = False  # colour edges blur by a pixel
         assert np.array_equal(got[inside], want[inside])
 
+    def test_bayer_weighs_the_neighbours(self):
+        """Would catch: a wrong weight, which a scene of flat colours doesn't show."""
+        for at, colour, want in (
+            ((2, 2), 0, [[25, 50, 25], [50, 100, 50], [25, 50, 25]]),  # red: up to two pixels away
+            ((2, 3), 1, [[0, 25, 0], [25, 100, 25], [0, 25, 0]]),      # green: every other pixel
+        ):
+            raw = np.zeros((6, 6), np.uint8)
+            raw[at] = 100
+            y, x = at
+            assert images._demosaic(raw, "rggb")[y - 1:y + 2, x - 1:x + 2, colour].tolist() == want
+
+    def test_a_png_keeps_the_alpha(self):
+        rgba = np.arange(16, dtype=np.uint8).reshape(2, 2, 4)
+        assert images.to_png(rgba).tolist() == rgba.tolist()
+
 
 class TestDepthAndGray:
     @pytest.mark.parametrize("encoding, dtype", [
