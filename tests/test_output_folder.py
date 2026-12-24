@@ -15,22 +15,35 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-import numpy as np
 import polars as pl
 import pytest
 from typer.testing import CliRunner
 
+from resurrector.cli.main import app as cli
+from resurrector.core import export_listing, folder_lock, hidden_folder
+from resurrector.core import output_folder as of
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.exceptions import EarlierExportError
 from resurrector.core.export import Exporter
-from resurrector.core.output_folder import LISTING, files_beside, output_file, output_folder, read_listing
+from resurrector.core.export_listing import LISTING, exports_in, files_beside, read_listing, stamp_of
+from resurrector.core.hidden_folder import settled
+from resurrector.core.output_folder import output_file, output_folder
 from resurrector.core.trim import trim_to_format, trim_to_mcap
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 IMU, JOINTS = "/imu/data", "/joint_states"
+
+
+@pytest.fixture(autouse=True)
+def ctrl_c():
+    """Python's own handler, which it leaves out where Ctrl-C is ignored (a script's `&` jobs)."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
 
 
 @pytest.fixture(scope="module")
@@ -175,18 +188,135 @@ class TestExportsAddUp:
 
     def test_a_dataset_of_other_topics_with_the_same_file_names(self, tmp_path):
         """RLDS names its files after the folder, not the topics."""
-        _put(tmp_path, {"1.0.0/x.tfrecord": "1"}, ["1.0.0"], about={"topics": ["/a", "/b"], "tables": {}})
-        with pytest.raises(EarlierExportError, match="holds /a, /b in 1.0.0/x.tfrecord, where this export would write /c,"):
-            _put(tmp_path, {"1.0.0/x.tfrecord": "2"}, ["1.0.0"], about={"topics": ["/c"], "tables": {}})
-        _put(tmp_path, {"1.0.0/x.tfrecord": "3"}, ["1.0.0"], about={"topics": ["/b", "/c"], "tables": {}})
+        put = lambda text, *topics: _put(tmp_path, {"1.0.0/x.tfrecord": text}, ["1.0.0"],
+                                         about={"topics": list(topics), "tables": {}})
+        put("1", "/a", "/b")
+        for topics in (["/c"], ["/b", "/c"], ["/a"]):  # each would lose a topic that is in there
+            with pytest.raises(EarlierExportError, match="holds /a, /b in 1.0.0/x.tfrecord, where this export would write "):
+                put("2", *topics)
+        assert (tmp_path / "1.0.0" / "x.tfrecord").read_text() == "1"
+        put("3", "/a", "/b", "/c")
+        assert (tmp_path / "1.0.0" / "x.tfrecord").read_text() == "3"
 
     def test_a_synced_table_of_other_topics(self, bag, tmp_path):
         """Both are synced.parquet: the second took the first one's place."""
         bf = BagFrame(bag)
         bf.export(topics=[IMU, JOINTS], output=str(tmp_path), sync=True)
-        with pytest.raises(EarlierExportError, match="already holds /imu/data, /joint_states in "):
-            bf.export(topics=["/lidar/scan", "/camera/rgb"], output=str(tmp_path), sync=True)
+        for topics in (["/lidar/scan", "/camera/rgb"], [JOINTS, "/lidar/scan"]):
+            with pytest.raises(EarlierExportError, match="already holds /imu/data, /joint_states in synced.parquet"):
+                bf.export(topics=topics, output=str(tmp_path), sync=True)
         bf.export(topics=[JOINTS, IMU], output=str(tmp_path), sync=True)
+        bf.export(topics=[JOINTS, IMU, "/lidar/scan"], output=str(tmp_path), sync=True)
+        assert "lidar_scan__angle_min" in pl.read_parquet(tmp_path / "synced.parquet").columns
+        with pytest.raises(EarlierExportError, match="where this export would write /imu/data, /joint_states, so"):
+            bf.export(topics=[IMU, JOINTS], output=str(tmp_path), sync=True)
+        bf.export(topics=[IMU, JOINTS], output=str(tmp_path), sync=True, format="csv")
+        assert _names(tmp_path) == ["synced.csv", "synced.parquet"]
+
+    def test_a_file_you_deleted_is_not_beside(self, bag, tmp_path):
+        bf = BagFrame(bag)
+        for topic in (IMU, JOINTS):
+            bf.export(topics=[topic], output=str(tmp_path))
+        (tmp_path / "imu_data.parquet").unlink()
+        bf.export(topics=["/lidar/scan"], output=str(tmp_path))
+        listing = read_listing(tmp_path)
+        assert files_beside(listing) == ["joint_states.parquet"] and [p["topics"] for p in listing["beside"]] == [[JOINTS]]
+
+    @pytest.mark.parametrize("strategy", ["time", "random"])
+    def test_the_same_splits(self, bag, tmp_path, strategy):
+        """Topic by topic, and a second format: the second export was refused."""
+        bf = BagFrame(bag)
+        export = lambda topic, fmt="csv", train=0.75: bf.export(
+            topics=[topic], format=fmt, output=str(tmp_path), split={"train": train, "val": 1 - train}, split_strategy=strategy)
+        for _ in range(2):
+            export(IMU)
+            export(JOINTS)
+            export(JOINTS, "parquet")
+        files = [f"{s}/{f}" for s in ("train", "val") for f in ("imu_data.csv", "joint_states.csv", "joint_states.parquet")]
+        assert _names(tmp_path) == sorted([*files, "split_manifest.json"])
+        listing = read_listing(tmp_path)
+        assert files_beside(listing) == [f for f in files if not f.endswith(".parquet")]
+        if strategy == "random":  # rows of each table, and of all: those of a second format aren't more rows
+            for name, split in json.loads((tmp_path / "split_manifest.json").read_text())["splits"].items():
+                rows = {t: pl.read_csv(tmp_path / name / f"{t}.csv").height for t in ("imu_data", "joint_states")}
+                assert split["tables"] == rows and split["rows"] == sum(rows.values())
+        for other in (lambda: export(IMU, train=0.5), lambda: bf.export(topics=[IMU], format="hdf5", output=str(tmp_path))):
+            with pytest.raises(EarlierExportError, match="an export of this recording split differently"):
+                other()
+        assert len(_names(tmp_path)) == 7
+        bf.export(topics=["/lidar/scan"], format="csv", output=str(tmp_path), split={"train": 0.75, "val": 0.25},
+                  split_strategy=strategy, downsample_hz=5)  # its own rate, as without a split
+        assert len(_names(tmp_path)) == 9
+
+    def test_the_command_does_not_call_that_replacing(self, bag, tmp_path):
+        """Only the split manifest is written again."""
+        for topic in (IMU, JOINTS):
+            r = CliRunner().invoke(cli, ["export", str(bag), "-t", topic, "-o", str(tmp_path / "out"), "--split", "a=0.5",
+                                         "--split", "b=0.5"], env={"COLUMNS": "300"})
+            assert r.exit_code == 0 and "in place of" not in r.output, r.output
+        assert "Beside it, from earlier exports: a/imu_data.parquet, b/imu_data.parquet." in r.output
+
+    @pytest.mark.parametrize(("fmt", "name"), [("rlds", "an RLDS dataset"), ("lerobot", "a LeRobot dataset")])
+    def test_a_dataset_that_is_a_whole_folder(self, tmp_path, fmt, name):
+        table = dict(names={"a.csv": "1"}, about={"format": "csv", "settings": {}, "tables": {"a.csv": "/a"}, "topics": ["/a"]})
+        whole = dict(names={"meta/x": "1"}, about={"format": fmt, "tables": {}, "topics": ["/a"]})
+        for i, (first, second) in enumerate([(table, whole), (whole, table)]):
+            _put(tmp_path / str(i), **first)
+            with pytest.raises(EarlierExportError, match=rf"{name} needs a folder of its own.* Choose another output folder"):
+                _put(tmp_path / str(i), **second)
+            assert _names(tmp_path / str(i)) == list(first["names"])
+
+    def test_a_store_is_named_once(self, tmp_path):
+        about = lambda t: {"settings": {}, "topics": [t], "tables": {f"{t}.zarr": t}}
+        for t in ("a", "b"):
+            _put(tmp_path, {f"{t}.zarr/zarr.json": "1", f"{t}.zarr/x/0": "1"}, [f"{t}.zarr"], about=about(t))
+        assert files_beside(read_listing(tmp_path)) == ["a.zarr"]
+
+
+class TestACopiedFolder:
+    """`cp -r`, a zip, a cloud drive: other times, the same files. They were
+    "changed since" and in the way of the same export."""
+
+    def test_it_is_the_same_export(self, bag, other, tmp_path):
+        first, copy = tmp_path / "first", tmp_path / "copy"
+        BagFrame(bag).export(topics=[IMU, JOINTS], output=str(first))
+        shutil.copytree(first, copy, copy_function=shutil.copyfile)
+        assert (copy / "imu_data.parquet").stat().st_mtime_ns != (first / "imu_data.parquet").stat().st_mtime_ns
+        BagFrame(bag).export(topics=[IMU], output=str(copy))
+        assert files_beside(read_listing(copy)) == ["joint_states.parquet"]
+        BagFrame(other).export(topics=[IMU], output=str(copy), overwrite=True)
+        assert _names(copy) == ["imu_data.parquet"]
+
+    def test_an_edit_that_keeps_the_size(self, tmp_path):
+        _put(tmp_path, {"a.csv": "1,2,3"})
+        (tmp_path / "a.csv").write_text("1,2,4")
+        with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
+            _put(tmp_path, {"a.csv": "1,2,3"})
+
+    def test_only_a_file_with_another_time_is_read(self, tmp_path, monkeypatch):
+        """Reading a folder of recordings again takes a while."""
+        _put(tmp_path, {"a.csv": "1", "b.csv": "1"})
+        os.utime(tmp_path / "b.csv", (1, 1))
+        read, real = [], export_listing.stamp_of
+        monkeypatch.setattr(export_listing, "stamp_of", lambda path: [read.append(path.name), real(path)][1])
+        with pytest.raises(EarlierExportError):
+            _put(tmp_path, {"c.csv": "1"})
+        assert read == ["b.csv"]
+
+
+def test_topics_that_differ_in_upper_and_lower_case(tmp_path):
+    """On macOS and Windows Imu.csv and imu.csv are one file."""
+    (tmp_path / "x").touch()
+    if not (tmp_path / "X").exists():
+        pytest.skip("a disk that tells them apart")
+    (tmp_path / "x").unlink()
+    about = lambda t: {"settings": {}, "topics": [f"/{t}"], "tables": {f"{t}.csv": f"/{t}"}}
+    _put(tmp_path, {"Imu.csv": "1"}, about=about("Imu"))
+    with pytest.raises(EarlierExportError, match="already holds /Imu in imu.csv, where this export would write /imu, so"):
+        _put(tmp_path, {"imu.csv": "2"}, about=about("imu"))
+    _put(tmp_path, {"imu.csv": "2"}, about=about("imu"), overwrite=True)
+    assert _names(tmp_path) == ["imu.csv"] and [list(p["files"]) for p in exports_in(tmp_path)] == [["imu.csv"]]
+    assert (tmp_path / "imu.csv").read_text() == "2"
 
 
 @pytest.fixture(scope="module")
@@ -432,9 +562,9 @@ class TestFilesThatAreNotOurs:
         outside.write_text("1")
         out = tmp_path / "out"
         out.mkdir()
-        st = outside.stat()
         name = str(outside) if escape == "ABSOLUTE" else escape
-        (out / LISTING).write_text(json.dumps({"files": {name: [st.st_size, st.st_mtime_ns]}}))
+        (out / LISTING).write_text(json.dumps({"files": {name: stamp_of(outside)}}))
+        assert read_listing(out) and exports_in(out) == [{"files": {}, "topics": []}]
         _put(out, {"a.csv": "1"}, overwrite=True)
         assert outside.exists()
 
@@ -463,9 +593,52 @@ class TestFilesThatAreNotOurs:
         _put(out, {"imu.zarr/.zgroup": "2", "imu.zarr/x/0": "2"}, ["imu.zarr"], overwrite=overwrite)
         assert _names(out) == ["imu.zarr/.zgroup", "imu.zarr/label/0", "imu.zarr/x/0"]
         assert (out / "imu.zarr" / "label" / "0").read_text() == "mine"
-        assert "Kept in the new store: out/imu.zarr/label, which no export wrote" in caplog.text
+        assert f"Kept in {out}: imu.zarr/label, which no export wrote" in caplog.text
         _put(out, {"imu.zarr/.zgroup": "3"}, ["imu.zarr"], overwrite=overwrite)  # still yours the time after
         assert _names(out) == ["imu.zarr/.zgroup", "imu.zarr/label/0"]
+
+    def test_an_array_of_the_export_that_you_changed_stays_whole(self, tmp_path):
+        """One of its files is yours, so all of them stay."""
+        _put(tmp_path, {"imu.zarr/x/0": "1", "imu.zarr/x/1": "1", "imu.zarr/y/0": "1"}, ["imu.zarr"])
+        (tmp_path / "imu.zarr" / "x" / "1").write_text("edited")
+        _put(tmp_path, {"imu.zarr/y/0": "2"}, ["imu.zarr"], overwrite=True)
+        assert _names(tmp_path) == ["imu.zarr/x/0", "imu.zarr/x/1", "imu.zarr/y/0"]
+
+    @pytest.mark.parametrize(("bag", "rows", "hz", "why"), [
+        ("B", 3, 1, "it held an export of A"), ("A", 5, 1, "5 instead of 3"), ("A", 3, 2, "other export settings")])
+    def test_your_array_beside_rows_it_was_not_made_for(self, tmp_path, caplog, bag, rows, hz, why):
+        """Labels for the frames of one recording, in the store of another."""
+        out = tmp_path / "out"
+
+        def put(bag, rows, hz, **kw):
+            _put(out, {"imu.zarr/timestamp_ns/zarr.json": json.dumps({"shape": [rows]})}, ["imu.zarr"],
+                 about={"bags": [bag], "fingerprints": [bag], "settings": {"hz": hz}, "topics": ["/imu"],
+                        "tables": {"imu.zarr": "/imu"}}, **kw)
+
+        put("A", 3, 1)
+        (out / "imu.zarr" / "label").mkdir()
+        (out / "imu.zarr" / "label" / "0").write_text("mine")
+        put("A", 3, 1)  # the same rows: it fits
+        assert "other ones" not in caplog.text
+        before = _names(out)
+        with pytest.raises(EarlierExportError) as e:
+            put(bag, rows, hz)
+        assert _names(out) == before
+        if bag == "A":
+            said = str(e.value)
+            assert f"holds imu.zarr/label, which no export wrote, and the rows of imu.zarr would be other ones ({why})" in said
+            assert "Choose another output folder to keep both, or pass overwrite=True (--overwrite) to move it" in said
+        put(bag, rows, hz, overwrite=True)
+        assert (out / "imu.zarr" / "label" / "0").read_text() == "mine"
+        assert f"The rows of imu.zarr are other ones now ({why}" in caplog.text
+
+    def test_a_dataset_folder_with_a_file_you_changed(self, tmp_path):
+        """LeRobot reads every file in its folder, so nothing may stay there."""
+        _put(tmp_path, {"meta/info": "1", "data/0": "1"}, alone=True)
+        (tmp_path / "data" / "0").write_text("edited")
+        with pytest.raises(FileExistsError, match=r"files that changed since it was exported \(data/0\)"):
+            _put(tmp_path, {"meta/info": "2"}, ["meta", "data"], alone=True, overwrite=True)
+        assert (tmp_path / "data" / "0").read_text() == "edited" and (tmp_path / "meta" / "info").read_text() == "1"
 
     def test_your_array_where_the_new_store_has_one_of_that_name(self, tmp_path):
         _put(tmp_path, {"imu.zarr/.zgroup": "1"}, ["imu.zarr"])
@@ -487,21 +660,13 @@ class TestFilesThatAreNotOurs:
         _put(tmp_path, {"imu.zarr/x/0": "2"}, ["imu.zarr"], overwrite=True)
         assert _names(tmp_path) == ["imu.zarr/x/0"]
 
-    def test_a_real_zarr_store_with_your_labels(self, bag, tmp_path):
-        zarr = pytest.importorskip("zarr")
-        bf = BagFrame(bag)
-        bf.export(topics=[IMU], format="zarr", output=str(tmp_path))
-        zarr.open(str(tmp_path / "imu_data.zarr"), mode="a").create_array("label", data=np.arange(5))
-        bf.export(topics=[IMU], format="zarr", output=str(tmp_path))
-        group = zarr.open(str(tmp_path / "imu_data.zarr"), mode="r")
-        assert group["label"][:].tolist() == [0, 1, 2, 3, 4]
-        assert group["timestamp_ns"].shape == (bf[IMU].message_count,)
-
     @pytest.mark.parametrize("text", [
         "not json", "[]", '{"files": []}', '{"files": {"a.csv": 3}}', '{"files": {"a.csv": ["1", 2]}}',
         '{"files": {}, "beside": {}}', '{"files": {}, "beside": [3]}', '{"files": {}, "bags": [1]}',
-        '{"files": {}, "tables": []}', '{"files": {}, "moving": {"a.csv": null}}',
-    ])
+        '{"files": {}, "tables": []}', '{"files": {"a.csv": [1, 2]}}', '{"files": {"a.csv": [1, 2, 3]}}',
+        '{"files": {}, "format": ["x"]}', '{"files": {}, "beside": [{"files": {}, "format": {}}]}',
+        '{"files": {}, "splits": [["train"]]}', '{"files": {}, "splits": {"train": 1}}', "[" * 200_000,
+    ], ids=lambda text: text[:60])
     def test_a_listing_no_export_writes(self, tmp_path, text):
         """Would catch: a traceback in the next export."""
         (tmp_path / LISTING).write_text(text)
@@ -518,8 +683,7 @@ class TestFilesThatAreNotOurs:
         _put(out, {"sub/a.csv": "1"})
         shutil.rmtree(out / "sub")
         (out / "sub").symlink_to(elsewhere)
-        st = (elsewhere / "a.csv").stat()
-        (out / LISTING).write_text(json.dumps({"files": {"sub/a.csv": [st.st_size, st.st_mtime_ns]}}))
+        (out / LISTING).write_text(json.dumps({"files": {"sub/a.csv": stamp_of(elsewhere / "a.csv")}}))
         _put(out, {"b.csv": "1"}, overwrite=True)
         assert (elsewhere / "a.csv").read_text() == "1"
 
@@ -709,7 +873,7 @@ class TestTheMoves:
     def _read(folder: Path) -> dict[str, str]:
         return {n: (folder / n).read_text() for n in _names(folder)}
 
-    @pytest.mark.parametrize("n", range(1, 9))
+    @pytest.mark.parametrize("n", range(1, 10))
     def test_one_that_fails_takes_back_the_others(self, tmp_path, monkeypatch, n):
         out = tmp_path / "out"
         _put(out, self.OLD, self.WRITES)
@@ -722,6 +886,14 @@ class TestTheMoves:
         assert sorted(os.listdir(out)) == sorted(["a.csv", "b.csv", "s.zarr", LISTING])
         _put(out, self.NEW, self.WRITES)
         assert self._read(out) == {**self.NEW, "s.zarr/label": "mine"}
+
+    def test_no_empty_folder_stays_behind(self, tmp_path, monkeypatch):
+        """The one a file was about to move to."""
+        with pytest.raises(PermissionError):
+            _fail_at(monkeypatch, 1, PermissionError(errno.EACCES, "in use", "x"))
+            (tmp_path / "mine").write_text("1")
+            _put(tmp_path, {"train/a.csv": "1"})
+        assert os.listdir(tmp_path) == ["mine"]
 
     def test_there_are_no_more_moves_than_that(self, tmp_path, monkeypatch):
         """So the test above covers each of them."""
@@ -743,16 +915,175 @@ class TestTheMoves:
         with monkeypatch.context() as m, pytest.raises(PermissionError):
             m.setattr(os, "rename", rename)
             _put(tmp_path, {"a.csv": "new", "b.csv": "new"})
-        kept = list(tmp_path.glob(".resurrector-partial-*-old/files/*.csv"))
+        kept = list(tmp_path.glob(".resurrector-partial-*/old/*.csv"))
         assert sorted(p.read_text() for p in kept) == ["old", "old"]
         assert all(str(p) in caplog.text for p in kept)
+        long_ago = time.time() - 2 * 24 * 3600
+        for p in [q for hidden in tmp_path.glob(".resurrector-partial-*") for q in [*hidden.rglob("*"), hidden]]:
+            os.utime(p, (long_ago, long_ago))
+        # The first export a day later deleted them. Now it puts them back before anything else.
+        with pytest.raises(EarlierExportError, match=r"\(a.csv, b.csv\)"):
+            _put(tmp_path, {"c.csv": "new"})
+        assert self._read(tmp_path) == {"a.csv": "old", "b.csv": "old"}
+        assert "The folder is back as it was before that export" in caplog.text
+
+    def _killed(self, monkeypatch, out, n: int, new=NEW, writes=WRITES) -> None:
+        """An export into ``out`` that `kill -9` ends at the ``n``-th move, or
+        after the last one, before it says that they are all made."""
+        with monkeypatch.context() as m, pytest.raises(SystemExit):
+            m.setattr(hidden_folder, "_take_back", lambda *a: None)
+            m.setattr(hidden_folder, "_discard", lambda *a: None)
+            if n <= 9:
+                _fail_at(m, n, SystemExit())
+            else:
+                m.setattr(Path, "unlink", lambda *a, **kw: sys.exit())
+            _put(out, new, writes)
+
+    @pytest.mark.parametrize("n", range(1, 11))
+    def test_the_next_export_takes_back_what_kill_9_cut_off(self, tmp_path, monkeypatch, caplog, n):
+        """The old files were in a hidden folder that nothing told you of,
+        and that the first export a day later deleted."""
+        _put(tmp_path, self.OLD, self.WRITES)
+        listing = (tmp_path / LISTING).read_text()
+        (tmp_path / "s.zarr" / "label").write_text("mine")
+        self._killed(monkeypatch, tmp_path, n)
+        long_ago = time.time() - 2 * 24 * 3600
+        for p in tmp_path.rglob("*"):
+            os.utime(p, (long_ago, long_ago))
+        with pytest.raises(EarlierExportError):  # the check sees the old files
+            _put(tmp_path, {"d.csv": "3"})
+        assert self._read(tmp_path) == {**self.OLD, "s.zarr/label": "mine"} and (tmp_path / LISTING).read_text() == listing
+        assert not list(tmp_path.glob(".resurrector-partial-*"))
+        assert caplog.messages == [f"An export into {tmp_path} was cut off while its files moved in. The folder is back "
+                                   f"as it was before that export."]
+        _put(tmp_path, self.NEW, self.WRITES)
+        assert self._read(tmp_path) == {**self.NEW, "s.zarr/label": "mine"}
+
+    def test_your_file_at_the_name_of_one_that_was_cut_off(self, tmp_path, monkeypatch, caplog):
+        """You wrote a.csv again when it was gone. Neither is lost."""
+        _put(tmp_path, self.OLD, self.WRITES)
+        self._killed(monkeypatch, tmp_path, 5)
+        assert not (tmp_path / "a.csv").exists()
+        (tmp_path / "a.csv").write_text("mine")
+        with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
+            _put(tmp_path, self.NEW, self.WRITES)
+        [old] = tmp_path.glob(".resurrector-partial-*/old/a.csv")
+        assert old.read_text() == "old" and (tmp_path / "a.csv").read_text() == "mine"
+        assert f"stay until you move or delete them: {old}." in caplog.text
+        _put(tmp_path, self.NEW, self.WRITES, overwrite=True)
+        assert old.read_text() == "old"
+
+    def test_a_new_file_you_edited_after_the_cut(self, tmp_path, monkeypatch, caplog):
+        _put(tmp_path, {"a.csv": "old", "b.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 5, {"a.csv": "new", "b.csv": "new"}, None)
+        (tmp_path / "a.csv").write_text("new, edited")
+        _put(tmp_path, {"a.csv": "3", "b.csv": "3"})
+        assert self._read(tmp_path)["a.csv"] == "3"
+        [edited] = tmp_path.glob(".resurrector-partial-*/new/a.csv")
+        assert edited.read_text() == "new, edited"
+        assert caplog.messages == [f"These files couldn't go back to their names in {tmp_path}, and stay until you move "
+                                   f"or delete them: {edited}."]  # said once
+        shutil.rmtree(edited.parent.parent)
+        _put(tmp_path, {"a.csv": "4", "b.csv": "4"})
+        assert self._read(tmp_path) == {"a.csv": "4", "b.csv": "4"} and len(caplog.messages) == 1
+
+    def test_a_record_that_leads_out_of_the_folder(self, tmp_path, monkeypatch):
+        """It is a file in a folder someone can send you."""
+        out = tmp_path / "out"
+        hidden = out / ".resurrector-partial-abc"
+        (hidden / "old").mkdir(parents=True)
+        (hidden / "old" / "x").write_text("1")
+        (tmp_path / "theirs").write_text("1")
+        old = f"{hidden.name}/old/x"
+        (hidden / "moves.json").write_text(json.dumps(
+            [["../planted", old], [str(tmp_path / "planted"), old], ["taken", "../theirs"], 3, [1, 2], ["a"]]))
+        _put(out, {"a.csv": "1"})
+        assert sorted(os.listdir(tmp_path)) == ["out", "theirs"] and "taken" not in os.listdir(out)
+        assert (hidden / "old" / "x").exists()
+
+    def test_a_record_that_was_cut_off_itself(self, tmp_path):
+        """It is whole before the first move."""
+        hidden = tmp_path / ".resurrector-partial-abc"
+        (hidden / "new").mkdir(parents=True)
+        (hidden / "moves.json").write_text('[["a.csv", ".resur')
+        _put(tmp_path, {"a.csv": "1"})
+        assert sorted(os.listdir(tmp_path)) == [LISTING, "a.csv"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="flock")
+    def test_on_a_disk_without_locks_moves_under_way_are_left_alone(self, tmp_path, monkeypatch):
+        """They may be another export's, not a dead one's."""
+        _put(tmp_path, {"a.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 3, {"a.csv": "new"}, None)
+        [record] = tmp_path.glob(".resurrector-partial-*/moves.json")
+
+        def flock(*args):
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+
+        monkeypatch.setattr(folder_lock.fcntl, "flock", flock)
+        with settled(tmp_path):
+            assert record.exists() and not (tmp_path / "a.csv").exists()
+        earlier = time.time() - 3600
+        os.utime(record, (earlier, earlier))
+        with settled(tmp_path):
+            assert self._read(tmp_path) == {"a.csv": "old"}
+
+    def _stop_while(self, monkeypatch, module, name: str) -> None:
+        """Ctrl-C twice each time ``module.name`` is called."""
+        real = getattr(module, name)
+
+        def stopped(*args, **kw):
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            return real(*args, **kw)
+
+        monkeypatch.setattr(module, name, stopped)
+
+    def test_ctrl_c_while_the_old_files_are_deleted(self, tmp_path, monkeypatch):
+        """Deleting an old Zarr store of 3,000 files takes a while. A Ctrl-C
+        then said "Nothing was written", a second one left the rest there."""
+        _put(tmp_path, self.OLD, self.WRITES)
+        self._stop_while(monkeypatch, shutil, "rmtree")
+        with pytest.raises(KeyboardInterrupt) as e:
+            _put(tmp_path, self.NEW, self.WRITES)
+        assert e.value.finished == tmp_path and self._read(tmp_path) == self.NEW
+
+    def test_a_second_ctrl_c_while_the_first_cleans_up(self, tmp_path, monkeypatch):
+        _put(tmp_path, {"a.csv": "old"})
+        self._stop_while(monkeypatch, shutil, "rmtree")
+        with pytest.raises(KeyboardInterrupt) as e, output_folder(tmp_path, ["a.csv"]) as folder:
+            (folder / "a.csv").write_text("half")
+            raise KeyboardInterrupt
+        assert not hasattr(e.value, "finished") and self._read(tmp_path) == {"a.csv": "old"}
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+    def test_a_python_script_that_is_killed_while_they_move(self, bag, tmp_path, signum):
+        """Nothing handles these in a script, so they ended it at once, with
+        the files of neither export in place."""
+        BagFrame(bag).export(output=tmp_path, topics=[IMU, JOINTS])
+        code = (
+            "import os, signal, sys\n"
+            "real, calls = os.rename, []\n"
+            "def rename(a, b):\n"
+            "    real(a, b)\n"
+            "    calls.append(1)\n"
+            "    if len(calls) == 4:\n"
+            f"        signal.raise_signal({int(signum)})\n"
+            "os.rename = rename\n"
+            "from resurrector import BagFrame\n"
+            f"BagFrame(sys.argv[1]).export(output=sys.argv[2], topics=['{IMU}', '{JOINTS}'], overwrite=True, downsample_hz=5)\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code, str(bag), str(tmp_path)], capture_output=True, text=True)
+        assert r.returncode == -signum, r.stderr
+        assert _names(tmp_path) == ["imu_data.parquet", "joint_states.parquet"]
+        assert pl.read_parquet(tmp_path / "imu_data.parquet").height == 5
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
     @pytest.mark.parametrize("fmt", ["parquet", "zarr"])
     @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
-    def test_a_stop_while_they_move(self, bag, tmp_path, fmt, signum):
+    def test_a_stop_while_they_move(self, bag, tmp_path, caplog, fmt, signum):
         """Ctrl-C and `kill` wait for the last move. After `kill -9` the
-        same command works again."""
+        next export puts the old files back first."""
         if fmt == "zarr":
             pytest.importorskip("zarr")
         from resurrector.cli.main import app
@@ -788,11 +1119,57 @@ class TestTheMoves:
             assert f"Export was finished when it was stopped. It is in {out}." in err and "Traceback" not in err, err
             assert _names(out) == first
         r = CliRunner().invoke(app, args, env={"COLUMNS": "300"})
-        assert r.exit_code == 0, r.output
-        assert [n for n in _names(out) if not n.startswith(".resurrector-partial-")] == first
+        assert r.exit_code == 0 and _names(out) == first, r.output
+        assert ("cut off while its files moved in" in caplog.text) == (signum == signal.SIGKILL)
         rows = BagFrame(bag)[IMU].message_count
         if fmt == "parquet":
             assert pl.read_parquet(out / "imu_data.parquet").height == rows
+
+
+class TestTwoAtOnce:
+    """Each finds what the one before it left, as if they had run in turn."""
+
+    @pytest.fixture(autouse=True)
+    def slow_moves(self, monkeypatch):
+        """So that all of them are there before the first one is done."""
+        for module, name in ((of, "_place"), (of.os, "replace")):
+            real = getattr(module, name)
+            monkeypatch.setattr(module, name, lambda *args, real=real: (time.sleep(0.2), real(*args))[1])
+
+    @staticmethod
+    def _run(*exports) -> list[str]:
+        """What each said, "" for one that worked."""
+        said, start = [], threading.Barrier(len(exports))
+
+        def run(export):
+            start.wait()
+            try:
+                export()
+                said.append("")
+            except EarlierExportError as e:
+                said.append(e.problem)
+
+        threads = [threading.Thread(target=run, args=(e,)) for e in exports]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        return sorted(said)
+
+    def test_topics_side_by_side_are_all_listed(self, bag, tmp_path):
+        bf = BagFrame(bag)
+        export = lambda topic, fmt: lambda: bf.export(topics=[topic], format=fmt, output=tmp_path)
+        assert self._run(export(IMU, "parquet"), export(JOINTS, "parquet"), export(IMU, "csv")) == ["", "", ""]
+        listing = read_listing(tmp_path)
+        assert sorted([*listing["files"], *files_beside(listing)]) == _names(tmp_path) and len(_names(tmp_path)) == 3
+
+    def test_of_two_recordings_one_is_refused(self, bag, other, tmp_path):
+        done, refused = self._run(*(lambda b=b: BagFrame(b).export(topics=[IMU], output=tmp_path) for b in (bag, other)))
+        assert done == "" and refused.startswith(f"{tmp_path} holds an export of ")
+
+    def test_of_two_trims_to_one_file_one_is_refused(self, bag, tmp_path):
+        """Both said they had written it."""
+        out = tmp_path / "clip.csv"
+        done, refused = self._run(*(lambda end=end: trim_to_format(bag, out, 0, end, [IMU], "csv") for end in (0.3, 0.6)))
+        assert done == "" and refused == f"{out} is there already, so nothing was written."
 
 
 class TestColumnsThatCantBeWritten:
@@ -840,10 +1217,22 @@ class TestColumnsThatCantBeWritten:
 
 
 class TestOutputFile:
+    @pytest.mark.parametrize("name", ["clip.csv", "clip.zarr"])
+    def test_ctrl_c_as_it_gets_its_name(self, tmp_path, monkeypatch, name):
+        """The CLI says "finished" by this, or that nothing was written."""
+        out = tmp_path / name
+        stop = lambda real: lambda *args, **kw: [signal.raise_signal(signal.SIGINT), real(*args, **kw)][1]
+        monkeypatch.setattr(os, "replace", stop(os.replace))
+        monkeypatch.setattr(shutil, "rmtree", stop(shutil.rmtree))
+        with pytest.raises(KeyboardInterrupt) as e, output_file(out, False) as partial:
+            partial.write_text("whole")
+        assert e.value.finished == out and _names(tmp_path) == [name] and out.read_text() == "whole"
+
     def test_two_at_once_do_not_share_a_hidden_file(self, tmp_path):
         out = tmp_path / "clip.mcap"
         with output_file(out, True) as one, output_file(out, True) as two:
-            assert one != two and one.parent == two.parent == tmp_path and one.name.startswith(".clip.mcap.")
+            assert one != two and {p.parent.parent.parent for p in (one, two)} == {tmp_path}
+            assert {p.suffix for p in (one, two)} == {".partial"}  # for whoever scans the folder for bags now
             one.write_text("1")
             two.write_text("2")
         assert _names(tmp_path) == ["clip.mcap"] and out.read_text() == "1"
@@ -874,7 +1263,8 @@ class TestOutputFile:
         monkeypatch.setattr(os, "replace", refuse)
         with pytest.raises(PermissionError) as e, output_file(out, False) as partial:
             partial.write_text("x")
-        assert e.value.filename == str(out) and e.value.filename2 is None and _names(tmp_path) == []
+        assert e.value.filename == str(out) and _names(tmp_path) == []
+        assert str(e.value) == f"[Errno {errno.EACCES}] in use: '{out}'"  # and not "-> None" after it
 
     def test_an_older_store_comes_back_if_the_new_one_cannot_move_in(self, tmp_path, monkeypatch):
         """It was deleted first."""
@@ -959,6 +1349,34 @@ class TestAVideoOnAFullDisk:
                                      "--max-frames", "6", "--overwrite"], env={"COLUMNS": "300"})
         assert r.exit_code == 1 and says in r.output and f"Can't write to {out}: " in r.output, r.output
         assert out.read_text() == "the old one" and _names(tmp_path) == ["clip.mp4"]
+
+
+def test_a_video_whose_length_is_an_estimate(tmp_path, monkeypatch):
+    """MPEG files have no frame count. OpenCV guesses one, often off by one."""
+    cv2 = pytest.importorskip("cv2")
+    from resurrector.core.export import _check_video
+
+    class Capture:
+        def __init__(self, path):
+            self.left = 6
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return 7.0
+
+        def grab(self):
+            self.left -= 1
+            return self.left >= 0
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", Capture)
+    _check_video(tmp_path / "v.mpg", 6)
+    with pytest.raises(OSError, match="wrote 6 of 8 frames"):
+        _check_video(tmp_path / "v.mpg", 8)
 
 
 def test_the_listing_says_what_was_exported(bag, tmp_path):

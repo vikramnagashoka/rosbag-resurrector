@@ -174,7 +174,7 @@ class TestWhichTopicAndHowManyFailed:
             mgr.close()
         readme, card = (out / "README.md").read_text(encoding="utf-8"), build_dataset_card(out, "me/x")
         if sync:
-            assert "- `/a_b`: `a_b_2__`" in readme and "- `/a_b`: columns `a_b_2__" in card
+            assert "- `/a_b`: `a_b_2__`" in readme and "- `/a_b`: `synced.parquet`, columns `a_b_2__" in card
             return
         folders = ["000_clash/", "001_clash/"] if bags == 2 else [""]
         assert all(f"| `{f}a_b_2.parquet` | `/a_b` |" in readme for f in folders)

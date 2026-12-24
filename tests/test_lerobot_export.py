@@ -1259,7 +1259,7 @@ class TestLeRobotRoundTrip:
         BagFrame(sample_bag).export(format="lerobot", topics=["/imu/data", "/camera/rgb"],
                                     output=str(tmp_dir / "lr_ok"))
         # The spy sees a real create, in the hidden folder the export moves out of.
-        assert [Path(c).parent for c in created] == [tmp_dir / "lr_ok"]
+        assert [Path(c).parent.parent for c in created] == [tmp_dir / "lr_ok"]
 
     def test_gray_alpha_and_sixteen_bit_pngs(self, tmp_dir):
         """Gray+alpha PNG frames round-trip exactly as gray RGB in image

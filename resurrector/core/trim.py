@@ -24,8 +24,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -333,21 +331,17 @@ def _export_one_file(sliced, topics: list[str], format: str, output: Path, overw
     topics = check_export(sliced, topics, format, None)
     failed = None
     with output_file(output, overwrite) as partial:
-        # The writers name the files themselves. This one's folder is beside
-        # it, so that the move is within one disk.
-        stage = Path(tempfile.mkdtemp(prefix=f"{partial.name}-", dir=output.parent))
+        stage = partial.parent / "table"  # the writers name the files themselves
+        stage.mkdir()
         try:
-            try:
-                Exporter()._write(sliced, topics, format, stage, name=output.stem)
-            except ExportError as e:  # some columns failed; the file has the rest
-                if os.path.lexists(output):  # and the one that is there may have all
-                    e.withhold(output)
-                    raise
-                failed = e
-            [written] = stage.iterdir()
-            os.rename(written, partial)
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
+            Exporter()._write(sliced, topics, format, stage, name=output.stem)
+        except ExportError as e:  # some columns failed; the file has the rest
+            if os.path.lexists(output):  # and the one that is there may have all
+                e.withhold(output)
+                raise
+            failed = e
+        [written] = stage.iterdir()
+        os.rename(written, partial)
     if failed is not None:
         failed.__init__(failed.failures, output, failed.format)
         raise failed

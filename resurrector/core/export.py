@@ -800,7 +800,8 @@ class Exporter:
                 export wrote are never removed.
 
         Exports of the same recording add up: one topic at a time, or
-        Parquet and then CSV, can go to one folder.
+        Parquet and then CSV, can go to one folder, also at the same time.
+        An ``rlds`` or ``lerobot`` dataset needs a folder of its own.
 
         Each unsynced topic's file is named after it (``/imu/data`` ->
         ``imu_data.<ext>``). Topics that would share a file (``/a/b`` and
@@ -819,9 +820,12 @@ class Exporter:
         Raises:
             EarlierExportError: ``output_dir`` holds an export of another
                 recording, a file this one would write that isn't the
-                earlier export's own, or one made with other settings that
-                this one would replace in part, and ``overwrite`` is False
-                (a ``FileExistsError``). Raised before anything is written.
+                earlier export's own, a synced table with a topic that this
+                one's doesn't have, an export made with other settings that
+                this one would replace in part, or arrays that someone added
+                to a Zarr store for other rows than it would have, and
+                ``overwrite`` is False (a ``FileExistsError``). Raised
+                before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
             LargeTopicError: If ``format == "numpy"`` and a topic has
@@ -865,7 +869,7 @@ class Exporter:
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
-            about["settings"] = _table_settings(topics, **settings)
+            about["settings"] = table_settings(topics, **settings)
         with output_folder(
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
             about=about, alone=format == "lerobot",
@@ -1363,7 +1367,7 @@ def listed_files(listing: dict) -> list[dict]:
     size and, when it holds only one, its topic."""
     return [
         {"file": name, **({"topic": topic} if (topic := topic_of_file(listing, name)) else {}), "bytes": size}
-        for name, (size, _) in sorted(listing.get("files", {}).items())
+        for name, (size, *_) in sorted(listing.get("files", {}).items())
     ]
 
 
@@ -1386,13 +1390,16 @@ def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]
     return found
 
 
-def _table_settings(topics: Sequence[str], sync=False, downsample_hz=None, **settings) -> dict:
+def table_settings(topics: Sequence[str], sync=False, downsample_hz=None, split=None, **settings) -> dict:
     """What decides the rows of a table export's files, for its listing.
-    Exports that differ in it don't replace part of each other."""
-    if not (sync and len(topics) > 1):
-        return {"downsample_hz": downsample_hz}
-    return {"downsample_hz": downsample_hz, "sync": [
-        settings.get(k) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary")]}
+    Exports that differ in it don't replace part of each other, and those
+    that differ in ``split`` (the strategy and the ratios) don't share a
+    folder."""
+    made = {"downsample_hz": downsample_hz}
+    if sync and len(topics) > 1:
+        made["sync"] = [sorted(topics), *(
+            settings.get(k) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary"))]
+    return made if split is None else {**made, "split": split}
 
 
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
@@ -2483,6 +2490,8 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     or downsampled exports) are gathered up to that size first: Zarr
     rewrites the last chunk file on every append that doesn't fill it.
     Columns that fail to serialize are removed from the store and reported.
+    A store that takes the place of one that people added arrays to is
+    written in that one's Zarr format, or theirs couldn't be read in it.
     """
     try:
         import zarr
@@ -2491,13 +2500,35 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
 
     filepath = output_path / f"{name}.zarr"
     filepath.parent.mkdir(parents=True, exist_ok=True)
+    # Zarr 3 writes from a thread of its own. After a Ctrl-C it would go on
+    # with that, in a folder that is being removed.
+    with HeldSignals() as signals:
+        rows_written, failures = _write_zarr(zarr, _in_chunks_of(chunks, CHUNK_SIZE), filepath, signals)
+    logger.info("Streamed %d rows to %s", rows_written, filepath)
+    if failures:
+        raise ExportError(failures, filepath)
+    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+
+
+def _write_zarr(
+    zarr, chunks: Iterable, filepath: Path, signals: HeldSignals,
+) -> tuple[int, list[ExportColumnFailure]]:
+    """:func:`_stream_zarr`'s store. A stop waits for a column at most."""
+    from resurrector.core.output_folder import zarr_format_for
 
     # Zarr 2.x → 3.x renamed DirectoryStore → LocalStore and create_dataset →
     # create_array. Detect via attribute presence to support both.
     zarr_v3 = not hasattr(zarr, "DirectoryStore")
+    zarr_format = zarr_format_for(filepath, 3 if zarr_v3 else 2)
     if zarr_v3:
         store = zarr.storage.LocalStore(str(filepath))
-        root = zarr.create_group(store=store, overwrite=True)
+        root = zarr.create_group(store=store, overwrite=True, zarr_format=zarr_format)
+    elif zarr_format == 3:
+        raise ValueError(
+            f"{filepath.name} in the output folder has arrays that no export wrote, in Zarr format 3, and Zarr "
+            f"{zarr.__version__} here can't write that. Choose another output folder, or install Zarr 3 "
+            f"(Python 3.11 and newer)."
+        )
     else:
         store = zarr.DirectoryStore(str(filepath))  # type: ignore[attr-defined]
         root = zarr.group(store, overwrite=True)
@@ -2505,6 +2536,7 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     arrays: dict = {}
 
     def append(col: str, arr: np.ndarray, text: bool) -> None:
+        signals.check()
         if col not in arrays:
             # Not the size of the chunk that types the column: a 3-row tail
             # typing a column held through 100k null rows would otherwise
@@ -2531,14 +2563,8 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
         if len(arr):
             arrays[col].append(arr)
 
-    rows_written, failures = _write_numpy_columns(
-        _in_chunks_of(chunks, CHUNK_SIZE), append,
-    )
+    rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
     for failure in failures:
         if failure.column in arrays:
             del root[failure.column]
-
-    logger.info("Streamed %d rows to %s", rows_written, filepath)
-    if failures:
-        raise ExportError(failures, filepath)
-    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+    return rows_written, failures

@@ -18,6 +18,7 @@ Ratios must sum to ~1.0 (1e-6 tolerance).
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import zlib
@@ -103,12 +104,13 @@ def split_export(
                 ...
             test/
                 ...
-            split_manifest.json   (records the split ratios + strategy + boundaries)
+            split_manifest.json   (records the split ratios + strategy + boundaries,
+                                   for "random" the rows of each table)
 
     Both strategies stream: memory is bounded by the chunk size, not the
     topic size. A split with no rows gets no subdirectory. The splits
-    appear in ``output`` together, once all are written, and replace those
-    an earlier split export wrote there.
+    appear in ``output`` together, once all are written. Exports with the
+    same strategy and ratios add up there by topic and by table format.
 
     Args:
         bag_frame: The :class:`BagFrame` to split + export.
@@ -140,8 +142,9 @@ def split_export(
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
         EarlierExportError: ``output`` holds an export of another
-            recording, a file in the way, or files this one doesn't write
-            (a ``FileExistsError``; raised before anything is written).
+            recording, a file in the way, or an export that was split
+            differently or not at all (a ``FileExistsError``; raised before
+            anything is written).
         EmptyExportError: No split has any rows.
     """
     from resurrector.core.export import (
@@ -150,9 +153,10 @@ def split_export(
         export_names,
         export_tables,
         left_out_of,
+        table_settings,
         with_action_topics,
     )
-    from resurrector.core.output_folder import output_folder
+    from resurrector.core.output_folder import SPLIT_MANIFEST, output_folder
 
     validate_split_ratios(split)
     check_strategy(strategy, format)
@@ -161,10 +165,16 @@ def split_export(
     topics = with_action_topics(topics, action_topics, format, sync)
     output = user_path(output)
     names = export_names(topics, format, sync)
-    writes = [f"{name}/{n}" for name in split for n in names] + ["split_manifest.json"]
-    about = {**export_about(format, topics, [bag_frame]), "splits": list(split)}
+    writes = [f"{name}/{n}" for name in split for n in names] + [SPLIT_MANIFEST]
+    about = {
+        **export_about(format, topics, [bag_frame]), "splits": list(split),
+        "tables": {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()},
+    }
+    if format not in ("lerobot", "rlds"):
+        about["settings"] = table_settings(topics, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
+                                           split=[strategy, *map(list, split.items())])
     with each_clash_once(), output_folder(
-        output, writes, overwrite=overwrite, alone=format == "lerobot", about=about,
+        output, writes, overwrite=overwrite, alone=format == "lerobot", about=about, join=_join_manifests,
     ) as folder:
         if strategy == "time":
             manifest, skipped = _split_export_time(
@@ -177,7 +187,6 @@ def split_export(
                 format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
             )
         about["skipped_topics"] = skipped
-        about["tables"] = {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()}
         about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         _write_manifest(folder, manifest)
     logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
@@ -312,7 +321,7 @@ def _split_export_random(
     manifest = {
         "strategy": "random",
         "seed": RANDOM_SPLIT_SEED,
-        "splits": {n: {"ratio": split[n], "rows": 0} for n in split_names},
+        "splits": {n: {"ratio": split[n], "rows": 0, "tables": {}} for n in split_names},
     }
     exporter = Exporter()
     for name, make_chunks in streams:
@@ -337,6 +346,7 @@ def _split_export_random(
             sub_output.mkdir(parents=True, exist_ok=True)
             exporter._stream_dataframe_chunks(chunks, format, sub_output, name)
             manifest["splits"][split_name]["rows"] += counter[0]
+            manifest["splits"][split_name]["tables"][name] = counter[0]
             stream_rows += counter[0]
         if not stream_rows:
             logger.warning("'%s' has no messages in the exported range; no file written for it", name)
@@ -386,5 +396,23 @@ def _cumulative_time_boundaries(
 
 def _write_manifest(output: Path, manifest: dict) -> None:
     """Write split_manifest.json next to the per-split subdirectories."""
-    import json
-    (output / "split_manifest.json").write_text(json.dumps(manifest, indent=2))
+    from resurrector.core.output_folder import SPLIT_MANIFEST
+
+    (output / SPLIT_MANIFEST).write_text(json.dumps(manifest, indent=2))
+
+
+def _join_manifests(output: Path, new: Path, files: set[str]) -> None:
+    """Count the rows of a random split's tables from earlier exports, whose
+    ``files`` stay in ``output``, in the ``new`` manifest too."""
+    from resurrector.core.output_folder import SPLIT_MANIFEST
+
+    try:
+        before = json.loads((output / SPLIT_MANIFEST).read_text())["splits"]
+        manifest = json.loads((new / SPLIT_MANIFEST).read_text())
+        for name, split in manifest["splits"].items():
+            stay = {Path(f).parts[1].rpartition(".")[0] for f in files if f.startswith(f"{name}/")}
+            split["tables"] = {t: n for t, n in before[name]["tables"].items() if t in stay} | split["tables"]
+            split["rows"] = sum(split["tables"].values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a time split's has windows, not rows
+        return
+    _write_manifest(new, manifest)

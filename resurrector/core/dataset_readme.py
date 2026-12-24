@@ -13,6 +13,7 @@ settings that were never applied.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import textwrap
@@ -78,6 +79,27 @@ def loading_code(export_format: str, folder: str, imports: tuple[str, ...] = ())
         return []
     package, body = _LOADERS[export_format]
     return [*imports, package, "", folder, *textwrap.dedent(body).strip("\n").rstrip().split("\n")]
+
+
+# Hidden where the file is shown as a page.
+_CHECKSUM = re.compile(r"\n<!-- checksum ([0-9a-f]{16})\b.*-->\n?")
+
+
+def _checksum(text: str) -> str:
+    return hashlib.sha256(text.rstrip().encode()).hexdigest()[:16]
+
+
+def with_checksum(text: str) -> str:
+    """``text`` with a last line that tells later on whether someone edited
+    it. In the file itself: a folder can be copied without its listing."""
+    return (f"{text.rstrip()}\n\n<!-- checksum {_checksum(text)}, so that `resurrector publish` doesn't replace this "
+            f"file once you have edited it -->\n")
+
+
+def was_edited(text: str) -> bool:
+    """False for a file without the checksum (from 0.9.0 and earlier)."""
+    line = _CHECKSUM.search(text)
+    return line is not None and _checksum(text[:line.start()] + text[line.end():]) != line[1]
 
 
 def generate_dataset_readme(
@@ -268,7 +290,7 @@ def generate_dataset_readme(
     # Force UTF-8 — the README contains arrows / em-dashes that the
     # Windows cp1252 default encoding can't represent, which made
     # dataset export crash hard on Windows.
-    readme_path.write_text("\n".join(lines), encoding="utf-8")
+    readme_path.write_text(with_checksum("\n".join(lines)), encoding="utf-8")
     return readme_path
 
 

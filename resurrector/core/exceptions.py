@@ -242,8 +242,9 @@ class InvalidNameError(ResurrectorError, ValueError):
 class EarlierExportError(ResurrectorError, FileExistsError):
     """Files are in the way that this export may not replace, or that it
     would leave beside its own: another recording's export, a file the
-    export didn't write or that changed since, or an earlier export's files
-    this one has no new version of.
+    export didn't write or that changed since, one with a topic this export
+    doesn't have, an earlier export's files this one has no new version of,
+    or arrays someone added to a Zarr store for other rows.
 
     Raised before anything is written. A ``FileExistsError``: the dashboard
     answers it with a 409, like a LeRobot export into a folder in use.
@@ -254,22 +255,26 @@ class EarlierExportError(ResurrectorError, FileExistsError):
         files: The files in the way, relative to ``output``.
         other_recording: The folder holds an export of another recording,
             or of another part of this one.
+        stays: ``overwrite`` keeps them: they are arrays someone added to a
+            Zarr store, which may not fit the rows of the new one.
         choose: What to pick instead: "another output folder".
     """
 
     def __init__(
         self, output: str | os.PathLike, problem: str, files: Iterable[str] = (), *,
-        other_recording: bool = False, remove: bool = False, choose: str = "another output folder",
+        other_recording: bool = False, remove: bool = False, stays: bool = False, choose: str = "another output folder",
     ):
         self.output = output
         self.problem = problem
         self.files = list(files)
         self.other_recording = other_recording
+        self.stays = stays
         self.choose = choose
-        many = len(self.files) != 1
+        them = "them" if len(self.files) != 1 else "it"
+        overwrite = f"move {them} to the new one" if stays else f"{'remove' if remove else 'replace'} {them}"
         self.message = (
-            f"{problem} Choose {choose} to keep {'both' if remove or other_recording else 'them' if many else 'it'}, "
-            f"or pass overwrite=True (--overwrite) to {'remove' if remove else 'replace'} {'them' if many else 'it'}."
+            f"{problem} Choose {choose} to keep {'both' if remove or other_recording or stays else them}, "
+            f"or pass overwrite=True (--overwrite) to {overwrite}."
         )
         super().__init__(self.message)
 
@@ -777,8 +782,7 @@ class DatasetExistsError(ResurrectorError, ValueError):
         if taken not in (None, name if version is None else version):
             of = f"Dataset '{name}' has a version" if version is not None else "There is a dataset"
             self.message = (f"{of} '{taken}' already, and on macOS and Windows '{name if version is None else version}' "
-                            f"would export to the same folder. Choose a name that differs in more than upper and "
-                            f"lower case.")
+                            f"would export to the same folder")
         elif version is None:
             self.message = f"Dataset '{name}' already exists"
         else:
