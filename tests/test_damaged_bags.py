@@ -13,13 +13,12 @@ from __future__ import annotations
 import re
 import struct
 import zlib
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from mcap._chunk_builder import ChunkBuilder
 from mcap.reader import make_reader
-from mcap.records import Message
 from mcap.writer import CompressionType, IndexType, Writer
 from typer.testing import CliRunner
 
@@ -201,19 +200,36 @@ def test_a_bag_without_checksums_says_so(bag, tmp_path):
     assert "stores no chunk checksums" in cli("health", plain).output
 
 
-def changed(monkeypatch, path, at=400, **fields):
+def changed(monkeypatch, path, at=400, writer=None, **fields):
     """A bag without checksums whose ``at``-th message has other ``fields``
     than its index: what a flipped bit in its record leaves."""
-    write, n = Message.write, []
+    seen, landed = 0, 0
 
-    def damaged_write(message, stream):
-        n.append(message)
-        write(replace(message, **fields) if len(n) == at else message, stream)
+    def damage(data, pos=0):
+        """The records in ``data`` from ``pos`` on, the ``at``-th message changed."""
+        nonlocal seen, landed
+        data = bytearray(data)
+        while pos + 9 <= len(data):
+            opcode, length = struct.unpack_from("<BQ", data, pos)
+            if opcode == 0x05:  # a message
+                seen += 1
+                if seen == at:
+                    for name, value in fields.items():
+                        layout, offset = {"channel_id": ("<H", 0), "log_time": ("<Q", 6)}[name]
+                        struct.pack_into(layout, data, pos + 9 + offset, value)
+                        landed += 1
+            pos += 9 + length
+        return bytes(data)
 
-    options = {"enable_crcs": False, **fields.pop("writer")}
+    end = ChunkBuilder.end
     with monkeypatch.context() as m:
-        m.setattr(Message, "write", damaged_write)
-        return write_bag(path, **options)
+        m.setattr(ChunkBuilder, "end", lambda chunk: damage(end(chunk)))  # before it's compressed
+        write_bag(path, enable_crcs=False, **writer)
+    if not seen:  # a file without chunks
+        magic = 8
+        path.write_bytes(damage(path.read_bytes(), magic))
+    assert landed == len(fields), "the bag isn't damaged, so nothing below tests anything"
+    return path
 
 
 @pytest.mark.parametrize("compression", CODECS)
