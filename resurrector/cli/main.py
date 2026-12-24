@@ -2738,7 +2738,7 @@ def export_frames_cmd(
     output: Annotated[Path, typer.Option("--output", "-o",
         help="Where to write. By default a directory (created if missing), "
              "which gets one folder of images per topic. With --video, the "
-             "MP4 file; a directory gets <topic>.mp4 inside it. "
+             "MP4 file; a directory gets `<topic>.mp4` inside it. "
              "e.g. -o ./frames  or  -o preview.mp4",
     )] = Path("./frames"),
     format: Annotated[str, typer.Option("--format", "-f",
@@ -3925,7 +3925,7 @@ def tool_cmd(
 
 @app.command("mcp")
 def mcp_cmd(
-    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP at http://127.0.0.1:<port>/mcp instead of stdio.")] = False,
+    http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP at `http://127.0.0.1:<port>/mcp` instead of stdio.")] = False,
     port: Annotated[int, typer.Option("--port", min=1, max=65535, help="HTTP port (with --http).")] = 8765,
     out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders", help="A .msg folder or Python decoder file to load at start. Repeatable.")] = None,
