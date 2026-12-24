@@ -80,9 +80,8 @@ def test_a_server_on_this_machine(server, address, host, origin, status):
 
 
 @pytest.mark.parametrize("listens_on", ["0.0.0.0", "192.168.1.20", "robot"])
-def test_a_server_opened_to_the_network(server, listens_on, monkeypatch):
+def test_a_server_opened_to_the_network(server, listens_on):
     """Answers to any name others reach it by. The name can be 127.0.1.1 here, as on Ubuntu."""
-    monkeypatch.setattr(server[0].state, "any_host", None, raising=False)
     answer_to(server[0], listens_on)
     for name in ("robot.lan:9090", "192.168.1.20:9090", "localhost:9090", "robot"):
         for origin in ({}, {"Origin": f"http://{name}"}, {"Origin": f"http://{name.split(':')[0]}:3000"}):
