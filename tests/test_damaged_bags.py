@@ -405,6 +405,33 @@ def test_agent_tools_name_the_window_that_still_reads(bag, tmp_path):
     assert "No field 'nope'" in tools.call("read_series", {**w, "topic": "/b", "fields": ["nope"]}, ctx)["error"]["message"]
 
 
+def test_no_way_out_is_offered_when_there_is_none(tmp_path, client):
+    """Would have caught: "The rest of it still reads" about a short bag, which is one chunk."""
+    whole = write_bag(tmp_path / "whole.mcap", seconds=0.5)
+    client.post("/api/scan", params={"path": str(tmp_path)})
+    damage(whole, chunk=0)
+    ctx = tools.make_context(tmp_path / "out")
+    error = tools.call("health_check", {"bag": str(whole)}, ctx)["error"]
+    page = client.get("/api/bags/1/stats", params={"topic": "/a"}).json()["detail"]
+    trim = client.post("/api/bags/1/trim", json={"topics": ["/a"], "format": "mcap", "start_sec": 0, "end_sec": 0.2,
+                                                 "output_path": str(tmp_path / "t.mcap")}).json()["detail"]
+    for text in (error["message"], page, trim, cli("health", whole).output):
+        assert "all of its data is damaged" in text and "Copy the bag again" in text
+        assert not any(way in text for way in ("rest", "Trim", "leave it out", "--start"))
+    assert "No time range" in error["hint"]
+
+
+@pytest.mark.parametrize("chunk, offered", [(0, "start"), (-1, "end")])
+def test_the_hint_names_only_the_side_that_reads(tmp_path, chunk, offered):
+    path = write_bag(tmp_path / "run.mcap")
+    damage(path, chunk=chunk)
+    ctx = tools.make_context(tmp_path / "out")
+    hint = tools.call("health_check", {"bag": str(path)}, ctx)["error"]["hint"]
+    (name, value), = (part.split("=") for part in hint.rstrip(".").split(": ")[1].split(", or "))
+    assert name == offered
+    assert tools.call("topic_stats", {"bag": str(path), "topic": "/a", name: float(value)}, ctx)["count"]
+
+
 def test_find_bags_says_what_to_do_about_a_bag_that_is_cut_off(bag, tmp_path):
     """Would have caught: "RecordLengthLimitExceeded: unknown (opcode 210)" and nothing else."""
     bag.write_bytes(bag.read_bytes()[:4000])

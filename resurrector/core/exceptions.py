@@ -963,7 +963,7 @@ class UnreadableBagError(ResurrectorError, ValueError):
 
 
 class DamagedBagError(UnreadableBagError):
-    """One part of a bag is damaged; the rest still reads.
+    """One part of a bag is damaged; the rest, if there is any, still reads.
 
     Raised when a read reaches a chunk whose bytes don't match their
     checksum, don't decompress, or don't parse. A read that doesn't need
@@ -972,16 +972,26 @@ class DamagedBagError(UnreadableBagError):
     Attributes:
         start_sec, end_sec: The damaged part, in seconds from the bag's start.
             A read that ends at ``start_sec`` or starts at ``end_sec`` leaves it out.
+        before, after: Whether the bag has messages before and after that part.
+            With neither, as in a short bag of one chunk, no time range helps.
     """
 
-    def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float):
+    def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
+                 bag_end_sec: float | None = None):
+        self.reason = reason
         self.start_sec = start_sec
         self.end_sec = end_sec
-        super().__init__(path, reason, (
-            f"its data from {start_sec:.3f} s to {end_sec:.3f} s is damaged ({reason}). "
-            f"Copy the bag again from where it was recorded if you can. The rest of it still reads, "
-            f"with a time range that leaves that part out (--start and --end, or time_slice(start, end) in Python)."
-        ))
+        self.before = start_sec > 0
+        self.after = bag_end_sec is None or end_sec <= bag_end_sec
+        super().__init__(path, reason, f"{self.what} Copy the bag again from where it was recorded if you can." + (
+            " The rest of it still reads, with a time range that leaves that part out (--start and --end, or "
+            "time_slice(start, end) in Python)." if self.before or self.after else ""))
+
+    @property
+    def what(self) -> str:
+        part = f"its data from {self.start_sec:.3f} s to {self.end_sec:.3f} s is" if self.before or self.after else (
+            "all of its data is")
+        return f"{part} damaged ({self.reason})."
 
 
 class ImpossibleTimeError(UnreadableBagError):

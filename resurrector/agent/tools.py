@@ -399,9 +399,10 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
                  f"and the same call then reads the copy.",
         ).to_dict()
     if isinstance(e, DamagedBagError):
-        before = f"end={e.start_sec - 0.001:.3f}, or " if e.start_sec > 0 else ""
+        rest = [*([f"end={e.start_sec - 0.001:.3f}"] if e.before else ()), *([f"start={e.end_sec:.3f}"] if e.after else ())]
         return ToolError("tool_failed", str(e), hint=(
-            f"The tools that take start and end still read the rest: {before}start={e.end_sec:.3f}.")).to_dict()
+            f"The tools that take start and end still read the rest: {', or '.join(rest)}." if rest else
+            "No time range of this bag reads. Tell the user it has to be copied again.")).to_dict()
     if isinstance(e, ImpossibleTimeError):
         return ToolError("tool_failed", str(e), hint=(
             "No tool can read this bag. Record it again, or fix the times in the program that wrote it."

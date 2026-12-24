@@ -1296,9 +1296,9 @@ def _bag_error_text(exc: Exception) -> str:
     if not isinstance(exc, DamagedBagError):
         return str(exc)
     return (
-        f"Can't read {exc.path}: its data from {exc.start_sec:.3f} s to {exc.end_sec:.3f} s is damaged "
-        f"({exc.reason}). Copy the bag again from where it was recorded if you can. To save the rest as a bag "
-        f"of its own, plot a topic in the Explorer and use Trim manually."
+        f"Can't read {exc.path}: {exc.what} Copy the bag again from where it was recorded if you can."
+        + (" To save the rest as a bag of its own, plot a topic in the Explorer and use Trim manually."
+           if exc.before or exc.after else "")
     )
 
 
@@ -2966,7 +2966,7 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     except DamagedBagError as e:
         raise HTTPException(400, (
             f"The bag's data from {e.start_sec:.3f} s to {e.end_sec:.3f} s is damaged. "
-            f"Choose a start and end that leave it out."))
+            f"Choose a start and end that leave it out." if e.before or e.after else _bag_error_text(e)))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except OSError as e:

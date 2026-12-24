@@ -453,8 +453,10 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
     range is rounded out to whole milliseconds, so a read that stops at its
     start or begins at its end stays clear of them."""
     start = _bag_start(summary)
+    end = (summary.statistics.message_end_time if summary.statistics else
+           max((ci.message_end_time for ci in summary.chunk_indexes), default=last_ns))
     return DamagedBagError(path, reason, (first_ns - start) // 1_000_000 / 1e3,
-                           ((last_ns - start) // 1_000_000 + 1) / 1e3)
+                           ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9)
 
 
 def impossible_time(path: str, summary, channel_id: int, log_time: int,
