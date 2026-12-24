@@ -846,9 +846,9 @@ def test_agent_tool_bounded_text_and_bools(text_agent_bags, tmp_path, name, extr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
-# Measured on macOS (1x -> 8x): health_check and explain_window 3 MB (they
-# read timestamps only); topic_stats, read_series and find_events 105-121 MB,
-# one decoded 50K-row chunk; sync_topics 128-155 MB.
+# Measured on macOS (1x -> 8x, Dec 24): health_check and explain_window 3-6 MB
+# (they read timestamps only); topic_stats, read_series and find_events
+# 106-131 MB, one decoded 50K-row chunk; sync_topics 80-121 MB.
 @pytest.mark.parametrize("name,extra,cap_mb", [
     ("health_check", {}, 150),
     ("topic_stats", {"topic": "/imu/data"}, 150),

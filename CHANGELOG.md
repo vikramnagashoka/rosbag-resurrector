@@ -10,41 +10,42 @@ Each release has a **What's New** one-liner summary followed by feature lists gr
 
 ### Performance
 
-Syncing topics of over 1M messages takes about a quarter of the memory, at
+Syncing topics of over 1M messages takes about a fifth of the memory, at
 the same speed. Four 1 kHz topics of 1.05M messages each, MacBook Air M5,
-memory added by the call:
+Python 3.12, memory added by the call:
 
 | | v0.9.0 | Now |
 |---|---|---|
-| `iter_synchronize` | 1,400 MB | 340 MB |
-| `export(sync=True)`, Parquet | 1,480 MB | 350 MB |
-| `export(sync=True)`, HDF5 | 1,460 MB | 350 MB |
-| `export(sync=True)`, Zarr | 1,450 MB | 400 MB |
+| `iter_synchronize` | 730 MB | 130 MB |
+| `export(sync=True)`, Parquet | 810 MB | 160 MB |
+| `export(sync=True)`, HDF5 | 790 MB | 170 MB |
+| `export(sync=True)`, Zarr | 770 MB | 200 MB |
 
 - The streaming sync engine, which these topics use, works in chunks of
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
   same; only the chunk boundaries move. Pass `chunk_size=` to
   `iter_synchronize` to change it.
-- `resurrector scan` reads a camera bag about five times faster.
+- `resurrector scan` takes 1.5 s for a 1.6 GB camera bag (6.6 s in 0.9.0).
 - A second scan of a folder reads only the bags that are new or changed.
-- A 346 MB recording without chunks (ROS 2's `fastwrite`) is read with
-  115 MB of memory.
+- `health` on a 344 MB recording without chunks (ROS 2's `fastwrite`)
+  takes 77 MB of memory (710 MB in 0.9.0).
 
 ### Coding agents
 
 Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
 result stays under 24 KB of JSON, and memory doesn't scale with the bag:
-8x the messages costs at most 28 MB more. A 100 s and an 800 s synthetic
-bag (100K and 800K IMU messages), MacBook Air M5:
+8x the messages costs at most 50 MB more. A 100 s and an 800 s synthetic
+bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 
 | Tool | Peak memory, 100 s to 800 s bag | Result size |
 |---|---|---|
-| `health_check` | 3 MB to 3 MB | 0.4 KB |
-| `explain_window` | 2 MB to 3 MB | 0.7 KB |
-| `topic_stats` | 105 MB to 116 MB | 1.6 KB |
-| `find_events` | 106 MB to 112 MB | 7.5 KB |
-| `read_series` | 111 MB to 121 MB | 19 KB |
-| `sync_topics` (streaming engine) | 128 MB to 156 MB | 3.1 KB |
+| `health_check` | 3 MB to 4 MB | 0.7 KB |
+| `explain_window` | 5 MB to 6 MB | 1.0 KB |
+| `topic_stats` | 118 MB to 131 MB | 2.2 KB |
+| `find_events` | 106 MB to 115 MB | 7.5 KB |
+| `read_series` | 109 MB to 129 MB | 22 KB |
+| `sync_topics` (streaming engine) | 80 MB to 112 MB | 3.9 KB |
+| `export`, Parquet | 134 MB to 178 MB | 0.9 KB |
 
 - `resurrector agent install` adds the tools (an MCP server) and five
   skills to the project for each host it finds, or `--for

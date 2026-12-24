@@ -221,14 +221,14 @@ corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 
-- 1958 backend tests · 109 frontend unit tests · 66 Playwright e2e (59
-  behavioral, 7 visual), plus a 21-test memory-regression CI job
-- CI matrix: Python 3.10–3.13 · 8 optional-extra installs (LeRobot
+- 5860 backend tests · 328 frontend unit tests · 205 Playwright e2e (197
+  behavioral, 8 visual), plus a 52-test memory-regression CI job
+- CI matrix: Python 3.10–3.14 · 8 optional-extra installs (LeRobot
   exports round-tripped through the real library) · wheel-install
   smoke test · frontend build · e2e
 - 20 releases on PyPI; exporters to 7 formats (5 chunk-streamed, synced or not)
 - Benchmarked on three public ROS 2 datasets up to 55.7 GB (`bench/`):
-  streaming every topic peaks at 239 to 264 MB from a 17.5 GB to a
+  streaming every topic peaks at 242 to 288 MB from a 17.5 GB to a
   55.7 GB bag
 - 5 streaming health dimensions: rate stability, size anomalies, missing
   messages and time gaps, timestamp ordering, topic completeness
