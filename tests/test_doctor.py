@@ -606,6 +606,19 @@ class TestOnPath:
         assert "update-shell" not in r.fix_hint and "ensurepath" not in r.fix_hint
         assert str(install["exe"].parent) in r.fix_hint and '"${ZDOTDIR:-$HOME}/.zshrc"' in r.fix_hint
 
+    @pytest.mark.parametrize("parts,fix", [
+        ((".cache", "uv", "archive-v0", "Xy12"), "uv tool install rosbag-resurrector && uv tool update-shell"),
+        ((".local", "pipx", ".cache", "d059dc3"), "pipx install rosbag-resurrector && pipx ensurepath"),
+    ], ids=["uvx", "pipx run"])
+    def test_a_temporary_copy_never_goes_on_path_for_good(self, install, tmp_path, monkeypatch, parts, fix):
+        # Would catch: `echo 'export PATH=~/.cache/pipx/d059dc3/bin...' >> ~/.zshrc`, a folder pipx deletes later.
+        install["at"](tmp_path.joinpath(*parts), venv=True)
+        other = write_console_script_at(tmp_path / "other" / "bin")
+        monkeypatch.setenv("PATH", str(other.parent))
+        r = self.check()
+        assert r.status == "warn" and r.fix_hint == fix
+        assert r.detail.startswith(f"{other} comes first on PATH, not this temporary copy ({install['exe']})")
+
     def test_shadowed_venv_says_activate(self, install, tmp_path, monkeypatch):
         install["at"](install["prefix"], venv=True)
         other = write_console_script_at(tmp_path / "other" / "bin")
@@ -741,6 +754,21 @@ class TestBagConverters:
         assert (r.status, r.fix_hint) == ("warn", "sudo apt install ros-humble-rosbag2-storage-mcap")
         (nothing / "humble" / "share" / "rosbag2_storage_mcap").mkdir(parents=True)
         assert self.rows()["ROS 2 .db3 bags"].status == "pass"
+
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="a shell script")
+    @pytest.mark.parametrize("storages,status", [
+        ("{sqlite3,my_test_plugin}", "warn"), ("{mcap,sqlite3}", "pass"), ("STORAGE", "pass")])
+    def test_a_ros2_that_isnt_sourced_here_is_asked(self, nothing, monkeypatch, tmp_path, storages, status):
+        # Would catch: "ROS 2 .db3 bags OK" for a `ros2` that runs in a container without the MCAP
+        # plugin: AMENT_PREFIX_PATH isn't set here, and opening a .db3 then fails.
+        ros2 = tmp_path / "ros2"
+        ros2.write_text(f"#!/bin/sh\necho 'usage: ros2 bag record [-h] [-a] [-s {storages}] [-f {{s,a}}]'\n")
+        ros2.chmod(0o755)
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which",
+                            lambda name, **kw: str(ros2) if name == "ros2" else None)
+        monkeypatch.delenv("AMENT_PREFIX_PATH", raising=False)
+        assert self.rows()["ROS 2 .db3 bags"].status == status
 
 
 def write_console_script_at(folder):

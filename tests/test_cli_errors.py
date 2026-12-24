@@ -878,6 +878,22 @@ def test_index_frames_on_a_bag_that_wasnt_scanned(db, good_bag, monkeypatch):
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
 
 
+def test_index_frames_says_why_a_bag_isnt_indexed(tmp_path, good_bag, db, monkeypatch):
+    # Would catch: "Bag not indexed: cut.mcap. Run resurrector scan FOLDER first.", right after a
+    # scan that couldn't index it.
+    from resurrector.core.vision import FrameSearchEngine
+
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", lambda self, *a, **kw: [])
+    folder = tmp_path / "bags"
+    folder.mkdir()
+    shutil.copy(good_bag, folder / "good.mcap")
+    (folder / "cut.mcap").write_bytes(good_bag.read_bytes()[:5000])
+    assert _run("scan", folder, "--db", db).exit_code == 0
+    r = _run("index-frames", folder, "--db", db)
+    assert "Bag not indexed" not in r.output and "scan" not in r.stderr
+    assert "cut.mcap: it was cut off or damaged" in r.stderr and "mcap recover" in r.stderr
+
+
 def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # Would catch: "Run 'resurrector scan' first" on stdout, without the
     # path or the --db this command used.

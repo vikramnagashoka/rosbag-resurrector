@@ -113,7 +113,7 @@ class TestExportPrompt:
         out = tmp_path / "out"
         r = runner.invoke(app, ["export", str(bag), "-o", str(out)], input=f"1\n{msg_dir}\n")
         assert r.exit_code == 0, r.output
-        assert f"Next time pass --decoders {msg_dir}" in r.output.replace("\n", "")
+        assert f"Next time pass --decoders {msg_dir}" in r.output
         assert _files(out) == ["gizmo.parquet", "widget.parquet"]
 
     def test_a_bad_path_asks_again(self, bag, msg_dir, tmp_path):

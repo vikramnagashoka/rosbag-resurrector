@@ -10,7 +10,9 @@ import importlib
 import importlib.util
 import os
 import platform
+import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,7 +338,11 @@ def _shadow_fix(exe: Path, found: str) -> tuple[str, str]:
     The tool fixes (update-shell, ensurepath, a /usr/local/bin link) only add
     a folder that's already there, so they can't change the order.
     """
+    from resurrector.core.invocation import TEMPORARY_KINDS
+
     kind = _install_kind()
+    if kind in TEMPORARY_KINDS:  # its folder is gone tomorrow
+        return _path_fix(exe)
     env_fix = _env_fix(kind)
     if env_fix:
         return env_fix
@@ -409,7 +415,7 @@ def _check_on_path() -> CheckResult:
     resurrector.core.invocation), so this matters for typing the command by
     hand and for MCP host configs written with a bare name.
     """
-    from resurrector.core.invocation import shell_line, this_executable
+    from resurrector.core.invocation import TEMPORARY_KINDS, shell_line, this_executable
 
     name = "resurrector on PATH"
     me = this_executable()
@@ -424,8 +430,11 @@ def _check_on_path() -> CheckResult:
                            shell_line([sys.executable, "-m", "resurrector", "--help"]), tier="setup")
     if found:
         fix, note = _shadow_fix(me, found)
-        detail = f"{found} comes first on PATH, not this install ({me}); uninstall that copy"
-        if not _in_system_bin(me):
+        this = "temporary copy" if _install_kind() in TEMPORARY_KINDS else "install"
+        detail = f"{found} comes first on PATH, not this {this} ({me}); uninstall that copy"
+        if this == "temporary copy":
+            detail += " if you install this one"
+        elif not _in_system_bin(me):
             detail += ", or put this one first"
     else:
         fix, note = _path_fix(me)
@@ -452,6 +461,22 @@ def _check_ros1_converter() -> CheckResult:
     )
 
 
+def _ros2_writes_mcap(ros2: str) -> bool:
+    """Whether this ROS 2 has its MCAP plugin, which Humble's own packages leave out."""
+    # Where a sourced ROS 2 looks for its plugins.
+    prefixes = [Path(p) for p in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep) if p]
+    if prefixes:
+        return any((p / "share" / "rosbag2_storage_mcap").exists() for p in prefixes)
+    # Not sourced here, so `ros2` is a script that does it, or starts a container: ask it.
+    try:
+        said = subprocess.run([ros2, "bag", "record", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=20).stdout
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return True  # converting a bag then says what's wrong
+    storages = re.search(r"\{([^{}]*\bsqlite3\b[^{}]*)\}", said)
+    return storages is None or "mcap" in re.split(r"[,\s]+", storages[1])
+
+
 def _check_ros2_converter() -> CheckResult:
     from resurrector.ingest.convert import ros2_mcap_plugin, ros2_setup
 
@@ -464,8 +489,7 @@ def _check_ros2_converter() -> CheckResult:
             f"source {setup}" if setup else
             "Install ROS 2 and source its setup.bash (https://docs.ros.org/en/jazzy/Installation.html), or "
             "open the bag once on a machine that has it", tier="optional")
-    prefixes = [Path(p) for p in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep) if p]
-    if prefixes and not any((p / "share" / "rosbag2_storage_mcap").exists() for p in prefixes):
+    if not _ros2_writes_mcap(path):
         return CheckResult(feature, "warn", f"ros2 at {path} can't write MCAP yet",
                            f"sudo apt install {ros2_mcap_plugin()}", tier="optional")
     return CheckResult(feature, "pass", f"ros2 at {path}", tier="optional")

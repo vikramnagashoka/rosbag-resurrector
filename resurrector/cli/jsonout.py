@@ -118,4 +118,4 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
             e.strerror.lower() if e.strerror else str(e))
         _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(reason)}[/red]")
         raise typer.Exit(1)
-    _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]")
+    _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]", soft_wrap=True)

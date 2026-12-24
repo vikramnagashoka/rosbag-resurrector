@@ -756,7 +756,8 @@ def _print_qc(report, names: dict[str, str]) -> None:
         color = {"error": "red", "warning": "yellow", "info": "cyan"}[issue.severity]
         about = " ".join(x for x in (f"[{topics or issue.topic}]" if topics or issue.topic else "", bag) if x)
         console.print(f"{indent}[{color}]{issue.severity.upper()}[/{color}] "
-                      + rich_escape(f"[{issue.code}] {about + ' ' if about else ''}{issue.message}"))
+                      + rich_escape(f"[{issue.code}] {about + ' ' if about else ''}{issue.message}"),
+                      soft_wrap=True)  # some hold a path, or a command to paste
 
     console.print(
         f"\n[bold]Bag-side QC: {report.n_bags} bag(s)[/bold]  "
@@ -1269,7 +1270,7 @@ def export(
         emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
                   json_output, "Export summary")
         return
-    console.print(f"[green]Exported to {rich_escape(str(result_path))}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result_path))}[/green]", soft_wrap=True)
     if preset:
         console.print(f"[dim]Used preset: {rich_escape(preset)}[/dim]")
     if split_dict:
@@ -1432,7 +1433,7 @@ def publish(
     if result.dry_run:
         console.print(
             f"[yellow]Dry run[/yellow] — card written to {rich_escape(str(result.card_path))}. "
-            f"{result.n_files} file(s) would upload to {rich_escape(result.url)}"
+            f"{result.n_files} file(s) would upload to {rich_escape(result.url)}", soft_wrap=True
         )
         for name in result.files[:20]:
             note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
@@ -1440,7 +1441,7 @@ def publish(
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
-        console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]")
+        console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]", soft_wrap=True)
 
 
 @app.command()
@@ -1560,7 +1561,7 @@ def benchmark(
         baseline.write_text(json.dumps(values, indent=2), encoding="utf-8")
     if update_baseline:
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
-                      highlight=False)
+                      highlight=False, soft_wrap=True)
         if json_output:  # no report to write: the values just captured
             emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
         return
@@ -1840,7 +1841,7 @@ def report(
     console.print(
         f"[green]Report written to {rich_escape(str(out_path))}[/green]  "
         f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
-        f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
+        f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])", soft_wrap=True
     )
     if result.sections["narrative_note"]:
         err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
@@ -1922,7 +1923,7 @@ def contract_init(
     console.print(
         f"[green]Contract written to {rich_escape(str(output))}[/green] — "
         f"{len(c.topics)} topic(s), {len(c.tf_frames)} required TF frame(s), "
-        f"inferred from {len(resolved)} bag(s)."
+        f"inferred from {len(resolved)} bag(s).", soft_wrap=True
     )
     if unrated := [name for name, t in c.topics.items() if t.min_rate_hz is None]:
         more = f" and {len(unrated) - 5} more" if len(unrated) > 5 else ""
@@ -2316,7 +2317,7 @@ def watch(
                 raise _stop(f"Stopped watching. Can't write to the index: {index_trouble(db, e)} "
                             "Then start this again: it picks up what it missed.")
             show_traceback(e)
-            console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
+            console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]", soft_wrap=True)
 
     def up_to_date(scanned) -> bool:
         bag = OnDemandIndex(open_index).get_bag_by_path(scanned.path)
@@ -2341,7 +2342,8 @@ def watch(
             console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {rich_escape(scanned.path.name)}")
             index_bag(scanned)
 
-        console.print(f"[bold]Watching[/bold] {rich_escape(str(path))} (poll every {interval}s, {len(tried)} bag(s) in it)")
+        console.print(f"[bold]Watching[/bold] {rich_escape(str(path))} (poll every {interval}s, {len(tried)} bag(s) in it)",
+                      soft_wrap=True)
         console.print("[dim]Press Ctrl+C to stop[/dim]\n")
 
         while True:
@@ -2638,7 +2640,7 @@ def dataset_export(
                 _export_failed(e)
     finally:
         mgr.close()
-    console.print(f"[green]Exported to {rich_escape(str(result))}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
 
 
 @dataset_app.command("delete")
@@ -2857,14 +2859,14 @@ def export_frames_cmd(
                 target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
                 result = exporter.export_video(
                     bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
-                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
+                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
             else:
                 result = exporter.export_frames(
                     bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
                 with open(result / "timestamps.csv", encoding="utf-8") as f:
                     n = sum(1 for _ in f) - 1
                 console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
-                              f"{rich_escape(str(result))}[/green]")
+                              f"{rich_escape(str(result))}[/green]", soft_wrap=True)
     except ImportError as e:  # no OpenCV: the message ends with the command that adds it
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
@@ -2990,8 +2992,10 @@ def index_frames_cmd(
             progress.update(task, completed=done)
             if bag is None:
                 failed += 1
-                err_console.print(f"[yellow]Bag not indexed: {name}. "
-                                  f"Run {rich_escape(scan_cmd)} first.[/yellow]")
+                readable, why = _try_bag(bag_path)
+                if readable:  # else scan can't index it either
+                    why = f"Bag not indexed: {bag_path.name}. Run {scan_cmd} first."
+                err_console.print(f"[yellow]{rich_escape(why)}[/yellow]")
                 continue
 
             def show(topic_name: str, share: float) -> None:

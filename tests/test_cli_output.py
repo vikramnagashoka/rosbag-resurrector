@@ -104,7 +104,8 @@ def test_an_80_column_terminal_cuts_nothing(bags, terminal, command):
     r = terminal(*[a.format(**bags) for a in COMMANDS[command]])
     assert r.exit_code == 0, r.output
     assert "…" not in r.stdout
-    assert max(map(len, r.stdout.splitlines())) <= 80
+    # A finding holds a path or a command, so the terminal wraps it: a line break in it would be copied.
+    assert max(len(line) for line in r.stdout.splitlines() if not re.match(r" +(ERROR|WARNING|INFO) \[", line)) <= 80
     if command in ("info", "quicklook"):
         assert "1,200" in r.stdout and "2,400" in r.stdout and "100" in r.stdout
     if command == "list":  # the shortest names that differ, not two times run_0.mcap
@@ -176,6 +177,32 @@ def test_a_stream_that_cant_print_a_character(tmp_path, encoding, command):
     assert p.returncode == 0, p.stderr
     out = p.stdout.decode(encoding)
     assert "ft->.mcap" in out and "Traceback" not in p.stderr.decode(encoding)
+
+
+def test_what_you_copy_is_on_one_line(terminal, tmp_path, monkeypatch):
+    # Would catch: at 80 columns, line breaks inside `mcap recover <path>` from watch and qc, and
+    # inside the path an export went to: pasted, they are two commands or no file.
+    import time
+
+    folder = tmp_path / ("recordings_" + "x" * 60) / "a day"
+    bag = _bag(folder / "ok" / "run.mcap", topics=("/imu",))
+    cut = folder / "cut" / "run.mcap"
+    cut.parent.mkdir()
+    cut.write_bytes(bag.read_bytes()[:-60])
+    monkeypatch.setattr(time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
+    fix = f"mcap recover '{cut.resolve()}' -o fixed.mcap"
+    assert fix in terminal("watch", cut.parent).stdout and fix in terminal("qc", cut.parent.resolve()).stdout
+    assert fix in terminal("scan", cut.parent).stderr
+    assert f"Watching {folder} (poll" in terminal("watch", folder).stdout
+    out = folder / "out"
+    (folder / "m.json").write_text('[{"name": "message_count"}]')
+    for path, args in {
+        "imu": ("export", bag, "-t", "/imu", "-o", out / "imu"), "q.json": ("qc", bag, "--json", out / "q.json"),
+        "r.html": ("report", bag, "-o", out / "r.html"), "c.yaml": ("contract", "init", bag, "-o", out / "c.yaml"),
+        "b.json": ("benchmark", bag, "--metrics", folder / "m.json", "--baseline", out / "b.json", "--update-baseline"),
+    }.items():
+        r = terminal(*args)
+        assert r.exit_code == 0 and f" {out / path}" in r.stdout, r.output
 
 
 def _commands(typer_app, *path):
