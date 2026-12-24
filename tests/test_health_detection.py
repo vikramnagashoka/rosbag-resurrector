@@ -791,10 +791,15 @@ class TestTimesThatCantBeRight:
         assert r.topic_scores["/ok"].score == 100
 
     def test_a_simulation_that_starts_at_zero_is_fine(self):
-        """A message at 0 and the next one after an interval; several at 0 and
-        then 35 s in is a recorder that joined a running simulation."""
+        """A message at 0 and the next one after an interval, or a few log lines
+        while it's paused; several at 0 and then 35 s in is a recorder that
+        joined a running simulation."""
         t = np.arange(3000) * SEC // 100
-        assert self.of({"/a": t, "/b": t[::10]}).issues == []
+        paused = np.concatenate([np.zeros(12, np.int64), t[500:1500:100]])
+        r = self.of({"/a": t, "/b": t[::10], "/rosout": paused})
+        assert r.errors == [] and not any("log time 0" in i.message for i in r.issues)
+        late = self.of({"/a": np.concatenate([t, t[-1:] + 400 * 86_400 * SEC])})
+        assert "with --end 29.991, or" in late.recommendations[0]  # its one message at 0 is fine
         r = self.of({"/a": np.concatenate([np.zeros(5, np.int64), 35 * SEC + t])})
         assert [i.message for i in r.issues] == ["5 messages have log time 0: the recorder had no clock yet"]
         assert "--start 35.000" in r.recommendations[0]
@@ -805,6 +810,9 @@ class TestTimesThatCantBeRight:
         assert issue.severity is Severity.ERROR and issue.topic == "/a" and r.score < 100
         assert issue.message == "All 1000 messages have the same log time, so their rate and gaps can't be checked"
         assert "clock stood still" in r.recommendations[0]
+        both = self.of({"/a": np.concatenate([np.zeros(5, np.int64), np.full(1000, T0)])})
+        assert [i.message.split(":")[0] for i in both.issues] == [
+            "5 messages have log time 0", "All 1000 messages have the same log time, so their rate and gaps can't be checked"]
 
     @pytest.mark.parametrize("kind", FILES)
     def test_in_a_bag(self, tmp_path, kind):

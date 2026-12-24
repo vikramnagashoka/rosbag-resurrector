@@ -7,8 +7,8 @@ everything that lowers it:
 - Rate drops: a stretch where a topic published more slowly
 - Out-of-order timestamps: a log time that steps back in the file, and a
   ``header.stamp`` that steps back on types that start with a Header
-- Log times that can't be right: 0, weeks from the rest of the bag, or the
-  same for every message
+- Log times that can't be right: 0, a month or more from the rest of the bag,
+  or the same for every message
 - Topics that start late, end early or recorded nothing
 - Message size anomalies
 
@@ -489,7 +489,7 @@ def _judge(state: TopicHealthState, config: HealthConfig, final: bool = False) -
             _check_sizes(state, times, sizes, config)
         state.count += len(times)
         state.zeros += len(times) - np.count_nonzero(times)
-        if state.zeros > 1:  # no clock yet: a simulation that starts at 0 has one such message a topic
+        if state.zeros > 1:  # no clock yet, or a paused simulation: no rate to judge
             times = times[times != 0]
         times = np.sort(times)
         _note_eras(state, times[times != 0])
@@ -558,9 +558,10 @@ def _real_span(states: Iterable[TopicHealthState]) -> tuple[int, int] | None:
 
 def _unset(state: TopicHealthState, first: int) -> int:
     """How many messages have log time 0 because the recorder had no clock
-    yet. ``first`` is the bag's first real time: one message at 0 and the
-    next soon after is how a simulation starts."""
-    return state.zeros if state.zeros > 1 or first > _FAR_NS else 0
+    yet. ``first`` is the bag's first real time. A simulation starts at 0,
+    with one message a topic, or with several while it's paused; what comes
+    a second or more later then is a recorder that joined one."""
+    return state.zeros if first > _FAR_NS or (state.zeros > 1 and first > 10**9) else 0
 
 
 def _check_order(state: TopicHealthState, times: np.ndarray, stamps: np.ndarray) -> None:
@@ -1048,7 +1049,7 @@ def _order_result(
 ) -> tuple[HealthResult, float]:
     check = "timestamp_ordering"
     if state.stopped:
-        return _result(check, 0, [HealthIssue(
+        return _result(check, 0, [*wrong_times, HealthIssue(
             check, Severity.ERROR,
             f"All {state.dated} messages have the same log time, so their rate and gaps can't be checked",
             topic=topic, **_span_of(state.first_ts, state.last_ts),
@@ -1416,7 +1417,8 @@ def _recommendations(
         start, end = ((ns - bag_start_ns) // 10**6 / 1000 for ns in real_span)
         times = [s.eras for s in states.values()]
         after = any(e and e[-1][1] > real_span[1] for e in times)
-        before = any(s.zeros for s in states.values()) or any(e and e[0][0] < real_span[0] for e in times)
+        before = (any(_unset(s, real_span[0]) for s in states.values())
+                  or any(e and e[0][0] < real_span[0] for e in times))
         options = [f"--start {start:.3f}"] * before + [f"--end {end + 0.001:.3f}"] * after
         recs.append(f"{named(wrong)}: log times that can't be right. The recorder's clock was wrong or not set yet "
                     "(with use_sim_time, before the first /clock). Leave those messages out: export or trim with "
