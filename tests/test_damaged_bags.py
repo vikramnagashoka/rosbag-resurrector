@@ -13,11 +13,13 @@ from __future__ import annotations
 import re
 import struct
 import zlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from mcap.reader import make_reader
+from mcap.records import Message
 from mcap.writer import CompressionType, IndexType, Writer
 from typer.testing import CliRunner
 
@@ -196,7 +198,95 @@ def test_a_bag_without_checksums_says_so(bag, tmp_path):
     assert "no checksums" not in cli("health", bag).output
     plain = write_bag(tmp_path / "plain.mcap", enable_crcs=False)
     assert not BagFrame(plain).has_checksums
-    assert "stores no checksums" in cli("health", plain).output
+    assert "stores no chunk checksums" in cli("health", plain).output
+
+
+def changed(monkeypatch, path, at=400, **fields):
+    """A bag without checksums whose ``at``-th message has other ``fields``
+    than its index: what a flipped bit in its record leaves."""
+    write, n = Message.write, []
+
+    def damaged_write(message, stream):
+        n.append(message)
+        write(replace(message, **fields) if len(n) == at else message, stream)
+
+    options = {"enable_crcs": False, **fields.pop("writer")}
+    with monkeypatch.context() as m:
+        m.setattr(Message, "write", damaged_write)
+        return write_bag(path, **options)
+
+
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("fields, why", [
+    ({"log_time": 2**63 + 5}, "another time"),
+    ({"log_time": START + 9 * 10**9}, "another time"),  # a second past the bag's end
+    ({"log_time": START}, "another time"),
+    ({"channel_id": 2}, "isn't there"),  # /b's
+    ({"channel_id": 77}, "isn't there"),  # nobody's
+], ids=["year 2262", "past the end", "at the start", "other topic", "no topic"])
+def test_a_changed_time_or_topic_shows_without_checksums(tmp_path, monkeypatch, compression, fields, why):
+    """Would have caught: a crash in health, a row in the year 2316, and a
+    message that left its topic without a word. rosbag2 writes no checksums,
+    but each chunk's index holds the times and topics a second time."""
+    path = changed(monkeypatch, tmp_path / "run.mcap", **fields, writer={"compression": compression})
+    bf = BagFrame(path)
+    reads = {
+        "one topic": bf["/a"].to_polars, "health": bf.health_report, "sync": lambda: bf.sync(["/a", "/b"]),
+        "streaming": lambda: bf.sync(["/a", "/b"], engine="streaming"),
+        "export": lambda: bf.export(format="csv", output=str(tmp_path / "out")),
+    }
+    for how, read in reads.items():
+        with pytest.raises(DamagedBagError, match=why) as e:
+            read()
+        assert str(path) in str(e.value) and "s to " in str(e.value), how
+    assert not (tmp_path / "out").exists()
+    assert bf["/b"].to_polars().height == 80  # its own messages are all where its index says
+    last = bf.time_slice(e.value.end_sec, bf.duration_sec)["/a"].to_polars()
+    assert last.height and last["x"][-1] == 799
+
+
+@pytest.mark.parametrize("fields, why", [
+    ({"channel_id": 77}, "on a channel the bag doesn't have"),
+    ({"channel_id": 2}, "messages of /a where its index counts 800"),
+])
+def test_a_changed_topic_shows_in_a_file_without_chunks(tmp_path, monkeypatch, fields, why):
+    path = changed(monkeypatch, tmp_path / "run.mcap", **fields, writer={"use_chunking": False})
+    for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
+        with pytest.raises(DamagedBagError, match=why):
+            read()
+
+
+def flip(path, find, at, value):
+    """Overwrite a byte of the file's last ``find``, ``at`` bytes into it."""
+    data = bytearray(path.read_bytes())
+    data[data.rindex(find) + at] = value
+    path.write_bytes(bytes(data))
+
+
+def test_an_index_without_a_checksum_is_checked_against_the_file(tmp_path):
+    """Would have caught: "This is a bug in Resurrector" for an entry that
+    points past the end of the file, and a chunk nobody missed."""
+    path = write_bag(tmp_path / "run.mcap", enable_crcs=False)
+    good = path.read_bytes()
+    ci = summary(path).chunk_indexes[1]
+    entry = struct.pack("<QQQ", ci.message_start_time, ci.message_end_time, ci.chunk_start_offset)
+    flip(path, entry, 16 + 6, 1)  # the chunk starts 280 TB into the file
+    with pytest.raises(UnreadableBagError, match="no usable index.*mcap recover"):
+        BagFrame(path).metadata
+    path.write_bytes(good)
+    flip(path, entry, -9, 0x3F)  # not a chunk index record any more, so it is skipped
+    for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
+        with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages and leads to"):
+            read()
+
+
+def test_bags_without_checksums_read_as_ever(tmp_path):
+    """The comparison with the index finds nothing to say about a good bag."""
+    want = BagFrame(write_bag(tmp_path / "crc.mcap"))["/a"].to_polars()
+    for i, options in enumerate([{"compression": c} for c in CODECS] + [{"use_chunking": False}]):
+        bf = BagFrame(write_bag(tmp_path / f"{i}.mcap", enable_crcs=False, **options))
+        assert bf["/a"].to_polars().equals(want) and bf["/b"].to_polars().height == 80
+        assert bf.health_report().score == 100
 
 
 def test_a_damaged_index_is_an_error(bag):

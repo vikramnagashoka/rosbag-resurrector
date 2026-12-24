@@ -125,8 +125,13 @@ def _summary(f, reader):
             return hit
     with _unreadable(f):
         summary = reader.get_summary()
-        if summary is not None and not _summary_intact(f):
-            raise ValueError("the index doesn't match its checksum")
+        if summary is not None:
+            intact = _summary_intact(f)
+            if intact is False:
+                raise ValueError("the index doesn't match its checksum")
+            summary.unchecked = intact is None
+            if summary.unchecked and not fast_mcap.index_holds_up(summary, os.fstat(f.fileno()).st_size):
+                raise ValueError("the index lists data the file doesn't have")
     if summary is None:
         raise UnreadableBagError(f.name, ValueError("it has no index"))
     if summary.statistics and summary.statistics.channel_count > len(summary.channels):
@@ -146,13 +151,13 @@ def _summary(f, reader):
 _FOOTER = struct.Struct("<BQQQI8s")  # opcode, length, summary start, summary offsets, CRC, magic
 
 
-def _summary_intact(f) -> bool:
-    """Whether the index matches the CRC in the file's footer (True if it stores none)."""
+def _summary_intact(f) -> bool | None:
+    """Whether the index matches the CRC in the file's footer (None if it stores none)."""
     end = f.seek(-_FOOTER.size, os.SEEK_END)
     footer = f.read(_FOOTER.size)
     _, _, start, _, crc, _ = _FOOTER.unpack(footer)
     if not crc or not start:
-        return True
+        return None
     f.seek(start)
     # The CRC covers the footer too, up to the CRC itself.
     return zlib.crc32(footer[:-12], zlib.crc32(f.read(end - start))) == crc
@@ -188,8 +193,8 @@ def _unreadable(f):
         yield
     except UnreadableBagError:
         raise
-    except (McapError, struct.error, ValueError) as e:
-        raise UnreadableBagError(f.name, e) from e
+    except (McapError, struct.error, ValueError, OverflowError, MemoryError) as e:
+        raise UnreadableBagError(f.name, e) from e  # a damaged length asks for any amount
     except OSError as e:
         # The reader seeks back from the end, past the start of a tiny file.
         if e.errno != errno.EINVAL:
@@ -224,7 +229,7 @@ def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_t
 
 def _unknown_channel(f, summary, log_time: int) -> UnreadableBagError:
     return fast_mcap.damaged(
-        f.name, summary, ValueError("a message there is on a channel the bag doesn't have"), log_time, log_time)
+        f.name, summary, ValueError(fast_mcap.NO_CHANNEL), log_time, log_time)
 
 
 def _rate_hz(count: int, span_sec: float) -> float | None:
@@ -484,7 +489,7 @@ class MCAPParser:
             failures.close()
 
     def has_checksums(self) -> bool:
-        """Whether the file stores checksums of its data. Without them (rosbag2
+        """Whether the file stores a checksum of each chunk. Without them (rosbag2
         writes none by default) a changed byte can't be told from a real value."""
         with open(self.path, "rb") as f:
             return fast_mcap.has_checksums(f, _summary(f, _reader(f)))

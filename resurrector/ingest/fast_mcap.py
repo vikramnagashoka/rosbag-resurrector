@@ -35,8 +35,11 @@ uncompressed one whose topics are all read one by one (an export, a sync), once.
 That costs one crc32 pass over the data. Two cases go unchecked: some topics of an
 uncompressed chunk, where the check would mean reading the other topics too
 (a camera's megabytes for an IMU's kilobytes: 5 times as long), and chunks
-without a CRC, which is how rosbag2 records by default. A chunk that fails its CRC or doesn't parse
-raises :class:`~resurrector.core.exceptions.DamagedBagError`.
+without a CRC, which is how rosbag2 records by default. The messages read from one of those
+are compared with its message index, which holds each one's time, place and channel a second
+time (:func:`_agree`): none goes missing or changes its time without a word, and only a changed
+value inside a message can't be seen. A chunk that fails its CRC, doesn't parse or lost a
+message raises :class:`~resurrector.core.exceptions.DamagedBagError`.
 """
 
 from __future__ import annotations
@@ -46,8 +49,11 @@ import os
 import struct
 import sys
 import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import repeat
+from operator import itemgetter
 from typing import IO, Iterable, Iterator, NamedTuple
 
 from mcap.records import ChunkIndex
@@ -74,6 +80,7 @@ TIME_LIMIT = 2 ** 63
 # One chunk's wanted messages:
 # (log_time, position, channel_id, sequence, publish_time, data, size, data_offset).
 _Entry = tuple
+_TIME, _CID = itemgetter(0), itemgetter(2)
 
 # A record is read only up to its prefix when that saves more than this.
 _PREFIX_SLACK = 4096
@@ -121,6 +128,8 @@ def _advise(fd: int, offset: int, length: int) -> None:
         _advise = lambda fd, offset, length: None  # unsupported here; stop trying
 
 SUPPORTED_COMPRESSION = ("", "zstd", "lz4")
+
+NO_CHANNEL = "a message there is on a channel the bag doesn't have"
 
 
 class RawMessage(NamedTuple):
@@ -182,6 +191,21 @@ def can_read(summary) -> bool:
     )
 
 
+def index_holds_up(summary, file_size: int) -> bool:
+    """Whether every chunk index entry points inside the file, at an index of
+    a channel it has. For a file whose summary has no CRC to tell."""
+    for ci in summary.chunk_indexes:
+        end = ci.chunk_start_offset + ci.chunk_length
+        until = end + ci.message_index_length
+        if (ci.chunk_start_offset < _MAGIC_SIZE or until > file_size
+                or ci.compression == "" and ci.uncompressed_size > ci.chunk_length):
+            return False
+        for cid, at in ci.message_index_offsets.items():
+            if cid not in summary.channels or not end <= at < until:
+                return False
+    return True
+
+
 def _chunks(f: IO[bytes], summary) -> list:
     """The file's chunk index, or what :func:`_find_chunks` makes up for it (once)."""
     if summary.chunk_indexes:
@@ -201,7 +225,7 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     """
     fd = f.fileno()
     out: list = []
-    n_messages = 0
+    counts: Counter[int] = Counter()  # messages per channel
     start, first, last, channels = -1, 0, 0, set()  # the open span; start -1: none
     damage = ""
     pos = _MAGIC_SIZE
@@ -217,7 +241,12 @@ def _find_chunks(f: IO[bytes], summary) -> list:
             pos = at + _RECORD.size + length
             if op == _OP_MESSAGE:
                 cid, _, t, _ = _MESSAGE.unpack_from(buf, i + _RECORD.size)
-                n_messages += 1
+                counts[cid] += 1
+                if cid not in summary.channels:
+                    # It belonged to one of the bag's topics: no read may leave it out.
+                    close(at)
+                    out.append(_Span(at, pos - at, t, t, frozenset(summary.channels), NO_CHANNEL))
+                    continue
                 if start < 0:
                     start, first, last = at, t, t
                 elif t < first:
@@ -235,18 +264,26 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     except _Unreadable as e:
         damage = str(e)
     close(pos)
-    since = max((c.message_end_time for c in out), default=0)
+    since = max((c.message_end_time for c in out if not getattr(c, "damage", "")), default=0)
     stats = summary.statistics
-    if (not damage and stats and stats.message_count != n_messages
-            and all(isinstance(c, _Span) for c in out)):
-        damage = f"it holds {n_messages:,} messages where its index counts {stats.message_count:,}"
+    affected = frozenset(summary.channels)
+    if not damage and stats and all(isinstance(c, _Span) and not c.damage for c in out):
+        n, listed = sum(counts.values()), stats.channel_message_counts
+        if stats.message_count != n:
+            damage = f"it holds {n:,} messages where its index counts {stats.message_count:,}"
+        elif listed:
+            affected = frozenset(cid for cid in summary.channels if counts[cid] != listed.get(cid, 0))
+            if affected:
+                cid = min(affected)
+                damage = (f"it holds {counts[cid]:,} messages of {summary.channels[cid].topic} "
+                          f"where its index counts {listed.get(cid, 0):,}")
         since = 0
     if damage:
         if stats:
             since, until = max(since, stats.message_start_time), stats.message_end_time
         else:
             until = since
-        out.append(_Span(pos, 0, since, max(since, until), frozenset(summary.channels), damage))
+        out.append(_Span(pos, 0, since, max(since, until), affected, damage))
     return out
 
 
@@ -354,6 +391,7 @@ def _iterate(
     if PREFETCH > 0 and n_chunks > 1 and ram and os.fstat(fd).st_size > ram:
         pool = ThreadPoolExecutor(PREFETCH, thread_name_prefix="mcap-read")
     pending: dict[int, object] = {}
+    n_read = [0]
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
 
     def load(ci) -> list[_Entry]:
@@ -376,9 +414,11 @@ def _iterate(
                 if j not in pending:
                     pending[j] = pool.submit(load, chunks[j])
             future = pending.pop(idx, None)
-            if future is not None:
-                return future.result()
-        return load(chunks[idx])
+            entries = future.result() if future is not None else load(chunks[idx])
+        else:
+            entries = load(chunks[idx])
+        n_read[0] += len(entries)
+        return entries
 
     try:
         if file_order:
@@ -386,6 +426,13 @@ def _iterate(
                 yield from read(i)
         else:
             yield from _merge(chunks, read)
+        if start_time is None and end_time is None and getattr(summary, "unchecked", False) and summary.statistics:
+            counts = summary.statistics.channel_message_counts
+            listed = sum(n for cid, n in counts.items() if wanted is None or cid in wanted)
+            if n_read[0] < listed:
+                raise damaged(f.name, summary, ValueError(
+                    f"its index counts {listed:,} messages and leads to {n_read[0]:,}"
+                ), summary.statistics.message_start_time, summary.statistics.message_end_time)
     except _BadChunk as e:
         raise damaged(f.name, summary, e, e.ci.message_start_time, e.ci.message_end_time) from e
     except _BadTime as e:
@@ -626,12 +673,12 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
             e for e in entries
             if (start_time is None or e[0] >= start_time) and (end_time is None or e[0] < end_time)
         ]
-    if ci.message_end_time >= TIME_LIMIT and any(e[0] >= TIME_LIMIT for e in entries):
-        raise _BadTime(entries)
     # (log_time, position) is unique within a chunk, so tuple order never reaches
     # the data. Near-linear: recordings are almost always already in order.
     if sort:
         entries.sort()
+    if entries and (entries[-1] if sort else max(entries))[0] >= TIME_LIMIT:
+        raise _BadTime(entries)
     return entries
 
 
@@ -661,20 +708,67 @@ def _chunk_entries(fd: int, ci, wanted, prefix=None, check=False) -> list[_Entry
     records = memoryview(chunk)[head:head + records_len]
     if len(records) != records_len:
         raise _Unreadable("it is cut short")
+    _, _, size, crc, _ = _CHUNK.unpack_from(chunk, _RECORD.size)
+    if size != ci.uncompressed_size:  # one of the two is damaged, and it's what gets allocated
+        raise _Unreadable("it hasn't the size its index says")
     if compression:
-        records = memoryview(_decompress(compression, records, ci.uncompressed_size))
-    (crc,) = _CHUNK_CRC.unpack_from(chunk, _CHUNK_CRC_AT)
+        records = memoryview(_decompress(compression, records, size))
     if crc and zlib.crc32(records) != crc:
         raise _Unreadable("its checksum doesn't match")
-    if partial:
+    index = b""
+    if ci.message_index_length and (partial or not crc):
         index = os.pread(fd, ci.message_index_length, ci.chunk_start_offset + ci.chunk_length)
+    if partial:
         try:
-            return _messages_at(records, _index_offsets(index, ci, wanted), wanted)
+            entries = _messages_at(records, _index_offsets(index, ci, wanted), wanted)
+            if crc or _agree(entries, index, ci, wanted):
+                return entries
         except (_Unreadable, struct.error):
             pass  # the index is damaged, the records may be fine: go through them all
     if prefix and not compression:
-        return _scan_prefixes(records, wanted, records_at, prefix)
-    return _scan(records, wanted, records_at if not compression else None)
+        entries = _scan_prefixes(records, wanted, records_at, prefix)
+    else:
+        entries = _scan(records, wanted, records_at if not compression else None)
+    if index and not crc:
+        _agree(entries, index, ci, wanted)
+    return entries
+
+
+def _agree(entries: list[_Entry], index: bytes, ci, wanted) -> bool:
+    """Whether a chunk's messages are the ones its message index lists: the
+    same times, places and channels.
+
+    Raises :class:`_Unreadable` when a listed message is missing or has
+    another time, unless it's the index that is damaged: one that doesn't
+    parse, lists a time its chunk doesn't have, or points beside a message
+    that is there."""
+    base = ci.chunk_start_offset + ci.chunk_length
+    try:
+        pairs = {cid: _index_pairs(index, at - base, cid) for cid, at in ci.message_index_offsets.items()
+                 if wanted is None or cid in wanted}
+    except (_Unreadable, struct.error):
+        return False
+    # One changed time or channel changes a sum, and three sums cost a third
+    # of comparing the messages one by one, on every message of a recording.
+    if (len(entries) == sum(map(len, pairs.values())) // 2
+            and sum(map(_CID, entries)) == sum(len(p) // 2 * cid for cid, p in pairs.items())
+            and sum(map(_TIME, entries)) == sum(sum(p[::2]) for p in pairs.values())):
+        return True
+    listed = {(t, pos, cid) for cid, p in pairs.items() for t, pos in zip(p[::2], p[1::2])}
+    found = {e[:3] for e in entries}
+    others = found - listed
+    time_at = {(pos, cid): t for t, pos, cid in others}
+    times = Counter((t, cid) for t, _, cid in others)
+    lo, hi = ci.message_start_time, ci.message_end_time
+    for t, pos, cid in sorted(listed - found):
+        read = time_at.get((pos, cid))
+        if read is None:
+            if not times[t, cid]:
+                raise _Unreadable("a message its index lists isn't there")
+            times[t, cid] -= 1  # it's there, but not where the index says
+        elif lo <= t <= hi or not lo <= read <= hi:
+            raise _Unreadable("a message there has another time than its index says")
+    return False
 
 
 def _span_entries(fd: int, span: _Span, wanted, prefix=None) -> list[_Entry]:
@@ -763,10 +857,10 @@ def _index_entries(index: bytes, pos: int, cid: int) -> tuple[int, int]:
     return pos + _RECORD.size + _INDEX_HEAD.size, nbytes
 
 
-def _indexed(index: bytes, pos: int, cid: int) -> tuple[int, ...]:
-    """The record offsets in channel ``cid``'s message index."""
+def _index_pairs(index: bytes, pos: int, cid: int) -> tuple[int, ...]:
+    """Channel ``cid``'s message index: log time, record offset, log time, ..."""
     at, nbytes = _index_entries(index, pos, cid)
-    return struct.unpack_from(f"<{nbytes // 8}Q", index, at)[1::2]
+    return struct.unpack_from(f"<{nbytes // 8}Q", index, at)
 
 
 def _index_offsets(index: bytes, ci, wanted) -> list[int]:
@@ -776,7 +870,7 @@ def _index_offsets(index: bytes, ci, wanted) -> list[int]:
     mine: list[int] = []
     for cid, at in ci.message_index_offsets.items():
         if cid in wanted:
-            mine.extend(_indexed(index, at - base, cid))
+            mine.extend(_index_pairs(index, at - base, cid)[1::2])
     mine.sort()
     if len(set(mine)) != len(mine) or (mine and mine[-1] >= ci.uncompressed_size):
         raise _Unreadable("its message index is damaged")
@@ -825,7 +919,7 @@ def _read_indexed_uncompressed(fd: int, ci, records_at: int, wanted, prefix=None
         nxt = bounds[at[pos] + 1]
         limit = None
         if prefix:
-            want = prefix.get(owner[pos])
+            want = prefix.get(owner[pos][0])
             if want is not None and nxt - pos > _MESSAGE_HEAD + want + _PREFIX_SLACK:
                 limit = _MESSAGE_HEAD + want
         if limit is not None:
@@ -860,7 +954,7 @@ def _read_indexed_uncompressed(fd: int, ci, records_at: int, wanted, prefix=None
                 raise _Unreadable("its message index is damaged")
             cid, seq, log_time, publish_time = unpack_message(buf, rel + 9)
             end = rel + 9 + length
-            if cid != owner[pos] or (end > n_buf and not cut):
+            if (cid, log_time) != owner[pos] or (end > n_buf and not cut):
                 raise _Unreadable("its message index is damaged")
             out.append((log_time, pos, cid, seq, publish_time,
                         buf[rel + _MESSAGE_HEAD:end], length - 22,
@@ -868,19 +962,20 @@ def _read_indexed_uncompressed(fd: int, ci, records_at: int, wanted, prefix=None
     return out
 
 
-def _index_owners(index: bytes, ci, wanted) -> tuple[list[int], list[int], dict[int, int]]:
+def _index_owners(index: bytes, ci, wanted) -> tuple[list[int], list[int], dict[int, tuple[int, int]]]:
     """(every indexed record offset, the wanted channels' offsets), both
-    sorted, and each wanted offset's channel id."""
+    sorted, and each wanted offset's ``(channel id, log time)``."""
     base = ci.chunk_start_offset + ci.chunk_length
     every: list[int] = []
     mine: list[int] = []
-    owner: dict[int, int] = {}
+    owner: dict[int, tuple[int, int]] = {}
     for cid, at in ci.message_index_offsets.items():
-        offsets = _indexed(index, at - base, cid)
+        pairs = _index_pairs(index, at - base, cid)
+        offsets = pairs[1::2]
         every.extend(offsets)
         if cid in wanted:
             mine.extend(offsets)
-            owner.update(dict.fromkeys(offsets, cid))
+            owner.update(zip(offsets, zip(repeat(cid), pairs[::2])))
     every.sort()
     mine.sort()
     return every, mine, owner

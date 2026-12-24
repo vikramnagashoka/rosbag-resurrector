@@ -959,7 +959,7 @@ The converted copy stays beside the recording under its whole name (`run.bag.mca
 
 ### Damaged bags
 
-Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`, an export or sync of all its topics), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. Two cases can't be checked: a bag recorded without checksums, as `ros2 bag record` does by default (`health` says so), and reading only some topics of an uncompressed bag, where the check would mean reading the other topics as well. Run `resurrector health` on such a bag before you use its values.
+Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`, an export or sync of all its topics), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. A message that is missing, or whose time isn't the one the bag's index has for it, is an error with or without checksums. Two cases can't be checked for a changed value inside a message: a bag recorded without chunk checksums, as `ros2 bag record` does by default (`health` says so), and reading only some topics of an uncompressed bag, where the check would mean reading the other topics as well. Run `resurrector health` on such a bag before you use its values.
 
 A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
 
