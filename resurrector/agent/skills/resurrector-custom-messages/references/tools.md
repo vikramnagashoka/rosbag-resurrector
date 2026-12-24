@@ -37,8 +37,8 @@ the working folder. ``query`` filters with ``topic:/imu/data``,
 ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
 plain text, which matches the path. ``topic:`` and plain text always work.
 The others read the index that ``resurrector scan`` fills: ``not_in_index``
-counts the bags it can't answer for, and all of them are skipped (and
-reported) when the index is missing or held by another process. Walks at
+counts the bags it can't answer for (``unreadable`` names the ones no scan
+can add, and why), and all filters are skipped (and reported) when the index is missing or held by another process. Walks at
 most 5,000 files per call. Returns bag paths to pass to the other tools.
 Health scores appear once health_check has run on a bag.
 
@@ -165,7 +165,7 @@ row-wise Polars expression works too, and has functions:
 ``(pl.col("orientation.z").abs() > 0.5) & pl.col("status").is_not_null()``.
 Methods that look across rows (rolling, shift, diff, cum_*, mean, over)
 are rejected. NaN never matches a comparison; ``nan_messages_skipped``
-counts the messages that had one, and ``pl.col("x").is_nan()`` finds
+counts the messages left out for one, and ``pl.col("x").is_nan()`` finds
 them. Consecutive matching messages form one interval, also across
 chunk boundaries; intervals shorter than ``min_duration_ms`` are dropped.
 Returns start/end seconds from the bag's first message and message counts.
@@ -249,7 +249,8 @@ interpolation across longer gaps, come out as NaN. Writes the table in
 chunks.
 Returns the Parquet path, row count, ``match_rate`` (the share of rows
 where each topic has a value; NaN isn't one), and a preview: the first
-five rows, up to 12 columns.
+five rows, up to 12 columns. ``result.json`` in the same folder has
+every list whole, for a sync of many topics.
 Columns are ``<topic>__<field>``, with ``/`` in the topic as ``_``;
 ``column_prefixes`` says which is which when two topics would share one.
 ``fields_left_out`` names data that is never a column (long lists,

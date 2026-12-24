@@ -196,6 +196,14 @@ class TestNaNAndBadMessages:
         r = ok("find_events", {"bag": robot, "topic": "/fix", "where": "latitude > 0"}, ctx)
         assert "nan_messages_skipped" not in r
 
+    def test_a_message_in_an_event_isnt_counted_as_skipped(self, robot, ctx):
+        """is_nan() | (x > 0.9) reported messages as skipped beside the event that held them."""
+        x = 'pl.col("data")'
+        r = ok("find_events", {"bag": robot, "topic": "/x", "where": f"{x}.is_nan() | ({x} > 0.9)", "start": 18}, ctx)
+        assert [e["messages"] for e in r["events"]] == [200] and "nan_messages_skipped" not in r
+        r = ok("find_events", {"bag": robot, "topic": "/x", "where": f"({x} > 0.9) | ({x}.is_nan() & ({x} > 2))"}, ctx)
+        assert r["nan_messages_skipped"] == 400
+
     def test_infinities_are_counted_and_dont_hide_the_range(self, tmp_path, ctx):
         values = [math.inf, -math.inf, 1.5, 2.5, math.nan]
         bag = write_typed_bag(tmp_path / "i.mcap", {"/x": FLOAT},
@@ -430,6 +438,125 @@ def test_following_the_hints_reaches_everything(crowded, ctx):
     assert set(more["fields"]) == set(rest)
 
 
+@pytest.mark.parametrize("name,args", [(n, a) for n, a, _ in CROWDED] + [
+    ("sync_topics", {"bag": "many", "topics": "all"}), ("export", {"bag": "many"})],
+    ids=lambda v: v if isinstance(v, str) else "")
+def test_every_hint_gets_the_rest_at_a_small_budget(crowded, ctx, monkeypatch, name, args):
+    """sync_topics said "Output was trimmed to fit the agent budget", which names nothing to do."""
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "4096")
+    args = {k: crowded.get(v, v) if isinstance(v, str) else v for k, v in args.items()}
+    if args.get("topics") == "all":
+        args["topics"] = [f"/s/{k:03d}" for k in range(250)]
+    r = ok(name, args, ctx)
+    assert check_lists(r, name)
+    assert budget.TRIM_HINT not in json.dumps({k: v for k, v in r.items() if k != "budget"})
+
+
+def test_a_sync_of_many_topics_keeps_every_list_whole_in_a_file(crowded, ctx, monkeypatch):
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", "4096")
+    names = [f"/s/{k:03d}" for k in range(250)]
+    r = ok("sync_topics", {"bag": crowded["many"], "topics": names, "tolerance_ms": 1}, ctx)
+    assert len(r["match_rate"]) < 250 and "result.json" in r["match_rate_hint"]
+    whole = json.loads((Path(r["path"]).parent / "result.json").read_text())
+    assert whole["topics"] == names and len(whole["match_rate"]) == 250
+    assert dict(list(whole["match_rate"].items())[:len(r["match_rate"])]) == r["match_rate"]
+    assert (Path(r["path"]).parent / whole["path"]).samefile(r["path"])
+
+
+# ---------------------------------------------------------------- AGT-01: what the core logs reaches the agent
+
+
+class TestNotes:
+    IDS = ("robot_msgs/msg/Ids", "uint64 id\nuint64 stamp\n")
+
+    def bag(self, path, topics):
+        return write_typed_bag(path, {"/base": FLOAT, **{t: self.IDS for t in topics}},
+                               [(i * 10 * MS, "/base", {"data": 1.0}) for i in range(20)]
+                               + [(i * 20 * MS + 1, t, {"id": 2**60 + i, "stamp": T0 + i}) for i in range(10) for t in topics])
+
+    def test_a_sync_that_rounds_integers_says_so(self, tmp_path, ctx):
+        """Would catch: 2**60 + 1 read back as 2**60, with the only word about it on stderr."""
+        bag = self.bag(tmp_path / "n.mcap", ["/hw"])
+        r = ok("sync_topics", {"bag": bag, "topics": ["/base", "/hw"]}, ctx)
+        (note,) = r["notes"]
+        assert "/hw has integers beyond +/-2**53 in id, stamp" in note and "make /hw the anchor" in note
+        assert json.loads((Path(r["path"]).parent / "result.json").read_text())["notes"] == [note]
+        assert "notes" not in ok("sync_topics", {"bag": bag, "topics": ["/base", "/hw"], "anchor": "/hw"}, ctx)
+
+    def test_an_export_names_the_topics_it_left_out(self, tmp_path, ctx):
+        from tests.fixtures.undecodable_bag import write_undecodable_bag
+
+        bag = write_undecodable_bag(tmp_path / "u.mcap")
+        r = ok("export", {"bag": bag, "skip_undecodable": True}, ctx)
+        assert any("Left out" in n and "can't be decoded" in n for n in r["notes"]), r
+
+    def test_notes_are_bounded(self, tmp_path, ctx):
+        topics = [f"/hw_{k:02d}" for k in range(15)]
+        r = ok("sync_topics", {"bag": self.bag(tmp_path / "m.mcap", topics), "topics": ["/base", *topics]}, ctx)
+        assert len(r["notes"]) == tools.NOTE_CAP and r["notes_total"] == 15 and "result.json" in r["notes_hint"]
+        assert len(json.loads((Path(r["path"]).parent / "result.json").read_text())["notes"]) == 15
+
+    def test_only_the_calls_own_warnings_and_not_twice(self, monkeypatch, robot, ctx):
+        """The MCP server runs calls at the same time on one logger."""
+        import logging
+
+        log = logging.getLogger("resurrector.core.sync")
+
+        def fake(bag: str) -> dict:
+            log.warning("%s was cut", "x" * 900)
+            for _ in range(3):
+                log.warning("said once")
+            log.warning("%s has %s.", "/a", "no messages")  # the result's no_messages says it
+            other = threading.Thread(target=log.warning, args=("another call's",))
+            other.start()
+            other.join()
+            return {"no_messages": ["/a"]}
+
+        monkeypatch.setitem(tools.REGISTRY, "bag_summary", tools.ToolSpec("bag_summary", fake, True, False))
+        notes = ok("bag_summary", {"bag": robot}, ctx)["notes"]
+        assert len(notes) == 2 and notes[1] == "said once"
+        assert len(notes[0]) <= 500 and notes[0].endswith("was cut")
+        assert not [h for h in logging.getLogger("resurrector").handlers if isinstance(h, tools._CoreWarnings)]
+
+
+# ---------------------------------------------------------------- hints and messages that fit the call
+
+
+def test_an_export_of_an_empty_bag_says_it_is_empty(tmp_path, ctx):
+    """It said "No topics selected", though nobody had selected any."""
+    from resurrector import BagFrame
+
+    bag = write_typed_bag(tmp_path / "empty.mcap", {}, [])
+    e = err("export", {"bag": bag}, ctx)
+    assert e["message"].startswith("empty.mcap has no messages") and "find_bags" in e["hint"]
+    with pytest.raises(ValueError, match="empty.mcap has no messages, so nothing was exported"):
+        BagFrame(bag).export(output=tmp_path / "o")
+
+
+def test_a_numpy_export_too_big_points_at_a_format_not_at_itself(robot, ctx, monkeypatch):
+    from resurrector.core import export as export_module
+
+    monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", 100)
+    e = err("export", {"bag": robot, "topics": ["/fix"], "format": "numpy"}, ctx)
+    assert e["code"] == "large_topic" and 'format="parquet"' in e["hint"] and "window" not in e["hint"]
+
+
+def test_a_frame_in_an_encoding_it_cant_read_points_at_the_raw_messages(tmp_path, ctx):
+    """The hint said to list the arguments; none of them changes a camera's encoding."""
+    from resurrector import BagFrame
+
+    image = ("sensor_msgs/msg/Image", "std_msgs/Header header\nuint32 height\nuint32 width\nstring encoding\n"
+             "uint8 is_bigendian\nuint32 step\nuint8[] data\n" + "=" * 80 + "\nMSG: std_msgs/Header\n"
+             "builtin_interfaces/Time stamp\nstring frame_id\n" + "=" * 80 + "\nMSG: builtin_interfaces/Time\n"
+             "int32 sec\nuint32 nanosec\n")
+    frame = {"header": {"stamp": {"sec": 1, "nanosec": 0}, "frame_id": "c"}, "height": 2, "width": 2,
+             "encoding": "nv21", "is_bigendian": 0, "step": 2, "data": bytes(6)}
+    bag = write_typed_bag(tmp_path / "c.mcap", {"/cam": image}, [(i * 100 * MS, "/cam", frame) for i in range(5)])
+    e = err("get_frame", {"bag": bag, "topic": "/cam", "time_sec": 0.2}, ctx)
+    assert "nv21" in e["message"] and "m.raw_data" in e["hint"] and "--describe" not in e["hint"]
+    assert all(m.raw_data for m in BagFrame(bag)["/cam"].iter_messages())
+
+
 # ---------------------------------------------------------------- AGT-10: a read-only sandbox
 
 
@@ -613,7 +740,21 @@ class TestFindBagsFilters:
         index.close()
         r = ok("find_bags", {"path": folder, "query": "after:2020-01-01"}, ctx)
         assert [Path(b["path"]).name for b in r["bags"]] == ["a.mcap"]
-        assert r["not_in_index"] == 1 and "scan" in r["not_in_index_hint"]
+        assert r["not_in_index"] == 1 and "scan" in r["not_in_index_hint"] and "unreadable" not in r
+
+    def test_names_a_bag_no_scan_can_add(self, tmp_path, ctx):
+        """It said to scan the folder, and said so again after the scan."""
+        from resurrector.ingest.indexer import BagIndex
+
+        folder = tmp_path / "bags"
+        folder.mkdir()
+        bag = write_typed_bag(folder / "a.mcap", {"/x": FLOAT}, [(i * MS, "/x", {"data": 1.0}) for i in range(2000)])
+        (folder / "cut.mcap").write_bytes(bag.read_bytes()[:3000])
+        BagIndex(tmp_path / "index.db").close()
+        r = ok("find_bags", {"path": folder, "query": "health:>80"}, ctx)
+        assert r["not_in_index"] == 1
+        (cut,) = r["unreadable"]
+        assert Path(cut["path"]).name == "cut.mcap" and "cut off" in cut["error"] and "scan" in r["unreadable_note"]
 
 
 # ---------------------------------------------------------------- GAP-19: one rule for a window's end

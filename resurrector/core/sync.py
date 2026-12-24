@@ -485,17 +485,18 @@ def _warn_rounded(topic: str, df: pl.DataFrame, warned: set[str]) -> None:
     exactly, once each: IDs and nanosecond times come out changed."""
     from resurrector.core.export import _beyond_float64_exact
 
-    for col, dtype in df.schema.items():
-        if (
-            dtype.is_integer() and col != "timestamp_ns" and col not in warned
-            and _beyond_float64_exact(df[col])
-        ):
-            warned.add(col)
-            log.warning(
-                "%s has integers beyond +/-2**53 in %s, and the synced table rounds them "
-                "(its columns are Float64). To keep them exact, make %s the anchor or read "
-                "it without sync.", topic, col, topic,
-            )
+    found = [
+        col for col, dtype in df.schema.items()
+        if dtype.is_integer() and col != "timestamp_ns" and col not in warned
+        and _beyond_float64_exact(df[col])
+    ]
+    if found:
+        warned.update(found)
+        log.warning(
+            "%s has integers beyond +/-2**53 in %s, and the synced table rounds them "
+            "(its columns are Float64). To keep them exact, make %s the anchor or read "
+            "it without sync.", topic, ", ".join(found), topic,
+        )
 
 
 def _warn_too_few(
