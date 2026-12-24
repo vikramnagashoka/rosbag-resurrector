@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import shlex
+import os
 import sys
 from pathlib import Path
 from typing import Annotated, Iterable, Optional
@@ -162,10 +162,16 @@ def _scan_path(path: Path, full_hash: bool = False, on_skip=None) -> tuple[list,
     return files, skipped
 
 
-def _db_flag(db: Path | None) -> str:
-    """`` --db PATH`` for a command the CLI suggests, so following the hint
-    acts on the index this command used; "" for the default index."""
-    return f" --db {shlex.quote(str(db))}" if db else ""
+def _command(*args: str | Path, db: Path | None = None) -> str:
+    """A command the CLI suggests, to paste as it is: it runs this install, on
+    the index this command used (``db``). Paths in it are absolute, because
+    one that starts with a dash is read as an option."""
+    from resurrector.core.invocation import command_line
+    from resurrector.core.paths import user_path
+
+    words = [os.path.abspath(user_path(a)) if isinstance(a, Path) else a for a in args]
+    at = words.index("--") if "--" in words else len(words)
+    return command_line(*words[:at], *(["--db", os.path.abspath(user_path(db))] if db else []), *words[at:])
 
 
 # How long a command waits for an index another program has open: on its way
@@ -194,7 +200,7 @@ def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | No
 
     if create_with and not _db_path(db).exists():
         if db:
-            raise _stop(f"No index at {db}. To make one: resurrector {create_with}{_db_flag(db)}")
+            raise _stop(f"No index at {db}. To make one: {_command(*create_with.split(), db=db)}")
         db = Path(":memory:")
     try:
         return cls(db, wait_sec=_INDEX_WAIT_SEC if wait_sec is None else wait_sec)
@@ -934,7 +940,7 @@ def list_bags(
         return
     if not indexed:
         console.print("No bags found: the index is empty. Add some with "
-                      f"resurrector scan FOLDER{rich_escape(_db_flag(db))}", soft_wrap=True)
+                      + rich_escape(_command("scan", "FOLDER", db=db)), soft_wrap=True, highlight=False)
         return
     if not bags:
         console.print(f"No bag matches. The index holds {indexed}.", highlight=False)
@@ -948,11 +954,11 @@ def list_bags(
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
-                      f"index: resurrector prune{rich_escape(_db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
+                      f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
     if changed := [b["path"] for b in bags if b["changed"]]:
-        what = shlex.quote(changed[0]) if len(changed) == 1 else "FOLDER"
-        console.print(f"[yellow]{len(changed)} changed since the scan. To score again: resurrector scan "
-                      f"{rich_escape(what + _db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
+        scan = _command("scan", Path(changed[0]) if len(changed) == 1 else "FOLDER", db=db)
+        console.print(f"[yellow]{len(changed)} changed since the scan. To score again: "
+                      f"{rich_escape(scan)}[/yellow]", highlight=False, soft_wrap=True)
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
@@ -1593,7 +1599,8 @@ def benchmark(
     from resurrector.core.exceptions import BenchmarkFileError
     from rich.table import Table
 
-    this_command = f"resurrector benchmark {{}} --metrics {shlex.quote(str(metrics))} --baseline {{}} --update-baseline"
+    update = _command("benchmark", "GOOD.mcap", "--metrics", metrics,
+                      "--baseline", baseline or "baseline.json", "--update-baseline")
     if update_baseline and baseline is None:
         raise _stop("--update-baseline needs --baseline FILE, the file to write.", 2)
     if update_baseline and fail_on_regression:
@@ -1601,7 +1608,7 @@ def benchmark(
                     "writing a baseline compares nothing.", 2)
     if fail_on_regression and baseline is None:
         raise _stop("--fail-on-regression needs --baseline FILE to compare with. Write one from a good bag: "
-                    + this_command.format("GOOD.mcap", "baseline.json"), 2)
+                    + update, 2)
 
     baseline_values = None
     try:
@@ -1613,7 +1620,6 @@ def benchmark(
     except OSError as e:
         raise _stop(f"Can't read {e.filename}: {_os_reason(e)}", 2)
     if fail_on_regression:
-        update = this_command.format("GOOD.mcap", shlex.quote(str(baseline)))
         if baseline_values is None:
             raise _stop(f"Baseline not found: {baseline}. Write it from a good bag: {update}", 2)
         if absent := [spec.name for spec in specs if spec.name not in baseline_values]:
@@ -2135,10 +2141,8 @@ def tag(
         if is_missing(in_index):  # one that's in the index can be tagged after it moved
             index.close()
             raise _stop(f"Bag file not found: {path}")
-        scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
-        err_console.print(f"[red]Bag not found in index. Run {rich_escape(scan_cmd)} first.[/red]")
         index.close()
-        raise typer.Exit(1)
+        raise _stop(f"Bag not found in index. Run {_command('scan', path, db=db)} first.")
 
     bag_id = bag["id"]
     # Before anything is written: a tag to remove that isn't there is a typo.
@@ -2493,7 +2497,7 @@ def dataset_create(
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(1)
     except DatasetExistsError as e:
-        listing = f"resurrector dataset list{_db_flag(db)}"
+        listing = _command("dataset", "list", db=db)
         err_console.print(
             f"[red]{rich_escape(str(e))}. Choose another name; "
             f"{rich_escape(listing)} shows the names in use.[/red]"
@@ -2572,7 +2576,7 @@ def dataset_add_version(
     mgr = _open_datasets(db)
     bag_refs = [BagRef(path=str(b.resolve())) for b in bags]
     sync_cfg = SyncConfig(method=sync_method) if sync_method else None
-    listing = f"resurrector dataset list{_db_flag(db)}"
+    listing = _command("dataset", "list", db=db)
     try:
         vid = mgr.create_version(
             dataset_name=name,
@@ -2586,10 +2590,8 @@ def dataset_add_version(
             action_topics=action_topic,
         )
     except DatasetNotFoundError as e:
-        # "--" keeps a name with a leading dash from reading as an option,
-        # so --db has to come before it.
-        create = (f"resurrector dataset create{_db_flag(db)} "
-                  f"{'-- ' if name.startswith('-') else ''}{shlex.quote(name)}")
+        # "--" keeps a name with a leading dash from reading as an option.
+        create = _command("dataset", "create", *(["--"] if name.startswith("-") else []), name, db=db)
         err_console.print(
             f"[red]{rich_escape(str(e))}. Run {rich_escape(listing)} to see your "
             f"datasets, or {rich_escape(create)} to make this one.[/red]"
@@ -2658,7 +2660,7 @@ def dataset_export(
     from resurrector.core.export import ExportError
     undecodable.load_paths(decoders)
     mgr = _open_datasets(db)
-    add_version = f"resurrector dataset add-version{_db_flag(db)}"
+    add_version = _command("dataset", "add-version", db=db)
     skip = skip_undecodable
 
     def say_which(i: int, n: int, bag: str) -> None:
@@ -2746,7 +2748,7 @@ def dataset_delete(
         if ds is None or version is not None and version not in versions:
             what = f"Dataset {name!r}" if ds is None else f"Version {version!r} of {name!r}"
             err_console.print(f"[red]{rich_escape(what)} doesn't exist. "
-                              f"{rich_escape(f'resurrector dataset list{_db_flag(db)}')} shows what does.[/red]")
+                              f"{rich_escape(_command('dataset', 'list', db=db))} shows what does.[/red]")
             raise typer.Exit(1)
         n = len(versions)
         what = (f"version {version!r} of dataset {name!r}" if version is not None
@@ -3065,7 +3067,7 @@ def index_frames_cmd(
     # wait is long because a camera's embeddings may have taken minutes.
     engine = FrameSearchEngine(OnDemandIndex(lambda: BagIndex(db, wait_sec=120)))
     total_frames = indexed_bags = failed = 0
-    scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
+    scan_cmd = _command("scan", path, db=db)
 
     with create_progress() as progress:
         task = progress.add_task("Indexing frames...", total=len(bags))
@@ -3225,7 +3227,7 @@ def search_frames_cmd(
     if count == 0:
         err_console.print(
             "[yellow]No bags have CLIP frame embeddings yet. Index a bag with: "
-            f"resurrector index-frames <bag-path>{rich_escape(_db_flag(db))}[/yellow]"
+            f"{rich_escape(_command('index-frames', db=db))} <bag-path>[/yellow]"
         )
         raise typer.Exit(1)
 

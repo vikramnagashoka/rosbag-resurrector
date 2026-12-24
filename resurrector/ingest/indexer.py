@@ -28,6 +28,7 @@ import numpy as np
 import pyarrow as pa
 
 from resurrector import __version__
+from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import apply_pending
@@ -86,7 +87,7 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
         return None
     files = [path, *(p for p in (Path(f"{path}.wal"),) if p.exists())]
     rebuild = " && ".join([*(f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in files),
-                           f"resurrector scan FOLDER{db_flag}"])
+                           f"{command_prefix()} scan FOLDER{db_flag}"])
     if "not a valid DuckDB" in text:
         return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
     return "it's damaged", f"Build it again, without its tags, notes and datasets: {rebuild}"
