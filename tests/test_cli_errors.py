@@ -603,6 +603,20 @@ def test_dataset_create_twice(db):
     assert f"resurrector dataset list --db {db}" in line
 
 
+def test_dataset_names_that_differ_in_case(db, good_bag):
+    # Would catch: "Choose a name that differs in more than upper and lower case.. Choose another name;"
+    _create(db, "pick")
+    line = _assert_one_line_error(_run("dataset", "create", "PICK", "--db", db),
+                                  "There is a dataset 'pick' already, and on macOS and Windows 'PICK' would export to the "
+                                  "same folder. Choose another name; ")
+    assert line.count("Choose") == 1 and ".." not in line
+    assert _run("dataset", "add-version", "pick", "v1", "-b", good_bag, "--db", db).exit_code == 0
+    line = _assert_one_line_error(_run("dataset", "add-version", "pick", "V1", "-b", good_bag, "--db", db),
+                                  "Dataset 'pick' has a version 'v1' already, and on macOS and Windows 'V1' would export to "
+                                  "the same folder. Choose another version string; ")
+    assert line.count("Choose") == 1 and ".." not in line
+
+
 def test_add_version_to_unknown_dataset(db, good_bag):
     # Would catch: KeyError traceback "Dataset 'nosuch' not found. Create it first."
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)

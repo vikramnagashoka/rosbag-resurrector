@@ -774,8 +774,7 @@ class DatasetExistsError(ResurrectorError, ValueError):
         if taken not in (None, name if version is None else version):
             of = f"Dataset '{name}' has a version" if version is not None else "There is a dataset"
             self.message = (f"{of} '{taken}' already, and on macOS and Windows '{name if version is None else version}' "
-                            f"would export to the same folder. Choose a name that differs in more than upper and "
-                            f"lower case.")
+                            f"would export to the same folder")
         elif version is None:
             self.message = f"Dataset '{name}' already exists"
         else:
