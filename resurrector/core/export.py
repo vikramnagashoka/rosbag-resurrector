@@ -869,6 +869,7 @@ class Exporter:
         action_topics: Sequence[str] = (),
         sync_tolerance_ms: float | None = None,
         sync_anchor: str | None = None,
+        sync_boundary: str = "null",
         split: str = "train",
     ) -> list[str]:
         """Write one export's files into ``folder``, which exists and is
@@ -892,14 +893,14 @@ class Exporter:
             from resurrector.core.rlds_export import export_rlds
             export_rlds(
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
-                sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor,
+                sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
                 task=task, action_topics=action_topics, split=split,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
-            chunks = nonempty_chunks(
-                synced_chunks(bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor)
-            )
+            chunks = nonempty_chunks(synced_chunks(
+                bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
+            ))
             if chunks is None:
                 raise EmptyExportError(topics, bag_label(bag_frame))
             self._stream_dataframe_chunks(chunks, format, folder, "synced")
@@ -1418,6 +1419,7 @@ def _how_to_get(view) -> str:
 def synced_chunks(
     bag_frame: "BagFrame", topics: Sequence[str], sync_method: str,
     downsample_hz: float | None, tolerance_ms: float | None = None, anchor: str | None = None,
+    boundary: str = "null",
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
@@ -1432,7 +1434,7 @@ def synced_chunks(
     views = {name: bag_frame[name] for name in topics}
     warn_left_out_of_export(views.values())
     chunks = sync_module.iter_synchronize(
-        views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor,
+        views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor, boundary=boundary,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
         late_columns="add",
     )

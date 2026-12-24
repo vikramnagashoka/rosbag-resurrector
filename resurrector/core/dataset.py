@@ -386,13 +386,12 @@ class DatasetManager:
                 for br in bag_refs
             ],
             "topics": topics,
+            # Also says that 0.10 or later made this version: see _settings_used.
             "action_topics": list(action_topics or []),
             "sync_config": {
                 "method": sync_config.method,
                 "tolerance_ms": sync_config.tolerance_ms,
                 "anchor": sync_config.anchor,
-                # Versions made before 0.10 lack this: see _sync_settings.
-                "tolerance_applies": True,
             } if sync_config else None,
             "export_format": export_format,
             "downsample_hz": downsample_hz,
@@ -449,6 +448,11 @@ class DatasetManager:
         The index is only open while the version is read and while the
         manifest is stored, so other commands and the dashboard keep working
         during a long export.
+
+        A version made before 0.10.0 exports the rows and values it did
+        then, so a setting it recorded and 0.9.0 didn't apply (a sync
+        tolerance or anchor, a time range with one end) still isn't
+        applied; a warning names it.
 
         The files appear in the version's folder once all are written, and
         replace those its earlier export wrote; if the export fails or is
@@ -525,12 +529,17 @@ class DatasetManager:
             if not is_folder_name(name):
                 raise InvalidNameError(kind, name)
 
-        config = json.loads(ver["config_json"])
+        recorded = json.loads(ver["config_json"])
+        config, notes = _settings_used(recorded)
         metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
         if not metadata.get("description") and ds["description"]:
             metadata["description"] = ds["description"]
         export_format = config.get("export_format", "parquet")
         self._release()
+        if "action_topics" not in recorded:
+            logger.warning(
+                "Version %s of %s was made before 0.10.0, so it exports the rows and values 0.9.0 gave, and any "
+                "fields and topics 0.9.0 left out.%s", version, dataset_name, "".join(f" {n}" for n in notes))
 
         require_export_dependencies(export_format)
         for ref in config["bag_refs"]:
@@ -552,7 +561,7 @@ class DatasetManager:
                  "dataset": dataset_name, "version": version}
         with output_folder(
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
-            earlier=_files_of_an_older_export(output_path, config), about=about,
+            earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:
             about["skipped_topics"] = self._write_version_data(
                 config, metadata, dataset_name, version, episodes, folders, folder, on_bag,
@@ -565,7 +574,7 @@ class DatasetManager:
             (folder / "dataset_config.json").write_text(json.dumps({
                 "name": dataset_name,
                 "version": version,
-                "config": config,
+                "config": recorded,
                 "metadata": metadata,
                 "created_at": ver["created_at"],
             }, indent=2, default=str), encoding="utf-8")
@@ -605,14 +614,14 @@ class DatasetManager:
         export_format = config.get("export_format", "parquet")
         action_topics = config.get("action_topics") or []
         task = metadata.get("task") or ""
-        tolerance_ms, anchor = _sync_settings(config.get("sync_config"))
+        sync_cfg = config.get("sync_config")
         settings = {
-            "sync_method": config["sync_config"]["method"] if config.get("sync_config") else "nearest",
-            "sync_tolerance_ms": tolerance_ms,
-            "sync_anchor": anchor,
+            "sync_method": sync_cfg["method"] if sync_cfg else "nearest",
+            "sync_tolerance_ms": sync_cfg.get("tolerance_ms") if sync_cfg else None,
+            "sync_anchor": sync_cfg.get("anchor") if sync_cfg else None,
             "downsample_hz": config.get("downsample_hz"),
         }
-        synced = config.get("sync_config") is not None
+        synced = sync_cfg is not None
 
         # One dataset, one episode per bag; per-bag directories would make
         # N separate datasets.
@@ -633,7 +642,7 @@ class DatasetManager:
             from resurrector.core.rlds_export import export_rlds
 
             export_rlds(episodes, output_path, sync=synced, task=task, action_topics=action_topics,
-                        on_bag=on_bag, **settings)
+                        on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
             return [s for bf, topics in episodes for s in skipped(bf, topics_without_messages(bf, topics))]
 
         # One directory per bag: exported into one directory, every bag
@@ -647,7 +656,8 @@ class DatasetManager:
             folder.mkdir(exist_ok=True)
             try:
                 left_out += skipped(
-                    bf, Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced, **settings))
+                    bf, Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
+                                          sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings))
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
@@ -810,7 +820,7 @@ def _ref_topics(config: dict[str, Any], ref: dict[str, Any], bf) -> list[str]:
 
 def _open_bag(ref: dict[str, Any]) -> "BagFrame":
     """The bag of a version, cut to its time range."""
-    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.bag_frame import BagFrame, TimeslicedBagFrame, _parse_time
 
     bf = BagFrame(ref["path"])
     try:
@@ -819,6 +829,8 @@ def _open_bag(ref: dict[str, Any]) -> "BagFrame":
         raise UnreadableBagError(ref["path"], e.reason, e.why) from e
     # Either end may be open; 0 is a time, an empty text isn't one.
     start, end = (None if ref.get(k) == "" else ref.get(k) for k in ("start_time", "end_time"))
+    if ref.get("end_excluded"):
+        return TimeslicedBagFrame(bf, _parse_time(start), _parse_time(end))
     return bf.time_slice(start, end) if start is not None or end is not None else bf
 
 
@@ -862,7 +874,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     _check_lerobot_topics(config)
     export_format = config.get("export_format", "parquet")
     sync_cfg = config.get("sync_config")
-    anchor = _sync_settings(sync_cfg)[1]
+    anchor = sync_cfg.get("anchor") if sync_cfg else None
     episodes = []
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
@@ -911,16 +923,61 @@ def _files_of_an_older_export(folder: Path, config: dict[str, Any]) -> list[str]
         return []
 
 
-def _sync_settings(sync_cfg: dict[str, Any] | None) -> tuple[float | None, str | None]:
-    """The tolerance and anchor a version's export uses.
+def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """The settings a version's export uses, from those it was made with, and
+    what to tell the user about them.
 
-    Before 0.10 a tolerance of 50 was recorded for every method, though
-    only ``nearest`` had one. Applied to those versions now, it would empty
-    the columns of any interpolated topic slower than 20 Hz."""
-    if not sync_cfg:
-        return None, None
-    applies = sync_cfg.get("tolerance_applies") or sync_cfg["method"] == "nearest"
-    return sync_cfg.get("tolerance_ms") if applies else None, sync_cfg.get("anchor")
+    They are the same, but for a version made before 0.10.0. That one exports
+    what 0.9.0 exported from it, which
+
+    - matched ``nearest`` within 50 ms and to the topic with the most
+      messages, whatever tolerance and anchor were recorded,
+    - gave ``interpolate`` the first or last value outside a topic's time,
+      except in a topic of over a million messages (:func:`_boundary`),
+    - used a time range only if it had both ends and didn't start at 0, and
+      left out a message at its very end,
+    - gave every bag of a LeRobot version the version's topics.
+    """
+    if "action_topics" in recorded:  # 0.10.0 or later made it
+        return recorded, []
+    config = json.loads(json.dumps(recorded))
+    lerobot = config.get("export_format") == "lerobot"
+    ignored, notes = [], []
+    if (sync := config.get("sync_config")) and not lerobot:
+        if sync.get("tolerance_ms") not in (None, 50):
+            ignored.append(f"the sync tolerance of {sync['tolerance_ms']:g} ms")
+        if sync.get("anchor"):
+            ignored.append(f"the anchor {sync['anchor']}")
+        sync.update(tolerance_ms=None, anchor=None)
+        sync["boundary"] = "hold"
+    for ref in config["bag_refs"]:
+        name = Path(ref["path"]).name
+        if ref.get("start_time") and ref.get("end_time"):
+            ref["end_excluded"] = True
+        elif any(ref.get(k) not in (None, "") for k in ("start_time", "end_time")):
+            ignored.append(f"the time range of {name}")
+            ref.update(start_time=None, end_time=None)
+        if lerobot and ref.get("topics") and ref["topics"] != config.get("topics"):
+            ignored.append(f"the topics given for {name}")
+            ref["topics"] = None
+    if ignored:
+        notes.append(f"0.9.0 didn't apply {', '.join(ignored)}, so this export doesn't either: make a new version "
+                     f"for that.")
+    if config.get("downsample_hz") and not lerobot:
+        notes.append("Downsampling now keeps each topic's last message, so there can be a row more.")
+    return config, notes
+
+
+def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", list[str]]]) -> str:
+    """What ``interpolate`` does outside a topic's time (see :func:`_settings_used`)."""
+    from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
+
+    if not sync_cfg or sync_cfg["method"] != "interpolate" or "boundary" not in sync_cfg:
+        return "null"
+    # 0.9.0 held the edges in its eager engine only.
+    large = any(t.message_count > LARGE_TOPIC_THRESHOLD and t.name in topics
+                for bf, topics in episodes for t in bf._recorded.topics)
+    return "null" if large else sync_cfg["boundary"]
 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:

@@ -550,21 +550,6 @@ class TestSyncSettingsApply:
         assert df["b__position.0"].is_nan().sum() == 0
         assert "**Sync tolerance**: no limit" in card
 
-    def test_an_older_version_exports_the_same_rows_as_before(self, mgr, tmp_dir, bag):
-        """Would catch: the 50 ms every old version recorded, never applied to a held topic,
-        emptying its columns on the next export of the same version."""
-        import json
-
-        import polars as pl
-        self._export(mgr, tmp_dir, bag, SyncConfig("sample_and_hold", 50.0, "/a"))
-        [text] = mgr.conn.execute("SELECT config_json FROM dataset_versions").fetchone()
-        config = json.loads(text)
-        del config["sync_config"]["tolerance_applies"]
-        mgr.conn.execute("UPDATE dataset_versions SET config_json = ?", [json.dumps(config)])
-        out = mgr.export_version("ds", "1.0", str(tmp_dir / "again"))
-        assert pl.read_parquet(out / "synced.parquet")["b__position.0"].is_nan().sum() == 0
-        assert "**Sync tolerance**: no limit" in (out / "README.md").read_text()
-
     def test_an_anchor_the_version_does_not_take_writes_nothing(self, mgr, tmp_dir, bag):
         with pytest.raises(ValueError, match="syncs to /imu, which isn't one of the topics"):
             self._export(mgr, tmp_dir, bag, SyncConfig("nearest", anchor="/imu"))
@@ -575,6 +560,72 @@ class TestSyncSettingsApply:
         with pytest.raises(ValueError, match="tolerance_ms must be a number, 0 or more, got -5"):
             mgr.create_version("ds", "1.0", [BagRef(path=str(bag))], sync_config=SyncConfig("nearest", -5))
         assert mgr.get_dataset("ds")["versions"] == []
+
+
+class TestVersionsMadeBefore010:
+    """A version from 0.9.0 exports what 0.9.0 exported (compared with the real 0.9.0 when this was
+    written), whatever the settings it recorded and didn't apply mean now."""
+
+    @pytest.fixture
+    def bag(self, tmp_dir):
+        """/a every 10 ms from 0 to 0.99 s, /b the same up to 0.19 s; position.0 counts up from 0."""
+        from tests.test_agent_tools import write_two_joint_topics
+        return write_two_joint_topics(tmp_dir / "two.mcap", 100, 0, second_rows=20)
+
+    def _export(self, mgr, tmp_dir, bag, fmt="parquet", start=None, end=None, **settings) -> Path:
+        """Store a version the way 0.9.0 did, and export it."""
+        mgr.create("ds")
+        config = {"bag_refs": [{"path": str(bag), "topics": None, "start_time": start, "end_time": end}],
+                  "topics": ["/a", "/b"], "sync_config": None, "export_format": fmt, "downsample_hz": None, **settings}
+        mgr.conn.execute(
+            "INSERT INTO dataset_versions (id, dataset_id, version, config_json) VALUES (1, 1, '1.0', ?)",
+            [json.dumps(config)])
+        return mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+
+    def _sync(self, method, tolerance_ms=50.0, anchor=None):
+        return {"method": method, "tolerance_ms": tolerance_ms, "anchor": anchor}
+
+    def test_interpolate_holds_the_edges(self, mgr, tmp_dir, bag):
+        """Would catch: 80 of 100 rows of /b turned NaN, those outside its time."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, sync_config=self._sync("interpolate"))
+        held = pl.read_parquet(out / "synced.parquet")["b__position.0"].to_list()
+        assert held == [*map(float, range(20)), *[19.0] * 80]
+
+    @pytest.mark.parametrize("method", ["nearest", "interpolate", "sample_and_hold"])
+    def test_a_tolerance_and_anchor_it_never_applied(self, mgr, tmp_dir, bag, caplog, method):
+        """Would catch: the same version with 20 rows instead of 100, or with emptied columns."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, sync_config=self._sync(method, 1.0, "/b"))
+        df = pl.read_parquet(out / "synced.parquet")
+        assert df.height == 100
+        assert df["b__position.0"].is_not_nan().sum() == (25 if method == "nearest" else 100)  # up to 0.24 s
+        assert "0.9.0 didn't apply the sync tolerance of 1 ms, the anchor /b" in caplog.text
+        card = (out / "README.md").read_text()
+        assert "Anchor topic" not in card
+        assert ("`50.0ms`" if method == "nearest" else "no limit") in card
+        # What was recorded stays recorded.
+        assert json.loads((out / "dataset_config.json").read_text())["config"]["sync_config"]["anchor"] == "/b"
+
+    @pytest.mark.parametrize("start, end, rows", [
+        (0, 0.5, 100), ("0.5s", None, 100), ("0.5s", "0.8s", 30), ("0s", "0.99s", 99), ("0.6s", "5s", 40)])
+    def test_time_ranges(self, mgr, tmp_dir, bag, caplog, start, end, rows):
+        """0.9.0 used a range with two ends (a start of 0 counted as none) and never the message at its end."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, start=start, end=end, topics=["/a"])
+        assert pl.read_parquet(out / "a.parquet").height == rows
+        assert ("didn't apply the time range of two.mcap" in caplog.text) is (rows == 100)
+
+    def test_the_export_says_the_version_is_old(self, mgr, tmp_dir, bag, caplog):
+        self._export(mgr, tmp_dir, bag, downsample_hz=10)
+        assert "Version 1.0 of ds was made before 0.10.0" in caplog.text
+        assert "keeps each topic's last message" in caplog.text
+
+    def test_a_new_version_says_nothing(self, mgr, tmp_dir, bag, caplog):
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(bag), start_time="0.5s")], topics=["/a"])
+        mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+        assert "0.10.0" not in caplog.text
 
 
 class TestDashboardDatasetRoutes:

@@ -147,7 +147,7 @@ def generate_dataset_readme(
         ])
 
     # Source bags
-    from resurrector.core.dataset import _sync_settings, bag_folder_names
+    from resurrector.core.dataset import bag_folder_names
     from resurrector.core.sync import effective_tolerance_ms
 
     folders = None if one_dataset else bag_folder_names(bag_refs)
@@ -193,7 +193,7 @@ def generate_dataset_readme(
     else:
         if sync_cfg:
             lines.append(f"- **Sync method**: `{sync_cfg['method']}`")
-            tolerance = effective_tolerance_ms(sync_cfg["method"], _sync_settings(sync_cfg)[0])
+            tolerance = effective_tolerance_ms(sync_cfg["method"], sync_cfg.get("tolerance_ms"))
             lines.append("- **Sync tolerance**: " + ("no limit" if tolerance is None else f"`{tolerance}ms`"))
             if sync_cfg.get("anchor"):
                 lines.append(f"- **Anchor topic**: `{sync_cfg['anchor']}`")

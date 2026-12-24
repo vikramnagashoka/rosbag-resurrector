@@ -562,6 +562,7 @@ def export_rlds(
     downsample_hz: float | None = None,
     sync_tolerance_ms: float | None = None,
     sync_anchor: str | None = None,
+    sync_boundary: str = "null",
     task: str | None = None,
     action_topics: Sequence[str] = (),
     split: str = "train",
@@ -624,7 +625,8 @@ def export_rlds(
 
         def table(bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
             if len(chosen) > 1:
-                return synced_chunks(bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor)
+                return synced_chunks(
+                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary)
             # Named as the other bags' synced tables name them.
             return (
                 chunk.rename({c: f"{columns[chosen[0]]}__{c}" for c in chunk.columns if c != "timestamp_ns"})
