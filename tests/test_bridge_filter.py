@@ -152,9 +152,28 @@ def test_an_expression_nested_too_deep_is_refused_at_once(expr):
     # Would catch: a MemoryError that closed the client's connection without
     # an answer, or an expression that kept the bridge busy for minutes.
     started = time.monotonic()
-    with pytest.raises(ValueError, match="nested too deep to be read"):
+    with pytest.raises(ValueError, match=r"nested too deep to be read\. .* use one \.is_in\(\[\.\.\.\]\)"):
         filter_message({"x": 1.0}, expr)
     assert _invalid_filters({"/a": expr})[0][0] == "/a"
     assert time.monotonic() - started < 10
-    deep = "pl.col('x')" + " + 1" * 300 + " > 300"
-    assert filter_message({"x": 1.0}, deep) == (True, None)
+
+
+@pytest.mark.parametrize("expr", [
+    "pl.col('x')" + " + 1" * 900 + " > 900", " | ".join(f"(pl.col('x') == {i})" for i in range(900)),
+], ids=["plus", "or"])
+def test_a_filter_with_hundreds_of_conditions_works(expr):
+    # Would catch: a script's `a | b | c ...` refused, which had worked.
+    assert filter_message({"x": 1.0}, expr) == (True, None)
+    assert filter_message({"x": -1.0}, expr) == (False, None)
+    assert _invalid_filters({"/a": expr}) == []
+
+
+def test_many_values_are_compared_fast(monkeypatch):
+    # Would catch: the filter made again for every message, which for the .is_in() we advise took 80 times as long.
+    from resurrector.core import transforms
+
+    made, real = [], transforms.validate_polars_expression
+    monkeypatch.setattr(transforms, "validate_polars_expression", lambda text: made.append(text) or real(text))
+    expr = f"pl.col('x').is_in({list(range(2003))})"
+    assert [filter_message({"x": x}, expr)[0] for x in (1, 5000, 2002)] == [True, False, True]
+    assert made == [expr]

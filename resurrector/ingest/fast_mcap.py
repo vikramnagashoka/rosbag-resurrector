@@ -461,30 +461,30 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
 
 def damaged_parts(
     f: IO[bytes], summary, progress: Callable[[int], None] | None = None,
-) -> tuple[list[DamagedBagError], int]:
-    """Every part of the file that can't be read, in the order of time, and
-    how many messages the rest holds. A read stops at the first such part;
-    this goes on, through the whole file once. ``progress`` is called with
-    that count after each chunk."""
+) -> list[DamagedBagError]:
+    """Every part of the file that can't be read, in the order of time. A
+    read stops at the first; this goes on, through the whole file once.
+    ``progress`` is called after each chunk with how many messages do read."""
     fd, parts, readable = f.fileno(), [], 0
     prefix = dict.fromkeys(summary.channels, 0)
-    run: tuple[str, int, int] | None = None  # the chunks before this one that are damaged alike, and their times
+    run: tuple[list[str], int, int] | None = None  # why the chunks right before this one don't read, and their times
     for ci in sorted(_chunks(f, summary), key=lambda ci: (ci.message_start_time, ci.chunk_start_offset)):
         try:
-            readable += len(_read_chunk(fd, ci, None, None, None, prefix, sort=False))
-            run = None
+            if n := len(_read_chunk(fd, ci, None, None, None, prefix, sort=False)):
+                readable, run = readable + n, None
         except _BadChunk as e:
-            first, last = ci.message_start_time, ci.message_end_time
-            if run and run[0] == str(e):  # nothing reads in between
-                first, last = run[1], max(run[2], last)
+            why, first, last = [str(e)], ci.message_start_time, ci.message_end_time
+            if run:  # nothing reads in between
+                why, first, last = list(dict.fromkeys(run[0] + why)), run[1], max(run[2], last)
                 parts.pop()
             parts.append(damaged(f.name, summary, e, first, last))
-            run = (str(e), first, last)
+            parts[-1].reasons = why
+            run = (why, first, last)
         except _BadTime as e:
             raise impossible_time(f.name, summary, e.first[2], e.first[0], e.last_good) from None
         if progress is not None:
             progress(readable)
-    return parts, readable
+    return parts
 
 
 def impossible_time(path: str, summary, channel_id: int, log_time: int,

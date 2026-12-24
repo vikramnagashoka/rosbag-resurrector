@@ -576,8 +576,8 @@ class MCAPParser:
         if not (found.before or found.after):
             return found
         with open(self.path, "rb") as f:
-            parts, readable = fast_mcap.damaged_parts(f, _summary(f, _reader(f)), progress)
-        return parts[0].together_with(parts[1:], reads=readable > 0) if parts else found
+            parts = fast_mcap.damaged_parts(f, _summary(f, _reader(f)), progress)
+        return parts[0].together_with(parts[1:]) if parts else found
 
     def typical_timing(
         self, start_time_ns: int | None = None, end_time_ns: int | None = None,

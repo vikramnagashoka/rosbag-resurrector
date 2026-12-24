@@ -248,6 +248,7 @@ class TestEvents:
         ("linear_acceleration.x >", "`where` is not a valid expression: invalid syntax."),
         ("not " * 20_000 + "linear_acceleration.x > 1", "`where` is nested too deep to be read"),
         ("linear_acceleration.x" + " + 1" * 20_000 + " > 1", "`where` is nested too deep to be read"),
+        (" | ".join(["(linear_acceleration.x > 1)"] * 1_500), "use one .is_in([...])."),
         ("linear_acceleration.x" + " + 1" * 490 + " > 1", None),   # an answer, whichever this Python can give
     ])
     def test_a_refused_call_gets_a_reason_that_fits(self, ctx, demo_bag, where, says):
@@ -257,6 +258,7 @@ class TestEvents:
             return
         e = err(got, "bad_expression")
         assert (says or "nested too deep") in e["message"] and "across rows" not in e["message"]
+        assert ("nested too deep" in e["message"]) == ("use one .is_in([...])" in e["message"])
 
     def test_row_wise_when_then_and_cast_are_allowed(self, ctx, demo_bag):
         where = ('pl.when(pl.col("linear_acceleration.x").cast(pl.Float64).abs() > 0.05)'

@@ -12,6 +12,7 @@ Provides utilities for:
 from __future__ import annotations
 
 import difflib
+import functools
 import math
 import re
 from typing import Any, Iterable, Iterator
@@ -358,8 +359,11 @@ _SAFE_PL_NAMES = {
 }
 
 
-# Python, polars and the checks below each go down an expression level by level.
-_MAX_LEVELS = 500
+# Python, polars and the checks below each go down an expression level by
+# level. The oldest Python we support gives up somewhere past 1000.
+_MAX_LEVELS = 1000
+TOO_DEEP = ("nested too deep to be read. Each | or & adds a level: to compare a field with many values, "
+            "use one .is_in([...])")
 
 
 def parse_expression(text: str):
@@ -377,7 +381,7 @@ def parse_expression(text: str):
     while level and depth <= _MAX_LEVELS:
         level, depth = [child for node in level for child in ast.iter_child_nodes(node)], depth + 1
     if tree is None or depth > _MAX_LEVELS:
-        raise ValueError(f"nested too deep to be read: it has more than {_MAX_LEVELS} levels")
+        raise ValueError(TOO_DEEP)
     return tree
 
 
@@ -547,6 +551,20 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
     return filter_message(msg_data, expr_str, explain=False)[0]
 
 
+@functools.lru_cache(maxsize=256)
+def _checked(expr_str: str):
+    """The code of a filter that passed the sandbox. ``ValueError`` if it doesn't."""
+    return compile(validate_polars_expression(expr_str), "<filter>", "eval")
+
+
+@functools.lru_cache(maxsize=256)
+def _expression(expr_str: str) -> Any:
+    """What a filter's text stands for. Kept: with an ``.is_in()`` of 2,000
+    values, making it takes 80 times as long as using it, and the bridge uses
+    it for every message."""
+    return eval(_checked(expr_str), {"__builtins__": {}, "pl": pl}, {})
+
+
 def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple[bool, str | None]:
     """:func:`evaluate_message_filter`, and why the filter can't be applied to
     this message (None when it can). Without ``explain`` always None: finding
@@ -560,19 +578,17 @@ def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple
     # using apply_polars_expression() here because it wraps ALL errors
     # as ValueError, conflating sandbox violations with per-message
     # runtime errors.
-    tree = validate_polars_expression(expr_str)
+    _checked(expr_str)
 
     flat: dict = {}
     _flatten_for_filter(msg_data, flat)
     if not flat:  # fail closed
         return False, "its messages have no single values to filter by." if explain else None
 
-    safe_globals = {"__builtins__": {}, "pl": pl}
     df = pl.DataFrame()
     try:
         df = pl.DataFrame([flat])
-        expr = eval(compile(tree, "<filter>", "eval"), safe_globals, {})
-        result_df = df.select(expr)
+        result_df = df.select(_expression(expr_str))
     except Exception as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS

@@ -1460,7 +1460,7 @@ def publish(
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
     """
-    from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
+    from resurrector.core.exceptions import FolderInUseError, InvalidRepoIdError, NotADatasetError, PublishError
     from resurrector.core.publish import (
         check_dataset_dir,
         check_repo_id,
@@ -1480,7 +1480,9 @@ def publish(
         put_right(dataset_dir)
         check_dataset_dir(dataset_dir)
     except OSError as e:
-        err_console.print(f"[red]An export into {rich_escape(str(dataset_dir))} was cut off, and "
+        err_console.print(f"[red]Can't publish {rich_escape(str(dataset_dir))} yet: {rich_escape(_os_reason(e))}.[/red]"
+                          if isinstance(e, FolderInUseError) else
+                          f"[red]An export into {rich_escape(str(dataset_dir))} was cut off, and "
                           f"{rich_escape(str(e.filename))} can't be put back: {rich_escape(_os_reason(e))}.[/red]")
         raise typer.Exit(1)
     except NotADatasetError as e:

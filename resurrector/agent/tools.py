@@ -1284,6 +1284,8 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     key = ctx.cache.key("health", bf.path)
     cached = ctx.cache.get(key)
     if cached is not None:
+        if "damage" in cached:
+            raise DamagedBagError.known(str(bf.path), cached["damage"])
         return cached
     if on_progress is None:
         _preflight(bf, "scan")
@@ -1292,7 +1294,12 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
 
         def on_progress(n: int) -> None:
             ctx.tick(n, total, "health")
-    rep = bf.health_report(progress=on_progress)
+    try:
+        rep = bf.health_report(progress=on_progress)
+    except DamagedBagError as e:
+        if e.all_parts:
+            ctx.cache.put(key, {"damage": e.as_known()})
+        raise
     t0 = bf.metadata.start_time_ns
     issues = []
     for i in rep.issues:
@@ -2330,14 +2337,14 @@ def _compile_row_wise(where: str, nan: _NoNaN):
 
     import polars as pl
 
-    from resurrector.core.transforms import validate_polars_expression
+    from resurrector.core.transforms import TOO_DEEP, validate_polars_expression
 
     if not where.strip():
         raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
     try:
         tree = validate_polars_expression(ast.unparse(_plain_fields(where)))
     except RecursionError as e:
-        raise ToolError("bad_expression", "`where` is nested too deep to be read.", hint=_WHERE_HINT) from e
+        raise ToolError("bad_expression", f"`where` is {TOO_DEEP}.", hint=_WHERE_HINT) from e
     except ValueError as e:
         raise ToolError("bad_expression", str(e), hint=_WHERE_HINT) from e
     names: list[str] = []

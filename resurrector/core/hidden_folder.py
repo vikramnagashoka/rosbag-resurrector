@@ -15,7 +15,9 @@ until they are done and the hidden folder is gone.
 The folder is locked for as long as its export runs. The next export into the
 same place removes one that isn't: a ``kill -9`` left it. On some shared
 disks a lock only counts on the machine that has it, so one from another
-machine goes by its age.
+machine goes by its age. (So does one from another container: each has a
+name of its own.) With moves on record there, nobody goes on before it is
+known which half of the files is in place.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -34,6 +37,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from resurrector.core.exceptions import FolderInUseError
 from resurrector.core.export_listing import (
     HIDDEN,
     LISTING,
@@ -58,6 +62,7 @@ _HERE = f"{HIDDEN}{hashlib.sha256(socket.gethostname().encode()).hexdigest()[:6]
 # time, so one untouched for a day is dead. The moves take less than a second.
 _STALE_SECONDS = 24 * 3600
 _STALE_MOVES_SECONDS = 600
+_MOVES_TAKE_SECONDS = 10
 # What another export that failed can cause, by removing the folder it made at
 # the moment this one starts in it.
 _GONE_AGAIN = {errno.ENOENT, errno.EEXIST, errno.ENOTDIR, errno.EINVAL}
@@ -180,15 +185,15 @@ def _leave_moved(hidden: Hidden) -> None:
 @contextlib.contextmanager
 def settled(folder: Path, check: Callable[[], None] = lambda: None) -> Iterator[None]:
     """Hold ``folder``'s lock, with the moves of an export that was cut off
-    taken back. Raises OSError if some of its files can't leave: what is
-    there then is half of two exports."""
+    taken back. Raises OSError if some of its files can't leave, or while
+    another export may be making its moves: what is there then is half of
+    two exports."""
     with locked(folder, check) as held:
         for hidden in sorted(folder.glob(f"{HIDDEN}*")):
-            record = hidden / _MOVES
-            # Whoever writes one has the lock, so its export is dead. Where
-            # the lock doesn't tell, it may be making the moves just now.
-            if record.is_file() and (held and _from_here(hidden)
-                                     or time.time() - record.stat().st_mtime > _STALE_MOVES_SECONDS):
+            # Whoever writes a record has the lock, so its export is dead.
+            if not (held and _from_here(hidden)):
+                _wait_for_moves(folder, hidden, check)
+            if (hidden / _MOVES).is_file():
                 back = _take_back(folder, hidden)
                 if back.failed:
                     raise back.failed
@@ -198,6 +203,22 @@ def settled(folder: Path, check: Callable[[], None] = lambda: None) -> Iterator[
                                    f", but for {some(back.kept)} (changed or deleted since)" if back.kept else "")
                 _discard(hidden)
         yield
+
+
+def _wait_for_moves(folder: Path, hidden: Path, check: Callable[[], None]) -> None:
+    """Where the lock doesn't tell, an export may be making its moves just now."""
+    asked = time.monotonic()
+    while _read_record(hidden, Inside(folder)).moves:
+        try:
+            left = (hidden / _MOVES).stat().st_mtime + _STALE_MOVES_SECONDS - time.time()
+        except FileNotFoundError:
+            return
+        if left <= 0:
+            return
+        if time.monotonic() - asked >= _MOVES_TAKE_SECONDS:
+            raise FolderInUseError(folder, max(1, math.ceil(left / 60)))
+        check()
+        time.sleep(0.05)
 
 
 def _from_here(hidden: Path) -> bool:

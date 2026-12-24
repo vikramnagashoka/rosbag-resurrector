@@ -112,9 +112,13 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
     start = time.monotonic()
     said = False
     is_new = str(path) != ":memory:" and not path.exists()
-    if is_new and not read_only and not Path(f"{path}.wal").exists():  # DuckDB would add an old .wal to it
+    if str(path) != ":memory:" and not read_only:
+        # What stands in the way of these stops the open below too, which says so.
         with contextlib.suppress(OSError, duckdb.Error), index_lock:
-            _make_index(path)  # what stands in its way stops the open below too, which says so
+            if is_new or path.stat().st_nlink > 1:
+                _sweep(path)
+            if is_new and not Path(f"{path}.wal").exists():  # DuckDB would add an old .wal to it
+                _make_index(path)
     while True:
         try:
             with index_lock:
@@ -151,13 +155,7 @@ def _make_index(path: Path) -> None:
     1.5 writes new tables beside the file first and can't always read them
     back from there, so a first `scan` killed in those few milliseconds left
     an index that no command could open."""
-    prefix, suffix = f".{path.name}.", ".new"
-    for left in path.parent.iterdir():
-        if left.name.startswith(prefix) and left.name.removesuffix(".wal").endswith(suffix):
-            with contextlib.suppress(OSError):
-                if time.time() - left.stat().st_mtime > 60:  # of a program killed here, not one at work
-                    left.unlink()
-    new = path.with_name(f"{prefix}{uuid.uuid4().hex[:12]}{suffix}")
+    new = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:12]}.new")
     try:
         index = object.__new__(BagIndex)  # only its tables
         index.conn = duckdb.connect(str(new))
@@ -174,6 +172,36 @@ def _make_index(path: Path) -> None:
                 new.rename(path)
     finally:
         _remove_index(new)
+
+
+def _sweep(path: Path) -> None:
+    """Delete what a program that was killed in :func:`_make_index` left: an
+    index without its name yet, or a second name of this one."""
+    try:
+        names = os.listdir(path.parent)
+    except OSError:  # a folder can be written to without being readable
+        return
+    for left in map(path.with_name, names):
+        maker = re.fullmatch(re.escape(f".{path.name}.") + r"(\d+)-\w+\.new(\.wal)?", left.name)
+        if maker:
+            with contextlib.suppress(OSError):
+                if time.time() - left.stat().st_mtime > 60 or not _is_running(int(maker[1])):
+                    left.unlink()
+
+
+def _is_running(pid: int) -> bool:
+    """Whether another program of this machine has that number. Yes where there is no asking."""
+    if pid == os.getpid():
+        return False
+    if os.name == "nt":  # there os.kill(pid, 0) is a Ctrl-C
+        return True
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _remove_index(path: Path) -> None:

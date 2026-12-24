@@ -149,16 +149,47 @@ def test_a_new_index_killed_while_it_is_made_opens(tmp_path):
         folder.mkdir()
         db = folder / "index.db"
         assert make(db, last).returncode == -signal.SIGKILL, last
-        made = db.exists()
-        for p in folder.glob(".index.db.*"):  # as if a minute had passed
-            os.utime(p, (1, 1))
-            left += 1
+        left += bool(list(folder.glob(".index.db.*")))
         index = BagIndex(db)
+        # Would catch: what it left there for good, a second name of the index too, which a backup copies again.
+        assert [p.name for p in folder.iterdir() if ".new" in p.name] == [], last
         index.add_annotation(1, 1, "note")
         index.close()
         BagIndex(db).close()
-        assert made or [p.name for p in folder.iterdir()] == ["index.db"], last
+        assert [p.name for p in folder.iterdir()] == ["index.db"], last
     assert left > 5
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there is no asking whether a program runs")
+def test_only_what_a_dead_program_left_is_deleted(tmp_path):
+    # Would catch: the index that another program is just making, or a file of yours, deleted.
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    at_work, theirs = f".index.db.{os.getppid()}-0123abcd.new", [".index.db.new", ".index.db.bak.new", "index.db.1-0.new"]
+    for name in (at_work, *theirs, f".index.db.{dead.pid}-0123abcd.new", f".index.db.{dead.pid}-0123abcd.new.wal"):
+        (tmp_path / name).write_text("x")
+        (tmp_path / name).touch()
+    for name in theirs:
+        os.utime(tmp_path / name, (1, 1))
+    BagIndex(tmp_path / "index.db").close()
+    assert {p.name for p in tmp_path.iterdir()} == {"index.db", at_work, *theirs}
+    # Its number can be another program's by then: after a minute it goes by its age.
+    (tmp_path / "index.db").unlink()
+    os.utime(tmp_path / at_work, (1, 1))
+    BagIndex(tmp_path / "index.db").close()
+    assert {p.name for p in tmp_path.iterdir()} == {"index.db", *theirs}
+
+
+def test_a_folder_that_cannot_be_listed_gets_its_index_whole_too(tmp_path, monkeypatch):
+    # Would catch: the index made in place there, as before, for the sake of clearing up.
+    def refuses(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    linked, real = [], os.link
+    monkeypatch.setattr(os, "listdir", refuses)
+    monkeypatch.setattr(os, "link", lambda a, b: (linked.append(b), real(a, b)))
+    BagIndex(tmp_path / "index.db").close()
+    assert linked == [tmp_path / "index.db"]
 
 
 def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
@@ -179,14 +210,20 @@ def test_two_programs_that_make_the_index_share_it(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["index.db"]
 
 
-def test_an_index_is_made_on_a_disk_without_links(tmp_path, monkeypatch):
-    # Would catch: no index at all on an exFAT stick.
-    def refuses(*_):
+@pytest.mark.parametrize("another", [False, True])
+def test_an_index_is_made_on_a_disk_without_links(tmp_path, monkeypatch, another):
+    # Would catch: no index at all on an exFAT stick, or the empty one over one that another program made meanwhile.
+    def refuses(_, b):
+        if another:
+            with contextlib.closing(duckdb.connect(str(b))) as other:
+                other.execute("CREATE TABLE first (x INTEGER)")
         raise OSError(45, "Operation not supported")
 
     monkeypatch.setattr(os, "link", refuses)
     index = BagIndex(tmp_path / "index.db")
     assert index.count() == 0
+    tables = {name for name, in index.conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+    assert ("first" in tables) is another
     index.close()
     assert [p.name for p in tmp_path.iterdir()] == ["index.db"]
 

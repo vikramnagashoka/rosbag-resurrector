@@ -24,7 +24,7 @@ from rich.markup import escape as rich_escape
 
 from resurrector.cli.console import Console
 from resurrector.cli.errors import os_reason
-from resurrector.core.exceptions import EarlierExportError
+from resurrector.core.exceptions import EarlierExportError, FolderInUseError
 from resurrector.core.paths import user_path
 
 err_console = Console(stderr=True, soft_wrap=True)
@@ -115,7 +115,9 @@ def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
     hidden = any(p.startswith(".") and ("partial" in p or p.startswith(f".{output.name}.")) for p in named.parts)
     where = output if hidden else named
-    todo = "Run it again" if e.errno == errno.ESTALE else f"Choose another place with {option}"
+    todo = ("Run it again" if e.errno == errno.ESTALE else
+            f"Run it again then, or choose another place with {option}" if isinstance(e, FolderInUseError) else
+            f"Choose another place with {option}")
     return f"Can't write to {where}: {os_reason(e)}. {todo}."
 
 

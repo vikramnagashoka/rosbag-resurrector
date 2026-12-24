@@ -697,7 +697,7 @@ bf.export(topics=["/imu/data", "/joint_states"],
 
 Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format (with `--sync`, no values in the table), with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.
 
-The files appear in the output folder once all of them are written, so an export that fails, is stopped with Ctrl-C or fills the disk leaves nothing behind. One that is stopped while the files move to their names finishes that first and says so. If a `kill -9` or a power cut comes at that moment, the next export into the folder puts the earlier files back first. At any other moment it leaves a hidden `.resurrector-partial-...` folder, which the next export there removes.
+The files appear in the output folder once all of them are written, so an export that fails, is stopped with Ctrl-C or fills the disk leaves nothing behind. One that is stopped while the files move to their names finishes that first and says so. If a `kill -9` or a power cut comes at that moment, the next export into the folder puts the earlier files back first. At any other moment it leaves a hidden `.resurrector-partial-...` folder, which the next export there removes (from another machine or container, once it is a day old).
 
 Exports of one recording add up in a folder: the same export again replaces its files, and another topic or format goes beside them, with `--split` too when the splits are the same. You can run several at once. An RLDS or LeRobot dataset needs a folder of its own.
 

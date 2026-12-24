@@ -64,7 +64,7 @@ def file_version(bag_path: str | Path) -> str:
 
     try:
         return f"{recording_mtime_ns(Path(bag_path))}-{recording_size(Path(bag_path))}"
-    except (OSError, ValueError):  # ValueError: a recording folder without its files
+    except OSError:
         return ""
 
 

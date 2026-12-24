@@ -315,6 +315,22 @@ def test_a_recording_folder_has_a_version_too(tmp_path):
     os.utime(folder, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert before and file_version(folder) != before
     assert file_version(tmp_path / "none.mcap") == ""
+    (folder / "metadata.yaml").unlink()
+    assert file_version(folder) == ""
+
+
+def test_a_version_tells_files_of_one_time_apart(tmp_path):
+    # Would catch: another recording unseen where a copy keeps the time, or
+    # two were written within the same tick of the disk's clock.
+    from resurrector.dashboard.cache import file_version
+
+    bag = tmp_path / "run.mcap"
+    bag.write_bytes(b"recorded")
+    os.utime(bag, (1, 1))
+    before = file_version(bag)
+    bag.write_bytes(b"recorded more")
+    os.utime(bag, (1, 1))
+    assert file_version(bag) != before
 
 
 def test_a_frame_past_the_last_is_told_how_many_there_are(client, takes):

@@ -27,7 +27,7 @@ from resurrector.cli.main import app as cli
 from resurrector.core import export_listing, folder_lock, hidden_folder
 from resurrector.core import output_folder as of
 from resurrector.core.bag_frame import BagFrame, TopicView
-from resurrector.core.exceptions import EarlierExportError
+from resurrector.core.exceptions import EarlierExportError, FolderInUseError
 from resurrector.core.export import Exporter
 from resurrector.core.export_listing import LISTING, exports_in, files_beside, read_listing, stamp_of
 from resurrector.core.hidden_folder import settled
@@ -1241,6 +1241,35 @@ class TestTheMoves:
         assert not list(keep.glob(".resurrector-partial-*"))
         assert f"An export into {keep} was cut off while its files moved in. The folder is back" in caplog.text
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows doesn't rename a folder with open files in it")
+    def test_a_copy_that_takes_its_place_at_the_last_move(self, tmp_path, monkeypatch):
+        """"Exported to out", from an export whose files the copy may have missed."""
+        out, gone, real, calls = tmp_path / "out", tmp_path / "gone", os.rename, []
+        _put(out, {"a.csv": "old", "b.csv": "old"})
+
+        def rename(a, b):
+            real(a, b)
+            calls.append(1)
+            if len(calls) == 6:  # the two old files and the listing left, the new ones came
+                real(out, gone)
+                shutil.copytree(gone, out)
+
+        with monkeypatch.context() as m, pytest.raises(OSError, match="moved or deleted while the export ran"):
+            m.setattr(os, "rename", rename)
+            _put(out, {"a.csv": "new", "b.csv": "new"})
+        assert len(calls) > 6 and self._read(out) == self._read(gone) == {"a.csv": "old", "b.csv": "old"}
+
+    def test_the_earlier_file_put_back_by_hand_is_no_change(self, tmp_path, monkeypatch, caplog):
+        """The same export again writes the same content, so only its time tells the two apart."""
+        _put(tmp_path, {"a.csv": "same", "b.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 10, {"a.csv": "same", "b.csv": "new"}, None)
+        [old] = tmp_path.glob(".resurrector-partial-*/old/a.csv")
+        os.replace(old, tmp_path / "a.csv")
+        with pytest.raises(EarlierExportError):
+            _put(tmp_path, {"c.csv": "3"})
+        assert self._read(tmp_path) == {"a.csv": "same", "b.csv": "old"}
+        assert "The folder is back as it was before that export." in caplog.text
+
     @pytest.mark.skipif(os.name == "nt", reason="flock")
     def test_moves_on_another_machine(self, tmp_path, monkeypatch):
         """On some shared disks a lock is per machine, and this one is free here."""
@@ -1249,12 +1278,82 @@ class TestTheMoves:
             m.setattr(hidden_folder, "_HERE", ".resurrector-partial-other")
             self._killed(monkeypatch, tmp_path, 3, {"a.csv": "new"}, None)
         [record] = tmp_path.glob(".resurrector-partial-other*/moves.json")
-        with settled(tmp_path):
-            assert record.exists() and not (tmp_path / "a.csv").exists()
-        earlier = time.time() - 3600
-        os.utime(record, (earlier, earlier))
-        with settled(tmp_path):
-            assert not record.exists() and (tmp_path / "a.csv").read_text() == "old"
+        self._in_use_then_taken_back(monkeypatch, tmp_path, record)
+
+    def _in_use_then_taken_back(self, monkeypatch, folder: Path, record: Path) -> None:
+        """Would catch: an export into half of another one, which the
+        next one then "took back" together with these new files."""
+        monkeypatch.setattr(hidden_folder, "_MOVES_TAKE_SECONDS", 0)
+        before = {p: p.read_text() for p in folder.rglob("*") if p.is_file()}
+        for new, overwrite in [({"b.csv": "3"}, False), ({"a.csv": "3"}, True)]:
+            with pytest.raises(FolderInUseError, match="another export was moving its files in") as e:
+                _put(folder, new, overwrite=overwrite)
+            assert e.value.filename == str(folder) and e.value.minutes == 10
+        assert {p: p.read_text() for p in folder.rglob("*") if p.is_file()} == before
+        for ago, minutes in [(595, 1), (290, 6)]:
+            os.utime(record, (time.time() - ago,) * 2)
+            with pytest.raises(FolderInUseError) as e, settled(folder):
+                pass
+            assert e.value.minutes == minutes
+        os.utime(record, (time.time() - 601,) * 2)
+        with settled(folder):
+            assert not record.exists() and self._read(folder) == {"a.csv": "old"}
+
+    @pytest.mark.skipif(os.name == "nt", reason="flock")
+    @pytest.mark.parametrize("done", ["gone", "gone at the look", "no moves"])
+    def test_moves_that_end_while_the_next_export_waits(self, tmp_path, monkeypatch, done):
+        """Two exports at once, from two machines: the moves of the first take milliseconds."""
+        hidden = tmp_path / ".resurrector-partial-otherabc"
+        (hidden / "new").mkdir(parents=True)
+        (hidden / "moves.json").write_text(json.dumps({"wrote": {}, "moves": [["b.csv", f"{hidden.name}/new/b.csv"]]}))
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            if len(naps) == 3 and done != "gone at the look":
+                shutil.rmtree(hidden) if done == "gone" else (hidden / "moves.json").unlink()
+
+        def read(path, inside, real=hidden_folder._read_record):
+            record = real(path, inside)
+            if len(naps) == 3 and done == "gone at the look":
+                shutil.rmtree(hidden, ignore_errors=True)
+            return record
+
+        monkeypatch.setattr(hidden_folder.time, "sleep", sleep)
+        monkeypatch.setattr(hidden_folder, "_read_record", read)
+        _put(tmp_path, {"a.csv": "1"})
+        assert len(naps) == 3 and self._read(tmp_path) == {"a.csv": "1"}
+
+    def test_a_running_export_without_moves_is_not_waited_for(self, tmp_path, monkeypatch):
+        """One that runs on another machine, for hours maybe, and hasn't got
+        to its moves; and what was left of one whose moves were taken back."""
+        hidden, left = tmp_path / ".resurrector-partial-otherabc", tmp_path / ".resurrector-partial-otherdef"
+        (hidden / "new").mkdir(parents=True)
+        (hidden / "new" / "b.csv").write_text("half")
+        (left / "old").mkdir(parents=True)
+        (left / "old" / "c.csv").write_text("yours")
+        (left / "moves.json").write_text('{"moves": [], "wrote": {}}')
+        monkeypatch.setattr(hidden_folder.time, "sleep", lambda seconds: pytest.fail("waited"))
+        _put(tmp_path, {"a.csv": "1"})
+        assert (tmp_path / "a.csv").read_text() == "1" and (hidden / "new" / "b.csv").read_text() == "half"
+        assert (left / "old" / "c.csv").read_text() == "yours"
+
+    def test_ctrl_c_while_it_waits(self, tmp_path):
+        """Would catch: ten seconds in which Ctrl-C does nothing."""
+        hidden = tmp_path / ".resurrector-partial-otherabc"
+        (hidden / "new").mkdir(parents=True)
+        (hidden / "moves.json").write_text(json.dumps({"wrote": {}, "moves": [["b.csv", f"{hidden.name}/new/b.csv"]]}))
+        checks = []
+
+        def check():
+            checks.append(1)
+            if len(checks) > 3:
+                raise KeyboardInterrupt
+
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt), settled(tmp_path, check):
+            pass
+        assert time.monotonic() - started < 5
 
     def test_moves_are_taken_back_once(self, tmp_path, monkeypatch, caplog):
         """A file "stays until you move or delete" it. Once you had, the next
@@ -1354,12 +1453,7 @@ class TestTheMoves:
             raise OSError(errno.ENOTSUP, "Operation not supported")
 
         monkeypatch.setattr(folder_lock.fcntl, "flock", flock)
-        with settled(tmp_path):
-            assert record.exists() and not (tmp_path / "a.csv").exists()
-        earlier = time.time() - 3600
-        os.utime(record, (earlier, earlier))
-        with settled(tmp_path):
-            assert self._read(tmp_path) == {"a.csv": "old"}
+        self._in_use_then_taken_back(monkeypatch, tmp_path, record)
 
     def _stop_while(self, monkeypatch, module, name: str) -> None:
         """Ctrl-C twice each time ``module.name`` is called."""

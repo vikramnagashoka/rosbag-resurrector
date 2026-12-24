@@ -29,6 +29,7 @@ from resurrector.agent import tools
 from resurrector.cli.main import app
 from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
+from resurrector.core.invocation import command_line
 from resurrector.core.qc import run_qc
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.indexer import BagIndex
@@ -42,8 +43,10 @@ POINT = "float64 x\nfloat64 y\nfloat64 z\n"
 CODECS = [CompressionType.ZSTD, CompressionType.LZ4, CompressionType.NONE]
 
 
-def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, seconds=8.0, last_time=None, **writer):
-    """/a at 100 Hz (x counts up, y doubles it) and /b at 10 Hz, several seconds a chunk."""
+def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, seconds=8.0, last_time=None,
+              one_after_the_other=False, **writer):
+    """/a at 100 Hz (x counts up, y doubles it) and /b at 10 Hz, several seconds a chunk.
+    ``one_after_the_other``: /a for the first half and /b for the second."""
     with open(path, "wb") as f:
         w = Writer(f, compression=compression, chunk_size=chunk_size, **writer)
         w.start(profile="ros2", library="test")
@@ -55,8 +58,8 @@ def write_bag(path, *, compression=CompressionType.ZSTD, chunk_size=8000, second
             if last_time is not None and i == n - 1:
                 t = last_time
             data = b"\0\1\0\0" + struct.pack("<3d", i, 2 * i, 0.5)
-            w.add_message(a, log_time=t, publish_time=t, data=data)
-            if i % 10 == 0:
+            w.add_message(b if one_after_the_other and i >= n / 2 else a, log_time=t, publish_time=t, data=data)
+            if i % 10 == 0 and not one_after_the_other:
                 w.add_message(b, log_time=t, publish_time=t, data=data)
         w.finish()
     return path
@@ -448,12 +451,94 @@ def test_a_read_that_stops_at_the_damage_says_there_may_be_more(tmp_path):
     first, second = damage(path, chunk=1), damage(path, chunk=3)
     with pytest.raises(DamagedBagError) as raised:
         BagFrame(path)["/a"].to_polars()
-    assert not raised.value.all_parts and "unless there is more damage. A health check names all of it" in str(raised.value)
+    # With the command: an error of a Python script or an export is read where nothing else names one.
+    assert not raised.value.all_parts and "unless there is more damage: `" in str(raised.value)
+    assert f"{command_line('health', str(path))}` names all of it." in str(raised.value)
     with pytest.raises(DamagedBagError) as raised:
         BagFrame(path).time_slice(0, second[0] - 0.01).health_report()
     assert not raised.value.all_parts and raised.value.parts[0][0] == round(first[0], 3)
     error = tools.call("topic_stats", {"bag": str(path), "topic": "/a"}, tools.make_context(tmp_path / "out"))["error"]
     assert "still read what isn't damaged: try end=" in error["hint"] and "health_check names every damaged part." in error["hint"]
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_no_way_out_past_the_end_of_the_bag(tmp_path, compression):
+    """Would catch: "or start=7.991" about a bag of 7.990 s that is damaged at two places, one
+    of them its end: whether something comes after was asked of the first part."""
+    path = write_bag(tmp_path / "bag.mcap", compression=compression)
+    parts = [damage(path, chunk=0), damage(path, chunk=2), damage(path, chunk=-1)]
+    with pytest.raises(DamagedBagError) as raised:
+        BagFrame(path).health_report()
+    assert [round(end - 0.001, 3) for _, end in raised.value.parts] == [round(end, 3) for _, end in parts]
+    assert [end for _, end in raised.value.readable] == [raised.value.parts[1][0], raised.value.parts[2][0]]
+    error = tools.call("health_check", {"bag": str(path)}, tools.make_context(tmp_path / "out"))["error"]
+    offered = error["hint"].removeprefix("The tools that take start and end still read the rest: ").rstrip(".").split("; or ")
+    assert len(offered) == 2 and all("end=" in w for w in offered), offered
+
+
+def test_the_hint_counts_the_ways_out_it_leaves_out(tmp_path):
+    """Would catch: five time ranges offered as if they were all."""
+    path = write_bag(tmp_path / "many.mcap", seconds=40.0)
+    for chunk in range(1, 17, 2):
+        damage(path, chunk=chunk)
+    hint = tools.call("health_check", {"bag": str(path)}, tools.make_context(tmp_path / "out"))["error"]["hint"]
+    assert hint.count("end=") == 5 and hint.endswith(" (and 4 more)."), hint
+
+
+def test_a_damaged_bag_is_read_through_once(tmp_path, monkeypatch):
+    """Would catch: 1.5 s for each question about a damaged 57 MB bag, and minutes for a big
+    one, where a good bag's second answer is instant."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=1), damage(path, chunk=3)
+    ctx = tools.make_context(tmp_path / "out")
+    first = tools.call("health_check", {"bag": str(path)}, ctx)
+    window = tools.call("explain_window", {"bag": str(path), "start": 0.0, "end": 0.5}, ctx)
+    assert "is damaged" in first["error"]["message"] and "is damaged" in window["health_note"]
+
+    def read_again(*args, **kw):
+        pytest.fail("read again")
+
+    monkeypatch.setattr(BagFrame, "health_report", read_again)
+    for _ in range(2):  # and by a server that was started again
+        ctx = tools.make_context(tmp_path / "out")
+        assert tools.call("health_check", {"bag": str(path)}, ctx) == first
+        assert tools.call("explain_window", {"bag": str(path), "start": 0.0, "end": 0.5}, ctx) == window
+    assert tools.call("find_bags", {"path": str(tmp_path)}, ctx)["bags"][0]["health_score"] is None
+    monkeypatch.undo()
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    write_bag(path)  # a good copy in its place
+    assert tools.call("health_check", {"bag": str(path)}, tools.make_context(tmp_path / "out"))["score"] == 100
+
+
+def test_the_count_only_rises_while_all_the_damage_is_looked_for(tmp_path, monkeypatch):
+    """Would catch: a progress bar that jumps back to the start at the damage."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=1)
+    bf, seen = BagFrame(path), []
+    with pytest.raises(DamagedBagError) as found:
+        bf["/a"].to_polars()
+
+    def timing(*_):
+        yield from (("/none", 0, 0, None) for _ in range(300_000))
+        raise found.value
+
+    monkeypatch.setattr(bf._parser, "iter_timing", timing)
+    with pytest.raises(DamagedBagError):
+        bf.health_report(progress=seen.append)
+    assert seen == sorted(seen) and seen[:3] == [100_000, 200_000, 300_000] and len(seen) > 3
+
+
+def test_a_slice_of_whole_topics_stops_at_its_damage_too(tmp_path, monkeypatch):
+    """Would catch: a pass over the whole bag for a slice that nothing was read of to count its
+    messages, because each topic is in it from first to last or not at all."""
+    path = write_bag(tmp_path / "bag.mcap", one_after_the_other=True)
+    first, _ = damage(path, chunk=-2)
+    bf = BagFrame(path).time_slice(3.995, None)
+    assert [(t.name, t.message_count) for t in bf.topics] == [("/a", 0), ("/b", 400)]
+    with pytest.raises(DamagedBagError) as raised:
+        bf.health_report()
+    assert not raised.value.all_parts and raised.value.start_sec == pytest.approx(first, abs=0.001)
 
 
 def test_a_health_check_of_a_damaged_bag_can_be_stopped(tmp_path):
@@ -472,18 +557,28 @@ def test_a_health_check_of_a_damaged_bag_can_be_stopped(tmp_path):
     assert seen == sorted(seen) and len(seen) == 2
 
 
-def test_different_kinds_of_damage_are_all_said(tmp_path):
-    """Would catch: one reason given for parts that are damaged in two ways."""
-    path = write_bag(tmp_path / "bag.mcap")
-    damage(path, chunk=1)
-    ci = sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)[3]
+def damage_its_size(path, chunk):
+    """Another kind of damage: how long a chunk is once it is uncompressed."""
+    ci = sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)[chunk]
     data = bytearray(path.read_bytes())
-    data[ci.chunk_start_offset + 9 + 16:ci.chunk_start_offset + 9 + 24] = struct.pack("<Q", 1)  # its size, uncompressed
+    data[ci.chunk_start_offset + 9 + 16:ci.chunk_start_offset + 9 + 24] = struct.pack("<Q", 1)
     path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("chunks, parts", [((1, 3), 2), ((1, 2), 1)], ids=["apart", "side by side"])
+def test_different_kinds_of_damage_are_all_said(tmp_path, chunks, parts):
+    """Would catch: one reason given for parts that are damaged in two ways, or, between two
+    that touch, a way out that holds no message."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=chunks[0])
+    damage_its_size(path, chunk=chunks[1])
     with pytest.raises(DamagedBagError) as raised:
         BagFrame(path).health_report()
     why = re.search(r"is damaged \((.*?)\)\. Copy", str(raised.value))[1].split("; ")
     assert len(why) == len(set(why)) == 2, why
+    assert len(raised.value.parts) == parts
+    for start, end in raised.value.readable:
+        assert BagFrame(path).time_slice(start or 0, end or 100)["/a"].message_count > 1
 
 
 def test_an_impossible_time_after_a_damaged_part_is_named(tmp_path):
@@ -509,7 +604,7 @@ def test_a_bag_whose_every_chunk_is_damaged_is_not_indexed(tmp_path, compression
     """Would catch: a bag of which nothing reads listed as "The rest of it reads."."""
     path = write_bag(tmp_path / "bags.mcap", compression=compression)
     for chunk in range(len(summary(path).chunk_indexes)):
-        damage(path, chunk=chunk)
+        damage(path, chunk=chunk) if chunk % 2 else damage_its_size(path, chunk=chunk)
     result = cli("scan", path)
     assert result.exit_code == 1 and "all of its data is damaged" in result.stderr and "time range" not in result.stderr
 

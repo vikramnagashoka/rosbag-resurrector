@@ -9,11 +9,14 @@ that was crossed.
 
 from __future__ import annotations
 
+import errno
 import os
 import shlex
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from resurrector.core.invocation import command_line
 
 
 class ResurrectorError(Exception):
@@ -289,6 +292,26 @@ class EarlierExportError(ResurrectorError, FileExistsError):
 
     def __str__(self) -> str:
         return self.message
+
+
+class FolderInUseError(ResurrectorError, OSError):
+    """Another export was moving its files into the folder, and nothing here
+    tells whether it still is: it ran on another machine or in another
+    container, or the disk has no locks. Which files are there may be half of
+    two exports, so nothing reads or writes them until that is known.
+
+    Attributes:
+        minutes: From then on it counts as cut off, and its moves are undone.
+    """
+
+    def __init__(self, folder: str | os.PathLike, minutes: int):
+        self.minutes = minutes
+        super().__init__(
+            errno.EBUSY, f"another export was moving its files in, and nothing here tells whether it was cut off "
+            f"({minutes} min from now it counts as that)", str(folder))
+
+    def __str__(self) -> str:
+        return f"Can't use {self.filename}: {self.strerror}."
 
 
 class EpisodeTooLargeError(ResurrectorError, ValueError):
@@ -996,6 +1019,7 @@ class DamagedBagError(UnreadableBagError):
         parts: Every damaged part that is known, as ``(start_sec, end_sec)``.
         all_parts: Whether ``parts`` is all there is. A read stops at the
             first; a scan and a health check find them all.
+        reasons: What is wrong in them, each kind of damage once.
     """
 
     def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
@@ -1007,7 +1031,7 @@ class DamagedBagError(UnreadableBagError):
         self.after = bag_end_sec is None or end_sec <= bag_end_sec
         self.parts = [(start_sec, end_sec)]
         self.all_parts = False
-        self._reasons = [str(reason)]
+        self.reasons = [str(reason)]
         self._explain(path)
 
     def _explain(self, path: str) -> None:
@@ -1015,25 +1039,38 @@ class DamagedBagError(UnreadableBagError):
         if self.before or self.after:
             rest = (f" The rest of it still reads, with a time range that leaves {'those parts' if self.parts[1:] else 'that part'} "
                     f"out {how}." if self.all_parts else
-                    f" A time range that leaves that part out {how} still reads, unless there is more damage. A health check "
-                    f"names all of it.")
+                    f" A time range that leaves that part out {how} still reads, unless there is more damage: "
+                    f"`{command_line('health', str(path))}` names all of it.")
         super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
 
-    def together_with(self, others: list[DamagedBagError], reads: bool) -> DamagedBagError:
+    def together_with(self, others: list[DamagedBagError]) -> DamagedBagError:
         """This error for the bag's ``others`` too, its damaged parts after
-        this one. ``reads`` is whether anything of the bag does."""
-        both = DamagedBagError(self.path, self.reason, self.start_sec, self.end_sec)
-        both.before, both.after = self.before and reads, self.after and reads
-        both.parts = []
+        this one."""
+        last = max(others, key=lambda e: e.end_sec, default=self)
+        parts: list[tuple[float, float]] = []
         for start, end in sorted([self.parts[0], *(e.parts[0] for e in others)]):
-            if both.parts and start <= both.parts[-1][1]:
-                both.parts[-1] = (both.parts[-1][0], max(end, both.parts[-1][1]))
+            if parts and start <= parts[-1][1]:
+                parts[-1] = (parts[-1][0], max(end, parts[-1][1]))
             else:
-                both.parts.append((start, end))
-        both.all_parts = True
-        both._reasons = list(dict.fromkeys(str(e.reason) for e in (self, *others)))
-        both._explain(self.path)
-        return both
+                parts.append((start, end))
+        return DamagedBagError.known(self.path, {
+            "parts": parts, "before": self.before, "after": last.after,
+            "reasons": list(dict.fromkeys(why for e in (self, *others) for why in e.reasons))}, self.reason)
+
+    def as_known(self) -> dict:
+        """All there is to say of the bag's damage, for :meth:`known`. As JSON
+        it can be kept, so that nothing has to read the bag for it again."""
+        return {"parts": self.parts, "before": self.before, "after": self.after, "reasons": self.reasons}
+
+    @classmethod
+    def known(cls, path: str, damage: dict, reason: BaseException | None = None) -> DamagedBagError:
+        """The error for a bag whose damage is all known."""
+        parts = [(float(start), float(end)) for start, end in damage["parts"]]
+        e = cls(path, reason or ValueError(damage["reasons"][0]), *parts[0])
+        e.parts, e.before, e.after, e.reasons = parts, damage["before"], damage["after"], list(damage["reasons"])
+        e.all_parts = True
+        e._explain(path)
+        return e
 
     @property
     def readable(self) -> list[tuple[float | None, float | None]]:
@@ -1045,7 +1082,7 @@ class DamagedBagError(UnreadableBagError):
 
     @property
     def what(self) -> str:
-        why = "; ".join(self._reasons)
+        why = "; ".join(self.reasons)
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
         named = [f"from {start:.3f} s to {end:.3f} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]

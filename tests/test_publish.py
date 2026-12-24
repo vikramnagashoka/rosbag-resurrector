@@ -34,7 +34,7 @@ import pytest
 from typer.testing import CliRunner
 
 from resurrector.core import hidden_folder
-from resurrector.core.exceptions import NotADatasetError, PublishError
+from resurrector.core.exceptions import FolderInUseError, NotADatasetError, PublishError
 from resurrector.core.publish import (
     PublishResult,
     build_dataset_card,
@@ -882,6 +882,27 @@ class TestTheReadme:
         r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
         assert r.exit_code == 0 and "QC: 0 error(s)" in r.output, r.output
         assert not hidden.exists() and set(names) <= {p.name for p in out.iterdir()}
+
+    def test_a_folder_that_files_may_be_moving_into_is_not_published(self, someones_bag, tmp_path, monkeypatch):
+        """In a container, over the folder of another one that was killed: "3
+        file(s) would upload", exit 0, and the fourth in the hidden folder."""
+        from resurrector.cli.main import app
+
+        out = self._export(someones_bag, tmp_path / "out")
+        self._cut_off(out, "imu_data.parquet").rename(out / ".resurrector-partial-otherabc")
+        before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        monkeypatch.setattr(hidden_folder, "_MOVES_TAKE_SECONDS", 0)
+        with pytest.raises(FolderInUseError):
+            publish_dataset(out, "me/x", dry_run=True)
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and r.output.strip() == (
+            f"Can't publish {out} yet: another export was moving its files in, and nothing here tells whether it was "
+            f"cut off (10 min from now it counts as that).")
+        r = CliRunner().invoke(app, ["export", str(someones_bag), "-t", "/imu/data", "-o", str(out)], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and r.output.strip().endswith(
+            f"Can't write to {out}: another export was moving its files in, and nothing here tells whether it was cut "
+            f"off (10 min from now it counts as that). Run it again then, or choose another place with -o."), r.output
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
 
     def test_the_command_when_that_cannot_be_done(self, someones_bag, tmp_path, monkeypatch):
         from resurrector.cli.main import app
