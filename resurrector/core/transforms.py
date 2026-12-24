@@ -358,6 +358,29 @@ _SAFE_PL_NAMES = {
 }
 
 
+# Python, polars and the checks below each go down an expression level by level.
+_MAX_LEVELS = 500
+
+
+def parse_expression(text: str):
+    """The syntax tree of an expression. ``ValueError`` when it isn't one, or
+    is nested so deep that reading it would take all the time or memory."""
+    import ast
+
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"not a valid expression: {e.msg}") from e
+    except (MemoryError, RecursionError):
+        tree = None  # the parser's own limit
+    level, depth = [tree] if tree else [], 0
+    while level and depth <= _MAX_LEVELS:
+        level, depth = [child for node in level for child in ast.iter_child_nodes(node)], depth + 1
+    if tree is None or depth > _MAX_LEVELS:
+        raise ValueError(f"nested too deep to be read: it has more than {_MAX_LEVELS} levels")
+    return tree
+
+
 def validate_polars_expression(expr_str: str):
     """AST-walk a Polars expression string to enforce the sandbox.
 
@@ -377,10 +400,7 @@ def validate_polars_expression(expr_str: str):
 
     import ast
 
-    try:
-        tree = ast.parse(expr_str, mode="eval")
-    except SyntaxError as e:
-        raise ValueError(f"not a valid expression: {e.msg}") from e
+    tree = parse_expression(expr_str)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             if node.id != "pl":
@@ -524,12 +544,13 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
         ValueError: For sandbox violations or invalid syntax (caller
             should catch and turn into a 400 / WS error message).
     """
-    return filter_message(msg_data, expr_str)[0]
+    return filter_message(msg_data, expr_str, explain=False)[0]
 
 
-def filter_message(msg_data: dict, expr_str: str) -> tuple[bool, str | None]:
+def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple[bool, str | None]:
     """:func:`evaluate_message_filter`, and why the filter can't be applied to
-    this message (None when it can)."""
+    this message (None when it can). Without ``explain`` always None: finding
+    the reason takes ten times as long as the filter."""
     if not expr_str or not expr_str.strip():
         return True, None  # Empty filter = pass everything
 
@@ -544,7 +565,7 @@ def filter_message(msg_data: dict, expr_str: str) -> tuple[bool, str | None]:
     flat: dict = {}
     _flatten_for_filter(msg_data, flat)
     if not flat:  # fail closed
-        return False, "its messages have no single values to filter by."
+        return False, "its messages have no single values to filter by." if explain else None
 
     safe_globals = {"__builtins__": {}, "pl": pl}
     df = pl.DataFrame()
@@ -557,7 +578,7 @@ def filter_message(msg_data: dict, expr_str: str) -> tuple[bool, str | None]:
         # type mismatch, malformed input) → fail-closed for THIS
         # message. Don't reject the filter — another message on the
         # same topic might have the referenced column.
-        return False, _expression_problem(e, df)
+        return False, _expression_problem(e, df) if explain else None
 
     if result_df.height == 0 or result_df.width == 0:
         return False, None

@@ -11,9 +11,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import pytest
 
+from resurrector.bridge.buffer import RateCap
+from resurrector.bridge.server import BridgeServer, _Client, _invalid_filters
+from resurrector.core import transforms
 from resurrector.core.transforms import evaluate_message_filter, filter_message
+from resurrector.ingest.parser import Message
 
 
 class TestEvaluateMessageFilter:
@@ -101,4 +108,53 @@ class TestBridgeWSFilterIntegration:
 def test_why_a_filter_does_not_fit(msg, expr, says):
     passes, why = filter_message(msg, expr)
     assert not passes and says in why
+    assert filter_message(msg, expr, explain=False) == (False, None)
     assert filter_message({"data": 1.0}, "pl.col('data') > 5") == (False, None), "a no isn't a problem"
+
+
+def test_the_reason_is_worked_out_once_until_asked_again(monkeypatch):
+    # Would catch: one client's misspelled column slowing playback down for
+    # every client, since the search for a column with a similar name ran for
+    # each message; and a client that subscribes again without a word of why
+    # nothing arrives.
+    asked = []
+    real = transforms._expression_problem
+    monkeypatch.setattr(transforms, "_expression_problem", lambda *a: asked.append(a) or real(*a))
+    server, client = BridgeServer(), _Client(10, RateCap(None))
+    again = {"type": "subscribe", "topics": ["/a", "/b"], "filters": {"/a": "pl.col('dta') > 1", "/b": "pl.col('data') > 1"}}
+    for round_ in (1, 2):
+        assert asyncio.run(server._client_command(client, again)) is None
+        for i in range(50):
+            for topic in ("/a", "/b"):
+                client.wants(Message(topic=topic, timestamp_ns=i, data={"data": float(i)}, raw_data=b"", sequence=i), i)
+        assert len(asked) == len(client.problems) == round_
+    said = client.problems[0]
+    assert said["topic"] == "/a" and "Did you mean data?" in said["reason"]
+
+
+def test_a_filter_that_fits_some_messages_does_not_claim_to_hold_all_back():
+    # Would catch: "can't be applied, so messages are held back" followed by
+    # the 80 % that it could be applied to.
+    client = _Client(10, RateCap(None))
+    client.filters = {"/reading": "pl.col('data').str.to_integer() > 5"}
+    sent = [client.wants(Message(topic="/reading", timestamp_ns=i, data={"data": text}, raw_data=b"", sequence=i), i)
+            for i, text in enumerate(["7", "n/a", "9", "1"])]
+    assert sent == [True, False, True, False]
+    [said] = client.problems
+    assert said["reason"].startswith("Messages that the filter \"pl.col('data').str.to_integer() > 5\" can't be applied to are held back: ")
+
+
+@pytest.mark.parametrize("expr", [
+    "~" * 20_000 + "(pl.col('x') > 0)", "-" * 3_000 + "pl.col('x') > 0", "pl.col('x')" + " + 1" * 100_000 + " > 0",
+    "pl.col('x')" + ".abs()" * 20_000 + " > 0", " & ".join(["(pl.col('x') > 0)"] * 100_000),
+], ids=["not", "minus", "plus", "method", "and"])
+def test_an_expression_nested_too_deep_is_refused_at_once(expr):
+    # Would catch: a MemoryError that closed the client's connection without
+    # an answer, or an expression that kept the bridge busy for minutes.
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="nested too deep to be read"):
+        filter_message({"x": 1.0}, expr)
+    assert _invalid_filters({"/a": expr})[0][0] == "/a"
+    assert time.monotonic() - started < 10
+    deep = "pl.col('x')" + " + 1" * 300 + " > 300"
+    assert filter_message({"x": 1.0}, deep) == (True, None)

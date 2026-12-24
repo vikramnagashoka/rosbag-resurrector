@@ -2268,10 +2268,12 @@ def _plain_fields(where: str):
                 out = ast.BinOp(out, ast.BitAnd(), pair)
             return out
 
+    from resurrector.core.transforms import parse_expression
+
     try:
-        tree = ast.parse(where.strip(), mode="eval")
-    except SyntaxError as e:
-        raise ToolError("bad_expression", f"`where` isn't a valid expression: {e.msg}.", hint=_WHERE_HINT) from e
+        tree = parse_expression(where.strip())
+    except ValueError as e:
+        raise ToolError("bad_expression", f"`where` is {e}.", hint=_WHERE_HINT) from e
     return ast.fix_missing_locations(Rewrite().visit(tree))
 
 
@@ -2328,6 +2330,8 @@ def _compile_row_wise(where: str, nan: _NoNaN):
         raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
     try:
         tree = validate_polars_expression(ast.unparse(_plain_fields(where)))
+    except RecursionError as e:
+        raise ToolError("bad_expression", "`where` is nested too deep to be read.", hint=_WHERE_HINT) from e
     except ValueError as e:
         raise ToolError("bad_expression", str(e), hint=_WHERE_HINT) from e
     names: list[str] = []

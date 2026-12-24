@@ -245,12 +245,18 @@ class TestEvents:
         ('__import__("os").system("true")', "__import__() isn't something"),
         ("abs(linear_acceleration.x) > 1", "abs() isn't something"),
         ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements() isn't one of the methods"),
+        ("linear_acceleration.x >", "`where` is not a valid expression: invalid syntax."),
+        ("not " * 20_000 + "linear_acceleration.x > 1", "`where` is nested too deep to be read"),
+        ("linear_acceleration.x" + " + 1" * 20_000 + " > 1", "`where` is nested too deep to be read"),
+        ("linear_acceleration.x" + " + 1" * 490 + " > 1", None),   # an answer, whichever this Python can give
     ])
     def test_a_refused_call_gets_a_reason_that_fits(self, ctx, demo_bag, where, says):
         """Would have caught: "it looks across rows" for os.system, "'Expr' object is not callable" for abs()."""
-        e = err(tools.call("find_events", {"bag": str(demo_bag), "topic": "/imu/data", "where": where}, ctx),
-                "bad_expression")
-        assert says in e["message"] and "across rows" not in e["message"]
+        got = tools.call("find_events", {"bag": str(demo_bag), "topic": "/imu/data", "where": where}, ctx)
+        if says is None and "error" not in got:
+            return
+        e = err(got, "bad_expression")
+        assert (says or "nested too deep") in e["message"] and "across rows" not in e["message"]
 
     def test_row_wise_when_then_and_cast_are_allowed(self, ctx, demo_bag):
         where = ('pl.when(pl.col("linear_acceleration.x").cast(pl.Float64).abs() > 0.05)'

@@ -155,11 +155,12 @@ class _Client:
         if expr:
             from resurrector.core.transforms import filter_message
 
-            passes, problem = filter_message(msg.data, expr)
-            if problem and (msg.topic, expr) not in self.unfit:
+            told = (msg.topic, expr) in self.unfit
+            passes, problem = filter_message(msg.data, expr, explain=not told)
+            if problem:
                 self.unfit.add((msg.topic, expr))
-                self.problems.append({"topic": msg.topic, "reason": f"The filter {expr!r} can't be applied, so "
-                                      f"messages are held back: {problem}"})
+                self.problems.append({"topic": msg.topic, "reason": f"Messages that the filter {expr!r} can't be "
+                                      f"applied to are held back: {problem}"})
             if not passes:
                 return False
         return self.rate_cap.allows(msg.topic, now)
