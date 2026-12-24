@@ -30,7 +30,7 @@ from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import apply_pending
 from resurrector.ingest.parser import BagMetadata, TopicInfo
-from resurrector.ingest.scanner import ScannedFile
+from resurrector.ingest.scanner import ScannedFile, recording_mtime_ns, recording_size
 
 logger = logging.getLogger("resurrector.ingest.indexer")
 
@@ -1019,6 +1019,20 @@ def is_missing(path: str | Path) -> bool:
     except OSError:
         return False
     return False
+
+
+def has_changed(bag: dict[str, Any]) -> bool:
+    """Whether an indexed bag's file isn't the one that was scanned, by its
+    size and time, so that its score and counts may no longer be true. A
+    bag whose file is gone (:func:`is_missing`) or can't be read hasn't."""
+    path = Path(bag["path"])
+    if bag.get("mtime") is None:
+        return False
+    try:
+        return (recording_size(path) != bag["size_bytes"]
+                or abs(recording_mtime_ns(path) / 1e9 - bag["mtime"]) > 0.001)
+    except (OSError, ValueError):  # ValueError: a recording folder without its files
+        return False
 
 
 class OnDemandIndex:

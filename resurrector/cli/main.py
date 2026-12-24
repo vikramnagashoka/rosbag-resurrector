@@ -834,7 +834,8 @@ def list_bags(
     most recent matches and says how many there are; --limit 0 shows all.
 
     A bag whose file was moved or deleted shows **missing** instead of its
-    score. `resurrector prune` drops those from the index.
+    score. `resurrector prune` drops those from the index. One whose file is
+    not the one that was scanned shows **changed**: scan it again.
 
     Examples:
       Everything in the index:
@@ -850,7 +851,7 @@ def list_bags(
           resurrector list --has-topic /imu/data --json -
     """
     from resurrector.cli.formatters import print_bag_list
-    from resurrector.ingest.indexer import _parse_date_to_ns, is_missing
+    from resurrector.ingest.indexer import _parse_date_to_ns, has_changed, is_missing
 
     for option, date in (("--after", after), ("--before", before)):
         if date is not None:
@@ -867,7 +868,7 @@ def list_bags(
     finally:
         index.close()
     for bag in bags:
-        bag["missing"] = is_missing(bag["path"])
+        bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
         return
@@ -881,9 +882,17 @@ def list_bags(
     print_bag_list(bags)
     if len(bags) < total:
         console.print(f"Showing {len(bags)} of {total} bags, newest first. --limit 0 shows all.", highlight=False)
+    elif total < indexed:
+        console.print(f"{total} of {indexed} bags match.", highlight=False)
+    else:
+        console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: resurrector prune{rich_escape(_db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
+    if changed := [b["path"] for b in bags if b["changed"]]:
+        what = shlex.quote(changed[0]) if len(changed) == 1 else "FOLDER"
+        console.print(f"[yellow]{len(changed)} changed since the scan. To score again: resurrector scan "
+                      f"{rich_escape(what + _db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
@@ -901,6 +910,7 @@ def _list_payload(bags: list[dict], total: int) -> dict:
         "id": b["id"],
         "path": b["path"],
         "missing": b["missing"],
+        "changed": b["changed"],
         "format": b.get("format"),
         "size_bytes": b.get("size_bytes"),
         # A bag without messages has no start; its summary says 0, which is 1970.
@@ -949,7 +959,9 @@ def prune(
     try:
         gone = index.missing_bags()
         if not gone:
-            console.print(f"Nothing to drop: all {index.count()} indexed bags are where they were.", highlight=False)
+            n = index.count()
+            console.print("Nothing to drop: " + (f"all {n} indexed bags are where they were." if n
+                                                 else "the index is empty."), highlight=False)
             return
         console.print(f"{len(gone)} of {index.count()} indexed bags are missing:", highlight=False)
         for bag in gone:

@@ -494,13 +494,15 @@ def _search_or_400(index, query: str) -> list[dict[str, Any]]:
 
 def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bag records with what a list of them shows besides: ``label``, a name no
-    other indexed bag has, and ``missing``, whether the file is gone."""
+    other indexed bag has, ``missing``, whether the file is gone, and ``changed``, whether
+    it isn't the one that was scanned."""
     from resurrector.core.cross_bag import unique_labels
-    from resurrector.ingest.indexer import is_missing
+    from resurrector.ingest.indexer import has_changed, is_missing
 
     paths = index.bag_paths()
     labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
-    return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"])} for bag in bags]
+    return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"]),
+             "changed": has_changed(bag)} for bag in bags]
 
 
 @app.get("/api/bags")

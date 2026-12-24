@@ -55,7 +55,9 @@ def test_list_says_n_of_m(db):
     assert out.count(".mcap") == 100 and "/bags/129.mcap" in out and "/bags/029.mcap" not in out
     assert "Showing 100 of 130 bags, newest first. --limit 0 shows all." in out
     out = _run("list", "--db", db, "--limit", 0).stdout
-    assert out.count(".mcap") == 130 and "Showing" not in out
+    # Would catch: the count only said when the table is cut short.
+    assert out.count(".mcap") == 130 and "Showing" not in out and "\n130 bags.\n" in out
+    assert "\n11 of 130 bags match.\n" in _run("list", "--db", db, "--after", "2026-04-30").stdout
     assert "Showing 5 of 130" in _run("list", "--db", db, "-n", 5).stdout
     payload = json.loads(_run("list", "--db", db, "--json", "-").stdout)
     assert (payload["count"], payload["total"], payload["truncated"]) == (100, 130, True)
@@ -130,6 +132,51 @@ def test_a_deleted_bag_is_missing_until_pruned(db, bag, tmp_path):
     index = BagIndex(db)
     assert index.conn.execute("SELECT COUNT(*) FROM annotations").fetchone() == (0,)
     index.close()
+
+
+def test_a_bag_cut_or_replaced_since_the_scan_is_marked(db, bag, tmp_path):
+    # Would catch: a recording cut short, or replaced by another, listed with the 100/100 of the
+    # old file, also after a scan that couldn't read the new one.
+    same = generate_bag(tmp_path / "same.mcap", BagConfig(duration_sec=0.3))
+    assert _run("scan", tmp_path, "--db", db).exit_code == 0
+    assert "2 bags." in _run("list", "--db", db).stdout and "changed" not in _run("list", "--db", db).stdout
+    whole = bag.read_bytes()
+    bag.write_bytes(whole[:len(whole) // 2])
+    for _ in range(2):
+        out = _run("list", "--db", db).stdout
+        assert [("run.mcap" in r, "changed" in r) for r in out.splitlines() if ".mcap  │" in r or ".mcap │" in r] \
+            == [(True, True), (False, False)], out
+        assert f"1 changed since the scan. To score again: resurrector scan {bag.resolve()} --db {db}" in out
+        assert _run("scan", tmp_path, "--db", db).exit_code == 0  # the cut bag fails, the other is indexed
+    entries = json.loads(_run("list", "--db", db, "--json", "-").stdout)["bags"]
+    assert {os.path.basename(b["path"]): b["changed"] for b in entries} == {"run.mcap": True, "same.mcap": False}
+
+    # Same size, another time: a recording written over it.
+    bag.write_bytes(whole)
+    assert "changed" in _run("list", "--db", db).stdout
+    assert _run("scan", tmp_path, "--db", db).exit_code == 0
+    assert "changed" not in _run("list", "--db", db).stdout
+    same.unlink()  # gone isn't changed
+    assert [(b["missing"], b["changed"]) for b in json.loads(_run("list", "--db", db, "--json", "-").stdout)["bags"]
+            if b["path"].endswith("same.mcap")] == [(True, False)]
+
+
+def test_a_recording_folder_changes_with_any_of_its_files(tmp_path):
+    # Would catch: a rosbag2 folder compared by the folder's own size and time.
+    from resurrector.ingest.indexer import has_changed
+    from resurrector.ingest.scanner import scan_path
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    (folder / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  version: 5\n")
+    (folder / "rec_0.db3").write_bytes(b"SQLite format 3\0" + bytes(100))
+    [scanned] = scan_path(folder)
+    row = {"path": str(scanned.path), "size_bytes": scanned.size_bytes, "mtime": scanned.mtime}
+    (folder / "rec.txt").write_text("a note")  # not part of the recording
+    assert not has_changed(row)
+    with (folder / "rec_0.db3").open("ab") as f:
+        f.write(b"more")
+    assert has_changed(row)
 
 
 def test_missing_bags_changes_nothing(db, tmp_path):
