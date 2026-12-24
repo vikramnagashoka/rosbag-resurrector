@@ -46,12 +46,14 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
     ],
   },
   sync: {
-    what: 'Time-aligns 2+ topics with nearest-neighbor matching and shows the first aligned rows.',
+    what: 'Aligns two or more topics in time and shows the aligned rows.',
     rows: [
-      { label: 'Method', text: 'nearest unless you type another in the command bar: bf.sync(["/a", "/b"], method="interpolate", tolerance_ms=20). Ties prefer the later sample.' },
-      { label: 'Rows', text: 'The first 50 aligned rows with every column, under its name in Python. Scroll sideways for more. A note says where sample_and_hold repeats a topic’s last value after it ends.' },
+      { label: 'Topics', text: '× leaves one out, Add topic brings one in. There is a row for every message of the topic with the most messages.' },
+      { label: 'Method', text: 'nearest takes the closest message (ties prefer the later one), interpolate computes the value in between, sample and hold keeps the last one.' },
+      { label: 'Tolerance', text: 'The largest time difference that counts as a match. Empty: 50 ms for nearest, no limit for the other two.' },
+      { label: 'Rows', text: '50 aligned rows at a time with every column, under its name in Python. Scroll sideways for more. A note says where sample_and_hold repeats a topic’s last value after it ends.' },
       { label: 'Time', text: 'Seconds from the bag’s start; hover a row for the exact nanosecond timestamp.' },
-      { label: 'Cursor', text: 'On Shared time, the row nearest the linked cursor highlights.' },
+      { label: 'Cursor', text: 'On Shared time, the row nearest the linked cursor is highlighted, and the table moves to the rows around it.' },
     ],
   },
   image: {

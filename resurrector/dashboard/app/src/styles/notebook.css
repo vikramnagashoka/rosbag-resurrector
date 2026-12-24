@@ -372,6 +372,7 @@
 /* .nb-btn:hover outranks .nb-btn-accent, so restate the fill: without it a
    hovered accent button turned near-white under its white label. */
 .nb-btn-accent:hover { background: var(--nb-accent); filter: brightness(1.05); }
+.nb-btn:disabled, .nb-chip:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
 
 /* ----------------------------------------------------------------- Feed */
 .nb-feed { flex: 1; overflow-y: auto; }
@@ -535,7 +536,7 @@
   color: var(--nb-text-2);
   display: inline-flex; align-items: center; gap: 5px;
 }
-.nb-chip:hover { background: var(--nb-accent-chip); border-color: var(--nb-accent-band-border); }
+.nb-chip:hover:not(:disabled) { background: var(--nb-accent-chip); border-color: var(--nb-accent-band-border); }
 .nb-chip-plus { color: var(--nb-accent); font-weight: 600; }
 
 /* ----------------------------------------------------------------- Cell */
@@ -860,6 +861,22 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-sync-scroll { max-height: 260px; overflow-y: auto; }
 .nb-sync-scroll th { position: sticky; top: 0; background: var(--nb-card-bg); white-space: nowrap; }
 .nb-sync-scroll td { white-space: nowrap; }
+.nb-sync-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; margin-bottom: 9px;
+  font-size: 12px; color: var(--nb-text-2);
+}
+.nb-sync-topic {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow-wrap: anywhere;
+  font-family: var(--nb-font-mono); font-size: 11px;
+  background: var(--nb-accent-chip); border-radius: 7px; padding: 3px 4px 3px 8px;
+}
+.nb-sync-topic button {
+  flex: 0 0 auto; border: 0; background: none; color: var(--nb-text-2); cursor: pointer;
+  font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 5px;
+}
+.nb-sync-topic button:hover { background: var(--nb-accent-band-border); }
+.nb-sync-topic button:focus-visible { outline: 2px solid var(--nb-accent); }
+.nb-sync-tolerance { width: 64px; }
 
 /* ------------------------------------------------------------ Image cell */
 .nb-image-frame {

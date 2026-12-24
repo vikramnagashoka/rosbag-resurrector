@@ -8,7 +8,9 @@ import CopyCommand from '../CopyCommand'
 // `search` cell body — CLIP semantic frame search via /api/search/frames.
 // Query input + min-similarity slider + result grid. "Open frame" adds an
 // image cell at that timestamp. Degrades gracefully when the vision extras
-// aren't installed or no frames are indexed (the honest empty states).
+// aren't installed or no frames are indexed (the honest empty states). A
+// cell that comes with a query (typed in the command bar, or saved with the
+// notebook) runs it.
 
 interface Search { query: string; minSim: number; limit: number }
 
@@ -22,7 +24,7 @@ function CmdRow({ cmd }: { cmd: string }) {
 }
 
 export default function SearchCell({
-  bagId, bagPath, query, onOpenFrame, onRuntime,
+  bagId, bagPath, query, onOpenFrame, onRuntime, onPatch,
 }: {
   bagId?: number
   // Full path: the copied command runs from whatever folder the terminal is in.
@@ -30,6 +32,7 @@ export default function SearchCell({
   query?: string
   onOpenFrame: (bagId: number, topic: string, frameIndex: number) => void
   onRuntime?: (ms: number) => void
+  onPatch: (patch: { query: string }) => void
 }) {
   const [q, setQ] = useState(query ?? '')
   const [found, setFound] = useState<{ hits: FrameHit[]; total: number }>({ hits: [], total: 0 })
@@ -41,6 +44,7 @@ export default function SearchCell({
   const [missing, setMissing] = useState<string[]>([])
   const [status, setStatus] = useState<'idle' | 'loading' | 'ok' | 'no_vision' | 'no_frames' | 'error'>('idle')
   const [errMsg, setErrMsg] = useState<string | null>(null)
+  const [checkNote, setCheckNote] = useState<string | null>(null)
   const visionCap = useCapability('vision')
   const cli = useCliCommand()
   const slow = useSlow(status === 'loading')
@@ -52,34 +56,57 @@ export default function SearchCell({
   // vision extras missing → banner immediately, not after a failed search.
   // Vision present but this bag has no indexed frames → the index-frames
   // banner, same rule. The post-run error handling below stays as fallback.
-  useEffect(() => {
-    if (bagId == null) return
-    let cancelled = false
-    if (visionCap && !visionCap.available) {
+  // Returns why it couldn't check, if it couldn't.
+  async function check(live: () => boolean = () => true): Promise<string | null> {
+    if (bagId == null || !visionCap) return null
+    if (!visionCap.available) {
       setStatus('no_vision')
-      return
+      return null
     }
-    if (visionCap?.available) {
-      api.getFrameIndexStatus(bagId)
-        .then(r => {
-          if (cancelled) return
-          setMissing(r.topics_missing)
-          setStatus(prev =>
-            !r.indexed ? 'no_frames'
-              : (prev === 'no_frames' || prev === 'no_vision') ? 'idle' : prev)
-        })
-        .catch(() => { /* pre-check is best-effort; searching still works */ })
+    try {
+      const r = await api.getFrameIndexStatus(bagId)
+      if (!live()) return null
+      setMissing(r.topics_missing)
+      if (!r.indexed) setStatus('no_frames')
+      else if (!asked.current && query?.trim()) search(query)
+      else setStatus(prev => (prev === 'no_frames' || prev === 'no_vision' ? 'idle' : prev))
+      return null
+    } catch (e: any) { // searching still works
+      return String(e?.message ?? e)
     }
-    return () => { cancelled = true }
-  }, [bagId, visionCap])
+  }
+
+  // Again when the window gets the focus: index-frames runs in a terminal.
+  const visionReady = visionCap?.available
+  const recheck = useRef(check)
+  recheck.current = check
+  useEffect(() => {
+    let mounted = true
+    const live = () => mounted
+    const onFocus = () => { void recheck.current(live) }
+    onFocus()
+    window.addEventListener('focus', onFocus)
+    return () => { mounted = false; window.removeEventListener('focus', onFocus) }
+  }, [bagId, visionReady])
+
+  async function checkAgain() {
+    setCheckNote('Checking…')
+    const problem = await check()
+    setCheckNote(problem ? `Couldn’t check: ${problem}` : 'Still not indexed. The command prints a line when it is done.')
+  }
 
   // The pre-check states disable the input — searching would only fail.
   const blocked = status === 'no_vision' || status === 'no_frames'
 
   function submit() {
     if (!q.trim()) return
+    onPatch({ query: q })
+    search(q)
+  }
+
+  function search(text: string) {
     setStatus('loading'); setErrMsg(null)
-    run({ query: q, minSim, limit: FIRST_PAGE })
+    run({ query: text, minSim, limit: FIRST_PAGE })
   }
 
   // The results on screen stay until the new ones are here.
@@ -143,6 +170,10 @@ export default function SearchCell({
             One-time step: compute CLIP embeddings for the camera frames, then search away.
           </div>
           <CmdRow cmd={indexCmd} />
+          <div className="nb-cell-banner-note">
+            <button className="nb-btn" onClick={checkAgain}>Check again</button>{' '}
+            <span role="status">{checkNote}</span>
+          </div>
         </div>
       )}
       {!blocked && missing.length > 0 && (

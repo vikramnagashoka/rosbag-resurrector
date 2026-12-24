@@ -72,11 +72,9 @@ export default function TransformCell({
         const cols = lines.map(l => l.label)
         const first = defaultColumn(lines)
         setColumns(cols)
-        onPatch({
-          op: op ?? 'derivative',
-          // Another topic's column doesn't exist here.
-          column: column && cols.includes(column) ? column : first,
-        })
+        // One that was asked for by name stays, with a note if it isn't here:
+        // another field's curve under this command would pass for its own.
+        onPatch({ op: op ?? 'derivative', column: column ?? first })
         if (!expr && first) setExpr(`pl.col("${first}") * 2`)
       })
       .catch(e => { if (!cancelled) setColErr(String(e?.message ?? e)) })
@@ -115,6 +113,9 @@ export default function TransformCell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [body, columns])
 
+  const unknown = mode === 'common' && column && columns && !columns.includes(column)
+    ? `${topic} has no number field ${column}. ${columns.length ? `It has ${columns.slice(0, 12).join(', ')}${columns.length > 12 ? ` and ${columns.length - 12} more` : ''}.` : ''}`
+    : null
   const lines = useMemo(
     () => (preview ? [{ ...resultLine(preview), color: DERIVED_COLOR }] : []),
     [preview],
@@ -148,6 +149,7 @@ export default function TransformCell({
               {colErr && <option value="">couldn’t load</option>}
               {columns == null && <option value="">loading…</option>}
               {columns?.length === 0 && <option value="">no numeric columns</option>}
+              {unknown && <option value={column}>{column} (not in this topic)</option>}
               {columns?.map(c => <option key={c} value={c}>{c}</option>)}
             </select>
           </label>
@@ -178,8 +180,8 @@ export default function TransformCell({
       </Tabs>
 
       <div className="nb-tf-preview">
-        {error || colErr ? (
-          <div className="nb-cell-loading" role="alert">{error ?? colErr}</div>
+        {error || colErr || unknown ? (
+          <div className="nb-cell-loading" role="alert">{error ?? colErr ?? unknown}</div>
         ) : preview && preview.scalar !== undefined ? (
           <div className="nb-query-scalar">{preview.label} = {String(preview.scalar ?? 'no value')}</div>
         ) : preview && !hasValues ? (

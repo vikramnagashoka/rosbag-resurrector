@@ -25,20 +25,24 @@ export default function LibraryPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [scanPath, setScanPath] = useState('')
+  const [search, setSearch] = useState('')
+  const [searched, setSearched] = useState('')  // what the cards below are filtered by
   const nav = useNavigate()
 
-  async function refresh() {
+  async function refresh(query = '') {
     try {
-      setBags(await api.listBags())
+      setBags(await api.listBags(query ? { search: query } : undefined))
+      setSearched(query)
       setLoadError(null)
     } catch (err) {
       setLoadError(err instanceof ApiError ? err.message : String(err))
     } finally { setLoading(false) }
   }
+  const showAll = () => { setSearch(''); return refresh() }   // new bags are among them
   useEffect(() => { refresh() }, [])
 
-  const { scan, stop, job, stopping, scanning, line, errors } = useScan(refresh)
-  const removeBag = useRemoveBag(refresh)
+  const { scan, stop, job, stopping, scanning, line, errors } = useScan(showAll)
+  const removeBag = useRemoveBag(() => refresh(searched))
 
   function runScan(e: React.FormEvent) {
     e.preventDefault()
@@ -66,17 +70,38 @@ export default function LibraryPage() {
         <ScanErrors errors={errors} className="nb-scan-errors nb-lib-scan-errors" />
       </form>
 
+      {(bags.length > 0 || searched) && (
+        <form className="nb-lib-scan" role="search" onSubmit={e => { e.preventDefault(); refresh(search.trim()) }}>
+          <input
+            className="nb-scan-input nb-lib-scan-input"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="topic:/imu/data health:>=80 after:2026-01"
+            aria-label="Search bags"
+            spellCheck={false}
+          />
+          <button className="nb-btn" type="submit">Search</button>
+          {searched && <button className="nb-btn" type="button" onClick={showAll}>Show all</button>}
+          <span className="nb-lib-scan-msg" role="status">
+            {searched && bags.length === 0 ? 'No bags' : `${bags.length.toLocaleString()} bag${bags.length === 1 ? '' : 's'}`}
+            {searched && ` match${bags.length === 1 ? 'es' : ''} “${searched}”`}
+          </span>
+        </form>
+      )}
+
       {loadError && (
-        <div className="nb-panel nb-panel-empty" role="alert">Couldn’t read the library. {loadError}</div>
+        <div className="nb-panel nb-panel-empty" role="alert">
+          {bags.length > 0 ? loadError : `Couldn’t read the library. ${loadError}`}
+        </div>
       )}
       {loading ? (
         <div className="nb-panel nb-panel-empty">Loading…</div>
-      ) : bags.length === 0 ? (loadError ? null :
+      ) : bags.length === 0 ? (loadError || searched ? null :
         <div className="nb-panel nb-panel-empty">
           <p style={{ margin: '0 0 12px' }}>
             No indexed bags yet. Scan a folder above, or start with one of these:
           </p>
-          <AddBag onAdded={refresh} />
+          <AddBag onAdded={showAll} />
         </div>
       ) : (
         <div className="nb-lib-grid">

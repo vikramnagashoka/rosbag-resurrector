@@ -71,15 +71,21 @@ export function installFollowUp(
   return lines
 }
 
-// Tiny hook for pages that need the full capability map.
+// Tiny hook for pages that need the full capability map. Asks again when the
+// window gets the focus: an extra was perhaps installed in the terminal, and
+// the dashboard restarted.
 export function useCapabilities(): CapabilityMap | null {
   const [caps, setCaps] = useState<CapabilityMap | null>(null)
   useEffect(() => {
     let cancelled = false
-    api.getCapabilities()
-      .then(c => { if (!cancelled) setCaps(c) })
-      .catch(() => { /* failure is fine; assume caps unknown */ })
-    return () => { cancelled = true }
+    const ask = () => {
+      api.getCapabilities()
+        .then(c => { if (!cancelled) setCaps(c) })
+        .catch(() => { /* failure is fine; what was known stays */ })
+    }
+    ask()
+    window.addEventListener('focus', ask)
+    return () => { cancelled = true; window.removeEventListener('focus', ask) }
   }, [])
   return caps
 }

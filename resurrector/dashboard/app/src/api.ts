@@ -196,6 +196,7 @@ export interface TopicStatsResponse {
 }
 
 export interface SyncedDataResponse extends TopicDataResponse {
+  first_row?: number                           // the place of the first row here, from 0
   t_sec?: number[]                             // each row's time, seconds from the bag's start
   exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
   notes?: string[]                             // where a topic's first or last value fills other rows
@@ -531,9 +532,12 @@ export const api = {
   },
   getTopicStats: (bagId: number, topic: string) =>
     request<TopicStatsResponse>('GET', `/api/bags/${bagId}/stats`, { query: { topic } }),
-  getSyncedData: (bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000) =>
+  // aroundSec: the rows around that time, instead of the first ones.
+  getSyncedData: (
+    bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000, aroundSec?: number,
+  ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
-      query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit },
+      query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec },
     }),
   exportBag: (
     bagId: number,

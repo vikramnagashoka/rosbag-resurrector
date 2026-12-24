@@ -1017,7 +1017,8 @@ def get_synced_data(
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
     tolerance_ms: float | None = Query(default=None),
-    limit: int = Query(default=1000, le=10000),
+    limit: int = Query(default=1000, ge=1, le=10000),
+    around_sec: float | None = Query(default=None, allow_inf_nan=False),
 ) -> dict[str, Any]:
     """Time-align multiple topics and return up to ``limit`` synced rows.
 
@@ -1026,7 +1027,9 @@ def get_synced_data(
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
     is the largest time difference that counts as a match (left out: 50 for
     ``nearest``, no limit for the other two). Returns ``total`` (full sync
-    size) + the first ``limit`` rows for inspection. ``t_sec`` has each
+    size) + the first ``limit`` rows for inspection, or with ``around_sec``
+    (seconds from the bag's start) the ``limit`` rows around that time;
+    ``first_row`` is the place of the first one, from 0. ``t_sec`` has each
     row's time in seconds from the bag's start, and ``exact`` the integer
     columns too long for a JavaScript number (nanosecond timestamps), as
     text. ``notes`` says where a topic's first or last value fills rows
@@ -1054,12 +1057,18 @@ def get_synced_data(
 
     total = df.height
     notes = held_value_notes(df, bf, topic_list, tolerance_ms)
-    df = df.head(limit)
+    first_row = 0
+    if around_sec is not None:
+        into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
+        row = df["timestamp_ns"].search_sorted(bf.metadata.start_time_ns + round(into_bag * 1e9))
+        first_row = max(0, min(row - limit // 2, total - limit))
+    df = df.slice(first_row, limit)
 
     return {
         "topics": topic_list,
         "method": method,
         "total": total,
+        "first_row": first_row,
         "columns": df.columns,
         "data": df.to_dicts(),
         "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),

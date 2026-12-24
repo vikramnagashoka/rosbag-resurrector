@@ -649,33 +649,39 @@ export default function NotebookWorkspace() {
             return (
               <div className="nb-folder" key={f.id}>
                 <div className="nb-folder-head">
-                  <button
-                    className="nb-folder-toggle"
-                    onClick={() => toggleFolder(f.id)}
-                    title={isCollapsed ? 'Expand' : 'Collapse'}
-                  >
-                    <span className="nb-folder-chevron">{isCollapsed ? '▸' : '▾'}</span>
-                    {renamingFolderId === f.id ? (
+                  {renamingFolderId === f.id ? (
+                    // Not inside the toggle: a space typed in a button presses it.
+                    <div className="nb-folder-toggle">
+                      <span className="nb-folder-chevron">{isCollapsed ? '▸' : '▾'}</span>
                       <input
                         className="nb-folder-rename"
                         autoFocus
+                        aria-label="Folder name"
                         defaultValue={f.name}
-                        onClick={e => e.stopPropagation()}
+                        onFocus={e => e.currentTarget.select()}
                         onKeyDown={e => {
-                          if (e.key === 'Enter') commitFolderName(f.id, (e.target as HTMLInputElement).value)
+                          if (e.key === 'Enter') commitFolderName(f.id, e.currentTarget.value)
                           else if (e.key === 'Escape') setRenamingFolderId(null)
                         }}
                         onBlur={e => commitFolderName(f.id, e.target.value)}
                       />
-                    ) : (
+                    </div>
+                  ) : (
+                    <button
+                      className="nb-folder-toggle"
+                      onClick={() => toggleFolder(f.id)}
+                      aria-expanded={!isCollapsed}
+                      title={isCollapsed ? 'Expand' : 'Collapse'}
+                    >
+                      <span className="nb-folder-chevron">{isCollapsed ? '▸' : '▾'}</span>
                       <span
                         className="nb-folder-name"
                         onDoubleClick={e => { e.stopPropagation(); setRenamingFolderId(f.id) }}
                         title="Double-click to rename"
                       >{f.name}</span>
-                    )}
-                    <span className="nb-folder-count">{kids.length}</span>
-                  </button>
+                      <span className="nb-folder-count">{kids.length}</span>
+                    </button>
+                  )}
                   <span className="nb-folder-actions">
                     <button className="nb-folder-btn" title="New notebook in folder" onClick={() => newNotebook(f.id)}>+</button>
                     <button className="nb-folder-btn" title="Delete folder (keeps notebooks)" onClick={() => deleteFolder(f.id)}>×</button>

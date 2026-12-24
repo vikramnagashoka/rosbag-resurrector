@@ -861,6 +861,41 @@ test.describe('Frame search results', () => {
     await expect(why).toHaveCount(0)
   })
 
+  test('notebook cell: a typed search runs, is kept, and one that waited for the index starts by itself', async ({ page, request }) => {
+    // Would catch: search("a red box") adding an idle cell, the query gone
+    // after a reload, and a cell that stays shut after index-frames ran
+    // until the page is reloaded.
+    const mock = await mockFrameSearch(page, request)
+    let indexed = false
+    await page.route(/\/api\/bags\/\d+\/frame-index-status/, route => route.fulfill({ json: {
+      bag_id: 0, indexed, frame_count: 28, topics_indexed: indexed ? ['/camera/front'] : [], topics_missing: indexed ? [] : ['/camera/front'] } }))
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    const bar = page.locator('.nb-cmd-input')
+    await bar.fill('search("a red box")')
+    await bar.press('Enter')
+    const banner = page.locator('.nb-cell-banner')
+    await expect(banner).toContainText('aren’t indexed yet')
+    await banner.getByRole('button', { name: 'Check again' }).click()
+    await expect(banner.getByRole('status')).toContainText('Still not indexed.')
+    expect(mock.searches).toHaveLength(0)
+
+    indexed = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const count = page.locator('.nb-search-controls [role=status]')
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    await expect(banner).toHaveCount(0)
+    expect(mock.searches[0].get('q')).toBe('a red box')
+
+    await page.locator('.nb-search-input').fill('a forklift')
+    await page.locator('.nb-search-input').press('Enter')
+    await expect(page.locator('.nb-cell-cmd')).toHaveText('search("a forklift")')
+    await page.reload()
+    await expect(page.locator('.nb-search-input')).toHaveValue('a forklift', { timeout: 10_000 })
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    expect(mock.searches.at(-1)!.get('q')).toBe('a forklift')
+  })
+
   test('notebook cell: how many matched, the rest on request, and the slider decides on the server', async ({ page, request }) => {
     // Would catch: "24 frames matched" when 28 did, an epoch time, and a
     // camera left out of the search without a word.

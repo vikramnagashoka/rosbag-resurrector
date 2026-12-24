@@ -318,3 +318,25 @@ async def test_sync_says_where_values_are_held(client, known):
     # Only holding a sample repeats it; the other two leave the row without a value.
     assert noted == {"nearest": [], "interpolate": [], "sample_and_hold": [
         "Rows after /joints_grow ends (19.90 s) show its last value."]}
+
+
+@pytest.mark.asyncio
+async def test_sync_rows_around_a_time(client, known):
+    # Would catch: only ever the bag's first rows, so a table that can't
+    # follow the time cursor.
+    url = f"/api/bags/{known[1]}/sync"
+    params = {"topics": "/ramp,/fall", "limit": 50}
+    whole = (await client.get(url, params={**params, "limit": 10_000})).json()
+    assert whole["first_row"] == 0 and len(whole["data"]) == whole["total"] > 100
+    for sec, where in ((12.0, "middle"), (0.0, "start"), (-3.0, "start"), (1e300, "end")):
+        body = (await client.get(url, params={**params, "around_sec": sec})).json()
+        first = body["first_row"]
+        assert body["data"] == whole["data"][first:first + 50] and len(body["data"]) == 50
+        assert body["t_sec"] == whole["t_sec"][first:first + 50] and body["total"] == whole["total"]
+        if where == "middle":
+            assert body["t_sec"][0] < sec < body["t_sec"][-1]
+        assert first == {"start": 0, "end": whole["total"] - 50}.get(where, first)
+    short = (await client.get(url, params={**params, "limit": 10_000, "around_sec": 12})).json()
+    assert short["first_row"] == 0 and short["data"] == whole["data"]
+    assert (await client.get(url, params={**params, "around_sec": "nan"})).status_code == 422
+    assert (await client.get(url, params={**params, "limit": 0})).status_code == 422

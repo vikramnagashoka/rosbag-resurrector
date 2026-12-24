@@ -1,10 +1,11 @@
-import React from 'react'
+import React, { useEffect, useRef } from 'react'
 import type { SyncedDataResponse } from '../api'
 import { fmtSec } from '../lib/format'
 
 // Synced rows as a table, for the notebook's sync cell and the classic Sync
 // tab: every column under the name bf.sync gives it, timestamps to the
-// nanosecond, and which rows out of how many.
+// nanosecond, and which rows out of how many. The row at the time cursor is
+// highlighted and kept in view.
 
 // Enough to read down; the whole table is an export away.
 const MAX_ROWS = 200
@@ -32,8 +33,11 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
   const rows = Math.min(resp.data.length, MAX_ROWS)
   const times = resp.t_sec ?? []
 
-  // Only when the cursor is inside the rows shown: the table is the start of
-  // the bag, and highlighting its last row for every later time says nothing.
+  const first = resp.first_row ?? 0
+  const box = useRef<HTMLDivElement>(null)
+
+  // Only when the cursor is inside the rows shown: highlighting the last row
+  // for every later time says nothing.
   let cursorRow = -1
   if (cursor != null && rows > 0 && cursor >= times[0] && cursor <= times[rows - 1]) {
     let best = Infinity
@@ -43,9 +47,24 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
     }
   }
 
+  // Scrolls the table only, never the page, and only for a row out of view.
+  useEffect(() => {
+    const row = box.current?.querySelector('.nb-row-cursor')?.getBoundingClientRect()
+    if (!box.current || !row) return
+    const view = box.current.getBoundingClientRect()
+    const head = box.current.querySelector('thead')?.getBoundingClientRect().height ?? 0
+    if (row.top >= view.top + head && row.bottom <= view.bottom) return
+    box.current.scrollTop += row.top - view.top - (view.height + head) / 2
+  }, [resp, cursorRow])
+
+  const total = resp.total.toLocaleString('en-US')
+  let which = `${total} rows`
+  if (first > 0) which = `Rows ${(first + 1).toLocaleString('en-US')} to ${(first + rows).toLocaleString('en-US')} of ${total}`
+  else if (rows < resp.total) which = `First ${rows} of ${total} rows`
+
   return (
     <div>
-      <div className={scrollClass} tabIndex={0} role="region" aria-label="Synced rows">
+      <div ref={box} className={scrollClass} tabIndex={0} role="region" aria-label="Synced rows">
         <table className={tableClass}>
           <thead>
             <tr>
@@ -64,8 +83,7 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
         </table>
       </div>
       <div className={footClass}>
-        {rows < resp.total ? `First ${rows} of ${resp.total.toLocaleString('en-US')} rows` : `${resp.total.toLocaleString('en-US')} rows`}
-        {`, ${resp.columns.length} columns. — means no match at that time, or no value in the message.`}
+        {`${which}, ${resp.columns.length} columns. — means no match at that time, or no value in the message.`}
       </div>
       {resp.notes?.map(note => <div key={note} className={footClass}>{note}</div>)}
     </div>

@@ -202,6 +202,69 @@ test.describe('notebook: what was recorded', () => {
       ['0.030s', '1600000000030000000', '0.03', '—'])
   })
 
+  test('sync: topics, method and tolerance are set in the cell, and the table follows the cursor', async ({ page }) => {
+    // Would catch: + Synchronize taking the bag's first two topics with no
+    // way to choose others, and a table stuck on the first 50 of 2,001 rows
+    // however far along the bag the cursor is.
+    await openNotebook(page)
+    const plot = await run(page, 'bf["/ramp"].plot()')
+    await page.getByRole('button', { name: 'Synchronize' }).click()
+    const cell = page.locator('.nb-cell').nth(1)
+    const topics = cell.locator('.nb-sync-topic')
+    await expect(topics).toHaveCount(2)
+    await cell.getByLabel('Add a topic').selectOption('/late_ramp')
+    await expect(topics).toHaveCount(3)
+    for (const name of (await topics.allInnerTexts()).map(t => t.replace('×', '').trim())) {
+      if (!['/late_ramp', '/ramp'].includes(name)) await cell.getByRole('button', { name: `Leave out ${name}` }).click()
+    }
+    if (await topics.count() < 2) await cell.getByLabel('Add a topic').selectOption('/ramp')
+    await expect(cell.getByRole('columnheader', { name: 'late_ramp__data' })).toBeVisible({ timeout: 10_000 })
+
+    // 5 ms away from /ramp's 100 Hz stamps nothing changes; what a method
+    // does to the rows before /late_ramp starts does.
+    await cell.getByLabel('Method').selectOption('sample_and_hold')
+    await expect(cell.locator('.nb-cell-cmd')).toContainText('method="sample_and_hold"')
+    await cell.getByLabel('Tolerance').fill('20')
+    await cell.getByLabel('Tolerance').press('Enter')
+    await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms=20')
+    await cell.getByLabel('Tolerance').fill('soon')
+    await cell.getByLabel('Tolerance').press('Enter')
+    await expect(cell.getByLabel('Tolerance')).toHaveValue('20')
+    await expect(cell.locator('.nb-table-foot').first()).toContainText('First 50 of 2,001 rows')
+
+    // Three quarters along a plot of 0 to 20 s.
+    const chart = (await plot.locator('.nb-chart-wrap').boundingBox())!
+    await page.mouse.move(chart.x + chart.width * 0.75, chart.y + chart.height / 2)
+    const row = cell.locator('.nb-row-cursor')
+    await expect(row).toHaveCount(1, { timeout: 10_000 })
+    const at = parseFloat(await row.locator('td').first().innerText())
+    expect(at).toBeGreaterThan(14)
+    expect(at).toBeLessThan(16)
+    await expect(cell.locator('.nb-table-foot').first()).toContainText(/^Rows 1,\d{3} to 1,\d{3} of 2,001/)
+    const [table, seen] = [await cell.locator('.nb-sync-scroll').boundingBox(), await row.boundingBox()]
+    expect(seen!.y).toBeGreaterThan(table!.y)
+    expect(seen!.y + seen!.height).toBeLessThanOrEqual(table!.y + table!.height)
+
+    // One topic left: said, and put right in the cell.
+    await cell.getByRole('button', { name: 'Leave out /ramp' }).click()
+    await expect(cell).toContainText('Sync needs at least two topics.')
+    await cell.getByLabel('Add a topic').selectOption('/ramp')
+    await expect(cell.locator('tbody tr')).toHaveCount(50, { timeout: 10_000 })
+  })
+
+  test('a transform of a field that isn’t there says so', async ({ page }) => {
+    // Would catch: derivative("nope") drawing the derivative of data under a
+    // header that then names another field than the one asked for.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/ramp"].derivative("nope")')
+    await expect(cell.getByRole('alert')).toHaveText('/ramp has no number field nope. It has data.', { timeout: 10_000 })
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf["/ramp"].derivative("nope")')
+    await expect(cell.locator('.nb-chart')).toHaveCount(0)
+    await cell.getByLabel('Column').selectOption('data')
+    await expect(cell.locator('.nb-chart')).toBeVisible({ timeout: 10_000 })
+    await expect(cell.getByRole('alert')).toHaveCount(0)
+  })
+
   test('a damaged frame doesn’t hide the next one, and 4:3 frames fit', async ({ page }) => {
     // Would catch: one broken JPEG blanking the viewer until a reload, and
     // the top and bottom of every 4:3 picture cut off.
@@ -253,6 +316,56 @@ test.describe('notebook: around the cells', () => {
     await page.goto('/n/library')
     await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])
     await expect(page.locator('.nb-lib-badge.bad')).toHaveText(['40'])
+  })
+
+  test('a folder takes any name, and a button that can’t be used looks it', async ({ page }) => {
+    // Would catch: the space in a folder's name folding the folder up
+    // instead, "New folder" to delete by hand before typing, and chips that
+    // look alive on a notebook without a bag.
+    await page.goto('/n')
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /New folder/ }).click()
+    await expect(page.getByLabel('Folder name')).toBeFocused()
+    await page.keyboard.type('Dock tests 3')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.nb-folder-name')).toHaveText('Dock tests 3')
+    const toggle = page.locator('.nb-folder-toggle')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await toggle.press('Space')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: /New notebook/ }).click()
+    const chip = page.getByRole('button', { name: 'Statistics' })
+    await expect(chip).toBeDisabled()
+    expect(await chip.evaluate(el => Number(getComputedStyle(el).opacity))).toBeLessThan(0.7)
+  })
+
+  test('the Library finds bags by what is in them', async ({ page }) => {
+    // Would catch: no search on the notebook's Library at all, a search that
+    // finds nothing passing for an empty library, and a filter that stays.
+    await page.goto('/n/library')
+    const cards = page.locator('.nb-lib-card'), count = page.locator('[role=search] [role=status]')
+    await expect(count).toHaveText(/^\d+ bags$/, { timeout: 10_000 })
+    const all = await cards.count()
+    expect(all).toBeGreaterThan(1)
+    const box = page.getByLabel('Search bags')
+    await box.fill('topic:/late_ramp')
+    await box.press('Enter')
+    await expect(count).toHaveText('1 bag matches “topic:/late_ramp”')
+    await expect(cards).toHaveCount(1)
+    await expect(cards).toContainText('known_values.mcap')
+
+    await box.fill('topic:/nowhere')
+    await box.press('Enter')
+    await expect(count).toHaveText('No bags match “topic:/nowhere”')
+    await expect(page.getByText('No indexed bags yet')).toHaveCount(0)
+    await box.fill('health:good')
+    await box.press('Enter')
+    await expect(page.getByRole('alert')).toContainText('health')
+    await page.getByRole('button', { name: 'Show all' }).click()
+    await expect(cards).toHaveCount(all)
+    await expect(box).toHaveValue('')
   })
 
   test('the rail names where each link goes, and the older pages are one of them', async ({ page }) => {

@@ -114,8 +114,9 @@ export default function CellFeed(props: Props) {
           case 'sync':
             body = (
               <SyncCell
-                bagId={bagId} topics={cell.topics} method={cell.method} toleranceMs={cell.toleranceMs}
-                onRuntime={rt} cursor={cursorFor(cell)}
+                bagId={bagId} topics={cell.topics} choices={plottableTopics}
+                method={cell.method} toleranceMs={cell.toleranceMs}
+                onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
               />
             )
             headerExtras = linkToggle
@@ -149,7 +150,7 @@ export default function CellFeed(props: Props) {
               <SearchCell
                 bagId={bagId}
                 bagPath={allBags.find(b => b.id === bagId)?.path}
-                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt}
+                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
               />
             )
             break
