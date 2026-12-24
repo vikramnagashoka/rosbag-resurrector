@@ -3,20 +3,27 @@
 Every exporter writes into a hidden folder inside the output folder. When
 all of it is written, the files move to their names in one go; when the
 export fails, is stopped with Ctrl-C or runs out of disk, the hidden folder
-is removed and the output folder is as it was. The files it replaces step
-aside first and come back if a move fails, and a signal to stop waits until
-the moves are done. So a file under its final name is always complete.
+is removed and the output folder is as it was. So a file under its final
+name is always complete.
 
-``.resurrector-export.json`` in the output folder lists the files an export
-wrote, with their sizes and times, and the recordings they are from. Exports
-of the same part of the same recordings add up: the same one again replaces
-its files, and one of other topics or in another format goes beside them.
-An export stops before writing anything, with
+The files an export replaces step aside first, and come back if anything
+stops the moves (:mod:`~resurrector.core.hidden_folder`). One export at a
+time looks at the folder and moves its files in
+(:mod:`~resurrector.core.folder_lock`), so of several at once each finds
+what the ones before it left, as if they had run in turn.
+
+A listing in the output folder (:mod:`~resurrector.core.export_listing`)
+names the files an export wrote and the recordings they are from. Exports of
+the same part of the same recordings add up: the same one again replaces its
+files, and one of other topics or in another format goes beside them, in the
+same splits if there are any. An RLDS or LeRobot dataset is a whole folder,
+so it needs one of its own. An export stops before writing anything, with
 :class:`~resurrector.core.exceptions.EarlierExportError`, when
 
 - the folder holds an export of another recording,
 - a file it would write is there already and isn't in the list, or changed
-  since (someone put it there, or edited it), or holds another topic,
+  since (someone put it there, or edited it), or holds a topic that the new
+  one doesn't,
 - it would replace only some files of an export made with other settings, or
   in other splits, because old and new files side by side read as one
   dataset (an old ``val`` split inside the new ``train``).
@@ -24,7 +31,8 @@ An export stops before writing anything, with
 ``overwrite`` replaces what is in the way and removes what can't stay. A
 file under any other name that isn't in the list, or that changed since, is
 never touched. Nor is an array someone added to an export's Zarr store: it
-moves to the new one.
+moves to the new one. When that has other rows than the array was made for,
+only with ``overwrite``.
 
 A single file the caller names (a trimmed MCAP, a video) has no list beside
 it, so one that is there already always needs ``overwrite``
@@ -35,33 +43,43 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import glob
+import functools
 import json
 import logging
 import os
-import shutil
-import time
-import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
+from resurrector.core import zarr_stores
 from resurrector.core.exceptions import EarlierExportError
+from resurrector.core.export_listing import (
+    HIDDEN,
+    LISTING,
+    SPLIT_MANIFEST,
+    Inside,
+    exports_in,
+    files_beside,  # for those who import it from here
+    files_in,
+    is_card,
+    only,
+    read_listing,
+    same_file,
+    some,
+    stamp_of,
+    stores_whole,
+    write_listing,
+)
+from resurrector.core.hidden_folder import Hidden, hidden_folder, remove_empty_parents, settled
 from resurrector.core.paths import user_path
-from resurrector.core.stopping import HeldSignals
+from resurrector.core.zarr_stores import entry_of, store_of
 
 logger = logging.getLogger("resurrector.core.output_folder")
 
-LISTING = ".resurrector-export.json"
-_PARTIAL = ".resurrector-partial-"
-# A kill -9 leaves its hidden folder behind. A running export writes to
-# its own all the time, so one untouched for a day is dead.
-_STALE_SECONDS = 24 * 3600
 # What a file browser puts in a folder by itself.
 _NOT_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
-# `resurrector publish` writes the dataset card beside an export. It describes
-# that export, so a new one takes it away, and doesn't stop for it.
-_CARD = "README.md"
+_WHOLE_FOLDER = {"rlds": "an RLDS dataset", "lerobot": "a LeRobot dataset"}
 
 
 @contextlib.contextmanager
@@ -73,6 +91,7 @@ def output_folder(
     about: dict[str, Any] | None = None,
     earlier: Iterable[str] = (),
     alone: bool = False,
+    join: Callable[[Path, Path, set[str]], None] | None = None,
 ) -> Iterator[Path]:
     """Yield an empty folder to write an export into, then move what it
     holds to ``output``.
@@ -94,6 +113,9 @@ def output_folder(
             recordings wrote (from before 0.10.0, which kept no listing).
         alone: The export only works in a folder of its own (LeRobot):
             raise ``FileExistsError`` if ``output`` holds anything else.
+        join: Called as ``join(output, folder, files)`` before the moves when
+            files of earlier exports stay beside this one's, to bring a file
+            in ``folder`` that is about all of them up to date.
 
     An :class:`~resurrector.core.export.ExportError` (some columns couldn't
     be written; the file is otherwise complete) still puts the files in
@@ -103,58 +125,42 @@ def output_folder(
     A ``KeyboardInterrupt`` that came once the files were in place has their
     folder as its ``finished``.
     """
-    from resurrector.core.export import ExportError, first_missing_dir, remove_empty_dirs
+    from resurrector.core.export import ExportError
 
     output = user_path(output)
     if output.exists() and not output.is_dir():
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(output))
-    writes, about = list(writes), about if about is not None else {}
+    writes, about, earlier = list(writes), about if about is not None else {}, list(earlier)
     # Once now, before the work, and once before the files go in: another
     # export may have finished there in between.
-    _check(output, writes, about, earlier, overwrite, alone)
+    with settled(output):
+        _check(output, writes, about, earlier, overwrite, alone)
 
-    def place() -> None:
-        nonlocal placed
-        new = _files(stage)
-        plan = _check(output, writes, about, earlier, overwrite, alone, new)
-        kept = sorted(plan.changed - plan.stay - set(new))
-        if alone and kept:
-            raise FileExistsError(
-                f"{output} holds a dataset with files that changed since it was exported ({some(kept)}), and "
-                f"this export would leave them in the new one. Choose another output folder."
-            )
-        with HeldSignals():
-            _place(stage, aside, output, new, plan, kept, about)
-            placed = bool(new)
+    def place(replacing: bool = True) -> bool:
+        with hidden.signals.passing():
+            files = {name: stamp_of(hidden.new / name) for name in files_in(hidden.new)}
+        with settled(output, hidden.signals.check):
+            plan = _check(output, writes, about, earlier, overwrite, alone, hidden.new, files)
+            if not replacing and ((plan.ours | plan.changed) - plan.stay or _there(output, list(files))):
+                return False
+            if join and plan.stay:
+                join(output, hidden.new, plan.stay)
+                files = {name: stamp_of(hidden.new / name) for name in files}
+            if files:
+                _place(hidden, output, files, plan, about)
+        return True
 
-    placed = False
-    created = first_missing_dir(output)
-    output.mkdir(parents=True, exist_ok=True)
-    _sweep(output.glob(f"{_PARTIAL}*"))
-    stage = output / f"{_PARTIAL}{uuid.uuid4().hex[:12]}"
-    aside = stage.with_name(f"{stage.name}-old")
-    try:
-        stage.mkdir()
+    with hidden_folder(output, output) as hidden:
         try:
-            yield stage
+            with hidden.signals.passing():
+                yield hidden.new
         except ExportError as e:
-            plan = _check(output, writes, about, earlier, overwrite, alone)
-            if (plan.ours | plan.changed) - plan.stay or _there(output, _files(stage)):
-                e.withhold(output)
+            if place(replacing=False):
+                e.move(hidden.new, output)
             else:
-                place()
-                e.move(stage, output)
+                e.withhold(output)
             raise
         place()
-    except KeyboardInterrupt as e:
-        if placed:
-            e.finished = output
-        raise
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-        if placed or not _files(aside):  # after a failure it holds what couldn't be put back
-            shutil.rmtree(aside, ignore_errors=True)
-        remove_empty_dirs(output, created)
 
 
 @contextlib.contextmanager
@@ -165,80 +171,26 @@ def output_file(output: Path, overwrite: bool, *, suffix: bool = False) -> Itera
     ``overwrite`` isn't given: nothing says what wrote it. With ``suffix``
     the hidden name has the file's own ending, for a writer that goes by it;
     without, no folder scan takes it for a bag."""
-    from resurrector.core.export import first_missing_dir, remove_empty_dirs
-
-    refuse_to_replace_file(output, overwrite)
-    created = first_missing_dir(output.parent)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    _sweep(output.parent.glob(f".{glob.escape(output.name)}.*.partial*"))
-    # A name of its own: two exports to one file would write into each other's.
-    hidden = f".{output.name}.{uuid.uuid4().hex[:12]}.partial"
-    partial = output.with_name(f"{hidden}{output.suffix if suffix else ''}")
-    aside = output.with_name(f"{hidden}-old")
-    placed = False
-    try:
-        yield partial
-        refuse_to_replace_file(output, overwrite)  # another export may have finished there in between
-        with HeldSignals():
-            if partial.is_dir() and output.is_dir():  # a store takes a store's place in two moves
-                os.rename(output, aside)
-                try:
-                    os.rename(partial, output)
-                except BaseException:
-                    os.rename(aside, output)
-                    raise
-            else:
-                os.replace(partial, output)
-            placed = True
-    except KeyboardInterrupt as e:
-        if placed:
-            e.finished = output
-        raise
-    except OSError as e:
-        if e.filename is not None and str(e.filename) == str(partial):  # say the name that was asked for
-            e.filename, e.filename2 = str(output), None
-        raise
-    finally:
-        for done_with in (partial, *([aside] if placed else [])):
-            if done_with.is_dir() and not done_with.is_symlink():
-                shutil.rmtree(done_with, ignore_errors=True)
-            else:
-                done_with.unlink(missing_ok=True)
-        remove_empty_dirs(output.parent, created)
-
-
-def read_listing(output: str | Path) -> dict[str, Any]:
-    """What the last export into ``output`` recorded: ``files`` (path ->
-    ``[size, mtime_ns]``), what it passed as ``about``, ``replaced`` if it
-    took the place of an earlier one, and ``beside``, the same of the earlier
-    exports whose files are still there. ``{}`` if none did, or if someone
-    made it into something no export writes."""
-    try:
-        data = json.loads((user_path(output) / LISTING).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if _is_listing(data) else {}
-
-
-_KINDS = {"files": dict, "moving": dict, "tables": dict, "fields_left_out": dict, "settings": dict, "beside": list,
-          "bags": list, "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list}
-
-
-def _is_listing(data: Any) -> bool:
-    if not isinstance(data, dict) or "files" not in data:
-        return False
-    if any(not isinstance(data[key], kind) for key, kind in _KINDS.items() if key in data):
-        return False
-    stamps = [*data["files"].values(), *data.get("moving", {}).values()]
-    texts = [*data.get("bags", []), *data.get("topics", []), *data.get("tables", {}).values()]
-    return (all(isinstance(s, list) and len(s) == 2 and all(isinstance(n, int) for n in s) for s in stamps)
-            and all(isinstance(t, str) for t in texts) and all(map(_is_listing, data.get("beside", []))))
-
-
-def files_beside(listing: dict[str, Any]) -> list[str]:
-    """The files of earlier exports that the one with this listing left
-    where they are."""
-    return sorted(f for part in listing.get("beside", []) for f in part["files"])
+    folder = output.parent
+    with settled(folder):
+        refuse_to_replace_file(output, overwrite)
+    with hidden_folder(folder, output) as hidden:
+        partial = hidden.new / (output.name if suffix else f"{output.name}.partial")
+        try:
+            with hidden.signals.passing():
+                yield partial
+            with settled(folder, hidden.signals.check):
+                refuse_to_replace_file(output, overwrite)  # another export may have finished there in between
+                if partial.is_dir() and output.is_dir():  # a store takes a store's place in two moves
+                    hidden.move([(output.name, hidden.old_name(output.name)), (hidden.new_name(partial.name), output.name)])
+                else:
+                    os.replace(partial, output)
+                hidden.placed = True
+        except OSError as e:
+            if e.filename is not None and str(e.filename) == str(partial):  # say the name that was asked for
+                e.filename = str(output)
+                del e.filename2  # one that is None shows up in the message
+            raise
 
 
 def note_written(path: Path) -> None:
@@ -246,110 +198,154 @@ def note_written(path: Path) -> None:
     listing, so the next export replaces it instead of stopping for it. The
     listing is in the file's folder, or one up for one split of an export."""
     for folder in (path.parent, path.parent.parent):
-        listing = read_listing(folder)
-        name = path.relative_to(folder).as_posix()
-        if any(f == name or f.startswith(name[:-len(path.name)]) for f in listing.get("files", {})):
-            listing["files"][name] = _stamp(path)
-            _write_listing(folder, listing)
-            return
+        with settled(folder):
+            listing = read_listing(folder)
+            name = path.relative_to(folder).as_posix()
+            if any(f == name or f.startswith(name[:-len(path.name)]) for f in listing.get("files", {})):
+                listing["files"][name] = stamp_of(path)
+                write_listing(folder, listing)
+                return
 
 
-class _Plan(NamedTuple):
+@dataclass
+class _Plan:
     """What an export finds in its folder."""
-    ours: set[str]  # an earlier export's files, as it wrote them
+    ours: set[str]  # the earlier exports' files, as they wrote them
     changed: set[str]  # and those that changed since
-    stay: set[str]  # the ones of both that this export goes beside
-    beside: list[dict[str, Any]]  # their listings
+    beside: list[dict[str, Any]]  # the listings of what of them this export goes beside
+    kept: list[str] = field(default_factory=list)  # changed ones it has no new version of
+    # In each Zarr store that it replaces or removes, what someone added or changed.
+    yours: dict[str, list[str]] = field(default_factory=dict)
+    other_rows: dict[str, str] = field(default_factory=dict)  # and why that may not fit the new rows
+
+    @functools.cached_property
+    def stay(self) -> set[str]:
+        return {f for part in self.beside for f in part["files"]}
 
 
 def _check(
     output: Path, writes: list[str], about: dict, earlier: Iterable[str], overwrite: bool, alone: bool,
-    new: Iterable[str] = (),
+    stage: Path | None = None, new: Iterable[str] = (),
 ) -> _Plan:
     """Raise if this export may not go into ``output`` (see the module's
-    docstring). ``new``: the files it wrote, once it has."""
+    docstring). ``new`` are the files it wrote in ``stage``, once it has."""
     for name in {w.split("/")[0] for w in writes if "*" not in w.split("/")[0]}:
         _stays_inside(output, output / name)
-    listing = read_listing(output)
-    ours, changed = _earlier_files(output, listing, earlier)
-    beside = [kept for part in _parts(listing) if (kept := _beside(part, writes, about))]
-    stay = {f for part in beside for f in part["files"]} & (ours | changed)
-    plan = _Plan(ours, changed, stay, beside)
-    if not overwrite and (ours or changed):
-        if other := _other_recording(listing, about):
-            raise EarlierExportError(output, f"{output} holds {other}, so nothing was written.",
-                                     sorted(ours | changed), other_recording=True)
+    parts = [_respelled(part, output, writes) for part in exports_in(output)]
+    ours, changed = _earlier_files(output, parts, earlier)
+    plan = _Plan(ours, changed, [kept for part in parts if (kept := _beside(part, writes, about))])
+    listed, there = ours | changed, _there(output, writes)
+    made_by = {store: part for part in [about, *parts] for f in part.get("files", listed) if (store := store_of(f))}
+    for store in sorted({store_of(f) for f in [*(ours - plan.stay), *listed.intersection(there)]} - {None}):
+        plan.yours[store] = yours = _yours_in(output, store, ours, stage)
+        if _covered(store, writes) and any((output / store / name).is_dir() for name in yours):
+            if why := _other_rows(made_by[store], about, output / store, stage and stage / store):
+                plan.other_rows[store] = why
+    plan.kept = sorted(f for f in changed - plan.stay - set(new) if store_of(f) not in plan.yours)
     if alone:
-        others = [f for f in _files(output) if f not in ours | changed and not Path(f).name.startswith(".")]
+        others = [f for f in files_in(output) if f not in listed and not Path(f).name.startswith(".")]
         if others:
             raise FileExistsError(
                 f"{output} already exists and is not empty (it holds {some(others)}). "
                 f"A LeRobot dataset needs a folder of its own: choose another output folder."
             )
+        if new and plan.kept:
+            raise FileExistsError(
+                f"{output} holds a dataset with files that changed since it was exported ({some(plan.kept)}), and "
+                f"this export would leave them in the new one. Choose another output folder."
+            )
     if overwrite:
         return plan
-    # What someone added to an earlier export's Zarr store moves to the new
-    # one, unless that has an array of the same name.
-    known = {_array(f) for f in ours | changed} - {None}
-    stores, taken = {a.rpartition("/")[0] for a in known}, known | {_array(f) for f in new}
-    added = lambda array: array and array not in taken and array.rpartition("/")[0] in stores
-    there = [f for f in _there(output, writes) if f not in ours and not added(_array(f))]
-    if there:
-        edited, them = set(there) & changed, "it" if len(there) == 1 else "them"
-        if not listing:
+
+    if listed and (other := _other_recording(parts[0] if parts else {}, about)):
+        raise EarlierExportError(output, f"{output} holds {other}, so nothing was written.", sorted(listed),
+                                 other_recording=True)
+    # What someone added to a store moves to the new one, unless that has an array of the same name.
+    known = {entry_of(f) for f in [*listed, *new]}
+    added = {entry_of(f) for f in there if store_of(f) in plan.yours} - known
+    if in_the_way := [f for f in there if f not in plan.ours and entry_of(f) not in added]:
+        edited, them = set(in_the_way) & plan.changed, "it" if len(in_the_way) == 1 else "them"
+        if not parts:
             why = f". No record says an export wrote {them} (0.9.0 and earlier left none)"
-        elif edited == set(there):
+        elif edited == set(in_the_way):
             why = f", which changed since an earlier export wrote {them}"
         else:
             why = ", which no earlier export wrote" + (", or which changed since" if edited else "")
-        raise EarlierExportError(output, f"{output} already holds {some(there)}{why}, so nothing was written.", there)
-    if renamed := _of_other_topics(listing, writes, about):
-        name, theirs, mine = renamed[0]
+        raise EarlierExportError(output, f"{output} already holds {some(in_the_way)}{why}, so nothing was written.",
+                                 in_the_way)
+    if lost := _topics_lost(parts, writes, about):
+        name, theirs, mine = lost[0]
         raise EarlierExportError(output, f"{output} already holds {theirs} in {name}, where this export would write "
-                                         f"{mine}, so nothing was written.", [n for n, *_ in renamed])
-    if left := [f for f in sorted((ours | changed) - stay) if not _covered(f, writes) and f != _CARD]:
-        same = about.get("settings") is not None and all("settings" in p and "splits" not in p for p in _parts(listing))
-        what = "an export of this recording with other settings" if same else "an earlier export with files this one doesn't write"
+                                         f"{mine}, so nothing was written.", [n for n, *_ in lost])
+    if left := [f for f in sorted(listed - plan.stay) if not _covered(f, writes) and not is_card(f)]:
+        alone_in = next((f"{_WHOLE_FOLDER[p['format']]} needs a folder of its own" for p in [about, *parts]
+                         if p.get("format") in _WHOLE_FOLDER), None)
+        settings = [p.get("settings") for p in [about, *parts]]
+        what = ("an earlier export" if alone_in
+                else "an earlier export with files this one doesn't write" if None in settings
+                else "an export of this recording split differently" if any(
+                    s.get("split") != settings[0].get("split") for s in settings)
+                else "an export of this recording with other settings")
+        raise EarlierExportError(output, f"{output} holds {what} ({some(stores_whole(left))}), and "
+                                         f"{alone_in or 'old and new data would be mixed'}, so nothing was written.",
+                                 left, remove=True)
+    if plan.other_rows:
+        [store, why], *_ = plan.other_rows.items()
+        arrays = [f"{s}/{name}" for s in plan.other_rows for name in plan.yours[s]]
         raise EarlierExportError(
-            output, f"{output} holds {what} ({some(left)}), and old and new data would be mixed, "
-                    f"so nothing was written.", left, remove=True)
+            output, f"{output} holds {some(arrays)}, which no export wrote, and the rows of {store} would be other "
+                    f"ones ({why}), so nothing was written.", arrays, stays=True)
     return plan
 
 
-def _parts(listing: dict[str, Any]) -> list[dict[str, Any]]:
-    """The listing of each export the folder holds, newest first."""
-    return [{k: v for k, v in listing.items() if k not in ("beside", "moving", "replaced")},
-            *listing.get("beside", [])] if listing else []
+def _respelled(part: dict[str, Any], output: Path, writes: list[str]) -> dict[str, Any]:
+    """An export's listing with its names spelled as this export does, on a
+    disk where ``Imu.csv`` and ``imu.csv`` are one file (macOS, Windows)."""
+    if not (output / LISTING.upper()).exists():
+        return part
+    mine = {w.casefold(): w for w in writes}
+
+    def spelled(name: str) -> str:
+        above = [*(p.as_posix() for p in Path(name).parents if p.name), name]
+        found = next((p for p in above if p.casefold() in mine), None)
+        return mine[found.casefold()] + name[len(found):] if found else name
+
+    return {**part, **{key: {spelled(name): v for name, v in part[key].items()}
+                       for key in ("files", "tables") if key in part}}
 
 
 def _beside(part: dict[str, Any], writes: list[str], about: dict[str, Any]) -> dict[str, Any] | None:
     """What of an earlier export can stay beside this one, as a listing; None
-    for nothing. It is of the same recordings, each of its files stands for
-    itself, and this export doesn't replace some of them with other settings."""
-    if "settings" not in part or "settings" not in about or "splits" in part or _other_recording(part, about):
+    for nothing. It is of the same recordings in the same splits, each of its
+    files stands for itself, and this export doesn't replace some of them
+    with other settings."""
+    theirs, mine = part.get("settings"), about.get("settings")
+    if theirs is None or mine is None or theirs.get("split") != mine.get("split") or _other_recording(part, about):
         return None
-    files = {f: stamp for f, stamp in part["files"].items() if not _covered(f, writes) and f != _CARD}
-    replaces = any(_covered(f, writes) for f in part["files"])
-    if not files or replaces and part["settings"] != about["settings"]:
+    files = {f: stamp for f, stamp in part["files"].items() if not is_card(f) and f != SPLIT_MANIFEST}
+    left = {f: stamp for f, stamp in files.items() if not _covered(f, writes)}
+    if not left or len(left) < len(files) and theirs != mine:
         return None
-    return {**part, "files": files}
+    return only(part, left)
 
 
-def _of_other_topics(
-    listing: dict[str, Any], writes: list[str], about: dict[str, Any],
-) -> list[tuple[str, str, str]]:
+def _topics_lost(parts: list[dict[str, Any]], writes: list[str], about: dict[str, Any]) -> list[tuple[str, str, str]]:
     """``(file, the topics it holds, those this export would write there)``
-    where none is the same: ``/a/b`` and ``/a_b`` alone are both ``a_b``,
-    and a synced table or an RLDS dataset has the same names whatever its
-    topics are. Nothing for an export that didn't say what is in its files."""
-    mine, all_mine, found = about.get("tables"), set(about.get("topics", [])), []
-    for part in _parts(listing) if mine is not None else []:
-        theirs = part.get("tables")
-        if mine and theirs:
-            found += [(name, topic, mine[name]) for name, topic in theirs.items() if mine.get(name, topic) != topic]
-        elif theirs == mine and part.get("topics") and not all_mine & set(part["topics"]):
-            found += [(f, some(part["topics"]), some(about["topics"])) for f in part["files"] if _covered(f, writes)]
-    return found
+    where one of the topics would be gone: ``/a/b`` and ``/a_b`` alone are
+    both ``a_b``, and a synced table or an RLDS dataset has the same names
+    whatever its topics are. Nothing for an export that didn't say what is
+    in its files."""
+    from resurrector.core.export import topic_of_file
+
+    def topics_in(listing: dict[str, Any], name: str) -> list[str]:
+        topic = topic_of_file(listing, name)
+        return [topic] if topic else listing.get("topics", [])
+
+    if "tables" not in about:
+        return []
+    return [(f, some(theirs), some(mine)) for part in parts for f in part["files"]
+            if _covered(f, writes) and f != SPLIT_MANIFEST and not is_card(f)
+            and not set(theirs := topics_in(part, f)) <= set(mine := topics_in(about, f))]
 
 
 def _other_recording(listing: dict[str, Any], about: dict[str, Any]) -> str | None:
@@ -370,6 +366,18 @@ def _other_recording(listing: dict[str, Any], about: dict[str, Any]) -> str | No
     return f"an export of {names}"
 
 
+def _other_rows(part: dict[str, Any], about: dict[str, Any], old: Path, new: Path | None) -> str | None:
+    """Why an array that fits the rows of the store ``old`` may not fit those
+    of the one that takes its place. Before that is written (``new`` is
+    None), what the settings say."""
+    before, now = zarr_stores.rows(old), new and zarr_stores.rows(new)
+    if other := _other_recording(part, about):
+        return f"it held {other}"
+    if None not in (before, now) and before != now:
+        return f"{now:,} instead of {before:,}"
+    return "other export settings" if part.get("settings") != about.get("settings") else None
+
+
 def _there(output: Path, writes: Sequence[str]) -> list[str]:
     """The files under ``output`` at the paths ``writes`` names. Looks only
     there: the folder may be a home folder."""
@@ -382,7 +390,7 @@ def _there(output: Path, writes: Sequence[str]) -> list[str]:
         else:
             at_these = [at] if os.path.lexists(at) else []
         for p in at_these:
-            files = [p / f for f in _files(p)] if p.is_dir() and not p.is_symlink() else [p]
+            files = [p / f for f in files_in(p)] if p.is_dir() and not p.is_symlink() else [p]
             found += [f.relative_to(output).as_posix() for f in files if f.name not in _NOT_FILES]
     return found
 
@@ -395,40 +403,22 @@ def refuse_to_replace_file(output: Path, overwrite: bool) -> None:
                                  choose="another name")
 
 
-def _earlier_files(output: Path, listing: dict[str, Any], earlier: Iterable[str]) -> tuple[set[str], set[str]]:
-    """The earlier exports' files that are still there: as they wrote them,
-    and changed since."""
-    stamps: dict[str, list] = {}
-    for files in [*(part["files"] for part in _parts(listing)), listing.get("moving", {})]:
-        for name, stamp in files.items():
-            stamps.setdefault(name, []).append(stamp)
-    inside = _Inside(output)
+def _earlier_files(output: Path, parts: list[dict[str, Any]], earlier: Iterable[str]) -> tuple[set[str], set[str]]:
+    """The earlier exports' files: as they wrote them, and changed since. The
+    ``parts`` get the times of today, so that a copied folder's files are
+    read once."""
     ours, changed = set(), set()
-    for name, known in stamps.items():
-        now = _stamp(output / name) if inside(name) else None
-        if now is not None:
-            (ours if now in known else changed).add(name)
+    for part in parts:
+        for name, stamp in part["files"].items():
+            now = same_file(output / name, stamp)
+            if now or name.endswith(".zarr/zarr.json") and zarr_stores.was_only_consolidated(output / name):
+                ours.add(name)
+            else:
+                changed.add(name)
+            part["files"][name] = now or stamp
+    inside = Inside(output)
     ours |= {f for f in earlier if f not in changed and inside(f) and (output / f).is_file()}
     return ours, changed
-
-
-class _Inside:
-    """Whether a listed name is in the output folder. The listing is a file
-    anyone can edit; it must not lead elsewhere, through a link either."""
-
-    def __init__(self, output: Path):
-        self.output, self.real, self.known = output, output.resolve(), {}
-
-    def __call__(self, name: str) -> bool:
-        p = Path(name)
-        if p.is_absolute() or ".." in p.parts:
-            return False
-        if p.parent not in self.known:
-            try:
-                self.known[p.parent] = (self.output / p.parent).resolve().is_relative_to(self.real)
-            except (OSError, ValueError):
-                self.known[p.parent] = False
-        return self.known[p.parent]
 
 
 def _stays_inside(output: Path, folder: Path) -> None:
@@ -442,21 +432,6 @@ def _stays_inside(output: Path, folder: Path) -> None:
         raise OSError(errno.EXDEV, f"the folder {folder.relative_to(output)} in it is {where}", str(output))
 
 
-def _stamp(path: Path) -> list[int] | None:
-    try:
-        st = os.lstat(path)
-    except (OSError, ValueError):  # a name no file can have
-        return None
-    return [st.st_size, st.st_mtime_ns]
-
-
-def _array(name: str) -> str | None:
-    """The array of a Zarr store that ``name`` is a file of: ``a.zarr/x``
-    for ``a.zarr/x/0``. A file at the top of the store stands for itself."""
-    store, zarr, rest = name.partition(".zarr/")
-    return f"{store}.zarr/{rest.split('/')[0]}" if zarr else None
-
-
 def _covered(name: str, writes: list[str]) -> bool:
     return any(
         name.startswith(w[:-1]) if w.endswith("*") else name == w or name.startswith(w + "/")
@@ -464,116 +439,93 @@ def _covered(name: str, writes: list[str]) -> bool:
     )
 
 
-def _files(root: Path) -> list[str]:
-    """Every file under ``root``, relative, except in our own hidden folders."""
-    found = []
-    for folder, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(_PARTIAL))
-        found += [(Path(folder) / f).relative_to(root).as_posix() for f in sorted(files)]
-    return found
-
-
-def _place(
-    stage: Path, aside: Path, output: Path, new: list[str], plan: _Plan, kept: list[str], about: dict[str, Any],
-) -> None:
-    """Move ``new`` from ``stage`` to ``output``, and what it replaces to
-    ``aside``. Both or neither: a move that fails takes back the others."""
-    if not new:
-        return
-    # A Zarr store is one thing made of many files: replace it whole, or an
-    # older store's extra chunks would show up in the new one.
-    stores = {name.split(".zarr/")[0] + ".zarr" for name in new if ".zarr/" in name}
-    units = [*sorted(stores), *(n for n in new if not _covered(n, list(stores)))]
-    gone = sorted(plan.ours - plan.stay - set(new))
-    removed = [f for f in gone if not _covered(f, list(stores))]
-    listing = {**about, "files": {name: _stamp(stage / name) for name in new}}
+def _place(hidden: Hidden, output: Path, new: dict[str, list], plan: _Plan, about: dict[str, Any]) -> None:
+    """Move the ``new`` files to ``output``, in place of what the plan says goes."""
+    # A Zarr store is one thing made of many files: it is replaced, or
+    # removed, whole. An older store's extra chunks would show up in the new one.
+    stores = sorted({store for name in new if (store := store_of(name))})
+    units = stores_whole(new)
+    removed = [name for name in stores_whole(sorted(plan.ours - plan.stay - set(new))) if name not in units]
+    yours = {store: names for store in [*units, *removed] if (names := plan.yours.get(store))}
+    consolidated = [store for store in dict.fromkeys([*stores, *yours]) if zarr_stores.is_consolidated(output / store)]
+    listing = {**about, "files": new}
     if plan.beside:
         listing["beside"] = plan.beside
-    if (plan.ours - plan.stay) - {_CARD}:
+    if any(not is_card(name) and name != SPLIT_MANIFEST for name in plan.ours - plan.stay):
         listing["replaced"] = True
-    # Until the moves are done the listing on disk names both sets, so after
-    # a `kill -9` or a power cut the next export still knows both for ours.
-    moving = {**listing, "moving": {f: _stamp(output / f) for f in plan.ours - plan.stay}}
-    strangers = _strangers(output, new) if not plan.ours and not kept else []
+    strangers = _strangers(output, new) if not plan.ours and not plan.kept else []
     _check_kinds(output, units, stores)
 
-    # All that can run out of disk comes before the first move.
-    aside.mkdir()
-    drafts = [aside / "moving.json", aside / "listing.json"]
-    for draft, content in zip(drafts, (moving, listing)):
-        draft.write_text(json.dumps(content), encoding="utf-8")
-    done: list[tuple[Path, Path]] = []
-
-    def move(at: Path, to: Path) -> None:
-        to.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(at, to)
-        done.append((at, to))
-
-    def step_aside(name: str) -> None:
-        if os.path.lexists(output / name):
-            move(output / name, aside / "files" / name)
-
-    yours: list[str] = []
-    old_listing = True
-    try:
-        step_aside(LISTING)
-        old_listing = False
-        os.rename(drafts[0], output / LISTING)
-        for name in [*removed, *units]:
-            step_aside(name)
-        for name in units:
-            move(stage / name, output / name)
-        for store in sorted(stores):
-            for name in _yours_in(aside / "files" / store, output / store, store, plan):
-                move(aside / "files" / store / name, output / store / name)
-                yours.append(f"{store}/{name}")
-        os.replace(drafts[1], output / LISTING)
-    except BaseException:
-        if not old_listing:
-            (output / LISTING).unlink(missing_ok=True)
-        for at, to in reversed(done):
-            try:
-                os.rename(to, at)
-            except OSError as e:
-                logger.error("Couldn't put %s back (%s). It is in %s.", at, e.strerror, to)
-        for name in units:
-            remove_empty_parents(output / name, output)
-        for draft in drafts:
-            draft.unlink(missing_ok=True)
-        raise
+    for store in [name for name in removed if name in yours]:  # stays a store, for what someone put in it
+        if not zarr_stores.ABOUT_THE_STORE.intersection(yours[store]):  # Windows can't move theirs onto a file
+            zarr_stores.copy_empty(output / store, hidden.new / store)
+        units.append(store)
+    (hidden.path / LISTING).write_text(json.dumps(listing), encoding="utf-8")
+    leaving = [name for name in dict.fromkeys([LISTING, *removed, *units]) if os.path.lexists(output / name)]
+    staying = [f"{store}/{name}" for store, names in yours.items() for name in names]
+    hidden.move([
+        *((name, hidden.new_name(name)) for name in staying),
+        *((name, hidden.old_name(name)) for name in leaving),
+        *((hidden.new_name(name), name) for name in units),
+        (f"{hidden.path.name}/{LISTING}", LISTING),
+    ])
+    hidden.placed = True
+    for store in consolidated:
+        zarr_stores.consolidate(output / store)
     for name in removed:
         remove_empty_parents(output / name, output)
 
     if removed:
-        logger.warning("Removed from %s, left from the export this one replaces: %s.", output, some(removed))
-    if kept:
+        logger.warning("Removed from %s, left from the export this one replaces: %s.", output,
+                       some([f"the exported arrays in {name}" if name in yours else name for name in removed]))
+    if plan.kept:
         logger.warning(
-            "%s still holds %s. An earlier export wrote %s, but %s changed since, so %s left alone.",
-            output, some(kept), *(("it", "it", "it was") if len(kept) == 1 else ("them", "they", "they were")),
+            "%s still holds %s, from an earlier export. %s changed since, so %s left alone.", output, some(plan.kept),
+            *(("It", "it was") if len(plan.kept) == 1 else ("They", "they were")),
         )
     if yours:
-        logger.warning("Kept in the new %s: %s, which no export wrote.",
-                       "store" if len(stores) == 1 else "stores", some([f"{output.name}/{y}" for y in yours]))
+        rows = "".join(f" The rows of {store} are other ones now ({why}), so check that what you added still fits."
+                       for store in yours if (why := plan.other_rows.get(store)))
+        logger.warning("Kept in %s: %s, which no export wrote or which changed since.%s", output, some(staying), rows)
     if strangers:
         logger.warning("%s also holds data this export didn't write: %s.", output, some(strangers))
 
 
-def _yours_in(old: Path, new: Path, store: str, plan: _Plan) -> list[str]:
-    """What someone added to an earlier export's Zarr store or changed in it:
-    the arrays and files at the top of the ``old`` one that hold something no
-    export wrote, unless the ``new`` one has its own of that name. Nothing of
-    a store that no export is known to have made: all of it is in the way."""
-    if not old.is_dir() or not any(f.startswith(f"{store}/") for f in plan.ours | plan.changed):
-        return []
+def _yours_in(output: Path, store: str, ours: set[str], stage: Path | None) -> list[str]:
+    """What someone added to an export's Zarr store or changed in it: the
+    arrays and files at the top of it that hold something no export wrote,
+    unless the new one in ``stage`` has its own of that name."""
+    # With no new store, the root metadata someone changed (its attributes) stays too.
+    root = {".zgroup", "zarr.json"} if stage and not (stage / store).exists() else set()
+
+    def files(path: Path) -> list[str]:
+        return [f"{path.name}/{f}" for f in files_in(path)] if path.is_dir() and not path.is_symlink() else [path.name]
+
     return sorted(
-        p.name for p in old.iterdir()
-        if p.name not in _NOT_FILES and not os.path.lexists(new / p.name)
-        and any(f"{store}/{f}" not in plan.ours
-                for f in ([f"{p.name}/{f}" for f in _files(p)] if p.is_dir() and not p.is_symlink() else [p.name]))
+        p.name for p in (output / store).iterdir()
+        if p.name not in (_NOT_FILES | zarr_stores.ABOUT_THE_STORE) - root
+        and not (stage and os.path.lexists(stage / store / p.name))
+        and any(f"{store}/{f}" not in ours for f in files(p))
     )
 
 
-def _check_kinds(output: Path, units: list[str], stores: set[str]) -> None:
+def zarr_format_for(store: Path, usual: int) -> int:
+    """The Zarr format to write ``store`` in, one of an export's in its hidden
+    folder: ``usual``, unless it takes the place of a store in another one
+    and what someone added to that has to stay readable in it."""
+    hidden = next((p for p in store.parents if p.name.startswith(HIDDEN)), None)
+    if hidden is None or hidden / "new" not in store.parents:
+        return usual
+    output, name = hidden.parent, store.relative_to(hidden / "new").as_posix()
+    old = zarr_stores.format_of(output / name)
+    if old in (None, usual):
+        return usual
+    listing = read_listing(output)
+    listed = {f for part in [listing, *listing.get("beside", [])] for f in part.get("files", []) if store_of(f) == name}
+    return old if listed and _yours_in(output, name, listed, None) else usual
+
+
+def _check_kinds(output: Path, units: list[str], stores: Sequence[str]) -> None:
     """Raise if a folder is where a file goes, or a file or a way out of the
     output folder where a folder does."""
     for name in units:
@@ -586,26 +538,17 @@ def _check_kinds(output: Path, units: list[str], stores: set[str]) -> None:
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
 
 
-def _write_listing(output: Path, listing: dict[str, Any]) -> None:
-    tmp = output / f"{_PARTIAL}{uuid.uuid4().hex[:12]}.json"
-    try:
-        tmp.write_text(json.dumps(listing), encoding="utf-8")
-        os.replace(tmp, output / LISTING)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def _strangers(output: Path, new: list[str]) -> list[str]:
+def _strangers(output: Path, new: Iterable[str]) -> list[str]:
     """Data files beside the new ones, and in an older split's folders:
     what an export from before 0.10.0, which kept no listing, left there."""
     from resurrector.core.export import EXPORT_SUFFIXES
 
     folders = [output]
     try:
-        folders += [output / s for s in json.loads((output / "split_manifest.json").read_text())["splits"]]
+        folders += [output / s for s in json.loads((output / SPLIT_MANIFEST).read_text())["splits"]]
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    mine = {n.split(".zarr/")[0] + ".zarr" if ".zarr/" in n else n for n in new}
+    mine = {store_of(n) or n for n in new}
     found = []
     for folder in folders:
         try:
@@ -614,31 +557,3 @@ def _strangers(output: Path, new: list[str]) -> list[str]:
             continue
         found += [n for n in names if n not in mine]
     return sorted(found)
-
-
-def remove_empty_parents(path: Path, top: Path) -> None:
-    """Remove the folders between ``path`` and ``top`` that are now empty."""
-    d = path.parent
-    while d != top and top in d.parents:
-        try:
-            d.rmdir()
-        except OSError:
-            return
-        d = d.parent
-
-
-def _sweep(hidden: Iterable[Path]) -> None:
-    """Remove what a `kill -9` left behind."""
-    for p in hidden:
-        try:
-            newest = max([p.stat().st_mtime, *(f.stat().st_mtime for f in p.rglob("*"))])
-        except OSError:
-            continue
-        if time.time() - newest > _STALE_SECONDS:
-            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
-
-
-def some(names: list[str], n: int = 5) -> str:
-    """The first ``n`` names, and how many more there are."""
-    more = len(names) - n
-    return ", ".join(names[:n]) + (f" and {more} more" if more > 0 else "")

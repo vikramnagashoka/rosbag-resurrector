@@ -76,6 +76,23 @@ def test_another_bags_export_is_not_replaced_unasked(client, runs, tmp_path):
     assert pl.read_parquet(tmp_path / "out" / "signal.parquet")["data"][0] == 200
 
 
+def test_an_array_you_added_to_a_store_is_not_called_an_old_file(client, runs, tmp_path):
+    """The button overwrites the export; the array moves to the new one."""
+    pytest.importorskip("zarr")
+    out = tmp_path / "out"
+
+    def export(**more):
+        return client.post(f"/api/bags/{runs[0]}/export", params={
+            "topics": "/signal", "format": "zarr", "output_dir": str(out), **more})
+
+    assert export().status_code == 200
+    (out / "signal.zarr" / "label").mkdir()
+    (out / "signal.zarr" / "label" / "0").write_text("mine")
+    assert _in_use(export(downsample_hz=2), "signal.zarr/label", "or overwrite the export and keep what you added.")
+    assert export(downsample_hz=2, overwrite=True).status_code == 200
+    assert (out / "signal.zarr" / "label" / "0").read_text() == "mine"
+
+
 @pytest.mark.parametrize("fmt", ["csv", "mcap"])
 def test_a_trim_names_what_it_left_out(client, tmp_path, fmt):
     [bag] = _index(generate_bag(tmp_path / "demo.mcap", BagConfig(duration_sec=2.0)))

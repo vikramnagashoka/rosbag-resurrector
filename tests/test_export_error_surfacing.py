@@ -16,6 +16,7 @@ illustrative.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -120,7 +121,7 @@ def failing_writer(monkeypatch):
                 pass
             filepath = output_path / f"{name}.{EXT[fmt]}"
             filepath.touch()
-            paths.append(Path(*(p for p in filepath.parts if not p.startswith(".resurrector-partial-"))))
+            paths.append(Path(re.sub(r"/\.resurrector-partial-\w+/new/", "/", filepath.as_posix())))
             raise ExportError(list(FAILURES[fmt]), filepath)
 
         monkeypatch.setattr(export_mod, f"_stream_{fmt}", failing)

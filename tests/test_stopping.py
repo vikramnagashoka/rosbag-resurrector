@@ -161,3 +161,20 @@ def test_outside_the_main_thread_it_does_nothing():
     t.start()
     t.join()
     assert seen == [1, 2]
+
+
+def test_a_zarr_store_is_not_written_to_after_a_stop(tmp_path, monkeypatch):
+    """Zarr 3 writes from a thread of its own, which went on after a Ctrl-C:
+    its files came back in the hidden folder that was being removed."""
+    zarr = pytest.importorskip("zarr")
+    bag = generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=1.0))
+    real, calls = zarr.Array.append, []
+
+    def append(self, *args, **kw):
+        signal.raise_signal(signal.SIGINT)
+        calls.append(real(self, *args, **kw))
+
+    monkeypatch.setattr(zarr.Array, "append", append)
+    with pytest.raises(KeyboardInterrupt):
+        BagFrame(bag).export(topics=["/imu/data"], format="zarr", output=tmp_path / "o")
+    assert len(calls) == 1 and not (tmp_path / "o").exists()

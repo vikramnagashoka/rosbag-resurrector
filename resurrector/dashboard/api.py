@@ -218,7 +218,7 @@ def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Excepti
     if isinstance(e, BagNotFoundError) or (bag and e.filename and os.fsdecode(e.filename) == bag):
         return e
     if isinstance(e, EarlierExportError):
-        return _output_in_use(f"{e.problem} Choose {e.choose}, or overwrite {'it' if len(e.files) == 1 else 'the old files'}.")
+        return _output_in_use(f"{e.problem} Choose {e.choose}, or overwrite {'the export and keep what you added' if e.stays else 'it' if len(e.files) == 1 else 'the old files'}.")
     if isinstance(e, FileExistsError) and e.errno is None:
         return HTTPException(409, str(e))  # LeRobot needs an empty folder
     if e.errno == errno.ENOSPC:
