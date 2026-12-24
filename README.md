@@ -584,7 +584,7 @@ POST /api/playback/pause         Pause
 POST /api/playback/seek?t=5.0    Go to 5 s after the bag's start (or to an epoch time inside the bag)
 POST /api/playback/speed?v=2.0   Set the speed, 0.1 to 20
 GET  /api/topics                 The topics and what each leaves out
-GET  /api/status                 State, position, speed, dropped messages
+GET  /api/status                 State, position, speed, messages dropped and skipped by --max-rate
 WS   /ws                         Data stream: flat JSON, or PlotJuggler's protocol when PlotJuggler connects
 ```
 

@@ -77,6 +77,24 @@ class TestWhatAClientGets:
             assert 17 <= len(times) <= 22, topic
             assert times[-1] - times[0] > 1.7, "spread over the 2 s bag"
 
+    @pytest.mark.parametrize("speed, cap", [(1, 201), (5, 1500), (5, 1001), (20, 5000)])
+    def test_a_cap_above_the_rate_leaves_nothing_out(self, test_bag, speed, cap):
+        # Would catch: spacing by arrival time, though playback sends in bursts:
+        # 584 of 1000 at 5x under --max-rate 1500, and "dropped": 0.
+        with TestClient(create_bridge_app(bag_path=test_bag, speed=speed, max_rate_hz=cap)) as client:
+            messages, _ = _play_through(client, ["/imu/data"])
+        assert len(messages) == 400
+
+    def test_what_a_cap_leaves_out_is_counted(self, test_bag):
+        with TestClient(create_bridge_app(bag_path=test_bag, speed=5, max_rate_hz=100)) as client:
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json({"type": "subscribe", "topics": ["/imu/data"]})
+                time.sleep(0.2)
+                client.post("/api/playback/play")
+                while (status := client.get("/api/status").json())["progress"] < 1:
+                    time.sleep(0.05)
+        assert 355 <= status["skipped_by_max_rate"] <= 362 and status["dropped"] == 0
+
     def test_29_joints_arrive_and_what_is_left_out_is_said(self, tmp_dir):
         # Would catch: lists over 20 values dropped without a word, so a
         # humanoid's joints were only a timestamp (BRG-06).

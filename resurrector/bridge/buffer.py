@@ -12,7 +12,9 @@ topics whole. The drops are counted per topic so the server can tell it.
 from __future__ import annotations
 
 import threading
+from collections import deque
 from dataclasses import dataclass
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -24,26 +26,56 @@ class Outgoing:
 
 
 class RateCap:
-    """Lets at most ``max_hz`` messages a second through, per topic."""
+    """Lets at most ``max_hz`` messages a second through, per topic.
 
-    def __init__(self, max_hz: float | None):
-        self._interval = 1.0 / max_hz if max_hz else 0.0
-        self._due: dict[str, float] = {}
+    A topic with no more than that goes through whole, however unevenly its
+    messages come. One with more is thinned to ``max_hz``, evenly spaced, and
+    ``skipped`` counts what it lost. ``expected`` gives a topic's rate where
+    that is known (a bag), so its first second is spaced evenly too; without
+    it the messages allowed in that second go first.
+    """
+
+    def __init__(self, max_hz: float | None, expected: Callable[[str], float] = lambda topic: 0.0):
+        self._hz = max_hz or 0.0
+        self._expected = expected
+        self._topics: dict[str, _Pace] = {}
+        self.skipped: dict[str, int] = {}
 
     def allows(self, topic: str, now: float) -> bool:
-        """Whether a message arriving at ``now`` (seconds, any clock) may go."""
-        if not self._interval:
+        """Whether a message due at ``now`` (seconds, any clock) may go."""
+        if not self._hz:
             return True
-        due = self._due.get(topic, now)
-        # A little early is on time, so a topic at exactly the cap isn't cut
-        # by timing jitter. Slots follow each other, not the messages, so the
-        # average stays at the cap.
-        if now < due - self._interval * 0.1:
+        most, interval = max(1, int(self._hz)), 1.0 / self._hz
+        # The time that many messages take. A little early is on time, so
+        # jitter at exactly the cap doesn't look like more.
+        window = (most - 0.1) * interval
+        pace = self._topics.get(topic)
+        if pace is None or now < pace.seen[-1]:
+            pace = self._topics[topic] = _Pace(now, deque(maxlen=most + 1))
+        while pace.seen and now - pace.seen[0] >= window:
+            pace.seen.popleft()
+        pace.seen.append(now)
+        too_many = len(pace.seen) > most
+        if not too_many and (now - pace.start >= window or self._expected(topic) <= self._hz):
+            pace.due = None
+            return True
+        if pace.due is None:
+            pace.due = pace.seen[0] + most * interval if too_many else now
+        # Slots follow each other, not the messages, so the average stays at
+        # the cap.
+        if now < pace.due - interval * 0.1:
+            self.skipped[topic] = self.skipped.get(topic, 0) + 1
             return False
-        if now - due >= self._interval:
-            due = now
-        self._due[topic] = due + self._interval
+        pace.due = (now if now - pace.due >= interval else pace.due) + interval
         return True
+
+
+@dataclass
+class _Pace:
+    """One topic under a :class:`RateCap`."""
+    start: float
+    seen: deque[float]  # its messages of the last second, up to one too many
+    due: float | None = None  # when the next may go, while there are too many
 
 
 class ClientQueue:

@@ -127,7 +127,7 @@ def websocket_options() -> dict[str, Any]:
 class _Client:
     """One WebSocket connection: what it asked for and what waits for it."""
 
-    def __init__(self, capacity: int, max_rate_hz: float | None):
+    def __init__(self, capacity: int, rate_cap: RateCap):
         self.id = uuid.uuid4().hex[:8]
         self.queue = ClientQueue(capacity)
         self.topics: set[str] | None = None  # None = all but the excluded
@@ -138,7 +138,7 @@ class _Client:
         self.plotjuggler_time = plotjuggler.ForwardClock()
         self.paused = False
         self.topics_seen = -1
-        self._cap = RateCap(max_rate_hz)
+        self.rate_cap = rate_cap
 
     def wants(self, msg: Message, now: float) -> bool:
         """Whether ``msg`` goes to this client. Uses up a rate-cap slot if so."""
@@ -154,7 +154,7 @@ class _Client:
                     return False
             except ValueError:  # already refused at subscribe time
                 return False
-        return self._cap.allows(msg.topic, now)
+        return self.rate_cap.allows(msg.topic, now)
 
 
 class BridgeServer:
@@ -204,6 +204,8 @@ class BridgeServer:
                 message_callback=self._on_message,
             )
 
+        self._rates = {t.name: t.frequency_hz or 0.0 for t in self.topic_infos()}
+
         # Optional record-while-streaming. In playback mode the source bag
         # gives every topic's schema and QoS up front; in live mode the
         # subscriber registers each topic as it finds it.
@@ -230,6 +232,10 @@ class BridgeServer:
             topics = []
         return [{**t, "note": note} if (note := self._notes.get(t["name"])) else t for t in topics]
 
+    def _expected_rate(self, topic: str) -> float:
+        """Messages a second playback sends of ``topic``; 0 where that isn't known (live)."""
+        return self._playback.speed * self._rates.get(topic, 0.0) if self._playback else 0.0
+
     def _on_message(self, msg: Message) -> None:
         """Called by PlaybackEngine or LiveSubscriber for each message.
 
@@ -247,7 +253,7 @@ class BridgeServer:
                 logger.info("%s: %s", msg.topic, note)
                 self._topics_version += 1
 
-        now = time.monotonic()
+        now = self._playback.due(msg) if self._playback else time.monotonic()
         text: str | None = None
         for client in list(self._clients):
             if not client.wants(msg, now):
@@ -276,6 +282,7 @@ class BridgeServer:
             "clients": len(self._clients),
             "dropped": sum(c.queue.dropped_total for c in self._clients),
             "max_rate_hz": self.max_rate_hz,
+            "skipped_by_max_rate": sum(sum(c.rate_cap.skipped.values()) for c in self._clients),
         }
         errors = [self._record_error]
         if self._playback is None:
@@ -551,7 +558,7 @@ class BridgeServer:
 
     async def _serve_client(self, ws: WebSocket) -> None:
         """Run one accepted WebSocket connection until it closes."""
-        client = _Client(self._buffer_size, self.max_rate_hz)
+        client = _Client(self._buffer_size, RateCap(self.max_rate_hz, self._expected_rate))
         self._clients.append(client)
         # Per-connection event queue; bounded so a slow consumer
         # doesn't pile up unbounded memory.
@@ -561,6 +568,7 @@ class BridgeServer:
 
         async def send_loop():
             next_note = 0.0
+            thinned: set[str] = set()  # topics the log has named
             while True:
                 batch = client.queue.take(_SEND_CHUNK)
                 if client.plotjuggler:
@@ -574,6 +582,11 @@ class BridgeServer:
                 if client.topics_seen != self._topics_version and not client.plotjuggler:
                     client.topics_seen = self._topics_version
                     await ws.send_text(json.dumps(encode_topics_message(self.available_topics())))
+                if more := set(client.rate_cap.skipped) - thinned:
+                    thinned |= more
+                    logger.info("Client %s gets part of %s: more than --max-rate %g messages a second. "
+                                "/api/status counts what is left out.",
+                                client.id, ", ".join(sorted(more)), self.max_rate_hz)
                 now = time.monotonic()
                 if now >= next_note and (dropped := client.queue.take_dropped()):
                     next_note = now + 1.0

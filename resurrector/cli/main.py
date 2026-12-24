@@ -3206,15 +3206,15 @@ def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
         _stop_with(f"Can't write --record {record}: {_os_reason(e)}.")
 
 
-def _lan_address() -> str | None:
+def _lan_address(ipv6: bool = False) -> str | None:
     """This machine's address on its network, or None without one. A UDP
     connect picks the outgoing interface and sends nothing."""
     import socket
 
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM) as s:
         try:
-            s.connect(("192.0.2.1", 9))
-            return s.getsockname()[0]
+            s.connect(("2001:db8::1" if ipv6 else "192.0.2.1", 9))
+            return f"[{s.getsockname()[0]}]" if ipv6 else s.getsockname()[0]
         except OSError:
             return None
 
@@ -3222,7 +3222,8 @@ def _lan_address() -> str | None:
 def _bridge_banner(host: str, port: int) -> str:
     """Print where to connect. Returns ``host:port`` as this machine reaches it."""
     everywhere = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host)
-    here = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+    address = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+    here = rich_escape(address)  # Rich would take [fd00::1] for markup and drop it
 
     def line(text: str) -> None:
         console.print(f"  {text}", soft_wrap=True, highlight=False)
@@ -3231,13 +3232,17 @@ def _bridge_banner(host: str, port: int) -> str:
     line(f"WebSocket:   [cyan]ws://{here}/ws[/cyan]")
     line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{here}[/cyan] (3.16 or newer)")
     if everywhere:
-        lan = _lan_address()
-        there = f"{lan}:{port}" if lan else f"<this machine's address>:{port}"
+        ipv6 = host == "::"  # such a socket takes no IPv4 connections
+        lan = _lan_address(ipv6)
+        unknown = "[<this machine's IPv6 address>]" if ipv6 else "<this machine's address>"
+        there = rich_escape(f"{lan or unknown}:{port}")
         line(f"From another machine: [cyan]http://{there}/[/cyan], PlotJuggler [cyan]ws://{there}[/cyan]")
+        if ipv6:
+            line("Only IPv6 addresses work with --host ::. For IPv4, use --host 0.0.0.0.")
         line("[yellow]Anyone on your network can read this data and control playback.[/yellow]")
     elif host in ("127.0.0.1", "localhost", "::1"):
         line("[dim]Only this machine can connect. Add --host 0.0.0.0 to let others on your network in.[/dim]")
-    return here
+    return address
 
 
 def _run_bridge(bridge, host: str, port: int) -> None:
@@ -3356,9 +3361,12 @@ def bridge_playback(
     if record:
         console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan] "
                       f"{'from the start' if play else 'once playback starts'}", soft_wrap=True, highlight=False)
-    if not play:
+    if not sum(t.message_count for t in bf.topics if topics is None or t.name in topics):
+        what = "These topics have" if topics else "This bag has"
+        console.print(f"  [yellow]{what} no messages, so there is nothing to play.[/yellow]", highlight=False)
+    elif not play:
         console.print("  [bold]Waiting at the start of the bag.[/bold] Press Play in the viewer, or run:", highlight=False)
-        console.print(f"    curl -X POST http://{here}/api/playback/play", soft_wrap=True, highlight=False)
+        console.print(f"    curl -X POST http://{rich_escape(here)}/api/playback/play", soft_wrap=True, highlight=False)
     console.print()
 
     if not no_browser:
