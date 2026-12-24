@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.exceptions import InvalidTimeWindowError, MissingExtraError, bag_problem
+from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, MissingExtraError, bag_problem
 
 logger = logging.getLogger("resurrector.core.copilot")
 
@@ -135,7 +135,8 @@ def gather_evidence(
         overlapping.sort(key=lambda i: rank.get(i["severity"], 3))
     except Exception as e:
         # It reads the whole bag, and this window was read above: say so and go on.
-        report, health_note = None, f"Health wasn't checked: that takes the whole bag, and {bag_problem(e)}"
+        why = e.what if isinstance(e, DamagedBagError) else bag_problem(e)  # the window needs no other time range
+        report, health_note = None, f"Health wasn't checked: that takes the whole bag, and {why}"
 
     # Flag topics that went quiet: present overall but absent in-window.
     silent_topics = [

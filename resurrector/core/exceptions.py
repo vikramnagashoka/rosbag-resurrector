@@ -978,6 +978,9 @@ class UnreadableBagError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+DAMAGED_PARTS_NAMED = 5  # of a bag damaged in many places
+
+
 class DamagedBagError(UnreadableBagError):
     """One part of a bag is damaged; the rest, if there is any, still reads.
 
@@ -990,6 +993,8 @@ class DamagedBagError(UnreadableBagError):
             A read that ends at ``start_sec`` or starts at ``end_sec`` leaves it out.
         before, after: Whether the bag has messages before and after that part.
             With neither, as in a short bag of one chunk, no time range helps.
+        parts: Every damaged part that is known, as ``(start_sec, end_sec)``.
+            A read stops at the first; a scan finds them all.
     """
 
     def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
@@ -999,15 +1004,40 @@ class DamagedBagError(UnreadableBagError):
         self.end_sec = end_sec
         self.before = start_sec > 0
         self.after = bag_end_sec is None or end_sec <= bag_end_sec
-        super().__init__(path, reason, f"{self.what} Copy the bag again from where it was recorded if you can." + (
+        self.parts = [(start_sec, end_sec)]
+        self._reasons = [str(reason)]
+        self._explain(path)
+
+    def _explain(self, path: str) -> None:
+        super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can." + (
             " The rest of it still reads, with a time range that leaves that part out (--start and --end, or "
             "time_slice(start, end) in Python)." if self.before or self.after else ""))
 
+    def together_with(self, others: list[DamagedBagError], reads: bool) -> DamagedBagError:
+        """This error for the bag's ``others`` too, its damaged parts after
+        this one. ``reads`` is whether anything of the bag does."""
+        both = DamagedBagError(self.path, self.reason, self.start_sec, self.end_sec)
+        both.before, both.after = self.before and reads, self.after and reads
+        both.parts = []
+        for start, end in sorted([self.parts[0], *(e.parts[0] for e in others)]):
+            if both.parts and start <= both.parts[-1][1]:
+                both.parts[-1] = (both.parts[-1][0], max(end, both.parts[-1][1]))
+            else:
+                both.parts.append((start, end))
+        both._reasons = list(dict.fromkeys(str(e.reason) for e in (self, *others)))
+        both._explain(self.path)
+        return both
+
     @property
     def what(self) -> str:
-        part = f"its data from {self.start_sec:.3f} s to {self.end_sec:.3f} s is" if self.before or self.after else (
-            "all of its data is")
-        return f"{part} damaged ({self.reason})."
+        why = "; ".join(self._reasons)
+        if not (self.before or self.after):
+            return f"all of its data is damaged ({why})."
+        named = [f"from {start:.3f} s to {end:.3f} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
+        if more := len(self.parts) - len(named):
+            named.append(f"in {more} more part{'s' if more > 1 else ''}")
+        listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
+        return f"its data {listed} is damaged ({why})."
 
 
 class ImpossibleTimeError(UnreadableBagError):

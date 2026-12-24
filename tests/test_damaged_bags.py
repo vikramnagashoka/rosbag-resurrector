@@ -408,6 +408,51 @@ def test_a_bag_that_reads_in_part_is_indexed_and_marked(bag, client):
     assert listed["health_score"] == 100 and listed["damage"] is None
 
 
+def test_every_damaged_part_is_named(tmp_path, client):
+    """Would catch: "its data from 0 s to 2 s is damaged. The rest of it reads" about a bag
+    damaged in two more places, where the export that was advised then failed."""
+    for name, chunks in {"three.mcap": (0, 2, 4), "touching.mcap": (1, 2, 4)}.items():
+        path = write_bag(tmp_path / name, compression=CompressionType.NONE if name == "three.mcap" else CompressionType.ZSTD)
+        parts = [damage(path, chunk=i) for i in chunks]
+        if name == "touching.mcap":
+            parts = [(parts[0][0], parts[1][1]), parts[2]]
+        said = [f"from {a:.3f} s to {b + 0.001:.3f} s" for a, b in parts]
+        said = f"its data {', '.join(said[:-1])} and {said[-1]} is damaged (its checksum doesn't match)."
+        result = cli("scan", path)
+        assert result.exit_code == 0 and f"{name}: {said} The rest of it is indexed" in result.stderr, (said, result.stderr)
+        assert f"{name} is damaged in part: {said} The rest of it reads." in cli("list").stdout
+        [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(path)]
+        assert listed["damage"] == said
+
+
+def test_a_bag_damaged_in_many_places_names_the_first_five(tmp_path):
+    path = write_bag(tmp_path / "many.mcap", seconds=40.0)
+    for chunk in range(1, 17, 2):
+        damage(path, chunk=chunk)
+    said = next(line for line in cli("scan", path).stderr.splitlines() if "many.mcap" in line)
+    assert said.count(" s to ") == 5 and " and in 3 more parts is damaged (" in said, said
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_a_bag_whose_every_chunk_is_damaged_is_not_indexed(tmp_path, compression):
+    """Would catch: a bag of which nothing reads listed as "The rest of it reads."."""
+    path = write_bag(tmp_path / "bags.mcap", compression=compression)
+    for chunk in range(len(summary(path).chunk_indexes)):
+        damage(path, chunk=chunk)
+    result = cli("scan", path)
+    assert result.exit_code == 1 and "all of its data is damaged" in result.stderr and "time range" not in result.stderr
+
+
+def test_explain_offers_no_other_window_than_the_one_it_read(bag):
+    """Would catch: "with a time range that leaves that part out (--start and --end ...)" about
+    a window that already does, on a page that has no --start."""
+    from resurrector.core.copilot import gather_evidence
+
+    start, end = damage(bag)
+    note = gather_evidence(bag, 0, start)["health_note"]
+    assert f"its data from {start:.3f} s to" in note and note.endswith("(its checksum doesn't match).")
+
+
 def test_the_mark_goes_with_the_file_it_was_for(bag, tmp_path):
     """Would catch: a good copy still shown as damaged, when a scan was stopped before it scored it."""
     index = BagIndex(tmp_path / "marks.db")

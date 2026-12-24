@@ -161,8 +161,8 @@ def index_bag(
     read, and the index closed right after the write. Another process can't
     use an index that's open, and reading a big bag takes minutes.
 
-    Returns the bag's ID and its health report, or for a bag with a damaged
-    part the error that says which.
+    Returns the bag's ID and its health report, or for a bag with damaged
+    parts the error that says which.
     """
     from resurrector.core.bag_frame import BagFrame
 
@@ -170,9 +170,9 @@ def index_bag(
     try:
         report = bf.health_report()
     except DamagedBagError as e:
-        if not (e.before or e.after):
-            raise  # nothing in it reads
-        report = e
+        report = bf._parser.all_damage(e)
+        if not (report.before or report.after):
+            raise report from None  # nothing in it reads
     if isinstance(index, BagIndex):
         return _write_bag(index, scanned, bf, report, frame_offsets), report
     opened = index()

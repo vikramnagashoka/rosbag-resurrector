@@ -459,6 +459,29 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
                            ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9)
 
 
+def damaged_parts(f: IO[bytes], summary) -> tuple[list[DamagedBagError], int]:
+    """Every part of the file that can't be read, in the order of time, and
+    how many messages the rest holds. A read stops at the first such part;
+    this goes on, through the whole file once."""
+    fd, parts, readable = f.fileno(), [], 0
+    prefix = dict.fromkeys(summary.channels, 0)
+    run: tuple[str, int, int] | None = None  # the chunks before this one that are damaged alike, and their times
+    for ci in sorted(_chunks(f, summary), key=lambda ci: (ci.message_start_time, ci.chunk_start_offset)):
+        try:
+            readable += len(_read_chunk(fd, ci, None, None, None, prefix, sort=False))
+            run = None
+        except _BadChunk as e:
+            first, last = ci.message_start_time, ci.message_end_time
+            if run and run[0] == str(e):  # nothing reads in between
+                first, last = run[1], max(run[2], last)
+                parts.pop()
+            parts.append(damaged(f.name, summary, e, first, last))
+            run = (str(e), first, last)
+        except _BadTime as e:
+            raise impossible_time(f.name, summary, e.first[2], e.first[0], e.last_good) from None
+    return parts, readable
+
+
 def impossible_time(path: str, summary, channel_id: int, log_time: int,
                     last_good: int | None = None) -> ImpossibleTimeError:
     """The error for a message past :data:`TIME_LIMIT`. ``last_good`` is the

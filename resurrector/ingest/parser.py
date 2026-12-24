@@ -30,7 +30,9 @@ from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from mcap.records import Channel
 
-from resurrector.core.exceptions import BagNotFoundError, DecodeFailedError, UndecodableTopic, UnreadableBagError
+from resurrector.core.exceptions import (
+    BagNotFoundError, DamagedBagError, DecodeFailedError, UndecodableTopic, UnreadableBagError,
+)
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
@@ -565,6 +567,16 @@ class MCAPParser:
             ):
                 read = stamp.get(channel.id)
                 yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
+
+    def all_damage(self, found: DamagedBagError) -> DamagedBagError:
+        """``found``, the part a read stopped at, as the error that names all
+        of the bag's damaged parts. It has neither ``before`` nor ``after``
+        when no message of the bag reads."""
+        if not (found.before or found.after):
+            return found
+        with open(self.path, "rb") as f:
+            parts, readable = fast_mcap.damaged_parts(f, _summary(f, _reader(f)))
+        return parts[0].together_with(parts[1:], reads=readable > 0) if parts else found
 
     def typical_timing(
         self, start_time_ns: int | None = None, end_time_ns: int | None = None,
