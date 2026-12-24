@@ -90,7 +90,7 @@ def test_every_format_holds_them_or_says_it_rounds(bag, tmp_path, monkeypatch, c
     out = tmp_path / "out"
     for fmt in ("csv", "parquet"):
         bf.export(topics=["/hash"], format=fmt, output=out / fmt)
-    assert _exact(pl.read_csv(out / "csv" / "hash.csv", infer_schema_length=None))
+    assert _exact(pl.read_csv(out / "csv" / "hash.csv", schema_overrides=bf["/hash"].to_polars().schema))
     assert _exact(pl.read_parquet(out / "parquet" / "hash.parquet"))
     assert [p.name for p in (out / "parquet").iterdir() if not p.name.startswith(".")] == ["hash.parquet"]
     assert "2**53" not in caplog.text

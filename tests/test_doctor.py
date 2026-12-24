@@ -109,7 +109,10 @@ class TestIndexLocation:
             db.write_bytes(data[:first] + bytes(len(data) - first))
             import duckdb
 
-            duckdb.connect(str(db), read_only=True).close()  # it does open
+            try:
+                duckdb.connect(str(db), read_only=True).close()
+            except duckdb.IOException:
+                pytest.skip("this DuckDB finds the damage when it opens the file")
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
         r = _check_index_path()
         assert r.status == "fail" and str(db) in r.detail and "\n" not in r.detail

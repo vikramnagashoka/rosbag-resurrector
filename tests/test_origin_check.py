@@ -144,9 +144,8 @@ async def test_websocket_handshake_on_a_real_server(bag, caplog):
                 assert await ws.recv()
         for path in ("/", "/ws"):
             for origin in ("https://evil.example", "null"):
-                with pytest.raises(websockets.exceptions.InvalidStatus) as refused:
+                with pytest.raises(websockets.exceptions.InvalidHandshake, match="HTTP 403"):
                     await websockets.connect(f"ws://127.0.0.1:{port}{path}", origin=origin)
-                assert refused.value.response.status_code == 403
         assert "https://evil.example" in caplog.text, "a page's author can't see the reason in the browser"
         assert httpx.get(f"http://127.0.0.1:{port}/api/status", headers={"Host": f"evil.example:{port}"}).status_code == 421
     finally:

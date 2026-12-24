@@ -59,10 +59,21 @@ def test_typer_requirement_needs_no_extra(pyproject):
     )
     # 0.11.1 is the last release with the extra; rich/shellingham lived only there.
     assert not typer.specifier.contains("0.11.1")
-    # 0.12.1 - 0.15.3 declare click>=8.0 with no cap but break on click 8.2
-    # (`--help` raises in make_metavar); 0.16.0 is the first compatible release.
-    assert not typer.specifier.contains("0.15.3")
-    assert typer.specifier.contains("0.16.0")
+
+
+@pytest.mark.parametrize("name, too_old, oldest, breaks", [
+    ("polars", "1.32.3", "1.33.0", "find_events can't compare a mode with a list of texts"),
+    ("duckdb", "1.2.1", "1.2.2", "scanning a bag again fails on its primary key"),
+    ("mcap", "1.1.1", "1.2.1", "a file without a chunk index reads as empty"),
+    ("typer", "0.17.0", "0.18.0", "--help runs its examples together"),
+    ("pyarrow", "15.0.2", "16.0.0", "a text column whose type changes can't be written"),
+])
+def test_minimums_are_versions_that_work(pyproject, name, too_old, oldest, breaks):
+    """Would have caught: minimums nobody had installed. pip keeps an older
+    release that satisfies them, and 446 tests failed on the oldest set."""
+    requirement = _requirement(pyproject["project"]["dependencies"], name)
+    assert not requirement.specifier.contains(too_old), breaks
+    assert requirement.specifier.contains(oldest)
 
 
 def test_yaml_contracts_need_no_extra_and_watch_still_installs(pyproject):

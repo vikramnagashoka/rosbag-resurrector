@@ -725,7 +725,8 @@ class _GatherPlan:
                 matched[~valid] = float("nan")
                 out = out.with_columns(pl.Series(col, matched))
             else:
-                out = out.with_columns(series.gather(rows).set(pl.Series(~valid), None))
+                # Not Series.set: older polars has none for lists.
+                out = out.with_columns(pl.when(pl.Series(valid)).then(series.gather(rows)).alias(col))
         return out
 
     def _numbers(self, series: pl.Series, start: int, stop: int) -> np.ndarray:
