@@ -124,6 +124,25 @@ def test_only_new_and_changed_bags_are_read_again(folder, db, monkeypatch):
     assert scanned()[1] == []
 
 
+def test_a_score_another_version_wrote_is_worked_out_again(folder, db):
+    """Would have caught: after 0.9 scanned the same index, its scores staying
+    whatever you rescanned (it writes ``health_score`` and knows no ``scored_by``)."""
+    def scores():
+        index = BagIndex(db)
+        try:
+            return {Path(b["path"]).name: b["health_score"] for b in index.list_bags()}
+        finally:
+            index.close()
+
+    scan(folder, "--db", db)
+    ours = scores()
+    index = BagIndex(db)
+    index.conn.execute("UPDATE bags SET health_score = health_score - 7 WHERE path LIKE '%b.mcap'")
+    index.close()
+    assert "Indexed 1 of 3 bag(s), 2 unchanged." in scan(folder, "--db", db).output
+    assert scores() == ours
+
+
 def test_a_bag_whose_scan_was_killed_before_its_score_is_read_again(folder, db):
     """Would have caught: the old score standing for a bag that was recorded again."""
     index = BagIndex(db)

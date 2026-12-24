@@ -78,6 +78,13 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - **Bridge**: `bridge playback` and `bridge live` listen on this machine
   only. `--host 0.0.0.0` opens one to your network.
+- **Web pages**: the dashboard and the bridge answer only pages from this
+  machine, or from their own address once you open them with `--host`. Any
+  other web site gets a 403. PlotJuggler, curl and Python clients connect
+  as before.
+- **Dashboard scans** skip a link that leads out of the folders the dashboard
+  may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
+  command line can be read wherever they are.
 - **Sync**: a tolerance you pass limits every method, `hold` and
   `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
@@ -205,7 +212,12 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - ROS 1 `.bag` files are read in full with `[ros1]` or the `mcap` tool.
   `.db3` files and folders convert through ROS 2, split and compressed ones
-  too.
+  too. Without ROS 2, the error prints the `rosbags-convert` command that
+  converts yours.
+- `--decoders` with only your workspace's `.msg` files is enough when they
+  use `std_msgs/Header` or the plain `geometry_msgs` types: Resurrector has
+  those definitions. For any other type, the message names the package to
+  add.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. Exports and syncs

@@ -158,6 +158,14 @@ def test_readme_block_runs(run, line, code):
         assert eval(expression, namespace) == ast.literal_eval(value), expression
 
 
+def test_readme_health_score_is_the_demo_bags(run):
+    # Would have caught: the example that continues from the demo bag printing another bag's 95/100.
+    [(line, code)] = [(line, code) for line, code in readme_blocks() if "# Health score: " in code]
+    first = next(row for row in code.splitlines() if row.startswith("# Health score: "))
+    report = run(code, run(path_c(), {}, "README Path C"), f"README.md line {line}")["report"]
+    assert first == f"# Health score: {report.score}/100"
+
+
 def test_readme_topic_groups_are_the_demo_bags(run):
     # Would have caught: the README listing topics the demo bag doesn't have.
     line, code = next((n, c) for n, c in readme_blocks() if "# [TopicGroup(" in c)

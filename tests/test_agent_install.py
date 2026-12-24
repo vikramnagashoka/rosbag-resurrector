@@ -174,6 +174,11 @@ class TestInstallProject:
         cursor = entry(env["ws"] / ".cursor" / "mcp.json")
         assert "timeout" not in cursor and cursor["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
 
+    @pytest.mark.parametrize("hosts, says", [
+        (["cursor"], "Cursor documents no MCP"), (["cursor", "vscode"], " document no MCP")])
+    def test_the_timeout_note_reads_right_for_one_host_and_two(self, env, hosts, says):
+        assert any(says in n for n in install(env, hosts, tool_timeout=1200).notes)
+
     def test_no_timeout_written_for_claude_by_default(self, env):
         install(env, ["claude", "cursor"])
         for path in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):
@@ -245,7 +250,55 @@ class TestMerge:
         data = json.loads(cfg.read_text())
         assert data["mcpServers"]["git"] == {"command": "git-mcp"} and data["theme"] == "dark"
         assert list(data["mcpServers"]) == ["git", "resurrector"]
-        assert cfg.read_text().startswith('{\n  "mcpServers"')  # 2-space indent
+
+    @pytest.mark.parametrize("before", [
+        '{"mcpServers":{"other":{"command":"x"}},"n":1}',
+        '{"mcpServers": {"other": {"command": "x"}}}\n',
+        '{\n\t"mcpServers": {\n\t\t"other": {\n\t\t\t"command": "x"\n\t\t}\n\t}\n}\n',
+        '{\n    "a": [1.0, 1e3, "\\u00e9 }"],\n    "mcpServers": {\n        "other": {"command": "x"}\n    },\n    "b": 2\n}',
+        '\ufeff{\r\n  "mcpServers": {\r\n    "other": {"command": "x"}\r\n  }\r\n}\r\n',
+        '{ "a": 1 }', '{\n  "a": 1\n}\n', '{}', '{}\n', '{"mcpServers": {}}\n', '{\n  "mcpServers": {},\n  "a": 1\n}\n', "",
+    ])
+    def test_uninstall_gives_the_file_back_byte_for_byte(self, env, before):
+        """Would have caught: a tracked .mcp.json with a whole-file diff, an added "mcpServers": {},
+        and the user's own {} file deleted."""
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_bytes(before.encode())
+        install(env, ["claude"])
+        after = cfg.read_bytes().decode()
+        assert inst.is_our_entry(json.loads(after.lstrip("\ufeff"))["mcpServers"]["resurrector"])
+        lines = lambda text: [ln.rstrip(",") for ln in text.splitlines()]
+        assert "\n" not in before.strip() or set(lines(before)) - set(lines(after)) <= {'  "mcpServers": {}'}
+        install(env, ["claude", "vscode"], tool_timeout=70)  # an update, and another host with the same file
+        uninstall(env, ["claude", "vscode"])
+        assert cfg.read_bytes().decode() == before
+
+    def test_our_entry_is_laid_out_like_the_file(self, env):
+        cfg = env["ws"] / ".mcp.json"
+        cfg.write_text('{\n\t"mcpServers": {\n\t\t"other": {"command": "x"}\n\t}\n}\n')
+        install(env, ["claude"])
+        assert cfg.read_text().startswith(
+            '{\n\t"mcpServers": {\n\t\t"other": {"command": "x"},\n\t\t"resurrector": {\n\t\t\t"type": "stdio",\n')
+        cfg.write_text('{"mcpServers":{"other":{"command":"x"}}}')
+        install(env, ["claude"])
+        assert cfg.read_text().startswith('{"mcpServers":{"other":{"command":"x"},"resurrector":{"type":"stdio","command":')
+
+    def test_a_file_install_created_goes_unless_something_was_added(self, env):
+        cfg = env["ws"] / ".cursor" / "mcp.json"
+        install(env, ["cursor"])
+        assert cfg.read_text().startswith('{\n  "mcpServers": {\n    "resurrector": {\n')
+        uninstall(env, ["cursor"])
+        assert not cfg.exists()
+        install(env, ["cursor"])
+        data = json.loads(cfg.read_text())
+        data["mcpServers"]["mine"] = {"command": "x"}
+        cfg.write_text(json.dumps(data, indent=2))
+        uninstall(env, ["cursor"])
+        assert json.loads(cfg.read_text()) == {"mcpServers": {"mine": {"command": "x"}}}
+
+    def test_a_key_given_twice_falls_back_to_a_rewrite(self, env):
+        text = '{"mcpServers": {"resurrector": 1, "resurrector": {"command": "a"}}}'
+        assert json.loads(inst.json_without_entry(text, False)[0]) == {"mcpServers": {}}
 
     def test_our_entry_keeps_user_keys_and_env(self, env):
         install(env, ["cursor"])
@@ -1291,6 +1344,22 @@ class TestCodexRewrite:
         assert cfg.read_bytes() == original
 
 
+    @pytest.mark.parametrize("first", ['model = "o3"\r\n\r\n[mcp_servers.other]', "[mcp_servers.other]"])
+    def test_a_byte_order_mark_is_kept(self, env, first):
+        """Would have caught: "isn't valid TOML ... Codex can't read it either" for a file from a
+        Windows editor, which Codex reads."""
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        original = f'\ufeff{first}\r\ncommand = "x"\r\n'.encode()
+        cfg.write_bytes(original)
+        install(env, ["codex"])
+        text = cfg.read_bytes().decode()
+        assert text.startswith("\ufeff") and text.count("\ufeff") == 1
+        assert set(tomllib().loads(text[1:])["mcp_servers"]) == {"other", "resurrector"}
+        uninstall(env, ["codex"])
+        assert cfg.read_bytes() == original
+
+
 class TestOwnership:
     HAND = {"command": "uvx", "args": ["--from", "rosbag-resurrector[vision]==0.10.0", "resurrector", "mcp"],
             "env": {"FOO": "1"}}
@@ -1533,6 +1602,23 @@ def test_uninstall_keeps_host_folders_that_were_there_before(env):
     assert {p.name for p in ws.iterdir()} == {".claude", ".codex", ".cursor"}
     assert all(not any((ws / d).iterdir()) for d in (".claude", ".codex", ".cursor"))
     assert inst.detect_hosts(ws, "project") == ["claude", "codex", "cursor"]
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
+def test_a_folder_it_cant_write_in_is_named(env):
+    """Would have caught: "[Errno 13] Permission denied: '.../ws/..mcp.json.cmzo19js'"."""
+    ws = env["ws"]
+    ws.chmod(0o555)
+    try:
+        r = run_cli("agent", "install", "--for", "claude")
+    finally:
+        ws.chmod(0o755)
+    said = " ".join(r.output.split())
+    assert r.exit_code == 1 and "Errno" not in said
+    assert f"in .mcp.json (Claude Code): you have no permission to write in {ws}." in said
+    (ws / ".agents").write_text("")
+    r = run_cli("agent", "install", "--for", "codex")
+    assert r.exit_code == 1 and f"{ws / '.agents'} is a file, not a folder." in " ".join(r.output.split())
 
 
 @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")

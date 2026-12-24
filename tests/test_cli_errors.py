@@ -24,6 +24,7 @@ from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.core.export import EXPORT_FORMATS
+from resurrector.core.invocation import command_line
 from resurrector.core.sync import SYNC_METHODS
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest.indexer import BagIndex
@@ -608,7 +609,7 @@ def test_add_version_to_unknown_dataset(db, good_bag):
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
     # Would catch: hints without --db, which created 'nosuch' in the
     # default index while this add-version kept failing on --db's.
-    assert f"resurrector dataset create --db {db} nosuch" in line
+    assert f"resurrector dataset create nosuch --db {db}" in line
     assert f"resurrector dataset list --db {db}" in line
 
 
@@ -617,7 +618,7 @@ def test_dataset_hints_quote_the_db_path(tmp_path, good_bag):
     BagIndex(db).close()
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
-    assert f"resurrector dataset create --db '{db}' nosuch" in line
+    assert f"resurrector dataset create nosuch --db '{db}'" in line
 
 
 def test_add_version_unknown_dataset_with_a_leading_dash(db, good_bag):
@@ -813,7 +814,7 @@ def test_search_frames_with_nothing_indexed_skips_clip(extra, db, monkeypatch):
     monkeypatch.setattr(vision, "CLIPEmbedder", _NoClip)
     result = _run("search-frames", "person walking", "--db", db, *extra)
     line = _assert_one_line_error(result, "No bags have CLIP frame embeddings yet")
-    assert "resurrector index-frames <bag-path> --db" in line
+    assert "resurrector index-frames --db" in line
     assert str(db) in line
     assert result.stdout == ""
 
@@ -875,7 +876,7 @@ def test_index_frames_on_a_bag_that_wasnt_scanned(db, good_bag, monkeypatch):
 
     monkeypatch.setattr(FrameSearchEngine, "index_topics", never)
     line = _assert_one_line_error(_run("index-frames", good_bag, "--db", db), "Bag not indexed: good.mcap")
-    assert f"Run resurrector scan {good_bag} --db {db} first" in line
+    assert f"Run {command_line('scan', str(good_bag), '--db', str(db))} first" in line
 
 
 def test_index_frames_says_why_a_bag_isnt_indexed(tmp_path, good_bag, db, monkeypatch):
@@ -898,7 +899,23 @@ def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # Would catch: "Run 'resurrector scan' first" on stdout, without the
     # path or the --db this command used.
     line = _assert_one_line_error(_run("tag", good_bag, "--db", db), "Bag not found in index")
-    assert f"Run resurrector scan {good_bag} --db {db} first" in line
+    assert f"Run {command_line('scan', str(good_bag), '--db', str(db))} first" in line
+
+
+@pytest.mark.parametrize("command", [["tag", "--add", "a:b"], ["index-frames"]])
+def test_the_scan_a_hint_suggests_runs_as_pasted(command, good_bag, tmp_path, monkeypatch):
+    # Would catch: "Run resurrector scan -dash.mcap first" (the ./ typed was
+    # dropped, so it's read as options) and a bare resurrector, which may be
+    # another install or not on PATH.
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(good_bag, "-dash.mcap")
+    BagIndex("./-my.db").close()
+    line = _assert_one_line_error(_run(*command, "./-dash.mcap", "--db", "./-my.db"), "scan")
+    suggested = line.partition("Run ")[2].partition(" first")[0]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([os.getcwd(), *sys.path])}
+    r = subprocess.run(suggested, shell=True, cwd="/", env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "Indexed 1 of 1 bag(s)" in r.stdout, r.stdout + r.stderr
+    assert _run("tag", "./-dash.mcap", "--db", "./-my.db").exit_code == 0
 
 
 def test_tag_on_a_path_that_isnt_there(db, good_bag, tmp_path):

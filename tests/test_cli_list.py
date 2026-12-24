@@ -146,7 +146,8 @@ def test_a_bag_cut_or_replaced_since_the_scan_is_marked(db, bag, tmp_path):
         out = _run("list", "--db", db).stdout
         assert [("run.mcap" in r, "changed" in r) for r in out.splitlines() if ".mcap  │" in r or ".mcap │" in r] \
             == [(True, True), (False, False)], out
-        assert f"1 changed since the scan. To score again: resurrector scan {bag.resolve()} --db {db}" in out
+        assert "1 changed since the scan. To score again: " in out
+        assert f"resurrector scan {bag.resolve()} --db {db}\n" in out
         assert _run("scan", tmp_path, "--db", db).exit_code == 0  # the cut bag fails, the other is indexed
     entries = json.loads(_run("list", "--db", db, "--json", "-").stdout)["bags"]
     assert {os.path.basename(b["path"]): b["changed"] for b in entries} == {"run.mcap": True, "same.mcap": False}

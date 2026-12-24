@@ -84,7 +84,9 @@ from resurrector.core.paths import (
     validate_definitions_path, validate_path,
     working_folder,
 )
-from resurrector.ingest.convert import converted_copy, converted_path, is_converted_copy, missing_converter
+from resurrector.ingest.convert import (
+    converted_copy, converted_path, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
+)
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
@@ -393,11 +395,11 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
                  f"({sys.prefix}), then restart the agent.",
         ).to_dict()
     if isinstance(e, ConversionError) and e.missing:
-        return ToolError(
-            "needs_conversion", str(e),
-            hint=f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
-                 f"and the same call then reads the copy.",
-        ).to_dict()
+        hint = (f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
+                f"and the same call then reads the copy.")
+        if e.missing == "ros2" and ros2_setup() is None:  # so the message says how to convert it without ROS 2
+            hint = f"Once rosbags-convert has run, call again with {rosbags_copy(Path(e.path))}."
+        return ToolError("needs_conversion", str(e), hint=hint).to_dict()
     if isinstance(e, DamagedBagError):
         rest = [*([f"end={e.start_sec - 0.001:.3f}"] if e.before else ()), *([f"start={e.end_sec:.3f}"] if e.after else ())]
         return ToolError("tool_failed", str(e), hint=(
@@ -2210,6 +2212,9 @@ def _plain_fields(where: str):
             # In `speed.abs()` the field is speed: abs is the method.
             if isinstance(node.func, ast.Attribute):
                 node.func.value = self.visit(node.func.value)
+            elif isinstance(node.func, ast.Name):
+                raise ToolError("bad_expression", f"{node.func.id}() isn't something `where` can call.",
+                                hint=f"Math is a method of the field: speed.abs() > 2, not abs(speed) > 2. {_WHERE_HINT}")
             else:
                 node.func = self.visit(node.func)
             node.args = [self.visit(x) for x in node.args]
@@ -2319,9 +2324,9 @@ def _compile_row_wise(where: str, nan: _NoNaN):
             elif node.attr not in _ROW_WISE_METHODS:
                 raise ToolError(
                     "bad_expression",
-                    f".{node.attr}() isn't allowed in find_events: it looks across rows, and the "
-                    f"expression runs one chunk at a time, so its answer would be wrong at chunk edges.",
-                    hint="Use row-wise comparisons and math, or export the topic and compute it there.",
+                    f".{node.attr}() isn't one of the methods find_events runs. It reads the topic in chunks, "
+                    f"so only comparisons and math on one message at a time give the right answer.",
+                    hint="Use those, or export the topic and compute it there.",
                 )
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "col"
                 and isinstance(node.func.value, ast.Name)):

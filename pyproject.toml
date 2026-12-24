@@ -77,7 +77,9 @@ Issues = "https://github.com/vikramnagashoka/rosbag-resurrector/issues"
 Changelog = "https://github.com/vikramnagashoka/rosbag-resurrector/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-ros1 = ["rosbags>=0.9.0"]
+# 0.11.2 is the first whose rosbags-convert takes a .db3 file without its folder
+# (ROSBAGS_NEEDED in resurrector/ingest/convert.py; a test checks).
+ros1 = ["rosbags>=0.11.2"]
 # RLDS writes TFRecords with tensorflow, so the extra installs it wherever
 # tensorflow publishes a stable wheel: 2.18+ (2.21 ships cp310-cp313) on
 # Linux x86_64/aarch64, Apple-silicon macOS and Windows x64, and 2.16 on

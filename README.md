@@ -32,7 +32,7 @@ source .venv/bin/activate          # Windows: py -m venv .venv, then .venv\Scrip
 pip install rosbag-resurrector
 ```
 
-Requires Python 3.10+. No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
+Requires Python 3.10 to 3.14 (on a newer one, pip has to compile `h5py` and `lz4` until they publish wheels for it). No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
 
 This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automatically — they're hard dependencies and required for native MCAP read/write. You don't need to install them separately, but if you ever want to upgrade them on their own (or pin a specific version), they're plain PyPI packages:
 
@@ -168,7 +168,7 @@ The five skills (`resurrector-triage`, `-dataset`, `-ci-gate`, `-custom-messages
 - Outputs (exports, synced tables, frames) go to `resurrector_out/` in the project; with `--user`, to `~/resurrector_out/` for every project. The Claude Code plugin uses the project's `resurrector_out/`. An entry with no `--out` (the MCP Registry's, or one written by hand) uses `resurrector_out/` in the folder the host starts the server in, or `~/.resurrector/out` when that folder is `/` or read-only. `resurrector tool` writes to `./resurrector_out`. `--out` moves the folder in each of them (`resurrector agent install --out DIR`, `resurrector mcp --out DIR`, `resurrector tool NAME --out DIR`); `RESURRECTOR_OUT` is used when `--out` isn't given, so it does nothing for an entry `agent install` wrote.
 - Skills are copied with a `.resurrector-managed` marker. A skill you edited, or one that `npx skills add` put there, stays as it is: install writes everything else, names it at the end, and `--force` replaces it.
 - A project install run in your home folder is refused, because it would set up a second copy there: run it in the project, name the project with `--workspace DIR`, or use `--user`.
-- `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote.
+- `--user` installs for every project instead of this folder. `--print` shows every change and writes nothing. `resurrector agent status` lists what's installed and flags a version mismatch; `resurrector agent uninstall` removes only what install wrote, and leaves the rest of each file as it was.
 - The server entries (`.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json`) and the installed skills hold absolute paths from your machine, so don't commit them; teammates run `agent install` themselves. Install lists the files it wrote; add them and `resurrector_out/` to `.gitignore`.
 
 Host notes:
@@ -315,9 +315,9 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 ### Common gotchas
 
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
-- **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
+- **Dashboard scan returns 403** — by default the dashboard scans, reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself. A scan skips a link that leads out of them and says so. Bags you indexed from the command line can be read in the dashboard wherever they are
 - **Semantic search returns nothing** — `resurrector scan` alone doesn't make frames searchable. Run `resurrector index-frames <bag-or-folder>` after it, once per bag
-- **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3`. `resurrector doctor` prints the command for your machine
+- **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3` (or [`rosbags-convert`](#ros-2-db3-without-ros), which needs no ROS). The error and `resurrector doctor` print the command for your machine
 - **"its data from 2.640 s to 5.301 s is damaged"** — see [Damaged bags](#damaged-bags)
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)
 
@@ -332,7 +332,7 @@ pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensor
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
 pip install 'rosbag-resurrector[publish]'       # publish a dataset to the Hugging Face Hub
-pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool
+pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool; has rosbags-convert for .db3
 ```
 
 Live ROS 2 topics (`resurrector bridge live`) need no extra but a sourced ROS 2: see [Resurrector Bridge](#resurrector-bridge-plotjuggler-compatible-websocket-streaming).
@@ -383,6 +383,9 @@ report = bf.health_report()
 print(f"Health score: {report.score}/100")
 for issue in report.issues:
     print(issue.topic, issue.message)
+# On the demo bag:
+# Health score: 100/100
+# On a recording that lost lidar scans:
 # Health score: 95/100
 # /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
 # /lidar/scan Gap of 500.0ms detected (~4 missing messages)
@@ -575,7 +578,7 @@ PlotJuggler gets the messages as recorded and decodes them itself. When a bag lo
 
 **What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS.
 
-**Who can connect:** only this machine. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password.
+**Who can connect:** only this machine, and in your browser only pages from this machine, so a web site you visit can't read the data. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password. The dashboard works the same way.
 
 **REST API for playback control:**
 ```
@@ -957,7 +960,18 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 The converted copy stays beside the recording under its whole name (`run.bag.mcap`, `trip.db3.mcap` for a folder `trip`), so the next open is instant. The recording itself is never changed. When it changes, it's converted again, and a folder scan lists it once.
 
 - **ROS 1**: messages read as their ROS 2 types (`sensor_msgs/Imu` is `sensor_msgs/msg/Imu`, `Header.seq` is left out), so exports, plots, images, TF and sync work as they do on a ROS 2 bag.
-- **ROS 2 `.db3`**: only ROS 2 can convert these, because before Iron a `.db3` doesn't hold its message definitions. It needs `ros2` on PATH and the `ros-<distro>-rosbag2-storage-mcap` package. Without ROS on your machine, open the bag once where ROS 2 is installed and bring back the `.mcap` it writes.
+- **ROS 2 `.db3`**: needs `ros2` on PATH and the `ros-<distro>-rosbag2-storage-mcap` package. Before Iron a `.db3` doesn't hold its message definitions, and the ROS 2 that recorded it has them all, your workspace's included.
+
+#### ROS 2 `.db3` without ROS
+
+`rosbags-convert`, from the pure-Python `rosbags` package in the `[ros1]` extra, converts a `.db3` file or its folder on any machine. The error you get when you open one prints the command with your paths:
+
+```bash
+pip install 'rosbag-resurrector[ros1]'
+rosbags-convert --src trip --dst trip_mcap --dst-storage mcap --src-typestore ros2_humble
+```
+
+Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and names the ROS 2 that recorded it. `rosbags-convert` knows ROS's own message types only: a type of yours stops the conversion unless you leave it out with `--exclude-msgtype my_msgs/msg/Gizmo`. To keep it, open the recording once where that ROS 2 and your workspace are sourced, and bring back the `.mcap` beside it. A recording from Iron or later holds its definitions, so every type converts.
 
 ### Damaged bags
 
@@ -986,7 +1000,7 @@ import resurrector
 resurrector.load_decoders("~/ros2_ws/src")
 ```
 
-Types the `.msg` files use but don't define, such as `std_msgs/Header`, come from the bag's other definitions. The dashboard loads `.msg` folders only: a Python decoder runs code, so load one with `--decoders` or `RESURRECTOR_DECODERS`.
+Types the `.msg` files use but don't define come from the bag's other definitions. `std_msgs/Header` and the plain `geometry_msgs` types (poses, twists, transforms, points) come with Resurrector, for a bag that doesn't have them. For any other, load the folder of its package too: `--decoders` can be given more than once. The dashboard loads `.msg` folders only: a Python decoder runs code, so load one with `--decoders` or `RESURRECTOR_DECODERS`.
 
 ## Architecture
 

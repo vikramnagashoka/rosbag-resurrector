@@ -36,6 +36,7 @@ from resurrector.bridge.protocol import (
 )
 from resurrector.bridge.recorder import BridgeRecorder
 from resurrector.dashboard.docs_page import add_docs
+from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.ingest.parser import Message, TopicInfo
 
 logger = logging.getLogger("resurrector.bridge.server")
@@ -435,10 +436,11 @@ class BridgeServer:
         add_docs(app)
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=["*"],  # Bridge is meant to be accessed from various clients
+            allow_origin_regex=".*",  # every origin that OriginCheck lets through
             allow_methods=["*"],
             allow_headers=["*"],
         )
+        app.add_middleware(OriginCheck)
 
         # --- REST endpoints ---
 

@@ -154,6 +154,13 @@ def test_cli_help_renders_with_rich_markdown_mode():
     assert "[all-exports]" in plain
 
 
+def test_readme_names_the_pythons_the_package_is_tested_on(pyproject):
+    """Would have caught: "Requires Python 3.10+", read on a Python too new for h5py's wheels."""
+    minors = [int(c.rpartition("3.")[2]) for c in pyproject["project"]["classifiers"] if "Python :: 3." in c]
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"Requires Python 3.{min(minors)} to 3.{max(minors)} " in readme
+
+
 def test_readme_example_count_matches_examples_dir():
     text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     claims = [

@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 from resurrector.cli.main import app
 from resurrector.core import invocation
 from resurrector.core.exceptions import IndexUnusableError
+from resurrector.core.invocation import command_line
 from resurrector.core.query import search
 from resurrector.dashboard import api
 from resurrector.demo.sample_bag import BagConfig, generate_bag
@@ -94,7 +95,7 @@ def test_a_mistyped_db_is_an_error_and_makes_no_index(command, tmp_path, bag):
     nope = tmp_path / "typo" / "nope.db"
     line = _one_error(_run(*[a.format(bag=bag) for a in READERS[command]], "--db", nope))
     make = "dataset create NAME" if command.startswith("dataset") else "scan FOLDER"
-    assert line == f"No index at {nope}. To make one: resurrector {make} --db {nope}"
+    assert line == f"No index at {nope}. To make one: {command_line(*make.split(), '--db', str(nope))}"
     assert not nope.parent.exists()
 
 

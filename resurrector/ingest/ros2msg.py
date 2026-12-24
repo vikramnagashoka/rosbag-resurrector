@@ -94,7 +94,12 @@ def row_list_max(field: str) -> int:
 
 
 class UnsupportedSchema(ValueError):
-    """The definition uses something this compiler can't decode."""
+    """The definition uses something this compiler can't decode. ``missing``
+    is the type it uses without defining it, when that's why."""
+
+    def __init__(self, why: str, missing: str | None = None):
+        super().__init__(why)
+        self.missing = missing
 
 
 class CDRDecodeError(ValueError):
@@ -342,7 +347,7 @@ class _Gen:
     # -- fields ------------------------------------------------------------
     def struct_node(self, type_name: str) -> _Node:
         if type_name not in self.defs:
-            raise UnsupportedSchema(f"definition of {type_name} is missing")
+            raise UnsupportedSchema(f"definition of {type_name} is missing", missing=type_name)
         fields = self.defs[type_name]
         if not fields:
             self.skip(1, 1)
