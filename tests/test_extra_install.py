@@ -621,6 +621,44 @@ def _blocked(monkeypatch, *modules):
         monkeypatch.setitem(sys.modules, m, None)
 
 
+
+@pytest.mark.parametrize("kind,add,upgrade,version", [
+    ("venv", "PIP pyyaml", "PIP -U duckdb", "PIP 'rosbag-resurrector[ros1]==1.2.3'"),
+    ("conda", "PIP pyyaml", "PIP -U duckdb", "PIP 'rosbag-resurrector[ros1]==1.2.3'"),
+    ("pipx", "pipx inject rr pyyaml", "pipx runpip rr install -U duckdb",
+     "pipx install --force 'rosbag-resurrector[ros1]==1.2.3'"),
+    ("uv-tool", "PIP pyyaml", "uv tool upgrade rr", "uv tool install 'rosbag-resurrector[ros1]==1.2.3'"),
+    ("uvx", None, None, "uv tool install 'rosbag-resurrector[ros1]==1.2.3'"),
+    ("frozen", None, None, "uv tool install 'rosbag-resurrector[ros1]==1.2.3'"),
+])
+def test_a_command_for_another_package_or_version_fits_the_install(monkeypatch, tmp_path, kind, add, upgrade, version):
+    """Would catch: a pip command for a pipx copy, or one for a copy that is gone when the command ends."""
+    monkeypatch.setattr(invocation, "WINDOWS", False)
+    monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+    monkeypatch.setattr(invocation, "_install_prefix", lambda: Path("/tools/rr"))
+    monkeypatch.setattr(invocation, "_install_python", lambda: "/tools/rr/bin/python")
+    monkeypatch.setattr(invocation, "installed_extras", lambda: ["ros1"])
+    for pip, start in ((True, "/tools/rr/bin/python -m pip install"),
+                       (False, "uv pip install --python /tools/rr/bin/python")):
+        monkeypatch.setattr(invocation, "_has_pip", lambda pip=pip: pip)
+        got = (invocation.package_install_command("pyyaml"), invocation.package_upgrade_command("duckdb"),
+               invocation.version_install_command("1.2.3"))
+        assert got == tuple(c and c.replace("PIP", start) for c in (add, upgrade, version))
+
+
+@pytest.mark.parametrize("platform,rlds,both", [
+    (("Linux", "x86_64"), ["3.13", "3.12", "3.11", "3.10"], ["3.13", "3.12"]),
+    (("Darwin", "x86_64"), ["3.12", "3.11", "3.10"], ["3.12"]),
+])
+def test_the_pythons_that_have_every_extra(monkeypatch, platform, rlds, both):
+    """Would catch: the desktop app naming a Python that one of two extras doesn't have."""
+    monkeypatch.setattr("resurrector.core.export._running_platform", lambda: ((3, 14), *platform))
+    assert invocation._frozen_pythons(("all-exports",)) == rlds
+    assert invocation._frozen_pythons(("all-exports", "lerobot")) == both
+    assert (invocation._frozen_pythons(("lerobot",)), invocation._frozen_pythons(("ros1",))) == (
+        ["3.12", "3.13", "3.14"], [])
+
+
 class TestLibraryMessages:
     def test_video_export(self, uv_tool, monkeypatch, tmp_path):
         from resurrector.core.export import Exporter
