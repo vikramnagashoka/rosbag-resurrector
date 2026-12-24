@@ -752,10 +752,11 @@ class BagFrame:
 
     @property
     def has_checksums(self) -> bool:
-        """Whether the file stores checksums of its data. A read then raises
-        :class:`~resurrector.core.exceptions.DamagedBagError` on data that
+        """Whether the file stores a checksum of each chunk of data. A read then
+        raises :class:`~resurrector.core.exceptions.DamagedBagError` on data that
         changed since it was recorded; without them (rosbag2 writes none by
-        default) only damage that breaks the file's structure is noticed."""
+        default) it does for a message that is missing or has another time than
+        the bag's index says, and a changed value inside one goes unnoticed."""
         return self._parser.has_checksums()
 
     @property
@@ -948,10 +949,10 @@ class BagFrame:
                     "so subtract bf.metadata.start_time_sec")
         if start_sec is not None and end_sec is not None and hi < lo:
             raise ValueError(f"{what} ends before it starts. {bag}.")
-        if lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
-            logger.warning("%s holds no messages. %s.", what, bag)
-        elif end_sec is not None and round(hi * 1e9) >= round(duration * 1e9):
+        if end_sec is not None and lo <= duration and round(hi * 1e9) >= round(duration * 1e9):
             end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
+        elif lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
+            logger.warning("%s holds no messages. %s.", what, bag)
         return TimeslicedBagFrame(self, start_sec, end_sec)
 
     def health_report(

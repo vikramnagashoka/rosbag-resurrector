@@ -81,7 +81,11 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - **Sync**: a tolerance you pass limits every method, `hold` and
   `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
-  recorded. Dataset versions made before 0.10.0 export as they did.
+  recorded, and takes in text and list fields. Dataset versions made before
+  0.10.0 keep the rules they were made with.
+- **Topic rates** are measured from a topic's first message to its last. For
+  topics that start late or end early, make contracts and benchmark
+  baselines from 0.9.0 again.
 - **Health scores**: weighted by how much of a topic is lost, so scores
   move. One gap is one issue; it's an error from 1 s of silence or a fifth
   of the topic. An empty bag scores 0. Impossible log times, and one time
@@ -100,8 +104,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   sizes are refused before a LeRobot export starts encoding.
 - **Dataset license**: empty unless you set one, in the dataset's metadata
   and in `publish`.
-- **`--downsample`** keeps a topic's last message, so row counts can grow by
-  one.
+- **`--downsample`** keeps a topic's last message when the new rate has a row
+  for it, so row counts can grow by one.
+- **The derivative transform** has no value for a topic's first message.
 - **Exit codes**: `qc`, `benchmark`, `contract check` and `diff` fail on
   input that's missing or can't be read. `health` and `qc` exit 1 when
   there is no bag; `benchmark --fail-on-regression` exits 2 without a
@@ -189,7 +194,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. Exports and syncs
-  of all topics check an uncompressed bag's checksums too, and a cut or
+  of all topics check an uncompressed bag's checksums too. A missing message
+  or a changed time is found in bags without checksums as well, and a cut or
   damaged `.db3` says so.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`

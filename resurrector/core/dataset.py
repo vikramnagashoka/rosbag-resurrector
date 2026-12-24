@@ -571,7 +571,7 @@ class DatasetManager:
         self._release()
         if "action_topics" not in recorded:
             logger.warning(
-                "Version %s of %s was made before 0.10.0, so it exports the rows and values 0.9.0 gave, and any "
+                "Version %s of %s was made before 0.10.0, so it exports with 0.9.0's rules, and any "
                 "fields and topics 0.9.0 left out.%s", version, dataset_name, "".join(f" {n}" for n in notes))
 
         require_export_dependencies(export_format)

@@ -266,3 +266,15 @@ def test_the_dashboard_answers_a_reversed_window_with_the_reason(bag, tmp_path, 
     assert (r.status_code, "ends before it starts" in r.json()["detail"]) == (400, True)
     r = TestClient(app).get(url, params={"start_sec": 1, "end_sec": 3, "limit": 5})
     assert (r.status_code, r.json()["total"], len(r.json()["data"])) == (200, 400, 5)
+
+
+def test_a_slice_up_to_the_end_holds_the_last_message(tmp_path):
+    """Would have caught: time_slice(0, bf.duration_sec) of a bag with one
+    message, and the slice at a bag's very end, coming back empty."""
+    one = BagFrame(generate_bag(tmp_path / "one.mcap", BagConfig(duration_sec=0.005)))
+    assert (one.duration_sec, one.message_count) == (0, 1)
+    assert one.time_slice(0, one.duration_sec).message_count == 1
+    bf = BagFrame(generate_bag(tmp_path / "run.mcap", BagConfig(duration_sec=1.0)))
+    end = bf.duration_sec
+    assert bf.time_slice(end, end)["/imu/data"].message_count == 1
+    assert bf.time_slice(0.5, 0.5).message_count == 0

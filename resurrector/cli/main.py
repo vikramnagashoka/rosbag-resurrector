@@ -385,7 +385,7 @@ def scan(
     # Open only while a bag is written, never while one is read: that takes
     # minutes, and the dashboard and other commands need the index meanwhile.
     index = _open_index(db, create=True)
-    new = [f for f in files if not index.up_to_date(f, frame_offsets=not skip_frame_index)]
+    new = index.to_read(files, frame_offsets=not skip_frame_index)
     index.close()
     unchanged = f", {len(files) - len(new)} unchanged" if len(new) < len(files) else ""
     failed = skipped
@@ -645,7 +645,7 @@ def health(
             if report.ignored_topics:
                 console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]", highlight=False)
             if not has_checksums:
-                console.print("[dim]This file stores no checksums, so damage that only changes values "
+                console.print("[dim]This file stores no chunk checksums, so damage that only changes values "
                               "can't be detected.[/dim]")
         entries[str(bag_path)] = {
             "score": report.score,
@@ -1007,8 +1007,8 @@ def prune(
     It never touches a bag file or a dataset.
 
     A bag on a drive that isn't connected looks missing too, so connect it
-    first. Tags and notes don't follow a bag you moved: `resurrector scan`
-    of its new folder adds it as a new bag.
+    first. For a bag you moved, run `resurrector scan` on its new folder
+    instead: its tags, notes and place in datasets follow it there.
 
     Examples:
       resurrector prune
@@ -2397,7 +2397,7 @@ def watch(
 
     existing, _ = _scan_path(path, on_skip=skip)
     index = _open_index(db, create=True)
-    todo = [f for f in existing if not index.up_to_date(f)]
+    todo = index.to_read(existing)
     index.close()
     # What each bag looked like when it was last indexed or tried. A bag that
     # failed (cut off mid-write, still recording) is tried again once it changes.
@@ -2431,7 +2431,7 @@ def watch(
                               f"{rich_escape(_os_reason(e))}. Trying again in {interval}s.[/yellow]")
                 continue
             unreadable.intersection_update(failing)
-            for scanned in current:
+            for scanned in sorted(current, key=lambda s: str(s.path) in tried):  # new paths first, as in to_read
                 key, sig = str(scanned.path), signature(scanned)
                 if tried.get(key) == sig:
                     settling.pop(key, None)
@@ -2699,9 +2699,9 @@ def dataset_export(
                     raise
                 # A bag moved or deleted after the version was added.
                 err_console.print(
-                    f"[red]Export failed: {rich_escape(str(e))}. A version keeps the bag paths it "
-                    f"was added with; add a new version with the bag's current path "
-                    f"({rich_escape(add_version)}).[/red]"
+                    f"[red]Export failed: {rich_escape(str(e))}. If the bag was moved, run "
+                    f"`resurrector scan` on its new folder and the version follows it. If it is gone, add a "
+                    f"version without it ({rich_escape(add_version)}).[/red]"
                 )
                 raise typer.Exit(1)
             except (ValueError, KeyError, FileExistsError, ResurrectorError) as e:
