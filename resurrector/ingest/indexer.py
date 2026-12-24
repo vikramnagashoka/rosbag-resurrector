@@ -356,7 +356,7 @@ class BagIndex:
         with self._lock:
             row = self.conn.execute(
                 "SELECT id FROM bags WHERE path = ? AND fingerprint = ? AND mtime = ? "
-                "AND health_score IS NOT NULL AND scored_by = ?",
+                "AND scored_by = ? || ':' || health_score",
                 [str(scanned.path), scanned.fingerprint, scanned.mtime, __version__]).fetchone()
             if row is None:
                 return False
@@ -497,10 +497,15 @@ class BagIndex:
             self.conn.execute("DELETE FROM topics WHERE id = ?", [tid])
 
     def update_health_score(self, bag_id: int, score: int):
-        """Update the health score for a bag."""
+        """Update the health score for a bag.
+
+        ``scored_by`` holds the score too: 0.9 writes a new score and leaves
+        ``scored_by`` as it is, so with the version alone its score would
+        pass for ours.
+        """
         with self._lock:
             self.conn.execute("UPDATE bags SET health_score = ?, scored_by = ? WHERE id = ?",
-                              [score, __version__, bag_id])
+                              [score, f"{__version__}:{score}", bag_id])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""

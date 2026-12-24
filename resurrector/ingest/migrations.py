@@ -42,7 +42,7 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(
         version=2,
-        description="Add bags.scored_by, the resurrector version that scored the bag",
+        description="Add bags.scored_by, the resurrector version that scored the bag and the score it gave",
         sql="ALTER TABLE bags ADD COLUMN scored_by VARCHAR",
     ),
 ]
