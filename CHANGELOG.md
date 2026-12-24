@@ -99,14 +99,16 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   for every message, are errors. Rescan to update the scores in your index.
 - **Exports**: an export appears whole or not at all. Exporting the same
   recording again replaces its files, and another topic or format goes
-  beside them. Another recording's export, or a file you put there or
-  changed, stops it unless you pass `--overwrite`. So does a folder that
+  beside them, in the same splits too. RLDS and LeRobot datasets need a
+  folder of their own. Another recording's export, or a file you put there
+  or changed, stops it unless you pass `--overwrite`. So does a folder that
   0.9.0 exported to: the first export there needs `--overwrite` once.
   Without `-o` at a terminal, a second recording goes to
   `./export-<bag name>`. The folder holds a hidden
   `.resurrector-export.json` that lists what was written.
-- **`publish`** stops when the folder has a `README.md` you wrote, where the
-  dataset card goes. Rename it, and it is uploaded beside the card.
+- **`publish`** stops when the folder has a `README.md` you wrote, or a card
+  you edited, where the dataset card goes. Rename it, and it is uploaded
+  beside the card.
 - **Dataset and version names** that differ only in upper and lower case are
   refused: they are one folder on macOS and Windows.
 - **LeRobot rate**: a whole number of frames per second.
@@ -206,7 +208,13 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   dataset no longer has, and nothing else.
 - A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
   partial files. If a file can't be moved into place, the earlier export
-  comes back. A video is read back before it counts as written.
+  comes back, after a `kill -9` or a power cut too. A video is read back
+  before it counts as written.
+- Several exports of one recording can write to one folder at the same time.
+- Arrays you add to an exported Zarr store stay when you export again, in
+  the store's own Zarr format, and consolidated metadata is made again. If
+  the rows are other ones than you made them for, the export says so and
+  needs `--overwrite`.
 
 ### Bag files
 

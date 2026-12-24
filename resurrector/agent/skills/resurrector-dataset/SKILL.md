@@ -105,9 +105,10 @@ installed it, and stop: retrying won't help.
   If one was stopped (a shell timeout such as 2 minutes for a coding
   agent's shell tool), run it again in the background or with a longer
   timeout.
-- **One folder per recording.** Exports of one recording add up in a folder.
-  Another recording's export, or one of this recording with other settings,
-  is refused, so old and new data don't mix. Use a new folder, or
+- **One folder per recording.** Exports of one recording add up in a folder,
+  but an RLDS or LeRobot dataset needs one of its own. Another recording's
+  export, or one of this recording with other settings or splits, is
+  refused, so old and new data don't mix. Use a new folder, or
   `--overwrite` if the user wants the old export gone.
 - **Only LeRobot exports camera images.** Parquet, CSV, HDF5, NumPy, Zarr
   and RLDS keep the header and sizes of each image and point cloud message,
