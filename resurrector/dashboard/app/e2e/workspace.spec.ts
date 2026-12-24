@@ -718,6 +718,23 @@ test.describe('classic Explorer', () => {
     }
   })
 
+  test('a bookmark deleted in another tab can be cleared here', async ({ page, context }) => {
+    // Would catch: "Annotation not found" on every try, and the bookmark on
+    // the page until a reload.
+    await page.request.post(`/api/bags/${bag.id}/annotations`, { data: { t_sec: 4, text: 'twice', topic: '/ramp' } })
+    const other = await context.newPage()
+    for (const tab of [page, other]) {
+      await plot(tab, '/ramp')
+      await expect(tab.locator('.explorer-bookmarks')).toContainText('twice')
+    }
+    for (const tab of [page, other]) {
+      await tab.getByRole('button', { name: 'Delete bookmark twice' }).click()
+      await expect(tab.locator('.explorer-bookmarks')).not.toContainText('twice')
+      await expect(tab.getByText('Bookmark deleted')).toBeVisible()
+    }
+    await other.close()
+  })
+
   test('axe finds no accessibility violations in the Explorer and its dialogs', async ({ page }) => {
     // Would catch: Preset and Format without a name, or a bookmark that is
     // one button inside another.

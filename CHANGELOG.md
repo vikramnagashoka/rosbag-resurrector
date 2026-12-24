@@ -136,8 +136,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 ### Dashboard
 
-- Statistics cover every message, small topics are drawn exactly as
-  recorded, and a missing value is a gap in the line. The value at the
+- Statistics cover every message, 64-bit integers included, and count
+  infinite values apart from missing ones. Small topics are drawn exactly
+  as recorded, and a missing value is a gap in the line. The value at the
   cursor is the one the bag recorded there, on a topic of any length.
 - Values have as many digits as tell them apart: a latitude of 47.3977120
   isn't 47.40.
