@@ -271,7 +271,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
     x: t,
     y: v,   // a missing value is null, which is a gap
     line: { color: colorOf(i), width: 1.4 },
-    customdata: hoverValues({ t, v }),
+    customdata: hoverValues({ t, v }, ...lines),
     hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
@@ -418,6 +418,9 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
 // a null row is a bag without the column.
 function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | null)[] | null }) {
   const cell: React.CSSProperties = { padding: '4px 8px', textAlign: 'right' }
+  // The same digits for every run, as many as tell them apart.
+  const ends = (stats ?? []).flatMap(s => (s ? [s.min, s.max] : [])).filter(v => v !== null)
+  const spread = Math.max(0, Math.max(...ends) - Math.min(...ends))
   return (
     <div style={{ marginTop: 12, overflow: 'auto' }}>
       <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
@@ -444,7 +447,8 @@ function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | 
                       {s.count.toLocaleString('en-US')}
                       {s.missing + s.infinite > 0 && ` of ${(s.count + s.missing + s.infinite).toLocaleString('en-US')}`}
                     </td>
-                    {[s.mean, s.min, s.max, s.std].map((v, j) => <td key={j} style={cell}>{fmtValue(v)}</td>)}
+                    {[s.mean, s.min, s.max].map((v, j) => <td key={j} style={cell}>{fmtValue(v, spread)}</td>)}
+                    <td style={cell}>{fmtValue(s.std, s.std ?? 0)}</td>
                   </>
                 )}
               </tr>

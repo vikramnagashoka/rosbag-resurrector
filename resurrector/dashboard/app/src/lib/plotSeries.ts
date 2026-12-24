@@ -77,8 +77,24 @@ export function defaultColumn(lines: Line[]): string | undefined {
 // fmtValue's numbers on a Plotly axis: 0.0002 and 12,000, not 200μ and 12k.
 export const VALUE_AXIS = { exponentformat: 'e', minexponent: 6, separatethousands: true } as const
 
-// A trace's values as its hover box writes them, with %{customdata}.
-export const hoverValues = ({ v }: SeriesLine) => v.map(fmtValue)
+// How far apart the lines' lowest and highest values are.
+export function spreadOf(...lines: SeriesLine[]): number {
+  let low = Infinity, high = -Infinity
+  for (const { v } of lines) {
+    for (const value of v) {
+      if (value === null) continue
+      low = Math.min(low, value); high = Math.max(high, value)
+    }
+  }
+  return Math.max(0, high - low)
+}
+
+// A trace's values as its hover box writes them, with %{customdata}. The
+// other lines are those it's compared with.
+export function hoverValues(line: SeriesLine, ...others: SeriesLine[]): string[] {
+  const spread = spreadOf(line, ...others)
+  return line.v.map(v => fmtValue(v, spread))
+}
 
 // A value with a gap on both sides. A line can't show it; a dot can.
 export function hasLonePoint({ v }: SeriesLine): boolean {

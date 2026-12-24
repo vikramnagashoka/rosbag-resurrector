@@ -489,7 +489,7 @@ test.describe('notebook: the command bar', () => {
     // internals on screen.
     await openNotebook(page)
     const cell = await run(page, 'bf["/spiky"].query(pl.col("data").mean())')
-    await expect(cell.locator('.nb-query-scalar')).toContainText('2.500', { timeout: 10_000 })
+    await expect(cell.locator('.nb-query-scalar')).toContainText('2.49975', { timeout: 10_000 })
     await expect(cell.locator('.nb-query-scalar')).toContainText('one value for all 10,001 messages')
     await cell.locator('.nb-query-editor').fill('pl.col("dta") * 2')
     await cell.getByRole('button', { name: /Run/ }).click()

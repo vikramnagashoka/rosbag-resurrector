@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { api, Bag, bagLabel, CompareSeriesResponse } from '../../api'
 import BagPicker from '../../components/BagPicker'
 import { fmtValue } from '../../lib/format'
-import { defaultColumn, isClockName, Line } from '../../lib/plotSeries'
+import { defaultColumn, isClockName, Line, spreadOf } from '../../lib/plotSeries'
 import LineChart from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -97,6 +97,7 @@ export default function CompareCell({
     }))
   }, [resp, valueCol])
   const hasValues = lines.some(l => l.v.some(v => v !== null))
+  const spread = useMemo(() => spreadOf(...lines), [lines])   // the same digits for every bag
   const lastValue = (v: (number | null)[]) => {
     for (let i = v.length - 1; i >= 0; i--) if (v[i] !== null) return v[i]
     return null
@@ -155,7 +156,7 @@ export default function CompareCell({
               <span className="nb-legend-chip" key={l.label}>
                 <span className="nb-legend-swatch" style={{ background: l.color }} />
                 {l.label}
-                <span className="nb-legend-val">{fmtValue(lastValue(l.v))}</span>
+                <span className="nb-legend-val">{fmtValue(lastValue(l.v), spread)}</span>
               </span>
             ))}
             <span className="nb-plot-meta">{valueCol}</span>

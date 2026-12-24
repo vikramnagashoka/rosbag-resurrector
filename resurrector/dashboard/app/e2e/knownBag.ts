@@ -46,3 +46,24 @@ export async function removeCopies(request: APIRequestContext, root: string, fol
   }
   rmSync(join(root, folder), { recursive: true, force: true })
 }
+
+interface Uploaded { id: number; path: string }
+
+/** A fixture run-dashboard.sh wrote to `root`, in the index for as long as
+ * `use` runs: other specs count the list. */
+export async function withBag(
+  request: APIRequestContext, root: string, fixture: string, name: string, use: (b: Uploaded) => Promise<void>,
+) {
+  const r = await request.post(`/api/bags/upload?filename=${name}.mcap`, {
+    data: readFileSync(join(root, `${fixture}.fixture`)), headers: { 'Content-Type': 'application/octet-stream' },
+  })
+  expect(r.ok(), await r.text()).toBe(true)
+  const { id } = await r.json()
+  const { path } = (await (await request.get('/api/bags')).json() as Uploaded[]).find(b => b.id === id)!
+  try {
+    await use({ id, path })
+  } finally {
+    await request.delete(`/api/bags/${id}`)
+    rmSync(path, { force: true })
+  }
+}

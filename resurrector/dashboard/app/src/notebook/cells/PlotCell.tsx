@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
 import { count, fmtValue, fmtWindow } from '../../lib/format'
-import { damagedLine, drawnLine, leftOutLine, pointAt, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { damagedLine, drawnLine, leftOutLine, pointAt, shownLines, signalsFirst, spreadOf, toLines } from '../../lib/plotSeries'
 import { useAtRest } from '../../lib/useAtRest'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
@@ -61,7 +61,7 @@ export default function PlotCell({
 
   const all = useMemo(
     () => signalsFirst(resp ? toLines(resp.series) : [])
-      .map((line, i) => ({ ...line, color: SERIES_COLORS[i % SERIES_COLORS.length] })),
+      .map((line, i) => ({ ...line, color: SERIES_COLORS[i % SERIES_COLORS.length], spread: spreadOf(line) })),
     [resp],
   )
   const on = useMemo(() => shownLines(all, shown), [all, shown])
@@ -119,8 +119,8 @@ export default function PlotCell({
   }
   const valueText = (line: typeof all[number]) => {
     if (asked && !answer) return recorded.problem ? '—' : '…'
-    if (asked || cursor != null) return fmtValue(recordedAt(line)?.v)
-    return fmtValue(line.v.filter(v => v !== null).pop())
+    if (asked || cursor != null) return fmtValue(recordedAt(line)?.v, line.spread)
+    return fmtValue(line.v.filter(v => v !== null).pop(), line.spread)
   }
   // Until the answer is there, the dot sits on the nearest drawn point.
   const dots = cursor == null ? [] : lines.flatMap((line): Dot[] => {

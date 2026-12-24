@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, TopicStatsResponse } from '../../api'
+import { api, FieldStats, TopicStatsResponse } from '../../api'
 import { count, fmtValue } from '../../lib/format'
 import Messages from '../../components/Messages'
 import { isClockName, leftOutLine } from '../../lib/plotSeries'
@@ -7,6 +7,8 @@ import { isClockName, leftOutLine } from '../../lib/plotSeries'
 // `stats` cell body: count / min / mean / max / σ per numeric field, computed
 // by the server from every message (GET /api/bags/:id/stats). Never from plot
 // points: those are each time bucket's extremes.
+
+const spread = (f: FieldStats) => (f.max ?? 0) - (f.min ?? 0)
 
 export default function StatsCell({
   bagId, topic, onRuntime,
@@ -63,10 +65,10 @@ export default function StatsCell({
               <tr key={f.name}>
                 <td>{f.name}</td>
                 <td>{f.count.toLocaleString('en-US')}</td>
-                <td>{fmtValue(f.min)}</td>
-                <td>{fmtValue(f.mean)}</td>
-                <td>{fmtValue(f.max)}</td>
-                <td>{fmtValue(f.std)}</td>
+                <td>{fmtValue(f.min, spread(f))}</td>
+                <td>{fmtValue(f.mean, spread(f))}</td>
+                <td>{fmtValue(f.max, spread(f))}</td>
+                <td>{fmtValue(f.std, f.std ?? 0)}</td>
                 {gaps && <td>{(f.missing + f.infinite).toLocaleString('en-US')}</td>}
               </tr>
             ))}

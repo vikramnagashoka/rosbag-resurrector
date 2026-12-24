@@ -1,13 +1,38 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, count, fmtDuration, fmtValue, fmtWindow, issueText, issueWindow, justAfter, shortNames, snapWindow,
+  axisLabels, count, fmtDuration, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
   it('keeps four digits of small ones and never prints NaN', () => {
     // Would catch: 0.00012 shown as 0.00.
-    expect([0, 1234, 0.5, 0.00012, 0.00001, 15.606, null, NaN].map(fmtValue))
-      .toEqual(['0', '1,234', '0.5000', '0.0001200', '1.000e-5', '15.61', '—', '—'])
+    expect([0, 1234, 0.5, 0.00012, 0.00001, 15.606, 1.7e9 + 0.5, null, NaN].map(v => fmtValue(v, 40)))
+      .toEqual(['0', '1,234', '0.5000', '0.0001200', '1.000e-5', '15.61', '1700000000.5', '—', '—'])
+    expect(fmtValue(1.7e9 + 0.5, 1e9)).toBe('1.700e+9')
+  })
+
+  it('has the digits that tell a field’s values apart', () => {
+    // Would catch: a drone's whole flight at latitude 47.40, lowest, mean
+    // and highest alike.
+    const track = [47.397712, 47.397742, 47.397772]
+    expect(track.map(v => fmtValue(v, 0.00006))).toEqual(['47.3977120', '47.3977420', '47.3977720'])
+    expect([101325.12, 101325.98].map(v => fmtValue(v, 0.86))).toEqual(['101325.120', '101325.980'])
+    expect([1.00001e-5, 1.00002e-5].map(v => fmtValue(v, 1e-10))).toEqual(['1.0000100e-5', '1.0000200e-5'])
+    expect(fmtValue(1700000000.123456, 1e-3)).toBe('1700000000.12346')
+  })
+
+  it('writes one number out, but not its rounding', () => {
+    // Would catch: two parked robots both at 47.40, or 0.30000001192 for
+    // a float32's 0.3.
+    expect([47.397712, 47.397772].map(v => fmtValue(v))).toEqual(['47.39771', '47.39777'])
+    expect([2.5, 0.3, 0.30000001192092896, 1 / 3, -9.80665, 12.5].map(v => fmtValue(v)))
+      .toEqual(['2.500', '0.3000', '0.3000', '0.3333333', '-9.80665', '12.50'])
+    expect(fmtValue(0.1 + 0.2, 5e-17)).toBe('0.3000')
+  })
+
+  it('has no minus on a zero', () => {
+    // Would catch: "-0" as the highest value of a topic that starts at zero and falls.
+    expect([fmtValue(-0), fmtValue(-0, 5), fmtRecorded(-0)]).toEqual(['0', '0', '0'])
   })
 })
 

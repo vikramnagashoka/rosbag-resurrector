@@ -149,8 +149,8 @@ export default function LineChart({ lines, cursor, dots, onCursor, selection, on
           </>
         )}
       </svg>
-      <span className="nb-chart-y top">{fmtValue(scale.vMax)}</span>
-      {scale.vMax > scale.vMin && <span className="nb-chart-y bottom">{fmtValue(scale.vMin)}</span>}
+      <span className="nb-chart-y top">{fmtValue(scale.vMax, scale.vMax - scale.vMin)}</span>
+      {scale.vMax > scale.vMin && <span className="nb-chart-y bottom">{fmtValue(scale.vMin, scale.vMax - scale.vMin)}</span>}
       {showCursor && (
         <div className="nb-cursor-readout" style={{ left: `${pct(cursor)}%` }}>{fmtSec(cursor, span)}</div>
       )}
