@@ -830,9 +830,10 @@ def _choose_decoder(
     In order: the registered decoder for ``msg_type``; one compiled from
     the definition the bag embeds (``schema``); one compiled from
     definitions loaded with :func:`load_decoders`, with types it uses
-    filled in from ``bag_bodies()``. ``definition`` is the text a
-    compiled decoder came from (None for a registered one). With no
-    decoder, ``reason`` says why, for :class:`UndecodableTopicError`.
+    filled in from ``bag_bodies()`` and the standard ones Resurrector has.
+    ``definition`` is the text a compiled decoder came from (None for a
+    registered one). With no decoder, ``reason`` says why, for
+    :class:`UndecodableTopicError`.
 
     All of these read CDR, so ``channel`` rules them out when its payloads
     are something else. Only a decoder the user registered still applies:
@@ -849,7 +850,7 @@ def _choose_decoder(
         return (decoder, None, None) if own else (None, None, not_cdr)
     if decoder is not None:
         return _layout_adapter(msg_type, decoder, schema) or decoder, None, None
-    embedded_error = None
+    error = None
     text = schema.data if schema is not None and schema.encoding == "ros2msg" else None
     if text is None and msg_type == "std_msgs/msg/Empty":
         text = b""
@@ -859,17 +860,20 @@ def _choose_decoder(
             if decoder.has_fields or size is None or size <= FIELD_LESS_MAX:
                 return decoder, text, None
             if text:
-                embedded_error = f"definition of {msg_type} has no fields"
+                error = UnsupportedSchema(f"definition of {msg_type} has no fields")
         except UnsupportedSchema as exc:
-            embedded_error = exc
+            error = exc
     loaded = custom_decoders.definition_for(msg_type, bag_bodies)
     if loaded is not None:
         try:
             return compile_decoder(msg_type, loaded), loaded, None
         except UnsupportedSchema as exc:
-            return None, None, f"its loaded definition can't be decoded ({exc})"
-    if embedded_error is not None:
-        reason = f"its definition can't be decoded ({embedded_error})"
+            error = exc
+    if error is not None and error.missing:
+        package = error.missing.partition("/")[0]
+        reason = f"the {error}, a type it uses: load the folder of the {package} package"
+    elif error is not None:
+        reason = f"its definition can't be decoded ({error})"
     elif schema is None or not schema.data:
         reason = "the bag has no definition of it"
     else:

@@ -199,6 +199,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   `.db3` files and folders convert through ROS 2, split and compressed ones
   too. Without ROS 2, the error prints the `rosbags-convert` command that
   converts yours.
+- `--decoders` with only your workspace's `.msg` files is enough when they
+  use `std_msgs/Header` or the plain `geometry_msgs` types: Resurrector has
+  those definitions. For any other type, the message names the package to
+  add.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. Exports and syncs

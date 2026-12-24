@@ -995,7 +995,7 @@ import resurrector
 resurrector.load_decoders("~/ros2_ws/src")
 ```
 
-Types the `.msg` files use but don't define, such as `std_msgs/Header`, come from the bag's other definitions. The dashboard loads `.msg` folders only: a Python decoder runs code, so load one with `--decoders` or `RESURRECTOR_DECODERS`.
+Types the `.msg` files use but don't define come from the bag's other definitions. `std_msgs/Header` and the plain `geometry_msgs` types (poses, twists, transforms, points) come with Resurrector, for a bag that doesn't have them. For any other, load the folder of its package too: `--decoders` can be given more than once. The dashboard loads `.msg` folders only: a Python decoder runs code, so load one with `--decoders` or `RESURRECTOR_DECODERS`.
 
 ## Architecture
 
