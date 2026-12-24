@@ -56,6 +56,7 @@ from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.origin_check import OriginCheck
+from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
     bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
 )
@@ -80,6 +81,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(SameIndex)
 app.add_middleware(OriginCheck)
 
 
@@ -319,18 +321,21 @@ _index_no_wait_until = 0.0
 
 
 def _open_index_db(cls):
-    """``cls`` (BagIndex, DatasetManager) on this dashboard's index."""
+    """``cls`` (BagIndex, DatasetManager) on this dashboard's index. A 409 when
+    the page that asks was opened on another one."""
     from resurrector.ingest.indexer import index_holder
 
     global _index_no_wait_until
     db_path = os.environ.get("RESURRECTOR_DB_PATH")
     wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
     try:
-        return cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
+        index = cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
     except duckdb.Error as e:
         if index_holder(e):
             _index_no_wait_until = time.monotonic() + 5.0
         raise
+    check_index(index)
+    return index
 
 
 def _get_index():
@@ -837,7 +842,8 @@ def get_topic_data(
          of each silence, where a line should break. ``downsampled`` says whether points
          were left out, ``first_sec`` and ``last_sec`` when the topic runs,
          and ``left_out`` which message fields have no column (a laser
-         scan's ranges), and ``text`` those that hold text. ``damaged`` lists the parts of the window that can't
+         scan's ranges), and ``text`` those that hold text. ``reach_sec`` is how far from
+         a message its value still holds, as in ``/value``. ``damaged`` lists the parts of the window that can't
          be read, ``{"start_sec", "end_sec"}`` each: the lines break there, and
          the counts leave them out. ``max_points`` defaults to 1000, for each
          part between two damaged ones.
@@ -906,6 +912,7 @@ def get_topic_data(
             "downsampled": any(n > max_points for n, *_ in parts),
             "max_points": max_points,
             **_topic_extent(bf, topic_name),
+            "reach_sec": _reach_ns(bf[topic_name]) / 1e9,
             "series": joined_series([lines for _, lines, *_ in parts]),
             "left_out": {name: holds for _, _, fields, _ in parts for name, holds in fields.items()},
             "text": next((text for *_, text in parts if text), []),
@@ -1038,6 +1045,67 @@ def _topic_extent(bf, topic: str) -> dict[str, float | None]:
     }
 
 
+def _reach_ns(view) -> int:
+    """How far from a message its value still holds: half the longest silence
+    a line is drawn across. Every time on an unbroken line then has a value,
+    and the middle of a silence has none."""
+    from resurrector.core.streaming import silence_ns
+
+    return math.ceil((silence_ns(view) or 0) / 2)
+
+
+@app.get("/api/bags/{bag_id}/value")
+def get_value_at(
+    bag_id: int,
+    topic: str = Query(description="Topic name"),
+    t_sec: float = Query(description="Seconds from the bag's start", allow_inf_nan=False),
+) -> dict[str, Any]:
+    """What a topic recorded at one time: its message nearest to ``t_sec``.
+
+    ``t_sec`` in the answer is that message's own time, and ``values`` its
+    numbers by column (booleans as 0 and 1, ``null`` for NaN). Where the topic
+    was silent they are ``null`` and empty: the nearest message is further
+    away than half the longest silence a plot draws a line across.
+
+    For the plot of a long topic, which has only its lows and highs to show
+    at a time in between. Reads the messages around ``t_sec``, not the topic.
+    """
+    from resurrector.core.bag_frame import BagFrame, TopicView
+    from resurrector.core.streaming import stream_series
+
+    bag = _indexed_bag(bag_id)
+    bf = BagFrame(bag["path"])
+    view = _topic_view(bf, topic)
+    start_ns, reach = int(bf.metadata.start_time_ns or 0), _reach_ns(view)
+    # Cut to just outside the bag, where nothing is found: a time has to fit an int64.
+    at = start_ns + round(min(max(t_sec, -1.0), bf.metadata.duration_sec + 1.0) * 1e9)
+
+    def nearest(times: Iterator[int]) -> int | None:
+        return min(times, key=lambda ts: (abs(ts - at), -ts), default=None)
+
+    def read(start: float, end: float) -> int | None:
+        window = start_ns + round(start * 1e9), start_ns + round(end * 1e9)
+        return nearest(ts for _, ts, _ in bf._parser.iter_sizes([topic], *window))  # noqa: SLF001
+
+    try:
+        parts, _ = _around_damage(read, (at - reach - start_ns) / 1e9, (at + reach + 1 - start_ns) / 1e9)
+    except DamagedBagError:
+        parts = []
+    ts = nearest(t for t in parts if t is not None)
+    if ts is None:
+        return {"topic": topic, "t_sec": None, "values": {}}
+    message = TopicView(bf.path, topic, view._topic_info, ts, ts + 1)  # noqa: SLF001
+    try:
+        lines = stream_series(message.iter_chunks(), max_points=1, time_range=(ts, ts), message_count=1)
+    except DecodeFailedError:  # one bad message; the plot has a gap there
+        lines = {}
+    return {
+        "topic": topic,
+        "t_sec": bag_seconds(ts, start_ns),
+        "values": {col: json_floats(v[-1:])[0] for col, (_, v) in lines.items()},
+    }
+
+
 @app.get("/api/bags/{bag_id}/stats")
 def get_topic_stats(
     bag_id: int,
@@ -1096,6 +1164,7 @@ def get_topic_stats(
 
 @app.get("/api/bags/{bag_id}/sync")
 def get_synced_data(
+    request: Request,
     bag_id: int,
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
@@ -1117,8 +1186,13 @@ def get_synced_data(
     columns too long for a JavaScript number (nanosecond timestamps), as
     text. ``notes`` says where a topic's first or last value fills rows
     outside the time it was recorded, which topics have no messages, and
-    where the table rounds a topic's numbers. An unknown method or negative
-    tolerance is a 400, an unknown topic a 404.
+    where the table rounds a topic's numbers. ``left_out`` names each topic's
+    message fields that have no column, and what they hold. An unknown method
+    or negative tolerance is a 400, an unknown topic a 404.
+
+    The first request for a table syncs the topics, and stops if the page
+    closes the connection. Later ones, for other rows of the same table, read
+    them from the file it left.
     """
     bag = _indexed_bag(bag_id)
 
@@ -1126,8 +1200,32 @@ def get_synced_data(
     if not topic_list:
         raise HTTPException(400, "Name at least one topic, separated by commas.")
 
-    from resurrector.core.bag_frame import BagFrame
-    bf = BagFrame(bag["path"])
+    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
+
+    bf = WatchedBag(bag["path"], request)
+
+    def page(table: SyncedTable) -> dict[str, Any]:
+        first_row = 0
+        if around_sec is not None:
+            into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
+            row = table.row_at(bf.metadata.start_time_ns + round(into_bag * 1e9))
+            first_row = max(0, min(row - limit // 2, table.total - limit))
+        rows = table.rows(first_row, limit)
+        return {
+            "topics": topic_list,
+            "method": method,
+            "total": table.total,
+            "first_row": first_row,
+            "columns": rows.columns,
+            "data": rows.to_dicts(),
+            "t_sec": bag_seconds(rows["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
+            "exact": exact_integers(rows),
+            **table.about,
+        }
+
+    key = table_key(bag["path"], topic_list, method, tolerance_ms)
+    if (kept := synced_tables.get(key)) is not None:
+        return page(kept)
     try:
         with _core_notes() as said:
             df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
@@ -1142,26 +1240,15 @@ def get_synced_data(
 
     if "timestamp_ns" not in df.columns:  # none of the topics has a message
         df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
-    total = df.height
-    notes = held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({})
-    first_row = 0
-    if around_sec is not None:
-        into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
-        row = df["timestamp_ns"].search_sorted(bf.metadata.start_time_ns + round(into_bag * 1e9))
-        first_row = max(0, min(row - limit // 2, total - limit))
-    df = df.slice(first_row, limit)
-
-    return {
-        "topics": topic_list,
-        "method": method,
-        "total": total,
-        "first_row": first_row,
-        "columns": df.columns,
-        "data": df.to_dicts(),
-        "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
-        "exact": exact_integers(df),
-        "notes": notes,
-    }
+    left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
+    table = SyncedTable(df, {
+        # The core logs what it left out once per process: that's no answer to the second request.
+        "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({"fields_left_out": left_out}),
+        "left_out": left_out,
+    })
+    if table.stored:
+        synced_tables.set(key, table)
+    return page(table)
 
 
 # The capability (GET /api/system/capabilities) behind each extra an export
@@ -2962,7 +3049,7 @@ def get_bag_density_api(
 ) -> dict[str, Any]:
     """Per-topic message-count histograms for the timeline ribbon.
 
-    Cached per (bag_id, bins, topic, bag mtime) so repeated dashboard
+    Cached per (bag_id, path, bins, topic, bag mtime) so repeated dashboard
     visits hit RAM. Bag-file edits invalidate via the mtime component.
     """
     from resurrector.dashboard.cache import density_cache
@@ -2976,7 +3063,7 @@ def get_bag_density_api(
         mtime_ns = Path(bag["path"]).stat().st_mtime_ns
     except OSError:
         mtime_ns = -1
-    cache_key = (bag_id, bins, topic, mtime_ns)
+    cache_key = (bag_id, bag["path"], bins, topic, mtime_ns)
     cached = density_cache.get(cache_key)
     if cached is not None:
         return cached

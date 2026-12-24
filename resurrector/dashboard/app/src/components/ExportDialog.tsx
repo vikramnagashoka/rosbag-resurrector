@@ -75,6 +75,8 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       form: [selectedTopics, format, outputDir, sync, downsampleHz, selectedPreset],
     },
   )
+  const presetId = useId()
+  const formatId = useId()
   const outputDirId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
@@ -158,8 +160,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
         {/* Preset dropdown — appears only if presets loaded successfully */}
         {presets.length > 0 && (
           <div style={{ marginBottom: 16 }}>
-            <label style={labelStyle}>Preset</label>
+            <label htmlFor={presetId} style={labelStyle}>Preset</label>
             <select
+              id={presetId}
               value={selectedPreset}
               onChange={e => applyPreset(e.target.value)}
               aria-describedby={stuckPresets.length > 0 ? stuckNoteId : undefined}
@@ -222,8 +225,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
         </ExportExtras>
 
         <div style={{ marginBottom: 16 }}>
-          <label style={labelStyle}>Format</label>
+          <label htmlFor={formatId} style={labelStyle}>Format</label>
           <select
+            id={formatId}
             value={format}
             onChange={e => setFormat(e.target.value)}
             style={fieldStyle}

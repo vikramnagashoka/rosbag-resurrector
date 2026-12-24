@@ -17,7 +17,7 @@ import { api, Bag, bagLabel, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { fmtValue } from '../lib/format'
-import { defaultColumn, hasLonePoint, hoverValues, isClockName, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -263,7 +263,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   // The difference's axis always shows 0. Rounding in the subtraction (1e-15)
   // isn't a difference: zoomed in on, two equal runs looked wildly different.
   const size = largest(lines.flatMap(l => l.v))
-  const equal = !!diffLine && size > 0 && largest(diffLine.v) < 1e-9 * size
+  const equal = !!diffLine && isRounding(largest(diffLine.v), size)
   const traces = lines.map(({ t, v }, i) => ({
     type: 'scattergl' as const,
     mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,
@@ -271,7 +271,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
     x: t,
     y: v,   // a missing value is null, which is a gap
     line: { color: colorOf(i), width: 1.4 },
-    customdata: hoverValues({ t, v }),
+    customdata: hoverValues({ t, v }, ...lines),
     hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
@@ -418,6 +418,9 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
 // a null row is a bag without the column.
 function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | null)[] | null }) {
   const cell: React.CSSProperties = { padding: '4px 8px', textAlign: 'right' }
+  // The same digits for every run, as many as tell them apart.
+  const ends = (stats ?? []).flatMap(s => (s ? [s.min, s.max] : [])).filter(v => v !== null)
+  const spread = Math.max(0, Math.max(...ends) - Math.min(...ends))
   return (
     <div style={{ marginTop: 12, overflow: 'auto' }}>
       <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
@@ -444,7 +447,8 @@ function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | 
                       {s.count.toLocaleString('en-US')}
                       {s.missing + s.infinite > 0 && ` of ${(s.count + s.missing + s.infinite).toLocaleString('en-US')}`}
                     </td>
-                    {[s.mean, s.min, s.max, s.std].map((v, j) => <td key={j} style={cell}>{fmtValue(v)}</td>)}
+                    {[s.mean, s.min, s.max].map((v, j) => <td key={j} style={cell}>{fmtValue(v, spread)}</td>)}
+                    <td style={cell}>{fmtValue(s.std, s.std ?? 0)}</td>
                   </>
                 )}
               </tr>

@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import AxeBuilder from '@axe-core/playwright'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Locator, type Page, type Route } from '@playwright/test'
 import {
@@ -18,6 +17,7 @@ import {
   type ExportEnv,
 } from '../src/exportPresetFixtures'
 import { quoteArg, type CliShell } from '../src/lib/cliCommand'
+import { axeFindings } from './axe'
 import { CAMERA, mockFrameSearch } from './frameSearchMock'
 
 // Behavioural tests for interactions that screenshot diffs can't
@@ -375,6 +375,30 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.getByRole('button', { name: /3D scene/ }).click()
     await expect(page.locator('.nb-scene-live canvas')).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('.nb-scene-caption')).toContainText('drag to orbit')
+  })
+
+  test('axe finds no accessibility violations in the notebook, cells open', async ({ page }) => {
+    // Would catch: run times, message counts, table headers and file names in
+    // a grey no one can read (1.8:1), or a page without its main landmark.
+    await page.setViewportSize({ width: 1280, height: 4000 })
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    expect(await axeFindings(page), 'no cells').toEqual([])
+    for (const chip of ['Plot signal', 'Transform', 'Statistics', 'Health report', 'Synchronize', 'Compare bags', 'Query']) {
+      await page.locator('.nb-chip', { hasText: chip }).click()
+    }
+    await expect(page.locator('.nb-cell-runtime')).toHaveCount(6)   // all but the query have run
+    await page.locator('.nb-cell-help').first().click()
+    await page.locator('.nb-legend-chip').first().click()           // a line hidden
+    expect(await axeFindings(page), 'seven cells').toEqual([])
+    await page.getByRole('button', { name: 'Export', exact: true }).click()
+    await expect(page.locator('.nb-modal')).toBeVisible()
+    expect(await axeFindings(page), 'export dialog').toEqual([])
+    for (const path of ['library', 'datasets', 'bridge']) {
+      await page.goto(`/n/${path}`)
+      await expect(page.locator('.nb-page-sub')).toBeVisible()
+      expect(await axeFindings(page), path).toEqual([])
+    }
   })
 
   test('command palette filters the catalog + Enter runs the top match', async ({ page }) => {
@@ -2111,27 +2135,12 @@ test.describe('Help: use with your coding agent', () => {
     // Would catch: tabs without roles or names, a copy button with no
     // accessible name, a scrolling command keyboard users can't reach, or a
     // contrast failure anywhere on the page.
-    //
-    // Tall enough that nothing sits below the fold: axe skips the contrast
-    // of text scrolled out of view, which hid the muted lines at 800 px.
     await page.setViewportSize({ width: 1280, height: 3600 })
     await page.goto('/n/help')
     await expect(card(page)).toBeVisible()
     for (const [name] of HOSTS) {
       await card(page).getByRole('tab', { name }).click()
-      const results = await new AxeBuilder({ page }).analyze()
-      const found = results.violations.flatMap(v => v.nodes.map(n => `${v.id}: ${n.target.join(' ')}`))
-      // Shared notebook chrome, not this page: the page subtitle and table
-      // headers use --nb-text-faint (3.0:1, under AA's 4.5:1) on every
-      // notebook page. Listed so a new failure anywhere still fails here.
-      const known = [
-        'color-contrast: .nb-page-sub',
-        'color-contrast: #tour > table > thead > tr > th:nth-child(1)',
-        'color-contrast: #tour > table > thead > tr > th:nth-child(2)',
-        'color-contrast: #cli > table > thead > tr > th:nth-child(1)',
-        'color-contrast: #cli > table > thead > tr > th:nth-child(2)',
-      ]
-      expect(found.filter(f => !known.includes(f)), `host tab ${name}`).toEqual([])
+      expect(await axeFindings(page), `host tab ${name}`).toEqual([])
     }
   })
 })

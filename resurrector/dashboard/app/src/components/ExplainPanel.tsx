@@ -60,8 +60,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                 // Download the self-contained incident report. Open in a new
                 // tab so the browser's download handling kicks in via the
                 // attachment Content-Disposition the endpoint sets.
-                const url = `/api/bags/${bagId}/report?start_sec=${startSec}&end_sec=${endSec}&fmt=html`
-                window.open(url, '_blank')
+                window.open(api.reportUrl(bagId, startSec, endSec), '_blank')
               }}
               disabled={!result}
               title="Download a shareable incident report (HTML)"

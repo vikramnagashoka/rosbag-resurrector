@@ -204,6 +204,37 @@ test('a stopped dashboard: the page stays, says so, and recovers', async ({ page
   await expect(page.getByRole('heading', { name: 'Compare runs' })).toBeVisible()
 })
 
+for (const [path, library] of [['/n/nb-bag-', '/n/library'], ['/classic/bag/', '/classic']]) {
+  test(`${path}N: an index built again is said on the page, and leads to the Library`, async ({ page }) => {
+    // Would catch: a page left open while its index was deleted and built
+    // again, showing the recording that has the bag's number now under the
+    // first one's name.
+    await page.goto(`${path}${bag.id}?topic=/ramp`)
+    const ask = async () => {
+      if (path.startsWith('/classic')) return page.getByRole('button', { name: /^\/fall / }).click()
+      await page.locator('.nb-cmd-input').fill('bf["/fall"].stats()')
+      await page.locator('.nb-cmd-input').press('Enter')
+    }
+    await expect(page.getByText('known_values').first()).toBeVisible({ timeout: 10_000 })
+    // The other specs need this index: the page's own number is made wrong
+    // instead, and the server's right one is made to look new.
+    await page.route(/\/api\/bags\/\d+\//, async route => {
+      const answer = await route.fetch({ headers: { ...route.request().headers(), 'x-index-id': 'one-before' } })
+      expect(answer.status()).toBe(409)
+      await route.fulfill({ response: answer, headers: { ...answer.headers(), 'x-index-id': 'one-after' } })
+    })
+    await ask()
+    const notice = page.getByRole('alert').filter({ hasText: 'This page is out of date.' })
+    await expect(notice).toHaveCount(1)
+    await expect(page.getByText('Its bags have other numbers now: open the bag again').first()).toBeVisible()
+    await page.unroute(/\/api\/bags\/\d+\//)
+    await notice.getByRole('link', { name: 'Open the Library' }).click()
+    await expect(page).toHaveURL(new RegExp(`${library}$`))
+    await expect(page.getByText('known_values').first()).toBeVisible()
+    await expect(notice).toHaveCount(0)
+  })
+}
+
 test('nothing is loaded from the internet', async ({ page, baseURL }) => {
   // Would catch: a font, script or style from another host. On a robot
   // network, where such requests hang instead of failing, the Google Fonts

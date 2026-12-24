@@ -9,6 +9,7 @@ import Bridge from './pages/Bridge'
 import Help from './pages/Help'
 import NotFound from './pages/NotFound'
 import ErrorBoundary from './components/ErrorBoundary'
+import IndexRebuilt from './components/IndexRebuilt'
 import NavBar from './components/NavBar'
 import PageProblem from './components/PageProblem'
 import { ErrorToastProvider } from './ErrorToast'
@@ -123,6 +124,7 @@ export default function App() {
   return (
     <ErrorToastProvider>
       <BrowserRouter>
+        <IndexRebuilt />
         <Pages>
           <Routes>
             {/* Notebook workspace is the DEFAULT surface (at `/` and `/n`) +

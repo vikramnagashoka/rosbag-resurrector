@@ -244,6 +244,20 @@ def test_other_pages_answer_while_a_bag_is_read(client, slow_bag, tmp_path, name
         assert slow.result(timeout=20).status_code == 200, slow.result().text
 
 
+def test_every_sync_answer_names_the_fields_left_out(client, folder):
+    """Would catch: only the first sync after a start saying that the joints'
+    names aren't in the table, because the core logs that once."""
+    from resurrector.dashboard.synced_table import synced_tables
+
+    client.post("/api/scan", params={"path": str(folder)})
+    url = f"/api/bags/{client.get('/api/bags').json()[0]['id']}/sync?topics=/imu/data,/joint_states"
+    first = client.get(url).json()
+    synced_tables.clear()
+    assert client.get(url).json() == first
+    assert first["left_out"]["/joint_states"]["name"].startswith("6 strings: joint_0")
+    assert not any("not in the table" in note for note in first["notes"])
+
+
 def test_requests_at_once_get_the_answers_they_get_alone(client, folder):
     # Routes run in worker threads and share caches, the index and the decoders.
     client.post("/api/scan", params={"path": str(folder)})
@@ -256,8 +270,10 @@ def test_requests_at_once_get_the_answers_they_get_alone(client, folder):
     with ThreadPoolExecutor(12) as pool:
         together = list(pool.map(lambda u: client.get(u), urls * 2))
     from resurrector.dashboard.cache import clear_topic_cache, density_cache
+    from resurrector.dashboard.synced_table import synced_tables
     clear_topic_cache()
     density_cache.clear()
+    synced_tables.clear()
     for url, r in zip(urls * 2, together):
         assert r.status_code == 200, (url, r.text)
         assert r.content == client.get(url).content, url

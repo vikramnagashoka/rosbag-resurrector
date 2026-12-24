@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { count } from '../../lib/format'
+import { count, noMessages } from '../../lib/format'
 import SceneCanvas from './SceneCanvas'
 
 // `scene` cell body — a live 3D render (point cloud + TF triads) sized to
@@ -8,10 +8,11 @@ import SceneCanvas from './SceneCanvas'
 // at the bag's mid-time; drag to orbit.
 
 export default function SceneCell({
-  bagId, topic, timeNs, onRuntime,
+  bagId, topic, empty, timeNs, onRuntime,
 }: {
   bagId?: number
   topic?: string
+  empty: boolean
   timeNs: number
   onRuntime?: (ms: number) => void
 }) {
@@ -19,6 +20,7 @@ export default function SceneCell({
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound.</div>
   if (!topic) return <div className="nb-cell-loading">No point cloud topics on this bag.</div>
+  if (empty) return <div className="nb-cell-loading">{noMessages(topic)}</div>
 
   const caption = [
     topic,

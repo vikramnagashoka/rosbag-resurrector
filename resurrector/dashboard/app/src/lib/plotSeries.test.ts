@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import type { TopicSeriesResponse } from '../api'
 import {
-  damagedLine, defaultColumn, defaultShown, drawnLine, hasLonePoint, leftOutLine, nearestIndex, readablePart,
+  damagedLine, defaultColumn, defaultShown, drawnLine, flatRange, hasLonePoint, leftOutLine, nearestIndex, readablePart,
   resultLine, shownLines, signalsFirst, toLines,
 } from './plotSeries'
 
@@ -76,6 +76,13 @@ it('finds the message nearest a time', () => {
   // Would catch: the readout showing the message after the cursor.
   const t = [8, 8.1, 8.2, 20]
   expect([0, 8.04, 8.06, 14, 14.2, 99].map(s => nearestIndex(t, s))).toEqual([0, 0, 1, 2, 3, 3])
+})
+
+it('gives the classic charts a range that hides rounding', () => {
+  const line = (v: (number | null)[]) => ({ t: v.map((_, i) => i), v })
+  expect(flatRange(line([0.3, null, 0.3 + 1e-13]))![0]).toBeCloseTo(0.297)
+  expect(flatRange(line([-2, -2]))).toEqual([-2.02, -1.98])
+  expect([line([1, 1.001]), line([0, 0]), line([null]), line([])].map(flatRange)).toEqual(Array(4).fill(undefined))
 })
 
 it('names the fields it doesn’t plot', () => {

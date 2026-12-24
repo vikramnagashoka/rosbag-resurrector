@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
-import { count, fmtValue, fmtWindow } from '../../lib/format'
-import { damagedLine, drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { count, fmtValue, fmtWindow, noMessages } from '../../lib/format'
+import { damagedLine, drawnLine, leftOutLine, pointAt, shownLines, signalsFirst, spreadOf, toLines } from '../../lib/plotSeries'
+import { useAtRest } from '../../lib/useAtRest'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
 import Messages, { TextFields } from '../../components/Messages'
-import LineChart, { TimeWindow } from './LineChart'
+import LineChart, { Dot, TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
 // `plot` cell body: a line per numeric field, at the times the messages were
@@ -17,6 +18,9 @@ import { SERIES_COLORS } from './series'
 
 // The chart is about 800 pixels wide; more points can't be told apart.
 const MAX_POINTS = 800
+
+// How long the cursor stands still before the value under it is read.
+const REST_MS = 60
 
 interface Props {
   bagId?: number
@@ -57,11 +61,21 @@ export default function PlotCell({
 
   const all = useMemo(
     () => signalsFirst(resp ? toLines(resp.series) : [])
-      .map((line, i) => ({ ...line, color: SERIES_COLORS[i % SERIES_COLORS.length] })),
+      .map((line, i) => ({ ...line, color: SERIES_COLORS[i % SERIES_COLORS.length], spread: spreadOf(line) })),
     [resp],
   )
   const on = useMemo(() => shownLines(all, shown), [all, shown])
   const lines = useMemo(() => all.filter(l => on.has(l.label)), [all, on])
+
+  // A topic drawn by its lows and highs has no line through most messages, so
+  // the one at the cursor is asked for. Without a cursor, the last.
+  const sec = cursor ?? resp?.last_sec ?? null
+  const asked = resp?.downsampled && sec !== null && all.some(l => sec >= l.t[0] && sec <= l.t[l.t.length - 1])
+  const recorded = useAtRest(
+    asked ? signal => api.getValueAt(bagId!, topic!, sec, signal).then(at => ({ ...at, sec })) : null,
+    REST_MS, [bagId, topic, asked, sec],
+  )
+  const answer = recorded.data?.sec === sec ? recorded.data : null
 
   function runExplain() {
     if (bagId == null || !selected) return
@@ -72,7 +86,7 @@ export default function PlotCell({
   }
   function exportRange() {
     if (bagId == null || !selected) return
-    window.open(`/api/bags/${bagId}/report?start_sec=${selected[0]}&end_sec=${selected[1]}&fmt=html`, '_blank')
+    window.open(api.reportUrl(bagId, ...selected), '_blank')
   }
   function toggle(label: string) {
     const next = all.filter(l => (l.label === label ? !on.has(label) : on.has(l.label))).map(l => l.label)
@@ -82,6 +96,7 @@ export default function PlotCell({
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Loading {topic}…</div>
+  if (!resp.total && !resp.damaged.length) return <div className="nb-cell-loading">{noMessages(topic)}</div>
   const leftOut = leftOutLine(resp.left_out)
   const damaged = damagedLine(resp.damaged)
   if (!all.length) {
@@ -95,14 +110,24 @@ export default function PlotCell({
     )
   }
 
-  const valueAt = (line: typeof all[number]): number | null => {
-    if (!line.t.length) return null
-    if (cursor != null) {
-      return cursor < line.t[0] || cursor > line.t[line.t.length - 1] ? null : line.v[nearestIndex(line.t, cursor)]
+  // The message at the cursor on each line, or null where there is none.
+  const recordedAt = (line: typeof all[number]) => {
+    if (answer) {
+      const v = answer.values[line.label] ?? null
+      return v === null || answer.t_sec === null ? null : { t: answer.t_sec, v }
     }
-    for (let i = line.v.length - 1; i >= 0; i--) if (line.v[i] !== null) return line.v[i]
-    return null
+    return asked || cursor == null ? null : pointAt(line, cursor, resp.reach_sec)
   }
+  const valueText = (line: typeof all[number]) => {
+    if (asked && !answer) return recorded.problem ? '—' : '…'
+    if (asked || cursor != null) return fmtValue(recordedAt(line)?.v, line.spread)
+    return fmtValue(line.v.filter(v => v !== null).pop(), line.spread)
+  }
+  // Until the answer is there, the dot sits on the nearest drawn point.
+  const dots = cursor == null ? [] : lines.flatMap((line): Dot[] => {
+    const at = asked && !answer ? pointAt(line, cursor) : recordedAt(line)
+    return at ? [{ ...at, color: line.color }] : []
+  })
 
   return (
     <div>
@@ -120,7 +145,7 @@ export default function PlotCell({
             >
               <span className="nb-legend-swatch" style={{ background: line.color }} />
               {line.label}
-              {isOn && <span className="nb-legend-val">{fmtValue(valueAt(line))}</span>}
+              {isOn && <span className="nb-legend-val">{valueText(line)}</span>}
             </button>
           )
         })}
@@ -144,10 +169,14 @@ export default function PlotCell({
         <LineChart
           lines={lines}
           cursor={cursor}
+          dots={dots}
           onCursor={onCursor}
           selection={selected}
           onSelect={w => onWindow?.(w ?? undefined)}
         />
+      )}
+      {recorded.problem && (
+        <div className="nb-plot-note" role="alert">Couldn’t read the value at the cursor: {recorded.problem}</div>
       )}
       {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}

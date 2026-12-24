@@ -1,8 +1,8 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
-import { knownBag } from './knownBag'
+import { knownBag, withBag } from './knownBag'
 
 // The bags a page can trip over (damaged in one place, empty, one message,
 // long topic names, text) and the small things that get in the way of using
@@ -11,32 +11,13 @@ import { knownBag } from './knownBag'
 let bag: { id: number; root: string }
 test.beforeAll(async ({ request }) => { bag = await knownBag(request) })
 
-interface Uploaded { id: number; path: string }
-
-// A fixture run-dashboard.sh wrote, in the index for as long as `use` runs:
-// other specs count the list.
-async function withBag(request: APIRequestContext, fixture: string, name: string, use: (b: Uploaded) => Promise<void>) {
-  const r = await request.post(`/api/bags/upload?filename=${name}.mcap`, {
-    data: readFileSync(join(bag.root, `${fixture}.fixture`)), headers: { 'Content-Type': 'application/octet-stream' },
-  })
-  expect(r.ok(), await r.text()).toBe(true)
-  const { id } = await r.json()
-  const { path } = (await (await request.get('/api/bags')).json() as Uploaded[]).find(b => b.id === id)!
-  try {
-    await use({ id, path })
-  } finally {
-    await request.delete(`/api/bags/${id}`)
-    rmSync(path, { force: true })
-  }
-}
-
 const topicRow = (page: Page, name: string) => page.getByRole('button', { name: new RegExp(`^${name} `) })
 
 test.describe('Explorer', () => {
   test('a bag damaged in one place shows the rest, and saves it', async ({ page, request }) => {
     // Would catch: every view replaced by "its data from 14 s to 20 s is
     // damaged", with the readable seconds reachable only from Python.
-    await withBag(request, 'known_values', 'hurt', async ({ id, path }) => {
+    await withBag(request, bag.root, 'known_values', 'hurt', async ({ id, path }) => {
       const bytes = readFileSync(path)
       const at = Math.floor(bytes.length * 0.75)   // in the bag's second chunk, from 14 s on
       for (let i = at; i < at + 40; i++) bytes[i] ^= 0xff
@@ -82,7 +63,7 @@ test.describe('Explorer', () => {
 
   test('an empty bag says that it is', async ({ page, request }) => {
     // Would catch: "No topic matches “”", "Select a topic" and a score of 0.
-    await withBag(request, 'empty', 'nothing', async ({ id }) => {
+    await withBag(request, bag.root, 'empty', 'nothing', async ({ id }) => {
       await page.goto(`/classic/bag/${id}`)
       await expect(page.getByText('This bag has no messages, so there is nothing to show.')).toBeVisible()
       await expect(page.getByText('This bag has no topics.')).toBeVisible()
@@ -95,7 +76,7 @@ test.describe('Explorer', () => {
     // Would catch: rows that all read "/garmi/left/franka_robot_state_br…",
     // a ribbon that is names for two thirds of its width, and a list cut off
     // with no sign of the rest.
-    await withBag(request, 'robot_names', 'robot', async ({ id }) => {
+    await withBag(request, bag.root, 'robot_names', 'robot', async ({ id }) => {
       await page.goto(`/classic/bag/${id}?topic=/log`)
       await expect(page.getByText('Messages per topic (9 topics)')).toBeVisible()
       const counts = page.getByRole('region', { name: 'Messages per topic', exact: true })
@@ -109,7 +90,7 @@ test.describe('Explorer', () => {
 
   test('a file that goes away while its page is open is reported once', async ({ page, request }) => {
     // Would catch: the same long text in a toast over the buttons and in the page.
-    await withBag(request, 'one_message', 'gone', async ({ id, path }) => {
+    await withBag(request, bag.root, 'one_message', 'gone', async ({ id, path }) => {
       await page.goto(`/classic/bag/${id}`)
       await expect(topicRow(page, '/only')).toBeVisible()
       rmSync(path)
@@ -125,7 +106,7 @@ test.describe('Notebook', () => {
   test('a text topic can be read, in a cell and in the Explorer', async ({ page, request }) => {
     // Would catch: "No numeric series to plot on /log." as all that any page
     // said about a topic of text.
-    await withBag(request, 'robot_names', 'robot', async ({ id }) => {
+    await withBag(request, bag.root, 'robot_names', 'robot', async ({ id }) => {
       await page.goto(`/n/nb-bag-${id}`)
       for (const command of ['bf["/log"].plot()', 'bf["/log"].stats()']) {
         await page.locator('.nb-cmd-input').fill(command)
@@ -141,7 +122,7 @@ test.describe('Notebook', () => {
 
   test('a long topic name leaves its cell a command to read, at any width', async ({ page, request }) => {
     // Would catch: "[1] b… 309ms" next to a topic list that took the header.
-    await withBag(request, 'robot_names', 'robot', async ({ id }) => {
+    await withBag(request, bag.root, 'robot_names', 'robot', async ({ id }) => {
       await page.goto(`/n/nb-bag-${id}`)
       const text = 'bf["/garmi/left/franka_robot_state_broadcaster/measured_joint_states"].plot()'
       await page.locator('.nb-cmd-input').fill(text)
@@ -167,7 +148,7 @@ test.describe('Notebook', () => {
     const scene = page.getByRole('button', { name: '3D scene' })
     await expect(scene).toBeDisabled()
     await expect(scene).toHaveAttribute('title', 'This bag has no point clouds')
-    await withBag(request, 'empty', 'nothing', async ({ id }) => {
+    await withBag(request, bag.root, 'empty', 'nothing', async ({ id }) => {
       await page.goto(`/n/nb-bag-${id}`)
       await expect(page.getByText('This bag is empty')).toBeVisible()
       await expect(page.getByRole('button', { name: 'Plot signal' })).toBeDisabled()

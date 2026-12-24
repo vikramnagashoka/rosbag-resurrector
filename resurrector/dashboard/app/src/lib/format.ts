@@ -5,6 +5,9 @@ export function noun(n: number, what: string): string {
   return n === 1 ? what : `${what}s`
 }
 
+// What every cell says of a topic with no message to show.
+export const noMessages = (topic: string, where = 'this bag') => `${topic} has no messages in ${where}.`
+
 // "1 message", "12,345 messages".
 export function count(n: number, what: string): string {
   return `${n.toLocaleString('en-US')} ${noun(n, what)}`
@@ -37,15 +40,32 @@ export function shortNames(names: string[], max: number): string[] {
   return out
 }
 
-export function fmtValue(v: number | null | undefined): string {
+// Four significant digits at least, so 0.00012 isn't "0.00", and as many more
+// as tell the value from its neighbours: `spread` is how far apart those are,
+// highest minus lowest. Without a spread (one number, or a field that never
+// changes) up to seven, which is what a float32 holds.
+export function fmtValue(v: number | null | undefined, spread = 0): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+  if (v === 0) return '0'   // and never "-0"
   const abs = Math.abs(v)
   if (Number.isInteger(v) && abs < 1e15) return v.toLocaleString('en-US')
-  // Four significant digits at least, so 0.00012 isn't "0.00".
-  if (abs >= 1e7 || abs < 1e-4) return v.toExponential(3)
-  const digits = Math.min(8, Math.max(2, 3 - Math.floor(Math.log10(abs))))
-  return v.toFixed(digits)
+  const power = Math.floor(Math.log10(abs))
+  // Digits after the point. A spread that is the arithmetic's own noise
+  // (0.1 and 0.1 + 1e-17) is none, and a double has 16 digits in all.
+  const apart = spread > abs * 1e-13 ? Math.ceil(2 - Math.log10(spread)) : decimals(v)
+  const digits = Math.min(15 - power, Math.max(3 - power, apart))
+  if (abs >= 1e15 || abs < 1e-4 || (abs >= 1e7 && digits + power === 3)) return v.toExponential(digits + power)
+  return v.toFixed(Math.max(abs >= 1e7 ? 0 : 2, digits))
 }
+
+function decimals(v: number): number {
+  const [mantissa, power] = Number(v.toPrecision(7)).toExponential().split('e')
+  return Math.max(0, mantissa.replace('-', '').length - 2) - Number(power)
+}
+
+// A measurement in a table of what was recorded. Ten significant digits:
+// 0.1 + 0.2 reads 0.3, and nothing measured is lost.
+export const fmtRecorded = (v: number) => String(Number(v.toPrecision(10)))
 
 // Decimals that tell two times apart in a window this long.
 export function timeDigits(spanSec: number): number {

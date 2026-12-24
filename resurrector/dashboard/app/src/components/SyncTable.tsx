@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import type { SyncedDataResponse } from '../api'
-import { count, fmtSec } from '../lib/format'
+import { count, fmtRecorded, fmtSec } from '../lib/format'
+import { leftOutLine } from '../lib/plotSeries'
 
 // Synced rows as a table, for the notebook's sync cell and the classic Sync
 // tab: every column under the name bf.sync gives it, timestamps to the
@@ -15,9 +16,7 @@ function cellText(resp: SyncedDataResponse, column: string, row: number): string
   if (exact) return exact[row] ?? '—'
   const value = resp.data[row][column]
   if (value === null || value === undefined) return '—'
-  // Ten significant digits: 0.1 + 0.2 reads 0.3, and nothing measured is lost.
-  if (typeof value === 'number' && !Number.isInteger(value)) return String(Number(value.toPrecision(10)))
-  return String(value)
+  return typeof value === 'number' && !Number.isInteger(value) ? fmtRecorded(value) : String(value)
 }
 
 interface Props {
@@ -86,6 +85,9 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
         {`${which}, ${count(resp.columns.length, 'column')}. — means no match at that time, or no value in the message.`}
       </div>
       {resp.notes?.map(note => <div key={note} className={footClass}>{note}</div>)}
+      {Object.entries(resp.left_out ?? {}).map(([topic, fields]) => (
+        <div key={topic} className={footClass}>{leftOutLine(fields, `Not in the table, from ${topic}`)}</div>
+      ))}
     </div>
   )
 }

@@ -25,7 +25,7 @@ interface Props {
   plottableTopics: string[]
   imageTopics: string[]
   pointcloudTopics: string[]
-  frameCountFor: (topic: string) => number
+  messageCountFor: (topic: string) => number | undefined   // undefined: another bag's
   sceneTimeNs: number
   runtime: Record<string, number>
   // The time a cell shows, in seconds from the bag's start: the shared
@@ -74,7 +74,7 @@ function topicSelect(
 
 export default function CellFeed(props: Props) {
   const {
-    cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, frameCountFor,
+    cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, messageCountFor,
     sceneTimeNs, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
     onCursor, onToggleLink, onOpenFrame, onPlot,
   } = props
@@ -117,7 +117,7 @@ export default function CellFeed(props: Props) {
           case 'sync':
             body = (
               <SyncCell
-                bagId={bagId} topics={cell.topics} choices={plottableTopics}
+                bagId={bagId} topics={cell.topics} choices={plottableTopics} messageCountFor={messageCountFor}
                 method={cell.method} toleranceMs={cell.toleranceMs}
                 onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
               />
@@ -128,7 +128,7 @@ export default function CellFeed(props: Props) {
             body = (
               <ImageCell
                 bagId={bagId} topic={cell.topic}
-                frameCount={cell.topic ? frameCountFor(cell.topic) : 0}
+                frameCount={cell.topic ? messageCountFor(cell.topic) ?? 0 : 0}
                 frame={cell.frame ?? 0}
                 onSetFrame={frame => patch({ frame })}
                 cursor={cursorFor(cell)}
@@ -143,7 +143,12 @@ export default function CellFeed(props: Props) {
             )
             break
           case 'scene':
-            body = <SceneCell bagId={bagId} topic={cell.topic} timeNs={sceneTimeNs} onRuntime={rt} />
+            body = (
+              <SceneCell
+                bagId={bagId} topic={cell.topic} empty={!!cell.topic && messageCountFor(cell.topic) === 0}
+                timeNs={sceneTimeNs} onRuntime={rt}
+              />
+            )
             headerExtras = pointcloudTopics.length > 1
               ? topicSelect(cell.topic, pointcloudTopics, setTopic)
               : null

@@ -101,8 +101,8 @@ export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'und
   if (!readable) return 'This bag has no topics with fields to read'
   return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
 }
-export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number {
-  return nb.bagTopics.find(t => t.name === topic)?.messageCount ?? 0
+export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number | undefined {
+  return nb.bagTopics.find(t => t.name === topic)?.messageCount
 }
 
 export function tierForScore(score: number): HealthTier {

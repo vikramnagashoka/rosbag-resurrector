@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
-import { count, fmtSec, fmtValue } from '../lib/format'
+import { count, fmtRecorded, fmtSec, fmtValue } from '../lib/format'
 
 // A topic's messages as recorded, a page at a time: the only way to read
 // text, which has no line to plot. Nothing when its messages have no field
@@ -8,8 +8,10 @@ import { count, fmtSec, fmtValue } from '../lib/format'
 
 const PAGE = 50
 
-const cellText = (value: unknown) =>
-  value == null ? '—' : typeof value === 'number' ? fmtValue(value) : String(value)
+function cellText(value: unknown): string {
+  if (typeof value !== 'number') return value == null ? '—' : String(value)
+  return Number.isInteger(value) ? fmtValue(value) : fmtRecorded(value)
+}
 
 const CLASSIC_BUTTON: React.CSSProperties = {
   background: 'none', border: 0, padding: '2px 0', color: '#58a6ff', cursor: 'pointer', fontSize: 12,

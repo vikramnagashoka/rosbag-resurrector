@@ -43,9 +43,9 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
         padding: 16,
       }}
     >
-      <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+      <h2 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
         Synchronized Multi-Topic View
-      </h3>
+      </h2>
 
       <div style={{ display: 'flex', gap: 16, marginBottom: 16, flexWrap: 'wrap' }}>
         {availableTopics.map(topic => (

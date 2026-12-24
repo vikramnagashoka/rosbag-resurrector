@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { send } from '../api'
 
 // A camera frame's <img> only says that it failed. This asks the server why
 // ("Frame 10 on '/cam_a' is damaged ...") and remembers which frame it was
@@ -9,7 +10,7 @@ export function useFrameError(src: string): { error: string | null; onError: () 
 
   function onError() {
     setFailed({ src, message: 'This frame couldn’t be loaded.' })
-    fetch(src)
+    send(src)
       .then(async r => {
         if (r.ok) return
         const detail = (await r.json())?.detail

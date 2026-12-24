@@ -56,19 +56,49 @@ function extractErrorMessage(detail: unknown, fallback: string): string {
 // doesn't answer ("Failed to fetch") don't say what to do about it.
 export const NOT_RUNNING = "The dashboard isn't running. Start it again with resurrector dashboard, then try again."
 
-async function send(url: string, init: RequestInit): Promise<Response> {
+// The index this page's bag numbers are from: the first one that answered. An
+// index that is deleted and built again hands the numbers out anew, so the
+// server refuses a request that names another (dashboard/same_index.py).
+let indexId: string | null = null
+let rebuilt = false
+const onRebuilt = new Set<() => void>()
+
+export const indexRebuilt = {
+  subscribe: (listener: () => void) => { onRebuilt.add(listener); return () => { onRebuilt.delete(listener) } },
+  get: () => rebuilt,
+}
+
+export async function send(url: string, init: RequestInit = {}): Promise<Response> {
   try {
-    return await fetch(url, init)
+    const res = await fetch(url, indexId ? { ...init, headers: { ...init.headers, 'X-Index-Id': indexId } } : init)
+    const from = res.headers?.get('X-Index-Id')
+    indexId ??= from
+    if (from && from !== indexId && !rebuilt) {
+      rebuilt = true
+      onRebuilt.forEach(listener => listener())
+    }
+    return res
   } catch (e) {
     if ((e as Error)?.name === 'AbortError') throw e
     throw new ApiError(0, NOT_RUNNING, NOT_RUNNING)
   }
 }
 
+// An address the browser opens itself, which can't send the header.
+function addressOf(path: string, query: Record<string, string | number | undefined>): string {
+  const given = Object.entries({ ...query, index: indexId ?? undefined }).filter(([, v]) => v !== undefined)
+  return given.length ? `${path}?${given.map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&')}` : path
+}
+
 async function request<T>(
   method: string,
   path: string,
-  opts?: { body?: unknown; query?: Record<string, string | number | boolean | undefined | null>; expectBlob?: boolean },
+  opts?: {
+    body?: unknown
+    query?: Record<string, string | number | boolean | undefined | null>
+    expectBlob?: boolean
+    signal?: AbortSignal
+  },
 ): Promise<T> {
   const q = opts?.query
     ? '?' +
@@ -77,7 +107,7 @@ async function request<T>(
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
         .join('&')
     : ''
-  const init: RequestInit = { method, headers: {} }
+  const init: RequestInit = { method, headers: {}, signal: opts?.signal }
   if (opts?.body !== undefined) {
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
@@ -175,10 +205,19 @@ export interface TopicSeriesResponse {
   max_points: number
   first_sec: number | null    // when the topic runs, in the whole bag
   last_sec: number | null
+  reach_sec: number           // how far from a message its value still holds; past it, the topic was silent
   left_out: Record<string, string>  // message fields with no column, and what they hold
   text: string[]              // the fields that hold text; frame names aside
   damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   series: Record<string, SeriesLine>
+}
+
+// GET /api/bags/{id}/value: the message recorded nearest to a time, or nulls
+// where the topic was silent.
+export interface RecordedValue {
+  topic: string
+  t_sec: number | null   // the message's own time
+  values: Record<string, number | null>
 }
 
 export interface FieldStats {
@@ -206,6 +245,7 @@ export interface SyncedDataResponse extends TopicDataResponse {
   t_sec?: number[]                             // each row's time, seconds from the bag's start
   exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
   notes?: string[]                             // where a topic's first or last value fills other rows
+  left_out?: Record<string, Record<string, string>>   // each topic's fields with no column, and what they hold
 }
 
 export interface HealthReport {
@@ -569,14 +609,18 @@ export const api = {
       },
     })
   },
+  getValueAt: (bagId: number, topic: string, tSec: number, signal?: AbortSignal) =>
+    request<RecordedValue>('GET', `/api/bags/${bagId}/value`, { query: { topic, t_sec: tSec }, signal }),
   getTopicStats: (bagId: number, topic: string) =>
     request<TopicStatsResponse>('GET', `/api/bags/${bagId}/stats`, { query: { topic } }),
   // aroundSec: the rows around that time, instead of the first ones.
   getSyncedData: (
     bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000, aroundSec?: number,
+    signal?: AbortSignal,
   ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
       query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec },
+      signal,
     }),
   exportBag: (
     bagId: number,
@@ -654,9 +698,10 @@ export const api = {
     ),
   frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
     const t = topic.startsWith('/') ? topic.slice(1) : topic
-    const w = width ? `?width=${width}` : ''
-    return `/api/bags/${bagId}/topics/${t}/frame/${frameIndex}${w}`
+    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width })
   },
+  reportUrl: (bagId: number, startSec: number, endSec: number) =>
+    addressOf(`/api/bags/${bagId}/report`, { start_sec: startSec, end_sec: endSec, fmt: 'html' }),
 
   // Scan
   // The same as a job, which reports progress and can be stopped (src/lib/useScan.ts).

@@ -140,12 +140,17 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 ### Dashboard
 
 - Statistics cover every message, small topics are drawn exactly as
-  recorded, and a missing value is a gap in the line.
+  recorded, and a missing value is a gap in the line. The value at the
+  cursor is the one the bag recorded there, on a topic of any length.
+- Values have as many digits as tell them apart: a latitude of 47.3977120
+  isn't 47.40.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type.
-- Explorer has Reset zoom, a topic filter and keyboard selection. Sync
-  tables show every column, exact timestamps and where a value is held.
+- Small print in the notebook has a contrast of 4.5:1 or better.
+- Explorer has Reset zoom, a topic filter and keyboard selection, and adds
+  a bookmark at the pointer (press B) or at a time you type. Sync tables
+  show every column, exact timestamps and where a value is held.
 - An export, a trim and a dataset export say which topics had no messages,
   which fields a table can't hold and what to use for them, whether they
   replaced an earlier export or went beside one, and what was rounded.
@@ -169,6 +174,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   dataset place and notebook. One that changed since its scan, or whose
   file is gone, is marked. Bags with the same file name show their folder
   too, and long lists have a filter.
+- A page left open while the index was deleted and built again says so. It
+  never shows another recording under your bag's name.
 - An export or trim asks before it replaces a file. A trim of one topic
   goes to the file you name.
 - An empty library offers a folder scan, an upload or a demo bag. Old
@@ -327,6 +334,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - Health issues have `start_sec` and `end_sec` from the bag's start.
 - `/api/system/paths` adds `cli_command` and `cli_shell`; capabilities add
   `install_note` and `restart_applies`; export presets add `install_fixes`.
+- `GET /api/bags/{id}/value` is the message a topic recorded nearest to a
+  time.
+- Answers name the index they came from in `X-Index-Id`. A request that
+  sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
 - Bad input is a 400, 404 or 422 that names the value.
 
 ## [0.9.0] — 2026-11-25

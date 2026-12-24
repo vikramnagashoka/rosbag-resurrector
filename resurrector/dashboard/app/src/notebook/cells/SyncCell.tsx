@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, SyncedDataResponse } from '../../api'
+import { noMessages } from '../../lib/format'
 import SyncTable from '../../components/SyncTable'
 import type { Cell } from '../types'
 
@@ -18,11 +19,12 @@ const METHODS = [
 ]
 
 export default function SyncCell({
-  bagId, topics = [], choices, method = 'nearest', toleranceMs, cursor, onRuntime, onPatch,
+  bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, cursor, onRuntime, onPatch,
 }: {
   bagId?: number
   topics?: string[]
   choices: string[]          // the bag's topics that can be aligned
+  messageCountFor: (topic: string) => number | undefined
   method?: string
   toleranceMs?: number
   cursor?: number | null
@@ -36,18 +38,19 @@ export default function SyncCell({
 
   const topicKey = topics.join(',')
   const enough = topics.length >= 2
+  const empty = topics.every(t => messageCountFor(t) === 0)
 
   // Another table: nothing of the old one stays.
   useEffect(() => { setResp(null); setError(null) }, [bagId, topicKey, method, toleranceMs])
 
   useEffect(() => {
-    if (bagId == null || !enough) return
-    let cancelled = false
+    if (bagId == null || !enough || empty) return
+    const request = new AbortController(), { signal } = request
     const t0 = performance.now()
-    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around)
-      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
-      .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
-    return () => { cancelled = true }
+    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around, signal)
+      .then(r => { if (!signal.aborted) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
+      .catch(e => { if (!signal.aborted) setError(String(e?.message ?? e)) })
+    return () => request.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bagId, topicKey, method, toleranceMs, around])
 
@@ -114,6 +117,8 @@ export default function SyncCell({
         <div className="nb-cell-loading">
           {topics.length + more.length < 2 ? 'Sync aligns two or more topics, and this bag has fewer it can align.' : 'Sync needs at least two topics.'}
         </div>
+      ) : empty ? (
+        <div className="nb-cell-loading">{topics.map(t => noMessages(t)).join(' ')}</div>
       ) : error ? (
         <div className="nb-cell-loading" role="alert">{error}</div>
       ) : !resp ? (

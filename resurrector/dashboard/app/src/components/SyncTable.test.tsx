@@ -18,6 +18,7 @@ it('keeps column names and nanoseconds, and marks what is missing', () => {
       total: 900, downsampled: false, t_sec: [0.123456789],
       exact: { timestamp_ns: ['1700000000123456789'] },
       notes: ['/late_ramp starts at 8 s.'],
+      left_out: { '/joint_states': { name: '6 strings' } },
     } as unknown as React.ComponentProps<typeof SyncTable>['resp']} />)
   expect(screen.getByText('1700000000123456789')).toBeTruthy()
   expect(screen.getByRole('columnheader', { name: 'late_ramp__data' })).toBeTruthy()
@@ -26,4 +27,5 @@ it('keeps column names and nanoseconds, and marks what is missing', () => {
   expect(screen.getByText('0.123s')).toBeTruthy()
   expect(screen.getByText(/First 1 of 900 rows, 16 columns/)).toBeTruthy()
   expect(screen.getByText('/late_ramp starts at 8 s.')).toBeTruthy()
+  expect(screen.getByText('Not in the table, from /joint_states: name (6 strings).')).toBeTruthy()
 })

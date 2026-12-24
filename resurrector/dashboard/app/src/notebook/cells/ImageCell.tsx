@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../../api'
+import { noMessages } from '../../lib/format'
 import { useFrameError } from '../../lib/useFrameError'
 import { useFrameLine } from '../../lib/useFrameLine'
 
@@ -41,7 +42,7 @@ export default function ImageCell({
   const line = useFrameLine(bagId, frameCount ? topic : undefined, idx, maxIdx)
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No image topic on this bag.</div>
-  if (frameCount === 0) return <div className="nb-cell-loading">{topic} has no frames in this bag.</div>
+  if (frameCount === 0) return <div className="nb-cell-loading">{noMessages(topic)}</div>
 
   return (
     <div>

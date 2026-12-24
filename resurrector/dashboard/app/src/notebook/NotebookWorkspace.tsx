@@ -795,7 +795,7 @@ export default function NotebookWorkspace() {
       </aside>
 
       {/* -------------------------------------------------------- Column */}
-      <div className="nb-col">
+      <main className="nb-col">
         <header className="nb-header">
           <div>
             {active && renaming ? (
@@ -1013,7 +1013,7 @@ export default function NotebookWorkspace() {
                 plottableTopics={plottableTopics(active)}
                 imageTopics={imageTopics(active)}
                 pointcloudTopics={pointcloudTopics(active)}
-                frameCountFor={t => topicMessageCount(active, t)}
+                messageCountFor={t => topicMessageCount(active, t)}
                 sceneTimeNs={active.startNs + Math.round(active.durationSec * 0.5 * 1e9)}
                 runtime={runtime}
                 cursorFor={cursorFor}
@@ -1076,7 +1076,7 @@ export default function NotebookWorkspace() {
             </div>
           </div>
         </div>
-      </div>
+      </main>
 
       {exportOpen && active?.bagId != null && (
         <ExportDialog
