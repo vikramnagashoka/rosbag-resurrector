@@ -23,7 +23,6 @@ from __future__ import annotations
 import base64
 import html as _html
 import io
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -397,19 +396,11 @@ def generate_incident_report(
     content = render_html(data) if fmt == "html" else render_markdown(data)
     out = None
     if output_path is not None:
+        from resurrector.core.output_folder import output_file
+
         path = user_path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Whole or not at all: a full disk would leave half a page.
-        partial = path.with_name(f".{path.name}.partial")
-        try:
+        with output_file(path, overwrite=True) as partial:
             partial.write_text(content, encoding="utf-8")
-            os.replace(partial, path)
-        except OSError as e:
-            if e.filename is not None:  # the file asked for, not the hidden one
-                e.filename, e.filename2 = str(path), None
-            raise
-        finally:
-            partial.unlink(missing_ok=True)
         out = str(path)
     return IncidentReportResult(
         content=content, format=fmt,

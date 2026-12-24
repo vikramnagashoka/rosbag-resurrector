@@ -16,6 +16,13 @@ describe('a finished export', () => {
     expect(screen.getByTestId('export-leftovers')).toHaveTextContent('Took the place of the earlier export there.')
   })
 
+  it('names the earlier files that are still beside it', () => {
+    // Exports of one recording add up, so the folder holds more than this one.
+    render(<ExportLeftovers result={{ ...PLAIN, beside: ['a.csv', 'b.csv', 'c.csv', 'd.csv', 'e.csv', 'f.csv'] }} />)
+    expect(screen.getByTestId('export-leftovers'))
+      .toHaveTextContent('Beside it, from earlier exports: a.csv, b.csv, c.csv, d.csv, e.csv and 1 more.')
+  })
+
   it('shows what the exporter warned about', () => {
     // Would catch: rounded numbers told only to the server's log.
     render(<ExportLeftovers result={{ ...PLAIN, notes: ['/hw has integers beyond +/-2**53 in id'] }} />)

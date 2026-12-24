@@ -245,8 +245,8 @@ class DatasetManager:
             The new dataset's integer id.
 
         Raises:
-            DatasetExistsError: A dataset with this name exists (also a
-                ``ValueError``).
+            DatasetExistsError: A dataset with this name exists, or one that
+                differs only in upper and lower case (also a ``ValueError``).
             InvalidNameError: ``name`` can't be a folder name, such as
                 ``a/b`` (also a ``ValueError``).
 
@@ -257,8 +257,7 @@ class DatasetManager:
         check_name("dataset", name)
         # Checked before the INSERT, whose unique-constraint failure is a
         # duckdb.ConstraintException that names neither the fix nor the dataset.
-        if self._get_dataset_by_name(name) is not None:
-            raise DatasetExistsError(name)
+        self._refuse_taken(name, None, "SELECT name FROM datasets")
         did = self.conn.execute("SELECT nextval('dataset_id_seq')").fetchone()[0]
         self.conn.execute(
             "INSERT INTO datasets (id, name, description) VALUES (?, ?, ?)",
@@ -322,8 +321,9 @@ class DatasetManager:
         Raises:
             DatasetNotFoundError: ``dataset_name`` does not exist (also a
                 ``KeyError``).
-            DatasetExistsError: The dataset already has this version (also
-                a ``ValueError``).
+            DatasetExistsError: The dataset already has this version, or one
+                that differs only in upper and lower case (also a
+                ``ValueError``).
             InvalidDatasetVersionError: A bag path doesn't exist, a bag
                 doesn't have a topic, or ``export_format`` or
                 ``sync_config.method`` is unknown (also a ``ValueError``).
@@ -444,9 +444,17 @@ class DatasetManager:
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
             raise DatasetNotFoundError(dataset_name)
-        if self._get_version(ds["id"], version) is not None:
-            raise DatasetExistsError(dataset_name, version)
+        self._refuse_taken(
+            dataset_name, version, "SELECT version FROM dataset_versions WHERE dataset_id = ?", [ds["id"]])
         return ds["id"]
+
+    def _refuse_taken(self, name: str, version: str | None, known: str, params: list = []) -> None:
+        """Raise if the query ``known`` finds the new name, or one that is
+        the same folder on a disk that doesn't tell upper from lower case."""
+        new = name if version is None else version
+        same = [n for (n,) in self.conn.execute(known, params).fetchall() if n.casefold() == new.casefold()]
+        if same:
+            raise DatasetExistsError(name, version, taken=new if new in same else same[0])
 
     def export_version(
         self,

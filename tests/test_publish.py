@@ -720,6 +720,62 @@ def test_nothing_uploaded_names_a_local_path(someones_bag, tmp_path, monkeypatch
     assert str(bag) in (out / "dataset_config.json").read_text(encoding="utf-8")
 
 
+class TestTheReadme:
+    """publish, and a dry run, wrote the card over a README.md someone had
+    written, and the next export deleted it."""
+
+    def _export(self, bag, out, topic="/imu/data", fmt="parquet", **kw):
+        from resurrector.core.bag_frame import BagFrame
+
+        return BagFrame(bag).export(topics=[topic], format=fmt, output=str(out), **kw)
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_your_own_is_kept(self, someones_bag, tmp_path, monkeypatch, dry_run):
+        from resurrector.cli.main import app
+
+        out = self._export(someones_bag, tmp_path / "out")
+        (out / "README.md").write_text("# My dataset\nTwo weeks of notes.\n")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=lambda token=None: hub))
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", *["--dry-run"] * dry_run],
+                               env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and "README.md is there already" in r.output and "NOTES.md" in r.output, r.output
+        assert (out / "README.md").read_text() == "# My dataset\nTwo weeks of notes.\n" and list(hub.repo) == [".gitattributes"]
+        self._export(someones_bag, out)
+        assert "Two weeks" in (out / "README.md").read_text()
+
+    def test_a_card_and_a_dataset_exports_readme_are_replaced(self, someones_bag, tmp_path):
+        plain = self._export(someones_bag, tmp_path / "plain")
+        for folder in (plain, _export_version(tmp_path, someones_bag)):
+            for repo in ("me/first", "me/second"):
+                publish_dataset(folder, repo, dry_run=True)
+            assert "# second" in (folder / "README.md").read_text(encoding="utf-8")
+
+    def test_the_card_counts_every_export_in_the_folder(self, someones_bag, tmp_path):
+        """Topic by topic, and Parquet beside HDF5: the card had the last one's."""
+        out = tmp_path / "out"
+        self._export(someones_bag, out)
+        self._export(someones_bag, out, "/joint_states")
+        self._export(someones_bag, out, "/joint_states", "hdf5")
+        card = build_dataset_card(out, "me/x")
+        assert "| Format | `hdf5`, `parquet` |" in card and "| Topics | 2 |" in card and "| Data files | 3 |" in card
+        assert '- config_name: "imu_data"' in card and '- config_name: "joint_states"' in card
+        assert "- `/joint_states`: `joint_states.h5`, `joint_states.parquet`" in card
+        assert 'load_dataset("me/x", "imu_data")' in card
+
+
+def test_the_quality_warnings_are_named(tmp_path):
+    """The command said "1 warning(s)" and not which."""
+    from resurrector.cli.main import app
+
+    bag = generate_bag(tmp_path / "gap.mcap", BagConfig(duration_sec=5, time_gap=True, gap_topic="/imu/data",
+                                                        gap_start_sec=2, gap_duration_sec=1.5))
+    out = _export_version(tmp_path, bag)
+    r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+    assert r.exit_code == 0 and "QC: 1 error(s), 0 warning(s)" in r.output, r.output
+    assert "  error: gap.mcap /imu/data: Gap of 1505.0ms detected" in r.output, r.output
+
+
 class TestWhichFolder:
     def test_a_folder_of_datasets_is_refused(self, someones_bag, tmp_path, monkeypatch):
         """Would catch: `publish out` accepted for out/ds/1, whose dataset_config.json then

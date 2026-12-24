@@ -647,6 +647,33 @@ class TestWholeNumbers:
         assert "float32" not in caplog.text
 
 
+class TestNaN:
+    """One NaN makes LeRobot's statistics for that field NaN, and training
+    on it normalizes every value to NaN. Nothing was said."""
+
+    def _bag(self, tmp_dir, values):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kinds = {t: ("my_msgs/msg/F", "float64 a\nfloat64 b\n") for t in ("/s", "/cmd")}
+        return write_typed_bag(tmp_dir / "b.mcap", kinds, [
+            (i * 100_000_000, t, {"a": 1.0, "b": v}) for i, v in enumerate(values) for t in kinds])
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e300])
+    def test_the_fields_are_named_once(self, tmp_dir, fake_lerobot, caplog, value):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = BagFrame(self._bag(tmp_dir, [0.5, value, 0.5]))
+        export_lerobot([bag, bag], ["/s", "/cmd"], tmp_dir / "lr", fps=10, action_topics=["/cmd"])
+        [said] = [r.getMessage() for r in caplog.records if "NaN" in r.getMessage()]
+        assert said.startswith("The recording has NaN or infinity in s/b, cmd/b, and so does the dataset.")
+
+    def test_nothing_said_without_one(self, tmp_dir, fake_lerobot, caplog):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        export_lerobot([BagFrame(self._bag(tmp_dir, [0.5, 2.5]))], ["/s"], tmp_dir / "lr", fps=10)
+        assert "NaN" not in caplog.text
+
+
 class TestActionTopics:
     """A policy needs an observation beside each action."""
 

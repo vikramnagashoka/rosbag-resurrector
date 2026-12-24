@@ -244,10 +244,11 @@ def _export_leftovers(
 ) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
     fields a table can't hold, with a ``note`` on what gets them. And whether
-    it ``replaced`` an earlier export there. ``topics_of`` maps a topic to its
+    it ``replaced`` an earlier export there, and the files of earlier ones
+    still ``beside`` it. ``topics_of`` maps a topic to its
     view, ``others`` to the names of the other bags that have it."""
     from resurrector.core.export import left_out_text
-    from resurrector.core.output_folder import read_listing
+    from resurrector.core.output_folder import files_beside, read_listing
 
     listing = read_listing(output)
     return {
@@ -257,6 +258,7 @@ def _export_leftovers(
             for t, fields in listing.get("fields_left_out", {}).items() if t in topics_of
         ],
         "replaced": listing.get("replaced", False),
+        "beside": files_beside(listing),
     }
 
 

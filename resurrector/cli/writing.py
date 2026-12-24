@@ -64,7 +64,10 @@ def writing(output: Path, what: str, *, option: str = "-o") -> Iterator[None]:
             yield
     except KeyboardInterrupt as e:
         signum = getattr(e, "signum", signal.SIGINT)
-        err_console.print(f"[yellow]{what} stopped. Nothing was written to {rich_escape(str(output))}.[/yellow]")
+        finished = getattr(e, "finished", None)  # it came while the files moved to their names
+        err_console.print(
+            f"[yellow]{what} stopped. Nothing was written to {rich_escape(str(output))}.[/yellow]" if finished is None
+            else f"[yellow]{what} was finished when it was stopped. It is in {rich_escape(str(finished))}.[/yellow]")
         raise typer.Exit(128 + signum)
     except EarlierExportError:
         raise  # not a disk that refused: the command says what is in the way
@@ -107,11 +110,10 @@ def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     """Why ``output`` couldn't be written, and what to do."""
     if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
         return f"Can't write to {output}: the disk is full. Free some space, or choose another place with {option}."
-    # The folder that refused, not the hidden one inside it. A single file is
-    # written beside the output first, as .run.mcap.partial or .run.partial.mp4.
+    # The folder that refused, not the hidden one inside it or beside the
+    # file: .resurrector-partial-12ab, .run.mcap.12ab.partial, .demo.mcap.12ab.tmp.
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
-    hidden = ".resurrector-partial-" in str(named) or (
-        named.parent == output.parent and named.name.startswith(f".{output.stem}."))
+    hidden = any(p.startswith(".") and ("partial" in p or p.startswith(f".{output.name}.")) for p in named.parts)
     where = output if hidden else named
     return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
 

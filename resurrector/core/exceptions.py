@@ -763,12 +763,20 @@ class DatasetExistsError(ResurrectorError, ValueError):
     version the dataset already has.
 
     A ``ValueError``. The dashboard answers it with a 409.
+
+    ``taken`` is the name that is there if it differs, in upper and lower
+    case only: on macOS and Windows both would export to one folder.
     """
 
-    def __init__(self, name: str, version: str | None = None):
+    def __init__(self, name: str, version: str | None = None, taken: str | None = None):
         self.name = name
         self.version = version
-        if version is None:
+        if taken not in (None, name if version is None else version):
+            of = f"Dataset '{name}' has a version" if version is not None else "There is a dataset"
+            self.message = (f"{of} '{taken}' already, and on macOS and Windows '{name if version is None else version}' "
+                            f"would export to the same folder. Choose a name that differs in more than upper and "
+                            f"lower case.")
+        elif version is None:
             self.message = f"Dataset '{name}' already exists"
         else:
             self.message = f"Dataset '{name}' already has version '{version}'"
@@ -888,8 +896,9 @@ class NotADatasetError(ResurrectorError, ValueError):
 
 
 class PublishError(ResurrectorError):
-    """Hugging Face refused or never got an upload. The message says what
-    to do about it; the dataset folder is untouched but for its card."""
+    """Hugging Face refused or never got an upload, or the dataset folder
+    has a README.md of its own where the card goes. The message says what to
+    do about it; the folder is untouched but for its card."""
 
 
 class ContractError(ResurrectorError, ValueError):

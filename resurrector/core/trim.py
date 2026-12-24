@@ -30,8 +30,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
-from resurrector.core.export import first_missing_dir, refuse_to_overwrite_source, remove_empty_dirs
-from resurrector.core.output_folder import refuse_to_replace_file
+from resurrector.core.export import refuse_to_overwrite_source
+from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
@@ -159,9 +159,6 @@ def trim_to_mcap(
     if missing := [t for t in topics or [] if t not in known]:
         raise TopicNotFoundError(missing, known, source)
     refuse_to_replace_file(output, overwrite)
-    created = first_missing_dir(output.parent)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    partial = output.with_name(f".{output.name}.partial")
     bag_start_ns = metadata.start_time_ns
     target_start_ns = bag_start_ns + round(start_sec * 1e9)
     target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
@@ -175,7 +172,7 @@ def trim_to_mcap(
     # path attribute so we read from the converted file.
     mcap_path = parser.path
 
-    try:
+    with output_file(output, overwrite) as partial:
         with open(mcap_path, "rb") as src_f, open(partial, "wb") as dst_f:
             reader = _reader(src_f)
             writer = Writer(dst_f)
@@ -232,17 +229,12 @@ def trim_to_mcap(
         past_the_end = target_start_ns > metadata.end_time_ns
         if written == len(carried) and (past_the_end or not carried or len(latched) < len(src_channel_to_dst)):
             raise EmptyExportError(list(topics or known), source)
-        os.replace(partial, output)
-        if carried:
-            logger.warning(
-                "%s starts with the latest %s from before %.3f s, as a recording started there would.",
-                output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})),
-                start_sec,
-            )
-    finally:
-        partial.unlink(missing_ok=True)
-        remove_empty_dirs(output.parent, created)
 
+    if carried:
+        logger.warning(
+            "%s starts with the latest %s from before %.3f s, as a recording started there would.",
+            output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})), start_sec,
+        )
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",
         source.name, start_sec, end_sec, output, written,
@@ -339,27 +331,24 @@ def _export_one_file(sliced, topics: list[str], format: str, output: Path, overw
     from resurrector.core.export import ExportError, Exporter, check_export
 
     topics = check_export(sliced, topics, format, None)
-    refuse_to_replace_file(output, overwrite)
-    created = first_missing_dir(output.parent)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    # Beside the file, so the move is within one disk: whole or not at all.
-    stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
-
-    def place() -> None:
-        [written] = stage.iterdir()
-        if output.is_dir():
-            shutil.rmtree(output)  # an older Zarr store: trim_target takes no other folder for a file
-        os.replace(written, output)
-
-    try:
+    failed = None
+    with output_file(output, overwrite) as partial:
+        # The writers name the files themselves. This one's folder is beside
+        # it, so that the move is within one disk.
+        stage = Path(tempfile.mkdtemp(prefix=f"{partial.name}-", dir=output.parent))
         try:
-            Exporter()._write(sliced, topics, format, stage, name=output.stem)
-        except ExportError as e:  # some columns failed; the file has the rest
-            place()
-            e.__init__(e.failures, output, e.format)
-            raise
-        place()
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-        remove_empty_dirs(output.parent, created)
+            try:
+                Exporter()._write(sliced, topics, format, stage, name=output.stem)
+            except ExportError as e:  # some columns failed; the file has the rest
+                if os.path.lexists(output):  # and the one that is there may have all
+                    e.withhold(output)
+                    raise
+                failed = e
+            [written] = stage.iterdir()
+            os.rename(written, partial)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    if failed is not None:
+        failed.__init__(failed.failures, output, failed.format)
+        raise failed
     return output

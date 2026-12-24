@@ -564,6 +564,14 @@ def _resample_topics(
     return np.concatenate(blocks, axis=1).astype(np.float32), names
 
 
+def _not_finite(ep: _Episode) -> list[str]:
+    """The state and action fields with a NaN or an infinity at some frame."""
+    return [
+        name for values, names in ((ep.state, ep.state_names), (ep.action, ep.action_names)) if values is not None
+        for name, whole in zip(names, np.isfinite(values).all(axis=0)) if not whole
+    ]
+
+
 def _float32_rounds(values: pl.Series) -> bool:
     """Whether float32 changes any of these integers: it holds one exactly
     if what is left after dividing out the twos is under 2**24."""
@@ -899,6 +907,7 @@ def write_lerobot(
         plans: list[_Episode] = []
         contents = []
         rounded: dict[str, None] = {}
+        not_finite: dict[str, None] = {}
         skipped = []
         for i, (bag, (bf, topics)) in enumerate(zip(names, episodes)):
             try:
@@ -910,6 +919,7 @@ def write_lerobot(
                 skipped.append(i)
                 continue
             rounded.update(dict.fromkeys(ep.rounded))
+            not_finite.update(dict.fromkeys(_not_finite(ep)))
             if plans:
                 ep = _match_field_order(ep, (plans[0].state_names, plans[0].action_names))
             shapes = {}
@@ -931,6 +941,12 @@ def write_lerobot(
             logger.warning(
                 "LeRobot keeps numbers as float32, which rounds whole numbers beyond +/-2**24 (16777216). Rounded "
                 "here: %s. Export to Parquet to keep them exact.", _some(list(rounded)),
+            )
+        if not_finite:
+            logger.warning(
+                "The recording has NaN or infinity in %s, and so does the dataset. LeRobot's mean and std of such a "
+                "field are NaN, which turns every value it normalizes into NaN. Leave that topic out if you don't "
+                "need it.", _some(list(not_finite)),
             )
 
         try:

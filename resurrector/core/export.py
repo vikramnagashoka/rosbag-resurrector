@@ -576,9 +576,14 @@ class ExportError(ResurrectorError):
     ``late_column`` and ``untyped_first_chunk``. It never suggests the
     format the file already is. The CLI and the dashboard show
     ``str(error)`` as it is.
+
+    Where the file would have replaced an earlier export, which may have
+    been whole, nothing is written and the message says so (:meth:`withhold`).
     """
 
-    def __init__(self, failures: list[ExportColumnFailure], output: Path, format: str | None = None):
+    def __init__(
+        self, failures: list[ExportColumnFailure], output: Path, format: str | None = None, *, withheld: bool = False,
+    ):
         self.failures = failures
         self.output = output
         self._format = format
@@ -592,6 +597,9 @@ class ExportError(ResurrectorError):
             f"{reasons}\n"
             f"{self._file_sentence()} The export stopped there, so any later "
             "topics, splits or bags were not exported."
+        ) if not withheld else (
+            f"{len(failures)} column(s) could not be written:\n{reasons}\n"
+            f"Nothing was written, so the earlier export in {output} is as it was."
         )
         for advice in self._advice():
             message += " " + advice
@@ -600,6 +608,10 @@ class ExportError(ResurrectorError):
     def move(self, src: Path, dst: Path) -> None:
         """Name the file by where it is now: it was written in ``src``, which was moved to ``dst``."""
         self.__init__(self.failures, dst / Path(self.output).relative_to(src), self._format)
+
+    def withhold(self, kept: Path) -> None:
+        """Say that the file isn't there, because ``kept`` holds an earlier export."""
+        self.__init__(self.failures, kept, self.format, withheld=True)
 
     @property
     def format(self) -> str | None:
@@ -782,9 +794,13 @@ class Exporter:
                 of :meth:`BagFrame.sync`, for ``sync=True``.
             overwrite: Replace what is in the way (another recording's
                 export, a file no export wrote or that was changed since)
-                and remove an earlier export's files that this one doesn't
-                write, instead of raising ``EarlierExportError``. Files
-                under other names that no export wrote are never removed.
+                and remove an earlier export's files that can't stay
+                beside this one's, instead of raising
+                ``EarlierExportError``. Files under other names that no
+                export wrote are never removed.
+
+        Exports of the same recording add up: one topic at a time, or
+        Parquet and then CSV, can go to one folder.
 
         Each unsynced topic's file is named after it (``/imu/data`` ->
         ``imu_data.<ext>``). Topics that would share a file (``/a/b`` and
@@ -803,9 +819,9 @@ class Exporter:
         Raises:
             EarlierExportError: ``output_dir`` holds an export of another
                 recording, a file this one would write that isn't the
-                earlier export's own, or files this one doesn't write, and
-                ``overwrite`` is False (a ``FileExistsError``). Raised
-                before anything is written.
+                earlier export's own, or one made with other settings that
+                this one would replace in part, and ``overwrite`` is False
+                (a ``FileExistsError``). Raised before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
             LargeTopicError: If ``format == "numpy"`` and a topic has
@@ -847,14 +863,15 @@ class Exporter:
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"])
         topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
         output_path = user_path(output_dir)
-        about = export_about(format, topics, [bag_frame])
+        about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
+        if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
+            about["settings"] = _table_settings(topics, **settings)
         with output_folder(
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
             about=about, alone=format == "lerobot",
         ) as folder:
             empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
             about["skipped_topics"] = skipped_topics(empty)
-            about["tables"] = export_tables(topics, format, settings["sync"])
             about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         return output_path
 
@@ -1092,7 +1109,7 @@ class Exporter:
             import cv2
         except ImportError:
             raise MissingExtraError("vision-lite", "Video export", "OpenCV")
-        from resurrector.core.output_folder import refuse_to_replace_file
+        from resurrector.core.output_folder import output_file, refuse_to_replace_file
 
         if fps is not None and not fps > 0:
             raise ValueError(f"fps must be more than 0, not {fps}")
@@ -1100,10 +1117,9 @@ class Exporter:
         first = next(frames, None)
         if first is None:
             raise ValueError(_no_frames(topic_view))
-        output_file = user_path(output_path)
-        refuse_to_overwrite_source(output_file, topic_view._bag_path)
-        refuse_to_replace_file(output_file, overwrite)
-        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output = user_path(output_path)
+        refuse_to_overwrite_source(output, topic_view._bag_path)
+        refuse_to_replace_file(output, overwrite)
         if fps is None:
             fps = (_recorded_rate(topic_view) or 30.0) / every_n
         limits = None
@@ -1111,32 +1127,53 @@ class Exporter:
             ranges = [r for _, a in _pick_frames(topic_view, every_n, max_frames) if (r := value_range(a))]
             limits = (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else None
 
-        # A stopped or failed export must not leave a file that looks finished.
-        partial = output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
         h, w = first[1].shape[:2]
-        partial.touch()  # a folder that can't be written to is an error that says so; OpenCV's doesn't
-        writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
         count = 0
-        try:
-            if not writer.isOpened():
-                raise ValueError(
-                    f"OpenCV can't write {output_file.name!r} with codec {codec!r}. Give the file an .mp4 name."
-                )
-            for ts, arr in itertools.chain([first], frames):
-                arr = to_display(arr, limits)
-                bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
-                if bgr.shape[:2] != (h, w):
-                    bgr = cv2.resize(bgr, (w, h))  # the camera's resolution changed; a video has one size
-                writer.write(bgr)
-                count += 1
-            writer.release()
-            os.replace(partial, output_file)
-        finally:
-            writer.release()
-            partial.unlink(missing_ok=True)
+        with output_file(output, overwrite, suffix=True) as partial:
+            partial.touch()  # a folder that can't be written to is an error that says so; OpenCV's doesn't
+            writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
+            try:
+                if not writer.isOpened():
+                    raise ValueError(
+                        f"OpenCV can't write {output.name!r} with codec {codec!r}. Give the file an .mp4 name."
+                    )
+                for ts, arr in itertools.chain([first], frames):
+                    arr = to_display(arr, limits)
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
+                    if bgr.shape[:2] != (h, w):
+                        bgr = cv2.resize(bgr, (w, h))  # the camera's resolution changed; a video has one size
+                    writer.write(bgr)
+                    count += 1
+            finally:
+                writer.release()
+            _check_video(partial, count)
 
-        logger.info("Exported %d frames as video to %s", count, output_file)
-        return output_file
+        logger.info("Exported %d frames as video to %s", count, output)
+        return output
+
+
+def _check_video(path: Path, count: int) -> None:
+    """Raise unless ``path`` is a video of ``count`` frames. OpenCV's writer
+    returns nothing, on a full disk either, and what it leaves then doesn't
+    open."""
+    import cv2
+
+    video = cv2.VideoCapture(str(path))
+    try:
+        found = int(video.get(cv2.CAP_PROP_FRAME_COUNT)) if video.isOpened() else 0
+        if found and found != count:  # some containers only have an estimate
+            found = sum(1 for _ in iter(video.grab, False))
+    finally:
+        video.release()
+    if found == count:
+        return
+    try:
+        full = shutil.disk_usage(path.parent).free < 16 * 1024 * 1024  # it may have room again for a last block
+    except OSError:
+        full = False
+    if full:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+    raise OSError(errno.EIO, f"OpenCV wrote {found} of {count} frames", str(path))
 
 
 def frames_name(view) -> str:
@@ -1347,6 +1384,15 @@ def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]
             if fields := fields_left_out(bf[topic], format):
                 found[topic] = {**fields, **found.get(topic, {})}
     return found
+
+
+def _table_settings(topics: Sequence[str], sync=False, downsample_hz=None, **settings) -> dict:
+    """What decides the rows of a table export's files, for its listing.
+    Exports that differ in it don't replace part of each other."""
+    if not (sync and len(topics) > 1):
+        return {"downsample_hz": downsample_hz}
+    return {"downsample_hz": downsample_hz, "sync": [
+        settings.get(k) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary")]}
 
 
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:

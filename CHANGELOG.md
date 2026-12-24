@@ -91,11 +91,17 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   of the topic. An empty bag scores 0. Impossible log times, and one time
   for every message, are errors. Rescan to update the scores in your index.
 - **Exports**: an export appears whole or not at all. Exporting the same
-  recording again replaces its files; another recording's export, or a file
-  you put there or changed, stops it unless you pass `--overwrite`. Without
-  `-o` at a terminal, a second recording goes to `./export-<bag name>`. The
-  folder holds a hidden `.resurrector-export.json` that lists what was
-  written.
+  recording again replaces its files, and another topic or format goes
+  beside them. Another recording's export, or a file you put there or
+  changed, stops it unless you pass `--overwrite`. So does a folder that
+  0.9.0 exported to: the first export there needs `--overwrite` once.
+  Without `-o` at a terminal, a second recording goes to
+  `./export-<bag name>`. The folder holds a hidden
+  `.resurrector-export.json` that lists what was written.
+- **`publish`** stops when the folder has a `README.md` you wrote, where the
+  dataset card goes. Rename it, and it is uploaded beside the card.
+- **Dataset and version names** that differ only in upper and lower case are
+  refused: they are one folder on macOS and Windows.
 - **LeRobot rate**: a whole number of frames per second.
 - **`contract init`** needs `--overwrite` to replace a contract.
 - **RLDS and LeRobot**: an RLDS export is a dataset folder

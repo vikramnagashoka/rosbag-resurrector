@@ -262,7 +262,7 @@ class TestCli:
         (["--split", "train"], None, 2,
          "Invalid --split entry 'train'; expected NAME=RATIO (e.g. train=0.8)"),
         (["--split", "train=most"], None, 2,
-         "--split 'train=most': ratio must be numeric"),
+         "--split 'train=most': the ratio must be a number"),
         (["--split", "train=1.0", "--split-strategy", "stratified"], None, 1,
          "Export failed: The stratified split isn't implemented. Use 'time' or 'random'."),
         ([], FileExistsError("/data/out/imu_data.csv already exists"), 1,
@@ -833,6 +833,6 @@ class TestApi:
         body = r.json()
         [left] = body.pop("fields_left_out")
         assert body == {
-            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "notes": []}
+            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "beside": [], "notes": []}
         assert left["topic"] == "/imu/data" and all(f.endswith("_covariance") for f in left["fields"])
         assert (out / "imu_data.csv").is_file()

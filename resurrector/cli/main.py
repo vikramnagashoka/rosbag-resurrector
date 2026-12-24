@@ -1134,9 +1134,9 @@ def export(
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
         help="Replace what is in the way in the output directory (another "
-             "bag's export, files of your own with the same names) and remove "
-             "an earlier export's files this one doesn't write, instead of "
-             "stopping. Your files under other names stay. e.g. --overwrite",
+             "bag's export, files of your own with the same names, an export "
+             "of this bag with other settings) instead of stopping. Your files "
+             "under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -1268,7 +1268,8 @@ def export(
             try:
                 split_dict[k.strip()] = float(v.strip())
             except ValueError:
-                err_console.print(f"[red]--split {rich_escape(repr(item))}: ratio must be numeric[/red]")
+                err_console.print(f"[red]--split {rich_escape(repr(item))}: the ratio must be a number. Pass --split "
+                                  f"once for each split: --split train=0.8 --split val=0.2[/red]", soft_wrap=True)
                 raise typer.Exit(2)
 
     # Errors go to stderr, unwrapped: an ExportError has one failed column
@@ -1335,10 +1336,13 @@ def export(
 
 
 def _say_exported(output: Path) -> None:
-    from resurrector.core.output_folder import read_listing
+    from resurrector.core.output_folder import files_beside, read_listing, some
 
-    instead = ", in place of the earlier export there" if read_listing(output).get("replaced") else ""
-    console.print(f"[green]Exported to {rich_escape(str(output))}[/green]{instead}", soft_wrap=True)
+    listing = read_listing(output)
+    instead = ", in place of the earlier export there" if listing.get("replaced") else ""
+    beside = f" Beside it, from earlier exports: {rich_escape(some(there))}." if (there := files_beside(listing)) else ""
+    console.print(f"[green]Exported to {rich_escape(str(output))}[/green]{instead}{'.' if beside else ''}{beside}",
+                  soft_wrap=True)
 
 
 def _export_failed(e: Exception) -> None:
@@ -1475,6 +1479,14 @@ def publish(
                 f"[dim]QC: {report.n_errors} error(s), "
                 f"{report.n_warnings} warning(s) across {report.n_bags} bag(s)[/dim]"
             )
+            issues = sorted((i for i in report.all_issues if i.severity in ("error", "warning")),
+                            key=lambda i: i.severity)
+            for issue in issues[:5]:
+                where = " ".join(filter(None, (issue.bag and Path(issue.bag).name, issue.topic)))
+                console.print(f"[dim]  {rich_escape(f'{issue.severity}: {where}: ' if where else f'{issue.severity}: ')}"
+                              f"{rich_escape(issue.message)}[/dim]", soft_wrap=True)
+            if len(issues) > 5:
+                console.print(f"[dim]  and {len(issues) - 5} more: resurrector qc lists them all[/dim]")
         else:
             console.print("[dim]QC skipped — no resolvable source bags in config.[/dim]")
 

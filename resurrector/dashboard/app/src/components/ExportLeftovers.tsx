@@ -26,6 +26,11 @@ function skippedTopics(skipped: Leftovers['skipped_topics']): string[] {
   })
 }
 
+function someOf(names: string[]): string {
+  const more = names.length - 5
+  return names.slice(0, 5).join(', ') + (more > 0 ? ` and ${more} more` : '')
+}
+
 /** The success toast, which may be all that's left on screen: where the
  * files went and, in short, what isn't in them. */
 export function exportedMessage(output: string, r: Leftovers): string {
@@ -46,7 +51,11 @@ export default function ExportLeftovers({ result, className, style }: {
 }) {
   const skipped = skippedTopics(result.skipped_topics)
   const [shown, more] = useFirstFew(result.fields_left_out, 5, 'topics with fields left out')
-  const notes = [...(result.replaced ? ['Took the place of the earlier export there.'] : []), ...(result.notes ?? [])]
+  const notes = [
+    ...(result.replaced ? ['Took the place of the earlier export there.'] : []),
+    ...(result.beside?.length ? [`Beside it, from earlier exports: ${someOf(result.beside)}.`] : []),
+    ...(result.notes ?? []),
+  ]
   if (!skipped.length && !result.fields_left_out.length && !notes.length) return null
   return (
     <div className={className} style={{ overflowWrap: 'anywhere', ...style }} data-testid="export-leftovers">

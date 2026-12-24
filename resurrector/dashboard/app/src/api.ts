@@ -394,6 +394,8 @@ export interface ExportLeftovers {
   fields_left_out: { topic: string; fields: string[]; note: string }[]
   // It took the place of an earlier export in that folder.
   replaced?: boolean
+  // Files of earlier exports of this recording that are still in the folder.
+  beside?: string[]
   // Anything else to know: numbers that were rounded, a bag modified since
   // its dataset version was made.
   notes?: string[]

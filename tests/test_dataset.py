@@ -1121,6 +1121,43 @@ def test_export_is_whole_when_the_disk_is_full_at_the_end(mgr, healthy_bag, tmp_
     assert "disk" in caplog.text and "has it open" not in caplog.text
 
 
+class TestNamesThatDifferOnlyInCase:
+    """v1 and V1 are one folder on macOS and Windows: exporting the second
+    replaced the first one's files."""
+
+    def test_refused_when_they_are_made(self, tmp_path):
+        from resurrector.core.dataset import DatasetExistsError
+        from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+        bag = generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.5))
+        mgr = DatasetManager(tmp_path / "i.db")
+        try:
+            mgr.create("Pick")
+            mgr.create_version("Pick", "v1", [BagRef(str(bag))])
+            with pytest.raises(DatasetExistsError, match="There is a dataset 'Pick' already.*'pick' would export"):
+                mgr.create("pick")
+            with pytest.raises(DatasetExistsError, match="has a version 'v1' already.*'V1' would export"):
+                mgr.create_version("Pick", "V1", [BagRef(str(bag))])
+            with pytest.raises(DatasetExistsError, match="Dataset 'Pick' already has version 'v1'"):
+                mgr.create_version("Pick", "v1", [BagRef(str(bag))])
+        finally:
+            mgr.close()
+
+    def test_two_from_before_do_not_replace_each_other(self, tmp_path):
+        from resurrector.core.exceptions import EarlierExportError
+        from resurrector.core.output_folder import output_folder
+
+        def put(version):
+            with output_folder(tmp_path / "d", ["a.csv"], about={"dataset": "d", "version": version}) as folder:
+                (folder / "a.csv").write_text(version)
+
+        put("v1")
+        put("v1")
+        with pytest.raises(EarlierExportError, match="holds version v1 of dataset d"):
+            put("V1")
+        assert (tmp_path / "d" / "a.csv").read_text() == "v1"
+
+
 class TestDatasetExportRoute:
     @pytest.fixture
     def client(self, tmp_dir, healthy_bag, monkeypatch):
