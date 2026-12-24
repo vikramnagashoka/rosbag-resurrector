@@ -1649,10 +1649,7 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
         raise HTTPException(400, "No filename provided")
     if Path(name).suffix.lower() not in BAG_EXTENSIONS:
         raise HTTPException(
-            400,
-            f"Unsupported file type '{Path(name).suffix}'. "
-            f"Expected one of: {', '.join(sorted(BAG_EXTENSIONS))}",
-        )
+            400, f"{name} isn't a bag. Pick a file that ends in {', '.join(sorted(BAG_EXTENSIONS))}.")
 
     # Unique subdir per upload avoids clobbering same-named files and lets
     # scan_path target exactly this one bag. Base defaults to the home cache
@@ -1675,11 +1672,11 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
                 wrote += len(chunk)
     except Exception as e:
         shutil.rmtree(dest_dir, ignore_errors=True)
-        raise HTTPException(500, f"Failed to save upload: {e}")
+        raise HTTPException(500, f"Couldn't save {name}: {e}")
 
     if wrote == 0:
         shutil.rmtree(dest_dir, ignore_errors=True)
-        raise HTTPException(400, "Empty upload — no bytes received")
+        raise HTTPException(400, f"{name} is empty (0 bytes).")
 
     try:
         return await asyncio.to_thread(_index_upload, dest)
@@ -1694,14 +1691,27 @@ def _index_upload(path: Path) -> dict[str, Any]:
 
     scanned = scan_path(path)
     if not scanned:
-        raise HTTPException(400, "Uploaded file is not a readable bag")
+        raise HTTPException(400, f"{path.name} isn't a readable bag.")
     try:
         bag_id, _ = index_bag(_get_index, scanned[0])
     except duckdb.Error:
         raise  # another process has the index: nothing wrong with the bag
     except Exception as e:
-        raise HTTPException(422, _classify_scan_error(scanned[0].path, e)["error"])
+        raise HTTPException(422, _upload_problem(path, e))
     return _indexed_bag(bag_id)
+
+
+def _upload_problem(path: Path, exc: Exception) -> str:
+    """What's wrong with an uploaded file, by the name it has on the user's
+    side: the copy at ``path`` is deleted, so a command can't use it."""
+    problem = _classify_scan_error(path, exc)["error"]
+    for ours, theirs in ((shlex.quote(str(path)), shlex.quote(path.name)), (str(path), path.name)):
+        problem = problem.replace(ours, theirs)
+    if problem.startswith("it "):
+        problem = f"{path.name} {problem[3:]}"
+    elif path.name not in problem:
+        problem = f"{path.name}: {problem}"
+    return problem if problem.endswith((".", "fixed.mcap")) else f"{problem}."
 
 
 # ============================================================================
@@ -3379,8 +3389,11 @@ def get_camera_frame_at(
     time_ns: int | None = Query(default=None, description="Target timestamp ns"),
     t_sec: float | None = Query(
         default=None, description="Target time in seconds from the bag's start, instead of time_ns"),
+    frame: int | None = Query(
+        default=None, ge=0, description="A frame's number, counted from 0, to get its time instead"),
 ) -> dict[str, Any]:
-    """Return the frame_index nearest to ``time_ns`` (or ``t_sec``) for an image topic.
+    """Return the frame_index nearest to ``time_ns`` (or ``t_sec``) for an image
+    topic, or the time of frame number ``frame``.
 
     Used by the SceneViewer's camera-image overlay to keep the displayed
     frame synced to the time slider. Frontend then fetches the actual
@@ -3392,8 +3405,8 @@ def get_camera_frame_at(
     difference frame_time - target_time, useful for "frame is N ms old"
     UI hints).
     """
-    if (time_ns is None) == (t_sec is None):
-        raise HTTPException(422, "Give the time to look for as t_sec or time_ns")
+    if sum(given is not None for given in (time_ns, t_sec, frame)) != 1:
+        raise HTTPException(422, "Give the time to look for as t_sec or time_ns, or a frame number as frame")
     from resurrector.ingest.frame_index import (
         IMAGE_TOPIC_TYPES, build_frame_offsets,
     )
@@ -3419,6 +3432,12 @@ def get_camera_frame_at(
             build_frame_offsets(index, int(bag_id), bag["path"], topics=[topic])
 
         bag_start = int(bag["start_time_ns"] or 0)
+        if frame is not None:
+            time_ns = index.get_frame_timestamp(int(bag_id), topic, frame)
+            if time_ns is None:
+                raise HTTPException(
+                    404, f"Topic {topic!r} has no frame {frame}. It has {index.count_frames(int(bag_id), topic)}, counted from 0.")
+            return {"frame_index": frame, "frame_time_ns": time_ns, "t_sec": bag_seconds(time_ns, bag_start), "dt_ns": 0}
         if time_ns is None:
             try:
                 time_ns = bag_start + round(t_sec * 1e9)

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../../api'
-import { fmtSec } from '../../lib/format'
 import { useFrameError } from '../../lib/useFrameError'
+import { useFrameLine } from '../../lib/useFrameLine'
 
 // `image` cell body: a camera-frame viewer with a scrubber over the topic's
 // frames. On shared time it shows the frame recorded nearest the linked
@@ -20,14 +20,14 @@ export default function ImageCell({
   onSetFrame: (n: number) => void
 }) {
   const target = following && cursor != null ? cursor : null
-  const [atCursor, setAtCursor] = useState<{ topic: string; frame: number; tSec: number } | null>(null)
+  const [atCursor, setAtCursor] = useState<{ topic: string; frame: number } | null>(null)
   useEffect(() => {
     if (bagId == null || !topic || target === null) return
     let cancelled = false
     // The cursor moves with the mouse; ask once it rests for a moment.
     const timer = window.setTimeout(() => {
       api.getCameraFrameAtSec(bagId, topic, target)
-        .then(r => { if (!cancelled) setAtCursor({ topic, frame: r.frame_index, tSec: r.t_sec }) })
+        .then(r => { if (!cancelled) setAtCursor({ topic, frame: r.frame_index }) })
         .catch(() => { /* keep the frame that's there */ })
     }, 60)
     return () => { cancelled = true; window.clearTimeout(timer) }
@@ -38,6 +38,7 @@ export default function ImageCell({
   const idx = Math.min(followed ? followed.frame : frame, maxIdx)
   const src = bagId == null || !topic ? '' : api.frameUrl(bagId, topic, idx, 480)
   const { error, onError } = useFrameError(src)
+  const line = useFrameLine(bagId, frameCount ? topic : undefined, idx, maxIdx)
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No image topic on this bag.</div>
   if (frameCount === 0) return <div className="nb-cell-loading">{topic} has no frames in this bag.</div>
@@ -62,12 +63,8 @@ export default function ImageCell({
         />
         <span className="nb-image-count">
           {target !== null
-            ? (
-              <span className="nb-image-follow">
-                ↳ following linked cursor{followed && `: frame ${idx} at ${fmtSec(followed.tSec)}`}
-              </span>
-            )
-            : `frame ${idx} / ${maxIdx}`}
+            ? <span className="nb-image-follow">↳ following linked cursor{followed && `: ${line}`}</span>
+            : line}
         </span>
       </div>
     </div>

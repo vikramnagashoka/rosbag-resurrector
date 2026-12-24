@@ -822,7 +822,7 @@ test.describe('Frame search results', () => {
     await card.click()
     await expect(page).toHaveURL(/\/classic\/bag\/999\?topic=%2Fcamera%2Ffront&frame=86$/)
     await expect(page.getByText(`Image Viewer — ${CAMERA}`)).toBeVisible()
-    await expect(page.getByText('Frame 87 / 200')).toBeVisible()
+    await expect(page.getByText('frame 86 / 199')).toBeVisible()
     await expect(page.getByAltText('Frame 86')).toHaveAttribute('src', /\/frame\/86\?/)
 
     await page.goBack()

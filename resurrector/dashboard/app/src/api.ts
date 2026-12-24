@@ -635,6 +635,8 @@ export const api = {
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
       { query: { topic, t_sec: tSec } },
     ),
+  getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
+    request<{ t_sec: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
   getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
     request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,

@@ -118,7 +118,7 @@ test.describe('notebook: the bag’s time axis', () => {
     const box = await plot.locator('.nb-chart-wrap').boundingBox()
     await page.mouse.move(box!.x + box!.width * 0.5, box!.y + 40)
     // 1 Hz frames: the one at 14 s is number 14.
-    await expect(camera.locator('.nb-image-follow')).toHaveText(/frame 14 at 14\.00s/)
+    await expect(camera.locator('.nb-image-follow')).toHaveText(/frame 14 \/ 19 at 14\.00s/)
   })
 })
 
@@ -272,6 +272,9 @@ test.describe('notebook: what was recorded', () => {
     const cell = await run(page, 'bf["/cam_a"].frame(10)')
     await expect(cell.getByRole('alert')).toHaveText(/Frame 10 on '\/cam_a' is damaged/, { timeout: 10_000 })
     await cell.getByLabel('Frame scrubber').fill('11')
+    // The same count and time as the Explorer's Images tab, and the command's.
+    await expect(cell.locator('.nb-image-count')).toHaveText(/^frame 11 \/ \d+ at \d+\.\d\ds$/)
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf["/cam_a"].frame(11)')
     const picture = cell.locator('.nb-image-frame img')
     await expect(picture).toBeVisible()
     await expect(cell.getByRole('alert')).toHaveCount(0)
@@ -797,8 +800,9 @@ test.describe('classic Explorer', () => {
     await expect(page.getByText(/Frame 10 on '\/cam_a' is damaged/)).toBeVisible()
     await page.getByRole('button', { name: 'Next' }).click()
     await expect(page.getByAltText('Frame 11')).toBeVisible()
+    await expect(page.getByText(/^frame 11 \/ \d+ at \d+\.\d\ds$/)).toBeVisible()
     await topicRow(page, '/cam_b').click()
-    await expect(page.getByText('Frame 1 / 20')).toBeVisible()
+    await expect(page.getByText('frame 0 / 19 at 0.00s')).toBeVisible()
   })
 
   test('keyboard: pick a topic, open and close a dialog', async ({ page }) => {
