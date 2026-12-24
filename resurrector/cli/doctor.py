@@ -478,17 +478,26 @@ def _ros2_writes_mcap(ros2: str) -> bool:
 
 
 def _check_ros2_converter() -> CheckResult:
-    from resurrector.ingest.convert import ros2_mcap_plugin, ros2_setup
+    from resurrector.core.invocation import shell_line
+    from resurrector.ingest.convert import UV_INSTALL, ros2_mcap_plugin, ros2_setup, rosbags_convert
 
     feature = "ROS 2 .db3 bags"
     path = shutil.which("ros2")
     if not path:
-        setup = ros2_setup()
-        return CheckResult(
-            feature, "warn", "needs ROS 2, and ros2 isn't on PATH",
-            f"source {setup}" if setup else
-            "Install ROS 2 and source its setup.bash (https://docs.ros.org/en/jazzy/Installation.html), or "
-            "open the bag once on a machine that has it", tier="optional")
+        detail = "needs ROS 2, and ros2 isn't on PATH"
+        if setup := ros2_setup():
+            return CheckResult(feature, "warn", detail, f"source {setup}", tier="optional")
+        install, argv = rosbags_convert()
+        convert = f"{shell_line(argv)} --src RECORDING --dst NEW_FOLDER --dst-storage mcap"
+        note = [f"Then, to convert a .db3 recording without ROS 2: {convert}" if install else
+                "rosbags-convert needs no ROS 2. Open the new folder afterwards.",
+                "A .db3 from before ROS 2 Iron holds no message definitions: add --src-typestore ros2_humble (the ROS 2 "
+                "that recorded it). Only ROS's own message types convert."]
+        if argv[0] == "uvx" and not shutil.which("uvx"):
+            note.append(f"uvx comes with uv: {UV_INSTALL}")
+        note.append("With ROS 2 installed and sourced, .db3 recordings open directly: "
+                    "https://docs.ros.org/en/jazzy/Installation.html")
+        return CheckResult(feature, "warn", detail, install or convert, tier="optional", note="\n".join(note))
     if not _ros2_writes_mcap(path):
         return CheckResult(feature, "warn", f"ros2 at {path} can't write MCAP yet",
                            f"sudo apt install {ros2_mcap_plugin()}", tier="optional")

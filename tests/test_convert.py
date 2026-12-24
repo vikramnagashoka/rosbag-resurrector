@@ -6,9 +6,11 @@ The converters here are small scripts that stand in for ``mcap`` and
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import textwrap
 from contextlib import closing
@@ -157,6 +159,25 @@ def db3_folder(root: Path, *files: str) -> Path:
     return bag
 
 
+def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
+    """A small rosbag2 folder: as ROS 2 Iron writes it, or as Humble does, without definitions."""
+    from rosbags.rosbag2 import StoragePlugin, Writer
+    from rosbags.typesys import Stores, get_typestore
+
+    store = get_typestore(Stores.ROS2_HUMBLE)
+    float64 = store.types["std_msgs/msg/Float64"]
+    with Writer(bag, version=9, storage_plugin=StoragePlugin.SQLITE3) as writer:
+        topic = writer.add_connection("/v", float64.__msgtype__, typestore=store)
+        for i in range(3):
+            writer.write(topic, 1_700_000_000_000_000_000 + i * 10**8, store.serialize_cdr(float64(i / 2), topic.msgtype))
+    if not holds_definitions:
+        with closing(sqlite3.connect(next(bag.glob("*.db3")))) as db:
+            db.execute("DROP TABLE message_definitions")
+            db.execute("UPDATE schema SET schema_version = 3, ros_distro = 'humble'")
+            db.commit()
+    return bag
+
+
 def _empty_db(path: Path) -> Path:
     with closing(sqlite3.connect(path)) as db:
         db.execute("CREATE TABLE messages(id INTEGER)")
@@ -255,7 +276,7 @@ class TestRos2:
         monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
         bag = db3_folder(folder, "trip_0.db3")
         for path in (bag, bag / "trip_0.db3"):
-            with pytest.raises(ConversionError, match="ros2 isn't on PATH. Open it .* where ROS 2 is installed") as e:
+            with pytest.raises(ConversionError, match="ros2 isn't on PATH. Without ROS 2, convert it") as e:
                 BagFrame(path).metadata
             assert e.value.missing == "ros2"
         setup = tmp_path / "opt-ros" / "jazzy" / "setup.bash"
@@ -263,6 +284,53 @@ class TestRos2:
         setup.touch()
         with pytest.raises(ConversionError, match=f"Run source {setup}, then try again"):
             BagFrame(bag).metadata
+
+    @pytest.mark.parametrize("holds_definitions", [True, False])
+    @pytest.mark.parametrize("what", ["folder", "file"])
+    def test_the_command_without_ros2_works_as_pasted(self, folder, converter, monkeypatch, tmp_path, what,
+                                                      holds_definitions):
+        """Would have caught: "only ROS 2 can convert a .db3", which left someone without ROS with nothing to do."""
+        pytest.importorskip("rosbags.convert")
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
+        trip = recorded_db3(folder / "my trip", holds_definitions)
+        path = trip if what == "folder" else next(trip.glob("*.db3"))
+        with pytest.raises(ConversionError) as e:
+            BagFrame(path).metadata
+        [first, *commands] = e.value.why.splitlines()
+        assert len(commands) == (1 if holds_definitions else 2)
+        assert ("--src-typestore ros2_humble" in commands[0]) is not holds_definitions
+        done = subprocess.run(commands[0], shell=True, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        copy = first.partition("then open ")[2].rstrip(":")
+        assert BagFrame(copy)["/v"].to_polars()["data"].to_list() == [0.0, 0.5, 1.0]
+
+    @pytest.mark.parametrize("version", [None, "0.10.9"])
+    def test_without_rosbags_the_install_line_comes_first(self, folder, converter, monkeypatch, tmp_path, version):
+        """Would catch: a command whose rosbags isn't there, or can't read a .db3 file on its own."""
+        def installed(name):
+            if version is None:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return version
+
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
+        monkeypatch.setattr("resurrector.ingest.convert.importlib.metadata.version", installed)
+        install, _ = convert.rosbags_convert()
+        assert "rosbag-resurrector[ros1]" in install
+        with pytest.raises(ConversionError) as e:
+            BagFrame(db3_folder(folder, "trip_0.db3")).metadata
+        assert e.value.why.splitlines()[1] == install
+
+    def test_a_copy_that_installs_nothing_runs_it_with_uvx(self, folder, converter, monkeypatch, tmp_path):
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
+        monkeypatch.setattr("resurrector.core.invocation.install_kind", lambda: "frozen")
+        with pytest.raises(ConversionError) as e:
+            BagFrame(db3_folder(folder, "trip_0.db3")).metadata
+        assert "\nuvx --from 'rosbags>=0.11.2' rosbags-convert --src " in e.value.why
+        assert "uvx comes with uv: https://" in e.value.why  # it isn't on this PATH
+
+    def test_the_extra_asks_for_the_rosbags_the_command_needs(self):
+        text = (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        assert f'ros1 = ["rosbags>={".".join(map(str, convert.ROSBAGS_NEEDED))}"]' in text
 
     @pytest.mark.parametrize("harm, told", [
         (lambda d: d[:20_000], r"is cut off: 20,000 of its [\d,]+ bytes are there\. Copy it again"),
@@ -317,6 +385,7 @@ class TestAgentTools:
     def ctx(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
         monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "opt-ros")
         return tools.make_context(tmp_path / "out")
 
     def test_a_recording_that_needs_a_converter_is_not_a_bug(self, folder, converter, ctx):
@@ -324,7 +393,7 @@ class TestAgentTools:
         bag = db3_folder(folder, "trip_0.db3")
         error = tools.call("bag_summary", {"bag": str(bag)}, ctx)["error"]
         assert error["code"] == "needs_conversion" and "ros2 isn't on PATH" in error["message"]
-        assert f"info {bag}" in error["hint"]
+        assert f"call again with {bag}_mcap" in error["hint"]
         [_, entry] = tools.call("find_bags", {"path": str(folder)}, ctx)["bags"]
         assert entry["path"] == str(bag) and "ros2 isn't on PATH" in entry["hint"]
 

@@ -194,7 +194,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - ROS 1 `.bag` files are read in full with `[ros1]` or the `mcap` tool.
   `.db3` files and folders convert through ROS 2, split and compressed ones
-  too.
+  too. Without ROS 2, the error prints the `rosbags-convert` command that
+  converts yours.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. Exports and syncs

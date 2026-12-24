@@ -317,7 +317,7 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
 - **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
 - **Semantic search returns nothing** — `resurrector scan` alone doesn't make frames searchable. Run `resurrector index-frames <bag-or-folder>` after it, once per bag
-- **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3`. `resurrector doctor` prints the command for your machine
+- **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3` (or [`rosbags-convert`](#ros-2-db3-without-ros), which needs no ROS). The error and `resurrector doctor` print the command for your machine
 - **"its data from 2.640 s to 5.301 s is damaged"** — see [Damaged bags](#damaged-bags)
 - **A topic "can't be decoded"** — the bag records no usable definition of its message type. Pass `--decoders ~/ros2_ws/src` (a folder of `.msg` files); see [Message types](#message-types)
 
@@ -955,7 +955,18 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 The converted copy stays beside the recording under its whole name (`run.bag.mcap`, `trip.db3.mcap` for a folder `trip`), so the next open is instant. The recording itself is never changed. When it changes, it's converted again, and a folder scan lists it once.
 
 - **ROS 1**: messages read as their ROS 2 types (`sensor_msgs/Imu` is `sensor_msgs/msg/Imu`, `Header.seq` is left out), so exports, plots, images, TF and sync work as they do on a ROS 2 bag.
-- **ROS 2 `.db3`**: only ROS 2 can convert these, because before Iron a `.db3` doesn't hold its message definitions. It needs `ros2` on PATH and the `ros-<distro>-rosbag2-storage-mcap` package. Without ROS on your machine, open the bag once where ROS 2 is installed and bring back the `.mcap` it writes.
+- **ROS 2 `.db3`**: needs `ros2` on PATH and the `ros-<distro>-rosbag2-storage-mcap` package. Before Iron a `.db3` doesn't hold its message definitions, and the ROS 2 that recorded it has them all, your workspace's included.
+
+#### ROS 2 `.db3` without ROS
+
+`rosbags-convert`, from the pure-Python `rosbags` package in the `[ros1]` extra, converts a `.db3` file or its folder on any machine. The error you get when you open one prints the command with your paths:
+
+```bash
+pip install 'rosbag-resurrector[ros1]'
+rosbags-convert --src trip --dst trip_mcap --dst-storage mcap --src-typestore ros2_humble
+```
+
+Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and names the ROS 2 that recorded it. `rosbags-convert` knows ROS's own message types only: a type of yours stops the conversion unless you leave it out with `--exclude-msgtype my_msgs/msg/Gizmo`. To keep it, open the recording once where that ROS 2 and your workspace are sourced, and bring back the `.mcap` beside it. A recording from Iron or later holds its definitions, so every type converts.
 
 ### Damaged bags
 

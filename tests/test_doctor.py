@@ -740,7 +740,9 @@ class TestBagConverters:
         assert "https://mcap.dev/guides/cli" in r.note and "not the mcap Python package" in r.note
 
     def test_ros2_says_source_it_when_it_is_installed(self, nothing):
-        assert "docs.ros.org" in self.rows()["ROS 2 .db3 bags"].fix_hint
+        r = self.rows()["ROS 2 .db3 bags"]
+        assert "rosbags" in r.fix_hint + r.note and "--dst-storage mcap" in r.fix_hint + r.note
+        assert "--src-typestore" in r.note and "https://docs.ros.org" in r.note
         (nothing / "humble").mkdir(parents=True)
         (nothing / "humble" / "setup.bash").write_text("")
         assert self.rows()["ROS 2 .db3 bags"].fix_hint == f"source {nothing}/humble/setup.bash"

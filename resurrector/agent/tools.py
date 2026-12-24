@@ -84,7 +84,9 @@ from resurrector.core.paths import (
     validate_definitions_path, validate_path,
     working_folder,
 )
-from resurrector.ingest.convert import converted_copy, converted_path, is_converted_copy, missing_converter
+from resurrector.ingest.convert import (
+    converted_copy, converted_path, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
+)
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
@@ -393,11 +395,11 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
                  f"({sys.prefix}), then restart the agent.",
         ).to_dict()
     if isinstance(e, ConversionError) and e.missing:
-        return ToolError(
-            "needs_conversion", str(e),
-            hint=f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
-                 f"and the same call then reads the copy.",
-        ).to_dict()
+        hint = (f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
+                f"and the same call then reads the copy.")
+        if e.missing == "ros2" and ros2_setup() is None:  # so the message says how to convert it without ROS 2
+            hint = f"Once rosbags-convert has run, call again with {rosbags_copy(Path(e.path))}."
+        return ToolError("needs_conversion", str(e), hint=hint).to_dict()
     if isinstance(e, DamagedBagError):
         before = f"end={e.start_sec - 0.001:.3f}, or " if e.start_sec > 0 else ""
         return ToolError("tool_failed", str(e), hint=(

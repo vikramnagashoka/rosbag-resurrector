@@ -703,7 +703,8 @@ class BagFrame:
             a ``.bag`` (ROS 1), and a ``.db3`` file or its folder
             (ROS 2 SQLite), are converted to an MCAP copy beside them the
             first time. A ``.bag`` needs the ``[ros1]`` extra or the
-            ``mcap`` command-line tool, a ``.db3`` needs ROS 2.
+            ``mcap`` command-line tool, a ``.db3`` needs ROS 2 on PATH
+            (the error says how to convert one without it).
 
     Example::
 

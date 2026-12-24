@@ -5,8 +5,10 @@
   Both write the same file: ROS 1 messages in MCAP, which
   :mod:`resurrector.ingest.ros1msg` reads.
 - A ROS 2 ``.db3`` file, and a rosbag2 folder of them, goes through
-  ``ros2 bag convert``. Nothing else can: before ROS 2 Iron a ``.db3`` doesn't
-  hold the message definitions, only a ROS install does.
+  ``ros2 bag convert``: before ROS 2 Iron a ``.db3`` doesn't hold its message
+  definitions, and the ROS install that recorded it has them all. Without ROS
+  the message names ``rosbags-convert``, for the user to run: it knows only
+  ROS's own message types, so what it leaves out is theirs to decide.
 
 The copy is kept beside the recording under the recording's whole name plus
 ``.mcap`` (``run.bag.mcap``), so it never collides with a ``run.mcap`` that is
@@ -17,6 +19,7 @@ in a scratch folder and moved into place once complete.
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import json
 import logging
@@ -25,6 +28,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import closing
@@ -293,13 +297,77 @@ def ros2_mcap_plugin() -> str:
     return f"ros-{os.environ.get('ROS_DISTRO') or '<distro>'}-rosbag2-storage-mcap"
 
 
+# The first rosbags that converts a .db3 file without its folder. The [ros1]
+# extra asks for the same one.
+ROSBAGS_NEEDED = (0, 11, 2)
+UV_INSTALL = "https://docs.astral.sh/uv/getting-started/installation/"
+
+
+def rosbags_convert() -> tuple[str, list[str]]:
+    """How this install gets and starts ``rosbags-convert``, which converts a
+    ``.db3`` without ROS: the command that installs it ("" when it's here, or
+    needs no install), and the words that run it."""
+    from resurrector.core import invocation
+
+    needed = ".".join(map(str, ROSBAGS_NEEDED))
+    if invocation.install_kind() in {"frozen", *invocation.TEMPORARY_KINDS}:
+        return "", ["uvx", "--from", f"rosbags>={needed}", "rosbags-convert"]  # nothing installs into these
+    try:
+        found = tuple(int(n) for n in importlib.metadata.version("rosbags").split(".")[:3])
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        found = ()
+    script = Path(sys.executable).with_name("rosbags-convert" + (".exe" if invocation.WINDOWS else ""))
+    # A user-site install has its scripts elsewhere.
+    run = [str(script)] if script.is_file() else [sys.executable, "-m", "rosbags.convert"]
+    return ("" if found >= ROSBAGS_NEEDED else invocation.extra_install_command("ros1")), run
+
+
+def rosbags_copy(path: Path) -> Path:
+    """The folder the suggested ``rosbags-convert`` command writes."""
+    path = path.absolute()
+    return path.with_name(f"{path.name if path.is_dir() else path.stem}_mcap")
+
+
+def _recorded_with(path: Path) -> str | None:
+    """The ROS 2 whose message definitions a ``.db3`` recording needs, or None
+    when it holds its own, as one from Iron or later does."""
+    file = next((p for p in ros2_shards(path) if p.suffix == ".db3"), None) if path.is_dir() else path
+    try:
+        with closing(sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
+            tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "message_definitions" in tables and db.execute("SELECT 1 FROM message_definitions").fetchone():
+                return None
+            distro = db.execute("SELECT ros_distro FROM schema").fetchone() if "schema" in tables else None
+    except (AttributeError, sqlite3.Error):  # compressed, or damaged
+        distro = None
+    return distro[0] if distro and distro[0] in {"foxy", "galactic"} else "humble"
+
+
 def _no_ros2(path: Path) -> ConversionError:
+    from resurrector.core.invocation import shell_line
+
+    why = "opening a .db3 recording takes ROS 2, and ros2 isn't on PATH. "
     setup = ros2_setup()
-    return ConversionError(path, "only ROS 2 can convert a .db3 recording to MCAP, and ros2 isn't on PATH. " + (
-        f"Run source {setup}, then try again." if setup else
-        f"Open it with Resurrector on a machine where ROS 2 is installed and sourced; that writes "
-        f"{converted_path(path).name} beside it, which opens anywhere."
-    ), missing="ros2")
+    if setup:
+        return ConversionError(path, f"{why}Run source {setup}, then try again.", missing="ros2")
+    install, argv = rosbags_convert()
+    distro, copy = _recorded_with(path), rosbags_copy(path)
+    argv += ["--src", str(path.absolute()), "--dst", str(copy), "--dst-storage", "mcap"]
+    if distro:
+        argv += ["--src-typestore", f"ros2_{distro}"]
+    lines = [f"{why}Without ROS 2, convert it with rosbags-convert, then open {copy}:"]
+    if install:
+        lines.append(install)
+    lines.append(shell_line(argv))
+    if argv[0] == "uvx" and not shutil.which("uvx"):
+        lines.append(f"uvx comes with uv: {UV_INSTALL}")
+    if distro:
+        lines.append(
+            "A recording from before ROS 2 Iron holds no message definitions, so only ROS's own message types "
+            f"convert, as --src-typestore has them: name the ROS 2 that recorded it if that isn't {distro.capitalize()}. "
+            "To leave out a type of yours, add --exclude-msgtype and its name. To keep it, open the recording with "
+            f"Resurrector where that ROS 2 and your workspace are sourced, and bring back {converted_path(path).name}.")
+    return ConversionError(path, "\n".join(lines), missing="ros2")
 
 
 def _damaged_db3(path: Path) -> str | None:
