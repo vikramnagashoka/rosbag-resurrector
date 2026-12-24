@@ -139,6 +139,19 @@ def read_listing(output: str | Path) -> dict[str, Any]:
     return data if isinstance(data, dict) and isinstance(data.get("files"), dict) else {}
 
 
+def note_written(path: Path) -> None:
+    """Add a file written later beside an export's (the dataset card) to its
+    listing, so the next export replaces it instead of stopping for it. The
+    listing is in the file's folder, or one up for one split of an export."""
+    for folder in (path.parent, path.parent.parent):
+        listing = read_listing(folder)
+        name = path.relative_to(folder).as_posix()
+        if any(f == name or f.startswith(name[:-len(path.name)]) for f in listing.get("files", {})):
+            listing["files"][name] = _stamp(path)
+            _write_listing(folder, listing)
+            return
+
+
 def _check(
     output: Path, writes: list[str], about: dict, earlier: Iterable[str], overwrite: bool, alone: bool,
 ) -> tuple[set[str], set[str]]:

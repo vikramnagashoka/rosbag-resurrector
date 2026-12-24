@@ -656,6 +656,7 @@ class TestLibraryMessages:
         from resurrector.core.publish import publish_dataset
         _blocked(monkeypatch, "huggingface_hub")
         (tmp_path / "ds").mkdir()
+        (tmp_path / "ds" / "imu.csv").write_text("timestamp_ns")
         with pytest.raises(MissingExtraError) as ei:
             publish_dataset(tmp_path / "ds", "me/x", dry_run=False)
         assert str(ei.value) == f"Publishing needs the huggingface_hub package. Install with: {uv_tool('publish')}"

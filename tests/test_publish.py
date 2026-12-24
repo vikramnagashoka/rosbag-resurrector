@@ -21,6 +21,8 @@ Covers:
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import sys
 import tempfile
@@ -30,6 +32,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from resurrector.core.exceptions import NotADatasetError
 from resurrector.core.publish import (
     PublishResult,
     build_dataset_card,
@@ -331,12 +334,17 @@ class TestTopicsNone:
 
 
 class _FakeHub:
-    """Stand-in ``huggingface_hub`` module that records HfApi calls."""
+    """Stand-in ``huggingface_hub`` module that records HfApi calls and keeps
+    the repo's files (``repo``: path -> bytes) as the Hub would."""
 
     def __init__(self, existing_tags=()):
         self.calls: list[tuple[str, dict]] = []
         self.existing_tags = list(existing_tags)
+        self.repo: dict[str, bytes] = {".gitattributes": b"*.parquet filter=lfs"}
         hub = self
+
+        def matches(name, patterns):
+            return any(fnmatch.fnmatch(name, p) for p in patterns or ())
 
         class HfApi:
             def __init__(self, token=None):
@@ -347,9 +355,25 @@ class _FakeHub:
 
             def upload_folder(self, **kw):
                 hub.calls.append(("upload_folder", kw))
+                root = Path(kw["folder_path"])
+                files = {f.relative_to(root).as_posix(): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+                files = {n: b for n, b in files.items() if not matches(n, kw["ignore_patterns"])}
+                hub.repo = {n: b for n, b in hub.repo.items() if not matches(n, kw.get("delete_patterns"))} | files
 
             def upload_file(self, **kw):
                 hub.calls.append(("upload_file", kw))
+                hub.repo[kw["path_in_repo"]] = kw["path_or_fileobj"]
+
+            def list_repo_tree(self, repo_id, **kw):
+                assert kw == {"recursive": True, "repo_type": "dataset"}
+                yield types.SimpleNamespace(path="a-folder", tree_id="0")
+                for name, data in hub.repo.items():
+                    yield types.SimpleNamespace(path=name, blob_id=hashlib.sha1(data).hexdigest(), size=len(data))
+
+            def hf_hub_download(self, repo_id, filename, **kw):
+                at = Path(hub.downloads.name) / filename
+                at.write_bytes(hub.repo[filename])
+                return str(at)
 
             def list_repo_refs(self, repo_id, **kw):
                 hub.calls.append(("list_repo_refs", {"repo_id": repo_id, **kw}))
@@ -363,6 +387,7 @@ class _FakeHub:
             def create_tag(self, repo_id, **kw):
                 hub.calls.append(("create_tag", {"repo_id": repo_id, **kw}))
 
+        self.downloads = tempfile.TemporaryDirectory()
         self.module = types.ModuleType("huggingface_hub")
         self.module.HfApi = HfApi
 
@@ -401,6 +426,7 @@ class TestLeRobotVersionTag:
             (p / "dataset_config.json").write_text(json.dumps({
                 "config": {"export_format": "parquet"}, "metadata": {},
             }))
+            (p / "imu.parquet").write_bytes(b"x")
             publish_dataset(p, "me/tabular", dry_run=False)
         assert "upload_folder" in hub.names()
         assert "create_tag" not in hub.names()
@@ -565,6 +591,7 @@ def _config_dir(path: Path, metadata: dict, **config) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     (path / "dataset_config.json").write_text(json.dumps(
         {"name": "x", "version": "1", "config": {"export_format": "parquet", **config}, "metadata": metadata}))
+    (path / "imu.parquet").write_bytes(b"x")
     return path
 
 
@@ -651,38 +678,175 @@ class TestRepoId:
                     check_repo_id(repo_id)
 
 
-@pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
-def test_nothing_uploaded_names_a_local_path(tmp_path, monkeypatch, fmt):
-    """Would catch: dataset_config.json or the README taking the full path of
-    every bag, home folder included, to a public page."""
-    import fnmatch
-
-    from resurrector.core.dataset import BagRef, DatasetManager
-
+@pytest.fixture
+def someones_bag(tmp_path):
     home = tmp_path / "home-of-someone"
     home.mkdir()
-    bag = generate_bag(home / "run1.mcap", BagConfig(duration_sec=0.5))
-    mgr = DatasetManager(tmp_path / "idx.db")
+    return generate_bag(home / "run1.mcap", BagConfig(duration_sec=0.5))
+
+
+def _export_version(folder: Path, *bags: Path, fmt: str = "parquet", name: str = "ds") -> Path:
+    from resurrector.core.dataset import BagRef, DatasetManager
+
+    mgr = DatasetManager(folder / f"{name}.db")
     try:
-        mgr.create("ds")
-        mgr.create_version("ds", "1", [BagRef(path=str(bag))], topics=["/imu/data"], export_format=fmt)
-        out = mgr.export_version("ds", "1", tmp_path / "out")
+        mgr.create(name)
+        mgr.create_version(name, "1", [BagRef(path=str(b)) for b in bags], topics=["/imu/data"], export_format=fmt)
+        return mgr.export_version(name, "1", folder / "out")
     finally:
         mgr.close()
+
+
+def _with_a_path(hub: _FakeHub, tmp_path: Path) -> list[str]:
+    return [n for n, data in hub.repo.items() if b"home-of-someone" in data or str(tmp_path).encode() in data]
+
+
+@pytest.mark.parametrize("bags", [1, 2])
+@pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
+def test_nothing_uploaded_names_a_local_path(someones_bag, tmp_path, monkeypatch, fmt, bags):
+    """Would catch: dataset_config.json or the README taking the full path of
+    every bag, home folder included, to a public page."""
+    bag = someones_bag
+    out = _export_version(tmp_path, *[bag] * bags, fmt=fmt)
 
     hub = _FakeHub()
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
     result = publish_dataset(out, "me/x")
-    calls = dict(hub.calls)
-    ignore = calls["upload_folder"]["ignore_patterns"]
-    sent = {f.relative_to(out).as_posix(): f.read_bytes() for f in out.rglob("*") if f.is_file()}
-    sent = {n: b for n, b in sent.items() if not any(fnmatch.fnmatch(n, p) for p in ignore)}
-    sent[calls["upload_file"]["path_in_repo"]] = calls["upload_file"]["path_or_fileobj"]
-    assert sorted(sent) == sorted(result.files)
-    assert not [n for n, data in sent.items() if b"home-of-someone" in data or str(tmp_path).encode() in data]
+    sent = hub.repo
+    assert sorted(sent) == sorted([*result.files, ".gitattributes", ".resurrector-publish.json"])
+    assert not _with_a_path(hub, tmp_path)
     assert json.loads(sent["dataset_config.json"])["config"]["bag_refs"][0]["path"] == "run1.mcap"
     # The local copy keeps the path: QC and a second export need it.
     assert str(bag) in (out / "dataset_config.json").read_text(encoding="utf-8")
+
+
+class TestWhichFolder:
+    def test_a_folder_of_datasets_is_refused(self, someones_bag, tmp_path, monkeypatch):
+        """Would catch: `publish out` accepted for out/ds/1, whose dataset_config.json then
+        went up with the bags' local paths."""
+        from resurrector.cli.main import app
+
+        out = _export_version(tmp_path, someones_bag)
+        _export_version(tmp_path, someones_bag, name="other")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        for folder, inside in ((tmp_path / "out", ["ds/1", "other/1"]), (out.parent, ["1"])):
+            with pytest.raises(NotADatasetError) as ei:
+                publish_dataset(folder, "me/x")
+            assert ei.value.inside == inside and not (folder / "README.md").exists()
+            assert (str(out) if len(inside) == 1 else "ds/1, other/1") in str(ei.value)
+        assert hub.calls == []
+        r = CliRunner().invoke(app, ["publish", str(tmp_path / "out"), "--repo-id", "me/x", "--dry-run"])
+        assert r.exit_code == 1 and "ds/1, other/1" in r.output and "Traceback" not in r.output
+
+    def test_a_dataset_inside_a_dataset_keeps_no_path_either(self, someones_bag, tmp_path, monkeypatch):
+        """Would catch: only the top dataset_config.json cleaned. 0.9.0's READMEs had full paths too."""
+        from resurrector.core.bag_frame import BagFrame
+
+        out = _export_version(tmp_path, someones_bag)
+        top = tmp_path / "out"
+        BagFrame(someones_bag).export(topics=["/imu/data"], format="csv", output=str(top))
+        (out / "README.md").write_text(f"From {someones_bag}", encoding="utf-8")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        result = publish_dataset(top, "me/x")
+        assert not _with_a_path(hub, tmp_path)
+        assert hub.repo["ds/1/README.md"] == b"From run1.mcap"
+        assert result.without_paths == ["ds/1/README.md", "ds/1/dataset_config.json"]
+
+    def test_a_windows_path(self, tmp_path, monkeypatch):
+        """Would catch: a path left in a file because JSON doubles its backslashes."""
+        d = _config_dir(tmp_path, {"description": r"from C:\Users\someone\a.mcap"},
+                        bag_refs=[_ref(r"C:\Users\someone\a.mcap")])
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        publish_dataset(d, "me/x")
+        assert not [n for n, data in hub.repo.items() if b"someone" in data]
+        assert json.loads(hub.repo["dataset_config.json"])["metadata"]["description"] == "from a.mcap"
+
+    def test_no_data(self, tmp_path):
+        """Would catch: an empty folder "would upload 1 file", the card it had just been given."""
+        for made in ({}, {"README.md": "# x", "manifest.json": "{}", ".DS_Store": "x"}):
+            for name, text in made.items():
+                (tmp_path / name).write_text(text)
+            with pytest.raises(NotADatasetError, match="There is no data in"):
+                publish_dataset(tmp_path, "me/x", dry_run=True)
+            assert sorted(p.name for p in tmp_path.iterdir()) == sorted(made)
+
+    def test_lerobot_splits_go_to_a_repo_each(self, tmp_path):
+        """Would catch: a repo with train/ and val/ in it, which LeRobotDataset can't load."""
+        for split in ("train", "val"):
+            (tmp_path / split / "meta").mkdir(parents=True)
+            (tmp_path / split / "meta" / "info.json").write_text(json.dumps({"codebase_version": "v3.0"}))
+            (tmp_path / split / "data.parquet").write_bytes(b"x")
+        (tmp_path / "split_manifest.json").write_text("{}")
+        (tmp_path / ".resurrector-export.json").write_text(json.dumps({"format": "lerobot", "files": {}}))
+        with pytest.raises(NotADatasetError, match="each to a repo of its own") as ei:
+            publish_dataset(tmp_path, "me/x", dry_run=True)
+        assert ei.value.inside == ["train", "val"]
+        assert publish_dataset(tmp_path / "train", "me/x-train", dry_run=True).n_files == 3
+
+
+class TestPublishingAgain:
+    """Would catch: the earlier upload's files still in the repo, so that both versions load as one dataset."""
+
+    @pytest.fixture
+    def hub(self, monkeypatch):
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        return hub
+
+    def _folder(self, path: Path, **files: str) -> Path:
+        path.mkdir()
+        for name, text in files.items():
+            (path / f"{name}.csv").write_text(text)
+        return path
+
+    def test_only_our_own_files_that_are_gone_are_removed(self, hub, tmp_path):
+        first = publish_dataset(self._folder(tmp_path / "v1", imu="1", odom="1", edited="1"), "me/x")
+        assert first.removed == first.left == []
+        hub.repo |= {"edited.csv": b"by hand", "extra.csv": b"by hand", "notes.md": b"by hand", "i[mu].csv": b"by hand"}
+        second = publish_dataset(self._folder(tmp_path / "v2", imu="2"), "me/x")
+        assert second.removed == ["odom.csv"] and second.left == ["edited.csv", "extra.csv", "i[mu].csv"]
+        assert sorted(hub.repo) == [".gitattributes", ".resurrector-publish.json", "README.md", "edited.csv",
+                                    "extra.csv", "i[mu].csv", "imu.csv", "notes.md"]
+        assert hub.repo["imu.csv"] == b"2" and hub.repo["edited.csv"] == b"by hand"
+        # The third knows the second's files, not only the first's.
+        third = publish_dataset(self._folder(tmp_path / "v3", other="3"), "me/x")
+        assert third.removed == ["imu.csv"]
+
+    def test_a_name_with_wildcards_removes_only_itself(self, hub, tmp_path):
+        publish_dataset(self._folder(tmp_path / "v1", **{"[ab]": "1", "*": "1"}), "me/x")
+        hub.repo |= {"a.csv": b"by hand"}
+        assert publish_dataset(self._folder(tmp_path / "v2", imu="2"), "me/x").removed == ["*.csv", "[ab].csv"]
+        assert "a.csv" in hub.repo and "*.csv" not in hub.repo
+
+    def test_a_repo_from_before_this_record(self, hub, tmp_path):
+        """Nothing says whose its files are, so they stay and the command says so."""
+        from resurrector.cli.main import app
+
+        hub.repo["old.csv"] = b"1"
+        d = self._folder(tmp_path / "v1", imu="1")
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "me/x"], env={"COLUMNS": "300"})
+        assert r.exit_code == 0 and "old.csv" in hub.repo
+        assert "also holds 1 data file(s) this dataset doesn't have: old.csv" in r.output
+
+
+def test_the_card_does_not_stop_the_next_export(someones_bag, tmp_path):
+    """Would catch: the same version refused after a publish because its README.md "changed"."""
+    out = _export_version(tmp_path, someones_bag)
+    publish_dataset(out, "me/x", dry_run=True)
+    from resurrector.core.dataset import DatasetManager
+
+    mgr = DatasetManager(tmp_path / "ds.db")
+    try:
+        mgr.export_version("ds", "1", tmp_path / "out")
+        assert "Quick Start" in (out / "README.md").read_text(encoding="utf-8")
+        (out / "README.md").write_text("mine", encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            mgr.export_version("ds", "1", tmp_path / "out")
+    finally:
+        mgr.close()
 
 
 def test_plain_export_card_says_what_it_holds(tmp_path):
@@ -766,6 +930,7 @@ class TestCardEncoding:
     non-cp1252 character crashed publishing on Windows."""
 
     def test_card_with_non_ascii_description_writes_utf8(self, tmp_path):
+        (tmp_path / "imu.csv").write_text("timestamp_ns")
         _run_in_ascii_locale(
             "from resurrector.core.publish import publish_dataset\n"
             "publish_dataset(sys.argv[1], 'me/x', dry_run=True, extra_description=TEXT)\n",
@@ -781,6 +946,7 @@ class TestCardEncoding:
                        "bag_refs": [_ref("/data/a.mcap")]},
             "metadata": {"description": _NON_ASCII},
         }, ensure_ascii=False), encoding="utf-8")
+        (tmp_path / "imu.parquet").write_bytes(b"x")
         _run_in_ascii_locale(
             "from resurrector.core.publish import publish_dataset\n"
             "publish_dataset(sys.argv[1], 'me/x', dry_run=True)\n",

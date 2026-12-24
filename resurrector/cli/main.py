@@ -1348,6 +1348,8 @@ def publish(
     directory's manifest + config, optionally embeds a `resurrector qc`
     quality grade, writes it into the directory, and uploads the folder.
     `dataset_config.json` goes up with bag names in place of their paths.
+    Publishing to the same repo again removes the files an earlier publish
+    put there that this dataset doesn't have, and no others.
 
     The published page documents the sensor inventory, topic list, and data
     quality so consumers can judge the dataset before training — and credits
@@ -1362,8 +1364,8 @@ def publish(
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
     """
-    from resurrector.core.exceptions import InvalidRepoIdError, PublishError
-    from resurrector.core.publish import check_repo_id, publish_dataset, read_dataset_config
+    from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
+    from resurrector.core.publish import check_dataset_dir, check_repo_id, publish_dataset, read_dataset_config
 
     if not dataset_dir.is_dir():
         console.print(f"[red]Not a directory: {dataset_dir}[/red]")
@@ -1373,6 +1375,11 @@ def publish(
     except InvalidRepoIdError as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(2)
+    try:
+        check_dataset_dir(dataset_dir)
+    except NotADatasetError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
+        raise typer.Exit(1)
 
     # Optional QC pass over the source bags, if the config records them.
     qc_summary = None
@@ -1430,12 +1437,24 @@ def publish(
             f"{result.n_files} file(s) would upload to {result.url}"
         )
         for name in result.files[:20]:
-            note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
+            note = "  (with bag names in place of paths)" if name in result.without_paths else ""
             console.print(f"[dim]  {rich_escape(name)}{note}[/dim]", soft_wrap=True)
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
         console.print(f"[green]Published {result.n_files} file(s) → {result.url}[/green]")
+        if result.removed:
+            console.print(f"Removed {len(result.removed)} file(s) an earlier publish put there and this dataset "
+                          f"doesn't have: {_some_names(result.removed)}", markup=False, soft_wrap=True)
+        if result.left:
+            err_console.print(f"[yellow]The repo also holds {len(result.left)} data file(s) this dataset doesn't "
+                              f"have: {rich_escape(_some_names(result.left))}. Publish didn't put them there, or can't "
+                              f"tell, so it left them. If they are from an earlier version, delete them on the "
+                              f"Hub.[/yellow]", soft_wrap=True)
+
+
+def _some_names(names: list[str], n: int = 5) -> str:
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
 
 
 @app.command()

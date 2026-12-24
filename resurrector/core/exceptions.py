@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import os
 import shlex
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class ResurrectorError(Exception):
@@ -842,6 +843,33 @@ class InvalidRepoIdError(ResurrectorError, ValueError):
             f"{repo_id!r} isn't a Hugging Face repo id. Use owner/name, such as my-org/pick-place, with "
             f"letters, digits, '-', '_' and '.' in each part."
         )
+
+
+class NotADatasetError(ResurrectorError, ValueError):
+    """A folder ``publish`` can't put in one repo: there is no data in it, or
+    the datasets are in folders inside it. Raised before anything is written
+    or uploaded, dry run included.
+
+    ``inside`` is those folders, relative to ``folder``."""
+
+    def __init__(self, folder: Path, inside: Sequence[str] = (), *, lerobot: bool = False):
+        self.folder, self.inside = folder, list(inside)
+        if not inside:
+            super().__init__(f"There is no data in {folder}. Give the folder that `resurrector export` or "
+                             f"`dataset export` wrote.")
+            return
+        shown = str(folder / self.inside[0]) if len(self.inside) == 1 else ", ".join(self.inside[:5])
+        more = f" and {len(self.inside) - 5} more" if len(self.inside) > 5 else ""
+        if lerobot:
+            what = ("holds LeRobot datasets in folders of their own" if len(self.inside) > 1
+                    else "holds a LeRobot dataset in a folder of its own")
+            super().__init__(f"{folder} {what}, and LeRobot loads one dataset per repo. Publish "
+                             f"{'each to a repo of its own' if len(self.inside) > 1 else 'that folder'}: {shown}{more}.")
+        else:
+            super().__init__(f"{folder} isn't a dataset itself. Publish the dataset inside it: {shown}{more}."
+                             if len(self.inside) == 1 else
+                             f"{folder} isn't a dataset itself. Publish the datasets inside it, each to a repo of "
+                             f"its own: {shown}{more}.")
 
 
 class PublishError(ResurrectorError):
