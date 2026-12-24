@@ -1,15 +1,11 @@
-import { Bag } from '../api'
+import { Bag, bagLabel } from '../api'
 import { fmtDuration } from '../lib/format'
 import { bagHealth, Notebook } from './types'
 
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path
-}
-
-function prettyTitle(filename: string): string {
-  // "explain-demo.mcap" -> "explain-demo". Investigations get a default
-  // title from the bag stem; the user can rename later.
-  return filename.replace(/\.(mcap|bag|db3)$/i, '')
+// "explain-demo.mcap" -> "explain-demo", the title a bag's notebook starts
+// with.
+function defaultTitle(label: string): string {
+  return label.replace(/\.(mcap|bag|db3)$/i, '')
 }
 
 // The bag-derived fields of a notebook (everything except id / folderId /
@@ -17,9 +13,10 @@ function prettyTitle(filename: string): string {
 // bag to a blank investigation.
 export function bagFields(b: Bag) {
   return {
-    bag: basename(b.path),
+    bag: bagLabel(b),
     bagPath: b.path,
     bagId: b.id,
+    missing: b.missing,
     health: bagHealth(b),
     durationLabel: fmtDuration(b.duration_sec),
     durationSec: b.duration_sec,
@@ -37,7 +34,7 @@ export function bagFields(b: Bag) {
 export function notebooksFromBags(bags: Bag[]): Notebook[] {
   return bags.map(b => ({
     id: `nb-bag-${b.id}`,
-    title: prettyTitle(basename(b.path)),
+    title: defaultTitle(bagLabel(b)),
     ...bagFields(b),
     cells: [],
   }))
@@ -51,6 +48,13 @@ export function attachBagToNotebook(nb: Notebook, b: Bag): Notebook {
   return {
     ...nb,
     ...bagFields(b),
-    title: retitle ? prettyTitle(basename(b.path)) : nb.title,
+    title: retitle ? defaultTitle(bagLabel(b)) : nb.title,
   }
+}
+
+// The notebook with its bag's facts as they are now. A title nobody changed
+// follows the bag's name: with a second run.mcap indexed, it's "a/run".
+export function withBagFacts(nb: Notebook, b: Bag): Notebook {
+  const title = nb.title === defaultTitle(nb.bag) ? defaultTitle(bagLabel(b)) : nb.title
+  return { ...nb, ...bagFields(b), title }
 }

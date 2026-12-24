@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Bag } from '../api'
 import {
-  applyStorageEvent, lastOpened, loadNotebooks, mergeNewBags, openShared, readFolders, readShared,
+  applyStorageEvent, lastOpened, loadNotebooks, mergeBags, openShared, readFolders, readShared,
   rememberOpened, saveFolders, saveNotebook, shareUrl, storageKey,
 } from './store'
 import { NO_BAG_HEALTH, type Notebook } from './types'
@@ -56,8 +56,30 @@ describe('a reload', () => {
     saveNotebook(blank('nb-5', { cells: [plot()], bagPath: '/data/a.mcap', bagId: 1 }))
     const [orphan] = loadNotebooks([]).notebooks
     expect([orphan.bagId, orphan.cells.length, orphan.bagPath]).toEqual([undefined, 1, '/data/a.mcap'])
-    const [again] = mergeNewBags([orphan], [A])
+    const [again] = mergeBags([orphan], [A])
     expect([again.bagId, again.cells.length]).toEqual([1, 1])
+  })
+
+  it('tells two bags with one file name apart, also when the second comes later', () => {
+    // Would catch: a rail with two notebooks called "run" on "run.mcap".
+    const one = { ...bag(1, '/a/run.mcap'), label: 'run.mcap' }
+    const before = loadNotebooks([one]).notebooks
+    expect(before.map(n => [n.title, n.bag])).toEqual([['run', 'run.mcap']])
+    const renamed = { ...before[0], id: 'nb-5', title: 'Drop test' }
+    const both = [{ ...one, label: 'a/run.mcap' }, { ...bag(2, '/b/run.mcap'), label: 'b/run.mcap' }]
+    expect(mergeBags([...before, renamed], both).map(n => [n.title, n.bag])).toEqual([
+      ['a/run', 'a/run.mcap'], ['Drop test', 'a/run.mcap'], ['b/run', 'b/run.mcap']])
+  })
+
+  it('follows a bag that went missing or was taken out of the library', () => {
+    // Would catch: a notebook that shows a good score for a deleted file, and
+    // one that stays bound to a bag the library no longer has.
+    const [own] = loadNotebooks([A]).notebooks
+    const mine = { ...own, id: 'nb-5', cells: [plot()] }
+    const [gone] = mergeBags([own], [{ ...A, missing: true }])
+    expect([gone.missing, gone.health.label]).toEqual([true, 'NO FILE'])
+    const left = mergeBags([own, mine], [])
+    expect(left.map(n => [n.id, n.bagId, n.bagPath, n.cells.length])).toEqual([['nb-5', undefined, '/data/a.mcap', 1]])
   })
 
   it('drops what it can’t read and keeps the rest', () => {

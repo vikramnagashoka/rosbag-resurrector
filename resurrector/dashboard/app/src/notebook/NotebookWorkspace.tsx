@@ -1,22 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, ScanError, UndecodableTopicInfo } from '../api'
+import { api, CapabilityMap, Bag, ApiError, bagLabel, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
 } from './types'
 import { attachBagToNotebook } from './build'
 import {
-  FOLDERS_KEY, applyStorageEvent, forgetNotebook, isBagNotebook, lastOpened, loadNotebooks, mergeNewBags,
+  FOLDERS_KEY, applyStorageEvent, forgetNotebook, isBagNotebook, lastOpened, loadNotebooks, mergeBags,
   openShared, readFolders, readShared, rememberOpened, saveFolders, saveNotebook, sameSaved, shareUrl,
 } from './store'
 import { buildCatalog, matchCommands, CommandEntry } from './commands'
 import CommandPalette, { PALETTE_ROWS, paletteRowId } from './CommandPalette'
 import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
-import { scanLine } from '../lib/scanSummary'
+import { useRemoveBag } from '../lib/useRemoveBag'
+import { useScan } from '../lib/useScan'
 import ScanErrors from '../components/ScanErrors'
+import ScanProgress from '../components/ScanProgress'
+import AddBag from './AddBag'
 import CellFeed from './CellFeed'
 import ExportDialog from './ExportDialog'
 import DecoderNotice from './DecoderNotice'
@@ -77,9 +80,6 @@ export default function NotebookWorkspace() {
   // Rail "Scan folder" form — bulk-import bags from a server-side directory.
   const [scanOpen, setScanOpen] = useState(false)
   const [scanPath, setScanPath] = useState('')
-  const [scanBusy, setScanBusy] = useState(false)
-  const [scanMsg, setScanMsg] = useState<string | null>(null)
-  const [scanErrors, setScanErrors] = useState<ScanError[]>([])
   // Bag-picker single-file upload state (per active notebook attach flow).
   const [uploadBusy, setUploadBusy] = useState(false)
   const [uploadErr, setUploadErr] = useState<string | null>(null)
@@ -220,6 +220,7 @@ export default function NotebookWorkspace() {
   const activeId = notebookId ?? startId
   const active = notebooks.find(n => n.id === activeId) ?? null
   const activeBagId = active?.bagId
+  const activeBag = bags.find(b => b.id === activeBagId)
   const openNotebook = (id: string) => { setLinkProblem(null); navigate(`/n/${id}`) }
 
   useEffect(() => {
@@ -352,31 +353,32 @@ export default function NotebookWorkspace() {
     setNotebooks(prev => prev.map(n => (n.id === nbId ? attachBagToNotebook(n, bag) : n)))
   }
 
-  function mergeBags(loaded: Bag[]) {
+  // The library changed: bring its bags and their notebooks up to date.
+  async function refreshBags(): Promise<Bag[]> {
+    const loaded = await api.listBags()
     setBags(loaded)
-    setNotebooks(prev => mergeNewBags(prev, loaded))
+    setNotebooks(prev => mergeBags(prev, loaded))
     setStartId(id => id ?? (loaded.length ? `nb-bag-${loaded[0].id}` : null))
+    return loaded
   }
 
   // Rail "Scan folder": bulk-import every bag under a server-side directory.
-  async function runScan(ev: React.FormEvent) {
+  const { scan, stop: stopScan, job: scanJob, stopping, scanning, line: scanLine, errors: scanErrors } = useScan(refreshBags)
+  const scanRunning = scanJob !== null
+  useEffect(() => { if (scanRunning) setScanOpen(true) }, [scanRunning])   // one that was already running
+
+  function runScan(ev: React.FormEvent) {
     ev.preventDefault()
-    const path = scanPath.trim()
-    if (!path || scanBusy) return
-    setScanBusy(true); setScanMsg(null); setScanErrors([])
-    try {
-      const res = await api.triggerScan(path)
-      const loaded = await api.listBags()
-      mergeBags(loaded)
-      setScanMsg(scanLine(path, res))
-      setScanErrors(res.errors)
-      if (res.indexed > 0) setScanPath('')
-    } catch (e) {
-      setScanMsg(e instanceof ApiError ? e.message : `Scan failed: ${String(e)}`)
-    } finally {
-      setScanBusy(false)
-    }
+    if (scanPath.trim() && !scanning) scan(scanPath.trim())
   }
+
+  const removeBag = useRemoveBag(async () => {
+    const loaded = await refreshBags()
+    if (active && isBagNotebook(active.id)) {   // its notebook went with it
+      setStartId(loaded.length ? `nb-bag-${loaded[0].id}` : null)
+      navigate('/n', { replace: true })
+    }
+  })
 
   // Bag-picker "Import a new bag": upload one file, index it, attach it to
   // the active notebook (and add it to the pickable library).
@@ -387,8 +389,8 @@ export default function NotebookWorkspace() {
     setUploadBusy(true); setUploadErr(null)
     try {
       const bag = await api.uploadBag(file)
-      setBags(prev => (prev.some(b => b.id === bag.id) ? prev : [...prev, bag]))
-      attachBag(active.id, bag)
+      const loaded = await refreshBags()
+      attachBag(active.id, loaded.find(b => b.id === bag.id) ?? bag)
     } catch (e) {
       setUploadErr(e instanceof ApiError ? e.message : `Upload failed: ${String(e)}`)
     } finally {
@@ -508,7 +510,7 @@ export default function NotebookWorkspace() {
           <span className="nb-dot" title={nb.health.title} style={{ background: TIER_VARS[nb.health.tier].color }} />
           {nb.title}
         </div>
-        <div className="nb-item-file">{nb.bag}</div>
+        <div className="nb-item-file" title={nb.bagPath}>{nb.bag}{nb.missing && ' · file missing'}</div>
         <div className="nb-item-row">
           <span className="nb-item-cells">{nb.cells.length} cell{nb.cells.length === 1 ? '' : 's'}</span>
           {folders.length > 0 && (
@@ -603,7 +605,7 @@ export default function NotebookWorkspace() {
           <form className="nb-scan-form" onSubmit={runScan}>
             <div className="nb-scan-head">
               <span>Scan a folder for bags</span>
-              <button type="button" className="nb-scan-x" title="Close" onClick={() => { setScanOpen(false); setScanMsg(null); setScanErrors([]) }}>×</button>
+              <button type="button" className="nb-scan-x" title="Close" onClick={() => setScanOpen(false)}>×</button>
             </div>
             <input
               className="nb-scan-input"
@@ -613,10 +615,11 @@ export default function NotebookWorkspace() {
               placeholder="/path/to/bags"
               spellCheck={false}
             />
-            <button type="submit" className="nb-scan-go" disabled={scanBusy || !scanPath.trim()}>
-              {scanBusy ? 'Scanning…' : 'Scan + import all'}
+            <button type="submit" className="nb-scan-go" disabled={scanning || !scanPath.trim()}>
+              {scanning ? 'Scanning…' : 'Scan + import all'}
             </button>
-            {scanMsg && <div className="nb-scan-msg" role="status">{scanMsg}</div>}
+            <ScanProgress job={scanJob} stopping={stopping} onStop={stopScan} buttonClass="nb-btn nb-btn-sm" />
+            {scanLine && <div className="nb-scan-msg" role="status">{scanLine}</div>}
             <ScanErrors errors={scanErrors} className="nb-scan-errors" />
           </form>
         )}
@@ -746,7 +749,7 @@ export default function NotebookWorkspace() {
             )}
             {active && active.bagId && (
               <div className="nb-header-meta">
-                <span className="nb-bag-chip">{active.bag}</span>
+                <span className="nb-bag-chip" title={active.bagPath}>{active.bag}</span>
                 <span
                   className="nb-health-pill"
                   title={active.health.title}
@@ -794,7 +797,13 @@ export default function NotebookWorkspace() {
         <div className="nb-feed" ref={feedRef}>
           <div className="nb-feed-inner">
             {linkProblem && <div className="nb-rail-note" role="alert">{linkProblem}</div>}
-            {activeBagId != null && (
+            {activeBag?.missing && (
+              <div className="nb-rail-note" role="alert">
+                There’s no file at {activeBag.path} any more, so its cells can’t load. Put it back,
+                or <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
+              </div>
+            )}
+            {activeBagId != null && !activeBag?.missing && (
               <DecoderNotice
                 key={activeBagId}
                 topics={undecodable[activeBagId] ?? []}
@@ -861,14 +870,16 @@ export default function NotebookWorkspace() {
                 ) : (
                   <div className="nb-bagpick-list">
                     {bags.map(b => {
-                      const file = b.path.split(/[/\\]/).pop() || b.path
                       const health = bagHealth(b)
                       return (
-                        <button key={b.id} className="nb-bagpick-item" onClick={() => attachBag(active.id, b)}>
+                        <button
+                          key={b.id} className="nb-bagpick-item" title={b.path} disabled={b.missing}
+                          onClick={() => attachBag(active.id, b)}
+                        >
                           <span className="nb-dot" title={health.title} style={{ background: TIER_VARS[health.tier].color }} />
-                          <span className="nb-bagpick-name">{file}</span>
+                          <span className="nb-bagpick-name">{bagLabel(b)}</span>
                           <span className="nb-bagpick-meta">
-                            {b.topics.length} topics · {b.message_count.toLocaleString()} msgs
+                            {b.missing ? 'file missing' : `${b.topics.length} topics · ${b.message_count.toLocaleString()} msgs`}
                           </span>
                         </button>
                       )
@@ -883,6 +894,15 @@ export default function NotebookWorkspace() {
                   Notebooks are kept in the browser they were made in. To open one here, use Share
                   there and paste the link. Or pick a notebook on the left.
                 </div>
+              </div>
+            ) : !active && !loading && !loadError ? (
+              <div className="nb-empty">
+                <div className="nb-empty-title">Your library has no bags yet</div>
+                <div className="nb-empty-sub" style={{ marginBottom: 14 }}>
+                  Scan a folder of recordings (they stay where they are), or start with one of these.
+                </div>
+                <button className="nb-btn nb-btn-accent" onClick={() => setScanOpen(true)}>Scan a folder</button>{' '}
+                <AddBag onAdded={refreshBags} />
               </div>
             ) : !active || active.cells.length === 0 ? (
               <div className="nb-empty">

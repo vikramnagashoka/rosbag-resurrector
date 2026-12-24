@@ -1,5 +1,5 @@
 import type { Bag } from '../api'
-import { attachBagToNotebook, bagFields, notebooksFromBags } from './build'
+import { attachBagToNotebook, bagFields, notebooksFromBags, withBagFacts } from './build'
 import { Cell, CellType, Folder, NO_BAG_HEALTH, Notebook } from './types'
 
 // Where notebooks live: this browser's localStorage. No account and no
@@ -145,12 +145,16 @@ export function sameSaved(a: Notebook, b: Notebook): boolean {
     && (a.folderId ?? null) === (b.folderId ?? null)
 }
 
-// Bags indexed since: each gets its notebook (as it was left, if the bag was
-// here before), and a notebook that was missing its bag gets it back.
-export function mergeNewBags(notebooks: Notebook[], bags: Bag[]): Notebook[] {
-  const known = notebooks.map(nb => {
-    const bag = nb.bagId == null && nb.bagPath ? bags.find(b => b.path === nb.bagPath) : undefined
-    return bag ? { ...nb, ...bagFields(bag) } : nb
+// The library changed (a scan, an upload, a bag taken out). A new bag gets its
+// notebook, as it was left if the bag was here before. One that was taken out
+// takes its own notebook with it; the others keep their cells and ask for a bag.
+export function mergeBags(notebooks: Notebook[], bags: Bag[]): Notebook[] {
+  const byPath = new Map(bags.map(b => [b.path, b]))
+  const known = notebooks.flatMap(nb => {
+    const bag = nb.bagPath ? byPath.get(nb.bagPath) : undefined
+    if (bag) return [withBagFacts(nb, bag)]
+    if (nb.bagId == null) return [nb]
+    return isBagNotebook(nb.id) ? [] : [blankNotebook(nb)]
   })
   const have = new Set(known.map(nb => nb.bagId))
   const added = loadNotebooks(bags).notebooks.filter(nb => isBagNotebook(nb.id) && !have.has(nb.bagId))

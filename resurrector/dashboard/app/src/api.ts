@@ -614,7 +614,6 @@ export const api = {
   },
 
   // Scan
-  triggerScan: (path: string) => request<ScanResult>('POST', `/api/scan`, { query: { path } }),
   // The same as a job, which reports progress and can be stopped (src/lib/useScan.ts).
   startScan: (path: string) => request<{ job_id: string }>('POST', `/api/jobs/scan`, { body: { path } }),
   listScanJobs: () => request<{ jobs: ScanJob[] }>('GET', `/api/jobs`, { query: { kind: 'scan' } }),

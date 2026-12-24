@@ -455,7 +455,8 @@
   cursor: pointer;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
-.nb-bagpick-item:hover { background: #fffdf9; border-color: var(--nb-accent); }
+.nb-bagpick-item:hover:enabled { background: #fffdf9; border-color: var(--nb-accent); }
+.nb-bagpick-item:disabled { border-style: dashed; cursor: not-allowed; opacity: 0.7; }
 .nb-bagpick-name { font-size: 13px; font-weight: 600; color: var(--nb-text); }
 .nb-bagpick-meta {
   margin-left: auto; font-size: 10.5px; font-family: var(--nb-font-mono);

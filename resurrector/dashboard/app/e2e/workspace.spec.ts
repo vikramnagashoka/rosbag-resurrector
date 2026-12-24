@@ -227,7 +227,7 @@ test.describe('notebook: around the cells', () => {
     await page.route(/\/api\/bags(\?.*)?$/, async route => {
       const known = (await (await route.fetch()).json() as { id: number }[]).find(b => b.id === bag.id)!
       const row = (id: number, name: string, health_score: number | null, message_count: number) =>
-        ({ ...known, id, path: `/data/${name}.mcap`, health_score, message_count })
+        ({ ...known, id, path: `/data/${name}.mcap`, label: `${name}.mcap`, health_score, message_count })
       await route.fulfill({ json: [
         row(9001, 'good', 98, 10), row(9002, 'bad', 40, 10), row(9003, 'new', null, 10), row(9004, 'silent', 0, 0)] })
     })

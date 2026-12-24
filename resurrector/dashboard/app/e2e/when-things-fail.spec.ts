@@ -69,6 +69,14 @@ test.describe('A bag that can’t be opened', () => {
       await expect(page.getByRole('alert')).toContainText('gone.mcap: file missing')
       await expect(page.getByRole('alert')).toContainText(gone.path)
 
+      // The notebook: in the rail, over its cells, and not to be picked for another.
+      await page.goto(`/n/nb-bag-${gone.id}`)
+      await expect(page.locator('.nb-list-item.active')).toContainText('gone.mcap · file missing')
+      await expect(page.locator('.nb-feed').getByRole('alert')).toContainText(`There’s no file at ${gone.path} any more`)
+      await page.locator('.nb-new-btn').click()
+      await page.getByRole('menuitem', { name: 'New notebook' }).click()
+      await expect(page.locator('.nb-bagpick-item', { hasText: 'gone.mcap' })).toBeDisabled()
+
       await page.goto('/n/library')
       await expect(page.locator('.nb-lib-card', { hasText: 'gone.mcap' })).toContainText('File missing')
       page.once('dialog', d => d.accept())
@@ -79,6 +87,35 @@ test.describe('A bag that can’t be opened', () => {
       await removeBags(request, 'moved')
     }
   })
+})
+
+test('the notebook takes a missing bag out of the library, and its notebook with it', async ({ page, request }) => {
+  // Would catch: a dead notebook in the rail with no way to be rid of it.
+  const [gone] = await addBags(request, 'moved-too', ['gone_too.mcap'])
+  rmSync(gone.path)
+  try {
+    await page.goto(`/n/nb-bag-${gone.id}`)
+    page.once('dialog', d => d.accept())
+    await page.getByRole('button', { name: 'remove it from the library' }).click()
+    await expect(page).toHaveURL(/\/n$/)
+    await expect(page.locator('.nb-list-item', { hasText: 'gone_too' })).toHaveCount(0)
+    await expect(page.locator('.nb-title')).not.toHaveText(/not found|No notebook/)
+    expect((await listBags(request)).map(b => b.id)).not.toContain(gone.id)
+  } finally {
+    await removeBags(request, 'moved-too')
+  }
+})
+
+test('an empty library says how to fill it', async ({ page }) => {
+  // Would catch: "Type a command below" over a command bar that is off.
+  await page.route(url => url.pathname === '/api/bags', route => route.fulfill({ json: [] }))
+  await page.goto('/')
+  const empty = page.locator('.nb-empty')
+  await expect(empty).toContainText('Your library has no bags yet')
+  await expect(empty.getByRole('button', { name: 'Upload a bag' })).toBeVisible()
+  await expect(empty.getByRole('button', { name: 'Make a demo bag' })).toBeVisible()
+  await empty.getByRole('button', { name: 'Scan a folder' }).click()
+  await expect(page.locator('.nb-scan-input')).toBeFocused()
 })
 
 test.describe('Addresses', () => {
@@ -151,10 +188,38 @@ test('nothing is loaded from the internet', async ({ page, baseURL }) => {
 })
 
 test.describe('Scanning a folder', () => {
+  const files = Array.from({ length: 40 }, (_, i) => `rec_${String(i).padStart(2, '0')}.mcap`)
+
+  test('the notebook’s rail shows it too, also after a visit to another page', async ({ page, request }) => {
+    // Would catch: a rail that says "Scanning…" for minutes, and one that has
+    // forgotten the scan when you come back.
+    const folder = join(bag.root, 'long-scan-too')
+    mkdirSync(folder, { recursive: true })
+    for (const f of files) copyFileSync(join(bag.root, 'known_values.fixture'), join(folder, f))
+    try {
+      await page.goto('/n')
+      await page.locator('.nb-new-btn').click()
+      await page.getByRole('menuitem', { name: /Scan folder/ }).click()
+      const form = page.locator('.nb-scan-form')
+      await form.locator('.nb-scan-input').fill(folder)
+      await form.locator('.nb-scan-go').click()
+      await expect(form.getByText(/Reading \d+ of 40: rec_\d\d\.mcap/)).toBeVisible()
+      await page.locator('.nb-railnav').getByRole('link', { name: 'Help' }).click()
+      await page.goBack()
+      await expect(form.getByText(/Reading \d+ of 40: rec_\d\d\.mcap/)).toBeVisible()
+      await form.getByRole('button', { name: 'Stop' }).click()
+      await expect(form.getByRole('status')).toHaveText(/^Stopped\. Indexed \d+ of 40 bags\.$/, { timeout: 15_000 })
+      const indexed = (await listBags(request)).filter(b => b.path.includes('/long-scan-too/')).length
+      await expect(form.getByRole('status')).toContainText(`Indexed ${indexed} of 40`)
+      await expect(page.locator('.nb-list-item', { hasText: 'rec_' })).toHaveCount(indexed)
+    } finally {
+      await removeBags(request, 'long-scan-too')
+    }
+  })
+
   test('shows which bag it is on, stops, and says how many it indexed', async ({ page, request }) => {
     // Would catch: "Scanning…" with no end in sight and no way to stop, and
     // pages that don't answer while a scan runs.
-    const files = Array.from({ length: 40 }, (_, i) => `rec_${String(i).padStart(2, '0')}.mcap`)
     const folder = join(bag.root, 'long-scan')
     mkdirSync(folder, { recursive: true })
     for (const f of files) copyFileSync(join(bag.root, 'known_values.fixture'), join(folder, f))
