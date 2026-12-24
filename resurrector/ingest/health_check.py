@@ -93,6 +93,22 @@ class TopicHealth:
     issues: list[HealthIssue] = field(default_factory=list)
     empty: bool = False  # recorded no messages: nothing to score, left out of the bag's average
 
+    @property
+    def state(self) -> str:
+        """One word for a table: EMPTY, OK, or WARN, BAD or ERROR with the score.
+
+        An issue counts whatever the score: a two-second outage in a long
+        bag is an error at 96.
+        """
+        if self.empty:
+            return "EMPTY"
+        severities = {i.severity for i in self.issues}
+        if severities & {Severity.ERROR, Severity.CRITICAL}:
+            return f"ERROR({self.score})"
+        if self.score < 70:
+            return f"BAD({self.score})"
+        return f"WARN({self.score})" if self.score < 90 or Severity.WARNING in severities else "OK"
+
     def __repr__(self) -> str:
         score = "empty" if self.empty else f"score={self.score}"
         return f"TopicHealth({_cut(self.topic)!r}, {score}, {_tally(self.issues)})"

@@ -8,8 +8,10 @@ from html.parser import HTMLParser
 
 import pytest
 from mcap.writer import Writer
+from typer.testing import CliRunner
 
 from resurrector import BagFrame, concatenate_bags
+from resurrector.cli.main import app
 from resurrector.core.export import Exporter
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
@@ -68,6 +70,34 @@ def test_info_is_shown_once_and_still_returns_its_text(bf, capsys):
     assert text._ipython_display_() is None and capsys.readouterr().out == ""  # IPython's hook
     assert isinstance(text, str) and str(text).startswith("RosBag Resurrector")
     assert f"{text}" == text and "/imu/data" in text
+
+
+def test_a_topic_with_an_error_is_not_ok(tmp_path, capsys):
+    """Would have caught: "96/100 (0 warnings)" and OK for a topic that was silent for
+    two seconds, an ERROR in ``resurrector health``."""
+    path = tmp_path / "gap.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        schema = w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data")
+        ids = {t: w.register_channel(t, "cdr", schema) for t in ("/a", "/ref")}
+        for i in range(3000):
+            t = 1_700_000_000 * 10**9 + i * 10**7
+            for topic in (["/a"] if not 1000 <= i < 1200 else []) + (["/ref"] if i % 10 == 0 else []):
+                w.add_message(ids[topic], t, b"\0\1\0\0" + bytes(8), t)
+        w.finish()
+    bf = BagFrame(path)
+    text = bf.info()
+    assert "Health Score: 96/100 (1 error, 0 warnings)" in text
+    (a, ref) = text.splitlines()[-2:]
+    assert a.endswith(" ERROR(93)") and ref.endswith(" OK")
+    rows = {r[0]: r[-1] for r in Cells(bf._repr_html_()).rows[1:]}
+    assert "93" in rows["/a"] and "93" not in rows["/ref"]
+    capsys.readouterr()
+    for command, shown in (("info", "ERROR(93)"), ("quicklook", "93")):
+        out = CliRunner().invoke(app, [command, str(path)], env={"COLUMNS": "120"}).output
+        a, ref = (next(line for line in out.splitlines() if f"{t} " in line) for t in ("/a", "/ref"))
+        assert shown in a and "OK" not in a and "OK" in ref, command
 
 
 # -- The notebook table --

@@ -853,21 +853,14 @@ class BagFrame:
         health = self.health_report()
         lines = [
             f"RosBag Resurrector — {self._path.name}",
-            f"Health Score: {health.score}/100 ({len(health.warnings)} warnings)",
+            f"Health Score: {health.score}/100 ({_errors_and_warnings(health)})",
             " | ".join(f"{name}: {value}" for name, value in self._overview()),
             "",
         ]
         rows = [("Topic", "Type", "Count", "Freq(Hz)", "Health")]
         for topic in self.metadata.topics:
             scored = health.topic_scores.get(topic.name)
-            if scored is None:
-                health_str = "?"
-            elif scored.empty:
-                health_str = "EMPTY"
-            elif scored.score >= 90:
-                health_str = "OK"
-            else:
-                health_str = f"{'WARN' if scored.score >= 70 else 'BAD'}({scored.score})"
+            health_str = scored.state if scored is not None else "?"
             rows.append((topic.name, topic.message_type, f"{topic.message_count:,}",
                          _hz_text(topic), health_str))
         widths = [max(map(len, column)) for column in zip(*rows)]
@@ -1390,14 +1383,10 @@ class BagFrame:
         rows = []
         for topic in self.metadata.topics:
             scored = health.topic_scores.get(topic.name) if health is not None else None
-            if scored is None:
-                icon = "?"
-            elif scored.empty:
-                icon = "empty"
-            elif scored.score >= 90:
-                icon = "✅"
-            else:
-                icon = f"{'⚠️' if scored.score >= 70 else '❌'} {scored.score}"
+            state = scored.state.partition("(")[0] if scored is not None else "?"
+            icon = {"EMPTY": "empty", "OK": "✅", "?": "?"}.get(state)
+            if icon is None:
+                icon = f"{'⚠️' if state == 'WARN' else '❌'} {scored.score}"
             rows.append("<tr>" + "".join((
                 cell("td", name(topic.name), style=wrap + "font-family:monospace;"),
                 cell("td", name(topic.message_type), style=wrap),
@@ -1417,6 +1406,11 @@ class BagFrame:
             '<table style="border-collapse:collapse;table-layout:auto;width:100%;font-size:13px">'
             f'<thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
         )
+
+
+def _errors_and_warnings(health: BagHealthReport) -> str:
+    return ", ".join(f"{len(found)} {word}{'' if len(found) == 1 else 's'}" for found, word in (
+        (health.errors, "error"), (health.warnings, "warning")))
 
 
 class _Printed(str):

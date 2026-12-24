@@ -2114,7 +2114,7 @@ def quicklook(
     from resurrector.core.topic_groups import classify_topics
     from rich.table import Table
     from rich.text import Text
-    from resurrector.cli.formatters import format_size, health_badge, panel
+    from resurrector.cli.formatters import format_size, health_badge, panel, topic_health_icon
     from resurrector.cli.undecodable import info_note, load_paths
     from resurrector.ingest.scanner import recording_size
 
@@ -2161,17 +2161,7 @@ def quicklook(
             topic = bf._find_topic(topic_name)
             freq = f"{topic.frequency_hz:.0f}" if topic.frequency_hz else "?"
             th = health.topic_scores.get(topic_name)
-            if th:
-                if th.empty:
-                    h = "[dim]EMPTY[/dim]"
-                elif th.score >= 90:
-                    h = "[green]OK[/green]"
-                elif th.score >= 70:
-                    h = f"[yellow]{th.score}[/yellow]"
-                else:
-                    h = f"[red]{th.score}[/red]"
-            else:
-                h = "[dim]?[/dim]"
+            h = topic_health_icon(th, short=True)
 
             bars = []
             if bar_width >= 5:
