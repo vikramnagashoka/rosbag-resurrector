@@ -26,6 +26,7 @@ memory added by the call:
   same; only the chunk boundaries move. Pass `chunk_size=` to
   `iter_synchronize` to change it.
 - `resurrector scan` reads a camera bag about five times faster.
+- A second scan of a folder reads only the bags that are new or changed.
 - A 346 MB recording without chunks (ROS 2's `fastwrite`) is read with
   115 MB of memory.
 
@@ -58,6 +59,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   `get_frame`, `sync_topics`, `export`, `compare_bags`, `run_qc` and
   `load_definitions`. Big results (synced tables, exports, frames) go to
   files; capped lists say how to get the rest.
+  files; capped lists say how to get the rest. `sync_topics` puts a
+  `result.json` with every list in full beside its table.
+- Results carry `notes`: what was rounded, left out or guessed, in a
+  sentence each. `find_bags` lists the bags it can't read and why.
 - `resurrector mcp` serves them over stdio, or streamable HTTP on
   127.0.0.1 with `--http`. Hosts that support it ask you what to do
   about a topic with no message definition; long calls report progress
@@ -80,12 +85,16 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   recorded. Dataset versions made before 0.10.0 export as they did.
 - **Health scores**: weighted by how much of a topic is lost, so scores
   move. One gap is one issue; it's an error from 1 s of silence or a fifth
-  of the topic. An empty bag scores 0. Rescan to update the scores in your
-  index.
-- **Exports**: an export appears whole or not at all, and stops before it
-  would mix with an earlier one in the same folder. `--overwrite` replaces
-  the old files. The folder holds a hidden `.resurrector-export.json` that
-  lists what was written.
+  of the topic. An empty bag scores 0. Impossible log times, and one time
+  for every message, are errors. Rescan to update the scores in your index.
+- **Exports**: an export appears whole or not at all. Exporting the same
+  recording again replaces its files; another recording's export, or a file
+  you put there or changed, stops it unless you pass `--overwrite`. Without
+  `-o` at a terminal, a second recording goes to `./export-<bag name>`. The
+  folder holds a hidden `.resurrector-export.json` that lists what was
+  written.
+- **LeRobot rate**: a whole number of frames per second.
+- **`contract init`** needs `--overwrite` to replace a contract.
 - **RLDS and LeRobot**: an RLDS export is a dataset folder
   (`dataset_info.json`, `features.json`, `.tfrecord` shards) that
   `tensorflow_datasets` opens. Bags with different topics, fields or image
@@ -116,15 +125,27 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   holds the notebook, and the command bar runs what you type.
 - Explorer has Reset zoom, a topic filter and keyboard selection. Sync
   tables show every column, exact timestamps and where a value is held.
-- An export, a trim and a dataset export say which topics had no messages
-  and which fields a table can't hold, and what to use for them.
+- An export, a trim and a dataset export say which topics had no messages,
+  which fields a table can't hold and what to use for them, whether they
+  replaced an earlier export, and what was rounded.
+- Datasets are made, filled and exported on the page: pick bags and topics
+  for a new version, and see what each version holds.
+- Plot lines break where a topic was silent, and so does a line around a
+  damaged part of a bag; the rest is drawn.
+- Derived series follow the zoom and can be removed. The Explorer's address
+  keeps the topic and the zoom, and a drag on the message ribbon zooms.
+- The notebook's sync cell has method, tolerance and anchor controls, and
+  the cursor moves its table. The Library search is on the notebook too.
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.
 - A scan says which bag it's on and can be stopped, and names each bag it
-  couldn't read with the reason.
-- A bag whose file moved or was deleted is marked and can be taken out of
-  the library. Bags with the same file name show their folder too.
+  couldn't read with the reason. Bags appear as they are read, and a scan
+  reads only new and changed ones.
+- A bag that moved, was renamed and scanned again keeps its tags, notes,
+  dataset place and notebook. One that changed since its scan, or whose
+  file is gone, is marked. Bags with the same file name show their folder
+  too, and long lists have a filter.
 - An export or trim asks before it replaces a file. A trim of one topic
   goes to the file you name.
 - An empty library offers a folder scan, an upload or a demo bag. Old
@@ -141,12 +162,25 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields.
 - `dataset delete`, `dataset export --overwrite` and
-  `--skip-undecodable`. Topics and bags are checked when you add a version,
-  and a bag that changed since is refused.
+  `--skip-undecodable`. Topics and bags are checked when you add a version.
+  A bag whose size or first megabyte changed since is refused, and one that
+  was only modified gets a warning.
+- Results, the dataset README and the Hub card say which topic each file
+  holds. `export --json` counts the messages that didn't decode.
+- Topics without fields (`std_msgs/Empty`) export, sync and play back.
+  uint64 values of 2**63 and more export as they are, and a synced table,
+  which rounds them, says so.
+- Every field a table leaves out is named, covariances included. LeRobot
+  names the fields whose whole numbers float32 rounds.
+- No command writes over the recording it reads, and options that write a
+  report, log or baseline refuse a recording's name.
 - Camera presets pick topics by message type, so any camera name works.
 - `publish --dry-run` lists the files it would upload. The card has a
   loading example for each table, and local paths become bag names.
-- A full disk ends an export with a message and leaves no partial files.
+  Publishing again removes the files an earlier publish put there that the
+  dataset no longer has, and nothing else.
+- A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
+  partial files.
 
 ### Bag files
 
@@ -155,7 +189,10 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   too.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
-- A damaged bag is reported with the seconds it affects.
+- A damaged bag is reported with the seconds it affects. Exports and syncs
+  of all topics check an uncompressed bag's checksums too, and a cut or
+  damaged `.db3` says so.
+- Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
   and maps work in the clip.
 
@@ -165,22 +202,35 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   Bridge. Lists of up to 128 values are streamed.
 - `--play` starts playback at once. Seek takes seconds from the bag's
   start, and play at the end starts over.
-- `--record` keeps each topic's QoS. `--max-rate` is off unless you set it.
+- `bridge playback` plays `.bag` and `.db3` files too, and says when a bag
+  has no messages.
+- `--record` keeps each topic's QoS. `--max-rate` is off unless you set it,
+  leaves slower topics whole and reports what it skips.
 
 ### Command line
 
 - One-line errors with what to do next. `RESURRECTOR_DEBUG=1` shows the
   traceback. Piped output is never cut to the terminal's width.
 - `resurrector prune` removes bags that were moved or deleted from the
-  index. `list` says how many bags there are and takes `--tag` and
-  `--limit`.
+  index. `list` says how many bags there are, marks those that changed
+  since their scan, and takes `--tag` and `--limit`.
 - `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
   they can't read and name it. Ctrl+C stops a scan.
 - `scan` and `watch` open the index only while they write a bag, so they
-  run beside the dashboard.
+  run beside the dashboard. A command that finds the index busy waits up to
+  2 s for it.
+- A full disk, a damaged index and one made by a newer DuckDB are each
+  named, with what to do, in the CLI, `search()`, `doctor` and the
+  dashboard. A `--db` that doesn't exist is an error where one is needed.
 - `watch` indexes the bags already in the folder, waits until a bag stops
   changing, and tries again once a failed one changes.
-- `health` and `qc` print one line per topic and check, worst first.
+- `health` and `qc` print one line per topic and check, worst first, and
+  take `--ignore-topic`. `qc` reports true overlaps and gaps when one bag
+  lies inside another. Issues in `health --json` have `start_sec` and
+  `end_sec`.
+- `explain` and `report` say when a topic starts, stops or goes silent, and
+  when a gap happened.
+- Paths and commands to copy print on one line.
 - `info` and `quicklook` take `--decoders`. `diff` lists the topics that
   changed.
 - `RESURRECTOR_HOME` moves everything Resurrector stores.
@@ -197,6 +247,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   look alike get `_2`, `_3`.
 - `report.issues_by_check()` groups health issues, and new `HealthConfig`
   settings tune the gap and rate checks.
+- `HealthConfig.ignore_topics` leaves topics out of the score.
 - `scan_path()` and `scan()` take `on_error=` and go on past a file they
   can't read.
 - A reversed time range, an unknown sync option or a negative tolerance is
@@ -229,12 +280,14 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 ### Dashboard API
 
 - `GET /api/bags` returns every match, with `X-Total-Count`; `limit` and
-  `offset` page through them. Bags have `label` and `missing`, and
-  `DELETE /api/bags/{id}` takes one out of the index.
-- `POST /api/jobs/scan` scans in the background, with progress and cancel.
+  `offset` page through them. Bags have `label`, `missing`, `changed`,
+  `fingerprint` and `scored_by`, and `DELETE /api/bags/{id}` takes one out of
+  the index.
+- `POST /api/jobs/scan` scans in the background, with progress, cancel and
+  the number of `unchanged` bags. An index that can't be used is a 503.
 - Exports and trims answer 409 with `kind: output_in_use` when they would
   replace another file; `overwrite` goes ahead. They return
-  `skipped_topics` and `fields_left_out`.
+  `skipped_topics`, `fields_left_out`, `replaced` and `notes`.
 - Health issues have `start_sec` and `end_sec` from the bag's start.
 - `/api/system/paths` adds `cli_command` and `cli_shell`; capabilities add
   `install_note` and `restart_applies`; export presets add `install_fixes`.
