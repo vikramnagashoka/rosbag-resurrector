@@ -54,7 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import repeat
 from operator import itemgetter
-from typing import IO, Iterable, Iterator, NamedTuple
+from typing import IO, Callable, Iterable, Iterator, NamedTuple
 
 from mcap.records import ChunkIndex
 
@@ -459,10 +459,13 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
                            ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9)
 
 
-def damaged_parts(f: IO[bytes], summary) -> tuple[list[DamagedBagError], int]:
+def damaged_parts(
+    f: IO[bytes], summary, progress: Callable[[int], None] | None = None,
+) -> tuple[list[DamagedBagError], int]:
     """Every part of the file that can't be read, in the order of time, and
     how many messages the rest holds. A read stops at the first such part;
-    this goes on, through the whole file once."""
+    this goes on, through the whole file once. ``progress`` is called with
+    that count after each chunk."""
     fd, parts, readable = f.fileno(), [], 0
     prefix = dict.fromkeys(summary.channels, 0)
     run: tuple[str, int, int] | None = None  # the chunks before this one that are damaged alike, and their times
@@ -479,6 +482,8 @@ def damaged_parts(f: IO[bytes], summary) -> tuple[list[DamagedBagError], int]:
             run = (str(e), first, last)
         except _BadTime as e:
             raise impossible_time(f.name, summary, e.first[2], e.first[0], e.last_good) from None
+        if progress is not None:
+            progress(readable)
     return parts, readable
 
 

@@ -63,6 +63,7 @@ from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
 from resurrector.core.exceptions import (
+    DAMAGED_PARTS_NAMED,
     ConversionError,
     DamagedBagError,
     ImpossibleTimeError,
@@ -401,10 +402,15 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
             hint = f"Once rosbags-convert has run, call again with {rosbags_copy(Path(e.path))}."
         return ToolError("needs_conversion", str(e), hint=hint).to_dict()
     if isinstance(e, DamagedBagError):
-        rest = [*([f"end={e.start_sec - 0.001:.3f}"] if e.before else ()), *([f"start={e.end_sec:.3f}"] if e.after else ())]
+        rest = [", ".join([*([] if start is None else [f"start={start:.3f}"]),
+                           *([] if end is None else [f"end={end - 0.001:.3f}"])]) for start, end in e.readable]
+        more = f" (and {len(rest) - DAMAGED_PARTS_NAMED} more)" if len(rest) > DAMAGED_PARTS_NAMED else ""
+        rest = "; or ".join(rest[:DAMAGED_PARTS_NAMED]) + more
         return ToolError("tool_failed", str(e), hint=(
-            f"The tools that take start and end still read the rest: {', or '.join(rest)}." if rest else
-            "No time range of this bag reads. Tell the user it has to be copied again.")).to_dict()
+            "No time range of this bag reads. Tell the user it has to be copied again." if not rest else
+            f"The tools that take start and end still read the rest: {rest}." if e.all_parts else
+            f"The tools that take start and end still read what isn't damaged: try {rest}. "
+            f"health_check names every damaged part.")).to_dict()
     if isinstance(e, ImpossibleTimeError):
         return ToolError("tool_failed", str(e), hint=(
             "No tool can read this bag. Record it again, or fix the times in the program that wrote it."

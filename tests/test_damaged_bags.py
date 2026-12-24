@@ -423,6 +423,77 @@ def test_every_damaged_part_is_named(tmp_path, client):
         assert f"{name} is damaged in part: {said} The rest of it reads." in cli("list").stdout
         [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(path)]
         assert listed["damage"] == said
+        # Would catch: only the first part from everything that isn't a scan, and "start=2.001"
+        # as the way out, which ran into the next one.
+        with pytest.raises(DamagedBagError) as raised:
+            BagFrame(path).health_report()
+        assert raised.value.all_parts and len(raised.value.parts) == len(parts)
+        assert "leaves those parts out (--start" in str(raised.value)
+        for command in (("health", path), ("info", path), ("qc", path)):
+            assert said in cli(*command).output, command
+        assert said in client.get(f"/api/bags/{listed['id']}/health").json()["detail"]
+        error = tools.call("health_check", {"bag": str(path)}, tools.make_context(tmp_path / "out"))["error"]
+        assert said in error["message"]
+        offered = error["hint"].removeprefix("The tools that take start and end still read the rest: ").rstrip(".").split("; or ")
+        assert len(offered) == len(parts) + (parts[0][0] > 0)
+        for window in offered:
+            window = {name: float(value) for name, value in (w.split("=") for w in window.split(", "))}
+            assert tools.call("topic_stats", {"bag": str(path), "topic": "/a", **window}, tools.make_context(tmp_path / "out"))["count"]
+
+
+def test_a_read_that_stops_at_the_damage_says_there_may_be_more(tmp_path):
+    """Would catch: "The rest of it still reads" from a read that hasn't seen the rest, or a
+    pass over the whole bag for one window of it."""
+    path = write_bag(tmp_path / "bag.mcap")
+    first, second = damage(path, chunk=1), damage(path, chunk=3)
+    with pytest.raises(DamagedBagError) as raised:
+        BagFrame(path)["/a"].to_polars()
+    assert not raised.value.all_parts and "unless there is more damage. A health check names all of it" in str(raised.value)
+    with pytest.raises(DamagedBagError) as raised:
+        BagFrame(path).time_slice(0, second[0] - 0.01).health_report()
+    assert not raised.value.all_parts and raised.value.parts[0][0] == round(first[0], 3)
+    error = tools.call("topic_stats", {"bag": str(path), "topic": "/a"}, tools.make_context(tmp_path / "out"))["error"]
+    assert "still read what isn't damaged: try end=" in error["hint"] and "health_check names every damaged part." in error["hint"]
+
+
+def test_a_health_check_of_a_damaged_bag_can_be_stopped(tmp_path):
+    """Would catch: a cancelled call that goes on through the rest of a big bag."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=0)
+    seen = []
+
+    def stop(n):
+        seen.append(n)
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        BagFrame(path).health_report(progress=stop)
+    assert seen == sorted(seen) and len(seen) == 2
+
+
+def test_different_kinds_of_damage_are_all_said(tmp_path):
+    """Would catch: one reason given for parts that are damaged in two ways."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=1)
+    ci = sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)[3]
+    data = bytearray(path.read_bytes())
+    data[ci.chunk_start_offset + 9 + 16:ci.chunk_start_offset + 9 + 24] = struct.pack("<Q", 1)  # its size, uncompressed
+    path.write_bytes(bytes(data))
+    with pytest.raises(DamagedBagError) as raised:
+        BagFrame(path).health_report()
+    why = re.search(r"is damaged \((.*?)\)\. Copy", str(raised.value))[1].split("; ")
+    assert len(why) == len(set(why)) == 2, why
+
+
+def test_an_impossible_time_after_a_damaged_part_is_named(tmp_path):
+    """Would catch: a crash of the scan in a bag that has both."""
+    path = write_bag(tmp_path / "bag.mcap", last_time=2**63 + 5)
+    damage(path, chunk=1)
+    with pytest.raises(ImpossibleTimeError):
+        BagFrame(path).health_report()
+    result = cli("scan", path)
+    assert result.exit_code == 1 and "past the year 2262" in result.stderr
 
 
 def test_a_bag_damaged_in_many_places_names_the_first_five(tmp_path):
@@ -550,7 +621,7 @@ def test_agent_tools_name_the_window_that_still_reads(bag, tmp_path):
     ctx = tools.make_context(tmp_path / "out")
     error = tools.call("health_check", {"bag": str(bag)}, ctx)["error"]
     assert error["code"] == "tool_failed" and "is damaged" in error["message"]
-    before, after = (part.split("=") for part in error["hint"].rstrip(".").split(": ")[1].split(", or "))
+    before, after = (part.split("=") for part in error["hint"].rstrip(".").split(": ")[1].split("; or "))
     for name, value in (before, after):
         stats = tools.call("topic_stats", {"bag": str(bag), "topic": "/a", name: float(value)}, ctx)
         assert stats.get("count"), stats
@@ -577,7 +648,7 @@ def test_no_way_out_is_offered_when_there_is_none(tmp_path, client):
                                                  "output_path": str(tmp_path / "t.mcap")}).json()["detail"]
     for text in (error["message"], page, trim, cli("health", whole).output):
         assert "all of its data is damaged" in text and "Copy the bag again" in text
-        assert not any(way in text for way in ("rest", "Trim", "leave it out", "--start"))
+        assert not any(way in text for way in ("The rest", "To save the rest", "Trim", "leave it out", "--start"))
     assert "No time range" in error["hint"]
 
 
@@ -587,7 +658,7 @@ def test_the_hint_names_only_the_side_that_reads(tmp_path, chunk, offered):
     damage(path, chunk=chunk)
     ctx = tools.make_context(tmp_path / "out")
     hint = tools.call("health_check", {"bag": str(path)}, ctx)["error"]["hint"]
-    (name, value), = (part.split("=") for part in hint.rstrip(".").split(": ")[1].split(", or "))
+    (name, value), = (part.split("=") for part in hint.rstrip(".").split(": ")[1].split("; or "))
     assert name == offered
     assert tools.call("topic_stats", {"bag": str(path), "topic": "/a", name: float(value)}, ctx)["count"]
 

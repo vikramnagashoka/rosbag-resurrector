@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
 
@@ -568,14 +568,15 @@ class MCAPParser:
                 read = stamp.get(channel.id)
                 yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
 
-    def all_damage(self, found: DamagedBagError) -> DamagedBagError:
+    def all_damage(self, found: DamagedBagError, progress: Callable[[int], None] | None = None) -> DamagedBagError:
         """``found``, the part a read stopped at, as the error that names all
         of the bag's damaged parts. It has neither ``before`` nor ``after``
-        when no message of the bag reads."""
+        when no message of the bag reads. ``progress`` is called with the
+        count of messages that do, and can raise to stop."""
         if not (found.before or found.after):
             return found
         with open(self.path, "rb") as f:
-            parts, readable = fast_mcap.damaged_parts(f, _summary(f, _reader(f)))
+            parts, readable = fast_mcap.damaged_parts(f, _summary(f, _reader(f)), progress)
         return parts[0].together_with(parts[1:], reads=readable > 0) if parts else found
 
     def typical_timing(
@@ -720,7 +721,6 @@ def _safe_read_string(buf: bytes, offset: int, msg_type: str = "?") -> tuple[str
 # so one bad message doesn't abort an entire bag scan.
 # ---------------------------------------------------------------------------
 
-from typing import Callable
 
 DecoderFn = Callable[[bytes], dict[str, Any]]
 

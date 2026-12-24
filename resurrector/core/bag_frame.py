@@ -23,7 +23,8 @@ import numpy as np
 import polars as pl
 
 from resurrector.core.exceptions import (
-    BagNotFoundError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError, UnreadableBagError,
+    BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
+    UnreadableBagError,
 )
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
@@ -981,6 +982,10 @@ class BagFrame:
             progress: Called every 100,000 messages with the count so far.
                 Raise from it to stop the pass.
 
+        Raises:
+            DamagedBagError: Part of the bag can't be read. Its ``parts``
+                are all such parts of the bag (of a slice, the first).
+
         Returns:
             ``BagHealthReport`` with ``.score`` (0-100), ``.issues`` (list
             of typed findings), ``.recommendations`` (suggested next steps),
@@ -1035,15 +1040,22 @@ class BagFrame:
 
         # Timestamps, sizes and header.stamp only, so payloads are never read.
         seen = 0
-        for topic, timestamp_ns, size, stamp_ns in self._parser.iter_timing(self._start_ns, self._end_ns):
-            seen += 1
-            if progress is not None and seen % 100_000 == 0:
-                progress(seen)
-            state = states.get(topic)
-            if state is None:
-                # Topic not in metadata (shouldn't happen normally) — skip.
-                continue
-            update_state(state, topic, timestamp_ns, size, config, None, stamp_ns)
+        try:
+            for topic, timestamp_ns, size, stamp_ns in self._parser.iter_timing(self._start_ns, self._end_ns):
+                seen += 1
+                if progress is not None and seen % 100_000 == 0:
+                    progress(seen)
+                state = states.get(topic)
+                if state is None:
+                    # Topic not in metadata (shouldn't happen normally) — skip.
+                    continue
+                update_state(state, topic, timestamp_ns, size, config, None, stamp_ns)
+        except DamagedBagError as e:
+            if self._start_ns is not None or self._end_ns is not None:
+                raise
+            # Whoever asks for the health of a bag wants to know of all the damage.
+            raise self._parser.all_damage(
+                e, None if progress is None else lambda n: progress(max(n, seen))) from None
 
         # Cached only once the pass finishes. A few configs at most: someone
         # sweeping thresholds shouldn't pile up reports.

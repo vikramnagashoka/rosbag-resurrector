@@ -170,9 +170,9 @@ def index_bag(
     try:
         report = bf.health_report()
     except DamagedBagError as e:
-        report = bf._parser.all_damage(e)
-        if not (report.before or report.after):
-            raise report from None  # nothing in it reads
+        if not (e.before or e.after):
+            raise  # nothing in it reads
+        report = e
     if isinstance(index, BagIndex):
         return _write_bag(index, scanned, bf, report, frame_offsets), report
     opened = index()

@@ -994,7 +994,8 @@ class DamagedBagError(UnreadableBagError):
         before, after: Whether the bag has messages before and after that part.
             With neither, as in a short bag of one chunk, no time range helps.
         parts: Every damaged part that is known, as ``(start_sec, end_sec)``.
-            A read stops at the first; a scan finds them all.
+        all_parts: Whether ``parts`` is all there is. A read stops at the
+            first; a scan and a health check find them all.
     """
 
     def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
@@ -1005,13 +1006,18 @@ class DamagedBagError(UnreadableBagError):
         self.before = start_sec > 0
         self.after = bag_end_sec is None or end_sec <= bag_end_sec
         self.parts = [(start_sec, end_sec)]
+        self.all_parts = False
         self._reasons = [str(reason)]
         self._explain(path)
 
     def _explain(self, path: str) -> None:
-        super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can." + (
-            " The rest of it still reads, with a time range that leaves that part out (--start and --end, or "
-            "time_slice(start, end) in Python)." if self.before or self.after else ""))
+        how, rest = "(--start and --end, or time_slice(start, end) in Python)", ""
+        if self.before or self.after:
+            rest = (f" The rest of it still reads, with a time range that leaves {'those parts' if self.parts[1:] else 'that part'} "
+                    f"out {how}." if self.all_parts else
+                    f" A time range that leaves that part out {how} still reads, unless there is more damage. A health check "
+                    f"names all of it.")
+        super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
 
     def together_with(self, others: list[DamagedBagError], reads: bool) -> DamagedBagError:
         """This error for the bag's ``others`` too, its damaged parts after
@@ -1024,9 +1030,18 @@ class DamagedBagError(UnreadableBagError):
                 both.parts[-1] = (both.parts[-1][0], max(end, both.parts[-1][1]))
             else:
                 both.parts.append((start, end))
+        both.all_parts = True
         both._reasons = list(dict.fromkeys(str(e.reason) for e in (self, *others)))
         both._explain(self.path)
         return both
+
+    @property
+    def readable(self) -> list[tuple[float | None, float | None]]:
+        """The time ranges ``(start, end)`` between the known parts, in
+        seconds. None is the bag's own start or end."""
+        ranges: list[tuple[float | None, float | None]] = [(None, self.parts[0][0])] if self.before else []
+        ranges += [(end, start) for (_, end), (start, _) in zip(self.parts, self.parts[1:])]
+        return ranges + ([(self.parts[-1][1], None)] if self.after else [])
 
     @property
     def what(self) -> str:
