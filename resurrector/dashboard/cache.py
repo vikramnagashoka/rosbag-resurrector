@@ -1,7 +1,7 @@
 """In-memory caches for dashboard responses.
 
 - The topic cache: downsampled topic data and statistics, keyed on
-  (bag_id, topic, start_sec, end_sec, max_points, bag_mtime).
+  (bag_id, bag_path, topic, start_sec, end_sec, max_points, bag_mtime).
   Invalidates automatically when the .mcap file's mtime changes,
   so a user editing the bag externally doesn't see stale plots.
 
@@ -70,7 +70,7 @@ def topic_cache_key(
         mtime_ns = Path(bag_path).stat().st_mtime_ns
     except OSError:
         mtime_ns = -1
-    return (bag_id, topic, start_sec, end_sec, max_points, mtime_ns)
+    return (bag_id, str(bag_path), topic, start_sec, end_sec, max_points, mtime_ns)
 
 
 _FRAME_LOCK_DICT_LOCK = threading.Lock()

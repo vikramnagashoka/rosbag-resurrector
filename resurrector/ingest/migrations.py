@@ -16,6 +16,9 @@ column for users who opt into real full-file hashing via `scan --full-hash`.
 
 Migration 2 added `bags.scored_by`, so that a scan can leave out the bags that
 haven't changed and still score those again that an older version scored.
+
+Migration 3 gives the index an ID of its own, so that a page opened on one
+that has since been deleted and built again can tell (dashboard/same_index.py).
 """
 
 from __future__ import annotations
@@ -44,6 +47,11 @@ MIGRATIONS: list[Migration] = [
         version=2,
         description="Add bags.scored_by, the resurrector version that scored the bag and the score it gave",
         sql="ALTER TABLE bags ADD COLUMN scored_by VARCHAR",
+    ),
+    Migration(
+        version=3,
+        description="Add index_identity, a random ID made with the index",
+        sql="CREATE TABLE index_identity AS SELECT uuid()::VARCHAR AS id",
     ),
 ]
 

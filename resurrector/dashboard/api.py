@@ -56,6 +56,7 @@ from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.origin_check import OriginCheck
+from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
     bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
 )
@@ -80,6 +81,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(SameIndex)
 app.add_middleware(OriginCheck)
 
 
@@ -295,18 +297,21 @@ _index_no_wait_until = 0.0
 
 
 def _open_index_db(cls):
-    """``cls`` (BagIndex, DatasetManager) on this dashboard's index."""
+    """``cls`` (BagIndex, DatasetManager) on this dashboard's index. A 409 when
+    the page that asks was opened on another one."""
     from resurrector.ingest.indexer import index_holder
 
     global _index_no_wait_until
     db_path = os.environ.get("RESURRECTOR_DB_PATH")
     wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
     try:
-        return cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
+        index = cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
     except duckdb.Error as e:
         if index_holder(e):
             _index_no_wait_until = time.monotonic() + 5.0
         raise
+    check_index(index)
+    return index
 
 
 def _get_index():
@@ -2974,7 +2979,7 @@ def get_bag_density_api(
 ) -> dict[str, Any]:
     """Per-topic message-count histograms for the timeline ribbon.
 
-    Cached per (bag_id, bins, topic, bag mtime) so repeated dashboard
+    Cached per (bag_id, path, bins, topic, bag mtime) so repeated dashboard
     visits hit RAM. Bag-file edits invalidate via the mtime component.
     """
     from resurrector.dashboard.cache import density_cache
@@ -2986,7 +2991,7 @@ def get_bag_density_api(
         mtime_ns = Path(bag["path"]).stat().st_mtime_ns
     except OSError:
         mtime_ns = -1
-    cache_key = (bag_id, bins, topic, mtime_ns)
+    cache_key = (bag_id, bag["path"], bins, topic, mtime_ns)
     cached = density_cache.get(cache_key)
     if cached is not None:
         return cached

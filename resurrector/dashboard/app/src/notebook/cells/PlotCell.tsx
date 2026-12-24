@@ -86,7 +86,7 @@ export default function PlotCell({
   }
   function exportRange() {
     if (bagId == null || !selected) return
-    window.open(`/api/bags/${bagId}/report?start_sec=${selected[0]}&end_sec=${selected[1]}&fmt=html`, '_blank')
+    window.open(api.reportUrl(bagId, ...selected), '_blank')
   }
   function toggle(label: string) {
     const next = all.filter(l => (l.label === label ? !on.has(label) : on.has(l.label))).map(l => l.label)

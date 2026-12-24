@@ -8,7 +8,8 @@ counter. These tests cover:
   the v0.4.0 schema (`bags.fingerprint` + nullable `bags.sha256_full`).
 - Existing rows survive the rename — no data loss.
 - Re-opening an already-current database is a no-op.
-- A brand-new database lands at SCHEMA_VERSION on first init.
+- A brand-new database lands at SCHEMA_VERSION on first init, with an ID of
+  its own.
 """
 
 from __future__ import annotations
@@ -96,7 +97,23 @@ def test_v0_3_x_database_is_migrated(tmp_db):
     assert row[0] == "/tmp/old.mcap"
     assert row[1] == "abc123"  # the value moved with the column
     assert row[2] is None and row[3] is None  # newly added nullable columns
+
+    # And it got an ID of its own, which it keeps.
+    [[made]] = index.conn.execute("SELECT id FROM index_identity").fetchall()
     index.close()
+    again = BagIndex(tmp_db)
+    assert again.conn.execute("SELECT id FROM index_identity").fetchall() == [(made,)] and len(made) == 36
+    again.close()
+
+
+def test_every_index_has_another_id(tmp_db):
+    """Would catch: an index built again at the same place taken for the first."""
+    ids = set()
+    for path in (tmp_db, tmp_db.with_name("other.db")):
+        index = BagIndex(path)
+        ids.update(index.conn.execute("SELECT id FROM index_identity").fetchall())
+        index.close()
+    assert len(ids) == 2
 
 
 def test_reopening_current_database_is_noop(tmp_db):

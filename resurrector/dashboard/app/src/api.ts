@@ -56,13 +56,38 @@ function extractErrorMessage(detail: unknown, fallback: string): string {
 // doesn't answer ("Failed to fetch") don't say what to do about it.
 export const NOT_RUNNING = "The dashboard isn't running. Start it again with resurrector dashboard, then try again."
 
-async function send(url: string, init: RequestInit): Promise<Response> {
+// The index this page's bag numbers are from: the first one that answered. An
+// index that is deleted and built again hands the numbers out anew, so the
+// server refuses a request that names another (dashboard/same_index.py).
+let indexId: string | null = null
+let rebuilt = false
+const onRebuilt = new Set<() => void>()
+
+export const indexRebuilt = {
+  subscribe: (listener: () => void) => { onRebuilt.add(listener); return () => { onRebuilt.delete(listener) } },
+  get: () => rebuilt,
+}
+
+export async function send(url: string, init: RequestInit = {}): Promise<Response> {
   try {
-    return await fetch(url, init)
+    const res = await fetch(url, indexId ? { ...init, headers: { ...init.headers, 'X-Index-Id': indexId } } : init)
+    const from = res.headers?.get('X-Index-Id')
+    indexId ??= from
+    if (from && from !== indexId && !rebuilt) {
+      rebuilt = true
+      onRebuilt.forEach(listener => listener())
+    }
+    return res
   } catch (e) {
     if ((e as Error)?.name === 'AbortError') throw e
     throw new ApiError(0, NOT_RUNNING, NOT_RUNNING)
   }
+}
+
+// An address the browser opens itself, which can't send the header.
+function addressOf(path: string, query: Record<string, string | number | undefined>): string {
+  const given = Object.entries({ ...query, index: indexId ?? undefined }).filter(([, v]) => v !== undefined)
+  return given.length ? `${path}?${given.map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&')}` : path
 }
 
 async function request<T>(
@@ -671,9 +696,10 @@ export const api = {
     ),
   frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
     const t = topic.startsWith('/') ? topic.slice(1) : topic
-    const w = width ? `?width=${width}` : ''
-    return `/api/bags/${bagId}/topics/${t}/frame/${frameIndex}${w}`
+    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width })
   },
+  reportUrl: (bagId: number, startSec: number, endSec: number) =>
+    addressOf(`/api/bags/${bagId}/report`, { start_sec: startSec, end_sec: endSec, fmt: 'html' }),
 
   // Scan
   // The same as a job, which reports progress and can be stopped (src/lib/useScan.ts).
