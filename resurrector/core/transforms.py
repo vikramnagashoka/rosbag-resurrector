@@ -139,27 +139,7 @@ def downsample_temporal(
     if df.height == 0:
         return df
 
-    timestamps = df[timestamp_col].to_numpy()
-    start = timestamps[0]
-    end = timestamps[-1]
-    interval_ns = int(1e9 / target_hz)
-
-    target_times = np.arange(start, end + 1, interval_ns)  # the last sample can be a target too
-    indices = np.searchsorted(timestamps, target_times)
-    indices = np.clip(indices, 0, len(timestamps) - 1)
-
-    # Check if previous index is closer
-    for i in range(len(indices)):
-        idx = indices[i]
-        if idx > 0:
-            d1 = abs(timestamps[idx] - target_times[i])
-            d2 = abs(timestamps[idx - 1] - target_times[i])
-            if d2 < d1:
-                indices[i] = idx - 1
-
-    # Remove duplicates while preserving order
-    unique_indices = list(dict.fromkeys(indices.tolist()))
-    return df[unique_indices]
+    return concat_chunks(iter_downsample_temporal([df], target_hz, timestamp_col))
 
 
 def iter_downsample_temporal(
@@ -173,79 +153,45 @@ def iter_downsample_temporal(
     selects, in order, without concatenating. The target grid starts at
     the first row of the stream and carries across chunk boundaries, so
     unlike downsampling each chunk on its own, chunking doesn't shift
-    or drop samples. Memory: one chunk plus at most two carried rows.
+    or drop samples.
 
-    A target is resolved once a strictly later timestamp has arrived, so
-    its right neighbour is known; one equal to the stream's last timestamp,
-    at the end. Timestamps must be non-decreasing, as for
-    :func:`downsample_temporal`.
+    Of two rows as near to a target the later one is taken, and of rows with
+    the same time the first, or the last where the target comes after them.
+    Timestamps must be non-decreasing. Empty chunks are skipped.
 
-    Empty chunks are skipped. If no row is selected, one empty frame
-    with the input schema is yielded, so a writer still creates its file.
+    Memory: one chunk and one carried row. Each row is checked for a target
+    it is the nearest to, rather than each target for its nearest row: a
+    high rate over a long silence has billions of those.
     """
     check_rate(target_hz)
-    interval_ns = int(1e9 / target_hz)
-    start: int | None = None
-    next_k = 0  # grid index of the first unresolved target
-    carry: pl.DataFrame | None = None
-    carry_index = np.empty(0, dtype=np.int64)
-    rows_seen = 0
-    last_emitted = -1
-    empty: pl.DataFrame | None = None
-    emitted_any = False
+    interval_ns = int(min(max(1e9 / target_hz, 1.0), 2.0**62))
+    start = 0
+    carry: pl.DataFrame | None = None  # the last row, which a later target can still pick
+    carry_taken = False
 
     for chunk in chunks:
         if chunk.height == 0:
             continue
-        if empty is None:
-            empty = chunk.clear()
-        chunk_ts = chunk[timestamp_col].to_numpy()
-        if start is None:
-            start = int(chunk_ts[0])
-        chunk_index = np.arange(rows_seen, rows_seen + chunk.height, dtype=np.int64)
-        rows_seen += chunk.height
-
         if carry is None:
-            work, ts, index = chunk, chunk_ts, chunk_index
+            start = int(chunk[timestamp_col][0])
+            work = chunk
         else:
             # A column that starts partway through the stream is null in the
-            # carried rows, which take the chunk's dtypes where they differ.
+            # carried row, which takes the chunk's dtypes where they differ.
             work = concat_chunks([carry, chunk])
-            ts = np.concatenate([carry[timestamp_col].to_numpy(), chunk_ts])
-            index = np.concatenate([carry_index, chunk_index])
-
-        newest = int(ts[-1])
-        resolvable = -(-(newest - start) // interval_ns)  # targets < newest
-        if resolvable > next_k:
-            targets = start + np.arange(next_k, resolvable, dtype=np.int64) * interval_ns
-            idx = np.searchsorted(ts, targets)
-            d_at = np.abs(ts[idx] - targets)
-            d_before = np.abs(ts[np.maximum(idx - 1, 0)] - targets)
-            picks = np.where((idx > 0) & (d_before < d_at), idx - 1, idx)
-            # Picks never move backwards, so dedup is "newer than the last".
-            picked = index[picks]
-            fresh = picked > np.concatenate(([last_emitted], picked[:-1]))
-            last_emitted = max(last_emitted, int(picked[-1]))
-            next_k = resolvable
-            if fresh.any():
-                emitted_any = True
-                yield work[picks[fresh]]
-
-        # Keep what an unresolved target (>= newest) can still pick: the
-        # first row of the trailing run at ``newest`` (where searchsorted
-        # lands for a target equal to it) and the last row (left
-        # neighbour of the next chunk's first row).
-        run_start = int(np.searchsorted(ts, newest))
-        keep = [run_start] if run_start == len(ts) - 1 else [run_start, len(ts) - 1]
-        carry = work[keep]
-        carry_index = index[keep]
-
-    if carry is None:
-        return
-    if (newest - start) % interval_ns == 0 and carry_index[0] > last_emitted:
-        yield carry[:1]
-    elif not emitted_any:
-        yield empty
+        since = work[timestamp_col].to_numpy() - start
+        before, after = since[:-1], since[1:]
+        # The first target later than one row, and the last by the next row.
+        first = (before // interval_ns + 1) * interval_ns
+        last = after // interval_ns * interval_ns
+        take = np.zeros(work.height, dtype=bool)
+        take[0] = carry is None  # the grid starts there
+        take[:-1] |= first - before < after - first
+        take[1:] |= (last > before) & (last - before >= after - last)
+        take[0] &= not carry_taken
+        if take.any():
+            yield work.filter(pl.Series(take))
+        carry, carry_taken = work[-1:], bool(take[-1])
 
 
 def laser_scan_to_cartesian(
@@ -308,6 +254,14 @@ _TRANSFORM_OPS = {
 }
 
 
+def _param(params: dict[str, Any], name: str, default: float, whole: bool = False) -> Any:
+    value = params.get(name, default)
+    try:
+        return int(value) if whole else float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a {'whole ' if whole else ''}number, got {value!r}.") from None
+
+
 def apply_transform(
     df: pl.DataFrame,
     column: str,
@@ -346,16 +300,16 @@ def apply_transform(
     if op == "abs":
         return s.abs().alias(f"abs({column})")
     if op == "scale":
-        factor = float(params.get("factor", 1.0))
+        factor = _param(params, "factor", 1.0)
         return (s * factor).alias(f"{column}*{factor}")
     if op == "shift":
-        periods = int(params.get("periods", 1))
-        return s.shift(periods).alias(f"shift({column},{periods})")
+        periods = _param(params, "periods", 1, whole=True)
+        return s.shift(max(-s.len(), min(periods, s.len()))).alias(f"shift({column},{periods})")
     if op == "moving_average":
-        window = max(1, int(params.get("window", 5)))
-        return s.rolling_mean(window).alias(f"ma({column},{window})")
+        window = max(1, _param(params, "window", 5, whole=True))
+        return s.rolling_mean(min(window, s.len() + 1)).alias(f"ma({column},{window})")
     if op == "low_pass":
-        alpha = float(params.get("alpha", 0.1))
+        alpha = _param(params, "alpha", 0.1)
         if not 0.0 < alpha <= 1.0:
             raise ValueError(f"alpha must be in (0, 1]; got {alpha}")
         # Single-pole IIR: y[n] = alpha*x[n] + (1-alpha)*y[n-1]

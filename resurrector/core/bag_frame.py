@@ -950,7 +950,7 @@ class BagFrame:
                     "so subtract bf.metadata.start_time_sec")
         if start_sec is not None and end_sec is not None and hi < lo:
             raise ValueError(f"{what} ends before it starts. {bag}.")
-        if end_sec is not None and lo <= duration and round(hi * 1e9) >= round(duration * 1e9):
+        if end_sec is not None and lo <= duration and _to_ns(hi) >= _to_ns(duration):
             end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         elif lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
             logger.warning("%s holds no messages. %s.", what, bag)
@@ -1468,8 +1468,8 @@ class TimeslicedBagFrame(BagFrame):
         self._counted: dict[str, TopicInfo] = {}
         # Times count from the parent's start and can't leave its range.
         zero = parent._window_ns[0]
-        starts = [parent._start_ns, None if start_sec is None else zero + round(start_sec * 1e9)]
-        ends = [parent._end_ns, None if end_sec is None else zero + round(end_sec * 1e9)]
+        starts = [parent._start_ns, None if start_sec is None else min(zero + _to_ns(start_sec), _LAST_NS)]
+        ends = [parent._end_ns, None if end_sec is None else min(zero + _to_ns(end_sec), _LAST_NS)]
         self._start_ns = max((t for t in starts if t is not None), default=None)
         self._end_ns = min((t for t in ends if t is not None), default=None)
 
@@ -1590,6 +1590,14 @@ def _parse_time(t: str | float | None, open_end: float = math.inf) -> float | No
             f"such as '10s', '5 seconds', '500ms', '1.5min' or '2h'."
         )
     return value
+
+
+_LAST_NS = 2**63 - 1  # the last time a table can hold
+
+
+def _to_ns(sec: float) -> int:
+    """Seconds as nanoseconds, those past any recording as its far end."""
+    return round(max(-_LAST_NS / 1e9, min(sec, _LAST_NS / 1e9)) * 1e9)
 
 
 def _seconds(t: float | None) -> str:

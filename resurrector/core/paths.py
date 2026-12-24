@@ -178,8 +178,11 @@ def validate_path(path_str: str | os.PathLike) -> Path:
     expand it first.
 
     Raises:
-        PathNotAllowedError: ``reason`` is ``"traversal"`` or ``"outside_roots"``.
+        PathNotAllowedError: ``reason`` is ``"traversal"``, ``"invalid"`` or
+            ``"outside_roots"``.
     """
+    if "\0" in os.fsdecode(path_str):
+        raise PathNotAllowedError(os.fsdecode(path_str), reason="invalid")
     p = Path(path_str)
     if ".." in p.parts:
         raise PathNotAllowedError(str(path_str), reason="traversal")

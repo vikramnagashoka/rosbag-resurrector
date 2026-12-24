@@ -471,11 +471,23 @@ def test_zarr_appends_whole_chunks_for_a_synced_export(bag, tmp_path, monkeypatc
 
 
 # ---------------------------------------------------------------------------
-# iter_downsample_temporal == downsample_temporal on the concatenation,
+# iter_downsample_temporal == each target's nearest row on the concatenation,
 # for any chunking. Duplicate timestamps on chunk boundaries are the
 # tricky case: the nearest-row pick must still land on the first of a
 # run, as np.searchsorted does on the whole column.
 # ---------------------------------------------------------------------------
+
+
+def _nearest_rows(df: pl.DataFrame, hz: float) -> pl.DataFrame:
+    """What downsampling means, target by target."""
+    ts = df["timestamp_ns"].to_list()
+    picks = []
+    for target in range(ts[0], ts[-1] + 1, int(1e9 / hz)):
+        at = next(i for i, t in enumerate(ts) if t >= target)
+        if at > 0 and target - ts[at - 1] < ts[at] - target:
+            at -= 1
+        picks.append(at)
+    return df[list(dict.fromkeys(picks))]
 
 
 def _split(df: pl.DataFrame, rng: np.random.Generator) -> list[pl.DataFrame]:
@@ -496,8 +508,9 @@ def test_iter_downsample_matches_whole_frame(seed):
     chunks = _split(df, rng)
     got = list(iter_downsample_temporal(iter(chunks), hz))
 
-    expected = downsample_temporal(df, hz)
+    expected = _nearest_rows(df, hz)
     assert_frame_equal(pl.concat(got), expected)
+    assert_frame_equal(downsample_temporal(df, hz), expected)
 
 
 @pytest.mark.parametrize("ts,cuts", [
@@ -515,7 +528,16 @@ def test_iter_downsample_edge_chunkings(ts, cuts):
 
     for hz in (1e9 / 5, 1e9 / 4, 1e9 / 1):
         got = list(iter_downsample_temporal(iter(chunks), hz))
-        assert_frame_equal(pl.concat(got), downsample_temporal(df, hz))
+        assert_frame_equal(pl.concat(got), _nearest_rows(df, hz))
+
+
+@pytest.mark.parametrize("hz", [1e9, 1e12, 1e300])
+def test_a_rate_far_above_the_topics_keeps_every_row(hz):
+    """Would have caught: ZeroDivisionError past 1 GHz, and below it one array
+    entry per target, 1e12 of them for this topic's silence."""
+    df = pl.DataFrame({"timestamp_ns": [0, 5, 10**12, 10**12 + 7]})
+    assert_frame_equal(downsample_temporal(df, hz), df)
+    assert downsample_temporal(df, 1e-300).height == 1
 
 
 def test_iter_downsample_empty_stream_yields_nothing():

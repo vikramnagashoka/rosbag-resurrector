@@ -201,7 +201,31 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
     except PathNotAllowedError as e:
         # The message echoes the allowed roots so users don't have to
         # reverse-engineer them from the env var name.
-        raise HTTPException(400 if e.reason == "traversal" else 403, str(e)) from e
+        raise HTTPException(403 if e.reason == "outside_roots" else 400, str(e)) from e
+
+
+_INT64_MAX = 2**63 - 1  # what the index and the tables hold
+_MAX_IMAGE_SIDE = 4096  # pixels a frame is served at, at most
+_NAME_BYTES = 255  # the longest file name on every system
+
+
+def _whole(value: Any, name: str, least: int = -_INT64_MAX, most: int = _INT64_MAX) -> int:
+    """A whole number from a request's body, or a 400 that names the field."""
+    try:
+        number = int(value)
+        if isinstance(value, bool) or number != float(value) or not least <= number <= most:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        limits = f" from {least:,} to {most:,}" if most < _INT64_MAX else ""
+        raise HTTPException(400, f"'{name}' must be a whole number{limits}.") from None
+    return number
+
+
+def _file_name(name: str, what: str) -> str:
+    """``name`` for a file this makes, or a 400 where no file can have it."""
+    if "\0" in name or len(os.fsencode(name)) > _NAME_BYTES:
+        raise HTTPException(400, f"{what} is too long, or has a character no file name can have.")
+    return name
 
 
 def _output_folder(raw: Any, what: str = "an output folder") -> Path:
@@ -440,13 +464,16 @@ def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[str, An
     """
     payload = payload or {}
     name = str(payload.get("name", f"demo_{int(__import__('time').time())}")).strip()
-    duration_sec = float(payload.get("duration_sec", 5.0))
-    if duration_sec < 0.5 or duration_sec > 60:
-        raise HTTPException(400, "duration_sec must be between 0.5 and 60")
+    try:
+        duration_sec = float(payload.get("duration_sec", 5.0))
+    except (TypeError, ValueError):
+        duration_sec = math.nan
+    if not 0.5 <= duration_sec <= 60:
+        raise HTTPException(400, "duration_sec must be a number between 0.5 and 60")
     if not name or any(c in name for c in r'\/:*?"<>|'):
         raise HTTPException(400, "name must be a simple filename without separators")
 
-    output = (resurrector_home() / f"{name}.mcap").resolve()
+    output = (resurrector_home() / _file_name(f"{name}.mcap", "The name")).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
     # Inline-import so the heavy mcap.writer dep doesn't load eagerly
@@ -511,8 +538,9 @@ def list_bags(
     before: str | None = None,
     has_topic: str | None = None,
     min_health: int | None = None,
-    limit: int | None = Query(default=None, ge=1, description="Return at most this many. Default: every match."),
-    offset: int = Query(default=0, ge=0),
+    limit: int | None = Query(
+        default=None, ge=1, le=10**9, description="Return at most this many. Default: every match."),
+    offset: int = Query(default=0, ge=0, le=10**9),
 ) -> list[dict[str, Any]]:
     """List indexed bags, newest first. The Library page's primary data source.
 
@@ -773,7 +801,7 @@ def get_topic_data(
     topic_name: str,
     start_sec: float | None = None,
     end_sec: float | None = None,
-    limit: int = Query(default=1000, le=10000),
+    limit: int = Query(default=1000, ge=0, le=10000),
     offset: int = Query(default=0, ge=0),
     max_points: int | None = Query(
         default=None, ge=3, le=10000,
@@ -787,7 +815,7 @@ def get_topic_data(
                     "numeric column, each with its own times in seconds from "
                     "the bag's start; for plotting.",
     ),
-    width: int | None = Query(default=None, description="Image resize width (sub-routes only)"),
+    width: int | None = Query(default=None, ge=1, le=_MAX_IMAGE_SIDE, description="Image resize width (sub-routes only)"),
 ) -> Any:
     """Get topic data as JSON.
 
@@ -1088,7 +1116,8 @@ def get_synced_data(
     row's time in seconds from the bag's start, and ``exact`` the integer
     columns too long for a JavaScript number (nanosecond timestamps), as
     text. ``notes`` says where a topic's first or last value fills rows
-    outside the time it was recorded. An unknown method or negative
+    outside the time it was recorded, which topics have no messages, and
+    where the table rounds a topic's numbers. An unknown method or negative
     tolerance is a 400, an unknown topic a 404.
     """
     bag = _indexed_bag(bag_id)
@@ -1100,7 +1129,8 @@ def get_synced_data(
     from resurrector.core.bag_frame import BagFrame
     bf = BagFrame(bag["path"])
     try:
-        df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
+        with _core_notes() as said:
+            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1110,8 +1140,10 @@ def get_synced_data(
     except ResurrectorError as e:  # a full buffer, a type change mid-topic
         raise HTTPException(422, str(e))
 
+    if "timestamp_ns" not in df.columns:  # none of the topics has a message
+        df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
     total = df.height
-    notes = held_value_notes(df, bf, topic_list, tolerance_ms)
+    notes = held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({})
     first_row = 0
     if around_sec is not None:
         into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
@@ -1672,6 +1704,7 @@ async def upload_bag(request: Request, filename: str = Query(description="Origin
     if Path(name).suffix.lower() not in BAG_EXTENSIONS:
         raise HTTPException(
             400, f"{name} isn't a bag. Pick a file that ends in {', '.join(sorted(BAG_EXTENSIONS))}.")
+    _file_name(name, "The file's name")
 
     # Unique subdir per upload avoids clobbering same-named files and lets
     # scan_path target exactly this one bag. Base defaults to the home cache
@@ -1857,9 +1890,9 @@ def get_frame_image(
     bag_id: int,
     topic_name: str,
     frame_index: int,
-    width: int | None = Query(default=None, description="Resize width"),
+    width: int | None = Query(default=None, ge=1, le=_MAX_IMAGE_SIDE, description="Resize width"),
 ) -> Any:
-    """Serve a single frame as JPEG.
+    """Serve a single frame as JPEG, ``width`` pixels wide if given.
 
     Uses a DuckDB-cached (frame_index -> timestamp_ns) lookup so the
     second request for the same bag/topic is O(1) instead of
@@ -1921,8 +1954,9 @@ def get_frame_image(
         from resurrector.ingest.images import to_display
         img = PILImage.fromarray(to_display(arr))
         if width:
-            ratio = width / img.width
-            img = img.resize((width, int(img.height * ratio)))
+            # A narrow, tall image would grow past any screen, or memory, at that width.
+            ratio = min(width / img.width, _MAX_IMAGE_SIDE / img.height)
+            img = img.resize((max(1, round(img.width * ratio)), max(1, int(img.height * ratio))))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=85)
         from starlette.responses import Response
@@ -2193,6 +2227,8 @@ def create_annotation_api(
         start = int(bag["start_time_ns"] or 0)
         if field == "t_sec":
             ts += start
+        if not 0 <= ts <= _INT64_MAX:
+            raise HTTPException(400, f"'{field}' is outside any time a recording can have.")
         aid = index.add_annotation(
             bag_id, ts, text, topic=payload.get("topic"),
         )
@@ -2563,7 +2599,7 @@ def _startup_error(path: Path, max_bytes: int = 8192) -> str:
     """Why the bridge that logged to ``path`` exited, as it said it.
 
     A crash's exception without its traceback, else uvicorn's last ERROR
-    line, else everything the command printed: its messages can have several
+    line, else what the command line's error box holds, else everything the command printed: its messages can have several
     lines, and the last one alone can be about something else. uvicorn's
     INFO and DEBUG lines are left out. Returns "" if nothing is left.
     """
@@ -2581,6 +2617,8 @@ def _startup_error(path: Path, max_bytes: int = 8192) -> str:
         lines = lines[next((i for i in range(after, len(lines)) if not lines[i].startswith(" ")), after):]
     elif errors := [line for line in lines if line.startswith("ERROR:")]:
         lines = errors[-1:]
+    elif boxed := [m[1] for line in lines if (m := re.fullmatch(r"[│|] (.*?)\s*[│|]", line))]:
+        lines = boxed  # its border alone is as long as the text below can be
     return "\n".join(lines).strip()[:1000]
 
 
@@ -2633,7 +2671,6 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     0.0.0.0`` in a terminal.
     """
     import subprocess
-    import socket
     from resurrector.bridge.playback import check_speed
     from resurrector.bridge.server import port_problem
     payload = payload or {}
@@ -2670,11 +2707,10 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
 
     state = _get_bridge_state()
     if state["process"] and state["process"].poll() is None:
-        raise HTTPException(
-            409,
-            f"Bridge already running in mode '{state['mode']}' on port {state['port']}. "
-            f"Stop it first.",
-        )
+        raise HTTPException(409, (
+            f"A bridge is starting on port {state['port']} already. Wait for it, or stop it first."
+            if state.get("starting") is state["process"] else
+            f"Bridge already running in mode '{state['mode']}' on port {state['port']}. Stop it first."))
 
     if problem := port_problem("127.0.0.1", port):
         raise HTTPException(409, problem)
@@ -2687,6 +2723,9 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         bag_file = _validate_path(bag_path)
         if not bag_file.exists():
             raise HTTPException(404, f"There's no bag at {bag_file}. Check the path, or pick a bag from the Library.")
+        if not os.access(bag_file, os.R_OK):
+            raise HTTPException(403, _file_problem(
+                PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(bag_file))))
         cmd.append(str(bag_file))
         cmd.extend(["--speed", str(speed)])
         # No terminal to ask in: stream what can be decoded, with the
@@ -2725,12 +2764,32 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     except OSError as e:
         raise HTTPException(500, f"Failed to start bridge: {e}")
 
-    # Wait briefly for the port to accept connections.
-    import time
-    deadline = time.time() + _BRIDGE_START_WAIT_S
+    # From here on, so that another Start is refused and Stop, or the end of
+    # the dashboard, finds this one while it loads.
+    state.update(process=proc, port=port, mode=mode, starting=proc,
+                 bag=str(bag_file) if mode == "playback" else None)
+    try:
+        await _wait_for_bridge(proc, port, log_path)
+    except BaseException:
+        if state["process"] is proc:
+            state.update(process=None, port=None, mode=None)
+        raise
+    state["starting"] = None
+    return {"mode": mode, "port": port, "pid": proc.pid}
+
+
+async def _wait_for_bridge(proc: Any, port: int, log_path: Path) -> None:
+    """Return once ``proc`` accepts connections on ``port``; an HTTPException
+    says why it doesn't."""
+    import socket
+
+    state = _get_bridge_state()
+    deadline = time.monotonic() + _BRIDGE_START_WAIT_S
     ready = False
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         rc = proc.poll()
+        if state.get("stopped") is proc:
+            raise HTTPException(409, "The bridge was stopped while it was starting.")
         if rc is not None:
             cause = _startup_error(log_path) or "no error output"
             raise HTTPException(
@@ -2753,12 +2812,6 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
             f"Log: {log_path}",
         )
 
-    state["process"] = proc
-    state["port"] = port
-    state["mode"] = mode
-    state["bag"] = str(bag_file) if mode == "playback" else None
-    return {"mode": mode, "port": port, "pid": proc.pid}
-
 
 @app.post("/api/bridge/stop")
 async def stop_bridge_api() -> dict[str, Any]:
@@ -2772,6 +2825,7 @@ async def stop_bridge_api() -> dict[str, Any]:
     if proc is None or proc.poll() is not None:
         state["process"] = None
         return {"stopped": False, "reason": "no running bridge"}
+    state["stopped"] = proc
     await _stop_bridge_process(proc, _BRIDGE_STOP_GRACE_S)
     # Other requests run while we wait, so a Start may already have
     # registered a new bridge; only clear the state if it is still ours.
@@ -2788,13 +2842,16 @@ async def bridge_status_api() -> dict[str, Any]:
 
     Polled every few seconds by the Bridge page. Reports ``running``,
     ``pid``, mode (``playback`` / ``live``), bound port, and ``bag``, the
-    path being replayed (null for a live bridge).
+    path being replayed (null for a live bridge). A bridge that doesn't
+    accept connections yet isn't running but ``starting``.
     """
     state = _get_bridge_state()
     proc = state["process"]
     if proc is None:
         return {"running": False}
     rc = proc.poll()
+    if state.get("starting") is proc:
+        return {"running": False, "starting": True, "mode": state["mode"], "port": state["port"]}
     if rc is not None:
         # Process died; clean up state so future polls don't report a ghost.
         state["process"] = None
@@ -2912,6 +2969,8 @@ def get_bag_density_api(
     from resurrector.ingest.density import compute_density
 
     bag = _indexed_bag(bag_id)
+    if topic and topic not in {t["name"] for t in bag["topics"]}:
+        raise HTTPException(404, f"Topic '{topic}' not found")
 
     try:
         mtime_ns = Path(bag["path"]).stat().st_mtime_ns
@@ -3050,13 +3109,16 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     topic = payload.get("topic")
     if bag_id is None or not topic:
         raise HTTPException(400, "'bag_id' and 'topic' are required")
-    max_points = int(payload.get("max_points", 1000))
-    if max_points < 3:
-        raise HTTPException(400, "max_points must be >= 3")
+    max_points = _whole(payload.get("max_points", 1000), "max_points", 3, 1_000_000)
+    params = payload.get("params") or {}
+    if not isinstance(params, dict):
+        raise HTTPException(400, "'params' must be an object, such as {\"window\": 5}")
 
-    bag = _indexed_bag(int(bag_id))
+    bag = _indexed_bag(_whole(bag_id, "bag_id"))
     bf = BagFrame(bag["path"])
     view = _topic_view(bf, str(topic))
+    if not view.message_count:
+        raise HTTPException(400, f"{topic} has no messages in this bag.")
     start_sec, end_sec = payload.get("start_sec"), payload.get("end_sec")
     try:
         window = None if start_sec is None and end_sec is None else bf.time_slice(start_sec, end_sec)
@@ -3083,8 +3145,8 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             column = payload.get("column")
             if not column:
                 raise HTTPException(400, "'column' is required for menu transforms")
-            params = payload.get("params") or {}
-            if payload["op"] == "moving_average" and float(params.get("window", 5)) < 1:
+            over = params.get("window")
+            if payload["op"] == "moving_average" and isinstance(over, (int, float)) and over < 1:
                 # apply_transform would average over 1 and the cell still say 0.
                 raise ValueError("A moving average needs a window of 1 message or more.")
             result = apply_transform(df, str(column), str(payload["op"]), **params)
@@ -3157,6 +3219,9 @@ def _dtype_words(dtype: pl.DataType) -> str:
     return f"{str(dtype).lower()} values"
 
 
+_MAX_OFFSET_SEC = 1e9  # 30 years: a clock time typed as an offset
+
+
 @app.post("/api/compare/topics")
 def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     """Cross-bag overlay: same topic on N bags, aligned by relative time.
@@ -3188,11 +3253,21 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     topic = payload.get("topic")
     if not isinstance(bag_ids, list) or not bag_ids:
         raise HTTPException(400, "'bag_ids' must be a non-empty list of bag IDs")
+    bag_ids = [_whole(i, "bag_ids") for i in bag_ids]
     if not topic:
         raise HTTPException(400, "'topic' is required")
     offsets_sec = payload.get("offsets_sec")
+    if offsets_sec is not None and not (
+        isinstance(offsets_sec, list) and len(offsets_sec) == len(bag_ids)
+        and all(type(s) in (int, float) and abs(s) <= _MAX_OFFSET_SEC for s in offsets_sec)
+    ):
+        raise HTTPException(400, "'offsets_sec' must be a list with a number of seconds for each bag")
     labels = payload.get("labels")
-    max_points_per_bag = int(payload.get("max_points_per_bag", 2000))
+    if labels and not (
+        isinstance(labels, list) and len(labels) == len(bag_ids) and all(isinstance(s, str) for s in labels)
+    ):
+        raise HTTPException(400, "'labels' must be a list with a name for each bag")
+    max_points_per_bag = _whole(payload.get("max_points_per_bag", 2000), "max_points_per_bag", 1, 1_000_000)
     layout = payload.get("layout", "rows")
     if layout not in ("rows", "series"):
         raise HTTPException(400, "'layout' must be 'rows' or 'series'")
@@ -3206,12 +3281,12 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     finally:
         index.close()
     for bid in bag_ids:
-        if int(bid) not in indexed:
+        if bid not in indexed:
             raise _no_such_bag(bid)
-    paths = [indexed[int(bid)] for bid in bag_ids]
+    paths = [indexed[bid] for bid in bag_ids]
     # The names the pages list the bags under, unless one was picked twice.
     names = dict(zip(indexed, unique_labels(list(indexed.values()), extension=True)))
-    picked = [names[int(bid)] for bid in bag_ids]
+    picked = [names[bid] for bid in bag_ids]
     if labels:
         resolved_labels = list(labels)
     elif len(set(picked)) == len(picked):
@@ -3340,8 +3415,11 @@ def get_scene_pointcloud(
     )
 
     bf = BagFrame(bag["path"])
-    if topic not in {ti.name for ti in bf.metadata.topics}:
+    kind = next((ti.message_type for ti in bf.metadata.topics if ti.name == topic), None)
+    if kind is None:
         raise HTTPException(404, f"Topic {topic!r} not found")
+    if not kind.endswith("/PointCloud2"):
+        raise HTTPException(400, f"Topic {topic!r} isn't a point cloud (type: {kind})")
 
     chosen_msg = None
     chosen_dt = None
@@ -3362,7 +3440,7 @@ def get_scene_pointcloud(
         raise HTTPException(404, f"No PointCloud2 messages on {topic!r}")
     meta = parse_pointcloud2_meta(chosen_msg.raw_data)
     if meta is None:
-        raise HTTPException(500, "Failed to parse PointCloud2 metadata")
+        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a PointCloud2")
     pts = decode_pointcloud2_xyz(
         chosen_msg.raw_data, meta, max_points=max_points,
     )

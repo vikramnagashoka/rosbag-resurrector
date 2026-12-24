@@ -558,6 +558,8 @@ class BagIndex:
 
     def get_bag(self, bag_id: int) -> dict[str, Any] | None:
         """Get a bag by ID."""
+        if not abs(bag_id) < 2**63:
+            return None  # more than an ID column holds
         with self._lock:
             row = self.conn.execute(
                 "SELECT * FROM bags WHERE id = ?", [bag_id]

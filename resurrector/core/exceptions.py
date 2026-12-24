@@ -703,14 +703,15 @@ class PathNotAllowedError(ResurrectorError, ValueError):
     """A path is outside the folders Resurrector may read or write.
 
     Raised by :func:`resurrector.core.paths.validate_path`. The dashboard
-    maps ``reason="traversal"`` to HTTP 400 and ``"outside_roots"`` to 403;
+    maps ``reason="outside_roots"`` to HTTP 403 and the others to 400;
     the agent tools return it as the ``path_not_allowed`` error.
 
     Attributes
     ----------
     path : str
     reason : str
-        ``"traversal"`` (a ``..`` component) or ``"outside_roots"``.
+        ``"traversal"`` (a ``..`` component), ``"invalid"`` (a null
+        character, which no file name can have) or ``"outside_roots"``.
     allowed_roots : list
     """
 
@@ -720,6 +721,8 @@ class PathNotAllowedError(ResurrectorError, ValueError):
         self.allowed_roots = list(allowed_roots or [])
         if reason == "traversal":
             message = "Path must not contain '..' components"
+        elif reason == "invalid":
+            message = f"{path!r} isn't a path: it has a null character in it."
         else:
             roots_str = ", ".join(str(r) for r in self.allowed_roots) or "none"
             message = (
