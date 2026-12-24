@@ -40,6 +40,8 @@ def index_holder(error: Exception) -> str | None:
     "another process (PID 123)", or "another process" where the PID isn't
     known. None for any other error."""
     text = str(error)
+    if "different configuration" in text:  # read-only and for writing in one process: DuckDB takes one or the other
+        return "this process"
     if not any(s in text for s in ("Conflicting lock", "Could not set lock", "being used by another process")):
         return None
     pid = re.search(r"\(PID (\d+)\)", text)
@@ -103,7 +105,7 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
         try:
             with index_lock:
                 return duckdb.connect(str(path), read_only=read_only)
-        except duckdb.IOException as e:
+        except (duckdb.IOException, duckdb.ConnectionException) as e:
             holder, waited = index_holder(e), time.monotonic() - start
             if holder is None and is_new:
                 _remove_index(path)  # begun on a full disk; it would read as damaged from then on

@@ -355,7 +355,11 @@ def _index_problem(exc: duckdb.Error) -> str:
 async def _index_busy_handler(request: Request, exc: duckdb.Error) -> JSONResponse:
     """503 naming the process that has the index open, or what's wrong with
     the file. Without it every page got "Internal Server Error" and looked
-    like an empty library."""
+    like an empty library. Any other DuckDB error is a bug, and stays a 500."""
+    from resurrector.ingest.indexer import index_problem
+
+    if not isinstance(exc, duckdb.IOException) and index_problem(default_index_path(), exc) is None:
+        raise exc
     return JSONResponse(status_code=503, content={"detail": {"kind": "index_busy", "message": _index_problem(exc)}})
 
 

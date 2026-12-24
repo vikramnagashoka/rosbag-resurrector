@@ -222,6 +222,14 @@ def test_every_surface_says_what_is_wrong(problem, db, bag, monkeypatch):
     assert r.status_code == 503 and says in r.json()["detail"]["message"], r.text
 
 
+def test_a_bug_in_a_query_is_not_blamed_on_the_index(db, monkeypatch):
+    # Would catch: our own bad SQL answered with 503 "Can't open the index".
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+    monkeypatch.setattr(BagIndex, "list_bags", lambda self, **kw: self.conn.execute("SELECT nope FROM bags"))
+    with TestClient(api.app, raise_server_exceptions=False) as client:
+        assert client.get("/api/bags").status_code == 500
+
+
 def test_scan_stops_at_a_damaged_index(db, bag, monkeypatch):
     # Would catch: "Error indexing run.mcap: FATAL Error ...", blaming a good bag for the index.
     def fails(self, *a, **kw):
@@ -248,6 +256,82 @@ def test_the_command_that_upgrades_duckdb_fits_the_install(kind, command, monkey
     assert got is None if command is None else got.split()[-len(command):] == command, got
     _, fix = indexer.index_problem(tmp_path / "index.db", duckdb.IOException(NEWER))
     assert ("pass another index with --db" in fix) == (command is None), fix
+
+
+@pytest.fixture
+def busy_threads():
+    """Runs ``use(i)`` over and over in a few threads for a second or two, switching between them
+    often. Returns what it raised."""
+    def run(use, threads=3, seconds=2.0) -> list[str]:
+        failed, end = [], time.monotonic() + seconds
+
+        def loop(i):
+            rounds = 0
+            while time.monotonic() < end:
+                rounds += 1
+                try:
+                    use(i, rounds)
+                except Exception as e:
+                    failed.append(f"{type(e).__name__}: {str(e)[:150]}")
+                if i % 2:
+                    time.sleep(0.001 * (rounds % 4))  # now and then the index is open in one thread only
+
+        workers = [threading.Thread(target=loop, args=(i,)) for i in range(threads)]
+        [w.start() for w in workers]
+        [w.join() for w in workers]
+        return failed
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    yield run
+    sys.setswitchinterval(interval)
+
+
+def test_threads_open_write_and_close_one_index(db, bag, busy_threads):
+    # Would catch: "Binder Error: Unique file handle conflict", one thread opening the file while
+    # another closed it, in a dashboard answering a page's requests.
+    assert _run("scan", bag, "--db", db).exit_code == 0
+
+    def use(i, rounds):
+        index = BagIndex(db)
+        if rounds % 3 == 0:
+            index.add_tag(1, f"thread{i}", str(rounds))
+        assert index.count() == 1
+        index.close()
+
+    assert busy_threads(use) == []
+
+
+def test_an_index_read_and_written_in_one_process(db, busy_threads):
+    # Would catch: DuckDB's "different configuration than existing connections" in a program that
+    # searches the index (find_bags opens it read-only) and writes to it.
+    def use(i, rounds):
+        index = BagIndex(db, read_only=i == 0, wait_sec=5.0)
+        index.list_bags()
+        index.close()
+
+    assert busy_threads(use, seconds=1.0) == []
+    index = BagIndex(db)
+    with pytest.raises(duckdb.ConnectionException) as e:
+        BagIndex(db, read_only=True)
+    index.close()
+    assert indexer.index_problem(db, e.value)[0].startswith("this process has it open")
+
+
+def test_the_dashboard_answers_requests_that_come_together(tmp_path, bag, busy_threads, monkeypatch):
+    # Would catch: a few 500s among a page of thumbnails, whose requests each open the index.
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", f"{tmp_path}:{bag.parent}")
+    with TestClient(api.app, raise_server_exceptions=False) as client:
+        assert client.post("/api/scan", params={"path": str(bag.parent)}).json()["indexed"] == 1
+
+        def use(i, rounds):
+            r = client.get(f"/api/bags/1{['', '/annotations', '/health'][rounds % 3]}")
+            assert r.status_code == 200, r.text
+            if rounds % 5 == 0:
+                r = client.post("/api/bags/1/annotations", json={"t_sec": 0.1, "text": "x", "topic": "/imu/data"})
+                assert r.status_code == 200, r.text
+
+        assert busy_threads(use, threads=5, seconds=3.0) == []
 
 
 def test_threads_that_open_a_new_index_together(tmp_path):
