@@ -239,6 +239,49 @@ test.describe('Explorer', () => {
     })
   })
 
+  test('a bag written again takes nothing that was typed or opened', async ({ page, request }) => {
+    // Would catch: a half-typed note gone with its dialog, a query back to the
+    // one that was run last, the page back at its top, because a program that
+    // was in front for a moment saved the file.
+    const writtenAgain = async (path: string, seconds: number) => {
+      utimesSync(path, new Date(), new Date(Date.now() + seconds * 1000))
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await expect(page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })).toBeVisible()
+      await page.waitForTimeout(500)
+    }
+    await withBag(request, bag.root, 'known_values', 'saved', async ({ id, path }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      const commands = ['bf["/spiky"].plot()', 'bf["/spiky"].stats()', 'bf["/ramp"].plot()', 'bf["/ramp"].query("pl.col(\'data\') * 2")']
+      for (const command of commands) {
+        await page.locator('.nb-cmd-input').fill(command)
+        await page.locator('.nb-cmd-input').press('Enter')
+      }
+      const query = page.getByLabel('Polars expression')
+      await expect(page.locator('.nb-query-out')).toBeVisible()
+      await query.fill("pl.col('data').diff(")
+      await query.scrollIntoViewIfNeeded()
+      const before = (await query.boundingBox())!.y
+      expect(await page.locator('.nb-feed').evaluate(el => el.scrollTop)).toBeGreaterThan(300)
+      await writtenAgain(path, 5)
+      await expect(query).toHaveValue("pl.col('data').diff(")
+      await expect(query).toBeFocused()
+      expect(Math.abs((await query.boundingBox())!.y - before)).toBeLessThan(80)
+      await expect(page.locator('.nb-query-out')).toBeVisible()
+    })
+    await withBag(request, bag.root, 'known_values', 'saved_too', async ({ id, path }) => {
+      await page.goto(`/classic/bag/${id}?topic=/ramp`)
+      await page.getByRole('button', { name: 'Transform…' }).click()
+      await page.getByRole('button', { name: 'Add to plot' }).click()
+      await page.getByRole('button', { name: 'Add bookmark' }).first().click()
+      await page.getByLabel('Note').fill('the arm hit the table')
+      await writtenAgain(path, 5)
+      await expect(page.getByLabel('Note')).toHaveValue('the arm hit the table')
+      await expect(page.getByLabel('Derived series')).toContainText('d(data)/dt')
+      await page.getByRole('button', { name: 'Save' }).click()
+      await expect(page.getByText('the arm hit the table')).toBeVisible()
+    })
+  })
+
   test('a file that goes away while its page is open is reported once', async ({ page, request }) => {
     // Would catch: the same long text in a toast over the buttons and in the page.
     await withBag(request, bag.root, 'one_message', 'gone', async ({ id, path }) => {

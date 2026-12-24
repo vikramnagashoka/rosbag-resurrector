@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
+import { useBagFile } from '../lib/bagFile'
 import { count, fmtRecorded, fmtSec, fmtValue } from '../lib/format'
 
 // A topic's messages as recorded, a page at a time: the only way to read
@@ -27,16 +28,21 @@ export default function Messages({ bagId, topic, range, classic = false }: {
   const [resp, setResp] = useState<TopicDataResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { start, end } = range ?? {}
+  const file = useBagFile()
 
   useEffect(() => setOffset(0), [bagId, topic, start, end])
   useEffect(() => {
     let live = true
     setError(null)
     api.getTopicData(bagId, topic, { limit: PAGE, offset, startSec: start, endSec: end })
-      .then(r => { if (live) setResp(r) })
+      .then(r => {
+        if (!live) return
+        if (offset && !r.data.length) setOffset(0)   // the new file isn't that long
+        else setResp(r)
+      })
       .catch(e => { if (live) { setResp(null); setError(String(e?.message ?? e)) } })
     return () => { live = false }
-  }, [bagId, topic, offset, start, end])
+  }, [bagId, topic, offset, start, end, file])
 
   if (error) return <div role="alert" className={classic ? undefined : 'nb-cell-loading'}>{error}</div>
   if (!resp) return <div className={classic ? 'sync-table-foot' : 'nb-cell-loading'}>Loading messages…</div>

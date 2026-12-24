@@ -1,5 +1,6 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { api, SyncedDataResponse } from '../api'
+import { useBagFile } from '../lib/bagFile'
 import SyncTable from './SyncTable'
 
 interface Props {
@@ -10,7 +11,8 @@ interface Props {
 }
 
 export default function SyncView({ bagId, availableTopics, undecodableTopics = [] }: Props) {
-  const [selectedTopics, setSelectedTopics] = useState<string[]>([])
+  const [picked, setSelectedTopics] = useState<string[]>([])
+  const selectedTopics = picked.filter(t => availableTopics.includes(t))   // another file can have others
   const [method, setMethod] = useState<'nearest' | 'interpolate' | 'sample_and_hold'>('nearest')
   const [data, setData] = useState<SyncedDataResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -22,17 +24,30 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
     )
   }
 
+  const asked = useRef<[string[], typeof method] | null>(null)
   async function sync() {
     if (selectedTopics.length < 2) return
-    // A failed sync leaves its reason here, not the last table.
-    setLoading(true); setData(null); setError(null)
-    try {
-      setData(await api.getSyncedData(bagId, selectedTopics, method))
-    } catch (e: any) {
-      setError(e?.message ?? String(e))
-    }
-    setLoading(false)
+    setData(null)
+    await align([selectedTopics, method])
   }
+  async function align(request: [string[], typeof method]) {
+    asked.current = request
+    setLoading(true); setError(null)
+    try {
+      const got = await api.getSyncedData(bagId, ...request)
+      if (asked.current === request) setData(got)
+    } catch (e: any) {
+      // A failed sync leaves its reason here, not the last table.
+      if (asked.current === request) { setData(null); setError(e?.message ?? String(e)) }
+    }
+    if (asked.current === request) setLoading(false)
+  }
+  // The table on screen, from the file that's there now.
+  const file = useBagFile()
+  useEffect(() => {
+    if (asked.current) align([...asked.current])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file])
 
   return (
     <div

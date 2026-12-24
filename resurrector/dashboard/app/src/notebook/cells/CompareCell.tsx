@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, Bag, bagLabel, CompareSeriesResponse } from '../../api'
+import { api, Bag, bagLabel, bagState, CompareSeriesResponse } from '../../api'
 import BagPicker from '../../components/BagPicker'
 import { fmtValue, noMessages } from '../../lib/format'
 import { defaultColumn, isClockName, Line, spreadOf } from '../../lib/plotSeries'
@@ -62,20 +62,21 @@ export default function CompareCell({
     return [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   }, [allBags, selected])
 
-  // Fetch the overlay whenever the bag set or topic changes.
+  // Other bags or another topic: nothing of the old overlay stays. Another
+  // file under one of them: until the new overlay is here.
+  useEffect(() => { setResp(null); setError(null); setLoading(false) }, [selected.join(), topic, without.length])
   useEffect(() => {
-    setResp(null); setError(null); setLoading(false)
     if (selected.length < 2 || !topic || without.length) return
     let cancelled = false
     setLoading(true)
     const t0 = performance.now()
     api.compareTopicSeries({ bag_ids: selected, topic, max_points_per_bag: MAX_POINTS })
-      .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
+      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) { setError(String(e?.message ?? e)); setResp(null) } })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected.join(), topic, without.length])
+  }, [selected.join(), topic, without.length, chosen.map(bagState).join()])
 
   // Columns any of the bags has, signals first. The default is the first one
   // whose values change: a constant looks like an empty chart.

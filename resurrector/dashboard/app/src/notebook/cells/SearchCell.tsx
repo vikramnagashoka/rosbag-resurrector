@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, ApiError, FrameHit } from '../../api'
 import { installFollowUp, useCapability } from '../../components/InstallBanner'
+import { useBagFile } from '../../lib/bagFile'
 import { useCliCommand } from '../../lib/cliCommand'
 import { FIRST_SEARCH_NOTE, matchCount, recordedText, secondsText, useSlow } from '../../lib/frameSearch'
 import CopyCommand from '../CopyCommand'
@@ -46,6 +47,7 @@ export default function SearchCell({
   const [errMsg, setErrMsg] = useState<string | null>(null)
   const [checkNote, setCheckNote] = useState<string | null>(null)
   const visionCap = useCapability('vision')
+  const file = useBagFile()
   const cli = useCliCommand()
   const slow = useSlow(status === 'loading')
   const indexCmd = bagPath ? cli('index-frames', bagPath) : `${cli('index-frames')} <bag>`
@@ -87,7 +89,13 @@ export default function SearchCell({
     onFocus()
     window.addEventListener('focus', onFocus)
     return () => { mounted = false; window.removeEventListener('focus', onFocus) }
-  }, [bagId, visionReady])
+  }, [bagId, visionReady, file])
+
+  // Another file: the results on screen are of the old one's frames.
+  useEffect(() => {
+    if (asked.current) run({ ...asked.current })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file])
 
   async function checkAgain() {
     setCheckNote('Checking…')

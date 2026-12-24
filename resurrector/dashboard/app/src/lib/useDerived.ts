@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type TransformPreviewRequest } from '../api'
+import { useBagFile } from './bagFile'
 import { type Line, resultLine } from './plotSeries'
 
 // A series added in the Transform editor: what it's computed from, and the
@@ -16,6 +17,7 @@ export interface Derived {
 export function useDerived(
   derived: Derived[], range: { start: number; end: number } | null,
 ): { lines: Line[]; problems: string[] } {
+  const file = useBagFile()
   const [state, setState] = useState<{ lines: Line[]; problems: string[] }>({ lines: [], problems: [] })
   useEffect(() => {
     if (derived.length === 0) {
@@ -37,6 +39,6 @@ export function useDerived(
       })
     })
     return () => { live = false }
-  }, [derived, range])
+  }, [derived, range, file])
   return state
 }

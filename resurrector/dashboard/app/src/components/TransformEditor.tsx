@@ -18,6 +18,7 @@ import {
   TransformPreviewResponse,
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
+import { useBagFile } from '../lib/bagFile'
 import { count, fmtValue } from '../lib/format'
 import { flatRange, resultLine, VALUE_AXIS } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
@@ -62,6 +63,7 @@ export default function TransformEditor({
 }: Props) {
   const toast = useErrorToast()
   const dialog = useDialog(onClose)
+  const file = useBagFile()
   const [tab, setTab] = useState<Tab>('common')
 
   // Common-mode state
@@ -111,7 +113,7 @@ export default function TransformEditor({
     const timer = setTimeout(runPreview, 350)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, op, column, paramValue, expression])
+  }, [tab, op, column, paramValue, expression, file])
 
   // One value for the whole topic (a mean, a count) is not a line.
   const scalar = preview?.scalar !== undefined

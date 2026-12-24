@@ -18,6 +18,7 @@ import { copyText } from '../lib/copyText'
 import { count, matchesWords } from '../lib/format'
 import { SHOW_ALL } from '../components/BagPicker'
 import ChangedBag from '../components/ChangedBag'
+import { BagFile } from '../lib/bagFile'
 import { useBagNow } from '../lib/useBagNow'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
@@ -400,7 +401,10 @@ export default function NotebookWorkspace() {
     return loaded
   }
 
-  const checkBag = useBagNow(activeBag, () => { refreshBags().catch(() => {}) }, cursor)
+  // The bags that this notebook reads: its own, and those of its compare cells.
+  const compared = active?.cells.flatMap(c => (c.type === 'compare' && c.bagPaths) || []) ?? []
+  const checkBags = useBagNow(
+    bags.filter(b => b.id === activeBag?.id || compared.includes(b.path)), () => { refreshBags().catch(() => {}) }, cursor)
   // Another file can have other topics without a decoder.
   const lastBag = useRef(activeBag)
   useEffect(() => {
@@ -1030,9 +1034,9 @@ export default function NotebookWorkspace() {
                 </div>
               </div>
             ) : (
+              <BagFile.Provider value={bagState(activeBag)}>
               <CellFeed
-                // The bag was replaced, moved, scanned again or came back: the cells ask again.
-                key={bagState(activeBag)}
+                key={active.id}
                 cells={active.cells}
                 bagId={active.bagId}
                 allBags={bags}
@@ -1050,8 +1054,9 @@ export default function NotebookWorkspace() {
                 onToggleLink={toggleLink}
                 onOpenFrame={openFrame}
                 onPlot={(topic, window) => appendCell({ id: nextCellId(), type: 'plot', topic, window })}
-                onOtherFile={checkBag}
+                onOtherFile={checkBags}
               />
+              </BagFile.Provider>
             )}
           </div>
         </div>

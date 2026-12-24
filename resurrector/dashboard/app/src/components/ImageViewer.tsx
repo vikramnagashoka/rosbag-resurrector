@@ -19,10 +19,7 @@ export default function ImageViewer({ bagId, topic, totalFrames: recorded, initi
   const currentFrame = Math.min(asked, Math.max(0, totalFrames - 1))
   const [loading, setLoading] = useState(false)
 
-  const url = useMemo(
-    () => api.frameUrl(bagId, topic, currentFrame, 640),
-    [bagId, topic, currentFrame],
-  )
+  const url = api.frameUrl(bagId, topic, currentFrame, 640)
 
   const { error, onError } = useFrameError(url)
   const line = useFrameLine(bagId, topic, currentFrame, Math.max(0, totalFrames - 1))

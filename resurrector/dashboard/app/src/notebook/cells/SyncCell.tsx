@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, SyncedDataResponse } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { noMessages } from '../../lib/format'
 import SyncTable from '../../components/SyncTable'
 import type { Cell } from '../types'
@@ -36,11 +37,12 @@ export default function SyncCell({
   const [around, setAround] = useState<number | undefined>(undefined)
   const [typed, setTyped] = useState(toleranceMs == null ? '' : String(toleranceMs))
 
+  const file = useBagFile()
   const topicKey = topics.join(',')
   const enough = topics.length >= 2
   const empty = topics.every(t => messageCountFor(t) === 0)
 
-  // Another table: nothing of the old one stays.
+  // Another table: nothing of the old one stays. Another file: until its rows are here.
   useEffect(() => { setResp(null); setError(null) }, [bagId, topicKey, method, toleranceMs])
 
   useEffect(() => {
@@ -52,7 +54,7 @@ export default function SyncCell({
       .catch(e => { if (!signal.aborted) setError(String(e?.message ?? e)) })
     return () => request.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topicKey, method, toleranceMs, around])
+  }, [bagId, topicKey, method, toleranceMs, around, file])
 
   // The cursor is past the rows here, and the table has rows there.
   const times = resp?.t_sec ?? []

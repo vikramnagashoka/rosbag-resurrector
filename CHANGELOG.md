@@ -181,7 +181,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   file is gone, is marked. Bags with the same file name show their folder
   too, and long lists have a filter.
 - A page left open while its bag was recorded again shows the new recording,
-  all of it, and offers to scan it.
+  all of it, and keeps what you had typed or opened. A notebook and the
+  Explorer offer to scan it.
 - A page left open while the index was deleted and built again says so. It
   never shows another recording under your bag's name.
 - An export or trim asks before it replaces a file. A trim of one topic

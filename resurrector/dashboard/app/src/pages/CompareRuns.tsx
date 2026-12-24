@@ -13,11 +13,13 @@
 
 import React, { useEffect, useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
-import { api, Bag, bagLabel, CompareSeriesResponse, FieldStats } from '../api'
+import { api, Bag, bagLabel, bagState, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { fmtValue } from '../lib/format'
 import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { useBagNow } from '../lib/useBagNow'
+import { useLatest } from '../lib/useLatest'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -66,7 +68,7 @@ const plain: React.CSSProperties = { ...primary, background: '#21262d', color: '
 
 export default function CompareRuns() {
   useTitle('Compare runs')
-  const { data: allBags, problem, retry } = useLoad(() => api.listBags(), [])
+  const { data: allBags, problem, retry, refresh } = useLoad(() => api.listBags(), [])
   // In the order they were picked: the difference is the second minus the first.
   const [selectedBagIds, setSelectedBagIds] = useState<number[]>([])
   const [topic, setTopic] = useState<string | null>(null)
@@ -75,6 +77,7 @@ export default function CompareRuns() {
     () => selectedBagIds.flatMap(id => allBags?.find(b => b.id === id) ?? []),
     [selectedBagIds, allBags],
   )
+  useBagNow(chosen, refresh)
   // Every topic of the chosen bags. Only those they all recorded can be
   // overlaid; they come first.
   const topics = useMemo(() => {
@@ -229,6 +232,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
 
   // A field only one of the two has can't be subtracted.
   const inBoth = !!valueCol && !!resp && resp.series.every(bag => valueCol in bag)
+  const files = bags.map(bagState).join()
   const diff = showDiff && bags.length === 2 && inBoth ? valueCol! : undefined
 
   useEffect(() => {
@@ -240,12 +244,12 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applied, diff, attempt])
+  }, [applied, diff, attempt, files])
 
   // Every message's value, not the points drawn: a long run is drawn as each
   // bucket's low and high, whose mean isn't the run's.
-  const { data: stats, problem: statsProblem } = useLoad(
-    () => Promise.all(bags.map(b => api.getTopicStats(b.id, topic))), [])
+  const { data: stats, problem: statsProblem } = useLatest(
+    () => Promise.all(bags.map(b => api.getTopicStats(b.id, topic))), [files])
 
   if (error) {
     return (

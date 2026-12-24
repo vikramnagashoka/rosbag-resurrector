@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { count, fmtSec, fmtValue, noMessages } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
@@ -38,31 +39,38 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   const taRef = useRef<HTMLTextAreaElement>(null)
   const ranOnce = useRef(false)
   const latest = useRef(0)
+  const file = useBagFile()
 
   // Discover the topic's numeric columns — shown as clickable chips so the
   // user can see what's queryable without guessing field names.
+  useEffect(() => { setColumns(null); setColumnsProblem(null); setEmpty(false) }, [bagId, topic])
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null); setColumnsProblem(null); setEmpty(false)
     api.getTopicSeries(bagId, topic, { maxPoints: 200 })
       .then(r => {
         if (cancelled) return
         setColumns(signalsFirst(toLines(r.series)).map(l => l.label))
+        setColumnsProblem(null)
         setEmpty(!r.total)
       })
       .catch(err => { if (!cancelled) setColumnsProblem(String(err?.message ?? err)) })
     return () => { cancelled = true }
-  }, [bagId, topic])
+  }, [bagId, topic, file])
 
+  const ran = useRef<string | null>(null)   // the expression whose result is shown
   function run(expr?: string) {
     const e = (expr ?? draft).trim()
     if (bagId == null || !topic || !e) return
     onPatch({ expression: e })
+    send(e)
+  }
+  function send(e: string) {
+    ran.current = e
     setRunning(true); setError(null)
     const run = ++latest.current   // only the newest run's answer counts
     const t0 = performance.now()
-    api.previewTransform({ bag_id: bagId, topic, expression: e, max_points: 800 })
+    api.previewTransform({ bag_id: bagId!, topic: topic!, expression: e, max_points: 800 })
       .then(r => { if (run === latest.current) { setResp(r); onRuntime?.(performance.now() - t0) } })
       .catch(err => { if (run === latest.current) { setError(String(err?.message ?? err)); setResp(null) } })
       .finally(() => { if (run === latest.current) setRunning(false) })
@@ -71,8 +79,15 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   // Another topic's result doesn't belong under this one's name.
   useEffect(() => {
     latest.current++
+    ran.current = null
     setResp(null); setError(null); setRunning(false)
   }, [bagId, topic])
+
+  // Another file: the same expression on it. What is being typed waits for Run.
+  useEffect(() => {
+    if (ran.current) send(ran.current)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file])
 
   // A cell created from the command bar arrives with an expression already
   // typed — run it once so the user sees a result, not a second input box.

@@ -4,6 +4,7 @@ import { OrbitControls, Grid, Html } from '@react-three/drei'
 import * as THREE from 'three'
 import { api } from '../../api'
 import { resolveFramePoses, posesCentroid } from '../../components/sceneMath'
+import { useBagFile } from '../../lib/bagFile'
 import { useLatest } from '../../lib/useLatest'
 
 // Slim live 3D render for the notebook scene cell — point cloud + TF triads
@@ -114,9 +115,10 @@ export default function SceneCanvas({
   onStats?: (s: { nPoints: number; nFrames: number }) => void
 }) {
   const at = Math.round(timeNs)
+  const file = useBagFile()
   const started = useRef(0)
-  const tf = useLatest(() => { started.current = performance.now(); return api.getSceneTfTree(bagId, at) }, [bagId, at])
-  const points = useLatest(() => api.getScenePointCloud(bagId, topic, { timeNs: at, maxPoints }), [bagId, topic, at, maxPoints])
+  const tf = useLatest(() => { started.current = performance.now(); return api.getSceneTfTree(bagId, at) }, [bagId, at, file])
+  const points = useLatest(() => api.getScenePointCloud(bagId, topic, { timeNs: at, maxPoints }), [bagId, topic, at, maxPoints, file])
   const tree = tf.data
   const cloud = points.data
   const settled = !tf.loading && !points.loading && (tree !== null || cloud !== null)

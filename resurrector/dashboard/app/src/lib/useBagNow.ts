@@ -5,22 +5,29 @@ const REST_MS = 300
 const PAUSE_MS = 5000
 
 // A bag's file can be replaced, moved or scanned while a page shows it. This
-// asks how it is when the page gets the focus back and when the time cursor
-// (`at`) rests, at most every few seconds, and calls `onOther` when it isn't
-// as `bag` any more. The function it returns asks at once.
-export function useBagNow(bag: Bag | null | undefined, onOther: () => void, at?: number | null): () => void {
-  const held = useRef(bag), tell = useRef(onOther), asked = useRef(0)
-  held.current = bag
+// asks how the page's bags are when it gets the focus back and when the time
+// cursor (`at`) rests, at most every few seconds, and calls `onOther` when one
+// isn't as in `bags` any more. The function it returns asks at once.
+export function useBagNow(bags: Bag[], onOther: () => void, at?: number | null): () => void {
+  const held = useRef(bags), tell = useRef(onOther), asked = useRef(0)
+  held.current = bags
   tell.current = onOther
 
   const ask = useCallback(() => {
-    const id = held.current?.id
-    if (id === undefined) return
+    if (!held.current.length) return
     asked.current = Date.now()
-    api.getBag(id).then(
-      now => { if (held.current?.id === id && bagState(held.current) !== bagState(now)) tell.current() },
-      () => { /* what the page shows says what's wrong */ },
-    )
+    let told = false
+    for (const { id } of held.current) {
+      api.getBag(id).then(
+        now => {
+          const was = held.current.find(b => b.id === id)
+          if (!was || told || bagState(was) === bagState(now)) return
+          told = true   // once for all of them
+          tell.current()
+        },
+        () => { /* what the page shows says what's wrong */ },
+      )
+    }
   }, [])
 
   useEffect(() => {

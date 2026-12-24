@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
+import { useBagFile } from '../lib/bagFile'
 import { count, fmtSec, fmtWindow, issueText } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { ExplainNote } from './ExplainNote'
@@ -20,17 +21,19 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const dialog = useDialog(onClose)
+  const file = useBagFile()
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
     setError(null)
+    setResult(null)
     api.explainTimeRange(bagId, startSec, endSec)
       .then(r => { if (!cancelled) setResult(r) })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [bagId, startSec, endSec])
+  }, [bagId, startSec, endSec, file])
 
   return (
     <div

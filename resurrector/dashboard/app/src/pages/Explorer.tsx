@@ -19,8 +19,9 @@ import TrimExportPopover from '../components/TrimExportPopover'
 import JupyterButton from '../components/JupyterButton'
 import ExplainPanel from '../components/ExplainPanel'
 import PageProblem from '../components/PageProblem'
-import { api, Annotation, Bag, bagLabel, TopicSeriesResponse } from '../api'
+import { api, Annotation, Bag, bagLabel, bagState, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { BagFile, useBagFile } from '../lib/bagFile'
 import { useBagNow } from '../lib/useBagNow'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
@@ -57,9 +58,9 @@ type Tab = 'plot' | 'sync' | 'images' | 'scene'
 
 export default function Explorer() {
   const { id } = useParams<{ id: string }>()
-  const { data: bag, problem, retry } = useLoad(() => api.getBagAt(id), [id])
+  const { data: bag, problem, retry, refresh } = useLoad(() => api.getBagAt(id), [id])
   useTitle(bag && bagLabel(bag))
-  useBagNow(bag, retry)
+  useBagNow(bag ? [bag] : [], refresh)
 
   if (problem) return <PageProblem title="Can't open this bag" message={problem} onRetry={retry} />
   if (!bag) return <p style={{ color: '#8b949e' }}>Loading...</p>
@@ -72,11 +73,16 @@ export default function Explorer() {
       />
     )
   }
-  return <BagExplorer key={bag.id} bag={bag} onScanned={retry} />
+  return (
+    <BagFile.Provider value={bagState(bag)}>
+      <BagExplorer key={bag.id} bag={bag} onScanned={refresh} />
+    </BagFile.Provider>
+  )
 }
 
 function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   const bagId = bag.id
+  const file = useBagFile()
   const toast = useErrorToast()
   // What the address opens: a topic, a window of it (start, end), or one
   // frame (a search result's link). The page keeps the first three up to
@@ -130,7 +136,16 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
       .then(r => { if (!cancelled) setUndecodable(r.undecodable.map(t => t.topic)) })
       .catch(() => { /* the server still refuses them, with the reason */ })
     return () => { cancelled = true }
-  }, [bagId])
+  }, [bagId, file])
+
+  // Scanned again, and the topic isn't in the new recording.
+  useEffect(() => {
+    if (!selectedTopic || bag.topics.some(t => t.name === selectedTopic)) return
+    setSelectedTopic(null)
+    setXRangeSec(null)
+    setDerived([])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bag])
 
   const selectedTopicInfo = useMemo(
     () => bag.topics.find(t => t.name === selectedTopic) || null,
@@ -153,21 +168,20 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
       .then(resp => { if (!cancelled) setLoaded({ topic: selectedTopic, resp, error: null }) })
       .catch(e => { if (!cancelled) setLoaded({ topic: selectedTopic, resp: null, error: String(e?.message ?? e) }) })
     return () => { cancelled = true }
-  }, [bagId, selectedTopic, xRangeSec, skipPlot])
+  }, [bagId, selectedTopic, xRangeSec, skipPlot, file])
 
   const plot = loaded?.topic === selectedTopic ? loaded : null
   const topicData = plot?.resp ?? null
 
-  // Load annotations once per bag. Both TopicPlot and BookmarksPanel
-  // consume this state via props.
+  // Both TopicPlot and BookmarksPanel consume this state via props. Read again
+  // for another file: the times count from its start.
   useEffect(() => {
-    setAnnotationsLoading(true)
     runWithToast(toast, () => api.listAnnotations(bagId)).then(r => {
       if (r) setAnnotations(r.annotations)
       setAnnotationsLoading(false)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  }, [bagId, file])
 
   const lines = useMemo(() => (topicData ? signalsFirst(toLines(topicData.series)) : []), [topicData])
   const on = useMemo(() => shownLines(lines, shown), [lines, shown])

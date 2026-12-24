@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, HealthReport } from '../../api'
 import FirstFew from '../../components/FirstFew'
+import { useBagFile } from '../../lib/bagFile'
 import { count, fmtSec, issueSec, issueText, issueWindow, noun } from '../../lib/format'
 import { tierForScore } from '../types'
 
@@ -29,6 +30,7 @@ export default function HealthCell({
 }) {
   const [report, setReport] = useState<HealthReport | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const file = useBagFile()
 
   useEffect(() => {
     if (bagId == null) return
@@ -38,6 +40,7 @@ export default function HealthCell({
       .then(r => {
         if (cancelled) return
         setReport(r)
+        setError(null)
         onRuntime?.(performance.now() - t0)
       })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
@@ -45,7 +48,7 @@ export default function HealthCell({
     // onRuntime intentionally omitted — a fresh closure each render would
     // otherwise re-fire the fetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  }, [bagId, file])
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound to this notebook.</div>
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>

@@ -14,7 +14,7 @@ const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync
 const back = () => act(async () => { window.dispatchEvent(new Event('focus')) })
 
 function Page({ held, at, onOther }: { held: Bag | null; at?: number | null; onOther: () => void }) {
-  useBagNow(held, onOther, at)
+  useBagNow(held ? [held] : [], onOther, at)
   return null
 }
 
@@ -60,4 +60,42 @@ it('asks when the time cursor rests, every few seconds at most', async () => {
   expect(ask).toHaveBeenCalledTimes(1)
   await wait(5_000)
   expect(ask).toHaveBeenCalledTimes(2)
+})
+
+it('a page behind another one doesn’t ask', async () => {
+  const ask = vi.spyOn(api, 'getBag').mockResolvedValue(bag())
+  render(<Page held={bag()} onOther={() => {}} />)
+  const seen = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(ask).not.toHaveBeenCalled()
+  seen.mockReturnValue('visible')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(ask).toHaveBeenCalledTimes(1)
+})
+
+it('a file replaced twice before it is scanned is another file twice', async () => {
+  // Would catch: the second recording's numbers under the third one's name.
+  vi.spyOn(api, 'getBag').mockResolvedValue(bag({ file: '3', changed: true }))
+  const onOther = vi.fn()
+  render(<Page held={bag({ file: '2', changed: true })} onOther={onOther} />)
+  await back()
+  expect(onOther).toHaveBeenCalledTimes(1)
+})
+
+it('asks about every bag on the page, and tells once', async () => {
+  // Would catch: a comparison that only knows of its own notebook's bag.
+  const two = [bag(), bag({ id: 2 })]
+  let now = [...two]
+  const ask = vi.spyOn(api, 'getBag').mockImplementation(async id => now.find(b => b.id === id)!)
+  const onOther = vi.fn()
+  function Both() { useBagNow(two, onOther); return null }
+  render(<Both />)
+  await back()
+  expect([ask.mock.calls.flat(), onOther.mock.calls.length]).toEqual([[1, 2], 0])
+  now = [two[0], bag({ id: 2, file: '2' })]
+  await back()
+  expect(onOther).toHaveBeenCalledTimes(1)
+  now = [bag({ file: '2' }), bag({ id: 2, file: '2' })]
+  await back()
+  expect(onOther).toHaveBeenCalledTimes(2)
 })

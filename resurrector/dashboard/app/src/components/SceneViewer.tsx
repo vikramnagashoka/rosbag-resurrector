@@ -70,6 +70,7 @@ import {
 } from '../api'
 import { count } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
+import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
 import { resolveFramePoses, posesCentroid } from './sceneMath'
 
@@ -364,37 +365,42 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
     [bagStartNs, timeOffsetSec],
   )
 
+  // The first of each kind. After another scan of the bag, what was picked
+  // stays, hidden parts too, unless it isn't there any more.
+  const file = useBagFile()
   useEffect(() => {
+    let live = true
+    const again = topics !== null
     api.listSceneTopics(bagId).then(t => {
+      if (!live) return
+      const pick = (names: string[]) => (now: string | null) =>
+        (again && (now === null || names.includes(now)) ? now : names[0] ?? null)
       setTopics(t)
-      if (t.pointclouds.length > 0) {
-        setSelectedPointCloudTopic(t.pointclouds[0])
-      }
-      if (t.markers.length > 0) {
-        setSelectedMarkerTopic(t.markers[0])
-      }
-      if (t.images.length > 0) {
-        setSelectedCameraTopic(t.images[0])
-      }
+      setError(null)
+      setSelectedPointCloudTopic(pick(t.pointclouds))
+      setSelectedMarkerTopic(pick(t.markers))
+      setSelectedCameraTopic(pick(t.images))
     }).catch(e => {
-      setError(e instanceof ApiError ? e.message : String(e))
+      if (live) setError(e instanceof ApiError ? e.message : String(e))
     })
-  }, [bagId])
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bagId, file])
 
   // Each part loads by itself, so a topic that can't be shown says why and
   // the rest of the scene stays.
   const at = Math.round(timeNs)
-  const tf = useLatest(() => api.getSceneTfTree(bagId, at), [bagId, at])
+  const tf = useLatest(() => api.getSceneTfTree(bagId, at), [bagId, at, file])
   const cloud = useLatest(selectedPointCloudTopic
     ? () => api.getScenePointCloud(bagId, selectedPointCloudTopic, { timeNs: at, maxPoints })
-    : null, [bagId, selectedPointCloudTopic, at, maxPoints])
+    : null, [bagId, selectedPointCloudTopic, at, maxPoints, file])
   const marked = useLatest(selectedMarkerTopic
     ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { timeNs: at })
-    : null, [bagId, selectedMarkerTopic, at])
+    : null, [bagId, selectedMarkerTopic, at, file])
   const frame = useLatest(selectedCameraTopic
     ? () => api.getCameraFrameAt(bagId, selectedCameraTopic, at)
         .then(r => ({ url: api.frameUrl(bagId, selectedCameraTopic, r.frame_index, 320), dtNs: r.dt_ns }))
-    : null, [bagId, selectedCameraTopic, at])
+    : null, [bagId, selectedCameraTopic, at, file])
   const tree = tf.data
   const pointCloud = cloud.data
   const markers = marked.data
@@ -408,21 +414,25 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
 
   // Try once per bag to auto-load a URDF from /robot_description.
   // Soft-fail — most bags don't have one and that's fine.
+  // What the user did about it stays: another one loaded, or none.
+  const ownUrdf = useRef(false)
   useEffect(() => {
-    setUrdfXml(null)
-    setUrdfStatus(null)
-    setUrdfNote(null)
-    api.getUrdfFromBag(bagId).then(r => {
-      setUrdfXml(r.urdf)
-      setUrdfStatus(`auto-loaded from ${r.topic}`)
-    }).catch(e => {
+    let live = true
+    api.getUrdfFromBag(bagId).then(r => [r.urdf, `auto-loaded from ${r.topic}`], e => (
       // 404: no /robot_description in this bag, which is most of them.
-      if (!(e instanceof ApiError && e.status === 404)) setUrdfStatus(`error: ${e?.message ?? e}`)
+      [null, e instanceof ApiError && e.status === 404 ? null : `error: ${e?.message ?? e}`]
+    )).then(([urdf, status]) => {
+      if (!live || ownUrdf.current) return
+      setUrdfXml(urdf)
+      setUrdfStatus(status)
+      setUrdfNote(null)
     })
-  }, [bagId])
+    return () => { live = false }
+  }, [bagId, file])
 
   // User-supplied URDF path (manual load)
   const loadUrdfByPath = async (path: string) => {
+    ownUrdf.current = true
     setUrdfStatus('loading…')
     setUrdfNote(null)
     try {
@@ -430,6 +440,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
       setUrdfXml(r.urdf)
       setUrdfStatus(`loaded from ${r.path}`)
     } catch (e) {
+      ownUrdf.current = false
       setUrdfStatus(`error: ${e instanceof ApiError ? e.message : String(e)}`)
       setUrdfXml(null)
     }
@@ -658,7 +669,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
         />
         {urdfXml && (
           <button
-            onClick={() => { setUrdfXml(null); setUrdfStatus(null); setUrdfNote(null) }}
+            onClick={() => { ownUrdf.current = true; setUrdfXml(null); setUrdfStatus(null); setUrdfNote(null) }}
             style={{
               padding: '4px 10px', background: '#21262d', color: '#e1e4e8',
               border: '1px solid #30363d', borderRadius: 4, cursor: 'pointer',

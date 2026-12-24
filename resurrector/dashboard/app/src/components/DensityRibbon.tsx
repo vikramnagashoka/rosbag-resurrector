@@ -12,7 +12,8 @@ import React, { useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api } from '../api'
 import { count, shortNames } from '../lib/format'
-import { useLoad } from '../lib/useLoad'
+import { useBagFile } from '../lib/bagFile'
+import { useLatest } from '../lib/useLatest'
 
 interface Props {
   bagId: number
@@ -45,7 +46,7 @@ export default function DensityRibbon({
   quiet = false,
 }: Props) {
   const [, setDrags] = useState(0)
-  const { data, problem } = useLoad(() => api.getDensity(bagId, { bins: RIBBON_BINS }), [bagId])
+  const { data, problem } = useLatest(() => api.getDensity(bagId, { bins: RIBBON_BINS }), [bagId, useBagFile()])
 
   const { topics, durationSec, z, hover } = useMemo(() => {
     if (!data)

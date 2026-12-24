@@ -20,7 +20,7 @@ export default function ChangedBag({ bag, onScanned, buttonClass, ...look }: {
       <button type="button" className={buttonClass} disabled={scanning} onClick={() => scan(bag.path)}>
         {scanning ? 'Scanning…' : 'Scan it again'}
       </button>
-      {problem && <div>{problem}</div>}
+      {problem && <div>{problem[0].toUpperCase() + problem.slice(1)}</div>}
     </div>
   )
 }

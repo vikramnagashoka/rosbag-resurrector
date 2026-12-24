@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import { fmtValue, noMessages } from '../../lib/format'
 import { enterNumber, OP_PARAM, typedNumber } from '../types'
@@ -68,10 +69,18 @@ export default function TransformCell({
 
   // The topic's numeric columns, signals first. It opens on one whose values
   // change, not on header.stamp_sec.
+  // Another topic: nothing of the old one stays. Another file: until its answer.
+  const file = useBagFile()
+  const now = useRef({ op, column, expr })
+  now.current = { op, column, expr }
+  const opened = useRef('')   // the topic that has its first column and expression
+  useEffect(() => {
+    opened.current = ''
+    setColumns(null); setColErr(null); setPreview(null); setError(null); setEmpty(false)
+  }, [bagId, topic])
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null); setColErr(null); setPreview(null); setError(null); setEmpty(false)
     api.getTopicSeries(bagId, topic, { maxPoints: 200 })
       .then(r => {
         if (cancelled) return
@@ -79,16 +88,19 @@ export default function TransformCell({
         const cols = lines.map(l => l.label)
         const first = defaultColumn(lines)
         setColumns(cols)
+        setColErr(null)
         setEmpty(!r.total)
         // One that was asked for by name stays, with a note if it isn't here:
         // another field's curve under this command would pass for its own.
-        onPatch({ op: op ?? 'derivative', column: column ?? first })
-        if (!expr && first) setExpr(`pl.col("${first}") * 2`)
+        const { op, column, expr } = now.current
+        if (!op || !column) onPatch({ op: op ?? 'derivative', column: column ?? first })
+        if (opened.current !== topic && !expr && first) setExpr(`pl.col("${first}") * 2`)
+        opened.current = topic
       })
       .catch(e => { if (!cancelled) setColErr(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topic])
+  }, [bagId, topic, file])
 
   const body = useMemo(() => {
     if (mode === 'expression') {

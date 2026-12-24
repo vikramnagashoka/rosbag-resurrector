@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 interface Loaded<T> {
   data: T | null
   problem: string | null   // why there's no data
   retry: () => void
+  refresh: () => void      // retry, with what's there on screen until the answer, or for good if there is none
 }
 
 // The request a page can't do without: its data, or why there is none.
@@ -12,16 +13,22 @@ interface Loaded<T> {
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[]): Loaded<T> {
   const [state, setState] = useState<{ data: T | null; problem: string | null }>({ data: null, problem: null })
   const [attempt, setAttempt] = useState(0)
+  const quiet = useRef(false)
   useEffect(() => {
     let live = true
-    setState({ data: null, problem: null })
+    const keep = quiet.current
+    quiet.current = false
+    if (!keep) setState({ data: null, problem: null })
     load().then(
       data => { if (live) setState({ data, problem: null }) },
-      e => { if (live) setState({ data: null, problem: String(e?.message ?? e) }) },
+      e => {
+        if (live) setState(prev => (keep && prev.data !== null ? prev : { data: null, problem: String(e?.message ?? e) }))
+      },
     )
     return () => { live = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, attempt])
   const retry = useCallback(() => setAttempt(n => n + 1), [])
-  return { ...state, retry }
+  const refresh = useCallback(() => { quiet.current = true; retry() }, [retry])
+  return { ...state, retry, refresh }
 }

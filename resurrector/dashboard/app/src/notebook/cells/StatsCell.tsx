@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, FieldStats, TopicStatsResponse } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { count, fmtValue, noMessages } from '../../lib/format'
 import Messages from '../../components/Messages'
 import { isClockName, leftOutLine } from '../../lib/plotSeries'
@@ -15,18 +16,20 @@ export default function StatsCell({
 }: { bagId?: number; topic?: string; onRuntime?: (ms: number) => void }) {
   const [resp, setResp] = useState<TopicStatsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const file = useBagFile()
 
+  // Another topic: nothing of the old one stays. Another file: until its answer.
+  useEffect(() => { setResp(null); setError(null) }, [bagId, topic])
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setResp(null); setError(null)
     const t0 = performance.now()
     api.getTopicStats(bagId, topic)
-      .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
+      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topic])
+  }, [bagId, topic, file])
 
   const fields = useMemo(() => {
     // Header stamps and counters go last: their mean says nothing.

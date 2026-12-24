@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { useBagFile } from './bagFile'
 
 // How many frames of a camera can be shown, and what to say when that isn't
 // all of them: those in damaged parts of a bag have no number.
 export function useFrames(
   bagId: number | undefined, topic: string | undefined, recorded: number,
 ): { frames: number; missing: string | null } {
+  const file = useBagFile()
   const [read, setRead] = useState<{ bagId: number; topic: string; frames: number } | null>(null)
   useEffect(() => {
     if (bagId == null || !topic || !recorded) return
@@ -14,7 +16,7 @@ export function useFrames(
       .then(r => { if (live) setRead({ bagId, topic, frames: r.frames }) })
       .catch(() => { /* the frame itself says what's wrong */ })
     return () => { live = false }
-  }, [bagId, topic, recorded])
+  }, [bagId, topic, recorded, file])
   const frames = read && read.bagId === bagId && read.topic === topic ? read.frames : recorded
   const lost = recorded - frames
   return {

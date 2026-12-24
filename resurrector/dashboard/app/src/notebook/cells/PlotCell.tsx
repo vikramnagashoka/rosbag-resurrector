@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { count, fmtValue, fmtWindow, noMessages } from '../../lib/format'
 import { damagedLine, drawnLine, leftOutLine, pointAt, shownLines, signalsFirst, spreadOf, toLines } from '../../lib/plotSeries'
 import { useAtRest } from '../../lib/useAtRest'
@@ -44,22 +45,28 @@ export default function PlotCell({
   const [resp, setResp] = useState<TopicSeriesResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reads, setReads] = useState(0)
+  const file = useBagFile()
 
+  // Another topic: nothing of the old one stays. Another file: until its lines are here.
+  useEffect(() => { setResp(null); setError(null) }, [bagId, topic])
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setResp(null); setError(null)
     const t0 = performance.now()
     api.getTopicSeries(bagId, topic, { maxPoints: MAX_POINTS })
-      .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
+      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topic, reads])
+  }, [bagId, topic, file, reads])
 
   // An explanation belongs to the window it was asked for, of the file that was there.
   const windowKey = selected?.join()
-  useEffect(() => { setExplainState('idle'); setExplain(null); setExplainErr(null) }, [windowKey, topic, reads])
+  const explaining = useRef(0)
+  useEffect(() => {
+    explaining.current++   // an answer still to come is about the old one
+    setExplainState('idle'); setExplain(null); setExplainErr(null)
+  }, [windowKey, topic, file, reads])
 
   const all = useMemo(
     () => signalsFirst(resp ? toLines(resp.series) : [])
@@ -74,25 +81,27 @@ export default function PlotCell({
   const sec = cursor ?? resp?.last_sec ?? null
   const asked = resp?.downsampled && sec !== null && all.some(l => sec >= l.t[0] && sec <= l.t[l.t.length - 1])
   const recorded = useAtRest(
-    asked ? signal => api.getValueAt(bagId!, topic!, sec, signal).then(at => ({ ...at, sec })) : null,
-    REST_MS, [bagId, topic, asked, sec],
+    asked ? signal => api.getValueAt(bagId!, topic!, sec, signal).then(at => ({ ...at, sec, lines: resp!.file })) : null,
+    REST_MS, [bagId, topic, asked, sec, resp?.file],
   )
   // Read from another file than the lines: draw them again, from that one.
-  const other = !!resp && !!recorded.data && recorded.data.file !== resp.file
+  const value = recorded.data?.lines === resp?.file ? recorded.data : null
+  const other = !!value && value.file !== resp!.file
   useEffect(() => {
     if (!other) return
     setReads(n => n + 1)
     onOtherFile?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [other])
-  const answer = !other && recorded.data?.sec === sec ? recorded.data : null
+  const answer = !other && value?.sec === sec ? value : null
 
   function runExplain() {
     if (bagId == null || !selected) return
+    const ask = ++explaining.current
     setExplainState('loading'); setExplain(null); setExplainErr(null)
     api.explainTimeRange(bagId, selected[0], selected[1])
-      .then(r => { setExplain(r); setExplainState('done') })
-      .catch(e => { setExplainErr(String(e?.message ?? e)); setExplainState('error') })
+      .then(r => { if (ask === explaining.current) { setExplain(r); setExplainState('done') } })
+      .catch(e => { if (ask === explaining.current) { setExplainErr(String(e?.message ?? e)); setExplainState('error') } })
   }
   function exportRange() {
     if (bagId == null || !selected) return

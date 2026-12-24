@@ -3,6 +3,7 @@ import HealthBadge from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
 import { count, fmtSec, issueWindow } from '../lib/format'
+import { useBagNow } from '../lib/useBagNow'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -19,15 +20,16 @@ function plotLink(id: string, topic: string, [start, end]: [number, number]): st
 
 export default function Health() {
   const { id } = useParams<{ id: string }>()
-  const { data, problem, retry } = useLoad(async () => {
+  const { data, problem, retry, refresh } = useLoad(async () => {
     const bag = await api.getBagAt(id)
-    return { name: bagLabel(bag), empty: bag.message_count === 0, report: await api.getBagHealth(bag.id) }
+    return { bag, report: await api.getBagHealth(bag.id) }
   }, [id])
-  useTitle(data && `Health of ${data.name}`)
+  useBagNow(data ? [data.bag] : [], refresh)
+  useTitle(data && `Health of ${bagLabel(data.bag)}`)
 
   if (problem) return <PageProblem title="No health report" message={problem} onRetry={retry} />
   if (!data) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
-  const { name, empty, report } = data
+  const { bag, report } = data
 
   return (
     <div>
@@ -35,9 +37,9 @@ export default function Health() {
         <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <Link to={`/classic/bag/${id}`} style={{ color: '#8b949e', fontSize: '13px' }}>Back to Explorer</Link>
           <h1 style={{ fontSize: '24px', fontWeight: 600, marginTop: '4px' }}>Health Report</h1>
-          <p style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>{name}</p>
+          <p style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>{bagLabel(bag)}</p>
         </div>
-        <HealthBadge score={report.score} empty={empty} size="large" />
+        <HealthBadge score={report.score} empty={bag.message_count === 0} size="large" />
       </div>
 
       {/* Recommendations */}

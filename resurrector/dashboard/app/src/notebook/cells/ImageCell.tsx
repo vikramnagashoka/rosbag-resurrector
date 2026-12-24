@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../../api'
+import { useBagFile } from '../../lib/bagFile'
 import { noMessages } from '../../lib/format'
 import { useFrameError } from '../../lib/useFrameError'
 import { useFrameLine } from '../../lib/useFrameLine'
@@ -21,6 +22,7 @@ export default function ImageCell({
   following?: boolean      // linked to the shared cursor (vs own-time slider)
   onSetFrame: (n: number) => void
 }) {
+  const file = useBagFile()
   const target = following && cursor != null ? cursor : null
   const [atCursor, setAtCursor] = useState<{ topic: string; frame: number } | null>(null)
   useEffect(() => {
@@ -33,7 +35,7 @@ export default function ImageCell({
         .catch(() => { /* keep the frame that's there */ })
     }, 60)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [bagId, topic, target])
+  }, [bagId, topic, target, file])
 
   const { frames, missing } = useFrames(bagId, topic, frameCount)
   const maxIdx = Math.max(0, frames - 1)
