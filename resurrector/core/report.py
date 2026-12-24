@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.copilot import explain_time_range
+from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.paths import user_path
 
 
@@ -54,9 +54,9 @@ def _probable_cause(evidence: dict[str, Any]) -> tuple[str, list[str]]:
     errors = [i for i in issues if i.get("severity") == "error"]
     warnings = [i for i in issues if i.get("severity") == "warning"]
     if errors:
-        return "known", [f"{i['check']}: {i['message']}" for i in errors]
+        return "known", [f"{i['check']}: {issue_text(i)}" for i in errors]
     if warnings:
-        return "likely", [f"{i['check']}: {i['message']}" for i in warnings]
+        return "likely", [f"{i['check']}: {issue_text(i)}" for i in warnings]
     return "unknown", []
 
 
@@ -67,7 +67,7 @@ def _cause_text(evidence: dict[str, Any]) -> str | None:
         found = [i for i in issues if i.get("severity") == severity]
         if found:
             first = found[0]
-            text = f"{first['topic']}: {first['message']}" if first.get("topic") else first["message"]
+            text = (f"{first['topic']}: " if first.get("topic") else "") + issue_text(first)
             more = len(found) - 1
             return text + (f", and {more} more {severity}{'s' if more > 1 else ''}" if more else "")
     return None
@@ -176,6 +176,12 @@ def _hz(rate: float | None, digits: int = 1) -> str:
     return "—" if rate is None else f"{rate:.{digits}f} Hz"
 
 
+def _window_rate(topic: dict[str, Any]) -> str:
+    """A topic's rate in the window, and the part of it that rate is for."""
+    part = [f"{word} {topic[key]:.2f}s" for word, key in (("from", "starts_sec"), ("until", "ends_sec")) if key in topic]
+    return _hz(topic["rate_in_window_hz"]) + (f" ({', '.join(part)})" if part else "")
+
+
 def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
     """Horizontal bar chart of per-topic in-window message counts."""
     if not topics:
@@ -252,7 +258,7 @@ def render_html(data: dict[str, Any]) -> str:
     topic_rows = "".join(
         f"<tr><td style='font-family:monospace;color:#58a6ff'>{e(t['topic'])}</td>"
         f"<td style='text-align:right'>{t['count_in_window']:,}</td>"
-        f"<td style='text-align:right'>{_hz(t['rate_in_window_hz'])}</td>"
+        f"<td style='text-align:right'>{_window_rate(t)}</td>"
         f"<td style='text-align:right;color:#8b949e'>"
         f"{(str(round(t['overall_rate_hz'],1)) + ' Hz') if t.get('overall_rate_hz') else '—'}</td></tr>"
         for t in data["topics"]
@@ -261,7 +267,7 @@ def render_html(data: dict[str, Any]) -> str:
     health_rows = "".join(
         f"<li><strong style='color:"
         f"{'#f85149' if h['severity']=='error' else '#d29922'}'>{e(h['severity'].upper())}</strong> "
-        f"{e(h['check'])}{(' [' + e(h['topic']) + ']') if h.get('topic') else ''}: {e(h['message'])}</li>"
+        f"{e(h['check'])}{(' [' + e(h['topic']) + ']') if h.get('topic') else ''}: {e(issue_text(h))}</li>"
         for h in data["health_issues"]
     ) or f"<li style='color:#8b949e'>{e(_no_findings(data))}</li>"
 
@@ -345,12 +351,12 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
         overall = f"{t['overall_rate_hz']:.1f} Hz" if t.get("overall_rate_hz") else "—"
-        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_hz(t['rate_in_window_hz'])} | {overall} |")
+        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_window_rate(t)} | {overall} |")
     lines += ["", "## Health findings", ""]
     if data["health_issues"]:
         for h in data["health_issues"]:
             topic = f" [{h['topic']}]" if h.get("topic") else ""
-            lines.append(f"- **{h['severity'].upper()}** {h['check']}{topic}: {h['message']}")
+            lines.append(f"- **{h['severity'].upper()}** {h['check']}{topic}: {issue_text(h)}")
     else:
         lines.append(f"- {_no_findings(data)}")
     if data.get("diff"):

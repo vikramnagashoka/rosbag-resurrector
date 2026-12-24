@@ -22,6 +22,13 @@ export function fmtSec(sec: number, spanSec = 1): string {
   return `${sec.toFixed(timeDigits(spanSec))}s`
 }
 
+// A health finding with when it happened. One about how late a topic starts
+// or how early it ends says so itself.
+export function issueText(issue: { check: string; message: string; start_sec?: number | null }): string {
+  const timed = issue.start_sec != null && issue.check !== 'topic_completeness' && !issue.message.includes(', from ')
+  return timed ? `${issue.message}, at ${fmtSec(issue.start_sec!)}` : issue.message
+}
+
 // "14.00s – 15.20s"
 export function fmtWindow([start, end]: [number, number]): string {
   return `${fmtSec(start, end - start)} – ${fmtSec(end, end - start)}`

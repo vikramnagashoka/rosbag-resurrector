@@ -77,8 +77,9 @@ def gather_evidence(
     base. No LLM. The facts:
 
     - ``window``: the requested + clamped bounds
-    - ``topics``: per-topic message count + approx rate within the window
-    - ``health_issues``: health findings whose time range overlaps the window, errors first
+    - ``topics``: what each topic did in the window, see :func:`window_activity`
+    - ``health_issues``: health findings whose time range overlaps the window, errors first,
+      with ``start_sec`` (seconds into the bag) for those that have a time
     - ``health_note``: only when health couldn't be checked, why
     - ``totals``: window message count, most/least active topic
 
@@ -95,6 +96,11 @@ def gather_evidence(
     start_sec, end_sec, win_dur, topic_activity, total_in_window = window_activity(
         bf, start_sec, end_sec,
     )
+    for t in topic_activity:
+        for key, digits in (("rate_in_window_hz", 2), ("overall_rate_hz", 2), ("starts_sec", 3),
+                            ("ends_sec", 3), ("silent_from_sec", 3), ("silent_for_sec", 3)):
+            if t.get(key) is not None:
+                t[key] = round(t[key], digits)
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
@@ -123,6 +129,7 @@ def gather_evidence(
                     ),
                     "topic": issue.topic,
                     "message": issue.message,
+                    **({} if s is None else {"start_sec": round(s - meta.start_time_ns / 1e9, 3)}),
                 })
         rank = {"critical": 0, "error": 1, "warning": 2}
         overlapping.sort(key=lambda i: rank.get(i["severity"], 3))
@@ -170,7 +177,7 @@ def window_ns(meta, start_sec: float, end_sec: float) -> tuple[int, int]:
 
 
 def window_activity(bf, start_sec: float, end_sec: float):
-    """Per-topic message counts and rates from ``start_sec`` up to ``end_sec`` of an open bag.
+    """What each topic did from ``start_sec`` up to ``end_sec`` of an open bag.
 
     The window is clamped to the bag; see :func:`window_ns` for its end. Streams message timestamps
     (``iter_sizes``, no decoding), so memory stays bounded and topics of
@@ -179,9 +186,17 @@ def window_activity(bf, start_sec: float, end_sec: float):
 
     Returns:
         ``(start_sec, end_sec, duration_sec, topics, total)``: the clamped
-        window, its length, one dict per active topic (most active first;
-        ``rate_in_window_hz`` is None in a window of no length), and the
-        total message count in the window.
+        window, its length, one dict per active topic (most active first),
+        and the total message count in the window. A topic has
+
+        - ``count_in_window`` and ``overall_rate_hz``
+        - ``rate_in_window_hz``: over the part of the window between the
+          topic's first and last message in the bag, or one that starts
+          late would look slow. None in a window of no length.
+        - ``starts_sec``, ``ends_sec``: only when its first or last message
+          in the bag lies inside the window, two intervals or more from its edge
+        - ``silent_from_sec``, ``silent_for_sec``: its longest silence there,
+          only when that is a second or more and five of its intervals
     """
     meta = bf.metadata
     bag_dur = meta.duration_sec
@@ -192,28 +207,99 @@ def window_activity(bf, start_sec: float, end_sec: float):
     win_start_ns, win_stop_ns = window_ns(meta, start_sec, end_sec)
     win_dur = end_sec - start_sec
 
-    topic_activity: list[dict[str, Any]] = []
-    total_in_window = 0
-    counts: dict[str, int] = {}
+    infos = {ti.name: ti for ti in meta.topics}
+    seen: dict[str, list[int]] = {}  # topic -> [messages, latest time, longest silence, when it began]
     for topic, ts, _size in bf._parser.iter_sizes(
         start_time_ns=win_start_ns, end_time_ns=win_stop_ns,
     ):
-        if win_start_ns <= ts < win_stop_ns:
-            counts[topic] = counts.get(topic, 0) + 1
+        if not win_start_ns <= ts < win_stop_ns:
+            continue
+        state = seen.get(topic)
+        if state is None:
+            began = infos[topic].first_time_ns
+            # Silent since the window began, if the topic had started by then.
+            state = seen[topic] = [0, win_start_ns if began is not None and began < win_start_ns else ts, 0, 0]
+        state[0] += 1
+        if ts > state[1]:
+            if ts - state[1] > state[2]:
+                state[2:] = ts - state[1], state[1]
+            state[1] = ts
+
+    topic_activity: list[dict[str, Any]] = []
     for ti in meta.topics:
-        count = counts.get(ti.name, 0)
-        if count > 0:
-            topic_activity.append({
-                "topic": ti.name,
-                "message_type": ti.message_type,
-                "count_in_window": count,
-                "rate_in_window_hz": round(count / win_dur, 2) if win_dur > 0 else None,
-                "overall_rate_hz": round(ti.frequency_hz, 2) if ti.frequency_hz else None,
-            })
-            total_in_window += count
+        if ti.name not in seen:
+            continue
+        count, latest, silence, since = seen[ti.name]
+        interval = 1e9 / ti.frequency_hz if ti.frequency_hz else 0.0
+        first, last = win_start_ns, win_stop_ns
+        activity: dict[str, Any] = {
+            "topic": ti.name,
+            "message_type": ti.message_type,
+            "count_in_window": count,
+            "rate_in_window_hz": None,
+            "overall_rate_hz": ti.frequency_hz or None,
+        }
+        if interval and ti.first_time_ns is not None and ti.first_time_ns > win_start_ns:
+            first = ti.first_time_ns
+            if first > win_start_ns + 2 * interval:
+                activity["starts_sec"] = (first - meta.start_time_ns) / 1e9
+        if interval and ti.last_time_ns is not None and ti.last_time_ns + interval < win_stop_ns:
+            last = ti.last_time_ns + interval
+            if last + interval < win_stop_ns:
+                activity["ends_sec"] = (ti.last_time_ns - meta.start_time_ns) / 1e9
+        elif win_stop_ns - latest > silence:
+            silence, since = win_stop_ns - latest, latest
+        if win_dur > 0:
+            activity["rate_in_window_hz"] = count * 1e9 / (last - first)
+        if interval and silence >= max(1e9, 5 * interval):
+            activity["silent_from_sec"] = (since - meta.start_time_ns) / 1e9
+            activity["silent_for_sec"] = silence / 1e9
+        topic_activity.append(activity)
 
     topic_activity.sort(key=lambda t: -t["count_in_window"])
-    return start_sec, end_sec, win_dur, topic_activity, total_in_window
+    return start_sec, end_sec, win_dur, topic_activity, sum(n for n, *_ in seen.values())
+
+
+def issue_text(issue: dict[str, Any]) -> str:
+    """A health finding of :func:`gather_evidence` with when it happened. Those
+    about a whole topic, and how late it starts, say so themselves."""
+    timed = issue["check"] in ("time_gaps", "timestamp_ordering", "message_rate_stability", "message_size_anomalies")
+    at = issue.get("start_sec")
+    return issue["message"] + (f", at {at:.2f}s" if timed and at is not None and ", from " not in issue["message"] else "")
+
+
+def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> list[str]:
+    """A line for each topic that started, stopped, went quiet or slowed down
+    in the window, at most three of a kind."""
+    def well_inside(t: dict[str, Any], away: float) -> bool:
+        return away >= max(0.5, 5 / t["overall_rate_hz"])
+
+    def slow(t: dict[str, Any]) -> bool:
+        rate, usual = t["rate_in_window_hz"], t["overall_rate_hz"]
+        if not usual or rate is None:
+            return False
+        # A silence is named as one; is the topic slow outside of it too?
+        there = t["count_in_window"] / rate if rate else 0.0
+        return t["count_in_window"] < 0.5 * usual * (there - t.get("silent_for_sec", 0.0))
+
+    silent = sorted((t for t in topics if "silent_for_sec" in t), key=lambda t: -t["silent_for_sec"])
+    kinds = [
+        ([f"{t['topic']} starts at {t['starts_sec']:.2f}s; it has no messages before that."
+          for t in topics if "starts_sec" in t and well_inside(t, t["starts_sec"] - window["start_sec"])], "start in this window"),
+        ([f"⚠ {t['topic']} ends at {t['ends_sec']:.2f}s; it has no messages after that."
+          for t in topics if "ends_sec" in t and well_inside(t, window["end_sec"] - t["ends_sec"])], "end in this window"),
+        ([f"⚠ {t['topic']} was silent for {t['silent_for_sec']:.2f}s, from {t['silent_from_sec']:.2f}s."
+          for t in silent], "went silent for a second or more"),
+        ([f"⚠ {t['topic']} ran at {t['rate_in_window_hz']:.1f} Hz here vs "
+          f"{t['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."
+          for t in topics if slow(t)], "ran at under half their overall rate here"),
+    ]
+    lines = []
+    for found, what in kinds:
+        lines += found[:3]
+        if len(found) > 3:
+            lines.append(f"{'⚠ ' if found[0].startswith('⚠') else ''}{len(found) - 3} more {what}.")
+    return lines
 
 
 def summarize_rule_based(evidence: dict[str, Any]) -> str:
@@ -239,19 +325,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
             f"Most active: {top['topic']} ({top['count_in_window']:,} msgs"
             + ("" if rate is None else f", {rate:.1f} Hz") + ")."
         )
-        # Call out topics running notably below their overall rate.
-        slowed = [
-            t for t in topics
-            if t["overall_rate_hz"] and t["rate_in_window_hz"] is not None
-            and t["rate_in_window_hz"] < 0.5 * t["overall_rate_hz"]
-        ]
-        for t in slowed[:3]:
-            lines.append(
-                f"⚠ {t['topic']} ran at {t['rate_in_window_hz']:.1f} Hz here vs "
-                f"{t['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."
-            )
-        if len(slowed) > 3:
-            lines.append(f"⚠ {len(slowed) - 3} more ran at under half their overall rate here.")
+        lines += _in_this_window(topics, w)
 
     if totals["silent_topics"]:
         st = totals["silent_topics"]
@@ -265,7 +339,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
         lines.append(f"{len(issues)} health finding(s) overlap this window:")
         for iss in issues[:5]:
             topic_str = f" [{iss['topic']}]" if iss.get("topic") else ""
-            lines.append(f"  - {iss['severity'].upper()} {iss['check']}{topic_str}: {iss['message']}")
+            lines.append(f"  - {iss['severity'].upper()} {iss['check']}{topic_str}: {issue_text(iss)}")
         if len(issues) > 5:
             lines.append(f"  - and {len(issues) - 5} more")
     else:

@@ -414,6 +414,9 @@ export interface ExplainEvidenceTopic {
   count_in_window: number
   rate_in_window_hz: number | null  // null: the window has no length
   overall_rate_hz: number | null
+  // Only when it happens inside the window; the rate is for the part in between.
+  starts_sec?: number
+  ends_sec?: number
 }
 
 export interface ExplainResult {
@@ -426,7 +429,7 @@ export interface ExplainResult {
     window: { start_sec: number; end_sec: number; duration_sec: number; bag_duration_sec: number }
     totals: { messages_in_window: number; active_topics: number; silent_topics: string[] }
     topics: ExplainEvidenceTopic[]
-    health_issues: Array<{ check: string; severity: string; topic: string | null; message: string }>
+    health_issues: Array<{ check: string; severity: string; topic: string | null; message: string; start_sec?: number }>
     health_score: number | null
   }
 }

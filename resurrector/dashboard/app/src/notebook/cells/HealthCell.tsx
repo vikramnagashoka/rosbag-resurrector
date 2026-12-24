@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, HealthReport } from '../../api'
 import FirstFew from '../FirstFew'
+import { issueText } from '../../lib/format'
 import { tierForScore } from '../types'
 
 // `health` cell body — the conic-gradient score ring + issues list,
@@ -88,7 +89,7 @@ export default function HealthCell({
                   <span>
                     {iss.topic && <strong>{iss.topic}</strong>}
                     {iss.topic ? ' — ' : ''}
-                    {iss.message}
+                    {issueText(iss)}
                   </span>
                 </div>
               )}

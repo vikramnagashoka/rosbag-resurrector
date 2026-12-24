@@ -23,6 +23,17 @@ describe('HealthCell', () => {
     expect((await screen.findByRole('img', { name: 'Health score 0 of 100' })).textContent).toBe('0')
   })
 
+  it('says when a gap happened', async () => {
+    // Would catch: "Gap of 1505.0ms detected" with no time to go and look at.
+    report({ score: 80, issues: [
+      { check: 'time_gaps', severity: 'error', topic: '/imu', message: 'Gap of 1505.0ms detected', start_sec: 4 },
+      { check: 'topic_completeness', severity: 'warning', topic: '/late', message: 'Topic starts 8.0s after bag start', start_sec: 0 },
+    ] as unknown as HealthReport['issues'] })
+    render(<HealthCell bagId={1} />)
+    expect((await screen.findByText('/imu')).parentElement!.textContent).toBe('/imu — Gap of 1505.0ms detected, at 4.00s')
+    expect(screen.getByText('/late').parentElement!.textContent).toBe('/late — Topic starts 8.0s after bag start')
+  })
+
   it('says there are more issues than it shows, and shows them', async () => {
     // Would catch: a bag with 12 issues looking like one with 8.
     const issues = Array.from({ length: 12 }, (_, i) => ({ check: 'gap', severity: 'warning', topic: `/t${i}`, message: 'has a gap' }))

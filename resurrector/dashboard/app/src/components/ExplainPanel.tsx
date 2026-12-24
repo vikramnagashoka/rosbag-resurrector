@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
-import { fmtWindow } from '../lib/format'
+import { fmtSec, fmtWindow, issueText } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { ExplainNote } from './ExplainNote'
 
@@ -129,7 +129,11 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                   <tr key={t.topic} style={{ borderTop: '1px solid #21262d' }}>
                     <td style={{ padding: '4px 8px', color: '#58a6ff', fontFamily: 'monospace' }}>{t.topic}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.count_in_window.toLocaleString()}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.rate_in_window_hz != null ? `${t.rate_in_window_hz.toFixed(1)} Hz` : '—'}</td>
+                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>
+                      {t.rate_in_window_hz != null ? `${t.rate_in_window_hz.toFixed(1)} Hz` : '—'}
+                      {t.starts_sec != null && `, from ${fmtSec(t.starts_sec)}`}
+                      {t.ends_sec != null && `, until ${fmtSec(t.ends_sec)}`}
+                    </td>
                     <td style={{ padding: '4px 8px', textAlign: 'right', color: '#8b949e' }}>
                       {t.overall_rate_hz != null ? `${t.overall_rate_hz.toFixed(1)} Hz` : '—'}
                     </td>
@@ -146,7 +150,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                 {result.evidence.health_issues.map((h, i) => (
                   <div key={i} style={{ fontSize: 12, color: '#d29922', marginBottom: 4 }}>
                     {h.severity.toUpperCase()} {h.check}
-                    {h.topic ? ` [${h.topic}]` : ''}: {h.message}
+                    {h.topic ? ` [${h.topic}]` : ''}: {issueText(h)}
                   </div>
                 ))}
               </>

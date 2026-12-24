@@ -2478,6 +2478,9 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     Use it around an event ("why did the robot stop at 222 s?"): pass a
     window a few seconds either side. Counts messages per topic in the window
     without decoding, and lists health issues whose time range overlaps it.
+    An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
+    message in the bag is inside the window, and ``silent_from_sec`` with
+    ``silent_for_sec`` when it stopped for a second or more.
     Uses the cached health report (one full pass per bag, then instant);
     on a bag with a damaged part elsewhere, ``health_note`` replaces it.
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
@@ -2496,11 +2499,13 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
         raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
                         hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)
-    overall = {t.name: t.frequency_hz for t in bf.metadata.topics}
     for t in active:
-        # A bag whose messages all have one time has a window of no length.
-        t["rate_in_window_hz"] = budget.round_sig(t["count_in_window"] / win_dur) if win_dur else None
-        t["overall_rate_hz"] = budget.round_sig(overall[t["topic"]]) if overall[t["topic"]] else None
+        for key in ("rate_in_window_hz", "overall_rate_hz"):
+            if t[key] is not None:
+                t[key] = budget.round_sig(t[key])
+        for key in ("starts_sec", "ends_sec", "silent_from_sec", "silent_for_sec"):
+            if key in t:
+                t[key] = _sec(round(t[key] * 1e9))
     active_names = {t["topic"] for t in active}
     silent = [t.name for t in bf.metadata.topics if t.message_count > 0 and t.name not in active_names]
     unchecked = None

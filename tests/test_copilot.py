@@ -108,6 +108,62 @@ class TestGatherEvidence:
         assert narrow < wide
 
 
+@pytest.fixture(scope="module")
+def odd(tmp_path_factory):
+    from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+    ms = 1_000_000
+    times = {
+        "/steady": range(0, 20_000 * ms, 10 * ms),
+        "/late": range(8_000 * ms, 20_000 * ms, 10 * ms),
+        "/dies": range(0, 7_000 * ms, 10 * ms),
+        "/pauses": [t for t in range(0, 20_000 * ms, 10 * ms) if not 5_000 * ms < t < 6_500 * ms],
+        "/slow": [*range(0, 5_000 * ms, 10 * ms), *range(5_000 * ms, 9_000 * ms, 50 * ms),
+                  *range(9_000 * ms, 20_000 * ms, 10 * ms)],
+    }
+    return write_typed_bag(tmp_path_factory.mktemp("odd") / "odd.mcap", {t: FLOAT for t in times},
+                           [(at, topic, {"data": 1.0}) for topic, ats in times.items() for at in ats])
+
+
+class TestTopicsThatStartStopOrPause:
+    """A topic that started inside the window was called "a slowdown", and a
+    1.5 s outage was reported without saying when."""
+
+    def test_each_is_named_for_what_it_did(self, odd):
+        ev = gather_evidence(odd, 5.0, 9.0)
+        by = {t["topic"]: t for t in ev["topics"]}
+        assert by["/late"]["starts_sec"] == 8.0 and by["/late"]["rate_in_window_hz"] == pytest.approx(100, abs=1)
+        assert by["/dies"]["ends_sec"] == 6.99 and by["/dies"]["rate_in_window_hz"] == pytest.approx(100, abs=1)
+        assert (by["/pauses"]["silent_from_sec"], by["/pauses"]["silent_for_sec"]) == (5.0, 1.5)
+        assert not {"starts_sec", "ends_sec", "silent_for_sec"} & by["/steady"].keys()
+        lines = summarize_rule_based(ev).splitlines()
+        assert "/late starts at 8.00s; it has no messages before that." in lines
+        assert "⚠ /dies ends at 6.99s; it has no messages after that." in lines
+        assert "⚠ /pauses was silent for 1.50s, from 5.00s." in lines
+        assert [line for line in lines if "slowdown" in line] == [
+            f"⚠ /slow ran at 20.0 Hz here vs {by['/slow']['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."]
+
+    def test_a_silence_that_runs_past_the_window_counts(self, odd):
+        by = {t["topic"]: t for t in gather_evidence(odd, 4.0, 6.2)["topics"]}
+        assert (by["/pauses"]["silent_from_sec"], by["/pauses"]["silent_for_sec"]) == (5.0, 1.2)
+        by = {t["topic"]: t for t in gather_evidence(odd, 5.2, 8.0)["topics"]}
+        assert (by["/pauses"]["silent_from_sec"], by["/pauses"]["silent_for_sec"]) == (5.2, 1.3)
+
+    def test_a_finding_says_when(self, odd):
+        text = explain_time_range(odd, 3.0, 9.0, use_llm=False).narrative
+        assert "time_gaps [/pauses]: Gap of 1500.0ms detected (~149 missing messages), at 5.00s" in text
+        md = generate_incident_report(odd, 3.0, 9.0, fmt="md").content
+        assert "/pauses: Gap of 1500.0ms detected (~149 missing messages), at 5.00s" in md.split("## Summary")[0]
+        assert "| 100.0 Hz (from 8.00s) |" in md and "| 100.0 Hz (until 6.99s) |" in md
+
+    def test_the_agent_tool_says_the_same(self, odd):
+        from resurrector.agent import tools
+
+        by = {t["topic"]: t for t in tools.call("explain_window", {"bag": str(odd), "start": 5, "end": 9})["active_topics"]}
+        assert by["/late"]["starts_sec"] == 8.0 and by["/late"]["rate_in_window_hz"] == 100
+        assert by["/dies"]["ends_sec"] == 6.99 and by["/pauses"]["silent_for_sec"] == 1.5
+
+
 class TestRuleBasedSummary:
     def test_mentions_window_and_counts(self, bag):
         ev = gather_evidence(bag, 1.0, 2.0)
