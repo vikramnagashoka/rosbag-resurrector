@@ -305,13 +305,20 @@ def test_watch_names_an_unreadable_bag_once_and_indexes_it_when_readable(
     # the warning repeated on every check.
     locked = folder_with_a_locked_bag / "locked.mcap"
     _stop_after_polls(monkeypatch, 4, between=lambda n: n == 2 and locked.chmod(0o644))
-    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0")
+    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Traceback" not in result.output
-    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.0s.") == 1
-    assert result.stderr.count("sub: permission denied. Trying again every 0.0s.") == 1
+    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.1s.") == 1
+    assert result.stderr.count("sub: permission denied. Trying again every 0.1s.") == 1
     assert "New bag detected: locked.mcap" in result.stdout
     assert "Stopped watching." in result.stdout
+
+
+@pytest.mark.parametrize("interval", ["0", "0.01", "-1", "nan", "inf"])
+def test_watch_needs_a_pause_between_checks(tmp_path, interval):
+    # Would catch: --interval 0 reading the folder over and over, on a whole core.
+    r = _run("watch", tmp_path, "--interval", interval)
+    assert r.exit_code == 2 and "isn't between 0.1 and 86400 seconds" in r.stderr
 
 
 def test_watch_indexes_the_bags_already_in_the_folder(tmp_path, good_bag, monkeypatch):
@@ -361,7 +368,7 @@ def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag,
             bag.write_bytes(full)
 
     _stop_after_polls(monkeypatch, 5, between=record)
-    result = _run("watch", folder, "--db", db, "--interval", "0")
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Indexing existing bag 1 of 1: recording.mcap" in result.stdout
     assert "it was cut off or damaged, or is still being recorded" in result.stdout
@@ -438,7 +445,7 @@ def test_watch_tries_again_when_the_index_was_busy(tmp_path, good_bag, monkeypat
             holder.wait()  # with a timeout it would poll with the sleep this test counts
 
     _stop_after_polls(monkeypatch, 6, between=between)
-    result = _run("watch", folder, "--db", db, "--interval", "0")
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert result.stderr.count("Can't write to the index: ") == 1
     assert result.stdout.count("Indexed: ") == 1
@@ -876,6 +883,16 @@ def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # path or the --db this command used.
     line = _assert_one_line_error(_run("tag", good_bag, "--db", db), "Bag not found in index")
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
+
+
+def test_tag_on_a_path_that_isnt_there(db, good_bag, tmp_path):
+    # Would catch: a mistyped bag answered with "Run resurrector scan typo.mcap", which then fails.
+    bag = shutil.copy(good_bag, tmp_path / "run.mcap")
+    assert _run("scan", bag, "--db", db).exit_code == 0
+    _assert_one_line_error(_run("tag", tmp_path / "rum.mcap", "--db", db), f"Bag file not found: {tmp_path}/rum.mcap")
+    os.remove(bag)  # one the index holds keeps its tags, there or not
+    r = _run("tag", bag, "--add", "task:pick", "--db", db)
+    assert r.exit_code == 0 and "Current tags: task:pick" in r.stdout
 
 
 def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):

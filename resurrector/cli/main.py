@@ -583,10 +583,13 @@ def health(
     else:
         paths = [path]
 
+    def into_bag(ns: int | None, bag_start_ns: int) -> float | None:
+        return None if ns is None else round((ns - bag_start_ns) / 1e9, 9)
+
     names = short_names(paths)
     entries = {}
     for bag_path in paths:
-        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(), bf.has_checksums))
+        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(), bf.has_checksums, bf.metadata.start_time_ns))
         if found is None:
             if not is_folder:
                 raise _stop(why)
@@ -594,7 +597,7 @@ def health(
             err_console.print(f"[red]{rich_escape(why)}[/red]")
             unreadable[str(bag_path)] = why
             continue
-        report, has_checksums = found
+        report, has_checksums, bag_start_ns = found
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
             if not has_checksums:
@@ -609,6 +612,9 @@ def health(
                     "message": i.message,
                     "topic": i.topic,
                     "start_time": i.start_time_sec,
+                    # Seconds from the bag's start, as in health_check and what --start takes.
+                    "start_sec": into_bag(i.start_time_ns, bag_start_ns),
+                    "end_sec": into_bag(i.end_time_ns, bag_start_ns),
                 }
                 for i in report.issues
             ],
@@ -1836,6 +1842,8 @@ def contract_init(
     output: Annotated[Path, typer.Option("--output", "-o", callback=file_to_write,
         help="Where to write the contract: a .yaml or .json file. "
              "e.g. -o contract.yaml")] = Path("contract.yaml"),
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace the contract file if it exists, edits included.")] = False,
     tolerance: Annotated[float, typer.Option("--rate-tolerance", min=0,
         help="Widen inferred rate ranges by this fraction, from 0 up to 1 "
              "(0.2 = ±20%). e.g. --rate-tolerance 0.1")] = 0.2,
@@ -1864,6 +1872,8 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
+    if output.exists() and not overwrite:
+        raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
     resolved: list[Path] = []
     unread = 0
     for b in bags:
@@ -2005,6 +2015,7 @@ def tag(
         if not tag_str.partition(":")[0].strip():
             raise typer.BadParameter(f"{tag_str!r} has no key. Pass key or key:value.", param_hint="--remove")
 
+    from resurrector.ingest.indexer import is_missing
     from resurrector.ingest.parser import resolve_bag_path
 
     try:
@@ -2015,6 +2026,9 @@ def tag(
     index = _open_index(db)
     bag = index.get_bag_by_path(in_index)
     if bag is None:
+        if is_missing(in_index):  # one that's in the index can be tagged after it moved
+            index.close()
+            raise _stop(f"Bag file not found: {path}")
         scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
         err_console.print(f"[red]Bag not found in index. Run {rich_escape(scan_cmd)} first.[/red]")
         index.close()
@@ -2209,8 +2223,8 @@ def watch(
         help="Path to a non-default index database. Defaults to "
              "~/.resurrector/index.db. e.g. --db /data/myindex.db",
     )] = None,
-    interval: Annotated[float, typer.Option("--interval", "-i", min=0,
-        help="How often (in seconds) to poll for new files. Default 5.0. "
+    interval: Annotated[float, typer.Option("--interval", "-i",
+        help="How often (in seconds) to poll for new files, from 0.1. Default 5.0. "
              "Lower for more responsive detection at the cost of more "
              "filesystem reads. e.g. --interval 2",
     )] = 5.0,
@@ -2240,6 +2254,8 @@ def watch(
     from resurrector.ingest.scanner import scan_path
     from resurrector.cli.formatters import health_badge
 
+    if not 0.1 <= interval <= 86_400:  # NaN too. Without a pause, the checks use a whole core.
+        raise typer.BadParameter(f"{interval:g} isn't between 0.1 and 86400 seconds.", param_hint="--interval")
     if not path.is_dir():
         raise _stop(f"Not a folder: {path}. resurrector watch takes the folder the bags are recorded to.")
 
