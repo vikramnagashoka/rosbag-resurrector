@@ -58,7 +58,6 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   `topic_stats`, `read_series`, `find_events`, `explain_window`,
   `get_frame`, `sync_topics`, `export`, `compare_bags`, `run_qc` and
   `load_definitions`. Big results (synced tables, exports, frames) go to
-  files; capped lists say how to get the rest.
   files; capped lists say how to get the rest. `sync_topics` puts a
   `result.json` with every list in full beside its table.
 - Results carry `notes`: what was rounded, left out or guessed, in a
