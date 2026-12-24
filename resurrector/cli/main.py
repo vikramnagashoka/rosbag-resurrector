@@ -3910,18 +3910,20 @@ def _demo_download(
         raise typer.Exit(1)  # its message says why
 
 
-def _parse_tool_args(raw: list[str]) -> dict:
+def _parse_tool_args(raw: list[str], fn=None) -> dict:
     """``--key value`` pairs into a dict. Values parse as JSON when they can
-    (numbers, true/false, null, lists); a repeated key collects a list."""
+    (numbers, true/false, null, lists); a repeated key collects a list.
+    Where ``fn`` takes text, a folder named ``2026`` stays text."""
+    text = _text_params(fn) if fn is not None else set()
     out: dict = {}
     i = 0
     while i < len(raw):
         tok = raw[i]
         if not tok.startswith("--") or len(tok) <= 2:
             raise typer.BadParameter(f"Expected --name value, got {tok!r}")
-        key = tok[2:].replace("-", "_")
-        if "=" in key:
-            key, value = key.split("=", 1)
+        key, has_value, value = tok[2:].partition("=")
+        key = key.replace("-", "_")  # the name's dashes only: a value keeps its own
+        if has_value:
             i += 1
         elif i + 1 < len(raw) and not raw[i + 1].startswith("--"):
             value = raw[i + 1]
@@ -3932,6 +3934,8 @@ def _parse_tool_args(raw: list[str]) -> dict:
         try:
             parsed = json.loads(value)
         except ValueError:
+            parsed = value
+        if key in text and isinstance(parsed, (int, float)):  # bool is an int
             parsed = value
         if key in out:
             prev = out[key]
@@ -3952,7 +3956,12 @@ def _tool_args_hint(name: str, fn, raw: list[str]) -> str:
         return f"`{command_line('tool', '--list')}` names the tools."
     at = next((i for i, tok in enumerate(raw) if not tok.startswith("--") and (i == 0 or not raw[i - 1].startswith("--")
                                                                              or "=" in raw[i - 1])), None)
-    first = next((p.name for p in inspect.signature(fn).parameters.values() if p.default is p.empty), None)
+    params = inspect.signature(fn).parameters
+    first = next((p.name for p in params.values() if p.default is p.empty), None)
+    if at is not None and raw[at].partition("=")[0].replace("-", "_") in params and "=" in raw[at]:
+        dashed = [f"--{t}" if not t.startswith("--") and t.partition("=")[0].replace("-", "_") in params and "=" in t
+                  else t for t in raw]
+        return f"Put two dashes before each name: `{command_line('tool', name, *dashed)}`."
     if at is not None and first and not any(t.partition("=")[0] == f"--{first}" for t in raw):
         return f"Name each argument: `{command_line('tool', name, *raw[:at], f'--{first}', *raw[at:])}`."
     flag = raw[at - 2] if at is not None and at >= 2 else ""
@@ -3961,17 +3970,29 @@ def _tool_args_hint(name: str, fn, raw: list[str]) -> str:
     return f"`{command_line('tool', name, '--describe')}` lists the arguments."
 
 
-def _list_params(fn) -> set[str]:
-    """Names of ``fn``'s parameters that take a list (``list[str]``, ``list[str] | None``)."""
+def _param_types(fn) -> dict[str, tuple]:
+    """The types each of ``fn``'s parameters takes: ``list[str] | None`` is two."""
     import types
     import typing
 
-    names = set()
-    for name, tp in typing.get_type_hints(fn).items():
-        options = typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
-        if name != "return" and any(t is list or typing.get_origin(t) is list for t in options):
-            names.add(name)
-    return names
+    return {
+        name: typing.get_args(tp) if typing.get_origin(tp) in (typing.Union, types.UnionType) else (tp,)
+        for name, tp in typing.get_type_hints(fn).items() if name != "return"
+    }
+
+
+def _list_params(fn) -> set[str]:
+    """Names of ``fn``'s parameters that take a list (``list[str]``, ``list[str] | None``)."""
+    import typing
+
+    return {name for name, options in _param_types(fn).items()
+            if any(t is list or typing.get_origin(t) is list for t in options)}
+
+
+def _text_params(fn) -> set[str]:
+    """Names of ``fn``'s parameters that take text, or a list of it, and no number."""
+    return {name for name, options in _param_types(fn).items()
+            if any(t in (str, list[str]) for t in options) and not {int, float, bool} & set(options)}
 
 
 def _listify(fn, flags: dict) -> dict:
@@ -4043,7 +4064,7 @@ def tool_cmd(
             "hint": 'Pass one JSON object in single quotes, e.g. --args \'{"bag": "run.mcap"}\'.'}}) + "\n")
         raise typer.Exit(1)
     try:
-        flags = _parse_tool_args(list(ctx.args))
+        flags = _parse_tool_args(list(ctx.args), spec.fn if spec is not None else None)
         args.update(_listify(spec.fn, flags) if spec is not None else flags)
     except typer.BadParameter as e:
         _sys.stdout.write(json.dumps({"error": {
