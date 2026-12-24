@@ -116,8 +116,10 @@ def split_export(
             them. ``"random"`` assigns rows after syncing and downsampling,
             and can't write ``lerobot`` or ``rlds`` (an episode is a
             contiguous run of frames).
-        overwrite: Remove an earlier export's files that this one doesn't
-            write (a ``val`` split it no longer has), instead of raising.
+        overwrite: Replace what is in the way, and remove an earlier
+            export's files that this one doesn't write (a ``val`` split it
+            no longer has), instead of raising: see
+            :meth:`~resurrector.core.export.Exporter.export`.
 
     Returns:
         ``Path`` to ``output`` (same as the single-export case, except the
@@ -131,9 +133,9 @@ def split_export(
             before anything is written).
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
-        EarlierExportError: ``output`` holds an earlier export with files
-            this one doesn't write (a ``FileExistsError``; raised before
-            anything is written).
+        EarlierExportError: ``output`` holds an export of another
+            recording, a file in the way, or files this one doesn't write
+            (a ``FileExistsError``; raised before anything is written).
         EmptyExportError: No split has any rows.
     """
     from resurrector.core.export import check_export, export_about, export_names

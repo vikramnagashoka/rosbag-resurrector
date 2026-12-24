@@ -17,7 +17,7 @@ from resurrector.cli.console import Console
 from resurrector.cli.errors import damaged_index, os_reason as _os_reason
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import writing
+from resurrector.cli.writing import exporting, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 
 app = App(
@@ -1014,9 +1014,12 @@ def export(
              "e.g. -f hdf5",
     )] = None,
     output: Annotated[Path, typer.Option("--output", "-o",
-        help="Output directory. Created if missing. Exporting into it again "
-             "replaces what the earlier export wrote (lerobot: it can't hold "
-             "files of your own). e.g. -o ./training_data",
+        help="Output directory. Created if missing. Exporting the same bag "
+             "into it again replaces what the earlier export wrote; another "
+             "bag's export or your own files there stop it (lerobot needs a "
+             "folder of its own). Without -o, when ./export holds another "
+             "bag's export, a terminal gets ./export-<bag name> instead. "
+             "e.g. -o ./training_data",
     )] = Path("./export"),
     start: Annotated[Optional[str], typer.Option("--start",
         help="Export from this time on: seconds from the bag's start, or text "
@@ -1075,9 +1078,10 @@ def export(
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
-        help="When the output directory holds an earlier export with files this "
-             "one doesn't write (a split it no longer has), remove them instead "
-             "of stopping. Never removes files no export wrote. e.g. --overwrite",
+        help="Replace what is in the way in the output directory (another "
+             "bag's export, files of your own with the same names) and remove "
+             "an earlier export's files this one doesn't write, instead of "
+             "stopping. Your files under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -1172,7 +1176,7 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
-    from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
+    from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
 
     bf = _open_bag(path)
     if start is not None or end is not None:
@@ -1210,15 +1214,17 @@ def export(
     # An undecodable topic is raised before anything is written, so asking
     # and then exporting again is safe.
     skip, left_out = False, []
-    with writing(output, "Export"):
+
+    def write(folder: Path) -> Path:
+        nonlocal skip, left_out
         try:
             while True:
                 try:
                     with undecodable.own_note():
-                        result_path = bf.export(
+                        return bf.export(
                             topics=topics,
                             format=format,
-                            output=str(output),
+                            output=str(folder),
                             sync=do_sync,
                             sync_method=sync_method,
                             downsample_hz=downsample,
@@ -1230,7 +1236,6 @@ def export(
                             skip_undecodable=skip,
                             overwrite=overwrite,
                         )
-                    break
                 except UndecodableTopicError as e:
                     if skip:
                         err_console.print(
@@ -1243,8 +1248,15 @@ def export(
         except ImportError as e:
             err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
             raise typer.Exit(1)
+        except EarlierExportError:
+            raise
         except (ValueError, FileExistsError, NotImplementedError, ResurrectorError) as e:
             _export_failed(e)
+
+    try:
+        result_path = exporting(ctx, output, bf.path, write)
+    except EarlierExportError as e:
+        _export_failed(e)
 
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
@@ -2522,9 +2534,10 @@ def dataset_export(
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
-        help="When the version's folder holds an earlier export with files this "
-             "one doesn't write, remove them instead of stopping. Never removes "
-             "files no export wrote. e.g. --overwrite",
+        help="Replace files in the version's folder that were changed since the "
+             "last export or that no export wrote, and remove an earlier "
+             "export's files this one doesn't write, instead of stopping. Your "
+             "files under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -2727,6 +2740,7 @@ def dataset_list(
 
 @app.command(name="export-frames")
 def export_frames_cmd(
+    ctx: typer.Context,
     path: Annotated[Path, typer.Argument(
         help="Path to a bag file (.mcap). "
              "e.g. resurrector export-frames experiment.mcap -t /camera/rgb",
@@ -2766,6 +2780,10 @@ def export_frames_cmd(
              "thin a 30 Hz camera to 6 Hz output. Combine with --max-frames "
              "to bound both the rate and the count. e.g. --every-n 5",
     )] = 1,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace what is in the way: another bag's frames, files of your "
+             "own with the same names, or the video file. e.g. --overwrite",
+    )] = False,
 ):
     """Extract images from a single image topic to a folder or MP4 video.
 
@@ -2794,6 +2812,7 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb \
               -f jpeg --every-n 5 -o ./frames_thin
     """
+    from resurrector.core.exceptions import EarlierExportError
     from resurrector.core.export import Exporter, frames_name
     from resurrector.core.vision import no_image_topic
 
@@ -2807,20 +2826,25 @@ def export_frames_cmd(
         raise typer.Exit(1)
 
     exporter = Exporter()
+
+    def write(folder: Path) -> None:
+        if video:
+            target = folder if folder.suffix else folder / f"{frames_name(bf[topic])}.mp4"
+            result = exporter.export_video(
+                bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n, overwrite=overwrite)
+            console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
+        else:
+            result = exporter.export_frames(
+                bf[topic], folder, format=format, max_frames=max_frames, every_n=every_n, overwrite=overwrite)
+            with open(result / "timestamps.csv", encoding="utf-8") as f:
+                n = sum(1 for _ in f) - 1
+            console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
+                          f"{rich_escape(str(result))}[/green]")
+
     try:
-        with writing(output, "Export"):
-            if video:
-                target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
-                result = exporter.export_video(
-                    bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
-                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
-            else:
-                result = exporter.export_frames(
-                    bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
-                with open(result / "timestamps.csv", encoding="utf-8") as f:
-                    n = sum(1 for _ in f) - 1
-                console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
-                              f"{rich_escape(str(result))}[/green]")
+        exporting(ctx, output, bf.path, write)
+    except EarlierExportError as e:
+        _export_failed(e)
     except ImportError as e:  # no OpenCV: the message ends with the command that adds it
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
@@ -3633,7 +3657,8 @@ def demo(
         export_dir = output.parent / "demo_export"
         console.print(f"[cyan]Exporting /imu/data to Parquet at {rich_escape(str(export_dir))}...[/cyan]",
                       soft_wrap=True)
-        bf.export(topics=["/imu/data"], format="parquet", output=str(export_dir))
+        # demo_export is this command's own folder, and a new demo bag another recording.
+        bf.export(topics=["/imu/data"], format="parquet", output=str(export_dir), overwrite=True)
         console.print(f"[green][OK] Exported[/green]\n")
 
     _next_steps(

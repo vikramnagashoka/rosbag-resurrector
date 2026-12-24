@@ -13,14 +13,16 @@ import errno
 import os
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypeVar
 
 import typer
 from rich.markup import escape as rich_escape
 
 from resurrector.cli.console import Console
 from resurrector.cli.errors import os_reason
+from resurrector.core.exceptions import EarlierExportError
 
 err_console = Console(stderr=True, soft_wrap=True)
 
@@ -43,9 +45,41 @@ def writing(output: Path, what: str, *, option: str = "-o") -> Iterator[None]:
         signum = getattr(e, "signum", signal.SIGINT)
         err_console.print(f"[yellow]{what} stopped. Nothing was written to {rich_escape(str(output))}.[/yellow]")
         raise typer.Exit(128 + signum)
+    except EarlierExportError:
+        raise  # not a disk that refused: the command says what is in the way
     except OSError as e:
         err_console.print(f"[red]{rich_escape(cant_write(output, e, option))}[/red]")
         raise typer.Exit(1)
+
+
+T = TypeVar("T")
+
+
+def exporting(ctx: typer.Context, output: Path, bag: Path, write: Callable[[Path], T]) -> T:
+    """``write(folder)`` as :func:`writing` runs it, into ``output``, or into
+    a folder of ``bag``'s own when -o wasn't given and the default folder
+    holds another recording's export: ``./export-run_2``, said in a line.
+
+    Only at a terminal. A script stops on the error instead: it would read
+    the default folder next, and take the other recording's data for this one's.
+    """
+    from resurrector.cli.undecodable import _interactive
+
+    asked = ctx.get_parameter_source("output")
+    may_move = asked is not None and asked.name == "DEFAULT" and _interactive()
+    own = output.with_name(f"{output.name}-{bag.stem}")
+    first = None
+    for folder in [output, own, *(own.with_name(f"{own.name}-{n}") for n in range(2, 100))]:
+        try:
+            with writing(folder, "Export"):
+                if first is not None:
+                    err_console.print(f"[dim]{rich_escape(first)} This one goes to {rich_escape(str(folder))}.[/dim]")
+                return write(folder)
+        except EarlierExportError as e:
+            if not (may_move and e.other_recording):
+                raise
+            first = first or e.problem.replace(", so nothing was written", "")
+    raise AssertionError("no free folder in a hundred")
 
 
 def cant_write(output: Path, e: OSError, option: str = "-o") -> str:

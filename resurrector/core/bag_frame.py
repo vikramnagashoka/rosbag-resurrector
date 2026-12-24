@@ -1142,9 +1142,12 @@ class BagFrame:
             skip_undecodable: Leave out topics whose message type can't be
                 decoded (see :meth:`undecodable_topics`) and export the rest,
                 instead of raising. A warning names the topics left out.
-            overwrite: Also remove an earlier export's files that this one
-                doesn't write (a ``val`` split it no longer has), instead
-                of raising. Files no export of ours wrote are never removed.
+            overwrite: Replace what is in the way (another recording's
+                export, a file no export wrote or that was changed since)
+                and remove an earlier export's files that this one doesn't
+                write (a ``val`` split it no longer has), instead of raising.
+                Files under other names that no export wrote are never
+                removed.
 
         Returns:
             ``Path`` to the output directory.
@@ -1159,9 +1162,11 @@ class BagFrame:
                 sum to ~1.0, ``split_strategy`` is unknown, the preset's
                 topic filter matches none of the bag's topics, or a random
                 split is asked to write ``lerobot`` or ``rlds``.
-            EarlierExportError: ``output`` holds an earlier export with
-                files this one doesn't write, and ``overwrite`` is False
-                (a ``FileExistsError``); nothing is written.
+            EarlierExportError: ``output`` holds an export of another
+                recording, a file this one would write that isn't the
+                earlier export's own, or files this one doesn't write, and
+                ``overwrite`` is False (a ``FileExistsError``); nothing is
+                written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a

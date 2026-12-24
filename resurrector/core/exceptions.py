@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 
@@ -239,24 +239,36 @@ class InvalidNameError(ResurrectorError, ValueError):
 
 
 class EarlierExportError(ResurrectorError, FileExistsError):
-    """The output folder holds an earlier export with files this one won't
-    write, so the two would end up mixed.
+    """Files are in the way that this export may not replace, or that it
+    would leave beside its own: another recording's export, a file the
+    export didn't write or that changed since, or an earlier export's files
+    this one has no new version of.
 
     Raised before anything is written. A ``FileExistsError``: the dashboard
     answers it with a 409, like a LeRobot export into a folder in use.
+
+    Attributes:
+        output: The folder, or the file.
+        problem: What is there, one sentence.
+        files: The files in the way, relative to ``output``.
+        other_recording: The folder holds an export of another recording,
+            or of another part of this one.
+        choose: What to pick instead: "another output folder".
     """
 
-    def __init__(self, output: str | os.PathLike, left: list[str]):
+    def __init__(
+        self, output: str | os.PathLike, problem: str, files: Iterable[str] = (), *,
+        other_recording: bool = False, remove: bool = False, choose: str = "another output folder",
+    ):
         self.output = output
-        self.left = list(left)
-        shown = ", ".join(self.left[:5]) + (f" and {len(self.left) - 5} more" if len(self.left) > 5 else "")
-        self.problem = (
-            f"{os.fspath(output)} holds an earlier export with files this one doesn't write ({shown}), "
-            f"and old and new data would be mixed, so nothing was written."
-        )
+        self.problem = problem
+        self.files = list(files)
+        self.other_recording = other_recording
+        self.choose = choose
+        many = len(self.files) != 1
         self.message = (
-            f"{self.problem} Choose another output folder to keep both, or pass overwrite=True "
-            f"(--overwrite) to remove {'it' if len(self.left) == 1 else 'them'}."
+            f"{problem} Choose {choose} to keep {'both' if remove or other_recording else 'them' if many else 'it'}, "
+            f"or pass overwrite=True (--overwrite) to {'remove' if remove else 'replace'} {'them' if many else 'it'}."
         )
         super().__init__(self.message)
 

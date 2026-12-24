@@ -779,9 +779,11 @@ class Exporter:
                 are the ``action`` instead of the observation.
             sync_tolerance_ms / sync_anchor: ``tolerance_ms`` and ``anchor``
                 of :meth:`BagFrame.sync`, for ``sync=True``.
-            overwrite: Also remove an earlier export's files that this one
-                doesn't write, instead of raising ``EarlierExportError``.
-                Files no export of ours wrote are never removed.
+            overwrite: Replace what is in the way (another recording's
+                export, a file no export wrote or that was changed since)
+                and remove an earlier export's files that this one doesn't
+                write, instead of raising ``EarlierExportError``. Files
+                under other names that no export wrote are never removed.
 
         Each unsynced topic's file is named after it (``/imu/data`` ->
         ``imu_data.<ext>``). Topics that would share a file (``/a/b`` and
@@ -798,9 +800,11 @@ class Exporter:
             messages to write.
 
         Raises:
-            EarlierExportError: ``output_dir`` holds an earlier export with
-                files this one doesn't write, and ``overwrite`` is False
-                (a ``FileExistsError``). Raised before anything is written.
+            EarlierExportError: ``output_dir`` holds an export of another
+                recording, a file this one would write that isn't the
+                earlier export's own, or files this one doesn't write, and
+                ``overwrite`` is False (a ``FileExistsError``). Raised
+                before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
             LargeTopicError: If ``format == "numpy"`` and a topic has
@@ -955,6 +959,7 @@ class Exporter:
         format: str = "png",
         max_frames: int | None = None,
         every_n: int = 1,
+        overwrite: bool = False,
     ) -> Path:
         """Write every frame of an image topic as a numbered image file.
 
@@ -963,7 +968,7 @@ class Exporter:
         saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
         holds 8 bits, so depth is scaled per frame for viewing. The files
         appear once all are written, in place of the frames an earlier
-        export wrote there.
+        export of this recording wrote there.
 
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
@@ -974,11 +979,16 @@ class Exporter:
             max_frames: Stop after this many frames. ``None`` for no limit.
             every_n: Sample every Nth frame (1 = every frame, 5 = thin a
                 30 Hz stream to 6 Hz).
+            overwrite: Replace another recording's frames, or files no
+                export wrote, instead of raising.
 
         Returns:
             ``Path`` to the topic's frames directory.
 
         Raises:
+            EarlierExportError: The topic's folder holds frames of another
+                recording, or files that aren't an earlier export's (a
+                ``FileExistsError``; nothing is written).
             ImportError: If Pillow, a base dependency, is missing (a
                 partial install).
             ValueError: An unknown ``format``, ``every_n`` or
@@ -1010,8 +1020,11 @@ class Exporter:
         frames_dir = user_path(output_dir) / frames_name(topic_view)
         count = 0
         with output_folder(
-            frames_dir, ["timestamps.csv", "frame_*"], earlier=_listed_frames(frames_dir / "timestamps.csv"),
-            about={"format": ext, "topics": [topic_view.name]},
+            frames_dir, ["timestamps.csv", "frame_*"], overwrite=overwrite,
+            # Frames from before 0.10.0: nothing says which recording they are of.
+            earlier=_listed_frames(frames_dir / "timestamps.csv") if overwrite else (),
+            about=_about(ext, [topic_view.name],
+                         [(topic_view._bag_path, topic_view._start_time_ns, topic_view._end_time_ns)]),
         ) as folder, open(folder / "timestamps.csv", "w", newline="", encoding="utf-8") as f:
             f.write("file,timestamp_ns\n")
             for ts, arr in itertools.chain([first], frames):
@@ -1031,6 +1044,7 @@ class Exporter:
         codec: str = "mp4v",
         max_frames: int | None = None,
         every_n: int = 1,
+        overwrite: bool = False,
     ) -> Path:
         """Encode an image topic as a single MP4 video file (via OpenCV).
 
@@ -1047,6 +1061,8 @@ class Exporter:
                 use ``"avc1"`` for broader compatibility on some players.
             max_frames: Stop after this many frames. ``None`` for no limit.
             every_n: Use every Nth frame.
+            overwrite: Replace a file that is at ``output_path`` already,
+                instead of raising.
 
         Depth and 16-bit frames are scaled to 8 bits over the range of the
         whole topic, which reads it twice.
@@ -1056,6 +1072,8 @@ class Exporter:
 
         Raises:
             ImportError: If OpenCV isn't installed (in ``[vision-lite]``).
+            EarlierExportError: ``output_path`` is there already (a
+                ``FileExistsError``).
             ValueError: ``fps`` isn't positive, OpenCV can't write this
                 file type or codec, or the topic has no frame that decodes.
 
@@ -1067,6 +1085,7 @@ class Exporter:
             import cv2
         except ImportError:
             raise MissingExtraError("vision-lite", "Video export", "OpenCV")
+        from resurrector.core.output_folder import refuse_to_replace_file
 
         if fps is not None and not fps > 0:
             raise ValueError(f"fps must be more than 0, not {fps}")
@@ -1076,6 +1095,7 @@ class Exporter:
             raise ValueError(_no_frames(topic_view))
         output_file = user_path(output_path)
         refuse_to_overwrite_source(output_file, topic_view._bag_path)
+        refuse_to_replace_file(output_file, overwrite)
         output_file.parent.mkdir(parents=True, exist_ok=True)
         if fps is None:
             fps = (_recorded_rate(topic_view) or 30.0) / every_n
@@ -1232,16 +1252,28 @@ def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
     """What an export's listing says about it. Bag names without folders:
     the listing can end up on another machine. ``fingerprints`` tells apart
-    two bags of one name (``run_a/run.mcap``, ``run_b/run.mcap``); None for
-    concatenated bags."""
+    two bags of one name (``run_a/run.mcap``, ``run_b/run.mcap``), and
+    ``windows``, there when any bag is a slice, the parts of one:
+    ``[start_ns, end_ns]`` each, None where it's open."""
+    parts = []
+    for bf in bags:
+        # Of concatenated bags, each is a source.
+        for path in getattr(bf, "bag_paths", None) or [bf.path]:
+            parts.append((path, getattr(bf, "_start_ns", None), getattr(bf, "_end_ns", None)))
+    return _about(format, topics, parts)
+
+
+def _about(format: str, topics: Sequence[str], parts: list[tuple[str | Path, int | None, int | None]]) -> dict:
+    """:func:`export_about`, of ``(bag path, start_ns, end_ns)`` parts."""
     from resurrector.core.dataset import bag_stamp
 
-    bags = list(bags)
-    return {
-        "format": format, "topics": list(topics), "bags": [Path(bag_label(bf)).name for bf in bags],
-        "fingerprints": [bag_stamp(Path(bf.path))["fingerprint"] if getattr(bf, "path", None) else None
-                         for bf in bags],
+    about = {
+        "format": format, "topics": list(topics), "bags": [Path(p).name for p, *_ in parts],
+        "fingerprints": [bag_stamp(user_path(p))["fingerprint"] for p, *_ in parts],
     }
+    if any(window != [None, None] for _, *window in parts):
+        about["windows"] = [window for _, *window in parts]
+    return about
 
 
 def topics_without_messages(bag_frame, topics: Sequence[str]) -> list[str]:

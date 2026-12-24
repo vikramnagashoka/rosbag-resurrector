@@ -213,7 +213,7 @@ def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Excepti
     if isinstance(e, BagNotFoundError) or (bag and e.filename and os.fsdecode(e.filename) == bag):
         return e
     if isinstance(e, EarlierExportError):
-        return _output_in_use(f"{e.problem} Choose another output folder, or overwrite the old files.")
+        return _output_in_use(f"{e.problem} Choose {e.choose}, or overwrite {'it' if len(e.files) == 1 else 'the old files'}.")
     if isinstance(e, FileExistsError) and e.errno is None:
         return HTTPException(409, str(e))  # LeRobot needs an empty folder
     if e.errno == errno.ENOSPC:
@@ -225,33 +225,6 @@ def _output_in_use(message: str) -> HTTPException:
     """409 for files an export would replace. The same request with
     ``overwrite`` goes ahead; the pages offer that as a button."""
     return HTTPException(409, {"kind": "output_in_use", "message": message})
-
-
-def _refuse_to_replace(
-    output: Path, topics: list[str], format: str, sync: bool = False, bag: str | None = None,
-) -> None:
-    """Raise :func:`_output_in_use` if an export into the folder ``output``
-    would replace files the user hasn't asked it to: another bag's export
-    (``bag``'s own is fine to do again; for a trim, none is), or files no
-    export wrote."""
-    from resurrector.core.dataset import bag_stamp
-    from resurrector.core.export import check_format, export_names
-    from resurrector.core.output_folder import read_listing
-
-    check_format(format)
-    listing = read_listing(output)
-    ways = "so nothing was written. Choose another output folder, or overwrite the old files."
-    held = listing.get("bags", [])
-    if held and (bag is None or listing.get("fingerprints") != [bag_stamp(Path(bag))["fingerprint"]]):
-        whose = ", ".join(held[:3])
-        if bag and held == [Path(bag).name]:
-            whose = f"another {whose}, or of this one before it changed"
-        raise _output_in_use(f"{output} holds an export of {whose}, {ways}")
-    ours = {f.split("/")[0] for f in listing.get("files", {})}
-    # LeRobot refuses a folder that holds anything else by itself.
-    names = [] if format == "lerobot" else export_names(topics, format, sync)
-    if there := [n for n in names if n not in ours and not n.endswith("*") and (output / n).exists()]:
-        raise _output_in_use(f"{output} already holds {', '.join(there[:3])}, {ways}")
 
 
 def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
@@ -1343,8 +1316,8 @@ def export_bag(
     ),
     overwrite: bool = Query(
         default=False,
-        description="Replace another bag's export, and remove files an earlier one left there that this "
-                    "one doesn't write, instead of answering 409 (kind output_in_use)",
+        description="Replace another bag's export or files that no export wrote, and remove files an earlier "
+                    "one left there that this one doesn't write, instead of answering 409 (kind output_in_use)",
     ),
 ) -> dict[str, Any]:
     """Run a synchronous bag export. Returns the output path on completion,
@@ -1355,8 +1328,9 @@ def export_bag(
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
     frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 409 when the folder holds an earlier
-    export this one would mix with (or, for lerobot, any other file), and 422 (``export_column_failures``, see
+    when an export's extra is missing, 409 when the folder holds files this
+    export may not replace or would mix with (see
+    ``resurrector.core.output_folder``), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
     columns. ``output_dir`` is validated against
     ``RESURRECTOR_ALLOWED_ROOTS`` to prevent writing outside trusted
@@ -1373,14 +1347,9 @@ def export_bag(
     bag = _indexed_bag(bag_id)
 
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.export import apply_topic_filter, resolve_preset
     bf = BagFrame(bag["path"])
     topic_list = [t.strip() for t in topics.split(",")] if topics else None
     try:
-        if not overwrite:
-            asked = resolve_preset(preset, format=format, sync=sync, topics=topic_list)
-            chosen = asked["topics"] or apply_topic_filter(bf, asked["topic_filter"]) or bf.topic_names
-            _refuse_to_replace(output, chosen, asked["format"], asked["sync"], bag["path"])
         output_path = bf.export(
             topics=topic_list,
             format=format,
@@ -2320,8 +2289,9 @@ def export_dataset_version_api(
     ``fields_left_out`` as the single-bag export route gives them.
     Synchronous; large datasets
     block the request. Returns 404 for an unknown dataset or version; 400
-    when LeRobot can't store a camera's frames; 409 when the folder holds an
-    earlier export this one would mix with (``overwrite`` removes its files);
+    when LeRobot can't store a camera's frames; 409 when the folder holds
+    files that were changed since the last export or that no export wrote, or
+    an export this one would mix with (``overwrite`` goes ahead);
     503 (``capability_unavailable``) when the version's format needs an
     extra that isn't installed; and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the format can't store some columns,
@@ -2819,10 +2789,10 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     ``skipped_topics`` and ``fields_left_out`` as the export route gives them.
 
     409 (``output_in_use``) when that file is there, or the folder holds an
-    export; ``overwrite`` goes ahead. Columns that fail to serialize return
+    export of anything but this part of this bag; ``overwrite`` goes ahead. Columns that fail to serialize return
     422 (see ``_export_error_handler``).
     """
-    from resurrector.core.trim import trim_target, trim_to_format
+    from resurrector.core.trim import trim_to_format
 
     required = {"start_sec", "end_sec", "topics", "format", "output_path"}
     missing = required - set(payload)
@@ -2848,12 +2818,6 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     overwrite = bool(payload.get("overwrite"))
 
     try:
-        if not overwrite:
-            target, is_file = trim_target(output_path, topics_in, format_str)
-            if not is_file:
-                _refuse_to_replace(target, topics_in, format_str)
-            elif target.exists():
-                raise _output_in_use(f"{target} is there already. Choose another name, or overwrite it.")
         result_path = trim_to_format(
             source_path=bag["path"],
             output_path=output_path,

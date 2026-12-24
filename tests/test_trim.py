@@ -272,7 +272,7 @@ class TestSourceIsNeverTouched:
             raise OSError(28, "No space left on device")
         monkeypatch.setattr(mcap.writer.Writer, "add_message", full)
         with pytest.raises(OSError, match="No space left"):
-            trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=3.0)
+            trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=3.0, overwrite=True)
         assert out.read_bytes() == before and [p.name for p in out.parent.iterdir()] == ["t.mcap"]
 
 

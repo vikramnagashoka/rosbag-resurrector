@@ -750,13 +750,15 @@ def export_lerobot(
             vector instead of ``observation.state``.
         repo_id: LeRobot repo id stored in metadata (default ``local/<dir>``).
         use_videos: Encode cameras as MP4 (LeRobot default) vs PNG images.
-        overwrite: Also remove an earlier export's files that LeRobot's
-            layout has no place for (that export was another format).
+        overwrite: Replace another recording's dataset, or one changed by
+            hand, and remove an earlier export's files that LeRobot's layout
+            has no place for (that export was another format).
 
     Raises:
         MissingExtraError: LeRobot isn't installed (an ImportError; see :func:`missing_lerobot_error`).
         FileExistsError: ``output_dir`` holds files no export of ours wrote,
-            or (``EarlierExportError``) one in another format.
+            or (``EarlierExportError``) an export of other recordings or in
+            another format.
         LeRobotFrameShapeError: A camera's frames are a size LeRobot
             mishandles (see the class); for the first bag, raised before
             anything is written.

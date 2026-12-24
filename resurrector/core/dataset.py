@@ -465,8 +465,10 @@ class DatasetManager:
             dataset_name: Existing dataset's name.
             version: Existing version label.
             output_dir: Parent directory for the export.
-            overwrite: Also remove files of an earlier export there that
-                this one doesn't write, instead of raising.
+            overwrite: Replace files there that were changed since the
+                earlier export or that no export wrote, and remove those of
+                an earlier export that this one doesn't write, instead of
+                raising.
             skip_undecodable: Leave out topics whose message type can't be
                 decoded, with a warning, instead of raising.
             on_bag: Called before each bag is written, with its number (from
@@ -482,8 +484,10 @@ class DatasetManager:
                 (also a ``KeyError``).
             BagChangedError: A bag isn't the file it was when the version
                 was made (also a ``ValueError``).
-            EarlierExportError: The folder holds an earlier export with
-                files this one doesn't write (also a ``FileExistsError``).
+            EarlierExportError: The folder holds files that were changed
+                since the earlier export or that no export wrote, or an
+                export with files this one doesn't write (also a
+                ``FileExistsError``).
             ImportError: The export format's optional dependency is
                 missing.
             InvalidNameError: The dataset or version was made before names
@@ -548,7 +552,7 @@ class DatasetManager:
                  "dataset": dataset_name, "version": version}
         with output_folder(
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
-            earlier=_files_of_an_older_export(output_path), about=about,
+            earlier=_files_of_an_older_export(output_path, config), about=about,
         ) as folder:
             about["skipped_topics"] = self._write_version_data(
                 config, metadata, dataset_name, version, episodes, folders, folder, on_bag,
@@ -882,23 +886,29 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     return episodes
 
 
-def _files_of_an_older_export(folder: Path) -> list[str]:
-    """What an export from before 0.10.0, which kept no listing, wrote into
-    a version's folder: the files that still have the hash its
-    ``manifest.json`` gives."""
+def _files_of_an_older_export(folder: Path, config: dict[str, Any]) -> list[str]:
+    """What an export of this version from before 0.10.0, which kept no
+    listing, wrote into its folder: the files that still have the hash its
+    ``manifest.json`` gives, and the three it wrote after them unless
+    someone changed those later."""
     from resurrector.core.output_folder import read_listing
 
     if read_listing(folder):
         return []
     try:
+        bags = json.loads((folder / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]
+        if [b["path"] for b in bags] != [b["path"] for b in config["bag_refs"]]:
+            return []  # a dataset of this name with other bags
         manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
         ours = [
             name for name, sha in manifest.items()
             if (folder / name).is_file() and _file_sha256(folder / name) == sha
         ]
-    except (OSError, ValueError, AttributeError, TypeError):
+        written = (folder / "manifest.json").stat().st_mtime
+        return ours + [n for n in _RECORD_FILES
+                       if (folder / n).is_file() and abs((folder / n).stat().st_mtime - written) < 60]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         return []
-    return [*ours, *_RECORD_FILES]
 
 
 def _sync_settings(sync_cfg: dict[str, Any] | None) -> tuple[float | None, str | None]:
