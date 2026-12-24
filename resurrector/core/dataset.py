@@ -29,7 +29,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
-from resurrector.ingest.indexer import catch_up_ids, connect_index, index_lock
+from resurrector.ingest.indexer import connect_index, index_lock, next_id
 from resurrector.core.exceptions import (  # noqa: F401
     BagChangedError,
     DatasetExistsError,
@@ -231,7 +231,6 @@ class DatasetManager:
                 UNIQUE(dataset_id, version)
             )
         """)
-        catch_up_ids(self.conn, {"dataset_id_seq": "datasets", "dataset_version_id_seq": "dataset_versions"})
 
     def create(self, name: str, description: str = "") -> int:
         """Create a new (empty) dataset.
@@ -258,7 +257,7 @@ class DatasetManager:
         # Checked before the INSERT, whose unique-constraint failure is a
         # duckdb.ConstraintException that names neither the fix nor the dataset.
         self._refuse_taken(name, None, "SELECT name FROM datasets")
-        did = self.conn.execute("SELECT nextval('dataset_id_seq')").fetchone()[0]
+        did = next_id(self.conn, "dataset_id_seq", "datasets")
         self.conn.execute(
             "INSERT INTO datasets (id, name, description) VALUES (?, ?, ?)",
             [did, name, description],
@@ -425,7 +424,7 @@ class DatasetManager:
                 "task": metadata.task,
             }
 
-        vid = self.conn.execute("SELECT nextval('dataset_version_id_seq')").fetchone()[0]
+        vid = next_id(self.conn, "dataset_version_id_seq", "dataset_versions")
         self.conn.execute("""
             INSERT INTO dataset_versions (id, dataset_id, version, config_json, metadata_json, export_format)
             VALUES (?, ?, ?, ?, ?, ?)

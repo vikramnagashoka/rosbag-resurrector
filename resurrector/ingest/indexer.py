@@ -123,18 +123,18 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
         time.sleep(0.05)
 
 
-def catch_up_ids(conn: duckdb.DuckDBPyConnection, tables: dict[str, str]) -> None:
-    """Move each ID counter past the IDs its table holds, given as
-    ``{counter: table}``. DuckDB loses the counters of a writer killed before
-    it closed the index, and the next bag then got an ID that was taken."""
+def next_id(conn: duckdb.DuckDBPyConnection, counter: str, table: str) -> int:
+    """The next ID of ``counter`` that ``table`` doesn't hold. DuckDB loses
+    the counters of a writer killed before it closed the index, and they then
+    give out IDs that are taken. Looked at here and not once per open: after a
+    reload DuckDB 1.x says the same for "2 is next" and "2 was the last"."""
     # fetchall: after fetchone the read stays open, and DuckDB then refuses the
     # CHECKPOINT of the next BagIndex this process makes on a new index.
-    for counter, table in tables.items():
-        [[behind]] = conn.execute(
-            f"SELECT coalesce(max(id), 0) - (SELECT coalesce(max(last_value), 0) FROM duckdb_sequences() "
-            f"WHERE sequence_name = '{counter}') FROM {table}").fetchall()
-        if behind > 0:
-            conn.execute(f"SELECT max(nextval('{counter}')) FROM range({behind})").fetchall()
+    [[new]] = conn.execute(f"SELECT nextval('{counter}')").fetchall()
+    [[top]] = conn.execute(f"SELECT coalesce(max(id), 0) FROM {table}").fetchall()
+    if new <= top:
+        [[new]] = conn.execute(f"SELECT max(nextval('{counter}')) FROM range({top - new + 1})").fetchall()
+    return new
 
 
 def _remove_index(path: Path) -> None:
@@ -343,9 +343,6 @@ class BagIndex:
             except duckdb.TransactionException as e:
                 if "other write transactions" not in str(e):
                     raise
-        catch_up_ids(self.conn, {
-            "bag_id_seq": "bags", "topic_id_seq": "topics", "tag_id_seq": "tags",
-            "annotation_id_seq": "annotations", "frame_embedding_id_seq": "frame_embeddings"})
 
     def up_to_date(self, scanned: ScannedFile, frame_offsets: bool = False) -> bool:
         """Whether the index holds this bag as it is on disk, scored by this
@@ -392,7 +389,7 @@ class BagIndex:
                 "SELECT id, fingerprint, path FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
             moved = None if here and here[1] == scanned.fingerprint else self._moved_from(scanned)
             existing = moved or here
-            bag_id = existing[0] if existing else self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
+            bag_id = existing[0] if existing else next_id(self.conn, "bag_id_seq", "bags")
             if moved and here:
                 # Two known bags traded names. This one's place is taken until
                 # its own file is scanned; if that is gone, it shows as missing.
@@ -489,7 +486,7 @@ class BagIndex:
                 self.conn.execute("UPDATE topics SET message_type = ?, message_count = ?, frequency_hz = ? WHERE id = ?",
                                   [*values, tid])
                 continue
-            tid = self.conn.execute("SELECT nextval('topic_id_seq')").fetchone()[0]
+            tid = next_id(self.conn, "topic_id_seq", "topics")
             self.conn.execute("""
                 INSERT INTO topics (message_type, message_count, frequency_hz, id, bag_id, name)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -519,7 +516,7 @@ class BagIndex:
     def add_tag(self, bag_id: int, key: str, value: str = ""):
         """Add a tag to a bag."""
         with self._lock:
-            tid = self.conn.execute("SELECT nextval('tag_id_seq')").fetchone()[0]
+            tid = next_id(self.conn, "tag_id_seq", "tags")
             self.conn.execute("""
                 INSERT INTO tags (id, bag_id, key, value)
                 VALUES (?, ?, ?, ?)
@@ -1052,9 +1049,7 @@ class BagIndex:
     ) -> int:
         """Create an annotation. Returns the new annotation id."""
         with self._lock:
-            aid = self.conn.execute(
-                "SELECT nextval('annotation_id_seq')"
-            ).fetchone()[0]
+            aid = next_id(self.conn, "annotation_id_seq", "annotations")
             self.conn.execute(
                 "INSERT INTO annotations (id, bag_id, topic, timestamp_ns, text) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -1216,6 +1211,7 @@ def _insert_embeddings(
         "frame_index": np.ascontiguousarray(frame_indices),
         "embedding": pa.FixedSizeListArray.from_arrays(pa.array(np.ascontiguousarray(embeddings).ravel()), 512),
     }))
+    next_id(cur, "frame_embedding_id_seq", "frame_embeddings")  # the ones after it are free too
     cur.execute(f"""
         INSERT INTO frame_embeddings (id, bag_id, topic, timestamp_ns, frame_index, embedding)
         SELECT nextval('frame_embedding_id_seq'), ?, ?, timestamp_ns, frame_index, embedding
