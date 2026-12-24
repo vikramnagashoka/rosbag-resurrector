@@ -1446,9 +1446,21 @@ class Plan:
         if self.refusals:
             raise InstallError("\n".join(self.refusals))
         for a in self.actions:
-            a.apply()
+            try:
+                a.apply()
+            except OSError as e:  # its own text can name a temp file the user never made
+                raise InstallError(f"Couldn't {a.summary}: {_why(e)}.") from e
         for f in self.after:
             f()
+
+
+def _why(e: OSError) -> str:
+    path = Path(os.fsdecode(e.filename)) if e.filename else None
+    if path and isinstance(e, PermissionError):
+        return f"you have no permission to write in {path.parent}"
+    if path and isinstance(e, (FileExistsError, NotADirectoryError)):
+        return f"{next(p for p in (path, *path.parents) if p.exists())} is a file, not a folder"
+    return e.strerror or str(e)
 
 
 def _rel(p: Path, workspace: Path) -> str:

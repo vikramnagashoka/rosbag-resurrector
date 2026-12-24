@@ -1600,6 +1600,23 @@ def test_uninstall_keeps_host_folders_that_were_there_before(env):
 
 
 @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
+def test_a_folder_it_cant_write_in_is_named(env):
+    """Would have caught: "[Errno 13] Permission denied: '.../ws/..mcp.json.cmzo19js'"."""
+    ws = env["ws"]
+    ws.chmod(0o555)
+    try:
+        r = run_cli("agent", "install", "--for", "claude")
+    finally:
+        ws.chmod(0o755)
+    said = " ".join(r.output.split())
+    assert r.exit_code == 1 and "Errno" not in said
+    assert f"in .mcp.json (Claude Code): you have no permission to write in {ws}." in said
+    (ws / ".agents").write_text("")
+    r = run_cli("agent", "install", "--for", "codex")
+    assert r.exit_code == 1 and f"{ws / '.agents'} is a file, not a folder." in " ".join(r.output.split())
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX modes")
 def test_read_only_config_is_refused_not_replaced(env):
     """DA-E2E-20: a chmod 444 .mcp.json was rewritten through the atomic rename."""
     cfg = env["ws"] / ".mcp.json"
