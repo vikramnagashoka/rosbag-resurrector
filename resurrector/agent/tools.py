@@ -85,7 +85,7 @@ from resurrector.core.paths import (
     working_folder,
 )
 from resurrector.ingest.convert import (
-    converted_copy, converted_path, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
+    converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
@@ -867,7 +867,20 @@ def _open_bag(bag: str) -> BagFrame:
     p = _resolve(bag)
     if not p.exists():
         raise ToolError("not_found", f"No bag at {p}.", hint="find_bags lists the bags under a folder.")
+    for file in files_opened(p):
+        _resolve(str(file))
     return _AgentBagFrame(p)
+
+
+def _leads_outside(bag: Path) -> dict[str, Any] | None:
+    """The refusal for a bag found in a folder this server may read, when it's
+    a link that leads out of the folders it may read. None for any other."""
+    try:
+        for file in files_opened(bag):
+            _resolve(str(file))
+    except PathNotAllowedError as e:
+        return _map_exception(e)["error"]
+    return None
 
 
 def _some(names: list[str]) -> str:
@@ -1535,6 +1548,9 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     for i, f in enumerate(files):
         ctx.tick(walked + i, walked + len(files), "find_bags")  # progress goes on from the walk's count
         if text_terms and not all(t.lower() in str(f).lower() for t in text_terms):
+            continue
+        if refused := _leads_outside(f):
+            bags.append({"path": str(f), "error": f"A link: {refused['message']}", "hint": refused["hint"]})
             continue
         if index_paths is not None and (where := str(f.resolve())) not in index_paths:
             if where not in indexed:
@@ -2969,7 +2985,9 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
                             "Save the contract as .json, with the same keys.",
                             **({"install_command": command} if command else {})) from None
 
-    files = bag_files([p])
+    files, outside = [], []
+    for f in bag_files([p]):
+        (outside if _leads_outside(f) else files).append(f)
     sizes: dict[Path, int] = {}
     unread = 0  # messages in bags whose health isn't cached: what this call has to read
     for f in files:
@@ -3028,7 +3046,11 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         return _some([Path(r["bag_path"]).name for r in bags])
 
     reasons = []
-    if not files:
+    if outside:
+        refused = _leads_outside(outside[0])
+        reasons.append(f"{len(outside)} of {len(files) + len(outside)} bags weren't checked, because they are links that "
+                       f"lead out of the folders this server may read: {_some([f.name for f in outside])}. {refused['hint']}")
+    elif not files:
         reasons.append(f"There is no bag under {p}, so nothing was checked.")
     if with_errors:
         first = next(i for i in with_errors[0]["issues"] if i["severity"] == "error")

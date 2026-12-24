@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -656,6 +657,34 @@ class TestPathsAndDecoders:
         ctx = tools.make_context(allowed / "out")
         e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx), "path_not_allowed")
         assert "RESURRECTOR_ALLOWED_ROOTS" in e["hint"] and str(allowed.resolve()) in e["allowed_roots"]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+    def test_a_link_out_of_the_allowed_folders_is_named_not_read(self, tmp_path, monkeypatch, demo_bag):
+        """Would have caught: find_bags and run_qc describing a bag that bag_summary refuses to open."""
+        allowed, secret = tmp_path / "allowed", tmp_path / "secret"
+        allowed.mkdir()
+        secret.mkdir()
+        shutil.copy(demo_bag, allowed / "own.mcap")
+        shutil.copy(demo_bag, secret / "s.mcap")
+        (allowed / "link.mcap").symlink_to(secret / "s.mcap")
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
+        ctx = tools.make_context(allowed / "out")
+        bags = {Path(b["path"]).name: b for b in ok(tools.call("find_bags", {"path": str(allowed)}, ctx))["bags"]}
+        assert "topic_count" in bags["own.mcap"] and bags["link.mcap"].keys() == {"path", "error", "hint"}
+        assert "outside the folders" in bags["link.mcap"]["error"] and "RESURRECTOR_ALLOWED_ROOTS" in bags["link.mcap"]["hint"]
+        qc = ok(tools.call("run_qc", {"path": str(allowed)}, ctx))
+        assert [Path(b["bag_path"]).name for b in qc["bags"]] == ["own.mcap"] and not qc["passed"]
+        assert "1 of 2 bags weren't checked" in qc["reasons"][0] and "link.mcap" in qc["reasons"][0]
+        (allowed / "own.mcap").unlink()
+        assert len(ok(tools.call("run_qc", {"path": str(allowed)}, ctx))["reasons"]) == 1  # not "There is no bag"
+
+        # A rosbag2 folder of the allowed folder's own, whose .db3 is the link.
+        folder = allowed / "trip"
+        folder.mkdir()
+        (folder / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
+        (secret / "trip_0.db3").write_bytes(b"SQLite format 3\0")
+        (folder / "trip_0.db3").symlink_to(secret / "trip_0.db3")
+        err(tools.call("bag_summary", {"bag": str(folder)}, ctx), "path_not_allowed")
 
     def test_undecodable_topic_then_load_definitions_then_retry(self, ctx, tmp_path):
         bag = write_undecodable_bag(tmp_path / "u.mcap")

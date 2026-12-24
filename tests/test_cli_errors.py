@@ -701,6 +701,7 @@ def test_dataset_export_with_a_moved_bag(db, good_bag, tmp_path):
     result = _run("dataset", "export", "ds1", "1.0", "-o", tmp_path / "out", "--db", db)
     line = _assert_one_line_error(result, "Export failed: Bag file not found")
     assert "moved.mcap" in line and "resurrector dataset add-version" in line
+    assert f"`{command_line('scan', '--db', str(db))}` on its new folder" in line
 
 
 def test_dataset_export_with_a_bag_that_isnt_mcap(db, good_bag, tmp_path):

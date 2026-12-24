@@ -66,7 +66,10 @@ def _refusal(scope: Scope) -> tuple[int, str] | None:
     if origin is None:
         return None
     page = _host_name(origin)
-    if page and (page == host or (_this_machine(page) and _this_machine(host))):
+    # A proxy that asks for "localhost" says here which name the browser used. A page can't set
+    # this header on its own: the browser asks first, and that request is refused below.
+    forwarded = _host_name((headers.get("x-forwarded-host") or "").partition(",")[0].strip())
+    if page and (page in (host, forwarded) or (_this_machine(page) and _this_machine(host))):
         return None
     return 403, (f"Pages from {'an unknown origin' if origin == 'null' else origin} can't use this server. "
                  f"Only pages from {'this machine' if _this_machine(host) else host or 'its own address'} can.")

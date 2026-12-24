@@ -303,6 +303,14 @@ ROSBAGS_NEEDED = (0, 11, 2)
 UV_INSTALL = "https://docs.astral.sh/uv/getting-started/installation/"
 
 
+def files_opened(path: Path) -> list[Path]:
+    """What opening the bag at ``path`` reads: the bag, the files of a rosbag2
+    folder and the converted copy. Each can be a link that leads anywhere."""
+    if not needs_conversion(path):
+        return [path]
+    return [path, *(ros2_shards(path) if path.is_dir() else ()), *filter(None, [converted_copy(path)])]
+
+
 def rosbags_convert() -> tuple[str, list[str]]:
     """How this install gets and starts ``rosbags-convert``, which converts a
     ``.db3`` without ROS: the command that installs it ("" when it's here, or

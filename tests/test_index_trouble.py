@@ -12,6 +12,7 @@ DuckDB said to upgrade Resurrector, which doesn't change DuckDB; and a mistyped
 from __future__ import annotations
 
 import logging
+import shlex
 import subprocess
 import sys
 import threading
@@ -220,7 +221,10 @@ def test_every_surface_says_what_is_wrong(problem, db, bag, monkeypatch):
     assert check.status == "fail" and why in check.detail and fix in check.fix_hint
     with TestClient(api.app) as client:
         r = client.get("/api/bags")
-    assert r.status_code == 503 and says in r.json()["detail"]["message"], r.text
+    message = r.json()["detail"]["message"]
+    assert r.status_code == 503 and says in message, r.text
+    if "scan FOLDER" in message:  # would catch: `dashboard --db X` told to rebuild the default index
+        assert f"scan FOLDER --db {shlex.quote(str(db))}" in message
 
 
 def test_a_bug_in_a_query_is_not_blamed_on_the_index(db, monkeypatch):

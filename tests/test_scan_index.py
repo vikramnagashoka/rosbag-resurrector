@@ -271,7 +271,7 @@ def test_dataset_versions_follow_a_moved_bag(runs, db, tmp_path, monkeypatch):
     generate_bag(moved / "b.mcap", BagConfig(duration_sec=0.8))
     result = CliRunner().invoke(app, ["dataset", "export", "grasps", "1.0", "-o", str(tmp_path / "out"), "--db", str(db)],
                                 env={"COLUMNS": "2000"})
-    assert result.exit_code == 1 and "run `resurrector scan` on its new folder" in " ".join(result.output.split())
+    assert result.exit_code == 1 and "on its new folder and the version follows it" in " ".join(result.output.split())
     assert scan(moved, "--db", db).exit_code == 0
     datasets = DatasetManager(db)
     assert {version: [Path(r["path"]).name for r in refs] for version, refs in version_refs(datasets).items()} == {

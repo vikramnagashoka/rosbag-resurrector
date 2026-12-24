@@ -2714,7 +2714,7 @@ def dataset_export(
                 # A bag moved or deleted after the version was added.
                 err_console.print(
                     f"[red]Export failed: {rich_escape(str(e))}. If the bag was moved, run "
-                    f"`resurrector scan` on its new folder and the version follows it. If it is gone, add a "
+                    f"`{rich_escape(_command('scan', db=db))}` on its new folder and the version follows it. If it is gone, add a "
                     f"version without it ({rich_escape(add_version)}).[/red]"
                 )
                 raise typer.Exit(1)

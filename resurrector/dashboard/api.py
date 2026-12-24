@@ -340,8 +340,9 @@ def _index_problem(exc: duckdb.Error) -> str:
     if holder := index_holder(exc):
         return (f"The index is open in {holder}, such as a Python session or a dataset export. "
                 f"Close that, or try again when it's done.")
-    path = default_index_path()  # `resurrector dashboard --db` sets it
-    return f"Can't open the index {path}: " + ". ".join(index_problem(path, exc) or [str(exc).splitlines()[0]])
+    path = default_index_path()
+    flag = f" --db {shlex.quote(str(path))}" if os.environ.get(DB_PATH_ENV) else ""  # `dashboard --db` sets it
+    return f"Can't open the index {path}: " + ". ".join(index_problem(path, exc, flag) or [str(exc).splitlines()[0]])
 
 
 @app.exception_handler(duckdb.Error)
@@ -1577,13 +1578,10 @@ def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
 def _leads_outside(bag: Path) -> str | None:
     """Why a found bag can't be scanned when its data is outside the allowed
     folders, or None. A link in a folder the scan may read can lead anywhere."""
-    from resurrector.ingest.convert import converted_copy, needs_conversion
-    from resurrector.ingest.scanner import ros2_shards
+    from resurrector.ingest.convert import files_opened
 
-    roots, files = resolve_allowed_roots(), [bag]
-    if needs_conversion(bag):
-        files += [*(ros2_shards(bag) if bag.is_dir() else ()), *filter(None, [converted_copy(bag)])]
-    for file in files:
+    roots = resolve_allowed_roots()
+    for file in files_opened(bag):
         if not any(is_within(file, root) for root in roots):
             what = "it's a link" if file == bag else f"{file.name} is a link"
             return (f"{what} to {file.resolve()}, outside the folders the dashboard may read. Scan that folder "

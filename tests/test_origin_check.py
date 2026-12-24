@@ -92,6 +92,19 @@ def test_a_server_opened_to_the_network(server, listens_on):
     assert _get(server, "http://127.0.1.1:9090", Host="robot.lan:9090", Origin="http://localhost").status_code == 403
 
 
+def test_a_proxy_that_asks_for_localhost(server):
+    """GitHub Codespaces and the like: the page has the proxy's name, the request localhost's."""
+    proxied = {"Host": "localhost:9090", "Origin": "https://me-9090.app.example"}
+    sent = "me-9090.app.example, inner.example"
+    assert _get(server, "http://127.0.0.1:9090", **proxied, **{"X-Forwarded-Host": sent}).status_code == 200
+    assert _get(server, "http://127.0.0.1:9090", **proxied).status_code == 403
+    # Another site's page can't add the header: the browser asks first.
+    asked = TestClient(server[0], base_url="http://127.0.0.1:9090").options(server[1], headers={
+        "Origin": "https://evil.example", "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "x-forwarded-host"})
+    assert asked.status_code == 403
+
+
 def test_another_site_cannot_write_through_the_dashboard(server):
     # Would catch: a POST that needs no preflight (all in the query string)
     # exporting over the user's files.
