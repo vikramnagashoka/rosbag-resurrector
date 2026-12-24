@@ -71,7 +71,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
-from resurrector.core.topic_names import safe_names
+from resurrector.core.topic_names import renamed, safe_names
 from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
@@ -844,6 +844,7 @@ class Exporter:
         from resurrector.core.output_folder import output_folder
 
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"])
+        topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
         output_path = user_path(output_dir)
         about = export_about(format, topics, [bag_frame])
         with output_folder(
@@ -852,6 +853,8 @@ class Exporter:
         ) as folder:
             empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
             about["skipped_topics"] = skipped_topics(empty)
+            about["tables"] = export_tables(topics, format, settings["sync"])
+            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         return output_path
 
     def _write(
@@ -883,7 +886,7 @@ class Exporter:
             from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
             write_lerobot(
                 [(bag_frame, topics)], folder, name=name,
-                fps=int(round(downsample_hz or DEFAULT_FPS)),
+                fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
                 action_topics=action_topics,
             )
@@ -1231,10 +1234,45 @@ def check_export(
         raise ValueError("No topics selected, so nothing was exported.")
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
+        if format == "lerobot":
+            check_fps(downsample_hz, "--downsample (downsample_hz)")
     if format == "numpy":
         for part in parts or [bag_frame]:
             check_numpy_cap(part, topics, downsample_hz)
     return list(dict.fromkeys(topics))
+
+
+def check_fps(fps: float, name: str = "fps") -> int:
+    """``fps`` as the whole number LeRobot needs, or ValueError. ``name`` is
+    what the user set it with."""
+    if fps != int(fps) or fps < 1:
+        raise ValueError(
+            f"{name} sets a LeRobot dataset's frames per second, which is a whole number of 1 or more, not {fps:g}."
+        )
+    return int(fps)
+
+
+def with_action_topics(
+    topics: Sequence[str], action_topics: Sequence[str] | None, format: str, synced: bool,
+) -> list[str]:
+    """The topics of an export, with the action topics of a LeRobot or RLDS
+    one, which need not be listed twice. Raises ValueError when no frame or
+    step would hold both an observation and an action."""
+    if not action_topics or format not in ("lerobot", "rlds"):
+        return list(topics)
+    topics = list(dict.fromkeys([*topics, *action_topics]))
+    label = {"lerobot": "a LeRobot", "rlds": "an RLDS"}[format]
+    if set(topics) <= set(action_topics):
+        raise ValueError(
+            f"Every selected topic is an action ({', '.join(topics)}), and {label} dataset needs an observation "
+            f"too. Add the topics to observe (-t, topics=[...])."
+        )
+    if format == "rlds" and not synced:
+        raise ValueError(
+            f"Without sync each topic becomes a dataset of its own, so no step would hold both an observation and "
+            f"the action ({', '.join(dict.fromkeys(action_topics))}). Sync the topics (--sync nearest, sync=True)."
+        )
+    return topics
 
 
 def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
@@ -1248,6 +1286,52 @@ def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
         return list(safe_names(topics, files=True, quiet=True).values())
     names = ["synced"] if sync and len(topics) > 1 else safe_names(topics, files=True, quiet=True).values()
     return [name + _SUFFIXES[format] for name in names]
+
+
+def export_tables(topics: Sequence[str], format: str, sync: bool, folder: str = "") -> dict[str, str]:
+    """``{file or folder: topic}`` for each one an export writes for a single
+    topic, under ``folder``: kept in its listing, because ``a_b_2.parquet``
+    can be ``/a_b``. Empty when the topics share a table or a dataset."""
+    if format == "lerobot" or len(topics) > 1 and sync or format == "rlds" and len(topics) == 1:
+        return {}
+    names = export_names(topics, format, sync)
+    return {f"{folder}/{name}" if folder else name: topic for name, topic in zip(names, topics)}
+
+
+def topic_of_file(listing: dict, name: str) -> str | None:
+    """The one topic a file of an export holds, from its listing. None for a
+    file about several, or about none."""
+    tables = listing.get("tables") or {}
+    parts = name.split("/")
+    return next((tables[t] for n in range(len(parts), 0, -1) if (t := "/".join(parts[:n])) in tables), None)
+
+
+def listed_files(listing: dict) -> list[dict]:
+    """The files an export wrote, as its results name them: each with its
+    size and, when it holds only one, its topic."""
+    return [
+        {"file": name, **({"topic": topic} if (topic := topic_of_file(listing, name)) else {}), "bytes": size}
+        for name, (size, _) in sorted(listing.get("files", {}).items())
+    ]
+
+
+def listed_prefixes(listing: dict) -> dict[str, str]:
+    """``{topic: the start of its columns}`` for an export whose topics share
+    a table, if two of them would have had the same."""
+    if listing.get("tables") or listing.get("format") == "lerobot":
+        return {}
+    return {t: f"{name}__" for t, name in renamed(listing.get("topics", [])).items()}
+
+
+def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]:
+    """``{topic: its fields_left_out}`` over ``(bag, topics)`` pairs, for an
+    export's listing."""
+    found: dict[str, dict[str, str]] = {}
+    for bf, topics in bags:
+        for topic in topics:
+            if fields := fields_left_out(bf[topic], format):
+                found[topic] = {**fields, **found.get(topic, {})}
+    return found
 
 
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
@@ -1364,11 +1448,10 @@ def topic_chunks(view, downsample_hz: float | None) -> Iterator:
 
 def fields_left_out(view, format: str | None = None) -> dict[str, str]:
     """``{field: what it holds}`` for the data an exported table of ``view``
-    leaves out, pixels and points included. Covariances are left to the
-    docs, as in :meth:`TopicView.warn_left_out`."""
+    leaves out, pixels and points included."""
     if not hasattr(view, "left_out_fields") or format == "lerobot" and view.is_image_topic:
         return {}
-    fields = {name: what for name, what in view.left_out_fields().items() if not name.endswith("covariance")}
+    fields = view.left_out_fields()
     if "data" not in fields and view.message_count:  # the built-in decoders skip it
         if view.is_image_topic:
             fields["data"] = "the pixels"

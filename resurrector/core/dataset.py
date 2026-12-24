@@ -341,7 +341,7 @@ class DatasetManager:
                 downsample_hz=50,
             )
         """
-        from resurrector.core.export import EXPORT_FORMATS
+        from resurrector.core.export import EXPORT_FORMATS, check_fps
         from resurrector.core.sync import SYNC_METHODS, effective_tolerance_ms
         from resurrector.core.transforms import check_rate
 
@@ -367,6 +367,8 @@ class DatasetManager:
             effective_tolerance_ms(sync_config.method, sync_config.tolerance_ms)  # raises if negative
         if downsample_hz is not None:
             check_rate(downsample_hz, "The downsample rate")
+            if export_format == "lerobot":
+                check_fps(downsample_hz, "--downsample (downsample_hz)")
         if export_format not in ("lerobot", "rlds") and action_topics:
             logger.warning("Action topics only apply to lerobot and rlds versions, so %s does nothing here.",
                            ", ".join(action_topics))
@@ -443,7 +445,7 @@ class DatasetManager:
         per bag. Any other version with several bags gets one subdirectory
         per bag, named by :func:`bag_folder_names`, each holding what a
         single-bag export writes. A bag with no messages in its selected
-        topics and range is skipped with a warning.
+        topics and range is skipped with a warning, in every format.
 
         The index is only open while the version is read and while the
         manifest is stored, so other commands and the dashboard keep working
@@ -515,7 +517,13 @@ class DatasetManager:
             print(out)            # ./datasets/pick-place/1.0
         """
         from resurrector.core.dataset_readme import generate_dataset_readme
-        from resurrector.core.export import export_about, export_names, require_export_dependencies
+        from resurrector.core.export import (
+            export_about,
+            export_names,
+            export_tables,
+            left_out_of,
+            require_export_dependencies,
+        )
         from resurrector.core.output_folder import output_folder
 
         ds = self._get_dataset_by_name(dataset_name)
@@ -563,9 +571,14 @@ class DatasetManager:
             output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
             earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:
-            about["skipped_topics"] = self._write_version_data(
+            about["skipped_topics"], no_data = self._write_version_data(
                 config, metadata, dataset_name, version, episodes, folders, folder, on_bag,
             )
+            about["tables"] = {
+                f: t for name, (_, chosen) in zip(folders, episodes)
+                for f, t in export_tables(chosen, export_format, synced, name).items()
+            } if folders else export_tables(topics, export_format, synced)
+            about["fields_left_out"] = left_out_of(episodes, export_format)
             manifest = {
                 f.relative_to(folder).as_posix(): _file_sha256(f)
                 for f in sorted(folder.rglob("*")) if f.is_file()
@@ -585,6 +598,8 @@ class DatasetManager:
                 config=config,
                 metadata=metadata,
                 manifest=manifest,
+                listing=about,
+                no_data=no_data,
             )
 
         self._store_manifest(ver["id"], manifest)
@@ -601,10 +616,11 @@ class DatasetManager:
         folders: list[str] | None,
         output_path: Path,
         on_bag: Callable[[int, int, str], None] | None,
-    ) -> list[dict[str, str]]:
+    ) -> tuple[list[dict[str, str]], list[int]]:
         """Write a version's data files into the empty folder ``output_path``
         (see :meth:`export_version` for the layout). Returns the topics with
-        no messages, bag by bag."""
+        no messages, bag by bag, and the numbers of the bags skipped because
+        they have none on any topic."""
         from resurrector.core.exceptions import EmptyExportError
         from resurrector.core.export import Exporter, skipped_topics, topics_without_messages
 
@@ -628,26 +644,29 @@ class DatasetManager:
         if export_format == "lerobot":
             from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
 
-            write_lerobot(
+            written = write_lerobot(
                 episodes, output_path,
                 name=dataset_name,
-                fps=int(round(config.get("downsample_hz") or DEFAULT_FPS)),
+                fps=int(config.get("downsample_hz") or DEFAULT_FPS),
                 task=task or metadata.get("description") or dataset_name,
                 action_topics=action_topics,
                 robot_type=metadata.get("robot_type") or None,
                 on_bag=on_bag,
             )
-            return [s for bf, topics in episodes for s in skipped(bf, topics_without_messages(bf, topics))]
+            left_out = [s for bf, topics in episodes for s in skipped(bf, topics_without_messages(bf, topics))]
+            return left_out, written.skipped
         if export_format == "rlds":
             from resurrector.core.rlds_export import export_rlds
 
-            export_rlds(episodes, output_path, sync=synced, task=task, action_topics=action_topics,
-                        on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
-            return [s for bf, topics in episodes for s in skipped(bf, topics_without_messages(bf, topics))]
+            no_data = export_rlds(
+                episodes, output_path, sync=synced, task=task, action_topics=action_topics,
+                on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
+            left_out = [s for bf, topics in episodes for s in skipped(bf, topics_without_messages(bf, topics))]
+            return left_out, no_data
 
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
-        empty: list[EmptyExportError] = []
+        empty: dict[int, EmptyExportError] = {}
         left_out = []
         for i, (bf, topics) in enumerate(episodes):
             if on_bag:
@@ -663,12 +682,12 @@ class DatasetManager:
                     raise
                 folder.rmdir()
                 logger.warning("%s Skipping that bag.", e)
-                empty.append(e)
+                empty[i] = e
                 left_out += skipped(bf, topics)
         if empty and len(empty) == len(episodes):
-            topics = sorted({t for e in empty for t in e.topics})
+            topics = sorted({t for e in empty.values() for t in e.topics})
             raise EmptyExportError(topics, f"any of the {len(episodes)} bags")
-        return left_out
+        return left_out, list(empty)
 
     def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:
         """Keep the manifest in the index too. Another process may have the
@@ -849,16 +868,22 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
 
 def _check_version_topics(config: dict[str, Any]) -> None:
     """Raise if one of a new version's bags can't be read, has no such
-    time range, or lacks a topic."""
+    time range, or lacks a topic, or if its episodes would have no observation
+    beside the action."""
+    from resurrector.core.export import with_action_topics
+
     _check_lerobot_topics(config)
     unknown = []
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
         known = set(bf.topic_names)
-        missing = [t for t in dict.fromkeys([*_ref_topics(config, ref, bf), *config["action_topics"]])
-                   if t not in known]
+        chosen = _ref_topics(config, ref, bf)
+        missing = [t for t in dict.fromkeys([*chosen, *config["action_topics"]]) if t not in known]
         if missing:
             unknown.append((ref["path"], missing, bf.topic_names))
+        else:
+            with_action_topics(chosen, config["action_topics"], config["export_format"],
+                               config["sync_config"] is not None)
     if unknown:
         raise InvalidDatasetVersionError(unknown_topics=unknown)
 
@@ -869,7 +894,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     Every bag is checked here, before any is written, so a topic missing
     from the last one doesn't fail an export that is nearly done.
     """
-    from resurrector.core.export import check_export, check_topics
+    from resurrector.core.export import check_export, check_topics, with_action_topics
 
     _check_lerobot_topics(config)
     export_format = config.get("export_format", "parquet")
@@ -879,15 +904,18 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
         topics = _ref_topics(config, ref, bf)
-        if skip_undecodable and (undecodable := bf.undecodable_topics(topics)):
+        actions = list(config.get("action_topics") or []) if export_format in ("lerobot", "rlds") else []
+        if skip_undecodable and (undecodable := bf.undecodable_topics([*topics, *actions])):
             left_out = {t.topic for t in undecodable}
             topics = [t for t in topics if t not in left_out]
+            actions = [t for t in actions if t not in left_out]
             if not topics:
                 raise UndecodableTopicError(undecodable)
             logger.warning("Left out %s of %s: the message type can't be decoded.",
                            ", ".join(sorted(left_out)), Path(ref["path"]).name)
         topics = check_export(bf, topics, export_format, config.get("downsample_hz"))
-        check_topics(bf, config.get("action_topics") or [])
+        check_topics(bf, actions)
+        topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
         if anchor and export_format != "lerobot" and len(topics) > 1 and anchor not in topics:
             raise ValueError(
                 f"The version syncs to {anchor}, which isn't one of the topics it takes from "
@@ -936,7 +964,8 @@ def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
       except in a topic of over a million messages (:func:`_boundary`),
     - used a time range only if it had both ends and didn't start at 0, and
       left out a message at its very end,
-    - gave every bag of a LeRobot version the version's topics.
+    - gave every bag of a LeRobot version the version's topics, and rounded
+      its rate to a whole number.
     """
     if "action_topics" in recorded:  # 0.10.0 or later made it
         return recorded, []
@@ -963,7 +992,9 @@ def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
     if ignored:
         notes.append(f"0.9.0 didn't apply {', '.join(ignored)}, so this export doesn't either: make a new version "
                      f"for that.")
-    if config.get("downsample_hz") and not lerobot:
+    if config.get("downsample_hz") and lerobot:
+        config["downsample_hz"] = round(config["downsample_hz"]) or config["downsample_hz"]
+    elif config.get("downsample_hz"):
         notes.append("Downsampling now keeps each topic's last message, so there can be a row more.")
     return config, notes
 

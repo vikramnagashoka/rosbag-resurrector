@@ -82,7 +82,7 @@ from resurrector.core.paths import (
     working_folder,
 )
 from resurrector.ingest.convert import converted_copy, converted_path, is_converted_copy, missing_converter
-from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
+from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
 
@@ -2681,12 +2681,11 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if columns_total > 12:
         out["preview_note"] = f"The preview has the first 12 of {columns_total} columns; the file has them all."
     _note_failures(out, failures)
-    held = [{"topic": t, "field": k, "holds": v} for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()
-            if not k.endswith("covariance")]
+    held = [{"topic": t, "field": k, "holds": v} for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
     if held:
         budget.put_list(out, "fields_left_out", held, 20, "topic_stats(topic=...) lists each topic's.")
         out["fields_left_out_note"] = _LEFT_OUT_NOTE
-    if any(name != safe_name(t) for t, name in names.items()):
+    if renamed(topics):
         out["column_prefixes"] = {t: f"{name}__" for t, name in names.items()}
     if empty:
         out["no_messages"] = empty
@@ -2720,12 +2719,21 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
     ``format`` defaults to the preset's, else parquet. Topics that can't be
     decoded stop the export unless ``skip_undecodable`` is true. Returns the
-    folder, the files written and their sizes, and what they leave out:
-    ``skipped_topics`` have no messages, and ``fields_left_out`` are the
-    pixels, points and long arrays no table holds.
+    folder, the files written with their sizes and the ``topic`` each holds
+    (none when it holds several), and what they leave out:
+    ``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
+    points, covariances and long arrays no table holds, and
+    ``decode_failures`` count messages that couldn't be read.
     """
-    from resurrector.core.export import EXPORT_FORMATS, check_format, dependency_error, fields_left_out, resolve_preset
-    from resurrector.core.output_folder import LISTING, read_listing
+    from resurrector.core.export import (
+        EXPORT_FORMATS,
+        check_format,
+        dependency_error,
+        listed_files,
+        listed_prefixes,
+        resolve_preset,
+    )
+    from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -2756,19 +2764,15 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     except BaseException as e:
         _drop_partial(partial, e)
         raise
-    files = []
-    total_bytes = 0
-    for p in sorted(final.rglob("*")):
-        if p.is_file() and p.name != LISTING:
-            size = p.stat().st_size
-            total_bytes += size
-            files.append({"file": str(p.relative_to(final)), "bytes": size})
+    listing = read_listing(final)
+    files = listed_files(listing)
     out = {"bag": str(bf.path), "format": format, "path": str(final)}
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
-    out["bytes"] = total_bytes
-    listing = read_listing(final)
+    out["bytes"] = sum(f["bytes"] for f in files)
+    if prefixes := listed_prefixes(listing):
+        out["column_prefixes"] = prefixes
     fields = [{"topic": t, "field": f, "holds": what}
-              for t in listing.get("topics", []) for f, what in fields_left_out(bf[t], format).items()]
+              for t, held in listing.get("fields_left_out", {}).items() for f, what in held.items()]
     for key, entries, cap in (("skipped_topics", listing.get("skipped_topics", []), TOPIC_CAP),
                               ("fields_left_out", fields, LEFT_OUT_CAP)):
         if entries:

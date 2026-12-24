@@ -84,8 +84,9 @@ def test_a_trim_names_what_it_left_out(client, tmp_path, fmt):
     assert r.status_code == 200, r.text
     assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
     left_out = [(f["topic"], f["fields"]) for f in r.json()["fields_left_out"]]
-    assert left_out == ([] if fmt == "mcap" else [("/camera/rgb", ["data"])])
-    assert all("(the pixels)" in f["note"] for f in r.json()["fields_left_out"])
+    covariances = ["orientation_covariance", "angular_velocity_covariance", "linear_acceleration_covariance"]
+    assert left_out == ([] if fmt == "mcap" else [("/imu/data", covariances), ("/camera/rgb", ["data"])])
+    assert all("(the pixels)" in f["note"] for f in r.json()["fields_left_out"] if f["topic"] == "/camera/rgb")
 
 
 def test_a_trim_of_several_topics_leaves_a_full_export_alone(client, tmp_path):

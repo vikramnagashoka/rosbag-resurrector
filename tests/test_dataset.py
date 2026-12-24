@@ -826,6 +826,7 @@ class TestTaskAndAction:
         def record(episodes, root, **kw):
             seen.update(kw)
             (root / "x.parquet").write_text("x")
+            return lerobot_export.LeRobotExportResult(root, 1, 1, 10)
 
         monkeypatch.setattr(lerobot_export, "write_lerobot", record)
         monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
@@ -986,7 +987,7 @@ class TestDatasetExportRoute:
         assert not Path("~").exists()
         # The topic that has no messages is in the answer.
         assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
-        assert r.json()["fields_left_out"] == []
+        assert [f["topic"] for f in r.json()["fields_left_out"]] == ["/imu/data"]  # the covariances
 
     def test_pixels_no_table_holds(self, client):
         """Would catch: a version with a camera exported as Parquet, with a
@@ -996,7 +997,7 @@ class TestDatasetExportRoute:
             "version": "2.0", "bag_refs": [{"path": str(bag)}], "topics": ["/imu/data", "/camera/rgb"]})
         assert r.status_code == 200, r.text
         r = client.post("/api/datasets/ds/versions/2.0/export", json={"output_dir": str(client.root / "o")})
-        (left,) = r.json()["fields_left_out"]
+        _, left = r.json()["fields_left_out"]
         assert (left["topic"], left["fields"]) == ("/camera/rgb", ["data"])
         assert "(the pixels)" in left["note"] and f"export-frames {bag} -t /camera/rgb" in left["note"]
 

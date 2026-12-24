@@ -58,12 +58,13 @@ import polars as pl
 
 from resurrector.core.paths import user_path
 from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
+    EmptyExportError,
     EpisodeMismatchError,
     LeRobotFrameFormatError,
     LeRobotFrameShapeError,
     MissingExtraError,
 )
-from resurrector.core.streaming import concat_chunks
+from resurrector.core.streaming import concat_chunks, quietly
 from resurrector.core.topic_names import safe_names
 
 if TYPE_CHECKING:
@@ -114,6 +115,38 @@ _NUMERIC = (pl.Float32, pl.Float64, pl.Int8, pl.Int16, pl.Int32, pl.Int64,
             pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Boolean)
 
 
+class _LastResort(logging.Handler):
+    """What Python does with a record no handler takes, as a handler."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        at: logging.Logger | None = logging.getLogger(record.name)
+        while at is not None:
+            if any(h is not self for h in at.handlers):
+                return  # taken there, so not a last resort
+            at = at.parent
+        last = logging.lastResort
+        if last is not None and record.levelno >= last.level:
+            last.handle(record)
+
+
+@contextlib.contextmanager
+def _log_lines_kept() -> Iterator[None]:
+    """LeRobot calls ``logging.info()`` and the like, which gives a root
+    logger without handlers one that prints ``WARNING:<module>:<message>``,
+    and every later warning of ours came out that way. With a handler there
+    already it adds none."""
+    root = logging.getLogger()
+    if root.handlers:
+        yield
+        return
+    ours = _LastResort()
+    root.addHandler(ours)
+    try:
+        yield
+    finally:
+        root.removeHandler(ours)
+
+
 def import_lerobot_dataset():
     """Import and return LeRobot's ``LeRobotDataset`` writer class.
 
@@ -123,7 +156,8 @@ def import_lerobot_dataset():
     ``require_package`` check.
     """
     try:
-        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+        with _log_lines_kept():
+            from lerobot.datasets.lerobot_dataset import LeRobotDataset
     except Exception as e:
         raise missing_lerobot_error() from e
     return LeRobotDataset
@@ -185,6 +219,7 @@ class LeRobotExportResult:
     state_names: list[str] = field(default_factory=list)
     action_names: list[str] = field(default_factory=list)
     camera_keys: list[str] = field(default_factory=list)
+    skipped: list[int] = field(default_factory=list)  # places in ``bags`` of those with no messages
 
 
 # ----------------------------------------------------------------- helpers
@@ -319,7 +354,7 @@ def frames_on_grid(view: "TopicView", grid: np.ndarray) -> Iterator[np.ndarray]:
     off, or a JPEG that doesn't decode) is replaced by the frame before it,
     and a warning gives how many were.
     """
-    msgs = iter(view.iter_messages())
+    msgs = quietly(view.iter_messages())  # _span reported what does not decode
     current: np.ndarray | None = None
     undecoded = None
     damaged = 0
@@ -458,10 +493,11 @@ class _Episode:
     state_names: list[str]
     action_names: list[str]
     image_views: list["TopicView"]
+    rounded: list[str] = field(default_factory=list)  # whole numbers float32 can't hold
 
 
 def _resample_topics(
-    bf: "BagFrame", topics: Sequence[str], grid: np.ndarray,
+    bf: "BagFrame", topics: Sequence[str], grid: np.ndarray, rounded: list[str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Every numeric field of each topic on ``grid``, as float32 columns.
 
@@ -472,7 +508,8 @@ def _resample_topics(
     holds the field's previous value or, before its first value, its
     first value, with a warning naming the frames filled that way: NaN
     would make LeRobot's statistics for the field NaN. Fields with no
-    value at any frame are dropped.
+    value at any frame are dropped. Those with whole numbers that float32
+    rounds are added to ``rounded``.
     """
     from resurrector.core.export import warn_left_out_of_export
 
@@ -480,7 +517,7 @@ def _resample_topics(
     names: list[str] = []
     for topic in topics:
         warn_left_out_of_export([bf[topic]])
-        chunks = iter(bf[topic].iter_chunks())
+        chunks = quietly(bf[topic].iter_chunks())  # as above, _span did
         first = next(chunks, None)
         if first is None:
             continue
@@ -517,11 +554,21 @@ def _resample_topics(
                 ),
             )
         df = df.fill_null(strategy="forward").fill_null(strategy="backward")
+        if rounded is not None:
+            rounded += [_label(topic, c) for c in df.columns if df[c].dtype.is_integer() and _float32_rounds(df[c])]
         blocks.append(df.cast(pl.Float32).to_numpy())
         names.extend(_label(topic, c) for c in df.columns)
     if not blocks:
         return np.zeros((len(grid), 0), dtype=np.float32), []
     return np.concatenate(blocks, axis=1).astype(np.float32), names
+
+
+def _float32_rounds(values: pl.Series) -> bool:
+    """Whether float32 changes any of these integers: it holds one exactly
+    if what is left after dividing out the twos is under 2**24."""
+    v = values.unique().to_numpy()
+    v = v[v != 0]
+    return bool((np.abs(v // (v & -v)) >= 2**24).any())
 
 
 def _match_field_order(ep: _Episode, names: tuple[list[str], list[str]]) -> _Episode:
@@ -562,7 +609,7 @@ def _spill(ep: _Episode, folder: Path) -> _Episode:
 def _plan_episode(
     bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int,
 ) -> _Episode:
-    from resurrector.core.export import check_topics
+    from resurrector.core.export import bag_label, check_topics
 
     # A topic or action topic missing from this bag used to be skipped,
     # giving that episode different features than the others.
@@ -578,18 +625,15 @@ def _plan_episode(
 
     spans = {}
     for t in [*state_topics, *act_topics, *(v.name for v in image_views)]:
-        span = _span(bf[t])
+        spans[t] = _span(bf[t])
+    if not any(spans.values()):
+        # A time split skips such a window, a dataset version such a bag.
+        raise EmptyExportError(list(dict.fromkeys([*topics, *action_topics])), bag_label(bf))
+    for t, span in spans.items():
         if span is None:
             logger.warning("Topic %s has no messages in the exported range, so it is not in the dataset", t)
         elif not span.useful:
             logger.warning("Topic %s has no numeric fields; skipped for LeRobot", t)
-        spans[t] = span
-    if not any(spans.values()):
-        # EmptyExportError (a ValueError): a time split skips such a window.
-        from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import bag_label
-
-        raise EmptyExportError([*topics, *action_topics], bag_label(bf))
     spans = {t: s for t, s in spans.items() if s is not None and s.useful}
     if not spans:
         raise ValueError("No numeric or image data in the selected topics")
@@ -599,13 +643,18 @@ def _plan_episode(
 
     grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
-    state, state_names = _resample_topics(bf, state_topics, grid)
+    rounded: list[str] = []
+    state, state_names = _resample_topics(bf, state_topics, grid, rounded)
     action, action_names = (None, [])
     if act_topics:
-        action, action_names = _resample_topics(bf, act_topics, grid)
+        action, action_names = _resample_topics(bf, act_topics, grid, rounded)
     if state.shape[1] == 0 and not image_views:
-        raise ValueError("No numeric or image data in the selected topics")
-    return _Episode(grid, state, action, state_names, action_names, image_views)
+        raise ValueError(
+            f"Only the action topics ({', '.join(act_topics)}) have numbers to export, and a LeRobot dataset needs "
+            f"an observation too. Add the topics to observe (-t, topics=[...])."
+            if action_names else "No numeric or image data in the selected topics"
+        )
+    return _Episode(grid, state, action, state_names, action_names, image_views, rounded)
 
 
 def _features(ep: _Episode, cam_shapes: dict[str, tuple[int, int, int]], use_videos: bool) -> dict:
@@ -741,10 +790,12 @@ def export_lerobot(
     Args:
         bags: One or more :class:`BagFrame`. Each becomes one episode; all
             must produce the same feature set (same topics/fields/cameras).
+            Of several, one with no messages on the topics is left out, with
+            a warning.
         topics: Topics to include; ``None`` = every topic in the first bag.
         output_dir: Dataset root. May hold an earlier export, but no files
             of your own.
-        fps: Integer frame rate of the uniform grid.
+        fps: Frame rate of the uniform grid, a whole number.
         task: Natural-language task label attached to every frame.
         action_topics: Topics whose numeric fields form the ``action``
             vector instead of ``observation.state``.
@@ -768,7 +819,7 @@ def export_lerobot(
         After either error on a later frame or bag nothing is left behind.
         TopicNotFoundError: A bag lacks one of ``topics`` or
             ``action_topics``.
-        EmptyExportError: A bag has no messages on the selected topics
+        EmptyExportError: No bag has any messages on the selected topics
             (a ``ValueError``).
         EpisodeMismatchError: The bags don't have the same fields and image
             sizes (a ``ValueError``). Raised before anything is encoded.
@@ -776,14 +827,14 @@ def export_lerobot(
             or a camera frame after decodable ones is in an encoding the
             export can't read (nothing is left behind).
     """
-    from resurrector.core.export import export_about, export_names
+    from resurrector.core.export import export_about, export_names, with_action_topics
     from resurrector.core.output_folder import output_folder
 
     import_lerobot_dataset()
     if not bags:
         raise ValueError("export_lerobot needs at least one bag")
     root = user_path(output_dir)
-    chosen = list(topics) if topics else list(bags[0].topic_names)
+    chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
     with output_folder(
         root, export_names(chosen, "lerobot", True), overwrite=overwrite,
         about=export_about("lerobot", chosen, bags), alone=True,
@@ -813,14 +864,13 @@ def write_lerobot(
     """:func:`export_lerobot` of ``(bag, topics)`` pairs into ``root``, an
     empty folder that the caller then moves to one called ``name``.
     ``on_bag`` is called before each episode is encoded, with its number,
-    how many there are, and the bag's name."""
-    from resurrector.core.export import bag_label
+    how many there are, and the bag's name. A bag with no messages on its
+    topics is left out, with a warning, if there are others."""
+    from resurrector.core.export import bag_label, check_fps
 
     LeRobotDataset = import_lerobot_dataset()
 
-    fps = int(round(fps))
-    if fps <= 0:
-        raise ValueError(f"fps must be a positive integer, got {fps}")
+    fps = check_fps(fps)
     root.rmdir()  # LeRobot creates its own
     repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', name) or 'dataset'}"
 
@@ -834,8 +884,18 @@ def write_lerobot(
     with tempfile.TemporaryDirectory(prefix="resurrector-lerobot-", ignore_cleanup_errors=True) as spill:
         plans: list[_Episode] = []
         contents = []
-        for bag, (bf, topics) in zip(names, episodes):
-            ep = _plan_episode(bf, topics, action_topics, fps)
+        rounded: dict[str, None] = {}
+        skipped = []
+        for i, (bag, (bf, topics)) in enumerate(zip(names, episodes)):
+            try:
+                ep = _plan_episode(bf, topics, action_topics, fps)
+            except EmptyExportError as e:
+                if len(episodes) == 1:
+                    raise
+                logger.warning("%s Skipping that bag.", e)
+                skipped.append(i)
+                continue
+            rounded.update(dict.fromkeys(ep.rounded))
             if plans:
                 ep = _match_field_order(ep, (plans[0].state_names, plans[0].action_names))
             shapes = {}
@@ -849,15 +909,23 @@ def write_lerobot(
                 cam_keys = _camera_keys(list(shapes))
                 features = _features(ep, {cam_keys[t]: shape for t, shape in shapes.items()}, use_videos)
             plans.append(_spill(ep, Path(spill) / str(len(plans))) if len(episodes) > 1 else ep)
+        if not plans:
+            topics = dict.fromkeys(t for _, chosen in episodes for t in [*chosen, *action_topics])
+            raise EmptyExportError(list(topics), f"any of the {len(episodes)} bags")
         _check_same_features(contents)
+        if rounded:
+            logger.warning(
+                "LeRobot keeps numbers as float32, which rounds whole numbers beyond +/-2**24 (16777216). Rounded "
+                "here: %s. Export to Parquet to keep them exact.", _some(list(rounded)),
+            )
 
         try:
-            with _quiet_encoder():
+            with _quiet_encoder(), _log_lines_kept():
                 dataset = LeRobotDataset.create(
                     repo_id=repo_id, fps=fps, features=features, root=root,
                     robot_type=robot_type, use_videos=use_videos,
                 )
-                for i, (bag, ep) in enumerate(zip(names, plans), 1):
+                for i, ((bag, _), ep) in enumerate(zip(contents, plans), 1):
                     if on_bag:
                         on_bag(i, len(plans), bag)
                     streams = {cam_keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
@@ -879,24 +947,24 @@ def write_lerobot(
                     total_frames += len(ep.grid)
         except BaseException:
             if dataset is not None:
-                try:
+                with contextlib.suppress(Exception), _log_lines_kept():
                     dataset.finalize()
-                except Exception:
-                    pass
             shutil.rmtree(root, ignore_errors=True)
             raise
-        dataset.finalize()
+        with _log_lines_kept():
+            dataset.finalize()
     _remove_empty_image_dirs(root)
     _sort_stats(root)
 
     logger.info("Wrote LeRobot dataset: %d episode(s), %d frames @ %d fps -> %s",
-                len(episodes), total_frames, fps, name)
+                len(plans), total_frames, fps, name)
     return LeRobotExportResult(
         path=root,
-        episodes=len(episodes),
+        episodes=len(plans),
         frames=total_frames,
         fps=fps,
         state_names=plans[0].state_names,
         action_names=plans[0].action_names,
         camera_keys=list(cam_keys.values()),
+        skipped=skipped,
     )

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from resurrector.core.paths import check_name, user_path
+from resurrector.core.streaming import quietly
 from resurrector.core.topic_names import safe_names
 
 if TYPE_CHECKING:
@@ -143,13 +144,21 @@ def split_export(
             (a ``FileExistsError``; raised before anything is written).
         EmptyExportError: No split has any rows.
     """
-    from resurrector.core.export import check_export, export_about, export_names
+    from resurrector.core.export import (
+        check_export,
+        export_about,
+        export_names,
+        export_tables,
+        left_out_of,
+        with_action_topics,
+    )
     from resurrector.core.output_folder import output_folder
 
     validate_split_ratios(split)
     check_strategy(strategy, format)
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
     topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows])
+    topics = with_action_topics(topics, action_topics, format, sync)
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + ["split_manifest.json"]
@@ -168,6 +177,8 @@ def split_export(
                 format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
             )
         about["skipped_topics"] = skipped
+        about["tables"] = {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()}
+        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         _write_manifest(folder, manifest)
     logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
     return output
@@ -312,7 +323,8 @@ def _split_export_random(
             def rows_for_split(idx=idx, counter=counter, name=name, make_chunks=make_chunks):
                 # zlib.crc32 is stable across runs (hash() of a str isn't).
                 rng = np.random.default_rng([RANDOM_SPLIT_SEED, zlib.crc32(name.encode())])
-                for chunk in make_chunks():
+                # What doesn't decode was reported in the first split's pass.
+                for chunk in make_chunks() if idx == 0 else quietly(make_chunks()):
                     labels = np.searchsorted(thresholds, rng.random(chunk.height), side="right")
                     picked = chunk.filter(pl.Series(np.minimum(labels, len(split_names) - 1) == idx))
                     counter[0] += picked.height

@@ -373,6 +373,7 @@ def build_dataset_card(
         The full card markdown (YAML frontmatter + body).
     """
     from resurrector.core.dataset_readme import loading_code
+    from resurrector.core.export import listed_prefixes
 
     dataset_dir = user_path(dataset_dir)
     manifest = _load_json(dataset_dir / "manifest.json")
@@ -506,8 +507,16 @@ def build_dataset_card(
     # Topics
     if topics:
         body += ["## Topics", ""]
+        # Which file is which topic's: a_b_2.parquet can be /a_b.
+        files_of: dict[str, list[str]] = {}
+        for table, t in (listing.get("tables") or {}).items():
+            if (dataset_dir / table).exists():
+                files_of.setdefault(t, []).append(table)
+        prefixes = listed_prefixes(listing)
         for t in topics[:50]:
-            body.append(f"- `{t}`")
+            files = files_of.get(t, [])
+            where = ", ".join(f"`{f}`" for f in files[:3]) + (f" and {len(files) - 3} more" if len(files) > 3 else "")
+            body.append(f"- `{t}`" + (f": {where}" if where else f": columns `{prefixes[t]}…`" if t in prefixes else ""))
         if len(topics) > 50:
             body.append(f"- … and {len(topics) - 50} more")
         if n_unfiltered:

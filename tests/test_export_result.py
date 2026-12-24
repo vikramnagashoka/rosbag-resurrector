@@ -19,6 +19,8 @@ from resurrector.core import export as export_mod
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.output_folder import read_listing
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from tests.fixtures.clash_bag import write_clash_bag
+from tests.test_tables_and_rates import write
 
 
 @pytest.fixture(scope="module")
@@ -36,6 +38,8 @@ def _cli(*args):
     return CliRunner().invoke(app, [str(a) for a in args], env={"COLUMNS": "500"})
 
 
+# What no table has of an Imu.
+COVARIANCES = ["orientation_covariance", "angular_velocity_covariance", "linear_acceleration_covariance"]
 NO_TF = [{"topic": "/tf", "reason": "no messages"}]
 
 
@@ -60,7 +64,8 @@ class TestTopicsWithoutMessages:
         assert r.exit_code == 0, r.output
         payload = json.loads(r.stdout)
         assert payload["skipped_topics"] == [{**NO_TF[0], "message_type": "tf2_msgs/msg/TFMessage"}]
-        assert [f["file"] for f in payload["files"]] == ["imu_data.parquet"]
+        assert payload["files"] == [{"file": "imu_data.parquet", "topic": "/imu/data",
+                                     "bytes": (tmp_path / "o" / "imu_data.parquet").stat().st_size}]
 
     def test_agent(self, bag, tmp_path):
         got = tools.call("export", {"bag": str(bag), "topics": ["/imu/data", "/tf"]},
@@ -83,14 +88,29 @@ class TestFieldsLeftOut:
 
     def test_json_and_agent(self, bag, tmp_path):
         r = _cli("export", bag, "-t", "/camera/rgb", "-t", "/imu/data", "-o", tmp_path / "o", "--json", "-")
-        assert json.loads(r.stdout)["fields_left_out"] == [{"topic": "/camera/rgb", "fields": ["data"]}]
+        assert json.loads(r.stdout)["fields_left_out"] == [
+            {"topic": "/camera/rgb", "fields": ["data"]}, {"topic": "/imu/data", "fields": COVARIANCES}]
+        assert read_listing(tmp_path / "o")["fields_left_out"]["/imu/data"] == {c: "9 numbers" for c in COVARIANCES}
         got = tools.call("export", {"bag": str(bag), "topics": ["/camera/rgb", "/imu/data"]},
                          tools.make_context(tmp_path / "out"))
-        assert got["fields_left_out"] == [{"topic": "/camera/rgb", "field": "data", "holds": "the pixels"}]
+        assert got["fields_left_out"] == [{"topic": "/camera/rgb", "field": "data", "holds": "the pixels"}] + [
+            {"topic": "/imu/data", "field": c, "holds": "9 numbers"} for c in COVARIANCES]
 
-    def test_nothing_said_when_nothing_is_missing(self, bag, tmp_path, caplog):
+    def test_covariances_on_one_line(self, bag, tmp_path, caplog):
+        """Would catch: an Imu's covariances missing from the file without a word."""
         r = _cli("export", bag, "-t", "/imu/data", "-o", tmp_path / "o")
+        assert r.exit_code == 0 and caplog.text.count("/imu/data: 3 fields are not in the export") == 1, caplog.text
+        assert all(f"{c} (9 numbers)" in caplog.text for c in COVARIANCES)
+
+    def test_nothing_said_when_nothing_is_missing(self, tmp_path, caplog):
+        """A covariance of up to 20 numbers on any other message (NavSatFix) is in the table."""
+        fix = {"latitude": 1.5, "position_covariance": [float(i) for i in range(9)]}
+        bag = write(tmp_path / "n.mcap", {"/fix": ("t/msg/Fix", "float64 latitude\nfloat64[9] position_covariance\n",
+                                                   [(i, fix) for i in range(3)])})
+        r = _cli("export", bag, "-o", tmp_path / "o")
         assert r.exit_code == 0 and "not in the export" not in caplog.text, r.output
+        table = pl.read_parquet(tmp_path / "o" / "fix.parquet")
+        assert [table[f"position_covariance.{i}"][0] for i in range(9)] == fix["position_covariance"]
 
     def test_once_for_all_the_bags_of_a_dataset(self, tmp_path, caplog):
         from resurrector.core.dataset import BagRef, DatasetManager
@@ -104,6 +124,61 @@ class TestFieldsLeftOut:
         finally:
             mgr.close()
         assert caplog.text.count("not in the export") == 1
+
+
+@pytest.fixture
+def clash_bag(tmp_path):
+    return write_clash_bag(tmp_path / "clash.mcap")
+
+
+class TestWhichTopicAndHowManyFailed:
+    """Would catch: a_b.parquet and a_b_2.parquet with no word on which is /a_b, and 7 messages
+    that didn't decode told to people on stderr but not to the program that asked for JSON."""
+
+    @pytest.mark.parametrize("args, files", [
+        ([], {"a_b.parquet": "/a/b", "a_b_2.parquet": "/a_b"}),
+        (["--split", "x=0.5", "--split", "y=0.5"], {"split_manifest.json": None, **{
+            f"{s}/{f}": t for s in "xy" for f, t in (("a_b.parquet", "/a/b"), ("a_b_2.parquet", "/a_b"))}}),
+        (["--split", "x=0.5", "--split", "y=0.5", "--split-strategy", "random"], {"split_manifest.json": None, **{
+            f"{s}/{f}": t for s in "xy" for f, t in (("a_b.parquet", "/a/b"), ("a_b_2.parquet", "/a_b"))}}),
+        (["--sync", "nearest"], {"synced.parquet": None}),
+    ])
+    def test_cli_json(self, clash_bag, tmp_path, args, files):
+        r = _cli("export", clash_bag, "-o", tmp_path / "o", "--json", "-", *args)
+        got = json.loads(r.stdout)
+        assert {f["file"]: f.get("topic") for f in got["files"]} == files
+        assert got["decode_failures"]["sensor_msgs/msg/JointState"]["messages"] == 7  # not once per split
+        assert got.get("column_prefixes") == ({"/a/b": "a_b__", "/a_b": "a_b_2__"} if "--sync" in args else None)
+
+    def test_agent(self, clash_bag, tmp_path):
+        ctx = tools.make_context(tmp_path / "out")
+        got = tools.call("export", {"bag": str(clash_bag)}, ctx)
+        assert {f["file"]: f["topic"] for f in got["files"]} == {"a_b.parquet": "/a/b", "a_b_2.parquet": "/a_b"}
+        assert got["decode_failures"]["sensor_msgs/msg/JointState"]["messages"] == 7
+        got = tools.call("export", {"bag": str(clash_bag), "preset": "training-tabular"}, ctx)
+        assert got["column_prefixes"] == {"/a/b": "a_b__", "/a_b": "a_b_2__"}
+
+    @pytest.mark.parametrize("bags, sync", [(1, False), (2, False), (1, True)])
+    def test_dataset_readme_and_card(self, clash_bag, tmp_path, bags, sync):
+        """Would catch: a reader taking a_b.parquet for /a_b."""
+        from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
+        from resurrector.core.publish import build_dataset_card
+
+        mgr = DatasetManager(tmp_path / "i.db")
+        try:
+            mgr.create("ds")
+            mgr.create_version("ds", "1", [BagRef(path=str(clash_bag))] * bags, topics=["/a/b", "/a_b"],
+                               sync_config=SyncConfig() if sync else None)
+            out = mgr.export_version("ds", "1", tmp_path / "o")
+        finally:
+            mgr.close()
+        readme, card = (out / "README.md").read_text(encoding="utf-8"), build_dataset_card(out, "me/x")
+        if sync:
+            assert "- `/a_b`: `a_b_2__`" in readme and "- `/a_b`: columns `a_b_2__" in card
+            return
+        folders = ["000_clash/", "001_clash/"] if bags == 2 else [""]
+        assert all(f"| `{f}a_b_2.parquet` | `/a_b` |" in readme for f in folders)
+        assert "- `/a_b`: " + ", ".join(f"`{f}a_b_2.parquet`" for f in folders) + "\n" in card
 
 
 class TestAgentFormat:

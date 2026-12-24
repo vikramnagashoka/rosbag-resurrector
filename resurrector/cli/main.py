@@ -1038,7 +1038,7 @@ def export(
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this rate in Hz before writing. Overrides the "
              "preset's downsample_hz if --preset is set. For lerobot this is "
-             "the dataset fps, rounded to an integer (default 30). "
+             "the dataset fps, a whole number (default 30). "
              "e.g. --downsample 50",
     )] = None,
     preset: Annotated[Optional[str], typer.Option("--preset",
@@ -1176,6 +1176,7 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
+    from resurrector.agent.tools import _count_failures as count_decode_failures
     from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
 
     bf = _open_bag(path)
@@ -1216,14 +1217,14 @@ def export(
     # per line, which hard wrapping at 80 columns would break up.
     # An undecodable topic is raised before anything is written, so asking
     # and then exporting again is safe.
-    skip, left_out = False, []
+    skip, left_out, failures = False, [], {}
 
     def write(folder: Path) -> Path:
-        nonlocal skip, left_out
+        nonlocal skip, left_out, failures
         try:
             while True:
                 try:
-                    with undecodable.own_note():
+                    with undecodable.own_note(), count_decode_failures() as failures:
                         return bf.export(
                             topics=topics,
                             format=format,
@@ -1264,7 +1265,7 @@ def export(
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
+        emit_json(_export_payload(bf, Path(result_path), preset, split_dict, left_out, failures),
                   json_output, "Export summary")
         return
     console.print(f"[green]Exported to {result_path}[/green]")
@@ -1284,32 +1285,33 @@ def _export_failed(e: Exception) -> None:
     raise typer.Exit(1)
 
 
-def _export_payload(bf, result: Path, format: Optional[str], preset: Optional[str],
-                    split: Optional[dict], left_out: list) -> dict:
+def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dict], left_out: list,
+                    failures: dict) -> dict:
     """``export --json``: keyed like the export agent tool's result (bag,
-    format, path, files, files_total, bytes), plus the preset, the split,
-    the topics left out (undecodable, or no messages to write) and the fields
-    the format can't hold. ``files`` and ``bytes`` count what this run wrote."""
+    format, path, files with the topic each holds, files_total, bytes), plus
+    the preset, the split, the topics left out (undecodable, or no messages
+    to write), the fields the format can't hold and the messages that failed
+    to decode. ``files`` and ``bytes`` count what this run wrote."""
     from resurrector.agent import budget
-    from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP
-    from resurrector.core.export import fields_left_out, resolve_preset
+    from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP, _note_failures as note_failures
+    from resurrector.core.export import listed_files, listed_prefixes
     from resurrector.core.output_folder import read_listing
 
     listing = read_listing(result)
-    found = sorted((name, size) for name, (size, _) in listing["files"].items())
-    format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
-    fields = [{"topic": t, "fields": list(names)} for t in listing["topics"]
-              if (names := fields_left_out(bf[t], format))]
+    files = listed_files(listing)
+    fields = [{"topic": t, "fields": list(names)} for t, names in listing["fields_left_out"].items()]
     skipped = [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason} for t in left_out]
     skipped += [{"topic": s["topic"], "message_type": bf[s["topic"]].message_type, **s}
                 for s in listing.get("skipped_topics", [])]
-    out = {"bag": str(bf.path.resolve()), "format": format, "preset": preset, "path": str(result.resolve())}
-    budget.put_list(out, "files", [{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
-                    "The folder at path holds them all.")
-    out |= {"bytes": sum(n for _, n in found), "split": split}
+    out = {"bag": str(bf.path.resolve()), "format": listing["format"], "preset": preset, "path": str(result.resolve())}
+    budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
+    out |= {"bytes": sum(f["bytes"] for f in files), "split": split}
+    if prefixes := listed_prefixes(listing):
+        out["column_prefixes"] = prefixes
     fewer = "Export fewer topics at a time to see the rest."
     budget.put_list(out, "skipped_topics", skipped, TOPIC_CAP, fewer)
     budget.put_list(out, "fields_left_out", fields, TOPIC_CAP, fewer)
+    note_failures(out, failures)
     return out
 
 
@@ -2462,7 +2464,7 @@ def dataset_add_version(
     )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this Hz before export. For lerobot, the dataset "
-             "fps, rounded to an integer (default 30). e.g. --downsample 50",
+             "fps, a whole number (default 30). e.g. --downsample 50",
     )] = None,
     task: Annotated[Optional[str], typer.Option("--task",
         help="lerobot and rlds: what the robot was told to do, stored on every "

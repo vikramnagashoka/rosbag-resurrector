@@ -1119,7 +1119,7 @@ class BagFrame:
                 resamples causally onto its fps grid.
             sync_method: ``nearest`` / ``interpolate`` / ``sample_and_hold``.
             downsample_hz: Resample to this rate before writing. For
-                ``lerobot``, the dataset fps, rounded to an integer
+                ``lerobot``, the dataset fps, a whole number
                 (default 30).
             preset: Optional named preset (``lerobot``, ``rlds``,
                 ``training-tabular``, ``camera-only``, ``multimodal``).
@@ -1232,12 +1232,14 @@ class BagFrame:
             resolved.pop("topic_filter")
 
         selected = list(topic_names) if topic_names is not None else self.topic_names
-        undecodable = self.undecodable_topics(selected)
+        actions = list(action_topics or []) if resolved["format"] in ("lerobot", "rlds") else []
+        undecodable = self.undecodable_topics([*selected, *(t for t in actions if t not in selected)])
         if undecodable:
             if not skip_undecodable:
                 raise UndecodableTopicError(undecodable, export=True)
             left_out = {t.topic for t in undecodable}
             topic_names = [t for t in selected if t not in left_out]
+            action_topics = [t for t in action_topics or [] if t not in left_out]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
             logger.warning(
@@ -1253,7 +1255,7 @@ class BagFrame:
         check_topics(self, action_topics or [])
         chosen = list(topic_names) if topic_names is not None else self.topic_names
         self._warn_unused(
-            resolved["format"], n_topics=len(set(chosen)), sync=bool(sync or sync_method),
+            resolved["format"], n_topics=len({*chosen, *actions}), sync=bool(sync or sync_method),
             synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
         )
 

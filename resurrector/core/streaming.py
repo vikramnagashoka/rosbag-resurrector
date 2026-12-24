@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Iterator, TypeVar
 
 import numpy as np
 import polars as pl
@@ -58,6 +58,23 @@ def concat_chunks(chunks: Iterable[pl.DataFrame]) -> pl.DataFrame:
             for c in chunks
         ]
     return pl.concat(chunks, how="diagonal_relaxed")
+
+
+_T = TypeVar("_T")
+
+
+def quietly(items: Iterable[_T]) -> Iterator[_T]:
+    """``items`` of a pass over messages that an earlier pass read too: what
+    doesn't decode was reported and counted there, so not again here."""
+    from resurrector.ingest.parser import peeking
+
+    it, done = iter(items), object()
+    while True:
+        with peeking():
+            item = next(it, done)
+        if item is done:
+            return
+        yield item
 
 
 def for_expression(df: pl.DataFrame) -> pl.DataFrame:

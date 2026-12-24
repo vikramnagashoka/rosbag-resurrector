@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import textwrap
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,8 @@ def generate_dataset_readme(
     config: dict[str, Any],
     metadata: dict[str, Any],
     manifest: dict[str, str],
+    listing: dict[str, Any] | None = None,
+    no_data: Sequence[int] = (),
 ) -> Path:
     """Generate a README.md in the export directory.
 
@@ -96,6 +99,10 @@ def generate_dataset_readme(
         config: Dataset config dict.
         metadata: Dataset metadata dict.
         manifest: File manifest {filename: sha256}.
+        listing: What the export records about itself
+            (``.resurrector-export.json``): which topic each file holds.
+        no_data: Places in ``bag_refs`` of the bags with no messages to
+            export, which have no episode.
 
     Returns:
         Path to the generated README.md.
@@ -148,14 +155,19 @@ def generate_dataset_readme(
 
     # Source bags
     from resurrector.core.dataset import bag_folder_names
+    from resurrector.core.export import listed_prefixes, topic_of_file
     from resurrector.core.sync import effective_tolerance_ms
 
     folders = None if one_dataset else bag_folder_names(bag_refs)
     lines.extend(["## Source Bags", ""])
+    episode = 0
     for i, ref in enumerate(bag_refs):
         path = re.split(r"[/\\\\]", ref.get("path", "?"))[-1]
-        if one_dataset:
-            line = f"- Episode {i}: `{path}`"
+        if one_dataset and i in no_data:
+            line = f"- `{path}` (no messages to export, so no episode)"
+        elif one_dataset:
+            line = f"- Episode {episode}: `{path}`"
+            episode += 1
         elif folders and any(k.startswith(folders[i] + "/") or k.startswith(folders[i] + "\\")
                              for k in manifest):
             line = f"- `{folders[i]}/`: `{path}`"
@@ -208,18 +220,20 @@ def generate_dataset_readme(
             for f in data_files
             if (output_path / f).exists()
         )
-        lines.extend([
-            "## Files",
-            "",
-            f"Total size: **{_format_size(total_size)}**",
-            "",
-            "| File | SHA256 (first 12) |",
-            "|------|-------------------|",
-        ])
+        lines.extend(["## Files", "", f"Total size: **{_format_size(total_size)}**", ""])
+        # The name isn't always the topic's own: a_b_2.parquet can be /a_b.
+        topic_of = {f: topic_of_file(listing or {}, f) for f in data_files}
+        if any(topic_of.values()):
+            lines.extend(["| File | Topic | SHA256 (first 12) |", "|------|-------|-------------------|"])
+        else:
+            lines.extend(["| File | SHA256 (first 12) |", "|------|-------------------|"])
         for f in sorted(data_files):
-            sha = manifest.get(f, "?")[:12]
-            lines.append(f"| `{f}` | `{sha}...` |")
+            topic = f" `{topic_of[f]}` |" if topic_of[f] else " |" if any(topic_of.values()) else ""
+            lines.append(f"| `{f}` |{topic} `{manifest.get(f, '?')[:12]}...` |")
         lines.append("")
+    if prefixes := listed_prefixes(listing or {}):
+        lines.extend(["The synced table's columns start with their topic's name. Here:", ""])
+        lines.extend([f"- `{topic}`: `{prefix}`" for topic, prefix in prefixes.items()] + [""])
 
     # Quick start code snippet
     lines.extend([

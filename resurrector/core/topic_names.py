@@ -67,6 +67,13 @@ def safe_names(
     return names
 
 
+def renamed(topics: Iterable[str]) -> dict[str, str]:
+    """:func:`safe_names` of all ``topics`` if it changed any one's plain
+    name, else ``{}``: what a result has to say about its names."""
+    names = safe_names(topics, quiet=True)
+    return names if any(name != safe_name(t) for t, name in names.items()) else {}
+
+
 def topic_of_column(column: str, names: dict[str, str]) -> str | None:
     """The topic a synced column belongs to, or None (``timestamp_ns``).
 
