@@ -1420,7 +1420,7 @@ def _recommendations(
         options = [f"--start {start:.3f}"] * before + [f"--end {end + 0.001:.3f}"] * after
         recs.append(f"{named(wrong)}: log times that can't be right. The recorder's clock was wrong or not set yet "
                     "(with use_sim_time, before the first /clock). Leave those messages out: export or trim with "
-                    f"{' '.join(options)} (time_slice in Python).")
+                    f"{' '.join(options)}, or read a time_slice in Python.")
     if stopped := [t for t in topics if states[t].stopped]:
         recs.append(f"{named(stopped)}: one log time for every message. The clock stood still during the recording "
                     "(use_sim_time without a running /clock), or the program that wrote the bag didn't set it.")

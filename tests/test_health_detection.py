@@ -757,17 +757,17 @@ class TestTimesThatCantBeRight:
 
     @pytest.mark.parametrize("before, after, told, option", [
         (np.zeros(5, np.int64), [], "5 messages have log time 0: the recorder had no clock yet",
-         "--start 1700000000.000 (time_slice"),
+         "--start 1700000000.000, or read a time_slice"),
         (np.zeros(1, np.int64), [], "1 message has log time 0: the recorder had no clock yet",
-         "--start 1700000000.000 (time_slice"),
+         "--start 1700000000.000, or read a time_slice"),
         # More of them than fit in the first block that is judged.
         (np.zeros(2000, np.int64), [], "2000 messages have log time 0: the recorder had no clock yet",
-         "--start 1700000000.000 (time_slice"),
+         "--start 1700000000.000, or read a time_slice"),
         # A Raspberry Pi has no clock battery: 1970 until the network gives it the time.
         (5 * SEC + np.arange(700) * SEC // 100, [], "700 messages are dated 1970-01-01, "
-         "19,675 days before the rest of the bag", "--start 1699999995.000 (time_slice"),
+         "19,675 days before the rest of the bag", "--start 1699999995.000, or read a time_slice"),
         ([], T0 + 4000 * 86_400 * SEC + np.arange(3) * SEC // 100, "3 messages are dated 2034-10-27, "
-         "3,999 days after the rest of the bag", "--end 29.991 (time_slice"),
+         "3,999 days after the rest of the bag", "--end 29.991, or read a time_slice"),
     ], ids=["zeros", "one zero", "many zeros", "1970", "future"])
     def test_are_an_error_and_no_gap(self, before, after, told, option):
         r = self.of({"/a": np.concatenate([np.array(x, np.int64) for x in (before, self.HOLED, after)])})

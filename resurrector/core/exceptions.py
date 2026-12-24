@@ -916,7 +916,7 @@ class DamagedBagError(UnreadableBagError):
         super().__init__(path, reason, (
             f"its data from {start_sec:.3f} s to {end_sec:.3f} s is damaged ({reason}). "
             f"Copy the bag again from where it was recorded if you can. The rest of it still reads, "
-            f"with a time range that leaves that part out (time_slice(start, end) in Python)."
+            f"with a time range that leaves that part out (--start and --end, or time_slice(start, end) in Python)."
         ))
 
 
@@ -940,7 +940,7 @@ class ImpossibleTimeError(UnreadableBagError):
             "No message comes before it, so the times have to be fixed where the bag was written."
             if before_sec is None else
             f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
-            f"(time_slice(0, {before_sec:.3f}) in Python)."
+            f"(--end {before_sec:.3f}, or time_slice(0, {before_sec:.3f}) in Python)."
         )
         super().__init__(path, ValueError(f"log time {log_time_ns}"), (
             f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "

@@ -1164,9 +1164,14 @@ def _typical_interval_ns(bf: BagFrame, info) -> float | None:
     if 2 <= info.message_count and exact:
         import statistics
 
+        def median(end_ns: int | None = None) -> float:
+            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name], end_time_ns=end_ns))
+            return float(statistics.median([b - a for a, b in zip(times, times[1:])] or [0]))
+
         try:
-            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name]))
-            middle = float(statistics.median(b - a for a, b in zip(times, times[1:])))
+            middle = median()
+        except ImpossibleTimeError as e:  # the caller's window may end before it
+            middle = median(bf.metadata.start_time_ns + int((e.before_sec or 0) * 1e9))
         except DamagedBagError:  # perhaps outside the caller's window, which then still reads
             exact = False
     if not exact:

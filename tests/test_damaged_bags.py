@@ -10,6 +10,7 @@ bug in Resurrector.
 
 from __future__ import annotations
 
+import re
 import struct
 import zlib
 from types import SimpleNamespace
@@ -219,6 +220,22 @@ def test_a_time_no_table_can_hold_is_named(tmp_path, last_time):
     assert bf["/b"].to_polars().height == 80
 
 
+@pytest.mark.parametrize("seconds", [8.0, 40.0])  # judged by every message, or by a sample of the index
+def test_the_agents_statistics_work_before_an_impossible_time(tmp_path, seconds):
+    """Would have caught: topic_stats refusing the very window its own hint named,
+    because the topic's usual interval was taken from the whole bag."""
+    path = write_bag(tmp_path / "run.mcap", seconds=seconds, last_time=2**63)
+    ctx = tools.make_context(tmp_path / "out")
+    error = tools.call("topic_stats", {"bag": str(path), "topic": "/a"}, ctx)["error"]
+    end = float(re.search(r"end=(\d+\.\d+)", error["hint"])[1])
+    n = int(seconds * 100) - 1  # all but the last: x is 0, 1, 2 ... at 100 Hz
+    stats = tools.call("topic_stats", {"bag": str(path), "topic": "/a", "end": end}, ctx)
+    assert (stats["count"], stats["rate_hz"], stats["gaps"]) == (
+        n, 100.0, {"count": 0, "threshold_sec": 0.02, "largest": []})
+    assert (stats["fields"]["x"]["min"], stats["fields"]["x"]["max"]) == (0, n - 1)
+    assert stats["fields"]["x"]["mean"] == pytest.approx((n - 1) / 2, rel=1e-12)
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -234,6 +251,7 @@ def test_commands_answer_with_one_line(bag, tmp_path, args):
     assert result.exit_code == 1 and "Traceback" not in result.output
     assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
     assert str(bag) in text and "is damaged" in text and "time range" in text
+    assert "--start and --end, or time_slice(start, end) in Python" in text  # both ways to give one
 
 
 def test_a_folder_goes_on_past_a_damaged_bag(bag):

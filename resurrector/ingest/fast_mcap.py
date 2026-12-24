@@ -494,7 +494,8 @@ def typical_timing(
 
     lo = 0 if start_time is None else start_time
     hi = 2 ** 63 - 1 if end_time is None else end_time
-    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= lo and ci.message_start_time < hi]
+    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= lo and ci.message_start_time < hi
+              and ci.message_end_time < TIME_LIMIT]
     chunks.sort(key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
     n = _SAMPLE_RUN_CHUNKS
     if len(chunks) <= _SAMPLE_RUNS * n:
