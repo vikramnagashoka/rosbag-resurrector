@@ -188,14 +188,17 @@ def _commands(typer_app, *path):
 
 @pytest.mark.parametrize("path,fn", [pytest.param(p, f, id=" ".join(p)) for p, f in _commands(app)])
 def test_help_keeps_each_example_on_its_line(path, fn):
-    # Would catch: a command's examples run together into one paragraph, and
-    # "tag:KEY:VALUE" printed with a picture of a key in it.
-    r = _run(*path, "--help", columns="200")
-    assert r.exit_code == 0, r.output
-    lines = [line.strip(" │") for line in r.stdout.splitlines()]
-    for example in (line.strip() for line in fn.__doc__.splitlines()):
-        if example.startswith("resurrector "):
-            assert example in lines
+    # Would catch: a command's examples run together into one paragraph, one
+    # broken in the middle of a command at 80 columns, and "tag:KEY:VALUE"
+    # printed with a picture of a key in it.
+    for columns in ("80", "200"):
+        r = _run(*path, "--help", columns=columns)
+        assert r.exit_code == 0, r.output
+        lines, goes_on = [line.strip(" │") for line in r.stdout.splitlines()], False
+        for example in (line.strip() for line in fn.__doc__.splitlines()):
+            if goes_on or example.startswith(("resurrector ", "source ", "python3 ", "~/resurrector", '[{"')):
+                assert example in lines and not re.search(r"\S {3}", example.partition(" #")[0].strip())
+                goes_on = example.endswith("\\")
     assert not re.search("Examples?: resurrector", r.stdout)
     assert not [c for c in r.stdout if ord(c) >= 0x1F000]
 

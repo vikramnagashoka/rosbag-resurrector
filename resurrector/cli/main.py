@@ -313,6 +313,10 @@ def scan(
     named here and stays out of the index. Ctrl+C stops the scan and keeps
     the bags indexed so far.
 
+    Exits 0 when at least one bag was indexed or the folder holds none, and
+    1 when every bag failed. `resurrector health` exits 1 when it can't
+    read one of them.
+
     Pre-builds the frame-offset cache for image topics during indexing,
     so the dashboard's ImageViewer and semantic search thumbnails are
     fast on the first access. Use --skip-frame-index to defer that work.
@@ -848,7 +852,8 @@ def list_bags(
           resurrector list --limit 0
 
       Recent clean bags with IMU data:
-          resurrector list --after 2026-01-01 --has-topic /imu/data --min-health 80
+          resurrector list --after 2026-01-01 --has-topic /imu/data \\
+              --min-health 80
 
       Bags tagged task:pick_and_place:
           resurrector list --tag task:pick_and_place
@@ -1346,7 +1351,8 @@ def publish(
 
     Examples:
       Preview the card without uploading:
-          resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place --dry-run
+          resurrector publish ./datasets/pick-place/1.0 \\
+              --repo-id me/pick-place --dry-run
 
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
@@ -1470,7 +1476,8 @@ def benchmark(
     `rate:<topic>`, `count:<topic>`, `mean|min|max:<topic>:<column>`.
     A metrics.json that checks two of them:
 
-    `[{"name": "health_score", "direction": "higher_is_better"}, {"name": "rate:/imu/data", "tolerance": 0.05}]`
+        [{"name": "health_score", "direction": "higher_is_better"},
+         {"name": "rate:/imu/data", "tolerance": 0.05}]
 
     A spec or baseline that can't be used, or a metric the baseline lacks
     under --fail-on-regression, is a one-line error and exit 2, so the gate
@@ -1478,10 +1485,12 @@ def benchmark(
 
     Examples:
       Capture a baseline:
-          resurrector benchmark good.mcap --metrics metrics.json --baseline baseline.json --update-baseline
+          resurrector benchmark good.mcap --metrics metrics.json \\
+              --baseline baseline.json --update-baseline
 
       Gate a candidate in CI:
-          resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
+          resurrector benchmark candidate.mcap --metrics metrics.json \\
+              --baseline baseline.json --fail-on-regression
     """
     from resurrector.core.benchmark import (
         UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
@@ -1780,7 +1789,8 @@ def report(
           resurrector report run.mcap -o incident.html
 
       A specific bad window, with a baseline diff:
-          resurrector report run.mcap -s 1 -e 4 --baseline good.mcap -o incident.html
+          resurrector report run.mcap -s 1 -e 4 --baseline good.mcap \\
+              -o incident.html
 
       Markdown for a GitHub issue:
           resurrector report run.mcap -s 1 -e 4 -o incident.md
@@ -1932,7 +1942,8 @@ def contract_check(
     error and exit 2, so a broken contract never passes as a clean bag.
 
     Example:
-        resurrector contract check candidate.mcap -c contract.yaml --fail-on-violation
+        resurrector contract check candidate.mcap -c contract.yaml \\
+            --fail-on-violation
     """
     from resurrector.core.contract import load_contract, check_contract
     from resurrector.core.exceptions import ContractError
@@ -2800,11 +2811,11 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb -o ./frames
 
       Make a 10 Hz preview video, capped at 5 minutes worth of frames:
-          resurrector export-frames bag.mcap -t /camera/rgb \
+          resurrector export-frames bag.mcap -t /camera/rgb \\
               --video -o preview.mp4 --fps 10 --max-frames 3000
 
       Thin a 30 Hz topic to 6 Hz JPEGs:
-          resurrector export-frames bag.mcap -t /camera/rgb \
+          resurrector export-frames bag.mcap -t /camera/rgb \\
               -f jpeg --every-n 5 -o ./frames_thin
     """
     from resurrector.core.export import Exporter, frames_name
@@ -3414,7 +3425,8 @@ def bridge_live(
     installed for the Python that ROS 2 uses:
 
         source /opt/ros/humble/setup.bash
-        python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
+        python3 -m venv ~/resurrector-venv
+        ~/resurrector-venv/bin/pip install rosbag-resurrector
         ~/resurrector-venv/bin/resurrector bridge live
 
     For message types of your own workspace, source its install/setup.bash
@@ -3878,9 +3890,11 @@ def tool_cmd(
 
       resurrector tool bag_summary --bag run.mcap
 
-      resurrector tool read_series --bag run.mcap --topic /imu/data --fields linear_acceleration.x --start 1 --end 2
+      resurrector tool read_series --bag run.mcap --topic /imu/data \\
+          --fields linear_acceleration.x --start 1 --end 2
 
-      resurrector tool sync_topics --args '{"bag": "run.mcap", "topics": ["/a", "/b"]}'
+      resurrector tool sync_topics \\
+          --args '{"bag": "run.mcap", "topics": ["/a", "/b"]}'
     """
     import inspect as _inspect
     import sys as _sys

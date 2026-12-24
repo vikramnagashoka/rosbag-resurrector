@@ -252,6 +252,7 @@ def test_the_command_that_upgrades_duckdb_fits_the_install(kind, command, monkey
     # Would catch: a `pip install` in a pipx or uv tool environment, which has no pip.
     monkeypatch.setattr(invocation, "install_kind", lambda: kind)
     monkeypatch.setattr(invocation, "_install_prefix", lambda: tmp_path / "rosbag-resurrector")
+    monkeypatch.setattr(invocation, "_has_pip", lambda: True)
     got = invocation.package_upgrade_command("duckdb")
     assert got is None if command is None else got.split()[-len(command):] == command, got
     _, fix = indexer.index_problem(tmp_path / "index.db", duckdb.IOException(NEWER))
