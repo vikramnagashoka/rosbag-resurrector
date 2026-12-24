@@ -148,6 +148,11 @@ class PlaybackEngine:
             f"or a timestamp from {meta.start_time_sec:.3f} to {meta.end_time_sec:.3f}."
         )
 
+    def due(self, msg: Message) -> float:
+        """When ``msg`` should go out, on the ``time.monotonic()`` clock. The
+        loop sends what is due in small bursts, so the time now says less."""
+        return self._wall_start + (msg.timestamp_ns - self._bag_start_ns) / (self._speed * 1e9)
+
     async def play(self) -> None:
         """Start or resume playback. At the end of the bag it starts again
         from the beginning."""
@@ -284,10 +289,7 @@ class PlaybackEngine:
 
                     # Read instance attrs so pause→resume's re-zeroed clock
                     # and a new speed take effect before this message.
-                    bag_elapsed_ns = msg.timestamp_ns - self._bag_start_ns
-                    target_wall_elapsed = bag_elapsed_ns / (self._speed * 1e9)
-                    actual_wall_elapsed = time.monotonic() - self._wall_start
-                    sleep_time = target_wall_elapsed - actual_wall_elapsed
+                    sleep_time = self.due(msg) - time.monotonic()
                     if sleep_time <= 0.001:  # Only sleep if > 1ms
                         break
                     # The position moves on through a gap between messages.
@@ -308,10 +310,9 @@ class PlaybackEngine:
                 # A full pass from the start produced nothing (the topic
                 # filter matches no messages). Looping would re-open the bag
                 # forever without awaiting: a permanent event-loop freeze.
-                logger.warning(
-                    "No messages for topics %s in %s; stopping playback",
-                    self._topics, self._bag_path.name,
-                )
+                self.error = (f"{self._bag_path.name} has no messages"
+                              f"{' on ' + ', '.join(self._topics) if self._topics else ''}, so there is nothing to play.")
+                logger.warning("%s", self.error)
                 self._state = PlaybackState.STOPPED
                 return
 

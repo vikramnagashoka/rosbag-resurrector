@@ -469,6 +469,9 @@ class ResurrectorViewer {
     async refresh() {
         const status = await (await fetch('/api/status')).json();
         if (status.error) this.notice(status.error);
+        $('skipped').hidden = !status.skipped_by_max_rate;
+        $('skipped').textContent = `--max-rate ${status.max_rate_hz} left out `
+            + `${(status.skipped_by_max_rate || 0).toLocaleString()} messages so far, evenly spread.`;
         if (status.mode === 'live') {
             const waiting = status.waiting || [];
             $('state-text').textContent = waiting.length ? `Live. Nobody publishes ${waiting.join(', ')} yet.` : 'Live';

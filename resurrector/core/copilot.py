@@ -78,7 +78,7 @@ def gather_evidence(
 
     - ``window``: the requested + clamped bounds
     - ``topics``: per-topic message count + approx rate within the window
-    - ``health_issues``: health findings whose time range overlaps the window
+    - ``health_issues``: health findings whose time range overlaps the window, errors first
     - ``health_note``: only when health couldn't be checked, why
     - ``totals``: window message count, most/least active topic
 
@@ -124,6 +124,8 @@ def gather_evidence(
                     "topic": issue.topic,
                     "message": issue.message,
                 })
+        rank = {"critical": 0, "error": 1, "warning": 2}
+        overlapping.sort(key=lambda i: rank.get(i["severity"], 3))
     except Exception as e:
         # It reads the whole bag, and this window was read above: say so and go on.
         report, health_note = None, f"Health wasn't checked: that takes the whole bag, and {bag_problem(e)}"
@@ -248,12 +250,14 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
                 f"⚠ {t['topic']} ran at {t['rate_in_window_hz']:.1f} Hz here vs "
                 f"{t['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."
             )
+        if len(slowed) > 3:
+            lines.append(f"⚠ {len(slowed) - 3} more ran at under half their overall rate here.")
 
     if totals["silent_topics"]:
         st = totals["silent_topics"]
         lines.append(
             f"Silent in this window (no messages): "
-            f"{', '.join(st[:5])}{'…' if len(st) > 5 else ''}."
+            f"{', '.join(st[:5])}{f' and {len(st) - 5} more' if len(st) > 5 else ''}."
         )
 
     issues = evidence["health_issues"]
@@ -262,6 +266,8 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
         for iss in issues[:5]:
             topic_str = f" [{iss['topic']}]" if iss.get("topic") else ""
             lines.append(f"  - {iss['severity'].upper()} {iss['check']}{topic_str}: {iss['message']}")
+        if len(issues) > 5:
+            lines.append(f"  - and {len(issues) - 5} more")
     else:
         lines.append(evidence.get("health_note") or "No health findings overlap this window.")
 

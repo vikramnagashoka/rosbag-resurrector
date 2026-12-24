@@ -63,7 +63,7 @@ event search, time-aligned tables, camera frames and ML exports.
 - Start with find_bags (to locate bags) or bag_summary (one bag).
 - Outputs are bounded in size. A list x that was cut has x_total, \
 x_truncated and x_hint, which names the argument that gets the rest. export \
-writes everything to a file.
+writes everything to a file. notes says what was rounded, skipped or left out.
 - Times are seconds from the bag's first message (start_utc in bag_summary \
 gives the wall-clock start). A window holds the messages from start up to, but \
 not at, end; one that ends at the bag's end keeps the last message.

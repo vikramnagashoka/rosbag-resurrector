@@ -95,13 +95,46 @@ class TestPlayback:
     def test_all_interfaces_gives_addresses_that_work(self, run, bag, free_port, monkeypatch):
         # Would catch: "Viewer: http://0.0.0.0:9090/", which isn't an address
         # to connect to (BRG-12), and no word about who can connect.
-        monkeypatch.setattr(cli, "_lan_address", lambda: "192.168.1.7")
+        monkeypatch.setattr(cli, "_lan_address", lambda ipv6: "192.168.1.7")
         result, (_, host, _) = run("playback", bag, "--host", "0.0.0.0")
         assert host == "0.0.0.0"
         assert "//0.0.0.0" not in result.output
         assert f"http://127.0.0.1:{free_port}/" in result.output
         assert f"ws://192.168.1.7:{free_port}" in result.output
         assert "Anyone on your network" in result.output
+
+    def test_every_ipv6_address_gives_one_that_answers(self, run, bag, free_port, monkeypatch):
+        # Would catch: the IPv4 address printed for a socket that takes only
+        # IPv6, and Rich dropping [fd12::7] as markup.
+        asked = []
+        monkeypatch.setattr(cli, "_lan_address", lambda ipv6=False: asked.append(ipv6) or "[fd12::7]")
+        result, _ = run("playback", bag, "--host", "::")
+        assert asked == [True]
+        assert f"http://[fd12::7]:{free_port}/" in result.output and f"ws://[fd12::7]:{free_port}" in result.output
+        assert f"http://[::1]:{free_port}/" in result.output and "--host 0.0.0.0" in result.output
+        monkeypatch.setattr("resurrector.bridge.server.port_problem", lambda host, port: None)
+        result, _ = run("playback", bag, "--host", "fd12::7")
+        assert f"curl -X POST http://[fd12::7]:{free_port}/api" in result.output
+
+    def test_the_ipv6_address_is_written_as_in_a_url(self):
+        address = cli._lan_address(ipv6=True)
+        assert address is None or (address.startswith("[") and address.endswith("]") and ":" in address)
+
+    def test_a_bag_with_no_messages_says_so(self, run, tmp_path):
+        # Would catch: the usual banner and "playing" for a bag that holds nothing.
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        empty = write_typed_bag(tmp_path / "empty.mcap", {}, [])
+        result, (app, *_) = run("playback", empty)
+        assert "This bag has no messages" in result.output and "Press Play" not in result.output
+        with TestClient(app) as client:
+            client.post("/api/playback/play")
+            while (status := client.get("/api/status").json())["state"] == "playing":
+                pass
+        assert status["error"] == "empty.mcap has no messages, so there is nothing to play."
+
+        result, _ = run("playback", write_typed_bag(tmp_path / "one.mcap", {"/x": FLOAT}, [(0, "/x", {"data": 1.0})]))
+        assert "no messages" not in result.output
 
     def test_port_in_use(self, run, bag):
         with socket.socket() as s:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from resurrector.bridge.buffer import ClientQueue, Outgoing, RateCap
 
 
@@ -109,10 +111,16 @@ class TestClientQueue:
         assert [m.timestamp_ns for m in got] == list(range(20_000))
 
 
+def _most_in_a_second(times: list[float]) -> int:
+    return max(sum(t <= u < t + 0.999 for u in times) for t in times)
+
+
 class TestRateCap:
-    def _passed(self, hz: float, cap: float | None, sec: float = 5.0) -> list[float]:
-        rate_cap = RateCap(cap)
-        return [t for i in range(int(hz * sec)) if rate_cap.allows("/imu", t := i / hz)]
+    def _passed(self, hz: float, cap: float | None, sec: float = 5.0, known: bool = True) -> list[float]:
+        rate_cap = RateCap(cap, lambda topic: hz if known else 0.0)
+        passed = [t for i in range(int(hz * sec)) if rate_cap.allows("/imu", t := i / hz)]
+        assert rate_cap.skipped.get("/imu", 0) == int(hz * sec) - len(passed)
+        return passed
 
     def test_caps_each_topic_at_the_rate_evenly(self):
         # Would catch: --max-rate only slowing the send loop, so a 200 Hz
@@ -122,9 +130,37 @@ class TestRateCap:
         gaps = [b - a for a, b in zip(passed, passed[1:])]
         assert max(gaps) < 0.12 and min(gaps) > 0.08
 
-    def test_a_topic_at_or_below_the_cap_is_whole(self):
-        assert len(self._passed(10, 10)) == 50
-        assert len(self._passed(3, 10)) == 15
+    def test_a_topic_whose_rate_nobody_knew_is_even_after_a_second(self):
+        passed = self._passed(200, 10, known=False)
+        assert 49 <= len(passed) <= 51 and _most_in_a_second(passed) <= 11
+        gaps = [b - a for a, b in zip(passed, passed[1:]) if a >= 1.0]
+        assert max(gaps) < 0.12 and min(gaps) > 0.08
+
+    @pytest.mark.parametrize("hz, cap", [(10, 10), (3, 10), (200, 201), (200, 200), (1000, 1500), (0.2, 0.5), (1, 1)])
+    def test_a_topic_at_or_below_the_cap_is_whole(self, hz, cap):
+        assert len(self._passed(hz, cap, sec=20)) == hz * 20
+
+    def test_messages_that_come_together_are_whole_below_the_cap(self):
+        # Would catch: spacing by a slot per message, which passed one of 5
+        # publishers that send at the same time, and 584 of 1000 at 5x.
+        rate_cap = RateCap(60)
+        assert all(rate_cap.allows("/tf", i / 5 + k * 1e-4) for i in range(50) for k in range(10))
+        assert rate_cap.skipped == {}
+        with_jitter = [i / 500 + 0.0009 * (-1) ** i for i in range(5000)]
+        rate_cap = RateCap(510)
+        assert all(rate_cap.allows("/joint_states", t) for t in with_jitter)
+
+    def test_twice_the_cap_loses_half_and_says_so(self):
+        rate_cap = RateCap(100, lambda topic: 200.0)
+        passed = [t for i in range(1000) if rate_cap.allows("/imu", t := i / 200)]
+        assert 499 <= len(passed) <= 502 and _most_in_a_second(passed) <= 101
+        assert rate_cap.skipped == {"/imu": 1000 - len(passed)}
+
+    def test_remembers_a_second_at_most(self):
+        # Would catch: a list that grows with the session under a high cap.
+        rate_cap = RateCap(1e6)
+        assert all(rate_cap.allows("/imu", i / 100) for i in range(5000))
+        assert len(rate_cap._topics["/imu"].seen) <= 101
 
     def test_no_cap(self):
         assert len(self._passed(200, None)) == 1000
@@ -134,7 +170,7 @@ class TestRateCap:
         assert rate_cap.allows("/a", 0.0) and rate_cap.allows("/b", 0.0)
         assert not rate_cap.allows("/a", 0.5)
 
-    def test_after_a_silence_it_does_not_catch_up_in_a_burst(self):
+    def test_after_a_silence_it_sends_no_more_than_a_seconds_worth(self):
         rate_cap = RateCap(10)
         assert rate_cap.allows("/a", 0.0)
-        assert [rate_cap.allows("/a", 60 + i / 1000) for i in range(50)].count(True) == 1
+        assert [rate_cap.allows("/a", 60 + i / 1000) for i in range(500)].count(True) == 10

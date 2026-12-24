@@ -16,8 +16,10 @@ import re
 import socket
 import subprocess
 import sys
+from collections import Counter
 
 import pytest
+import typer.main
 from typer.testing import CliRunner
 
 from resurrector.cli import console as cli_console
@@ -168,6 +170,25 @@ def test_help_keeps_each_example_on_its_line(path, fn):
             assert example in lines
     assert not re.search("Examples?: resurrector", r.stdout)
     assert not [c for c in r.stdout if ord(c) >= 0x1F000]
+
+
+def _click_commands(command, *path):
+    """``(("dataset", "create"), command)`` for every command and group, the app itself too."""
+    yield path, command
+    for name, sub in getattr(command, "commands", {}).items():
+        yield from _click_commands(sub, *path, name)
+
+
+@pytest.mark.parametrize("path,command", [
+    pytest.param(p, c, id=" ".join(p) or "resurrector") for p, c in _click_commands(typer.main.get_command(app))])
+def test_help_keeps_every_placeholder(path, command):
+    # Would catch: `mcp --help` giving the address as http://127.0.0.1:/mcp.
+    # Help is read as Markdown, where a bare <port> is an HTML tag and is dropped.
+    r = _run(*path, "--help", columns="1000")
+    shown = " ".join(re.sub(r"\x1b\[[\d;]*m|[│\n]", " ", r.stdout).split())
+    texts = [command.help or "", *(getattr(p, "help", None) or "" for p in command.params)]
+    wanted = Counter(" ".join(m.split()) for t in texts for m in re.findall(r"<[^<>]+>|\[[^][]+\]", t))
+    assert {m: n for m, n in wanted.items() if shown.count(m) < n} == {}
 
 
 class TestErrors:

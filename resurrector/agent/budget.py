@@ -39,6 +39,7 @@ MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 # exempt, since cutting them breaks the follow-up call.
 STRING_CAP = 200
 _EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
+                       "notes",  # our text, cut to 500 where it is made
                        "payload_note",  # export: our text plus the bag path
                        "error"}  # find_bags: what to do about a bag that doesn't open
 
@@ -215,7 +216,7 @@ def _nested(obj: Any, path: tuple = ()) -> list[tuple[tuple, Any]]:
 
 
 # When a tool gives no hint of its own (see TrimHint).
-_TRIM_HINT = "Output was trimmed to fit the agent budget."
+TRIM_HINT = "Output was trimmed to fit the agent budget."
 
 # A tool's words for how to get the rest of a list :func:`finalize` cut: the
 # text, or a function of the list's name, the number kept and the result.
@@ -243,7 +244,7 @@ def finalize(result: dict[str, Any], budget: int | None = None, hint: TrimHint =
         if not (trimmed or prior is not None or force):
             return result
         return {**result, "truncated": True,
-                "budget": {"max_bytes": budget, "trimmed": trimmed, "hint": _TRIM_HINT}}
+                "budget": {"max_bytes": budget, "trimmed": trimmed, "hint": TRIM_HINT}}
 
     def mark(parent: dict[str, Any], key: str, before: int) -> None:
         """The three fields that say ``parent[key]`` was cut and how to get the rest."""
@@ -251,7 +252,7 @@ def finalize(result: dict[str, Any], budget: int | None = None, hint: TrimHint =
         parent[f"{key}_truncated"] = True
         own = hint(key, _length(parent[key]), result) if callable(hint) else hint
         if own or f"{key}_hint" not in parent:
-            parent[f"{key}_hint"] = own or _TRIM_HINT
+            parent[f"{key}_hint"] = own or TRIM_HINT
 
     while _size(with_record()) > budget:
         cands = _candidates(result)

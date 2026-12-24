@@ -1195,7 +1195,8 @@ def check_export(
         topics = bag_topic_names(bag_frame)
     check_topics(bag_frame, topics)
     if not topics:
-        raise ValueError("No topics selected, so nothing was exported.")
+        what = "No topics selected" if bag_topic_names(bag_frame) else f"{Path(bag_label(bag_frame)).name} has no messages"
+        raise ValueError(f"{what}, so nothing was exported.")
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
     if format == "numpy":

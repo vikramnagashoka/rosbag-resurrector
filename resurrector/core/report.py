@@ -394,6 +394,10 @@ def generate_incident_report(
         try:
             partial.write_text(content, encoding="utf-8")
             os.replace(partial, path)
+        except OSError as e:
+            if e.filename is not None:  # the file asked for, not the hidden one
+                e.filename, e.filename2 = str(path), None
+            raise
         finally:
             partial.unlink(missing_ok=True)
         out = str(path)
