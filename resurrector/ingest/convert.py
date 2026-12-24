@@ -142,6 +142,10 @@ def convert_to_mcap(path: Path, output: Path | None = None) -> Path:
         return path
     if not needs_conversion(path):
         raise ConversionError(path, "it isn't a .bag or .db3 recording")
+    if output is not None:
+        from resurrector.core.export import refuse_to_overwrite_source
+
+        refuse_to_overwrite_source(output, path)
     with _CONVERTING:
         return _convert(path, converted_path(path) if output is None else user_path(output))
 

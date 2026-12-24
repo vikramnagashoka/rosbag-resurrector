@@ -1155,20 +1155,31 @@ def _listed_frames(listing: Path) -> list[str]:
 
 
 def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None:
-    """Raise ValueError if ``output`` is one of the bags being read.
+    """Raise ValueError if ``output`` is one of the bags being read, or a
+    file of one that is a rosbag2 folder: opening it for writing would empty
+    the recording before it was read.
 
-    Opening it for writing would empty the recording before it was read.
+    For any file a command or function writes. ``output`` is compared as it
+    will be opened, once the folders it names are made: ``new/../run.mcap``
+    is ``run.mcap`` though ``new`` isn't there yet.
     """
-    out = user_path(output)
-    for source in sources:
-        try:
-            same = out.exists() and os.path.samefile(out, source)
-        except OSError:
-            same = False
-        if same:
-            raise ValueError(
-                f"{out} is the recording being read, and writing there would destroy it. Choose another file name."
-            )
+    from resurrector.ingest.scanner import ROS2_BAG_MARKER, ros2_mcap_files, ros2_shards
+
+    opened = os.path.realpath(user_path(output))
+    for source in map(user_path, sources):
+        files = [source]
+        if source.is_dir():
+            files += [source / ROS2_BAG_MARKER, *ros2_mcap_files(source), *ros2_shards(source)]
+        for file in files:
+            try:
+                same = os.path.samefile(opened, file)
+            except OSError:  # one of them isn't there
+                continue
+            if same:
+                raise ValueError(
+                    f"{user_path(output)} is the recording being read, and writing there would destroy it. "
+                    f"Choose another file name."
+                )
 
 
 EXPORT_FORMATS = ("parquet", "hdf5", "csv", "numpy", "zarr", "lerobot", "rlds")

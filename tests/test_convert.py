@@ -50,6 +50,14 @@ class TestConvertToMcap:
         with pytest.raises(FileNotFoundError):
             convert_to_mcap(tmp_path / "ghost.bag")
 
+    def test_never_onto_the_recording_itself(self, tmp_path):
+        """Would have caught: the converted copy replacing the .bag it was made from."""
+        bag = tmp_path / "legacy.bag"
+        bag.write_bytes(b"x")
+        with pytest.raises(ValueError, match="recording being read"):
+            convert_to_mcap(bag, tmp_path / "new" / ".." / "legacy.bag")
+        assert bag.read_bytes() == b"x"
+
     def test_missing_converter_says_what_to_install(self, tmp_path, monkeypatch):
         bag = tmp_path / "legacy.bag"
         bag.write_bytes(b"x")

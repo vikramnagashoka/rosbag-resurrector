@@ -379,6 +379,10 @@ def generate_incident_report(
     """Build + render an incident report. Writes to ``output_path`` if given."""
     if fmt not in ("html", "md"):
         raise ValueError("fmt must be 'html' or 'md'")
+    if output_path is not None:
+        from resurrector.core.export import refuse_to_overwrite_source
+
+        refuse_to_overwrite_source(output_path, *filter(None, (bag_path, baseline_bag)))
     data = build_incident_report(
         bag_path, start_sec, end_sec,
         baseline_bag=baseline_bag, use_llm=use_llm,
