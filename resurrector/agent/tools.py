@@ -90,7 +90,7 @@ from resurrector.ingest.convert import (
 )
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import is_ros2_bag_directory, recording_ctime_ns, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -396,7 +396,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
                  f"({sys.prefix}), then restart the agent.",
         ).to_dict()
     if isinstance(e, ConversionError) and e.missing:
-        hint = (f"With that in place, run `{command_line('info', e.path)}` in a terminal: it converts the bag, "
+        hint = (f"With that in place, run `{command_line('info', Path(e.path))}` in a terminal: it converts the bag, "
                 f"and the same call then reads the copy.")
         if e.missing == "ros2" and ros2_setup() is None:  # so the message says how to convert it without ROS 2
             hint = f"Once rosbags-convert has run, call again with {rosbags_copy(Path(e.path))}."
@@ -1283,10 +1283,11 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     ctx = _ctx()
     key = ctx.cache.key("health", bf.path)
     cached = ctx.cache.get(key)
-    if cached is not None:
-        if "damage" in cached:
-            raise DamagedBagError.known(str(bf.path), cached["damage"])
+    written = recording_ctime_ns(bf.path)  # a good copy in place of a damaged bag can have its size and time
+    if cached is not None and "damage" not in cached:
         return cached
+    if cached is not None and written is not None and cached.get("written") == written:
+        raise DamagedBagError.known(str(bf.path), cached["damage"])
     if on_progress is None:
         _preflight(bf, "scan")
         total = bf.metadata.message_count or None
@@ -1298,7 +1299,7 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
         rep = bf.health_report(progress=on_progress)
     except DamagedBagError as e:
         if e.all_parts:
-            ctx.cache.put(key, {"damage": e.as_known()})
+            ctx.cache.put(key, {"damage": e.as_known(), "written": written})
         raise
     t0 = bf.metadata.start_time_ns
     issues = []

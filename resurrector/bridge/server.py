@@ -758,15 +758,15 @@ def _invalid_command(reason: str) -> dict[str, Any]:
 
 def _invalid_filters(filters: dict[str, Any]) -> list[tuple[str, str]]:
     """``(topic, reason)`` for each filter expression that can't be used."""
-    from resurrector.core.transforms import validate_polars_expression
+    from resurrector.core.transforms import evaluate_message_filter
 
     invalid: list[tuple[str, str]] = []
     for topic, expr in filters.items():
         if not isinstance(expr, str):
             invalid.append((topic, "filter must be a string"))
-        elif expr.strip():  # empty = pass-through
+        else:
             try:
-                validate_polars_expression(expr)
+                evaluate_message_filter({}, expr)  # as playback will, up to its first message
             except ValueError as e:
                 invalid.append((topic, str(e)))
     return invalid

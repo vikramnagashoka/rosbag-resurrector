@@ -192,9 +192,11 @@ def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
     return " ".join([f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(a) for a in argv])
 
 
-def command_line(*args: str) -> str:
-    """``resurrector <args>`` for this install, quoted for the local shell."""
-    return shell_line([*self_command(), *args])
+def command_line(*args: str | Path) -> str:
+    """``resurrector <args>`` for this install, quoted for the local shell. A
+    :class:`Path` is written in full: one that starts with a dash would be
+    read as an option."""
+    return shell_line([*self_command(), *(os.path.abspath(a) if isinstance(a, Path) else a for a in args)])
 
 
 def command_prefix(env: dict[str, str] | None = None) -> str:

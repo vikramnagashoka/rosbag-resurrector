@@ -3,18 +3,21 @@ import { api, Bag, bagState } from '../api'
 
 const REST_MS = 300
 const PAUSE_MS = 5000
+const LONGEST_MS = 60_000
 
 // A bag's file can be replaced, moved or scanned while a page shows it. This
 // asks how the page's bags are when it gets the focus back and when the time
 // cursor (`at`) rests, at most every few seconds, and calls `onOther` when one
-// isn't as in `bags` any more. The function it returns asks at once.
+// isn't as in `bags` any more. Then it asks again until the file stays as it
+// is: one that is being copied reads only once it's all there. The function
+// it returns asks at once.
 export function useBagNow(bags: Bag[], onOther: () => void, at?: number | null): () => void {
-  const held = useRef(bags), tell = useRef(onOther), asked = useRef(0)
+  const held = useRef(bags), tell = useRef(onOther), asked = useRef(0), next = useRef(0)
   held.current = bags
   tell.current = onOther
 
-  const ask = useCallback(() => {
-    if (!held.current.length) return
+  const look = useCallback((wait: number) => {
+    if (!held.current.length || document.visibilityState !== 'visible') return
     asked.current = Date.now()
     let told = false
     for (const { id } of held.current) {
@@ -24,19 +27,22 @@ export function useBagNow(bags: Bag[], onOther: () => void, at?: number | null):
           if (!was || told || bagState(was) === bagState(now)) return
           told = true   // once for all of them
           tell.current()
+          window.clearTimeout(next.current)
+          next.current = window.setTimeout(() => look(Math.min(2 * wait, LONGEST_MS)), wait)
         },
         () => { /* what the page shows says what's wrong */ },
       )
     }
   }, [])
+  const ask = useCallback(() => look(PAUSE_MS), [look])
 
   useEffect(() => {
-    const back = () => { if (document.visibilityState === 'visible') ask() }
-    window.addEventListener('focus', back)
-    document.addEventListener('visibilitychange', back)
+    window.addEventListener('focus', ask)
+    document.addEventListener('visibilitychange', ask)
     return () => {
-      window.removeEventListener('focus', back)
-      document.removeEventListener('visibilitychange', back)
+      window.removeEventListener('focus', ask)
+      document.removeEventListener('visibilitychange', ask)
+      window.clearTimeout(next.current)
     }
   }, [ask])
 

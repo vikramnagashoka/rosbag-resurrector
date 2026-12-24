@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { ApiError } from '../api'
 
 interface Loaded<T> {
   data: T | null
   problem: string | null   // why there's no data
   retry: () => void
-  refresh: () => void      // retry, with what's there on screen until the answer, or for good if there is none
+  refresh: () => void      // retry, with what's there on screen until the answer
 }
+
+// Whether this error is about what was asked for. One of a stopped dashboard or
+// a busy index says nothing about it.
+export const isAnswer = (e: unknown): e is ApiError => e instanceof ApiError && e.status >= 400 && e.status < 500
 
 // The request a page can't do without: its data, or why there is none.
 // Neither while it's running. A page that only toasts the error has nothing
@@ -22,7 +27,7 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[]): Loaded<T> {
     load().then(
       data => { if (live) setState({ data, problem: null }) },
       e => {
-        if (live) setState(prev => (keep && prev.data !== null ? prev : { data: null, problem: String(e?.message ?? e) }))
+        if (live) setState(prev => (keep && !isAnswer(e) && prev.data !== null ? prev : { data: null, problem: String(e?.message ?? e) }))
       },
     )
     return () => { live = false }

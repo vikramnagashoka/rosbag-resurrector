@@ -11,8 +11,10 @@ bug in Resurrector.
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
+import sys
 import time
 import zlib
 from types import SimpleNamespace
@@ -509,6 +511,90 @@ def test_a_damaged_bag_is_read_through_once(tmp_path, monkeypatch):
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
     write_bag(path)  # a good copy in its place
     assert tools.call("health_check", {"bag": str(path)}, tools.make_context(tmp_path / "out"))["score"] == 100
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows doesn't tell when a file was written, if its time was set")
+@pytest.mark.parametrize("folder", [False, True], ids=["file", "rosbag2 folder"])
+def test_a_good_copy_with_the_same_size_and_time_is_a_good_bag(tmp_path, client, folder):
+    """Would catch: "is damaged ... Copy the bag again", and the same again once it was, for good: cp -p,
+    scp -p and Finder keep a file's time, and one flipped bit its size."""
+    path = tmp_path / ("run" if folder else "run.mcap")
+    if folder:
+        path.mkdir()
+        (path / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n"
+                                            "  relative_file_paths:\n    - run_0.mcap\n")
+    file = write_bag(path / "run_0.mcap" if folder else path, compression=CompressionType.LZ4, chunk_size=200_000, seconds=600.0)
+    good, before = file.read_bytes(), file.stat()
+    start, _ = damage(file, chunk=-2)
+    assert file.read_bytes()[:1 << 20] == good[:1 << 20]  # which the index knows
+    os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    ctx = tools.make_context(tmp_path / "out")
+    window = {"bag": str(path), "start": 0.0, "end": 600.0}
+    assert "is damaged" in tools.call("health_check", {"bag": str(path)}, ctx)["error"]["message"]
+    assert "without a health score" in cli("scan", path).stderr
+    assert "Indexed 0 of 1 bag(s), 1 unchanged" in cli("scan", path).stdout  # not read again as long as it's the same
+    [listed] = client.get("/api/bags").json()
+    plot = f"/api/bags/{listed['id']}/topics/a"
+    assert client.get(plot, params={"layout": "series"}).json()["damaged"][0]["start_sec"] == pytest.approx(start, abs=0.01)
+
+    file.write_bytes(good)
+    os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (file.stat().st_size, file.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    for ctx in (ctx, tools.make_context(tmp_path / "out")):
+        assert tools.call("health_check", {"bag": str(path)}, ctx)["score"] == 100
+        assert "health_note" not in tools.call("explain_window", window, ctx)
+    here = client.get(f"/api/bags/{listed['id']}").json()
+    assert here["file"] != listed["file"] and (listed["changed"], here["changed"]) == (False, True)  # an open page reads it again
+    said = cli("list").stdout
+    assert "1 changed since the scan" in said and "damaged" not in said
+    assert client.get(plot, params={"layout": "series"}).json()["damaged"] == []
+    assert "Indexed 1 of 1 bag(s)" in cli("scan", path).stdout
+    [listed] = client.get("/api/bags").json()
+    assert listed["health_score"] == 100 and listed["damage"] is None
+
+
+def test_damage_is_not_kept_where_nothing_tells_the_files_apart(tmp_path, monkeypatch):
+    """Would catch: on Windows, "is damaged" for good after a good copy."""
+    monkeypatch.setattr(tools, "recording_ctime_ns", lambda path: None)
+    path = write_bag(tmp_path / "bag.mcap")
+    good, before = path.read_bytes(), path.stat()
+    damage(path)
+    ctx = tools.make_context(tmp_path / "out")
+    for data in (path.read_bytes(), good):
+        path.write_bytes(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        answer = tools.call("health_check", {"bag": str(path)}, ctx)
+    assert answer["score"] == 100
+
+
+def test_damage_that_is_not_all_known_is_not_kept(tmp_path, monkeypatch):
+    """Would catch: one damaged part said to be all there is, from then on."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=1), damage(path, chunk=3)
+    ctx = tools.make_context(tmp_path / "out")
+    with monkeypatch.context() as m:
+        m.setattr(fast_mcap, "damaged_parts", lambda *a: [])
+        assert " and from " not in tools.call("health_check", {"bag": str(path)}, ctx)["error"]["message"]
+    assert " and from " in tools.call("health_check", {"bag": str(path)}, ctx)["error"]["message"]
+
+
+def test_the_last_damaged_part_is_the_one_that_ends_last():
+    """Would catch: a time range offered that begins after the bag's end, of a bag whose chunks overlap."""
+    long, short = (DamagedBagError("run.mcap", ValueError("bad"), a, b, bag_end_sec=10.0) for a, b in ((2.0, 10.5), (4.0, 5.0)))
+    first = DamagedBagError("run.mcap", ValueError("bad"), 0.0, 1.0, bag_end_sec=10.0)
+    assert first.together_with([long, short]).readable == [(1.0, 2.0)]
+
+
+def test_a_chunk_without_messages_between_two_damaged_ones(tmp_path, monkeypatch):
+    """Would catch: a time range offered between them in which nothing is."""
+    path = write_bag(tmp_path / "bag.mcap")
+    damage(path, chunk=1), damage(path, chunk=3)
+    real, chunks = fast_mcap._read_chunk, sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)
+    monkeypatch.setattr(fast_mcap, "_read_chunk", lambda fd, ci, *a, **kw: (
+        [] if ci.chunk_start_offset == chunks[2].chunk_start_offset else real(fd, ci, *a, **kw)))
+    with pytest.raises(DamagedBagError) as raised:
+        BagFrame(path).health_report()
+    assert len(raised.value.parts) == 1
 
 
 def test_the_count_only_rises_while_all_the_damage_is_looked_for(tmp_path, monkeypatch):

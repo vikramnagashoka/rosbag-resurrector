@@ -7,7 +7,7 @@ import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
-import { useExport, useExportFolder } from '../lib/useExport'
+import { useExport, useExportFolder, useTicked } from '../lib/useExport'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -55,7 +55,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const lerobotGap = extraGap(presets, 'lerobot', caps)
   const stuckPresets = presets.filter(p => installWontFix(p, caps))
   const [selectedPreset, setSelectedPreset] = useState<string>('')   // '' = manual
-  const [selectedTopics, setSelectedTopics] = useState<string[]>(availableTopics)
+  const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
@@ -72,7 +72,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics, format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
@@ -105,13 +105,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     setFormat(p.format)
     setSync(p.sync)
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
-    setSelectedTopics(presetTopics(availableTopics, p.topic_filter, imageTopics))
-  }
-
-  function toggleTopic(topic: string) {
-    setSelectedTopics(prev =>
-      prev.includes(topic) ? prev.filter(t => t !== topic) : [...prev, topic],
-    )
+    tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
 
   const overlayStyle: React.CSSProperties = {
@@ -287,7 +281,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
         <div style={{ marginBottom: 16 }}>
           <div style={labelStyle}>
             Topics ({selectedTopics.length} of {availableTopics.length} selected){' '}
-            <AllOrNone onAll={() => setSelectedTopics(availableTopics)} onNone={() => setSelectedTopics([])} />
+            <AllOrNone onAll={() => tick(null)} onNone={() => tick([])} />
           </div>
           {availableTopics.map(topic => (
             <label
@@ -304,7 +298,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
               <input
                 type="checkbox"
                 checked={selectedTopics.includes(topic)}
-                onChange={() => toggleTopic(topic)}
+                onChange={() => toggle(topic)}
               />
               {topic}
             </label>

@@ -226,7 +226,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
     return {
       columns: names.filter(n => !isClockName(n)),
       clocks: names.filter(isClockName),
-      valueCol: column ?? defaultColumn(lines) ?? null,
+      valueCol: (column && names.includes(column) ? column : defaultColumn(lines)) ?? null,
     }
   }, [resp, column])
 

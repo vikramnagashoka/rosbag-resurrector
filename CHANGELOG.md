@@ -264,6 +264,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   has no messages.
 - `--record` keeps each topic's QoS. `--max-rate` is off unless you set it,
   leaves slower topics whole and reports what it skips.
+- Long filters are fast: one with 990 conditions takes 6 ms a message, was
+  250 ms.
 
 ### Command line
 

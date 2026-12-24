@@ -661,6 +661,25 @@ def test_quicklook_issues_hint_names_bounded_follow_ups(many):
     assert "--json health.json" in hint and "--json -" not in hint and not hint.endswith("...")
 
 
+def test_hints_name_a_file_that_starts_with_a_dash_in_full(many, bags, tmp_path, monkeypatch):
+    # Would catch: "No such option '-m'" from the command that a hint gave; and a hint that
+    # sends you to the report file for the baseline's topics, of which it lists 30 too.
+    from resurrector.core.invocation import command_line
+
+    monkeypatch.chdir(tmp_path)
+    here = tmp_path / "-many.mcap"
+    here.write_bytes(many.read_bytes())
+    quicklook = json.loads(run("quicklook", "./-many.mcap", "--json", "-").stdout)
+    report = json.loads(run("report", "./-many.mcap", "--baseline", bags["a"], "-o", "r.html", "--json", "-").stdout)
+    one_topic = command_line("tool", "health_check", "--bag", str(here), "--topics", "TOPIC")
+    assert one_topic in quicklook["issues_hint"] and one_topic in report["health_issues_hint"]
+    assert command_line("health", str(here), "--json", "health.json") in quicklook["issues_hint"]
+    assert report["diff"]["topics_added_total"] == 240
+    assert command_line("diff", str(bags["a"]), str(here), "--json", "diff.json") in report["diff"]["topics_added_hint"]
+    said = run("diff", bags["a"], here, "--json", "diff.json")
+    assert said.exit_code == 0 and len(json.loads((tmp_path / "diff.json").read_text())["topics_added"]) == 240
+
+
 def test_report_json_is_capped_with_totals(many, tmp_path):
     # Would catch: report --json printing every active topic, issue and
     # probable-cause reason (40 KB here, 72 KB on a 295-issue robot bag).

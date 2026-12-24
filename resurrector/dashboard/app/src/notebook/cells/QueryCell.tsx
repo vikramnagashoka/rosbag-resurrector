@@ -54,7 +54,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
         setColumnsProblem(null)
         setEmpty(!r.total)
       })
-      .catch(err => { if (!cancelled) setColumnsProblem(String(err?.message ?? err)) })
+      .catch(err => { if (!cancelled) { setColumns(null); setColumnsProblem(String(err?.message ?? err)) } })
     return () => { cancelled = true }
   }, [bagId, topic, file])
 

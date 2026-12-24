@@ -207,6 +207,37 @@ def test_a_missing_bag_is_marked_and_can_be_removed(client, two_bags):
     assert client.delete(f"/api/bags/{other}").status_code == 200 and here.exists()  # the file is never touched
 
 
+def test_a_note_counts_from_the_start_of_the_recording_that_is_shown(client, tmp_path, monkeypatch):
+    # Would catch: a note at 0.4 s of a recording made again and not scanned yet, found 500 s before its start after the scan.
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    run = write_run(tmp_path / "run.mcap", [(0.5, 1.0), (2.0, 2.0)])
+    client.post("/api/scan", params={"path": str(run)})
+    [bag] = [b["id"] for b in client.get("/api/bags").json() if b["path"] == str(run.resolve())]
+    notes = f"/api/bags/{bag}/annotations"
+    client.post(notes, json={"t_sec": 0.1, "text": "old"})
+    write_run(run, [(0.5, 1.0), (1.0, 2.0), (1.0, 3.0)], t0=T0 + 500 * 10**9)
+    made = client.post(notes, json={"t_sec": 0.4, "text": "new"}).json()
+    assert made["t_sec"] == pytest.approx(0.4)
+    too_late = client.post(notes, json={"t_sec": 1.5, "text": "of the last one"})
+    assert too_late.status_code == 400 and "This recording ends at " in too_late.json()["detail"]
+
+    def listed():
+        return {n["text"]: round(n["t_sec"], 3) for n in client.get(notes).json()["annotations"]}
+
+    before = listed()
+    assert before == {"old": -499.9, "new": 0.4}
+    client.post("/api/scan", params={"path": str(run)})
+    assert listed() == before
+    assert client.post(notes, json={"t_sec": 1.5, "text": "x"}).status_code == 400
+    end = client.get(f"/api/bags/{bag}").json()["duration_sec"]  # a page shows it to the millisecond, rounded up or down
+    assert client.post(notes, json={"t_sec": end + 0.0005, "text": "end"}).status_code == 200
+    assert client.post(notes, json={"t_sec": end + 0.0015, "text": "x"}).status_code == 400
+    before = listed()
+    # A file that can't be read is no reason to lose the notes.
+    run.write_bytes(run.read_bytes()[:100])
+    assert listed() == before
+
+
 # --- What isn't about one bag ---------------------------------------------------
 
 
@@ -314,6 +345,10 @@ def test_a_recording_folder_has_a_version_too(tmp_path):
         f.write(b" more")
     os.utime(folder, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert before and file_version(folder) != before
+    before, stat = file_version(folder), shard.stat()
+    shard.write_bytes(b"rewritten now")
+    os.utime(shard, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert (file_version(folder) != before) is (sys.platform != "win32")  # a good copy in place of a damaged one
     assert file_version(tmp_path / "none.mcap") == ""
     (folder / "metadata.yaml").unlink()
     assert file_version(folder) == ""

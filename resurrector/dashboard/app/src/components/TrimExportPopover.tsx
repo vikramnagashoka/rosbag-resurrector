@@ -89,7 +89,7 @@ export default function TrimExportPopover({
   const [picked, setPicked] = useState<string[]>(
     defaultTopics ?? availableTopics,
   )
-  const canTake = (t: string) => format === 'mcap' || !undecodableTopics.includes(t)
+  const canTake = (t: string) => availableTopics.includes(t) && (format === 'mcap' || !undecodableTopics.includes(t))
   const topics = picked.filter(canTake)
   // Editable start/end seeded from props so the user can fine-tune
   // after picking via select-drag, current-zoom, or manual open.

@@ -351,7 +351,8 @@ function CameraAutoFit({ poses }: { poses: Map<string, THREE.Matrix4> }) {
 export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props) {
   const [topics, setTopics] = useState<SceneTopics | null>(null)
   const [selectedPointCloudTopic, setSelectedPointCloudTopic] = useState<string | null>(null)
-  const [timeOffsetSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
+  const [askedSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
+  const timeOffsetSec = Math.min(askedSec, bagDurationSec)   // the file can be a shorter one by now
   const [maxPoints, setMaxPoints] = useState<number>(5000)
   const [error, setError] = useState<string | null>(null)
   const [urdfXml, setUrdfXml] = useState<string | null>(null)

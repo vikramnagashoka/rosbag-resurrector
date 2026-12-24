@@ -4,7 +4,7 @@ import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
 import { count, fmtSec, issueWindow } from '../lib/format'
 import { useBagNow } from '../lib/useBagNow'
-import { useLoad } from '../lib/useLoad'
+import { isAnswer, useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
 const severityColors: Record<string, string> = {
@@ -22,13 +22,19 @@ export default function Health() {
   const { id } = useParams<{ id: string }>()
   const { data, problem, retry, refresh } = useLoad(async () => {
     const bag = await api.getBagAt(id)
-    return { bag, report: await api.getBagHealth(bag.id) }
+    try {
+      return { bag, report: await api.getBagHealth(bag.id) }
+    } catch (e) {
+      if (!isAnswer(e)) throw e
+      return { bag, unread: e.message }   // until the file is another one, which the page still looks for
+    }
   }, [id])
   useBagNow(data ? [data.bag] : [], refresh)
   useTitle(data && `Health of ${bagLabel(data.bag)}`)
 
-  if (problem) return <PageProblem title="No health report" message={problem} onRetry={retry} />
-  if (!data) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
+  const why = problem ?? data?.unread
+  if (why) return <PageProblem title="No health report" message={why} onRetry={retry} />
+  if (!data?.report) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
   const { bag, report } = data
 
   return (

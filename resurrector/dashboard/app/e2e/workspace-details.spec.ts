@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
@@ -279,6 +279,54 @@ test.describe('Explorer', () => {
       await expect(page.getByLabel('Derived series')).toContainText('d(data)/dt')
       await page.getByRole('button', { name: 'Save' }).click()
       await expect(page.getByText('the arm hit the table')).toBeVisible()
+    })
+  })
+
+  test('a damaged bag that is copied again is whole again', async ({ page, request }) => {
+    // Would catch: "damaged, copy it again" after it was, for good, since
+    // cp -p and Finder keep a file's time and the damage kept its size; and the
+    // Health page with the report of a file that isn't there any more.
+    const inFront = () => page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await withBag(request, bag.root, 'known_values', 'again', async ({ id, path }) => {
+      const good = readFileSync(path), { atime, mtime } = statSync(path)
+      const put = (bytes: Buffer) => { writeFileSync(path, bytes); utimesSync(path, atime, mtime) }
+      put(damagedBytes(path))
+      expect((await request.post('/api/scan', { params: { path } })).ok()).toBe(true)
+      await page.goto(`/classic/bag/${id}?topic=/ramp`)
+      await expect(page.getByText(/^Damaged in part: /)).toBeVisible()
+      await expect(page.getByText(/is damaged and not shown/)).toBeVisible()
+      put(good)
+      await inFront()
+      await expect(page.getByText(/is damaged and not shown/)).toHaveCount(0)
+      await expect(page.getByText(/^Damaged in part: /)).toHaveCount(0)
+      await page.getByRole('button', { name: 'Scan it again' }).click()
+      await expect(page.getByRole('button', { name: 'Scan it again' })).toHaveCount(0)
+      await expect(page.getByText(/^Damaged in part: /)).toHaveCount(0)
+
+      await page.goto(`/classic/bag/${id}/health`)
+      await expect(page.getByRole('heading', { name: 'Health Report' })).toBeVisible()
+      rmSync(path)
+      await inFront()
+      await expect(page.getByRole('heading', { name: 'No health report' })).toBeVisible()
+    })
+  })
+
+  test('an export takes the topics of the recording that is there', async ({ page, request }) => {
+    // Would catch: "Topics (4 of 3 selected)", and an export refused for a topic
+    // that has no box to untick, after the bag was scanned in a terminal.
+    await withBag(request, bag.root, 'first_take', 'exported', async ({ id, path }) => {
+      for (const address of [`/n/nb-bag-${id}`, `/classic/bag/${id}`]) {
+        await page.goto(address)
+        await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+        const topics = page.getByRole('dialog', { name: 'Export data' }).getByText(/^Topics \(/)
+        await expect(topics).toContainText(/\(3 of 3/)
+        for (const [take, count] of [['second', /\(4 of 4/], ['first', /\(3 of 3/]] as const) {
+          writeFileSync(path, readFileSync(join(bag.root, `${take}_take.fixture`)))
+          expect((await request.post('/api/scan', { params: { path } })).ok()).toBe(true)
+          await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+          await expect(topics).toContainText(count)
+        }
+      }
     })
   })
 

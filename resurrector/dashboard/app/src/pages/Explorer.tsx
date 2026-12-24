@@ -144,6 +144,9 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
     setSelectedTopic(null)
     setXRangeSec(null)
     setDerived([])
+    // Closed with it, or they'd open again by themselves on the next topic.
+    setShowTransformEditor(false)
+    setShowExplain(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bag])
 
@@ -284,7 +287,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
           {bag.changed && (
             <ChangedBag bag={bag} onScanned={onScanned} style={{ color: '#d29922', fontSize: '14px', marginTop: '4px' }} />
           )}
-          {bag.damage && (
+          {bag.damage && !bag.changed && (
             <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>
               Damaged in part: {bag.damage} The rest of it reads.
             </div>
@@ -667,7 +670,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
       {marking !== null && (
         <BookmarkDialog
           at={marking}
-          lastSec={bag.duration_sec ?? 0}
+          lastSec={bag.changed ? null : bag.duration_sec ?? 0}
           topic={selectedTopic}
           onSave={saveBookmark}
           onClose={() => setMarking(null)}

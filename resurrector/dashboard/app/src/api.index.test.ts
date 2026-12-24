@@ -11,13 +11,13 @@ it('gives a picture another address once its bag is another file, or was scanned
   vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url.endsWith('/1') ? bag : [bag]))))
   const { api } = await import('./api')
   const seen = [api.frameUrl(1, '/cam', 0, 480)]
-  for (const now of [{}, { file: '20-5', changed: true }, { changed: false }]) {
+  for (const now of [{}, { file: '20-5', changed: true }, { changed: false }, { file: '' }]) {
     Object.assign(bag, now)
     if (bag.changed) await api.getBag(1)
     else await api.listBags()
     seen.push(api.frameUrl(1, '/cam', 0, 480))
   }
-  expect(new Set(seen).size).toBe(4)
+  expect(new Set(seen).size).toBe(5)   // the last one: its file was deleted, and there's no picture any more
   expect(api.frameUrl(2, '/cam', 0, 480)).toBe(seen[0].replace('/1/', '/2/'))
 })
 

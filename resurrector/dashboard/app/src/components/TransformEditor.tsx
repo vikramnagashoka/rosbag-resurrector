@@ -68,7 +68,9 @@ export default function TransformEditor({
 
   // Common-mode state
   const [op, setOp] = useState<TransformOp>('derivative')
-  const [column, setColumn] = useState<string>(initialColumn)
+  const [picked, setColumn] = useState<string>(initialColumn)
+  // The file can be another by now, without that field.
+  const column = numericColumns.length && !numericColumns.includes(picked) ? initialColumn : picked
   const [params, setParams] = useState<Record<string, string>>({})
   const param = OP_PARAM[op]
   const typed = param ? params[param.name] ?? String(param.initial) : '0'

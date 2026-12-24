@@ -360,7 +360,7 @@ _SAFE_PL_NAMES = {
 
 
 # Python, polars and the checks below each go down an expression level by
-# level. The oldest Python we support gives up somewhere past 1000.
+# level.
 _MAX_LEVELS = 1000
 TOO_DEEP = ("nested too deep to be read. Each | or & adds a level: to compare a field with many values, "
             "use one .is_in([...])")
@@ -383,6 +383,37 @@ def parse_expression(text: str):
     if tree is None or depth > _MAX_LEVELS:
         raise ValueError(TOO_DEEP)
     return tree
+
+
+def _grouped(tree):
+    """``a | b | c | d`` as ``(a | b) | (c | d)``: the same value, 40 times as
+    fast with 1,000 conditions, since polars takes the square of the depth."""
+    import ast
+
+    done = set()
+    for node in ast.walk(tree):
+        if node in done or not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.BitAnd))):
+            continue
+        parts, left = [], node
+        while isinstance(left, ast.BinOp) and type(left.op) is type(node.op):
+            done.add(left)
+            parts.append(left.right)
+            left = left.left
+        parts = [left, *reversed(parts)]
+        while len(parts) > 2:
+            pairs = [ast.copy_location(ast.BinOp(a, node.op, b), node) for a, b in zip(parts[::2], parts[1::2])]
+            parts = pairs + parts[2 * len(pairs):]
+        node.left, node.right = parts
+    return tree
+
+
+def _compiled(expr_str: str):
+    """The code of an expression that passed the sandbox. ``ValueError`` if it doesn't."""
+    tree = validate_polars_expression(expr_str)
+    try:
+        return compile(_grouped(tree), "<expression>", "eval")
+    except (MemoryError, RecursionError) as e:  # Python 3.10 goes down the tree with what is left of its stack
+        raise ValueError(TOO_DEEP) from e
 
 
 def validate_polars_expression(expr_str: str):
@@ -460,12 +491,12 @@ def apply_polars_expression(
     ``AttributeError`` — those are wrapped so the API can return clean
     400 responses.
     """
-    tree = validate_polars_expression(expr_str)
+    code = _compiled(expr_str)
 
     # Evaluate in a namespace that exposes only ``pl``.
     safe_globals = {"__builtins__": {}, "pl": pl}
     try:
-        expr = eval(compile(tree, "<expression>", "eval"), safe_globals, {})
+        expr = eval(code, safe_globals, {})
         result_df = for_expression(df).select(expr)
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
@@ -551,10 +582,7 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
     return filter_message(msg_data, expr_str, explain=False)[0]
 
 
-@functools.lru_cache(maxsize=256)
-def _checked(expr_str: str):
-    """The code of a filter that passed the sandbox. ``ValueError`` if it doesn't."""
-    return compile(validate_polars_expression(expr_str), "<filter>", "eval")
+_checked = functools.lru_cache(maxsize=256)(_compiled)
 
 
 @functools.lru_cache(maxsize=256)

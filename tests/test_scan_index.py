@@ -14,7 +14,10 @@ import json
 import signal
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -145,6 +148,21 @@ def test_a_score_another_version_wrote_is_worked_out_again(folder, db):
     assert scores() == ours
 
 
+def test_what_another_version_said_of_a_bag_is_looked_at_again(folder, db, monkeypatch):
+    """Would catch: a score, or damage, by rules that have changed since."""
+    index = BagIndex(db)
+    first = scan_path(folder)[0]
+    bag_id, _ = index_bag(index, first)
+    for damage in (None, "its end is damaged"):
+        if damage:
+            index.update_health_score(bag_id, None, damage, first.ctime_ns)
+        assert index.up_to_date(first)
+        with monkeypatch.context() as m:
+            m.setattr("resurrector.ingest.indexer.__version__", "99.0")
+            assert not index.up_to_date(first)
+    index.close()
+
+
 def test_what_was_damaged_in_one_file_is_not_said_of_another(folder, db):
     """Would catch: a recording made again, one 0.9 has scored since, or a new bag
     under the ID of one 0.9 removed, still listed as damaged."""
@@ -155,10 +173,15 @@ def test_what_was_damaged_in_one_file_is_not_said_of_another(folder, db):
     def damage(bag_id=bag_id):
         return index.get_bag(bag_id)["damage"]
 
-    index.update_health_score(bag_id, None, "its end is damaged")
+    index.update_health_score(bag_id, None, "its end is damaged", first.ctime_ns)
     assert damage() == "its end is damaged" and index.up_to_date(first)
+    # Where nothing tells the damaged file from a good copy with its time (Windows), it's read again.
+    index.update_health_score(bag_id, None, "its end is damaged")
+    assert damage() == "its end is damaged" and not index.up_to_date(replace(first, ctime_ns=None))
+    index.update_health_score(bag_id, None, "its end is damaged", first.ctime_ns - 1)
+    assert indexer.has_changed(index.get_bag(bag_id))  # copied again since
     index.conn.execute("UPDATE bags SET health_score = 90 WHERE id = ?", [bag_id])  # as 0.9 writes one
-    assert damage() is None and not index.up_to_date(first)
+    assert damage() is None and not index.up_to_date(first) and not indexer.has_changed(index.get_bag(bag_id))
 
     index.update_health_score(bag_id, None, "its end is damaged")
     generate_bag(folder / "a.mcap", BagConfig(duration_sec=1.0))
@@ -270,6 +293,41 @@ def test_a_copy_doesnt_take_over_the_entry_of_the_bag_it_was_made_from(folder, d
         first.unlink()
         assert index_bag(index, next(iter(scan_path(copy))))[0] == ids[1]
         assert index.bag_paths() == {ids[0]: str(first), ids[1]: str(copy)}
+
+
+@pytest.mark.parametrize("names", [("x", "y"), ("x", "x")])
+def test_two_scans_at_once_lose_no_bag(folder, db, monkeypatch, names):
+    """Would catch: two copies of a bag that is gone, scanned at once in the
+    dashboard, both given its entry, so that one of them wasn't in the index;
+    and a scan of the same new bag twice, one of them failing."""
+    bag = (folder / "a.mcap").read_bytes()
+    with contextlib.closing(BagIndex(db)) as index:
+        index_bag(index, scan_path(folder / "a.mcap")[0])
+    (folder / "a.mcap").unlink()
+    paths = [folder / f"{name}.mcap" for name in names]
+    for path in paths:
+        path.write_bytes(bag)
+
+    look = BagIndex._moved_from
+    both = threading.Barrier(2)
+
+    def look_together(index, scanned):
+        found = look(index, scanned)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(0.3)
+        return found
+
+    monkeypatch.setattr(BagIndex, "_moved_from", look_together)
+
+    def one(path):
+        with contextlib.closing(BagIndex(db)) as index:
+            return index_bag(index, scan_path(path)[0])[0]
+
+    with ThreadPoolExecutor(2) as pool:
+        ids = list(pool.map(one, paths))
+    with contextlib.closing(BagIndex(db)) as index:
+        assert index.bag_paths() == {i: str(p.resolve()) for i, p in zip(ids, paths)}
+        assert index.count() == len(set(names))
 
 
 def test_a_bag_that_grew_keeps_its_tags(folder, db):

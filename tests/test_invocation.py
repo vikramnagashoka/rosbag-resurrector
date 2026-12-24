@@ -17,7 +17,9 @@ from pathlib import Path
 
 import pytest
 
+from resurrector.agent import tools
 from resurrector.core import invocation
+from resurrector.core.exceptions import ConversionError, DamagedBagError
 from tests.fixtures.console_script import write_console_script as _console_script
 
 MINIMAL_PATH = os.pathsep.join(["/usr/bin", "/bin"])
@@ -197,6 +199,15 @@ class TestRunsWithoutPath:
                            env={**os.environ, "PATH": MINIMAL_PATH}, timeout=120)
         assert r.returncode == 0, r.stderr
         assert r.stdout.startswith("resurrector ")
+
+    def test_a_file_that_starts_with_a_dash(self, tmp_path, monkeypatch):
+        # Would catch: "No such option '-d'" from the command that an error message gave.
+        monkeypatch.chdir(tmp_path)
+        named = invocation.command_line("health", str(tmp_path / "-dash.mcap"))
+        assert invocation.command_line("health", Path("-dash.mcap")) == named
+        assert f"`{named}`" in str(DamagedBagError("-dash.mcap", ValueError("bad"), 1.0, 2.0, bag_end_sec=8.0))
+        why = ConversionError("-dash.bag", "it needs a converter.", missing="mcap")
+        assert str(tmp_path / "-dash.bag") in tools._map_exception(why)["error"]["hint"]
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
     def test_command_line_from_a_console_script(self, tmp_path, monkeypatch):

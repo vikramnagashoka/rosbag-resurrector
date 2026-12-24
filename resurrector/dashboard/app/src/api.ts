@@ -161,7 +161,7 @@ export function bagState(bag: Bag | null | undefined): string {
 const states = new Map<number, string>()
 function noted<T extends Bag | Bag[]>(got: T): T {
   for (const bag of Array.isArray(got) ? got : [got]) {
-    if (bag.file) states.set(bag.id, bag.file + (bag.changed ? '-changed' : ''))
+    states.set(bag.id, bag.file + (bag.changed ? '-changed' : ''))
   }
   return got
 }

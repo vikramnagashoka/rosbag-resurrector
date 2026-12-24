@@ -48,6 +48,16 @@ export function useExport<R extends ExportLeftovers>(
   return { run, exporting, result, problem }
 }
 
+// The topics ticked in an export form, of those the bag has now: its file can
+// be another one by the time Export is pressed. Null ticks them all.
+export function useTicked(available: string[]) {
+  const [picked, setPicked] = useState<string[] | null>(null)
+  const ticked = picked?.filter(t => available.includes(t)) ?? available
+  const toggle = (topic: string) => setPicked(
+    ticked.includes(topic) ? ticked.filter(t => t !== topic) : [...ticked, topic])
+  return { ticked, tick: setPicked, toggle }
+}
+
 // "run_1" for run_1.mcap, "tuesday_run_1" for one of two run_1.mcap.
 export function exportName(bag: Pick<Bag, 'path' | 'label'>): string {
   return bagLabel(bag).replace(/\.(mcap|bag|db3)(?= |$)/i, '').replace(/[/\\]/g, '_')

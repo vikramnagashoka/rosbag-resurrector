@@ -8,16 +8,16 @@ export function useFrames(
   bagId: number | undefined, topic: string | undefined, recorded: number,
 ): { frames: number; missing: string | null } {
   const file = useBagFile()
-  const [read, setRead] = useState<{ bagId: number; topic: string; frames: number } | null>(null)
+  const [read, setRead] = useState<{ bagId: number; topic: string; file: string; frames: number } | null>(null)
   useEffect(() => {
     if (bagId == null || !topic || !recorded) return
     let live = true
     api.getCameraFrameTime(bagId, topic, 0)
-      .then(r => { if (live) setRead({ bagId, topic, frames: r.frames }) })
+      .then(r => { if (live) setRead({ bagId, topic, file, frames: r.frames }) })
       .catch(() => { /* the frame itself says what's wrong */ })
     return () => { live = false }
   }, [bagId, topic, recorded, file])
-  const frames = read && read.bagId === bagId && read.topic === topic ? read.frames : recorded
+  const frames = read && read.bagId === bagId && read.topic === topic && read.file === file ? read.frames : recorded
   const lost = recorded - frames
   return {
     frames,

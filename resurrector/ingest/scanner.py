@@ -59,6 +59,7 @@ class ScannedFile:
     fingerprint: str
     mtime: float
     sha256_full: str | None = None
+    ctime_ns: int | None = None  # recording_ctime_ns(), of a file
 
     @property
     def format(self) -> str:
@@ -199,6 +200,17 @@ def recording_mtime_ns(path: Path) -> int:
     if path.is_dir():
         return max(p.stat().st_mtime_ns for p in (path / ROS2_BAG_MARKER, *ros2_shards(path)))
     return path.stat().st_mtime_ns
+
+
+def recording_ctime_ns(path: Path) -> int | None:
+    """When a bag was last written here, or its name or rights changed. The
+    system keeps this time itself, so it tells a damaged bag from a good copy
+    put in its place, also one that brings the file's own time and size along
+    (``cp -p``, ``scp -p``, Finder). None on Windows, which doesn't give it."""
+    if os.name == "nt":
+        return None
+    files = (path / ROS2_BAG_MARKER, *ros2_shards(path)) if path.is_dir() else (path,)
+    return max(p.stat().st_ctime_ns for p in files)
 
 
 OnError = Callable[[Path, OSError], None]
@@ -372,6 +384,7 @@ def _scan_file(path: Path, full_hash: bool = False) -> ScannedFile:
         fingerprint=_fingerprint_fast(path),
         mtime=stat.st_mtime,
         sha256_full=_compute_sha256_full(path) if full_hash else None,
+        ctime_ns=recording_ctime_ns(path),
     )
 
 

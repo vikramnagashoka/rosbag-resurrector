@@ -2277,6 +2277,23 @@ def get_frame_index_status(bag_id: int) -> dict[str, Any]:
 # ============================================================================
 
 
+def _recorded(bag: dict[str, Any]) -> tuple[int, int]:
+    """The log times a bag starts and ends at, as the pages show it: of the
+    file that is there, also before a scan knows it."""
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.exceptions import ResurrectorError
+    from resurrector.ingest.indexer import has_changed
+
+    start, end = bag["start_time_ns"], bag["end_time_ns"]
+    if has_changed(bag):
+        try:
+            meta = BagFrame(bag["path"]).metadata
+            start, end = meta.start_time_ns, meta.end_time_ns
+        except (ResurrectorError, OSError):
+            pass  # nothing of it is shown
+    return int(start or 0), int(end or 0)
+
+
 @app.get("/api/bags/{bag_id}/annotations")
 def list_annotations_api(
     bag_id: int,
@@ -2293,7 +2310,7 @@ def list_annotations_api(
         bag = index.get_bag(bag_id)
         if bag is None:
             raise _no_such_bag(bag_id)
-        start = int(bag["start_time_ns"] or 0)
+        start, _ = _recorded(bag)
         return {"annotations": [
             {**a, "t_sec": bag_seconds(a["timestamp_ns"], start)}
             for a in index.list_annotations(bag_id, topic=topic)
@@ -2332,9 +2349,11 @@ def create_annotation_api(
         bag = index.get_bag(bag_id)
         if bag is None:
             raise _no_such_bag(bag_id)
-        start = int(bag["start_time_ns"] or 0)
+        start, end = _recorded(bag)
         if field == "t_sec":
             ts += start
+            if ts > end + 1_000_000:  # the last second as a page rounds it is inside
+                raise HTTPException(400, f"This recording ends at {bag_seconds(end, start):.3f} s.")
         if not 0 <= ts <= _INT64_MAX:
             raise HTTPException(400, f"'{field}' is outside any time a recording can have.")
         aid = index.add_annotation(

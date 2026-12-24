@@ -157,3 +157,17 @@ it('Compare says why it has no bags to pick, and tells two of one name apart', a
   fireEvent.change(screen.getByLabelText('Second bag'), { target: { value: '2' } })
   expect(screen.getByRole('columnheader', { name: 'Messages in run_b/run' })).toBeTruthy()
 })
+
+it('a column the new recording hasn’t is not the one shown', async () => {
+  // Would catch: an empty chart and "This bag has no such column" twice, with
+  // another column's name in the menu.
+  await overlay()
+  await screen.findByTestId('chart')
+  fireEvent.change(screen.getByLabelText('Column:'), { target: { value: 'stamp.sec' } })
+  expect(plotted.data.map(d => d.y)).toEqual([[5, 6], []])
+  const answer = await compare({ bag_ids: [1, 2], topic: '/signal' })
+  compare.mockResolvedValue({ ...answer, series: [answer.series[1], answer.series[1]] })
+  fireEvent.change(screen.getByLabelText('Offset of run_b/run in seconds'), { target: { value: '1' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply offsets' }))
+  await waitFor(() => expect(plotted.data.map(d => d.y)).toEqual([[5, 6], [5, 6]]))
+})

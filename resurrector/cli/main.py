@@ -959,7 +959,7 @@ def list_bags(
         console.print(f"{total} of {indexed} bags match.", highlight=False)
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
-    for b in [b for b in bags if b.get("damage")][:LIST_DAMAGED]:
+    for b in [b for b in bags if b.get("damage") and not b["changed"]][:LIST_DAMAGED]:
         console.print(f"[yellow]{rich_escape(Path(b['path']).name)} is damaged in part: {rich_escape(b['damage'])} "
                       "The rest of it reads.[/yellow]", highlight=False, soft_wrap=True)
     if n := sum(b["missing"] for b in bags):
@@ -1809,7 +1809,7 @@ def diff(
 REPORT_JSON_CAP = 30
 
 
-def _report_payload(bag: Path, out_path: Path, result) -> dict:
+def _report_payload(bag: Path, out_path: Path, result, baseline: Path | None = None) -> dict:
     """``report --json``: the report's sections, minus the image. Lists are
     capped at :data:`REPORT_JSON_CAP` (topics most active first, issues
     errors first), each followed by ``<key>_total`` and, when cut, a
@@ -1817,14 +1817,16 @@ def _report_payload(bag: Path, out_path: Path, result) -> dict:
     from resurrector.agent import budget
     from resurrector.core.invocation import command_line
 
-    one_topic = (f"`{command_line('tool', 'health_check', '--bag', str(bag), '--topics', 'TOPIC')}` lists one "
+    one_topic = (f"`{command_line('tool', 'health_check', '--bag', bag, '--topics', 'TOPIC')}` lists one "
                  "topic's issues; the report file has all of them.")
     hints = {
         "topics": "The report file lists every active topic; a narrower window lists fewer.",
         "health_issues": one_topic,
         "probable_cause_reasons": one_topic,
-        "topic_changes": "`resurrector diff A B --json FILE` writes them all.",
     }
+    if baseline is not None:  # the report file caps these too
+        diffed = f"`{command_line('diff', baseline, bag, '--json', 'diff.json')}` writes them all to a file."
+        hints |= dict.fromkeys(("topics_added", "topics_removed", "topic_changes"), diffed)
 
     def capped(d: dict, key: str) -> None:
         kept, meta = budget.cap_list(d.get(key) or [], REPORT_JSON_CAP, hint=hints.get(key, "The report file has the rest."))
@@ -1976,7 +1978,7 @@ def report(
         err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
                           f"The report has the rule-based summary.[/yellow]")
     if json_output is not None:
-        emit_json(_report_payload(bag, Path(out_path), result), json_output, "Report findings")
+        emit_json(_report_payload(bag, Path(out_path), result, baseline), json_output, "Report findings")
 
 
 # Bag Contracts — versioned 'what a good run looks like' spec, enforced in CI.
@@ -2344,8 +2346,8 @@ def _quicklook_payload(path: Path, whole: bool = False) -> dict:
         # (83 KB for 295 issues on a 650 MB bag), past what an agent reads.
         payload["issues_truncated"] = True
         payload["issues_hint"] = (
-            f"`{command_line('tool', 'health_check', '--bag', str(path), '--topics', 'TOPIC')}` lists one "
-            f"topic's issues; `{command_line('health', str(path), '--json', 'health.json')}` writes all "
+            f"`{command_line('tool', 'health_check', '--bag', path, '--topics', 'TOPIC')}` lists one "
+            f"topic's issues; `{command_line('health', path, '--json', 'health.json')}` writes all "
             "of them to a file.")
     payload["recommendations"] = health["recommendations"][:3]
     if whole:

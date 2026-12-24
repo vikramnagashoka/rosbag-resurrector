@@ -60,10 +60,11 @@ clear_topic_cache = _topic_cache.clear
 def file_version(bag_path: str | Path) -> str:
     """Another one whenever the bag file, or one of a rosbag2 folder's, is
     written; "" when there is none."""
-    from resurrector.ingest.scanner import recording_mtime_ns, recording_size
+    from resurrector.ingest.scanner import recording_ctime_ns, recording_mtime_ns, recording_size
 
+    path = Path(bag_path)
     try:
-        return f"{recording_mtime_ns(Path(bag_path))}-{recording_size(Path(bag_path))}"
+        return f"{recording_mtime_ns(path)}-{recording_size(path)}-{recording_ctime_ns(path)}"
     except OSError:
         return ""
 

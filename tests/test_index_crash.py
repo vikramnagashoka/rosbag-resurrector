@@ -16,12 +16,14 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import pytest
 
 from resurrector.core.dataset import DatasetManager
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest import indexer
 from resurrector.ingest.indexer import BagIndex, index_bag, index_problem
 from resurrector.ingest.scanner import scan_path
 
@@ -166,7 +168,8 @@ def test_only_what_a_dead_program_left_is_deleted(tmp_path):
     dead = subprocess.Popen([sys.executable, "-c", ""])
     dead.wait()
     at_work, theirs = f".index.db.{os.getppid()}-0123abcd.new", [".index.db.new", ".index.db.bak.new", "index.db.1-0.new"]
-    for name in (at_work, *theirs, f".index.db.{dead.pid}-0123abcd.new", f".index.db.{dead.pid}-0123abcd.new.wal"):
+    for name in (at_work, *theirs, f".index.db.{dead.pid}-0123abcd.new", f".index.db.{dead.pid}-0123abcd.new.wal",
+                 f".index.db.{os.getpid()}-0123abcd.new"):  # left by one that had this program's number
         (tmp_path / name).write_text("x")
         (tmp_path / name).touch()
     for name in theirs:
@@ -178,6 +181,20 @@ def test_only_what_a_dead_program_left_is_deleted(tmp_path):
     os.utime(tmp_path / at_work, (1, 1))
     BagIndex(tmp_path / "index.db").close()
     assert {p.name for p in tmp_path.iterdir()} == {"index.db", *theirs}
+
+
+def test_on_windows_no_program_is_asked(tmp_path, monkeypatch):
+    # Would catch: os.kill(pid, 0) there, which is a Ctrl-C for the program that has the number.
+    left = tmp_path / ".index.db.1-0123abcd.new"
+    left.touch()
+    with monkeypatch.context() as m:
+        m.setattr(indexer.os, "kill", lambda *a: pytest.fail("killed"))
+        m.setattr(indexer, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+        indexer._sweep(tmp_path / "index.db")
+        assert left.exists()
+        os.utime(left, (1, 1))
+        indexer._sweep(tmp_path / "index.db")
+    assert not left.exists()
 
 
 def test_a_folder_that_cannot_be_listed_gets_its_index_whole_too(tmp_path, monkeypatch):

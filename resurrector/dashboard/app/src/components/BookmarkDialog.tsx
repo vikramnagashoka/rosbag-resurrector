@@ -3,7 +3,7 @@ import { useDialog } from '../lib/useDialog'
 
 interface Props {
   at: number            // seconds from the bag's start, to change here
-  lastSec: number       // the bag's last second
+  lastSec: number | null  // the bag's last second; null when its file changed since the scan
   topic: string | null  // null: the note is about the whole bag
   onSave: (sec: number, text: string) => void
   onClose: () => void
@@ -34,7 +34,7 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
   const [text, setText] = useState('')
   // Untouched, it's the message's own time, to more digits than are shown.
   const sec = time === at.toFixed(3) ? at : time.trim() === '' ? NaN : Number(time)
-  const inBag = sec === at || (sec >= 0 && sec <= lastSec + 0.0005)   // the end as it's written below
+  const inBag = sec >= 0 && sec <= (lastSec ?? Infinity) + 0.0005   // the end as it's written below
   const ready = inBag && text.trim() !== ''
   return (
     <div
@@ -77,7 +77,7 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
           {' '}s from the bag&apos;s start{topic && <>, on <span style={{ color: '#58a6ff' }}>{topic}</span></>}
           {!inBag && (
             <div role="alert" style={{ color: '#f85149', marginTop: 6 }}>
-              Type a time from 0 to {lastSec.toFixed(3)} s.
+              Type a time from 0 {lastSec === null ? 's on' : `to ${lastSec.toFixed(3)} s`}.
             </div>
           )}
         </div>

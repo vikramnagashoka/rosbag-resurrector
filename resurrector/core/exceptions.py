@@ -1040,7 +1040,7 @@ class DamagedBagError(UnreadableBagError):
             rest = (f" The rest of it still reads, with a time range that leaves {'those parts' if self.parts[1:] else 'that part'} "
                     f"out {how}." if self.all_parts else
                     f" A time range that leaves that part out {how} still reads, unless there is more damage: "
-                    f"`{command_line('health', str(path))}` names all of it.")
+                    f"`{command_line('health', Path(path))}` names all of it.")
         super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
 
     def together_with(self, others: list[DamagedBagError]) -> DamagedBagError:

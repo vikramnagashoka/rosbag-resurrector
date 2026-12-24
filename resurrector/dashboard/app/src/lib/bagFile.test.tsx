@@ -7,18 +7,23 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('plotly.js-cartesian-dist-min', () => ({ default: {} }))
 vi.mock('react-plotly.js', () => ({ default: () => null }))
-import { api, type Bag } from '../api'
+import { api, ApiError, type Bag } from '../api'
 import { ErrorToastProvider } from '../ErrorToast'
+import { NOTHING_LEFT_OUT } from '../exportPresetFixtures'
+import BookmarkDialog from '../components/BookmarkDialog'
 import DensityRibbon from '../components/DensityRibbon'
+import ClassicExportDialog from '../components/ExportDialog'
 import ExplainPanel from '../components/ExplainPanel'
 import ImageViewer from '../components/ImageViewer'
 import Messages from '../components/Messages'
 import SceneViewer from '../components/SceneViewer'
 import SyncView from '../components/SyncView'
 import TransformEditor from '../components/TransformEditor'
+import TrimExportPopover from '../components/TrimExportPopover'
 import CellFeed from '../notebook/CellFeed'
 import PlotCell from '../notebook/cells/PlotCell'
 import TransformCell from '../notebook/cells/TransformCell'
+import NotebookExportDialog from '../notebook/ExportDialog'
 import NotebookWorkspace from '../notebook/NotebookWorkspace'
 import type { Cell } from '../notebook/types'
 import Explorer from '../pages/Explorer'
@@ -303,10 +308,13 @@ it('a camera’s frames are counted and timed again', async () => {
   const { rerender } = render(on(view()))
   await settle()
   expect(screen.getByText(/^frame 0 \/ 4 at 1\.0+s/)).toBeTruthy()
-  vi.mocked(api.getCameraFrameTime).mockResolvedValue({ t_sec: 7, frames: 3 } as never)
+  let answer: (r: never) => void
+  vi.mocked(api.getCameraFrameTime).mockReturnValue(new Promise(done => { answer = done }))
   file = '2'
   rerender(on(view()))
   await settle()
+  expect(screen.queryByText(/can’t be shown/)).toBeNull()   // the old file's count says nothing about this one
+  await act(async () => answer({ t_sec: 7, frames: 3 } as never))
   expect(screen.getByText(/^frame 0 \/ 2 at 7\.0+s/)).toBeTruthy()
 })
 
@@ -367,6 +375,95 @@ it('a transform picked while the columns load is not put back', async () => {
   rerender(on(<TransformCell bagId={1} topic="/a" op="abs" onPatch={onPatch} />))
   await act(async () => answer(answers.getTopicSeries() as never))
   expect(onPatch.mock.calls).toEqual([[{ op: 'abs', column: 'data' }]])
+})
+
+describe('a dialog that is open when its topics or fields go', () => {
+  it.each([['classic', ClassicExportDialog], ['notebook', NotebookExportDialog]])('%s export: takes the topics there are', async (_, Dialog) => {
+    // Would catch: "Topics (3 of 2 selected)" and an export that is refused
+    // for a topic with no box to untick.
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue([])
+    const send = vi.spyOn(api, 'exportBag').mockResolvedValue({ status: 'completed', output_path: '/out', ...NOTHING_LEFT_OUT })
+    const dialog = (names: string[]) => on(<Dialog bagId={1} availableTopics={names} imageTopics={[]} onClose={() => {}} />)
+    const { rerender } = render(dialog(['/a', '/b', '/c']))
+    await settle()
+    const sent = async (names: string[]) => {
+      rerender(dialog(names))
+      fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+      await settle()
+      return send.mock.lastCall![1].topics
+    }
+    expect(await sent(['/a', '/c', '/new'])).toEqual(['/a', '/c', '/new'])   // all were ticked: all are
+    fireEvent.click(screen.getByLabelText('/a'))
+    expect(await sent(['/a', '/c', '/new'])).toEqual(['/c', '/new'])
+    expect(await sent(['/a', '/c', '/other'])).toEqual(['/c'])
+    expect(screen.getByText(/Topics \(1 of 3/)).toBeTruthy()
+    fireEvent.click(screen.getByLabelText('/a'))
+    expect(await sent(['/a', '/c', '/other'])).toEqual(['/c', '/a'])
+    fireEvent.click(screen.getByRole('button', { name: 'None' }))
+    fireEvent.click(screen.getByLabelText('/other'))
+    expect(await sent(['/a', '/c', '/other'])).toEqual(['/other'])
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    expect(await sent(['/a', '/c'])).toEqual(['/a', '/c'])
+  })
+
+  it('trim: takes the topics there are', async () => {
+    const send = vi.spyOn(api, 'trimRange').mockResolvedValue({ output: '/out', ...NOTHING_LEFT_OUT } as never)
+    const popover = (names: string[]) => on(
+      <TrimExportPopover bagId={1} startSec={0} endSec={1} availableTopics={names} onClose={() => {}} />)
+    const { rerender } = render(popover(['/a', '/b', '/c']))
+    rerender(popover(['/a', '/c']))
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await settle()
+    expect(send.mock.lastCall![1].topics).toEqual(['/a', '/c'])
+  })
+
+  it('transform: takes a field there is', async () => {
+    // Would catch: "no such column" under a menu that shows another one.
+    const dialog = (names: string[]) => on(
+      <TransformEditor bagId={1} topic="/a" numericColumns={names} onSave={() => {}} onClose={() => {}} />)
+    const { rerender } = render(dialog(['x', 'y']))
+    await settle()
+    fireEvent.change(screen.getByLabelText('Column'), { target: { value: 'y' } })
+    const of = async (names: string[]) => {
+      rerender(dialog(names))
+      await settle()
+      return vi.mocked(api.previewTransform).mock.lastCall![0].column
+    }
+    expect(await of(['x', 'y'])).toBe('y')
+    expect(await of([])).toBe('y')           // not known yet
+    expect(await of(['x', 'z'])).toBe('x')
+    expect((screen.getByLabelText('Column') as HTMLSelectElement).value).toBe('x')
+  })
+
+  it('query: offers no field of a file that can’t be read', async () => {
+    const cell = () => feed({ type: 'query', expression: '' })
+    const { rerender } = render(on(cell()))
+    await settle()
+    expect(screen.getByTitle(/^Insert/)).toBeTruthy()
+    vi.mocked(api.getTopicSeries).mockRejectedValue(new Error('There is no file.'))
+    file = '2'
+    rerender(on(cell()))
+    await settle()
+    expect([screen.queryByTitle(/^Insert/), screen.getByRole('alert').textContent]).toEqual([null, 'There is no file.'])
+  })
+
+  it('bookmark: only at a time the recording has', () => {
+    // Would catch: a note at 12 s of a recording that now ends at 5 s.
+    const onSave = vi.fn()
+    const dialog = (lastSec: number | null) => <BookmarkDialog at={12.00049} lastSec={lastSec} topic={null} onSave={onSave} onClose={() => {}} />
+    const { rerender } = render(dialog(12))
+    fireEvent.change(screen.getByLabelText('Note'), { target: { value: 'a bump' } })
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement
+    expect([save.disabled, screen.queryByRole('alert')]).toEqual([false, null])
+    rerender(dialog(5))
+    expect([save.disabled, screen.getByRole('alert').textContent]).toEqual([true, 'Type a time from 0 to 5.000 s.'])
+    rerender(dialog(null))     // changed since the scan: only the server knows where it ends
+    expect(save.disabled).toBe(false)
+    fireEvent.click(save)
+    expect(onSave).toHaveBeenCalledWith(12.00049, 'a bump')
+    fireEvent.change(screen.getByLabelText('Time (sec)'), { target: { value: '-1' } })
+    expect(screen.getByRole('alert').textContent).toBe('Type a time from 0 s on.')
+  })
 })
 
 describe('a page', () => {
@@ -443,6 +540,41 @@ describe('a page', () => {
     expect(screen.queryByLabelText('Derived series')).toBeNull()
   })
 
+  it('the Explorer closes what was open on it, for good', async () => {
+    // Would catch: the Transform dialog or the explanation, back by itself on
+    // the next topic that is opened.
+    vi.mocked(api.listAnnotations).mockResolvedValue({ annotations: [
+      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
+    for (const open of ['Transform…', 'Explain ✨']) {
+      file = '1'; topics = ['/a', '/b']
+      at('/classic/bag/1?topic=%2Fa&start=0&end=2')
+      await settle()
+      const about = () => [screen.queryByLabelText('Column'), screen.queryByText(/^about file/)].filter(Boolean).length
+      fireEvent.click(screen.getByText(open))
+      await settle()
+      expect(about(), open).toBe(1)
+      file = '2'; topics = ['/c']
+      await back()
+      expect(about(), open).toBe(0)
+      fireEvent.click(screen.getByText('look here'))   // opens /c, with a window
+      await settle()
+      expect(about(), open).toBe(0)
+      cleanup()
+    }
+  })
+
+  it('the Explorer lets the server say where a changed recording ends', async () => {
+    at('/classic/bag/1?topic=%2Fa')
+    await settle()
+    const type = (value: string) => fireEvent.change(screen.getByLabelText('Time (sec)'), { target: { value } })
+    fireEvent.click(screen.getAllByRole('button', { name: /Add bookmark/ })[0])
+    type('9')
+    expect(screen.getByText('Type a time from 0 to 2.000 s.')).toBeTruthy()
+    file = '2'; changed = true
+    await back()
+    expect(screen.queryByText(/^Type a time/)).toBeNull()
+  })
+
   it('the Explorer opens the next topic from its start', async () => {
     at('/classic/bag/1?topic=%2Fa&start=0&end=1')
     await settle()
@@ -460,6 +592,19 @@ describe('a page', () => {
     file = '2'
     await back()
     expect(screen.getByText('52/100')).toBeTruthy()
+    const shown = () => [screen.queryByText(/^5.\/100/)?.textContent, screen.queryByRole('alert')?.textContent]
+    vi.mocked(api.getBagHealth).mockRejectedValue(new ApiError(503, 'The index is busy.', ''))
+    file = '3'
+    await back()
+    expect(shown()).toEqual(['52/100', undefined])
+    vi.mocked(api.getBagHealth).mockRejectedValue(new ApiError(422, 'It was cut off.', ''))
+    await back()
+    expect(shown()).toEqual([undefined, expect.stringContaining('It was cut off.')])
+    // Would catch: the reason still there once the copy is done.
+    vi.mocked(api.getBagHealth).mockImplementation(async () => answers.getBagHealth() as never)
+    file = '4'
+    await back()
+    expect(shown()).toEqual(['54/100', undefined])
   })
 
   it('Compare runs overlays the new file, with the offsets that were typed', async () => {

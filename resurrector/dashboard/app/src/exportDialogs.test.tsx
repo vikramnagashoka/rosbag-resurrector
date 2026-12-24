@@ -154,6 +154,15 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     renderDialog(Dialog)
     await waitFor(() => expect(screen.getByLabelText('Output directory')).toHaveValue('./export/run_7'))
     fireEvent.click(exportButton())
+    // Another choice of topics is another export: it asks again.
+    await screen.findByRole('button', { name: 'Overwrite' })
+    fireEvent.click(screen.getByLabelText('/imu/data'))
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    fireEvent.click(screen.getByLabelText('/imu/data'))
+    exportBag.mockClear()
+    exportBag.mockRejectedValueOnce(new ApiError(
+      409, { detail: { kind: 'output_in_use', message: '/data/export holds an export of run_1.mcap.' } }, ''))
+    fireEvent.click(exportButton())
     fireEvent.click(await screen.findByRole('button', { name: 'Overwrite' }))
     expect(await screen.findByTestId('export-result')).toBeInTheDocument()
     expect(exportBag.mock.calls.map(([, body]) => [body.output_dir, body.overwrite])).toEqual(

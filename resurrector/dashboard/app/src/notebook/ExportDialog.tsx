@@ -7,7 +7,7 @@ import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
-import { useExport, useExportFolder } from '../lib/useExport'
+import { useExport, useExportFolder, useTicked } from '../lib/useExport'
 import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
@@ -56,7 +56,7 @@ export default function ExportDialog({
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
   const [selectedPreset, setSelectedPreset] = useState('')
-  const [selectedTopics, setSelectedTopics] = useState<string[]>(availableTopics)
+  const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState('')
@@ -73,7 +73,7 @@ export default function ExportDialog({
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics, format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
@@ -100,11 +100,7 @@ export default function ExportDialog({
     if (!p) return
     setFormat(p.format); setSync(p.sync)
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
-    setSelectedTopics(presetTopics(availableTopics, p.topic_filter, imageTopics))
-  }
-
-  function toggleTopic(topic: string) {
-    setSelectedTopics(prev => prev.includes(topic) ? prev.filter(t => t !== topic) : [...prev, topic])
+    tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
 
   const presetMeta = selectedPreset ? presets.find(p => p.name === selectedPreset) : null
@@ -237,12 +233,12 @@ export default function ExportDialog({
         <div className="nb-modal-field">
           <span>
             Topics ({selectedTopics.length} of {availableTopics.length}){' '}
-            <AllOrNone onAll={() => setSelectedTopics(availableTopics)} onNone={() => setSelectedTopics([])} />
+            <AllOrNone onAll={() => tick(null)} onNone={() => tick([])} />
           </span>
           <div className="nb-export-topics">
             {availableTopics.map(topic => (
               <label key={topic} className="nb-export-topic">
-                <input type="checkbox" checked={selectedTopics.includes(topic)} onChange={() => toggleTopic(topic)} />
+                <input type="checkbox" checked={selectedTopics.includes(topic)} onChange={() => toggle(topic)} />
                 {topic}
               </label>
             ))}

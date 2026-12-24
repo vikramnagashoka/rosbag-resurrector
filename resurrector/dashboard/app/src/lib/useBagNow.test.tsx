@@ -99,3 +99,55 @@ it('asks about every bag on the page, and tells once', async () => {
   await back()
   expect(onOther).toHaveBeenCalledTimes(2)
 })
+
+it('after a change it asks until the file stays as it is', async () => {
+  // Would catch: half a recording on the page for good, because it was still
+  // being copied when the page got the focus.
+  let file = 1
+  const ask = vi.spyOn(api, 'getBag').mockImplementation(async () => bag({ file: String(file) }))
+  const onOther = vi.fn()
+  function Follows() {
+    const [held, setHeld] = React.useState(bag())
+    useBagNow([held], () => { onOther(); setHeld(bag({ file: String(file) })) })
+    return null
+  }
+  const { unmount } = render(<Follows />)
+  const asked = () => { const n = ask.mock.calls.length; ask.mockClear(); return n }
+  await back()
+  await wait(300_000)
+  expect(asked()).toBe(1)              // nothing changed: nothing to follow
+
+  file = 2
+  await back()
+  asked()
+  file = 3
+  await wait(4_900)
+  expect([asked(), onOther.mock.calls.length]).toEqual([0, 1])
+  await wait(100)
+  expect([asked(), onOther.mock.calls.length]).toEqual([1, 2])
+  file = 4
+  await wait(9_900)                    // twice as long each time
+  expect(asked()).toBe(0)
+  await wait(100)
+  expect([asked(), onOther.mock.calls.length]).toEqual([1, 3])
+  await wait(300_000)
+  expect([asked(), onOther.mock.calls.length]).toEqual([1, 3])
+
+  // A recording that goes on: once a minute at most.
+  const goesOn = window.setInterval(() => { file++ }, 1_000)
+  for (let i = 0; i < 3; i++) { file++; await back() }   // one of them follows it, not three
+  await wait(300_000)
+  asked()
+  await wait(600_000)
+  expect(asked()).toBe(10)
+  const seen = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  await wait(600_000)
+  expect(asked()).toBe(0)
+  seen.mockReturnValue('visible')
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(asked()).toBe(1)
+  unmount()
+  await wait(300_000)
+  expect(asked()).toBe(0)
+  window.clearInterval(goesOn)
+})

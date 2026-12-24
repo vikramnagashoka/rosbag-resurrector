@@ -78,3 +78,16 @@ it('keeps the robot model that was loaded', async () => {
   await answered()
   expect(screen.getByText('auto-loaded from /robot_description')).toBeTruthy()
 })
+
+it('ends where a shorter recording ends', async () => {
+  // Would catch: a time past the end, which shows a scene with nothing in it.
+  const at = (sec: number, file: string) => (
+    <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={sec} bagStartNs={0} /></BagFile.Provider>)
+  const { rerender } = render(at(20, '1'))
+  await answered()
+  fireEvent.change(screen.getByLabelText(/^Time/), { target: { value: '12' } })
+  rerender(at(5, '2'))
+  await answered()
+  expect(screen.getByText('5.00s')).toBeTruthy()
+  expect(vi.mocked(api.getScenePointCloud).mock.lastCall![2]!.timeNs).toBe(5e9)
+})
