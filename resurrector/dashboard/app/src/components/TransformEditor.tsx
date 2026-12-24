@@ -18,11 +18,11 @@ import {
   TransformPreviewResponse,
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
-import { count } from '../lib/format'
-import { resultLine } from '../lib/plotSeries'
+import { count, fmtValue } from '../lib/format'
+import { resultLine, VALUE_AXIS } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
 import { useDialog } from '../lib/useDialog'
-import { OP_PARAM } from '../notebook/types'
+import { enterNumber, OP_PARAM, typedNumber } from '../notebook/types'
 
 interface Props {
   bagId: number
@@ -67,9 +67,10 @@ export default function TransformEditor({
   // Common-mode state
   const [op, setOp] = useState<TransformOp>('derivative')
   const [column, setColumn] = useState<string>(initialColumn)
-  const [params, setParams] = useState<Record<string, number>>({})
+  const [params, setParams] = useState<Record<string, string>>({})
   const param = OP_PARAM[op]
-  const paramValue = param ? params[param.name] ?? param.initial : 0
+  const typed = param ? params[param.name] ?? String(param.initial) : '0'
+  const paramValue = typedNumber(typed)
 
   // Expression-mode state
   const [expression, setExpression] = useState(
@@ -82,8 +83,9 @@ export default function TransformEditor({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const missing = tab === 'common' && param && paramValue === null ? enterNumber(param) : null
   const request = tab === 'common'
-    ? { bag_id: bagId, topic, op, column, params: param ? { [param.name]: paramValue } : {} }
+    ? { bag_id: bagId, topic, op, column, params: param ? { [param.name]: paramValue ?? 0 } : {} }
     : { bag_id: bagId, topic, expression }
 
   const latest = useRef(0)   // a slow answer to older inputs must not win
@@ -105,6 +107,7 @@ export default function TransformEditor({
   // Auto-preview when inputs change; debounce 350ms so typing in
   // expression mode doesn't fire a request per keystroke.
   useEffect(() => {
+    if (missing) return
     const timer = setTimeout(runPreview, 350)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,7 +116,7 @@ export default function TransformEditor({
   // One value for the whole topic (a mean, a count) is not a line.
   const scalar = preview?.scalar !== undefined
   const line = useMemo(() => (preview && !scalar ? resultLine(preview) : null), [preview, scalar])
-  const canSave = !!line && !error && previewed === JSON.stringify(request) && line.v.some(v => v !== null)
+  const canSave = !!line && !error && !missing && previewed === JSON.stringify(request) && line.v.some(v => v !== null)
 
   function handleSave() {
     if (!line || !canSave) return
@@ -217,11 +220,11 @@ export default function TransformEditor({
                 <span style={{ fontSize: 13, color: '#8b949e' }}>{PARAM_LABELS[op] ?? param.label}</span>
                 <input
                   type="number"
-                  value={paramValue}
+                  value={typed}
                   step={param.step}
                   min={param.min}
                   max={param.max}
-                  onChange={e => setParams(prev => ({ ...prev, [param.name]: Number(e.target.value) }))}
+                  onChange={e => setParams(prev => ({ ...prev, [param.name]: e.target.value }))}
                   style={{ ...inputStyle, width: 120, marginTop: 4 }}
                 />
               </label>
@@ -269,13 +272,15 @@ export default function TransformEditor({
             <span style={{ fontSize: 12, color: '#8b949e' }}>Preview</span>
             {loading && <span style={{ fontSize: 11, color: '#8b949e' }}>updating…</span>}
           </div>
-          {error ? (
+          {missing ? (
+            <div role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>{missing}</div>
+          ) : error ? (
             <div role="alert" style={{ color: '#f85149', fontSize: 12, padding: 8 }}>
               {error}
             </div>
           ) : preview && scalar ? (
             <div style={{ color: '#e1e4e8', fontSize: 13, padding: 8 }}>
-              {preview.label} = {String(preview.scalar ?? 'no value')}
+              {preview.label} = {typeof preview.scalar === 'number' ? fmtValue(preview.scalar) : String(preview.scalar ?? 'no value')}
               <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
                 One value for {preview.total === 1 ? 'the one message' : `all ${count(preview.total, 'message')}`}, so there is no line to add.
               </div>
@@ -307,7 +312,7 @@ export default function TransformEditor({
                   gridcolor: '#21262d', color: '#8b949e',
                   title: { text: "seconds from the bag's start", font: { size: 10 } },
                 },
-                yaxis: { gridcolor: '#21262d', color: '#8b949e' },
+                yaxis: { gridcolor: '#21262d', color: '#8b949e', ...VALUE_AXIS },
                 showlegend: false,
               }}
               style={{ width: '100%' }}

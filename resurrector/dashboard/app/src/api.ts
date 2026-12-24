@@ -172,6 +172,7 @@ export interface TopicSeriesResponse {
   first_sec: number | null    // when the topic runs, in the whole bag
   last_sec: number | null
   left_out: Record<string, string>  // message fields with no column, and what they hold
+  damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   series: Record<string, SeriesLine>
 }
 

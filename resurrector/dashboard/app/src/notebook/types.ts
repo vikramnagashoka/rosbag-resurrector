@@ -121,6 +121,13 @@ export const OP_PARAM: Record<string, OpParam | undefined> = {
   shift: { name: 'periods', label: 'Periods', initial: 1, step: 1 },
 }
 
+// What's typed for an op's number, or null: an empty field isn't a 0.
+export function typedNumber(typed: string): number | null {
+  const n = Number(typed)
+  return typed.trim() && Number.isFinite(n) ? n : null
+}
+export const enterNumber = (param: OpParam) => `Enter a number for ${param.label}.`
+
 // The mono command string shown in each cell header. Mirrors the
 // pandas-like API the cell represents; the command bar reads it back
 // (parseCommand in commands.ts).

@@ -4,7 +4,7 @@
 // timestamp doesn't fit a JavaScript number.
 
 import type { SeriesLine, TransformPreviewResponse } from '../api'
-import { count } from './format'
+import { count, fmtValue } from './format'
 
 export interface Line extends SeriesLine {
   label: string
@@ -73,6 +73,12 @@ export function defaultColumn(lines: Line[]): string | undefined {
   })
   return (varies ?? ranked[0])?.label
 }
+
+// fmtValue's numbers on a Plotly axis: 0.0002 and 12,000, not 200μ and 12k.
+export const VALUE_AXIS = { exponentformat: 'e', minexponent: 6, separatethousands: true } as const
+
+// A trace's values as its hover box writes them, with %{customdata}.
+export const hoverValues = ({ v }: SeriesLine) => v.map(fmtValue)
 
 // A value with a gap on both sides. A line can't show it; a dot can.
 export function hasLonePoint({ v }: SeriesLine): boolean {

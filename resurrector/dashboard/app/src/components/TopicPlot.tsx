@@ -31,7 +31,7 @@ import Plot from 'react-plotly.js'
 import Plotly from 'plotly.js-cartesian-dist-min'
 import { api, Annotation } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { hasLonePoint, Line } from '../lib/plotSeries'
+import { hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useDialog } from '../lib/useDialog'
 
 interface Props {
@@ -98,7 +98,8 @@ export default function TopicPlot({
         y: s.v,
         xaxis: 'x',
         yaxis: i === 0 ? 'y' : `y${i + 1}`,
-        hovertemplate: `<b>${s.label}</b><br>t=%{x:.3f}s<br>v=%{y:.4f}<extra></extra>`,
+        customdata: hoverValues(s),
+        hovertemplate: `<b>${s.label}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
         line: { width: 1.2 },
       })),
       // Derived series live in their own subplot at the bottom so they
@@ -112,7 +113,8 @@ export default function TopicPlot({
         y: s.v,
         xaxis: 'x',
         yaxis: `y${series.length + i + 1}`,
-        hovertemplate: `<b>${s.label} (derived)</b><br>t=%{x:.3f}s<br>v=%{y:.4f}<extra></extra>`,
+        customdata: hoverValues(s),
+        hovertemplate: `<b>${s.label} (derived)</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
         line: { width: 1.2, dash: 'dot' as const },
       })),
     ]
@@ -143,6 +145,7 @@ export default function TopicPlot({
         zerolinecolor: '#30363d',
         color: '#8b949e',
         automargin: true,
+        ...VALUE_AXIS,
       }
     })
     // Derived series occupy the bottom slots.
@@ -158,6 +161,7 @@ export default function TopicPlot({
         zerolinecolor: '#30363d',
         color: '#a371f7',
         automargin: true,
+        ...VALUE_AXIS,
       }
     })
     // Translate annotations to shapes (vertical dashed lines).

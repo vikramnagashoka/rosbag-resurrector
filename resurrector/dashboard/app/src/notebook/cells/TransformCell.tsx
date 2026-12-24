@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
 import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
-import { OP_PARAM } from '../types'
+import { fmtValue } from '../../lib/format'
+import { enterNumber, OP_PARAM, typedNumber } from '../types'
 import LineChart from './LineChart'
 import { Tabs, type TabItem } from '../Tabs'
 
@@ -58,6 +59,11 @@ export default function TransformCell({
   const curOp = (op as TransformOp) ?? 'derivative'
   const param = OP_PARAM[curOp]
   const paramValue = param ? params?.[param.name] ?? param.initial : 0
+  // The number's text while it isn't one (emptied, to type another). The cell
+  // keeps the last number.
+  const [typed, setTyped] = useState<string | null>(null)
+  useEffect(() => { setTyped(null) }, [curOp])
+  const missing = mode === 'common' && param && typed !== null ? enterNumber(param) : null
 
   // The topic's numeric columns, signals first. It opens on one whose values
   // change, not on header.stamp_sec.
@@ -147,7 +153,7 @@ export default function TransformCell({
             <span>Column</span>
             <select value={column ?? ''} onChange={e => onPatch({ column: e.target.value })}>
               {colErr && <option value="">couldn’t load</option>}
-              {columns == null && <option value="">loading…</option>}
+              {columns == null && !colErr && <option value="">loading…</option>}
               {columns?.length === 0 && <option value="">no numeric columns</option>}
               {unknown && <option value={column}>{column} (not in this topic)</option>}
               {columns?.map(c => <option key={c} value={c}>{c}</option>)}
@@ -157,8 +163,12 @@ export default function TransformCell({
             <label className="nb-tf-field nb-tf-param">
               <span>{param.label}</span>
               <input
-                type="number" step={param.step} min={param.min} max={param.max} value={paramValue}
-                onChange={e => onPatch({ params: { ...params, [param.name]: Number(e.target.value) } })}
+                type="number" step={param.step} min={param.min} max={param.max} value={typed ?? paramValue}
+                onChange={e => {
+                  const n = typedNumber(e.target.value)
+                  setTyped(n === null ? e.target.value : null)
+                  if (n !== null) onPatch({ params: { ...params, [param.name]: n } })
+                }}
               />
             </label>
           )}
@@ -180,10 +190,10 @@ export default function TransformCell({
       </Tabs>
 
       <div className="nb-tf-preview">
-        {error || colErr || unknown ? (
-          <div className="nb-cell-loading" role="alert">{error ?? colErr ?? unknown}</div>
+        {missing || error || colErr || unknown ? (
+          <div className="nb-cell-loading" role="alert">{missing ?? error ?? colErr ?? unknown}</div>
         ) : preview && preview.scalar !== undefined ? (
-          <div className="nb-query-scalar">{preview.label} = {String(preview.scalar ?? 'no value')}</div>
+          <div className="nb-query-scalar">{preview.label} = {typeof preview.scalar === 'number' ? fmtValue(preview.scalar) : String(preview.scalar ?? 'no value')}</div>
         ) : preview && !hasValues ? (
           <div className="nb-cell-loading">The result holds no values: every message is missing one, or gives NaN.</div>
         ) : preview ? (

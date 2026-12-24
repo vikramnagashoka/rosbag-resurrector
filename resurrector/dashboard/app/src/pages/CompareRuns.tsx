@@ -16,7 +16,8 @@ import Plot from 'react-plotly.js'
 import { api, Bag, bagLabel, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { defaultColumn, hasLonePoint, isClockName, Line } from '../lib/plotSeries'
+import { fmtValue } from '../lib/format'
+import { defaultColumn, hasLonePoint, hoverValues, isClockName, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useLoad } from '../lib/useLoad'
 
 const TRACE_COLORS = [
@@ -268,7 +269,8 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
     x: t,
     y: v,   // a missing value is null, which is a gap
     line: { color: colorOf(i), width: 1.4 },
-    hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{y:.4f}<extra></extra>`,
+    customdata: hoverValues({ t, v }),
+    hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
   return (
@@ -315,7 +317,8 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
           y: diffLine.v,
           line: { color: DIFF_COLOR, width: 1.4, dash: 'dash' as const },
           yaxis: 'y2',
-          hovertemplate: '<b>diff</b><br>t=%{x:.3f}s<br>Δv=%{y:.4f}<extra></extra>',
+          customdata: hoverValues(diffLine),
+          hovertemplate: '<b>diff</b><br>t=%{x:.3f}s<br>Δv=%{customdata}<extra></extra>',
         }] : traces}
         layout={{
           autosize: true,
@@ -338,8 +341,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
             color: '#8b949e',
             gridcolor: '#30363d',
             automargin: true,
-            // Huge values (e.g. nanosec timestamps) read 1.7×10⁹, not 1.7B.
-            exponentformat: 'power',
+            ...VALUE_AXIS,
           },
           yaxis2: {
             title: { text: 'diff', standoff: 12, font: { color: DIFF_COLOR } },
@@ -350,7 +352,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
             automargin: true,
             rangemode: 'tozero',
             range: equal ? [-size / 100, size / 100] : undefined,
-            exponentformat: 'power',
+            ...VALUE_AXIS,
           },
           legend: { orientation: 'h', y: -0.15 },
           hovermode: 'x unified',
@@ -414,7 +416,6 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
 // a null row is a bag without the column.
 function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | null)[] | null }) {
   const cell: React.CSSProperties = { padding: '4px 8px', textAlign: 'right' }
-  const value = (v: number | null) => (v === null ? '—' : v.toExponential(3))
   return (
     <div style={{ marginTop: 12, overflow: 'auto' }}>
       <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 12 }}>
@@ -441,7 +442,7 @@ function StatsTable({ labels, stats }: { labels: string[]; stats: (FieldStats | 
                       {s.count.toLocaleString('en-US')}
                       {s.missing + s.infinite > 0 && ` of ${(s.count + s.missing + s.infinite).toLocaleString('en-US')}`}
                     </td>
-                    {[s.mean, s.min, s.max, s.std].map((v, j) => <td key={j} style={cell}>{value(v)}</td>)}
+                    {[s.mean, s.min, s.max, s.std].map((v, j) => <td key={j} style={cell}>{fmtValue(v)}</td>)}
                   </>
                 )}
               </tr>
