@@ -384,6 +384,17 @@ class TestBagsAContractCantRead:
         assert "1 of 2 bags couldn't be read" in r.stderr
         assert "/imu/data" in load_contract(tmp_dir / "c.yaml").topics
 
+    def test_init_keeps_a_contract_that_is_there(self, tmp_dir, good_bags):
+        # Would catch: a second `contract init` replacing the contract edited by hand since the first.
+        contract = tmp_dir / "contract.yaml"
+        assert _cli("init", good_bags[0], "-o", contract).exit_code == 0
+        contract.write_text("edited: by hand")
+        r = _cli("init", good_bags[0], "-o", contract)
+        assert r.exit_code == 1 and f"{contract} already exists. Pass --overwrite" in r.stderr
+        assert contract.read_text() == "edited: by hand"
+        assert _cli("init", good_bags[0], "-o", contract, "--overwrite").exit_code == 0
+        assert "topics:" in contract.read_text()
+
     def test_init_with_no_bag_writes_nothing(self, tmp_dir):
         (tmp_dir / "empty").mkdir()
         r = _cli("init", tmp_dir / "empty", "-o", tmp_dir / "c.yaml")

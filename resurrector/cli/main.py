@@ -14,10 +14,10 @@ from rich.markup import escape as rich_escape
 
 from resurrector.cli.app import App
 from resurrector.cli.console import Console
-from resurrector.cli.errors import damaged_index, os_reason as _os_reason
+from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import writing
+from resurrector.cli.writing import file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 
 app = App(
@@ -91,12 +91,15 @@ def _try_bag(path: Path, use=None):
         bf.metadata  # reads the MCAP summary, where an unreadable file fails
         return (use(bf) if use else bf), ""
     except (FileNotFoundError, ResurrectorError) as e:  # these name the bag themselves
+        show_traceback(e)
         return None, str(e)
     except (NotImplementedError, ValueError) as e:
         # Already says what's wrong (an unsupported extension, a folder).
+        show_traceback(e)
         return None, f"Can't read {path}: {e}"
     except OSError as e:
         # Permission denied: name the file, which may be inside a bag folder.
+        show_traceback(e)
         return None, f"Can't read {e.filename or path}: {_os_reason(e)}"
 
 
@@ -112,6 +115,13 @@ def _say_not_ignored(asked: list[str] | None, found: Iterable[str]) -> None:
     if missing := [t for t in asked or [] if t not in set(found)]:
         err_console.print(f"[yellow]No bag has the topic {rich_escape(', '.join(missing))}, "
                           "so --ignore-topic left nothing out for it.[/yellow]", highlight=False)
+
+
+def _title(path: Path, bf) -> str:
+    """The name of the bag asked for: ``run.bag``, not its MCAP copy ``run.bag.mcap``."""
+    from resurrector.ingest.convert import needs_conversion
+
+    return path.resolve().name if needs_conversion(path) else bf.metadata.path.name
 
 
 def _say_skipped(p: Path, e: OSError) -> None:
@@ -158,28 +168,6 @@ def _db_flag(db: Path | None) -> str:
     return f" --db {shlex.quote(str(db))}" if db else ""
 
 
-def _index_reason(path: Path, e: Exception) -> str:
-    """Why DuckDB couldn't open the index at ``path``, and what to do."""
-    from resurrector.ingest.indexer import index_holder
-
-    from resurrector.core.paths import default_index_path
-
-    if isinstance(e, OSError):
-        # Its folder couldn't be created.
-        return f"{_os_reason(e)}. Pass an index in a folder you can write to with --db."
-    msg = str(e)
-    who = index_holder(e)
-    if who:
-        return (f"{who} has it open, such as a Python session or a dataset export. "
-                f"Try again when it's done, or pass another index with --db.")
-    if path.is_dir():
-        return (f"it's a folder. Pass an index file with --db, "
-                f"e.g. --db {shlex.quote(str(path / 'index.db'))}.")
-    if damage := damaged_index(path, e, _db_flag(None if path == default_index_path() else path)):
-        return ". ".join(damage)
-    return (msg.removeprefix("IO Error: ").splitlines() or [type(e).__name__])[0]
-
-
 # How long a command waits for an index another program has open: on its way
 # in, and with a bag already read (minutes, for a big one) and only its row to write.
 _INDEX_WAIT_SEC = 2.0
@@ -192,35 +180,41 @@ def _db_path(db: Path | None) -> Path:
     return Path(db) if db else default_index_path()
 
 
-def _open_db(cls, db: Path | None, **options):
+def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | None = None):
     """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
     one-line error on stderr and exit 1 when its DuckDB file can't be
-    opened: locked by another process, a folder, damaged, not a DuckDB file."""
+    opened: locked by another process, a folder, damaged, not a DuckDB file.
+
+    ``create_with`` is for a command that has nothing to do in a new index:
+    the command that makes one. A ``--db`` that isn't there is then most
+    likely a typo, and an error; the default index not being there yet is an
+    empty one, in memory so that no file is left.
+    """
     import duckdb
 
+    if create_with and not _db_path(db).exists():
+        if db:
+            raise _stop(f"No index at {db}. To make one: resurrector {create_with}{_db_flag(db)}")
+        db = Path(":memory:")
     try:
-        return cls(db, **options) if db else cls(**options)
+        return cls(db, wait_sec=_INDEX_WAIT_SEC if wait_sec is None else wait_sec)
     except (duckdb.Error, OSError) as e:
-        path = _db_path(db)
-        err_console.print(
-            f"[red]Can't open the index {rich_escape(str(path))}: "
-            f"{rich_escape(_index_reason(path, e))}[/red]"
-        )
-        raise typer.Exit(1)
+        raise _stop(f"Can't open the index {_db_path(db)}: {index_trouble(db, e)}")
 
 
-def _open_index(db: Path | None = None, wait_sec: float = 0.0):
-    """The bag index at ``db`` (default: the user's), via :func:`_open_db`."""
+def _open_index(db: Path | None = None, *, create: bool = False, wait_sec: float | None = None):
+    """The bag index at ``db`` (default: the user's), via :func:`_open_db`.
+    With ``create``, a new one is made when it isn't there."""
     from resurrector.ingest.indexer import BagIndex
 
-    return _open_db(BagIndex, db, wait_sec=wait_sec)
+    return _open_db(BagIndex, db, None if create else "scan FOLDER", wait_sec)
 
 
-def _open_datasets(db: Path | None = None):
+def _open_datasets(db: Path | None = None, *, create: bool = False):
     """A DatasetManager on the index at ``db``, via :func:`_open_db`."""
     from resurrector.core.dataset import DatasetManager
 
-    return _open_db(DatasetManager, db)
+    return _open_db(DatasetManager, db, None if create else "dataset create NAME")
 
 
 # --json on the read commands: one option (json_option), one writer
@@ -279,7 +273,7 @@ def _root_callback(
     pass
 
 
-def _setup_logging(verbose: bool = False, log_file: str | None = None):
+def _setup_logging(verbose: bool = False, log_file: Path | None = None):
     """Initialize logging based on CLI flags. A --log-file that can't be
     opened is a one-line error on stderr and exit 1."""
     from resurrector.logging_config import setup_logging
@@ -318,7 +312,7 @@ def scan(
     verbose: Annotated[bool, typer.Option("--verbose", "-v",
         help="Enable verbose logging. e.g. -v",
     )] = False,
-    log_file: Annotated[Optional[str], typer.Option("--log-file",
+    log_file: Annotated[Optional[Path], typer.Option("--log-file", callback=file_to_write,
         help="Also write a log to a file: every bag that couldn't be read or "
              "indexed, and the final count. -v adds more. e.g. --log-file ./scan.log",
     )] = None,
@@ -342,6 +336,10 @@ def scan(
     Every bag is read to its end for its health score, so a damaged one is
     named here and stays out of the index. Ctrl+C stops the scan and keeps
     the bags indexed so far.
+
+    Exits 0 when at least one bag was indexed or the folder holds none, and
+    1 when every bag failed. `resurrector health` exits 1 when it can't
+    read one of them.
 
     Pre-builds the frame-offset cache for image topics during indexing,
     so the dashboard's ImageViewer and semantic search thumbnails are
@@ -383,7 +381,7 @@ def scan(
 
     # Open only while a bag is written, never while one is read: that takes
     # minutes, and the dashboard and other commands need the index meanwhile.
-    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
+    _open_index(db, create=True).close()
     failed = skipped
     indexed = 0
     try:
@@ -396,14 +394,14 @@ def scan(
                     indexed += 1
                 except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
                     raise KeyboardInterrupt from None
-                except duckdb.IOException as e:  # the next bag couldn't be written either
-                    err_console.print(f"[red]Can't write to the index: "
-                                      f"{rich_escape(_index_reason(_db_path(db), e))}[/red]")
-                    err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
-                                      "run it again for the rest.[/yellow]")
-                    raise typer.Exit(1)
                 except Exception as e:
+                    if about_the_index(e):  # the next bag couldn't be written either
+                        err_console.print(f"[red]Can't write to the index: {rich_escape(index_trouble(db, e))}[/red]")
+                        err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
+                                          "run it again for the rest.[/yellow]")
+                        raise typer.Exit(1)
                     failed += 1
+                    show_traceback(e)
                     err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
                                       f"{rich_escape(bag_problem(e))}[/red]")
                     _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
@@ -412,7 +410,7 @@ def scan(
         console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); run it again for the rest.[/yellow]")
         raise typer.Exit(130)
 
-    index = _open_index(db, wait_sec=_INDEX_WRITE_WAIT_SEC)
+    index = _open_index(db, create=True, wait_sec=_INDEX_WRITE_WAIT_SEC)
     total = index.count()
     index.close()
     _log_to_file(logging.INFO, f"Indexed {total_bags - failed} of {total_bags} bag(s). The index holds {total}.")
@@ -462,7 +460,7 @@ def info(
         emit_json(_info_payload(path, whole=not is_stdout(json_output))[0], json_output, "Bag info")
         return
     health = bf.health_report()
-    print_bag_info(bf.metadata, health, recording_size(bf.path))
+    print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
     info_note(bf.undecodable_topics())
 
 
@@ -546,7 +544,7 @@ def health(
         help="rich (default): tables for reading. json: the same report for "
              "a program. e.g. -f json",
     )] = "rich",
-    output: Annotated[Optional[Path], typer.Option("--output", "-o",
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
         help="Write the report as JSON to this .json file instead of "
              "printing it. Another file name needs --format json. "
              "e.g. -o report.json",
@@ -616,12 +614,16 @@ def health(
     else:
         paths = [path]
 
+    def into_bag(ns: int | None, bag_start_ns: int) -> float | None:
+        return None if ns is None else round((ns - bag_start_ns) / 1e9, 9)
+
     names = short_names(paths)
     entries = {}
     config = HealthConfig(ignore_topics=ignore_topic or ())
     ignored: set[str] = set()
     for bag_path in paths:
-        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums))
+        found, why = _try_bag(
+            bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums, bf.metadata.start_time_ns))
         if found is None:
             if not is_folder:
                 raise _stop(why)
@@ -629,7 +631,7 @@ def health(
             err_console.print(f"[red]{rich_escape(why)}[/red]")
             unreadable[str(bag_path)] = why
             continue
-        report, has_checksums = found
+        report, has_checksums, bag_start_ns = found
         ignored.update(report.ignored_topics)
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
@@ -647,6 +649,9 @@ def health(
                     "message": i.message,
                     "topic": i.topic,
                     "start_time": i.start_time_sec,
+                    # Seconds from the bag's start, as in health_check and what --start takes.
+                    "start_sec": into_bag(i.start_time_ns, bag_start_ns),
+                    "end_sec": into_bag(i.end_time_ns, bag_start_ns),
                 }
                 for i in report.issues
             ],
@@ -779,7 +784,8 @@ def _print_qc(report, names: dict[str, str]) -> None:
         color = {"error": "red", "warning": "yellow", "info": "cyan"}[issue.severity]
         about = " ".join(x for x in (f"[{topics or issue.topic}]" if topics or issue.topic else "", bag) if x)
         console.print(f"{indent}[{color}]{issue.severity.upper()}[/{color}] "
-                      + rich_escape(f"[{issue.code}] {about + ' ' if about else ''}{issue.message}"))
+                      + rich_escape(f"[{issue.code}] {about + ' ' if about else ''}{issue.message}"),
+                      soft_wrap=True)  # some hold a path, or a command to paste
 
     console.print(
         f"\n[bold]Bag-side QC: {report.n_bags} bag(s)[/bold]  "
@@ -880,14 +886,16 @@ def list_bags(
     most recent matches and says how many there are; --limit 0 shows all.
 
     A bag whose file was moved or deleted shows **missing** instead of its
-    score. `resurrector prune` drops those from the index.
+    score. `resurrector prune` drops those from the index. One whose file is
+    not the one that was scanned shows **changed**: scan it again.
 
     Examples:
       Everything in the index:
           resurrector list --limit 0
 
       Recent clean bags with IMU data:
-          resurrector list --after 2026-01-01 --has-topic /imu/data --min-health 80
+          resurrector list --after 2026-01-01 --has-topic /imu/data \\
+              --min-health 80
 
       Bags tagged task:pick_and_place:
           resurrector list --tag task:pick_and_place
@@ -896,7 +904,7 @@ def list_bags(
           resurrector list --has-topic /imu/data --json -
     """
     from resurrector.cli.formatters import print_bag_list
-    from resurrector.ingest.indexer import _parse_date_to_ns, is_missing
+    from resurrector.ingest.indexer import _parse_date_to_ns, has_changed, is_missing
 
     for option, date in (("--after", after), ("--before", before)):
         if date is not None:
@@ -913,7 +921,7 @@ def list_bags(
     finally:
         index.close()
     for bag in bags:
-        bag["missing"] = is_missing(bag["path"])
+        bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
         return
@@ -927,9 +935,17 @@ def list_bags(
     print_bag_list(bags)
     if len(bags) < total:
         console.print(f"Showing {len(bags)} of {total} bags, newest first. --limit 0 shows all.", highlight=False)
+    elif total < indexed:
+        console.print(f"{total} of {indexed} bags match.", highlight=False)
+    else:
+        console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: resurrector prune{rich_escape(_db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
+    if changed := [b["path"] for b in bags if b["changed"]]:
+        what = shlex.quote(changed[0]) if len(changed) == 1 else "FOLDER"
+        console.print(f"[yellow]{len(changed)} changed since the scan. To score again: resurrector scan "
+                      f"{rich_escape(what + _db_flag(db))}[/yellow]", highlight=False, soft_wrap=True)
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
@@ -947,6 +963,7 @@ def _list_payload(bags: list[dict], total: int) -> dict:
         "id": b["id"],
         "path": b["path"],
         "missing": b["missing"],
+        "changed": b["changed"],
         "format": b.get("format"),
         "size_bytes": b.get("size_bytes"),
         # A bag without messages has no start; its summary says 0, which is 1970.
@@ -995,7 +1012,9 @@ def prune(
     try:
         gone = index.missing_bags()
         if not gone:
-            console.print(f"Nothing to drop: all {index.count()} indexed bags are where they were.", highlight=False)
+            n = index.count()
+            console.print("Nothing to drop: " + (f"all {n} indexed bags are where they were." if n
+                                                 else "the index is empty."), highlight=False)
             return
         console.print(f"{len(gone)} of {index.count()} indexed bags are missing:", highlight=False)
         for bag in gone:
@@ -1281,12 +1300,12 @@ def export(
         emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
                   json_output, "Export summary")
         return
-    console.print(f"[green]Exported to {result_path}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result_path))}[/green]", soft_wrap=True)
     if preset:
-        console.print(f"[dim]Used preset: {preset}[/dim]")
+        console.print(f"[dim]Used preset: {rich_escape(preset)}[/dim]")
     if split_dict:
         names = ", ".join(split_dict.keys())
-        console.print(f"[dim]Split ({split_strategy}): {names}[/dim]")
+        console.print(f"[dim]Split ({split_strategy}): {rich_escape(names)}[/dim]")
 
 
 def _export_failed(e: Exception) -> None:
@@ -1374,7 +1393,8 @@ def publish(
 
     Examples:
       Preview the card without uploading:
-          resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place --dry-run
+          resurrector publish ./datasets/pick-place/1.0 \\
+              --repo-id me/pick-place --dry-run
 
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
@@ -1383,8 +1403,7 @@ def publish(
     from resurrector.core.publish import check_repo_id, publish_dataset, read_dataset_config
 
     if not dataset_dir.is_dir():
-        console.print(f"[red]Not a directory: {dataset_dir}[/red]")
-        raise typer.Exit(1)
+        raise _stop(f"Not a directory: {dataset_dir}")
     try:
         check_repo_id(repo_id)
     except InvalidRepoIdError as e:
@@ -1443,8 +1462,8 @@ def publish(
                       "Set one with --license.[/yellow]")
     if result.dry_run:
         console.print(
-            f"[yellow]Dry run[/yellow] — card written to {result.card_path}. "
-            f"{result.n_files} file(s) would upload to {result.url}"
+            f"[yellow]Dry run[/yellow] — card written to {rich_escape(str(result.card_path))}. "
+            f"{result.n_files} file(s) would upload to {rich_escape(result.url)}", soft_wrap=True
         )
         for name in result.files[:20]:
             note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
@@ -1452,7 +1471,7 @@ def publish(
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
-        console.print(f"[green]Published {result.n_files} file(s) → {result.url}[/green]")
+        console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]", soft_wrap=True)
 
 
 @app.command()
@@ -1467,7 +1486,7 @@ def benchmark(
              "default); tolerance is a fraction (default 0.1 = 10%). "
              "e.g. --metrics metrics.json",
     )],
-    baseline: Annotated[Optional[Path], typer.Option("--baseline",
+    baseline: Annotated[Optional[Path], typer.Option("--baseline", callback=file_to_write,
         help="JSON baseline file mapping metric name -> value. Regressions "
              "are measured against this. If it doesn't exist it is written "
              "from this bag, except with --fail-on-regression, which needs "
@@ -1499,7 +1518,8 @@ def benchmark(
     `rate:<topic>`, `count:<topic>`, `mean|min|max:<topic>:<column>`.
     A metrics.json that checks two of them:
 
-    `[{"name": "health_score", "direction": "higher_is_better"}, {"name": "rate:/imu/data", "tolerance": 0.05}]`
+        [{"name": "health_score", "direction": "higher_is_better"},
+         {"name": "rate:/imu/data", "tolerance": 0.05}]
 
     A spec or baseline that can't be used, or a metric the baseline lacks
     under --fail-on-regression, is a one-line error and exit 2, so the gate
@@ -1507,10 +1527,12 @@ def benchmark(
 
     Examples:
       Capture a baseline:
-          resurrector benchmark good.mcap --metrics metrics.json --baseline baseline.json --update-baseline
+          resurrector benchmark good.mcap --metrics metrics.json \\
+              --baseline baseline.json --update-baseline
 
       Gate a candidate in CI:
-          resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
+          resurrector benchmark candidate.mcap --metrics metrics.json \\
+              --baseline baseline.json --fail-on-regression
     """
     from resurrector.core.benchmark import (
         UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
@@ -1569,7 +1591,7 @@ def benchmark(
         baseline.write_text(json.dumps(values, indent=2), encoding="utf-8")
     if update_baseline:
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
-                      highlight=False)
+                      highlight=False, soft_wrap=True)
         if json_output:  # no report to write: the values just captured
             emit_json({"baseline": str(baseline), "metrics": values}, json_output, "Baseline")
         return
@@ -1772,7 +1794,7 @@ def report(
     end: Annotated[Optional[float], typer.Option("--end", "-e",
         help="Window end, seconds; a message at exactly this time isn't in it. "
              "Defaults to bag end, last message included. e.g. --end 18.0")] = None,
-    output: Annotated[Optional[Path], typer.Option("--output", "-o",
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
     fmt: Annotated[Optional[str], typer.Option("--format",
@@ -1809,7 +1831,8 @@ def report(
           resurrector report run.mcap -o incident.html
 
       A specific bad window, with a baseline diff:
-          resurrector report run.mcap -s 1 -e 4 --baseline good.mcap -o incident.html
+          resurrector report run.mcap -s 1 -e 4 --baseline good.mcap \\
+              -o incident.html
 
       Markdown for a GitHub issue:
           resurrector report run.mcap -s 1 -e 4 -o incident.md
@@ -1848,7 +1871,7 @@ def report(
     console.print(
         f"[green]Report written to {rich_escape(str(out_path))}[/green]  "
         f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
-        f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])"
+        f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])", soft_wrap=True
     )
     if result.sections["narrative_note"]:
         err_console.print(f"[yellow]{rich_escape(result.sections['narrative_note'])} "
@@ -1868,9 +1891,11 @@ def contract_init(
         help="One or more known-good bags (or directories). The contract is "
              "inferred from these. e.g. resurrector contract init good_*.mcap",
     )],
-    output: Annotated[Path, typer.Option("--output", "-o",
+    output: Annotated[Path, typer.Option("--output", "-o", callback=file_to_write,
         help="Where to write the contract: a .yaml or .json file. "
              "e.g. -o contract.yaml")] = Path("contract.yaml"),
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace the contract file if it exists, edits included.")] = False,
     tolerance: Annotated[float, typer.Option("--rate-tolerance", min=0,
         help="Widen inferred rate ranges by this fraction, from 0 up to 1 "
              "(0.2 = ±20%). e.g. --rate-tolerance 0.1")] = 0.2,
@@ -1899,6 +1924,8 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
+    if output.exists() and not overwrite:
+        raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
     resolved: list[Path] = []
     unread = 0
     for b in bags:
@@ -1926,7 +1953,7 @@ def contract_init(
     console.print(
         f"[green]Contract written to {rich_escape(str(output))}[/green] — "
         f"{len(c.topics)} topic(s), {len(c.tf_frames)} required TF frame(s), "
-        f"inferred from {len(resolved)} bag(s)."
+        f"inferred from {len(resolved)} bag(s).", soft_wrap=True
     )
     if unrated := [name for name, t in c.topics.items() if t.min_rate_hz is None]:
         more = f" and {len(unrated) - 5} more" if len(unrated) > 5 else ""
@@ -1957,7 +1984,8 @@ def contract_check(
     error and exit 2, so a broken contract never passes as a clean bag.
 
     Example:
-        resurrector contract check candidate.mcap -c contract.yaml --fail-on-violation
+        resurrector contract check candidate.mcap -c contract.yaml \\
+            --fail-on-violation
     """
     from resurrector.core.contract import load_contract, check_contract
     from resurrector.core.exceptions import ContractError
@@ -2040,6 +2068,7 @@ def tag(
         if not tag_str.partition(":")[0].strip():
             raise typer.BadParameter(f"{tag_str!r} has no key. Pass key or key:value.", param_hint="--remove")
 
+    from resurrector.ingest.indexer import is_missing
     from resurrector.ingest.parser import resolve_bag_path
 
     try:
@@ -2050,6 +2079,9 @@ def tag(
     index = _open_index(db)
     bag = index.get_bag_by_path(in_index)
     if bag is None:
+        if is_missing(in_index):  # one that's in the index can be tagged after it moved
+            index.close()
+            raise _stop(f"Bag file not found: {path}")
         scan_cmd = f"resurrector scan {shlex.quote(str(path))}{_db_flag(db)}"
         err_console.print(f"[red]Bag not found in index. Run {rich_escape(scan_cmd)} first.[/red]")
         index.close()
@@ -2131,7 +2163,7 @@ def quicklook(
     badge = health_badge(health.score)
     console.print()
     header = Text()
-    header.append(f"  {meta.path.name}\n", style="bold")
+    header.append(f"  {_title(path, bf)}\n", style="bold")
     header.append(f"  Health: ", style="dim")
     header.append_text(badge)
     header.append(
@@ -2234,8 +2266,8 @@ def watch(
         help="Path to a non-default index database. Defaults to "
              "~/.resurrector/index.db. e.g. --db /data/myindex.db",
     )] = None,
-    interval: Annotated[float, typer.Option("--interval", "-i", min=0,
-        help="How often (in seconds) to poll for new files. Default 5.0. "
+    interval: Annotated[float, typer.Option("--interval", "-i",
+        help="How often (in seconds) to poll for new files, from 0.1. Default 5.0. "
              "Lower for more responsive detection at the cost of more "
              "filesystem reads. e.g. --interval 2",
     )] = 5.0,
@@ -2265,6 +2297,8 @@ def watch(
     from resurrector.ingest.scanner import scan_path
     from resurrector.cli.formatters import health_badge
 
+    if not 0.1 <= interval <= 86_400:  # NaN too. Without a pause, the checks use a whole core.
+        raise typer.BadParameter(f"{interval:g} isn't between 0.1 and 86400 seconds.", param_hint="--interval")
     if not path.is_dir():
         raise _stop(f"Not a folder: {path}. resurrector watch takes the folder the bags are recorded to.")
 
@@ -2293,13 +2327,17 @@ def watch(
             console.print(health_badge(report.score))
         except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
             raise KeyboardInterrupt from None
-        except duckdb.IOException as e:
-            tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
-            who = index_holder(e)
-            why = f"{who} has it open." if who else _index_reason(_db_path(db), e)
-            err_console.print(f"  [yellow]Can't write to the index: {rich_escape(why)} Trying again.[/yellow]")
         except Exception as e:
-            console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
+            if who := index_holder(e):
+                tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
+                err_console.print(f"  [yellow]Can't write to the index: {rich_escape(who)} has it open. "
+                                  f"Trying again.[/yellow]")
+                return
+            if about_the_index(e):  # damaged, or on a full disk: reading the bags again won't help
+                raise _stop(f"Stopped watching. Can't write to the index: {index_trouble(db, e)} "
+                            "Then start this again: it picks up what it missed.")
+            show_traceback(e)
+            console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]", soft_wrap=True)
 
     def up_to_date(scanned) -> bool:
         bag = OnDemandIndex(open_index).get_bag_by_path(scanned.path)
@@ -2310,7 +2348,7 @@ def watch(
         return scanned.fingerprint, scanned.mtime, scanned.size_bytes
 
     existing, _ = _scan_path(path, on_skip=skip)
-    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
+    _open_index(db, create=True).close()
     # What each bag looked like when it was last indexed or tried. A bag that
     # failed (cut off mid-write, still recording) is tried again once it changes.
     tried = {str(f.path): signature(f) for f in existing}
@@ -2324,7 +2362,8 @@ def watch(
             console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {rich_escape(scanned.path.name)}")
             index_bag(scanned)
 
-        console.print(f"[bold]Watching[/bold] {rich_escape(str(path))} (poll every {interval}s, {len(tried)} bag(s) in it)")
+        console.print(f"[bold]Watching[/bold] {rich_escape(str(path))} (poll every {interval}s, {len(tried)} bag(s) in it)",
+                      soft_wrap=True)
         console.print("[dim]Press Ctrl+C to stop[/dim]\n")
 
         while True:
@@ -2398,7 +2437,7 @@ def dataset_create(
           --desc "Pick-and-place runs across April"
     """
     from resurrector.core.dataset import DatasetExistsError, InvalidNameError
-    mgr = _open_datasets(db)
+    mgr = _open_datasets(db, create=True)
     try:
         did = mgr.create(name, description)
     except InvalidNameError as e:
@@ -2621,7 +2660,7 @@ def dataset_export(
                 _export_failed(e)
     finally:
         mgr.close()
-    console.print(f"[green]Exported to {result}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
 
 
 @dataset_app.command("delete")
@@ -2744,6 +2783,10 @@ def dataset_list(
     mgr.close()
 
 
+# What --video writes; "" is a folder.
+VIDEO_ENDINGS = ("", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".mpg", ".mpeg")
+
+
 @app.command(name="export-frames")
 def export_frames_cmd(
     path: Annotated[Path, typer.Argument(
@@ -2806,11 +2849,11 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb -o ./frames
 
       Make a 10 Hz preview video, capped at 5 minutes worth of frames:
-          resurrector export-frames bag.mcap -t /camera/rgb \
+          resurrector export-frames bag.mcap -t /camera/rgb \\
               --video -o preview.mp4 --fps 10 --max-frames 3000
 
       Thin a 30 Hz topic to 6 Hz JPEGs:
-          resurrector export-frames bag.mcap -t /camera/rgb \
+          resurrector export-frames bag.mcap -t /camera/rgb \\
               -f jpeg --every-n 5 -o ./frames_thin
     """
     from resurrector.core.export import Exporter, frames_name
@@ -2825,6 +2868,10 @@ def export_frames_cmd(
         err_console.print("[red]--fps sets a video's speed; add --video, or use --every-n to thin the frames.[/red]")
         raise typer.Exit(1)
 
+    # OpenCV answers another ending with its own assertion failure on stderr.
+    if video and output.suffix.lower() not in VIDEO_ENDINGS:
+        raise _stop(f"Can't write a video as {output.suffix}: {output}. Give the file an .mp4 name.")
+
     exporter = Exporter()
     try:
         with writing(output, "Export"):
@@ -2832,14 +2879,14 @@ def export_frames_cmd(
                 target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
                 result = exporter.export_video(
                     bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
-                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]")
+                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
             else:
                 result = exporter.export_frames(
                     bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
                 with open(result / "timestamps.csv", encoding="utf-8") as f:
                     n = sum(1 for _ in f) - 1
                 console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
-                              f"{rich_escape(str(result))}[/green]")
+                              f"{rich_escape(str(result))}[/green]", soft_wrap=True)
     except ImportError as e:  # no OpenCV: the message ends with the command that adds it
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
@@ -2949,7 +2996,7 @@ def index_frames_cmd(
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    index = _open_index(db)
     bags = [(p, index.get_bag_by_path(p)) for p in bag_paths]
     index.close()
     # From here the index is only open while something is read or written. The
@@ -2965,8 +3012,10 @@ def index_frames_cmd(
             progress.update(task, completed=done)
             if bag is None:
                 failed += 1
-                err_console.print(f"[yellow]Bag not indexed: {name}. "
-                                  f"Run {rich_escape(scan_cmd)} first.[/yellow]")
+                readable, why = _try_bag(bag_path)
+                if readable:  # else scan can't index it either
+                    why = f"Bag not indexed: {bag_path.name}. Run {scan_cmd} first."
+                err_console.print(f"[yellow]{rich_escape(why)}[/yellow]")
                 continue
 
             def show(topic_name: str, share: float) -> None:
@@ -2984,7 +3033,8 @@ def index_frames_cmd(
                 raise typer.Exit(1)
             except Exception as e:
                 failed += 1
-                why = _index_reason(bag_path, e) if isinstance(e, duckdb.IOException) else str(e)
+                show_traceback(e)
+                why = index_trouble(db, e) if isinstance(e, duckdb.Error) else str(e)
                 err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
                 continue
             if not results:
@@ -3102,7 +3152,7 @@ def search_frames_cmd(
         err_console.print("[red]Say what to look for, e.g. resurrector search-frames \"a red box\".[/red]")
         raise typer.Exit(1)
 
-    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    index = _open_index(db)
     count = index.count_frame_embeddings()
     index.close()
     # Checked before anything loads CLIP: embedding the query downloads a
@@ -3128,9 +3178,8 @@ def search_frames_cmd(
         # No [vision] extra (frames indexed by another install), or no model.
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
-    except duckdb.IOException as e:
-        err_console.print(f"[red]Can't open the index: {rich_escape(_index_reason(Path(db or '.'), e))}[/red]")
-        raise typer.Exit(1)
+    except duckdb.Error as e:
+        raise _stop(f"Can't open the index: {index_trouble(db, e)}")
 
     what = "clip" if clips else "frame"
     if not results:
@@ -3241,15 +3290,15 @@ def _lan_address(ipv6: bool = False) -> str | None:
 def _bridge_banner(host: str, port: int) -> str:
     """Print where to connect. Returns ``host:port`` as this machine reaches it."""
     everywhere = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host)
-    address = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
-    here = rich_escape(address)  # Rich would take [fd00::1] for markup and drop it
+    here = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+    shown = rich_escape(here)  # [fe80::1] reads as markup
 
     def line(text: str) -> None:
         console.print(f"  {text}", soft_wrap=True, highlight=False)
 
-    line(f"Viewer:      [cyan]http://{here}/[/cyan]")
-    line(f"WebSocket:   [cyan]ws://{here}/ws[/cyan]")
-    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{here}[/cyan] (3.16 or newer)")
+    line(f"Viewer:      [cyan]http://{shown}/[/cyan]")
+    line(f"WebSocket:   [cyan]ws://{shown}/ws[/cyan]")
+    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{shown}[/cyan] (3.16 or newer)")
     if everywhere:
         ipv6 = host == "::"  # such a socket takes no IPv4 connections
         lan = _lan_address(ipv6)
@@ -3261,7 +3310,7 @@ def _bridge_banner(host: str, port: int) -> str:
         line("[yellow]Anyone on your network can read this data and control playback.[/yellow]")
     elif host in ("127.0.0.1", "localhost", "::1"):
         line("[dim]Only this machine can connect. Add --host 0.0.0.0 to let others on your network in.[/dim]")
-    return address
+    return here
 
 
 def _run_bridge(bridge, host: str, port: int) -> None:
@@ -3428,7 +3477,8 @@ def bridge_live(
     installed for the Python that ROS 2 uses:
 
         source /opt/ros/humble/setup.bash
-        python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
+        python3 -m venv ~/resurrector-venv
+        ~/resurrector-venv/bin/pip install rosbag-resurrector
         ~/resurrector-venv/bin/resurrector bridge live
 
     For message types of your own workspace, source its install/setup.bash
@@ -3448,7 +3498,7 @@ def bridge_live(
     console.print("[bold]Resurrector Bridge: live ROS 2 topics[/bold]")
     _bridge_banner(host, port)
     rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
-    console.print(f"  Topics: {', '.join(topics) if topics else 'all, as they appear'}; {rate}", highlight=False)
+    console.print(f"  Topics: {rich_escape(', '.join(topics)) if topics else 'all, as they appear'}; {rate}", highlight=False)
     if record:
         console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan]", soft_wrap=True, highlight=False)
     console.print()
@@ -3497,7 +3547,7 @@ def dashboard(
 
     # Before saying "Open ...": an index the pages can't read, or a port
     # another program already answers on.
-    _open_index(db).close()
+    _open_index(db, create=True).close()
     from resurrector.bridge.server import port_problem
 
     if problem := port_problem(host, port):
@@ -3892,9 +3942,11 @@ def tool_cmd(
 
       resurrector tool bag_summary --bag run.mcap
 
-      resurrector tool read_series --bag run.mcap --topic /imu/data --fields linear_acceleration.x --start 1 --end 2
+      resurrector tool read_series --bag run.mcap --topic /imu/data \\
+          --fields linear_acceleration.x --start 1 --end 2
 
-      resurrector tool sync_topics --args '{"bag": "run.mcap", "topics": ["/a", "/b"]}'
+      resurrector tool sync_topics \\
+          --args '{"bag": "run.mcap", "topics": ["/a", "/b"]}'
     """
     import inspect as _inspect
     import sys as _sys
@@ -3910,8 +3962,7 @@ def tool_cmd(
     spec = agent_tools.REGISTRY.get(name)
     if describe:
         if spec is None:
-            err_console.print(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
-            raise typer.Exit(1)
+            raise _stop(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
         params = [
             {"name": p.name, "default": None if p.default is _inspect.Parameter.empty else p.default,
              "required": p.default is _inspect.Parameter.empty, "type": str(p.annotation)}
@@ -3975,8 +4026,7 @@ def mcp_cmd(
     from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
 
     if http and (problem := port_problem(port)):
-        err_console.print(problem)
-        raise typer.Exit(1)
+        raise _stop(problem)
 
     # A Python decoder file runs here, before the stdio transport exists: its prints go to stderr.
     with quiet_stdout():
@@ -3984,10 +4034,9 @@ def mcp_cmd(
         for p in decoders or []:
             try:
                 types = load_decoders(p)
-                err_console.print(f"Loaded {len(types)} message type(s) from {p}")
+                err_console.print(f"Loaded {len(types)} message type(s) from {rich_escape(str(p))}")
             except (OSError, ValueError) as e:
-                err_console.print(f"Can't load decoders from {p}: {e}")
-                raise typer.Exit(1)
+                raise _stop(f"Can't load decoders from {p}: {e}")
             # Recorded so the terminal commands in timeout_risk hints load the same
             # definitions (and so share this server's cache keys).
             prior = _os.environ.get(ENV_VAR, "").strip()

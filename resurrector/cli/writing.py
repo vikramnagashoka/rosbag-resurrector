@@ -4,6 +4,8 @@ The writers put a file under its final name only once it is whole, and
 clean up after any exception. This turns what ended them into one line and
 an exit code, and makes ``kill`` and a closed terminal go the same way as
 Ctrl-C instead of ending the process with the temporary files still there.
+
+:func:`file_to_write` keeps an option that names a file from naming a bag.
 """
 
 from __future__ import annotations
@@ -15,14 +17,34 @@ import signal
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Optional
 
 import typer
 from rich.markup import escape as rich_escape
 
 from resurrector.cli.console import Console
 from resurrector.cli.errors import os_reason
+from resurrector.core.paths import user_path
 
 err_console = Console(stderr=True, soft_wrap=True)
+
+
+def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+    """Callback of every option that names a report, a log or another small
+    file to write: refuses a recording, before the command reads anything.
+
+    ``resurrector qc --json *.mcap`` is why: the shell makes the first bag of
+    the folder the file to write.
+    """
+    from resurrector.ingest.scanner import is_recording
+
+    if value is not None and str(value) != "-" and is_recording(path := user_path(value)):
+        option = param.opts[0]
+        what = ("is a recording, and writing there would destroy it" if path.exists()
+                else "is the name of a recording")
+        or_stdout = ", or - for the terminal" if option == "--json" else ""
+        raise typer.BadParameter(f"{value} {what}. {option} takes the file to write{or_stdout}.")
+    return value
 
 
 class _Stopped(KeyboardInterrupt):
@@ -52,9 +74,12 @@ def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     """Why ``output`` couldn't be written, and what to do."""
     if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
         return f"Can't write to {output}: the disk is full. Free some space, or choose another place with {option}."
-    # The folder that refused, not the hidden one inside it.
+    # The folder that refused, not the hidden one inside it. A single file is
+    # written beside the output first, as .run.mcap.partial or .run.partial.mp4.
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
-    where = output if ".resurrector-partial-" in str(named) else named
+    hidden = ".resurrector-partial-" in str(named) or (
+        named.parent == output.parent and named.name.startswith(f".{output.stem}."))
+    where = output if hidden else named
     return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
 
 

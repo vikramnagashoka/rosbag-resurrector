@@ -812,6 +812,16 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
         super().__init__(self.message)
 
 
+class IndexUnusableError(ResurrectorError):
+    """The bag index can't be read: damaged, on a full disk, or open in
+    another program. ``problem`` says which, and what to do."""
+
+    def __init__(self, path: object, problem: str):
+        self.path = path
+        self.problem = problem
+        super().__init__(f"Can't read the index {path}: {problem}")
+
+
 class BagChangedError(ResurrectorError, ValueError):
     """A dataset version's bag isn't the file it was when the version was
     made, so its export would hold other data under the same version."""

@@ -101,7 +101,7 @@ installed it, and stop: retrying won't help.
      `resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression`.
 6. **Tell the user** what the gate checks, the command it runs, and how to
    update the contract when the robot changes on purpose (edit it, or run
-   `resurrector contract init` again on a new good bag).
+   `resurrector contract init --overwrite` again on a new good bag).
 
 ## Pitfalls
 

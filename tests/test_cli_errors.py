@@ -26,6 +26,7 @@ from resurrector.cli.main import app
 from resurrector.core.export import EXPORT_FORMATS
 from resurrector.core.sync import SYNC_METHODS
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.indexer import BagIndex
 
 # chmod 000 doesn't stop root, and Windows ignores it.
 needs_posix_permissions = pytest.mark.skipif(
@@ -304,13 +305,20 @@ def test_watch_names_an_unreadable_bag_once_and_indexes_it_when_readable(
     # the warning repeated on every check.
     locked = folder_with_a_locked_bag / "locked.mcap"
     _stop_after_polls(monkeypatch, 4, between=lambda n: n == 2 and locked.chmod(0o644))
-    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0")
+    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Traceback" not in result.output
-    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.0s.") == 1
-    assert result.stderr.count("sub: permission denied. Trying again every 0.0s.") == 1
+    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.1s.") == 1
+    assert result.stderr.count("sub: permission denied. Trying again every 0.1s.") == 1
     assert "New bag detected: locked.mcap" in result.stdout
     assert "Stopped watching." in result.stdout
+
+
+@pytest.mark.parametrize("interval", ["0", "0.01", "-1", "nan", "inf"])
+def test_watch_needs_a_pause_between_checks(tmp_path, interval):
+    # Would catch: --interval 0 reading the folder over and over, on a whole core.
+    r = _run("watch", tmp_path, "--interval", interval)
+    assert r.exit_code == 2 and "isn't between 0.1 and 86400 seconds" in r.stderr
 
 
 def test_watch_indexes_the_bags_already_in_the_folder(tmp_path, good_bag, monkeypatch):
@@ -360,7 +368,7 @@ def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag,
             bag.write_bytes(full)
 
     _stop_after_polls(monkeypatch, 5, between=record)
-    result = _run("watch", folder, "--db", db, "--interval", "0")
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Indexing existing bag 1 of 1: recording.mcap" in result.stdout
     assert "it was cut off or damaged, or is still being recorded" in result.stdout
@@ -437,7 +445,7 @@ def test_watch_tries_again_when_the_index_was_busy(tmp_path, good_bag, monkeypat
             holder.wait()  # with a timeout it would poll with the sleep this test counts
 
     _stop_after_polls(monkeypatch, 6, between=between)
-    result = _run("watch", folder, "--db", db, "--interval", "0")
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert result.stderr.count("Can't write to the index: ") == 1
     assert result.stdout.count("Indexed: ") == 1
@@ -574,7 +582,10 @@ def test_setup_logging_failure_leaves_logger_as_it_was(tmp_path):
 
 @pytest.fixture
 def db(tmp_path):
-    return tmp_path / "index.db"
+    """An index with nothing in it."""
+    db = tmp_path / "index.db"
+    BagIndex(db).close()
+    return db
 
 
 def _create(db, name="ds1"):
@@ -603,6 +614,7 @@ def test_add_version_to_unknown_dataset(db, good_bag):
 
 def test_dataset_hints_quote_the_db_path(tmp_path, good_bag):
     db = tmp_path / "my db [1].db"
+    BagIndex(db).close()
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
     assert f"resurrector dataset create --db '{db}' nosuch" in line
@@ -745,10 +757,11 @@ INDEX_COMMANDS = {
 
 
 @pytest.mark.parametrize("command", INDEX_COMMANDS)
-def test_index_held_by_another_process(command, held_index, good_bag):
+def test_index_held_by_another_process(command, held_index, good_bag, monkeypatch):
     # Would catch: duckdb's "IO Error: Could not set lock on file ...
     # Conflicting lock is held" ending in a traceback, in every command
     # that opens the index.
+    monkeypatch.setattr("resurrector.cli.main._INDEX_WAIT_SEC", 0.1)
     db, pid = held_index
     result = _run(*INDEX_COMMANDS[command](good_bag), "--db", db)
     line = _assert_one_line_error(result, f"Can't open the index {db}: another process")
@@ -770,7 +783,7 @@ def test_db_under_a_file(tmp_path):
     # The index's folder can't be created (OSError from mkdir, before duckdb).
     (tmp_path / "notes").write_text("a file")
     db = tmp_path / "notes" / "index.db"
-    result = _run("dataset", "list", "--db", db)
+    result = _run("dataset", "create", "ds1", "--db", db)
     _assert_one_line_error(result, f"Can't open the index {db}: part of that path is a file")
 
 
@@ -865,11 +878,37 @@ def test_index_frames_on_a_bag_that_wasnt_scanned(db, good_bag, monkeypatch):
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
 
 
+def test_index_frames_says_why_a_bag_isnt_indexed(tmp_path, good_bag, db, monkeypatch):
+    # Would catch: "Bag not indexed: cut.mcap. Run resurrector scan FOLDER first.", right after a
+    # scan that couldn't index it.
+    from resurrector.core.vision import FrameSearchEngine
+
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", lambda self, *a, **kw: [])
+    folder = tmp_path / "bags"
+    folder.mkdir()
+    shutil.copy(good_bag, folder / "good.mcap")
+    (folder / "cut.mcap").write_bytes(good_bag.read_bytes()[:5000])
+    assert _run("scan", folder, "--db", db).exit_code == 0
+    r = _run("index-frames", folder, "--db", db)
+    assert "Bag not indexed" not in r.output and "scan" not in r.stderr
+    assert "cut.mcap: it was cut off or damaged" in r.stderr and "mcap recover" in r.stderr
+
+
 def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # Would catch: "Run 'resurrector scan' first" on stdout, without the
     # path or the --db this command used.
     line = _assert_one_line_error(_run("tag", good_bag, "--db", db), "Bag not found in index")
     assert f"Run resurrector scan {good_bag} --db {db} first" in line
+
+
+def test_tag_on_a_path_that_isnt_there(db, good_bag, tmp_path):
+    # Would catch: a mistyped bag answered with "Run resurrector scan typo.mcap", which then fails.
+    bag = shutil.copy(good_bag, tmp_path / "run.mcap")
+    assert _run("scan", bag, "--db", db).exit_code == 0
+    _assert_one_line_error(_run("tag", tmp_path / "rum.mcap", "--db", db), f"Bag file not found: {tmp_path}/rum.mcap")
+    os.remove(bag)  # one the index holds keeps its tags, there or not
+    r = _run("tag", bag, "--add", "task:pick", "--db", db)
+    assert r.exit_code == 0 and "Current tags: task:pick" in r.stdout
 
 
 def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):

@@ -63,12 +63,12 @@ def panel(content: Any, title: str) -> Panel:
     return Panel(content, title=title, border_style="blue", expand=console.to_terminal)
 
 
-def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: int):
-    """Print a formatted bag info summary."""
+def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: int, name: str | None = None):
+    """Print a formatted bag info summary, under ``name`` when it isn't the file's own."""
     # Header
     console.print()
     console.print(panel(
-        f"[bold]{escape(metadata.path.name)}[/bold]\n"
+        f"[bold]{escape(name or metadata.path.name)}[/bold]\n"
         f"Health: {_score_text(health.score)} | "
         f"Duration: [cyan]{metadata.duration_sec:.1f}s[/cyan] | "
         f"Size: [cyan]{format_size(file_size)}[/cyan] | "
@@ -173,8 +173,9 @@ def print_bag_list(bags: list[dict[str, Any]]):
     """Print a table of indexed bags.
 
     A terminal gets the shortest name that tells each bag apart from the
-    others; a pipe gets full paths. A bag whose file is gone (``missing``)
-    shows that instead of the score it had.
+    others; a pipe gets full paths. A bag whose file is gone (``missing``) or
+    isn't the one that was scanned (``changed``) shows that instead of the
+    score it had.
     """
     if not bags:
         console.print("[dim]No bags found.[/dim]")
@@ -199,7 +200,7 @@ def print_bag_list(bags: list[dict[str, Any]]):
             f"{bag['duration_sec']:.1f}s" if bag.get("duration_sec") else "?",
             format_size(bag.get("size_bytes") or 0),
             str(len(bag.get("topics", []))),
-            "[red]missing[/red]" if bag.get("missing") else health,
+            "[red]missing[/red]" if bag.get("missing") else "[yellow]changed[/yellow]" if bag.get("changed") else health,
             escape(", ".join(f"{t['key']}:{t['value']}" for t in bag.get("tags", []))) or "-",
         )
 

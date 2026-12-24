@@ -1088,6 +1088,7 @@ class Exporter:
         # A stopped or failed export must not leave a file that looks finished.
         partial = output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
         h, w = first[1].shape[:2]
+        partial.touch()  # a folder that can't be written to is an error that says so; OpenCV's doesn't
         writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
         count = 0
         try:

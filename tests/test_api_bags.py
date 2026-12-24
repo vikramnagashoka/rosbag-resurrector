@@ -190,6 +190,10 @@ def test_a_missing_bag_is_marked_and_can_be_removed(client, two_bags):
     [gone, here], [bag, other] = two_bags
     note = client.post(f"/api/bags/{bag}/annotations", json={"t_sec": 0.1, "text": "look", "topic": "/imu/data"})
     assert note.status_code == 200
+    # Would catch: a bag cut short after the scan shown with its old score and no mark.
+    assert {b["changed"] for b in client.get("/api/bags").json()} == {False}
+    gone.write_bytes(gone.read_bytes()[:-100])
+    assert {b["id"]: b["changed"] for b in client.get("/api/bags").json()} == {bag: True, other: False}
     gone.unlink()
     assert {b["id"]: b["missing"] for b in client.get("/api/bags").json()} == {bag: True, other: False}
     assert client.get(f"/api/bags/{bag}").json()["missing"] is True

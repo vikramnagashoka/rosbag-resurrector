@@ -234,7 +234,8 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
     drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
-    said nothing of a topic without messages. After such a fix, run with
+    said nothing of a topic without messages; and health's issues had no
+    start_sec and end_sec. After such a fix, run with
     RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
     order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")
@@ -292,11 +293,17 @@ def test_health_json_is_format_json_on_one_code_path(bags, tmp_path):
     assert run("health", bags["b"], "--json", via_json).exit_code == 0
     assert via_format.read_bytes() == via_json.read_bytes()
     assert run("health", bags["b"], "--format", "json").stdout == run("health", bags["b"], "--json", "-").stdout
-    rep = BagFrame(bags["b"]).health_report()
+    bf = BagFrame(bags["b"])
+    rep, t0 = bf.health_report(), bf.metadata.start_time_ns
+    assert any(i.start_time_ns for i in rep.issues)
     expected = {str(bags["b"]): {
         "score": rep.score,
         "issues": [{"check": i.check_name, "severity": i.severity.value, "message": i.message,
-                    "topic": i.topic, "start_time": i.start_time_sec} for i in rep.issues],
+                    "topic": i.topic, "start_time": i.start_time_sec,
+                    # Would catch: only epoch seconds, which no command's --start takes.
+                    "start_sec": None if i.start_time_ns is None else round((i.start_time_ns - t0) / 1e9, 9),
+                    "end_sec": None if i.end_time_ns is None else round((i.end_time_ns - t0) / 1e9, 9)}
+                   for i in rep.issues],
         "recommendations": rep.recommendations,
         "topic_scores": {k: v.score for k, v in rep.topic_scores.items()},
     }}

@@ -395,6 +395,21 @@ class TestDefaultIndex:
             idx.close()
             mgr.close()
 
+    def test_bags_join_an_index_a_dataset_made(self, tmp_path):
+        # Would catch: "Cannot CHECKPOINT: there are other write transactions active" from
+        # BagIndex() after any dataset lookup, which leaves its read open.
+        from resurrector.ingest.indexer import BagIndex
+
+        mgr = DatasetManager(tmp_path / "index.db")
+        mgr.create("first")
+        mgr.conn.execute("SELECT id FROM datasets").fetchone()
+        idx = BagIndex(tmp_path / "index.db")
+        idx.close()
+        mgr.close()
+        idx = BagIndex(tmp_path / "index.db", read_only=True)
+        assert idx.count() == 0
+        idx.close()
+
     def test_db_path_override_wins(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "state"))
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "custom" / "idx.db"))

@@ -7,35 +7,45 @@
         "severity": "error",
         "message": "Gap of 633.3ms detected (~18 missing messages)",
         "topic": "/camera/rgb",
-        "start_time": 1700000000.7666667
+        "start_time": 1700000000.7666667,
+        "start_sec": 0.766666666,
+        "end_sec": 1.4
       },
       {
         "check": "time_gaps",
         "severity": "warning",
         "message": "Gap of 400.0ms detected (~3 missing messages)",
         "topic": "/lidar/scan",
-        "start_time": 1700000000.6
+        "start_time": 1700000000.6,
+        "start_sec": 0.6,
+        "end_sec": 1.0
       },
       {
         "check": "time_gaps",
         "severity": "error",
         "message": "Gap of 500.0ms detected (~4 missing messages)",
         "topic": "/lidar/scan",
-        "start_time": 1700000001.0
+        "start_time": 1700000001.0,
+        "start_sec": 1.0,
+        "end_sec": 1.5
       },
       {
         "check": "time_gaps",
         "severity": "error",
         "message": "About 8 of 20 messages missing (40.0%), in 1 short drop and 2 gaps. Typical interval: 100.0ms",
         "topic": "/lidar/scan",
-        "start_time": 1700000000.4
+        "start_time": 1700000000.4,
+        "start_sec": 0.4,
+        "end_sec": 1.5
       },
       {
         "check": "topic_completeness",
         "severity": "info",
         "message": "Recorded no messages",
         "topic": "/tf",
-        "start_time": null
+        "start_time": null,
+        "start_sec": null,
+        "end_sec": null
       }
     ],
     "recommendations": [

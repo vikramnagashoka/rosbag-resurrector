@@ -303,13 +303,16 @@ _index_no_wait_until = 0.0
 
 def _open_index_db(cls):
     """``cls`` (BagIndex, DatasetManager) on this dashboard's index."""
+    from resurrector.ingest.indexer import index_holder
+
     global _index_no_wait_until
     db_path = os.environ.get("RESURRECTOR_DB_PATH")
     wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
     try:
         return cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
-    except duckdb.IOException:
-        _index_no_wait_until = time.monotonic() + 5.0
+    except duckdb.Error as e:
+        if index_holder(e):
+            _index_no_wait_until = time.monotonic() + 5.0
         raise
 
 
@@ -337,21 +340,26 @@ def _no_such_bag(bag_id: int) -> HTTPException:
     return HTTPException(404, f"Bag {bag_id} isn't in the index. The Library lists the bags that are.")
 
 
-def _index_problem(exc: duckdb.IOException) -> str:
+def _index_problem(exc: duckdb.Error) -> str:
     """Why the index can't be opened, naming the process that has it."""
-    from resurrector.ingest.indexer import index_holder
+    from resurrector.ingest.indexer import index_holder, index_problem
 
-    holder = index_holder(exc)
-    if holder is None:
-        return f"Can't open the index: {str(exc).splitlines()[0]}"
-    return (f"The index is open in {holder}, such as a Python session or a dataset export. "
-            f"Close that, or try again when it's done.")
+    if holder := index_holder(exc):
+        return (f"The index is open in {holder}, such as a Python session or a dataset export. "
+                f"Close that, or try again when it's done.")
+    path = default_index_path()  # `resurrector dashboard --db` sets it
+    return f"Can't open the index {path}: " + ". ".join(index_problem(path, exc) or [str(exc).splitlines()[0]])
 
 
-@app.exception_handler(duckdb.IOException)
-async def _index_busy_handler(request: Request, exc: duckdb.IOException) -> JSONResponse:
-    """503 naming the process that has the index open. Without it every page
-    got "Internal Server Error" and looked like an empty library."""
+@app.exception_handler(duckdb.Error)
+async def _index_busy_handler(request: Request, exc: duckdb.Error) -> JSONResponse:
+    """503 naming the process that has the index open, or what's wrong with
+    the file. Without it every page got "Internal Server Error" and looked
+    like an empty library. Any other DuckDB error is a bug, and stays a 500."""
+    from resurrector.ingest.indexer import index_problem
+
+    if not isinstance(exc, duckdb.IOException) and index_problem(default_index_path(), exc) is None:
+        raise exc
     return JSONResponse(status_code=503, content={"detail": {"kind": "index_busy", "message": _index_problem(exc)}})
 
 
@@ -490,13 +498,15 @@ def _search_or_400(index, query: str) -> list[dict[str, Any]]:
 
 def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bag records with what a list of them shows besides: ``label``, a name no
-    other indexed bag has, and ``missing``, whether the file is gone."""
+    other indexed bag has, ``missing``, whether the file is gone, and ``changed``, whether
+    it isn't the one that was scanned."""
     from resurrector.core.cross_bag import unique_labels
-    from resurrector.ingest.indexer import is_missing
+    from resurrector.ingest.indexer import has_changed, is_missing
 
     paths = index.bag_paths()
     labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
-    return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"])} for bag in bags]
+    return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"]),
+             "changed": has_changed(bag)} for bag in bags]
 
 
 @app.get("/api/bags")
@@ -1483,7 +1493,7 @@ def _classify_scan_error(file_path: Path, exc: Exception) -> dict[str, Any]:
 
     missing = exc.missing if isinstance(exc, ConversionError) else None
     kind = {None: "unknown", "mcap": "ros1_convert_unavailable"}.get(missing, "ros2_convert_unavailable")
-    problem = _index_problem(exc) if isinstance(exc, duckdb.IOException) else bag_problem(exc)
+    problem = _index_problem(exc) if isinstance(exc, duckdb.Error) else bag_problem(exc)
     return {"file": str(file_path), "error": problem, "kind": kind}
 
 
@@ -1623,7 +1633,7 @@ def _index_upload(path: Path) -> dict[str, Any]:
         raise HTTPException(400, "Uploaded file is not a readable bag")
     try:
         bag_id, _ = index_bag(_get_index, scanned[0])
-    except duckdb.IOException:
+    except duckdb.Error:
         raise  # another process has the index: nothing wrong with the bag
     except Exception as e:
         raise HTTPException(422, _classify_scan_error(scanned[0].path, e)["error"])

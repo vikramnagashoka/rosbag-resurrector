@@ -29,7 +29,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
-from resurrector.ingest.indexer import connect_index
+from resurrector.ingest.indexer import catch_up_ids, connect_index, index_lock
 from resurrector.core.exceptions import (  # noqa: F401
     BagChangedError,
     DatasetExistsError,
@@ -173,9 +173,10 @@ class DatasetManager:
         # so datasets and scanned bags share one index.
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: duckdb.DuckDBPyConnection | None = None
+        self._conn: duckdb.DuckDBPyConnection | None = connect_index(self.db_path, wait_sec=wait_sec)
         self._wait_sec = wait_sec
-        self._init_schema()
+        with index_lock:
+            self._init_schema()
 
     @property
     def conn(self) -> duckdb.DuckDBPyConnection:
@@ -189,7 +190,8 @@ class DatasetManager:
         """Let other processes use the index until ``conn`` is next needed:
         an open DuckDB file refuses every other one."""
         if self._conn is not None:
-            self._conn.close()
+            with index_lock:
+                self._conn.close()
             self._conn = None
 
     def _init_schema(self):
@@ -222,6 +224,7 @@ class DatasetManager:
                 UNIQUE(dataset_id, version)
             )
         """)
+        catch_up_ids(self.conn, {"dataset_id_seq": "datasets", "dataset_version_id_seq": "dataset_versions"})
 
     def create(self, name: str, description: str = "") -> int:
         """Create a new (empty) dataset.
@@ -778,7 +781,8 @@ class DatasetManager:
         Safe to call multiple times. Recommended at the end of a script.
         """
         if self._conn is not None:
-            self._conn.close()
+            with index_lock:
+                self._conn.close()
 
 
 def _contents(config: dict[str, Any]) -> dict[str, Any]:

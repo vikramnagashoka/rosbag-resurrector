@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -105,9 +106,11 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
         except (OSError, ValueError) as e:
             console.print(f"[red]{rich_escape(str(e))}[/red]")
             continue
+        quoted = rich_escape(shlex.quote(raw))
         console.print(
             f"[green]Loaded {_count(len(types), 'message type')} from {rich_escape(raw)}.[/green] "
-            f"[dim]Next time pass --decoders {rich_escape(raw)}, or export {ENV_VAR}={rich_escape(raw)}.[/dim]"
+            f"[dim]Next time pass --decoders {quoted}, or export {ENV_VAR}={quoted}.[/dim]",
+            soft_wrap=True,
         )
         return RETRY
 
