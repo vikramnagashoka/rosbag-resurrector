@@ -31,6 +31,8 @@ from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
 from resurrector.core.qc import run_qc
 from resurrector.ingest import fast_mcap
+from resurrector.ingest.indexer import BagIndex
+from resurrector.ingest.scanner import scan_path
 from tests.fixtures.cli_logging import restored_logging
 from tests.fixtures.ros2_definitions import DEFINITIONS
 from tests.test_images import raw_msg
@@ -404,6 +406,18 @@ def test_a_bag_that_reads_in_part_is_indexed_and_marked(bag, client):
     assert "Indexed 1 of 2 bag(s), 1 unchanged" in cli("scan", bag.parent).stdout
     [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(bag)]
     assert listed["health_score"] == 100 and listed["damage"] is None
+
+
+def test_the_mark_goes_with_the_file_it_was_for(bag, tmp_path):
+    """Would catch: a good copy still shown as damaged, when a scan was stopped before it scored it."""
+    index = BagIndex(tmp_path / "marks.db")
+    bag_id = index.upsert_bag(next(iter(scan_path(bag))), BagFrame(bag).metadata)
+    index.update_health_score(bag_id, None, "its data from 1 s to 2 s is damaged.")
+    assert index.get_bag(bag_id)["damage"]
+    write_bag(bag, seconds=9.0)
+    assert index.upsert_bag(next(iter(scan_path(bag))), BagFrame(bag).metadata) == bag_id
+    assert index.get_bag(bag_id)["damage"] is None
+    index.close()
 
 
 def test_watch_indexes_a_bag_that_reads_in_part(bag, monkeypatch):

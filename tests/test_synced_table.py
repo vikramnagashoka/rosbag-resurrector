@@ -11,6 +11,7 @@ import pytest
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.dashboard import synced_table
 from resurrector.dashboard.synced_table import SyncedTable, synced_tables
+from tests.fixtures.known_values_bag import T0, write_known_values_bag
 from tests.test_api_plot_values import client, known  # noqa: F401 (fixtures)
 
 TOPICS = ["/ramp", "/with_nan", "/joints_grow"]
@@ -71,6 +72,22 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
             for got, row in zip(body["data"], df.slice(first, 50).to_dicts(), strict=True):
                 assert got == {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in row.items()}
     assert [s["method"] for s in syncs] == ["nearest", "interpolate", "sample_and_hold"]
+
+
+@pytest.mark.asyncio
+async def test_a_bag_that_changed_is_synced_again(client, known):  # noqa: F811
+    """Would catch: the rows of the recording that was at this path before."""
+    async def first_time():
+        r = await client.get(f"/api/bags/{known[1]}/sync", params={"topics": "/ramp,/fall", "limit": 1})
+        return r.json()["data"][0]["timestamp_ns"]
+
+    was = known[2].read_bytes()
+    try:
+        assert await first_time() == T0
+        write_known_values_bag(known[2], T0 + 10**9)
+        assert await first_time() == T0 + 10**9
+    finally:
+        known[2].write_bytes(was)
 
 
 @pytest.mark.asyncio
