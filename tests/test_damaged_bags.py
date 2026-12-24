@@ -11,6 +11,8 @@ bug in Resurrector.
 from __future__ import annotations
 
 import struct
+import zlib
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +26,7 @@ from resurrector.cli.main import app
 from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
 from resurrector.core.qc import run_qc
+from resurrector.ingest import fast_mcap
 from tests.fixtures.cli_logging import restored_logging
 
 START = 1_700_000_000 * 10**9
@@ -103,6 +106,43 @@ def test_a_damaged_chunk_is_an_error_that_says_where(tmp_path, compression):
             read()
         assert first - 0.001 <= e.value.start_sec <= first and last <= e.value.end_sec <= last + 0.001
         assert str(path) in str(e.value) and f"{e.value.start_sec:.3f} s to {e.value.end_sec:.3f} s" in str(e.value)
+
+
+@pytest.mark.parametrize("how", [
+    "csv", "parquet", "hdf5", "numpy", "split", "synced csv", "sync eager", "sync streaming",
+])
+def test_reading_every_topic_checks_uncompressed_chunks_too(tmp_path, how):
+    """Would have caught: an export of a whole bag with a flipped bit that wrote
+    the wrong value and said it worked, because each topic was read on its own."""
+    def read(path):
+        bf = BagFrame(path)
+        out = str(tmp_path / f"out-{path.stem}")
+        if how.startswith("sync "):
+            return bf.sync(["/a", "/b"], engine=how.split()[1])
+        if how == "split":
+            return bf.export(format="csv", output=out, split={"train": 0.5, "test": 0.5}, split_strategy="random")
+        return bf.export(format=how.split()[-1], output=out, sync=how.startswith("synced"))
+
+    read(write_bag(tmp_path / "good.mcap", compression=CompressionType.NONE))
+    path = write_bag(tmp_path / "bad.mcap", compression=CompressionType.NONE)
+    first, last = damage(path)
+    with pytest.raises(DamagedBagError) as e:
+        read(path)
+    assert first - 0.001 <= e.value.start_sec <= first and last <= e.value.end_sec <= last + 0.001
+
+
+def test_an_export_checks_each_chunk_once(tmp_path, monkeypatch):
+    """Two topics, one checksum pass: a camera's megabytes aren't read again for every other topic."""
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
+    passes = []
+    monkeypatch.setattr(fast_mcap, "zlib", SimpleNamespace(
+        crc32=lambda data: passes.append(1) or zlib.crc32(data)))
+    bf = BagFrame(path)
+    bf.export(format="csv", output=str(tmp_path / "all"))
+    assert len(passes) == len(summary(path).chunk_indexes) > 3
+    passes.clear()
+    BagFrame(path).export(["/b"], format="csv", output=str(tmp_path / "one"))
+    assert not passes  # the documented limit: it would mean reading /a too
 
 
 @pytest.mark.parametrize("compression", CODECS)

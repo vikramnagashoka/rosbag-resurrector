@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import numpy as np
 
@@ -387,6 +387,7 @@ class MCAPParser:
         start_time_ns: int | None,
         end_time_ns: int | None,
         prefix_for: Callable[[Any, Any], int | None] | None = None,
+        together: Iterable[str] = (),
     ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int]]:
         """``(channel, schema, log_time, sequence, data, size, data_offset)``
         per message, in log-time order: the fast indexed reader when the
@@ -397,6 +398,9 @@ class MCAPParser:
         channel's caller needs; the fast reader then may cut ``data`` to
         that (``size`` stays the full length, ``data_offset`` is where the
         payload starts in the file, -1 if it can't be re-read from there).
+
+        ``together`` names the topics a caller reads one after another, this
+        one among them; see :func:`fast_mcap.iter_raw`.
         """
         if isinstance(topics, str):
             topics = [topics]
@@ -416,7 +420,7 @@ class MCAPParser:
                 try:
                     for m in fast_mcap.iter_raw(
                         f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                        prefix or None,
+                        prefix or None, _channel_ids(summary, together),
                     ):
                         channel, schema = info[m.channel_id]
                         yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
@@ -575,6 +579,7 @@ class MCAPParser:
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
         left: "LeftOut | None" = None,
+        together: Iterable[str] = (),
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield ``(topic, row)``: the flat row ``iter_chunks`` builds a frame from.
 
@@ -584,7 +589,7 @@ class MCAPParser:
         dict, which is most of what makes ``iter_chunks`` fast.
 
         ``left`` collects what the rows leave out of the messages, for a read
-        of one topic.
+        of one topic. ``together`` as in :meth:`_raw`.
 
         A message that doesn't decode is its timestamp alone. Raises
         :class:`~resurrector.core.exceptions.DecodeFailedError` at the end
@@ -599,7 +604,7 @@ class MCAPParser:
         fd = -1
         try:
             for channel, schema, log_time, _seq, data, size, offset in self._raw(
-                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix,
+                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix, together=together,
             ):
                 maker = makers.get(channel.id)
                 if maker is None:
@@ -777,7 +782,7 @@ def _parse_cdr_message(msg_type: str, data: bytes) -> dict[str, Any]:
     return _decode_with(_DECODER_REGISTRY.get(msg_type), msg_type, data)
 
 
-def _channel_ids(summary, topics: list[str] | None) -> list[int] | None:
+def _channel_ids(summary, topics: Iterable[str] | None) -> list[int] | None:
     """Channel ids carrying ``topics`` (None means every channel)."""
     if topics is None:
         return None

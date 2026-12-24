@@ -474,11 +474,12 @@ def _resample_topics(
     value at any frame are dropped.
     """
     from resurrector.core.export import topic_chunks
+    from resurrector.core.sync import views_of
 
     blocks: list[np.ndarray] = []
     names: list[str] = []
-    for topic in topics:
-        chunks = topic_chunks(bf[topic], None)
+    for topic, view in views_of(bf, topics).items():
+        chunks = topic_chunks(view, None)
         first = next(chunks, None)
         if first is None:
             continue

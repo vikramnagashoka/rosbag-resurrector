@@ -275,6 +275,7 @@ def _split_export_random(
         topic_chunks,
         topics_without_messages,
     )
+    from resurrector.core.sync import views_of
 
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
@@ -284,8 +285,7 @@ def _split_export_random(
     else:
         streams = []
         names = safe_names(topics, files=True)
-        for topic in topics:
-            view = bag_frame[topic]
+        for topic, view in views_of(bag_frame, topics).items():
             streams.append((
                 names[topic],
                 lambda view=view: topic_chunks(view, downsample_hz),

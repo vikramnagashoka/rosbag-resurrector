@@ -175,7 +175,10 @@ def views_of(bag, topics: Iterable[str]) -> dict[str, "TopicView"]:
     """The ``topic_views`` argument for some of a bag's (or time slice's) topics."""
     if isinstance(topics, str):
         raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
-    return {name: bag[name] for name in topics}
+    views = {name: bag[name] for name in topics}
+    for view in views.values():
+        view._together = frozenset(views)  # so that a bag read whole is checked for damage
+    return views
 
 
 def synchronize(

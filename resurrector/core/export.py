@@ -900,10 +900,12 @@ class Exporter:
             self._stream_dataframe_chunks(chunks, format, folder, "synced")
             return topics_without_messages(bag_frame, topics)
 
+        from resurrector.core.sync import views_of
+
         empty = []
         names = safe_names(topics, files=True)
-        for topic in topics:
-            chunks = nonempty_chunks(topic_chunks(bag_frame[topic], downsample_hz))
+        for topic, view in views_of(bag_frame, topics).items():
+            chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
             if chunks is None:
                 # Every format writes nothing for it: a header-less
                 # CSV or an empty HDF5 file says nothing a reader can use.
@@ -1392,7 +1394,7 @@ def synced_chunks(
     from resurrector.core import sync as sync_module
     from resurrector.core.transforms import iter_downsample_temporal
 
-    views = {name: bag_frame[name] for name in topics}
+    views = sync_module.views_of(bag_frame, topics)
     chunks = _then_warn(sync_module.iter_synchronize(
         views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,

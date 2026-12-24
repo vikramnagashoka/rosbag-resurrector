@@ -176,6 +176,8 @@ class TopicView:
         # shares one dict with every view it hands out.
         self._counted: dict[str, TopicInfo] = {}
         self._cached_df: pl.DataFrame | None = None
+        # The topics a sync or export reads one by one, this one among them.
+        self._together: frozenset[str] = frozenset()
 
     @property
     def _info(self) -> TopicInfo:
@@ -428,6 +430,7 @@ class TopicView:
             start_time_ns=self._start_time_ns,
             end_time_ns=self._end_time_ns,
             left=found,
+            together=self._together,
         )
 
         def frame() -> pl.DataFrame:

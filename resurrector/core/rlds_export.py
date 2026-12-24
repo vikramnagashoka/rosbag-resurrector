@@ -588,6 +588,7 @@ def export_rlds(
     """
     from resurrector.core.exceptions import EmptyExportError
     from resurrector.core.export import ExportError, bag_label, synced_chunks, topic_chunks
+    from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
     split = re.sub(r"\W", "_", split)
@@ -637,7 +638,8 @@ def export_rlds(
         steps = 0
         for topic, folder_name in safe_names(topics, files=True).items():
             n = write(folder / folder_name,
-                      ((name(bf), topic_chunks(bf[topic], downsample_hz)) for bf, chosen in bags if topic in chosen),
+                      ((name(bf), topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
+                       for bf, chosen in bags if topic in chosen),
                       lambda column: topic in action_topics)
             if not n:
                 logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)

@@ -30,11 +30,12 @@ left to the mcap reader, which is bounded there: :func:`can_read` is False.
 
 Damage: a chunk whose every message is wanted is checked against the CRC its
 writer stored, also when only record headers are needed (health checks). So is
-a compressed chunk read for some topics, since it's decompressed whole. That
-costs under 1% of a read. Two cases go unchecked: some topics of an
+a compressed chunk read for some topics, since it's decompressed whole, and an
+uncompressed one whose topics are all read one by one (an export, a sync), once.
+That costs one crc32 pass over the data. Two cases go unchecked: some topics of an
 uncompressed chunk, where the check would mean reading the other topics too
-(a camera's megabytes for an IMU's kilobytes), and chunks without a CRC, which
-is how rosbag2 records by default. A chunk that fails its CRC or doesn't parse
+(a camera's megabytes for an IMU's kilobytes: 5 times as long), and chunks
+without a CRC, which is how rosbag2 records by default. A chunk that fails its CRC or doesn't parse
 raises :class:`~resurrector.core.exceptions.DamagedBagError`.
 """
 
@@ -296,6 +297,7 @@ def iter_raw(
     start_time: int | None = None,
     end_time: int | None = None,
     prefix: dict[int, int] | None = None,
+    together: Iterable[int] = (),
 ) -> Iterator[RawMessage]:
     """Yield the messages of ``channel_ids`` (all if None) in log-time order.
 
@@ -309,8 +311,12 @@ def iter_raw(
     length and ``data_offset`` says where to re-read it): a camera frame
     costs a header read instead of a megabyte copy when only its metadata
     is wanted. ``{cid: 0}`` reads nothing past the record header.
+
+    ``together`` names the channels that this read and others like it get
+    through one by one (an export of every topic). A chunk that holds no
+    other is then checked against its CRC by the first of them.
     """
-    for e in _iterate(f, summary, channel_ids, start_time, end_time, prefix):
+    for e in _iterate(f, summary, channel_ids, start_time, end_time, prefix, together=frozenset(together)):
         yield RawMessage(e[2], e[3], e[0], e[4], e[5], e[6], e[7])
 
 
@@ -324,7 +330,9 @@ def iter_file_order(
     return _iterate(f, summary, None, start_time, end_time, prefix, file_order=True)
 
 
-def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=False) -> Iterator[_Entry]:
+def _iterate(
+    f, summary, channel_ids, start_time, end_time, prefix, file_order=False, together: frozenset = frozenset(),
+) -> Iterator[_Entry]:
     if not can_read(summary):
         raise ValueError("file has no usable message index; use the mcap reader")
     wanted = None if channel_ids is None else frozenset(channel_ids)
@@ -346,6 +354,15 @@ def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=F
     if PREFETCH > 0 and n_chunks > 1 and ram and os.fstat(fd).st_size > ram:
         pool = ThreadPoolExecutor(PREFETCH, thread_name_prefix="mcap-read")
     pending: dict[int, object] = {}
+    checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
+
+    def load(ci) -> list[_Entry]:
+        check = (bool(together) and ci.compression == "" and ci.chunk_start_offset not in checked
+                 and together.issuperset(ci.message_index_offsets))
+        entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order, check)
+        if check:
+            checked.add(ci.chunk_start_offset)
+        return entries
 
     def read(idx: int) -> list[_Entry]:
         """Chunk ``idx``'s entries, after starting the reads of the next ones."""
@@ -357,12 +374,11 @@ def _iterate(f, summary, channel_ids, start_time, end_time, prefix, file_order=F
         if pool is not None:
             for j in range(idx + 1, min(idx + 1 + PREFETCH, n_chunks)):
                 if j not in pending:
-                    pending[j] = pool.submit(
-                        _read_chunk, fd, chunks[j], wanted, start_time, end_time, prefix, not file_order)
+                    pending[j] = pool.submit(load, chunks[j])
             future = pending.pop(idx, None)
             if future is not None:
                 return future.result()
-        return _read_chunk(fd, chunks[idx], wanted, start_time, end_time, prefix, not file_order)
+        return load(chunks[idx])
 
     try:
         if file_order:
@@ -588,14 +604,14 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
 
 
-def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True) -> list[_Entry]:
+def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True, check=False) -> list[_Entry]:
     """One chunk's wanted messages, by (log_time, position), or by position if not ``sort``.
 
     Raises :class:`_BadChunk` when its bytes are damaged, and
     :class:`_BadTime` when a wanted message's log time is past
     :data:`TIME_LIMIT`."""
     try:
-        entries = _chunk_entries(fd, ci, wanted, prefix)
+        entries = _chunk_entries(fd, ci, wanted, prefix, check)
     except (OSError, MemoryError):
         raise
     except Exception as e:  # each decompressor has its own error types
@@ -616,8 +632,9 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
     return entries
 
 
-def _chunk_entries(fd: int, ci, wanted, prefix=None) -> list[_Entry]:
-    """One chunk's wanted messages, in no particular order."""
+def _chunk_entries(fd: int, ci, wanted, prefix=None, check=False) -> list[_Entry]:
+    """One chunk's wanted messages, in no particular order. ``check`` reads
+    all of a chunk that has a CRC, whatever is wanted of it."""
     if isinstance(ci, _Span):
         return _span_entries(fd, ci, wanted, prefix)
     compression = ci.compression
@@ -626,7 +643,8 @@ def _chunk_entries(fd: int, ci, wanted, prefix=None) -> list[_Entry]:
     in_chunk = ci.message_index_offsets
     partial = wanted is not None and not wanted.issuperset(in_chunk)
 
-    if compression == "" and (partial or (prefix and not _chunk_crc(fd, ci))):
+    if (compression == "" and (partial or (prefix and not _chunk_crc(fd, ci)))
+            and not (check and _chunk_crc(fd, ci))):
         mine = wanted if wanted is not None else frozenset(in_chunk)
         try:
             return _read_indexed_uncompressed(fd, ci, records_at, mine, prefix)
