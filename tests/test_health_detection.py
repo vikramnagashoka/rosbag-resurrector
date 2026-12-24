@@ -8,6 +8,8 @@ empty topics write a bag.
 
 from __future__ import annotations
 
+import json
+import re
 import struct
 
 import numpy as np
@@ -15,6 +17,7 @@ import pytest
 from mcap.writer import CompressionType, IndexType, Writer
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.qc import run_qc
 from resurrector.demo.sample_bag import BagConfig, generate_bag, generate_test_suite
 from resurrector.ingest.health_check import (
     MAX_INLINE_ISSUES, HealthChecker, HealthConfig, Severity,
@@ -737,3 +740,144 @@ class TestShowingAReport:
         assert "Health: 70/100" in shown and "/robot/&lt;b&gt;00/" in shown and "<b>00" not in shown
         clean = report({"/ok": every(100, 30)})._repr_html_()
         assert "Health: 100/100" in clean and "Nothing wrong found" in clean and "<table" not in clean
+
+
+class TestTimesThatCantBeRight:
+    """Would catch: five stamps of 0 (use_sim_time before the first /clock) told as
+    "about 169999999995 of 170000000995 messages missing" and a sensor fault, a
+    warning, so ``qc --fail-on-error`` passed it; and a bag with one time for every
+    message at 100/100."""
+
+    HOLED = silent(every(100, 30), 10, 12)  # an outage of its own: 200 messages
+
+    @staticmethod
+    def of(topics):
+        times = np.concatenate([t for t in topics.values() if len(t)])
+        return HealthChecker().run_all_checks(topics, None, int(times.min()), int(times.max()))
+
+    @pytest.mark.parametrize("before, after, told, option", [
+        (np.zeros(5, np.int64), [], "5 messages have log time 0: the recorder had no clock yet",
+         "--start 1700000000.000 (time_slice"),
+        (np.zeros(1, np.int64), [], "1 message has log time 0: the recorder had no clock yet",
+         "--start 1700000000.000 (time_slice"),
+        # More of them than fit in the first block that is judged.
+        (np.zeros(2000, np.int64), [], "2000 messages have log time 0: the recorder had no clock yet",
+         "--start 1700000000.000 (time_slice"),
+        # A Raspberry Pi has no clock battery: 1970 until the network gives it the time.
+        (5 * SEC + np.arange(700) * SEC // 100, [], "700 messages are dated 1970-01-01, "
+         "19,675 days before the rest of the bag", "--start 1699999995.000 (time_slice"),
+        ([], T0 + 4000 * 86_400 * SEC + np.arange(3) * SEC // 100, "3 messages are dated 2034-10-27, "
+         "3,999 days after the rest of the bag", "--end 29.991 (time_slice"),
+    ], ids=["zeros", "one zero", "many zeros", "1970", "future"])
+    def test_are_an_error_and_no_gap(self, before, after, told, option):
+        r = self.of({"/a": np.concatenate([np.array(x, np.int64) for x in (before, self.HOLED, after)])})
+        wrong, *rest = sorted(r.issues, key=lambda i: i.check_name != "timestamp_ordering")
+        assert (wrong.message, wrong.severity) == (told, Severity.ERROR)
+        assert option in r.recommendations[0]
+        # Everything else is as if they weren't there.
+        (gap,) = rest
+        assert gap.start_time_ns == T0 + 999 * SEC // 100 and gap.end_time_ns == T0 + 12 * SEC
+        assert gap.details["estimated_missing"] == 200
+        assert r.topic_scores["/a"].score <= report({"/a": self.HOLED}).topic_scores["/a"].score
+
+    def test_the_other_topics_are_judged_by_the_real_time(self):
+        """Would catch: a topic that ends early going unseen because the bag "lasts" 53
+        years, and one that has only such messages, or a latched one, left out."""
+        r = self.of({"/zero": np.concatenate([np.zeros(5, np.int64), every(100, 30)]), "/early": every(100, 15),
+                     "/tf_static": np.zeros(1, np.int64), "/only": np.zeros(20, np.int64), "/ok": every(10, 30)})
+        assert {(i.topic, i.message.split(":")[0]) for i in r.issues} == {
+            ("/zero", "5 messages have log time 0"), ("/tf_static", "1 message has log time 0"),
+            ("/only", "20 messages have log time 0"), ("/early", "Topic ends 15.0s before bag end")}
+        assert r.topic_scores["/ok"].score == 100
+
+    def test_a_simulation_that_starts_at_zero_is_fine(self):
+        """A message at 0 and the next one after an interval; several at 0 and
+        then 35 s in is a recorder that joined a running simulation."""
+        t = np.arange(3000) * SEC // 100
+        assert self.of({"/a": t, "/b": t[::10]}).issues == []
+        r = self.of({"/a": np.concatenate([np.zeros(5, np.int64), 35 * SEC + t])})
+        assert [i.message for i in r.issues] == ["5 messages have log time 0: the recorder had no clock yet"]
+        assert "--start 35.000" in r.recommendations[0]
+
+    def test_one_time_for_every_message(self):
+        r = self.of({"/a": np.full(1000, T0), "/few": np.full(3, T0)})
+        (issue,) = r.issues
+        assert issue.severity is Severity.ERROR and issue.topic == "/a" and r.score < 100
+        assert issue.message == "All 1000 messages have the same log time, so their rate and gaps can't be checked"
+        assert "clock stood still" in r.recommendations[0]
+
+    @pytest.mark.parametrize("kind", FILES)
+    def test_in_a_bag(self, tmp_path, kind):
+        """The rate of a big topic comes from the message index; the range the advice names has a clean bag in it."""
+        t = [0] * 1500 + every(100, 14).tolist()
+        path = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
+        r = BagFrame(path).health_report()
+        assert [i.message for i in r.issues] == ["1500 messages have log time 0: the recorder had no clock yet"]
+        start = float(re.search(r"--start ([\d.]+)", r.recommendations[0])[1])
+        rest = BagFrame(path).time_slice(start, None)
+        assert rest["/a"].message_count == 1400 and rest.health_report().score == 100
+
+    def test_the_gate_and_the_terminal(self, tmp_path):
+        t = [0] * 5 + every(100, 5).tolist()
+        path = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t])
+        assert TestOneLinePerTopicAndCheck.cli("qc", path, "--fail-on-error").exit_code == 1
+        out = TestOneLinePerTopicAndCheck.cli("health", path).output
+        assert "5 messages have log time 0" in out and "missing" not in out
+
+
+def test_a_burst_has_no_rate():
+    """Would catch: ten /rosout lines within 50 us told as "1 gap of 0ms: about 3 of 13
+    messages missing (23.1%)", an error."""
+    t = T0 + np.array([0, 3, 6, 9, 12, 27, 30, 33, 36, 39]) * 1000
+    r = report({**REF, "/rosout": t})
+    assert r.errors == [] and [i.severity for i in r.topic_scores["/rosout"].issues] == [Severity.INFO]
+
+
+def test_the_advice_fits_the_finding():
+    """Would catch: "jumped backwards 999 times" with the advice "slightly out of order.
+    Nothing to do"."""
+    (advice,) = report({"/a": every(100, 10)[::-1]}).recommendations
+    assert "step back all the time" in advice and "Nothing to do" not in advice
+
+
+class TestIgnoredTopics:
+    """Would catch: a clean recording failing the gate for a contact topic that
+    publishes in two bursts, with no way to leave it out."""
+
+    CONTACT = np.concatenate([every(10, 2, start=1), every(10, 2, start=20)])
+
+    def test_no_score_no_issue_no_advice(self):
+        topics = {**REF, "/contact": self.CONTACT}
+        r = report(topics)
+        assert [i.topic for i in r.errors] == ["/contact"] and "--ignore-topic" in r.recommendations[0]
+        r = report(topics, HealthConfig(ignore_topics=["/contact", "/typo"]))
+        assert (r.score, r.issues, r.recommendations) == (100, [], [])
+        assert list(r.topic_scores) == ["/ref"] and r.ignored_topics == ["/contact"]
+
+    def test_ignoring_everything_is_no_pass(self):
+        r = report(REF, HealthConfig(ignore_topics=["/ref"]))
+        assert r.score == 0 and r.errors[0].message == "The bag has no messages on the topics that aren't ignored"
+
+    def test_one_string_is_refused(self):
+        with pytest.raises(TypeError, match=r"list of topic names.*\['/contact'\]"):
+            HealthConfig(ignore_topics="/contact")
+        with pytest.raises(TypeError, match="list of topic names"):
+            run_qc([], ignore_topics="/contact")
+
+    def test_commands(self, tmp_path):
+        cli = TestOneLinePerTopicAndCheck.cli
+        both = [("/ref", x, None) for x in every(10, 30)] + [("/contact", x, None) for x in self.CONTACT]
+        bag = write_bag(tmp_path / "a.mcap", sorted(both, key=lambda m: m[1]))
+        write_bag(tmp_path / "b.mcap", [("/ref", x + 40 * SEC, None) for x in every(10, 30)])
+        assert cli("qc", bag, "--fail-on-error").exit_code == 1
+        ok = cli("qc", bag, "--fail-on-error", "--ignore-topic", "/contact", "--ignore-topic", "/typo")
+        assert ok.exit_code == 0 and "Ignored: /contact" in ok.stdout
+        assert "No bag has the topic /typo" in ok.stderr and "/contact" not in ok.stderr
+        # Not told as a topic the other bag lacks, either.
+        fleet = json.loads(cli("qc", tmp_path, "--ignore-topic", "/contact", "--json", "-").stdout)
+        assert fleet["ignored_topics"] == ["/contact"]
+        assert [i["code"] for i in fleet["fleet_issues"]] == ["coverage_gap"]
+        (health,) = json.loads(cli("health", bag, "--ignore-topic", "/contact", "--json", "-").stdout).values()
+        assert health["ignored_topics"] == ["/contact"] and health["issues"] == [] and health["score"] == 100
+        (plain,) = json.loads(cli("health", bag, "--json", "-").stdout).values()
+        assert "ignored_topics" not in plain

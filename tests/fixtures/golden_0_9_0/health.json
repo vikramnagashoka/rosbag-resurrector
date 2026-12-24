@@ -39,7 +39,7 @@
       }
     ],
     "recommendations": [
-      "Topics /camera/rgb, /lidar/scan have time gaps. Check the sensor's connection and its driver's log at those times."
+      "Topics /camera/rgb, /lidar/scan have time gaps. Check the sensor's connection and its driver's log at those times. If a topic only publishes on events, leave it out with --ignore-topic."
     ],
     "topic_scores": {
       "/camera/compressed": 100,

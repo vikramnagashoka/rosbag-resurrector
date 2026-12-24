@@ -7,7 +7,7 @@ import logging
 import shlex
 import sys
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Iterable, Optional
 
 import typer
 from rich.markup import escape as rich_escape
@@ -98,6 +98,20 @@ def _try_bag(path: Path, use=None):
     except OSError as e:
         # Permission denied: name the file, which may be inside a bag folder.
         return None, f"Can't read {e.filename or path}: {_os_reason(e)}"
+
+
+_IgnoreTopic = Annotated[Optional[list[str]], typer.Option("--ignore-topic",
+    help="Topic to leave out of the checks and the score, such as one that "
+         "publishes only on events. Pass it once per topic. "
+         "e.g. --ignore-topic /contact",
+)]
+
+
+def _say_not_ignored(asked: list[str] | None, found: Iterable[str]) -> None:
+    """Name the ``--ignore-topic`` values that no bag has: a typo would go unseen."""
+    if missing := [t for t in asked or [] if t not in set(found)]:
+        err_console.print(f"[yellow]No bag has the topic {rich_escape(', '.join(missing))}, "
+                          "so --ignore-topic left nothing out for it.[/yellow]", highlight=False)
 
 
 def _say_skipped(p: Path, e: OSError) -> None:
@@ -541,6 +555,7 @@ def health(
         "Write the report as JSON to this path: the same report as "
         "--format json --output PATH.",
     )] = None,
+    ignore_topic: _IgnoreTopic = None,
 ):
     """Score every bag for data-quality issues — dropped messages, time gaps, anomalies.
 
@@ -566,6 +581,7 @@ def health(
     """
     from resurrector.cli.formatters import print_health_report
     from resurrector.core.bag_text import short_names
+    from resurrector.ingest.health_check import HealthConfig
 
     format = _one_of(format, ("rich", "json"), "--format")
     if output is not None and format == "rich":
@@ -602,8 +618,10 @@ def health(
 
     names = short_names(paths)
     entries = {}
+    config = HealthConfig(ignore_topics=ignore_topic or ())
+    ignored: set[str] = set()
     for bag_path in paths:
-        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(), bf.has_checksums))
+        found, why = _try_bag(bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums))
         if found is None:
             if not is_folder:
                 raise _stop(why)
@@ -612,8 +630,11 @@ def health(
             unreadable[str(bag_path)] = why
             continue
         report, has_checksums = found
+        ignored.update(report.ignored_topics)
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
+            if report.ignored_topics:
+                console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]", highlight=False)
             if not has_checksums:
                 console.print("[dim]This file stores no checksums, so damage that only changes values "
                               "can't be detected.[/dim]")
@@ -631,8 +652,11 @@ def health(
             ],
             "recommendations": report.recommendations,
             "topic_scores": {k: v.score for k, v in report.topic_scores.items()},
+            **({"ignored_topics": report.ignored_topics} if report.ignored_topics else {}),
         }
     checked = len(entries)
+    if checked:
+        _say_not_ignored(ignore_topic, ignored)
 
     if format == "json":
         for bag, why in unreadable.items():
@@ -670,6 +694,7 @@ def qc(
              "fleet 'most suspicious first'. Needs 3 readable bags or more. "
              "e.g. --anomalies",
     )] = False,
+    ignore_topic: _IgnoreTopic = None,
 ):
     """Bag-side data-quality checks for a single bag or a fleet of bags.
 
@@ -699,7 +724,7 @@ def qc(
     from resurrector.core.bag_text import short_names
     from resurrector.core.qc import run_qc
 
-    report = run_qc(paths, detect_anomalies=anomalies)
+    report = run_qc(paths, detect_anomalies=anomalies, ignore_topics=ignore_topic or ())
     where = ", ".join(str(p) for p in paths)
     if json_output is not None:
         emit_json(report.to_dict(), json_output, "QC report")
@@ -710,6 +735,8 @@ def qc(
 
     unread = [b for b in report.bags if any(i.code in ("bag_missing", "bag_unreadable") for i in b.issues)]
     checked = report.n_bags - len(unread)
+    if checked:
+        _say_not_ignored(ignore_topic, report.ignored_topics)
     names = short_names(b.bag_path for b in report.bags)
     if json_output is not None:
         _say_failed(_qc_failures(report.bags if fail_on_error else unread, names)
@@ -759,6 +786,8 @@ def _print_qc(report, names: dict[str, str]) -> None:
         f"[red]{report.n_errors} error(s)[/red]  "
         f"[yellow]{report.n_warnings} warning(s)[/yellow]\n"
     )
+    if report.ignored_topics:
+        console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]\n", highlight=False)
     table = Table(title="Per-bag")
     table.add_column("Bag", overflow="fold")
     for column in ("Score", "Duration", "Messages", "Topics", "Issues"):

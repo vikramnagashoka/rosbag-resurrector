@@ -12,16 +12,19 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from resurrector.core.qc import (
-    BagQCResult, QCIssue, QCReport, qc_single_bag, run_qc,
+    BagQCResult, QCIssue, QCReport, _check_coverage_gaps, qc_single_bag, run_qc,
 )
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
@@ -348,3 +351,51 @@ class TestRatesThatMeanNothing:
         empty = _recording(tmp_dir / "empty.mcap", 0, 0)
         report = run_qc([empty, _recording(tmp_dir / "a.mcap", 0, 5)])
         assert [i.code for i in report.fleet_issues if "coverage" in i.code] == []
+
+
+class TestCoverage:
+    """Would catch: "Overlap of 90.0s" with a bag of 10 s, and a gap between two
+    bags that a longer one covers, from comparing each bag only with the one before."""
+
+    @staticmethod
+    def told(tmp_dir, **spans) -> list[str]:
+        bags = [_recording(tmp_dir / f"{name}.mcap", start, end - start + 0.02) for name, (start, end) in spans.items()]
+        return [i.message.split(" — ")[0] for i in run_qc(bags).fleet_issues if "coverage" in i.code]
+
+    def test_bags_inside_a_longer_one(self, tmp_dir):
+        assert self.told(tmp_dir, long=(0, 100), m10_20=(10, 20), n30_40=(30, 40), z150_160=(150, 160)) == [
+            "Overlap of 10.0s between long.mcap and m10_20.mcap",
+            "Overlap of 10.0s between long.mcap and n30_40.mcap",
+            "Gap of 50.0s between long.mcap and z150_160.mcap",
+        ]
+
+    def test_two_that_start_together(self, tmp_dir):
+        assert self.told(tmp_dir, a=(0, 10), b=(0, 5)) == ["Overlap of 5.0s between b.mcap and a.mcap"]
+
+    def test_every_second_is_accounted_for(self):
+        """Against the seconds each bag covers, counted one by one."""
+        rng = np.random.default_rng(0)
+        for _ in range(200):
+            spans = [(int(a), int(a + n)) for a, n in zip(rng.integers(0, 60, 6), rng.integers(1, 15, 6))]
+            metas = [(f"/{i}.mcap", SimpleNamespace(start_time_ns=a * 10**9, end_time_ns=b * 10**9, message_count=1))
+                     for i, (a, b) in enumerate(spans)]
+            seconds = [set(range(a, b)) for a, b in spans]
+            issues = [(i.code, float(re.search(r"of ([\d.]+)s", i.message)[1]),
+                       [int(n) for n in re.findall(r"(\d)\.mcap", i.message.split(" — ")[0])])
+                      for i in _check_coverage_gaps(metas)]
+            covered = set().union(*seconds)
+            assert sum(sec for code, sec, _ in issues if code == "coverage_gap") == (
+                max(covered) + 1 - min(covered) - len(covered))
+            overlaps = [(sec, pair) for code, sec, pair in issues if code == "coverage_overlap"]
+            for sec, (x, y) in overlaps:
+                assert sec == len(seconds[x] & seconds[y]) > 0
+            order = sorted(range(6), key=lambda i: (*spans[i], f"/{i}.mcap"))
+            assert len(overlaps) == sum(
+                any(seconds[i] & seconds[j] for j in order[:k]) for k, i in enumerate(order))
+
+    def test_a_simulated_clock_does_not_flood_the_report(self):
+        """100 bags that all start at 0 are 4,950 pairs."""
+        metas = [(f"/{i}.mcap", SimpleNamespace(start_time_ns=0, end_time_ns=10**10, message_count=1))
+                 for i in range(100)]
+        issues = _check_coverage_gaps(metas)
+        assert len(issues) == 99 and "overlaps 99 earlier bags" in issues[-1].message

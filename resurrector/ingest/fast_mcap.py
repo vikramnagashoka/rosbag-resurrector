@@ -519,6 +519,8 @@ def typical_timing(
                     if ci.message_start_time < lo or ci.message_end_time >= hi:
                         inside = (t >= lo) & (t < hi)
                         t, size = t[inside], size[inside]
+                    if not t.all():  # 0: the recorder had no clock yet
+                        t, size = t[t != 0], size[t != 0]
                     if not len(t):
                         continue
                     times.setdefault(topic, []).append(t)
