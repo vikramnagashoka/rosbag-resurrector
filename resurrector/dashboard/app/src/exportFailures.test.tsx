@@ -180,16 +180,17 @@ describe('trim popover', () => {
   })
 })
 
+const HOLDS = { bags: ['/data/run_1.mcap'], topics: null, sync: null, downsample_hz: null }
 const DATASET: Dataset = {
   id: 1, name: 'pick-place', description: '', created_at: '', updated_at: '',
   versions: [
-    { version: '1.0', created_at: '2026-10-08', export_format: 'csv' },
-    { version: '2.0', created_at: '2026-10-08', export_format: 'csv' },
+    { version: '1.0', created_at: '2026-10-08', export_format: 'csv', ...HOLDS },
+    { version: '2.0', created_at: '2026-10-08', export_format: 'csv', ...HOLDS },
   ],
 }
 const OTHER: Dataset = {
   id: 2, name: 'stack-cups', description: '', created_at: '', updated_at: '',
-  versions: [{ version: '1.0', created_at: '2026-10-08', export_format: 'csv' }],
+  versions: [{ version: '1.0', created_at: '2026-10-08', export_format: 'csv', ...HOLDS }],
 }
 const ERROR_TEXT = `Export of pick-place@1.0 failed: ${EXPORT_COLUMN_FAILURES_MESSAGE}`
 

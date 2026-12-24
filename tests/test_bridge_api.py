@@ -181,6 +181,8 @@ class TestBridgeLogFallback:
         # uvicorn logs this to stderr before it binds, and the dashboard
         # only reports ready once the port accepts connections.
         assert "Started server process" in logs[0].read_text()
+        # The page says which bag it streams, also after a reload.
+        assert client.get("/api/bridge/status").json()["bag"] == str(bag.resolve())
         assert client.post("/api/bridge/stop").json() == {"stopped": True}
 
     def test_startup_crash_names_the_fallback_log(self, bridge_env, monkeypatch):

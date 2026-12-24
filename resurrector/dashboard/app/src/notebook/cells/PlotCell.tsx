@@ -3,7 +3,7 @@ import { api, ExplainResult, TopicSeriesResponse } from '../../api'
 import { fmtValue, fmtWindow } from '../../lib/format'
 import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
-import FirstFew from '../FirstFew'
+import FirstFew from '../../components/FirstFew'
 import LineChart, { TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 

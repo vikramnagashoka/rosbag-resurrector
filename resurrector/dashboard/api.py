@@ -1639,7 +1639,7 @@ def _scan_job_worker(root: Path):
     """The scan as a job for the job manager: ``worker(progress)``, which
     stops between two bags once the job is cancelled."""
     def worker(progress) -> dict[str, Any]:
-        progress(0.0, "looking for bags")
+        progress(0.0, "Looking for bags…")
         # ``scanned`` is how many it got to, of ``total`` in the folder.
         done = {"scanned": 0, "indexed": 0, "errors": [], "total": 0}
         for event in _scan_events(root):
@@ -1650,7 +1650,7 @@ def _scan_job_worker(root: Path):
                 return {**{k: event[k] for k in ("scanned", "indexed", "errors")}, "total": done["total"]}
             if kind == "reading":
                 i, total = event["progress"], event["total"]
-                if not progress((i - 1) / total, f"{i} of {total}: {Path(event['file']).name}"):
+                if not progress((i - 1) / total, f"Reading {i} of {total}: {Path(event['file']).name}"):
                     break
             elif kind != "start":
                 done["scanned"] = event["progress"]
@@ -2394,6 +2394,8 @@ _BRIDGE_STOP_GRACE_S = 5.0
 # Upper bound on one proxied request. Bridge REST calls answer in
 # milliseconds, so running into this means the bridge is hung.
 _BRIDGE_PROXY_TIMEOUT_S = 30.0
+# Starting takes a second or two, but a busy computer needs longer to load Python.
+_BRIDGE_START_WAIT_S = 30
 
 
 def _get_bridge_state():
@@ -2608,7 +2610,7 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
 
     # Wait briefly for the port to accept connections.
     import time
-    deadline = time.time() + 10
+    deadline = time.time() + _BRIDGE_START_WAIT_S
     ready = False
     while time.time() < deadline:
         rc = proc.poll()
@@ -2630,13 +2632,14 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
         proc.terminate()
         raise HTTPException(
             504,
-            f"Bridge did not start listening on port {port} within 10s. "
+            f"Bridge did not start listening on port {port} within {_BRIDGE_START_WAIT_S} s. "
             f"Log: {log_path}",
         )
 
     state["process"] = proc
     state["port"] = port
     state["mode"] = mode
+    state["bag"] = str(bag_file) if mode == "playback" else None
     return {"mode": mode, "port": port, "pid": proc.pid}
 
 
@@ -2667,8 +2670,8 @@ async def bridge_status_api() -> dict[str, Any]:
     """Return current state of the WebSocket bridge subprocess.
 
     Polled every few seconds by the Bridge page. Reports ``running``,
-    ``pid``, mode (``playback`` / ``live``), bound port, and (if
-    playback) the bag path being replayed.
+    ``pid``, mode (``playback`` / ``live``), bound port, and ``bag``, the
+    path being replayed (null for a live bridge).
     """
     state = _get_bridge_state()
     proc = state["process"]
@@ -2683,6 +2686,7 @@ async def bridge_status_api() -> dict[str, Any]:
         return {"running": False, "exited": True, "return_code": rc}
     return {
         "running": True, "mode": state["mode"], "port": state["port"], "pid": proc.pid,
+        "bag": state.get("bag"),
     }
 
 

@@ -241,11 +241,34 @@ export interface Dataset {
   description: string
   created_at: string
   updated_at: string
-  versions?: Array<{ version: string; created_at: string; export_format: string }>
+  versions?: DatasetVersion[]
+}
+
+// POST /api/datasets/{name}/versions
+export interface NewDatasetVersion {
+  version: string
+  bag_refs: { path: string }[]
+  topics: string[]
+  action_topics: string[]
+  sync_config: { method: string; tolerance_ms: number | null } | null
+  export_format: string
+  downsample_hz: number | null
+  metadata: { task?: string }
+}
+
+export interface DatasetVersion {
+  version: string
+  created_at: string
+  export_format: string
+  bags: string[]              // paths
+  topics: string[] | null     // null: every topic of each bag
+  sync: { method: string; tolerance_ms: number | null } | null
+  downsample_hz: number | null
 }
 
 export interface BridgeStatus {
   running: boolean
+  bag?: string | null   // the path it plays; null for a live bridge
   mode?: string
   port?: number
   pid?: number
@@ -690,7 +713,7 @@ export const api = {
     request<Dataset>('POST', `/api/datasets`, { body }),
   deleteDataset: (name: string) =>
     request<{ deleted: string }>('DELETE', `/api/datasets/${encodeURIComponent(name)}`),
-  createDatasetVersion: (name: string, body: Record<string, unknown>) =>
+  createDatasetVersion: (name: string, body: NewDatasetVersion) =>
     request<{ name: string; version: string }>(
       'POST', `/api/datasets/${encodeURIComponent(name)}/versions`, { body },
     ),

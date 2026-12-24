@@ -41,7 +41,7 @@ export default function LibraryPage() {
   const showAll = () => { setSearch(''); return refresh() }   // new bags are among them
   useEffect(() => { refresh() }, [])
 
-  const { scan, stop, job, stopping, scanning, line, errors } = useScan(showAll)
+  const { scan, stop, job, stopping, scanning, line, errors } = useScan(showAll, () => refresh(searched))
   const removeBag = useRemoveBag(() => refresh(searched))
 
   function runScan(e: React.FormEvent) {
@@ -96,7 +96,9 @@ export default function LibraryPage() {
       )}
       {loading ? (
         <div className="nb-panel nb-panel-empty">Loading…</div>
-      ) : bags.length === 0 ? (loadError || searched ? null :
+      ) : bags.length === 0 ? (loadError || searched ? null : scanning ? (
+        <div className="nb-panel nb-panel-empty">Your bags appear here as they are read.</div>
+      ) :
         <div className="nb-panel nb-panel-empty">
           <p style={{ margin: '0 0 12px' }}>
             No indexed bags yet. Scan a folder above, or start with one of these:

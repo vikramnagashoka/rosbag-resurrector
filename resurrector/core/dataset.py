@@ -762,11 +762,15 @@ class DatasetManager:
 
     def _list_versions(self, dataset_id: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT version, created_at, export_format FROM dataset_versions WHERE dataset_id = ? ORDER BY created_at DESC",
+            "SELECT version, created_at, export_format, config_json FROM dataset_versions "
+            "WHERE dataset_id = ? ORDER BY created_at DESC",
             [dataset_id],
         ).fetchall()
-        cols = [desc[0] for desc in self.conn.description]
-        return [dict(zip(cols, row)) for row in rows]
+        return [
+            {"version": version, "created_at": created_at, "export_format": export_format,
+             **_contents(json.loads(config))}
+            for version, created_at, export_format, config in rows
+        ]
 
     def close(self):
         """Close the underlying DuckDB connection.
@@ -775,6 +779,19 @@ class DatasetManager:
         """
         if self._conn is not None:
             self._conn.close()
+
+
+def _contents(config: dict[str, Any]) -> dict[str, Any]:
+    """What a version holds, for lists of versions. ``topics`` is every topic
+    it names, for all bags or for one; None when a bag gives all it has."""
+    refs = config["bag_refs"]
+    per_bag = [ref.get("topics") or config.get("topics") for ref in refs]
+    return {
+        "bags": [ref["path"] for ref in refs],
+        "topics": sorted(set().union(*per_bag)) if all(per_bag) else None,
+        "sync": config.get("sync_config"),
+        "downsample_hz": config.get("downsample_hz"),
+    }
 
 
 _MANIFEST_WAIT_SEC = 5.0

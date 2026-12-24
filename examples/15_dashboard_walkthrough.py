@@ -21,6 +21,7 @@ import webbrowser
 
 from _common import ensure_sample_bag, header
 
+from resurrector.bridge.server import port_problem
 from resurrector.core.bag_frame import BagFrame
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
@@ -54,7 +55,10 @@ def main() -> None:
         print(f"  ✓ Pre-built offsets for {img_topics}\n")
 
     # Boot the dashboard.
-    print(f"  Starting dashboard subprocess (port 8080)...")
+    # 8080, or the next free one: another program's page on 8080 would answer
+    # below as if it were the dashboard.
+    port = next(p for p in range(8080, 8180) if not port_problem("127.0.0.1", p))
+    print(f"  Starting dashboard subprocess (port {port})...")
     env = {**os.environ}
     # Make sure the temp dirs (and home) are allowed roots so scan/etc work.
     import tempfile
@@ -70,7 +74,7 @@ def main() -> None:
         prefix="resurrector-dashboard-", suffix=".log", delete=False,
     )
     proc = subprocess.Popen(
-        [sys.executable, "-m", "resurrector.cli.main", "dashboard", "--port", "8080"],
+        [sys.executable, "-m", "resurrector.cli.main", "dashboard", "--port", str(port)],
         env=env,
         stderr=stderr_log,
         stdout=subprocess.DEVNULL,
@@ -84,7 +88,7 @@ def main() -> None:
     # had actually exited with a SyntaxError.
     print(f"  Waiting for the server to listen...")
     import socket
-    deadline = time.time() + 10
+    deadline = time.time() + 30
     server_up = False
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -101,20 +105,20 @@ def main() -> None:
             print(f"  ──────────────────────────\n")
             sys.exit(1)
         try:
-            with socket.create_connection(("127.0.0.1", 8080), timeout=0.2):
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 server_up = True
                 break
         except OSError:
             time.sleep(0.2)
 
     if not server_up:
-        print(f"\n  [FATAL] Server did not start listening within 10 seconds.")
+        print(f"\n  [FATAL] Server did not start listening within 30 seconds.")
         proc.terminate()
         sys.exit(1)
 
-    explorer_url = f"http://localhost:8080/classic/bag/{bag_id}"
-    compare_url = "http://localhost:8080/classic/compare-runs"
-    print(f"  [OK] Server up at http://localhost:8080\n")
+    explorer_url = f"http://localhost:{port}/classic/bag/{bag_id}"
+    compare_url = f"http://localhost:{port}/classic/compare-runs"
+    print(f"  [OK] Server up at http://localhost:{port}\n")
     print(f"  Opening {explorer_url}...\n")
     webbrowser.open(explorer_url)
 

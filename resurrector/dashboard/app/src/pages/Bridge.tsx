@@ -1,93 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { api, BridgeStatus } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
-import { InstallBanner, useCapability } from '../components/InstallBanner'
-import { playbackText, useBridgePlayback } from '../components/useBridgePlayback'
-
-// Polled every 3s when we have a bridge running so the UI notices
-// unexpected subprocess death (E2 in the plan review).
-const STATUS_POLL_MS = 3000
+import React from 'react'
+import BagPicker from '../components/BagPicker'
+import { InstallBanner } from '../components/InstallBanner'
+import { playbackText } from '../components/useBridgePlayback'
+import { useBridge } from '../lib/useBridge'
 
 export default function Bridge() {
-  const [status, setStatus] = useState<BridgeStatus>({ running: false })
-  const [mode, setMode] = useState<'playback' | 'live'>('playback')
-  const [bagPath, setBagPath] = useState('')
-  const [topics, setTopics] = useState('')
-  // As typed, so an emptied field stays empty; the server checks both.
-  const [speed, setSpeed] = useState('1')
-  const [port, setPort] = useState('9090')
-  const [starting, setStarting] = useState(false)
-  const liveCap = useCapability('bridge_live')
-  const toast = useErrorToast()
-  const prevRunning = useRef(false)
-  const [playback, refreshPlayback] = useBridgePlayback(status.running)
-
-  async function refreshStatus(showToast = false) {
-    const s = await runWithToast(toast, () => api.bridgeStatus())
-    if (s) {
-      // E2: notice when bridge dies between polls
-      if (prevRunning.current && !s.running) {
-        const reason = s.exited
-          ? `Bridge exited with code ${s.return_code ?? '?'}`
-          : 'Bridge stopped unexpectedly'
-        toast.push('warn', reason)
-      }
-      prevRunning.current = s.running
-      setStatus(s)
-    }
-  }
-
-  useEffect(() => {
-    refreshStatus()
-    const timer = setInterval(() => {
-      refreshStatus()
-    }, STATUS_POLL_MS)
-    return () => clearInterval(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  async function startBridge() {
-    setStarting(true)
-    const body: Parameters<typeof api.startBridge>[0] = { mode, port: Number(port) }
-    if (mode === 'playback') {
-      if (!bagPath.trim()) {
-        toast.push('error', 'Bag path is required for playback')
-        setStarting(false)
-        return
-      }
-      body.bag_path = bagPath.trim()
-      body.speed = Number(speed)
-    } else {
-      const topicList = topics.split(',').map(t => t.trim()).filter(Boolean)
-      if (!topicList.length) {
-        toast.push('error', 'At least one topic is required for live mode')
-        setStarting(false)
-        return
-      }
-      body.topics = topicList
-    }
-    const r = await runWithToast(toast, () => api.startBridge(body), {
-      errorPrefix: 'Start bridge',
-    })
-    if (r) toast.push('info', `Bridge started on port ${r.port}`)
-    await refreshStatus()
-    setStarting(false)
-  }
-
-  async function stopBridge() {
-    const r = await runWithToast(toast, () => api.stopBridge())
-    if (r?.stopped) toast.push('info', 'Bridge stopped')
-    await refreshStatus()
-  }
-
-  async function sendControl(cmd: string) {
-    const r = await runWithToast(
-      toast,
-      () => api.bridgeProxy('POST', `api/playback/${cmd}`),
-      { errorPrefix: cmd },
-    )
-    if (r) await refreshPlayback()
-  }
+  const bridge = useBridge()
+  const { status, playback, mode, topics, speed, port, bagPath, starting, startBlocked, liveBlocked, liveCap } = bridge
 
   const panelStyle: React.CSSProperties = {
     background: '#161b22',
@@ -101,8 +20,7 @@ export default function Bridge() {
       <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>Bridge control</h1>
       <p style={{ color: '#8b949e', fontSize: 14, marginBottom: 20 }}>
         Start a PlotJuggler-compatible WebSocket bridge from any bag file,
-        or relay live ROS 2 topics. Connect PlotJuggler to{' '}
-        <code>ws://localhost:{status.port ?? port}/ws</code> after starting.
+        or relay live ROS 2 topics. The address to connect to shows here once it runs.
       </p>
 
       <div
@@ -114,19 +32,20 @@ export default function Bridge() {
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <strong style={{ color: status.running ? '#3fb950' : '#8b949e' }}>
               {status.running ? 'Running' : 'Not running'}
             </strong>
             {status.running && (
               <span style={{ color: '#8b949e', fontSize: 13, marginLeft: 12 }}>
-                {status.mode} mode · port {status.port} · pid {status.pid}
+                {bridge.playing && <strong title={status.bag ?? undefined} style={{ color: '#e1e4e8' }}>{bridge.playing}</strong>}
+                {bridge.playing && ' · '}{status.mode} mode · port {status.port} · pid {status.pid}
               </span>
             )}
           </div>
           {status.running && (
             <button
-              onClick={stopBridge}
+              onClick={bridge.stop}
               style={{
                 background: '#da3633',
                 color: '#fff',
@@ -147,19 +66,19 @@ export default function Bridge() {
           <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>Start bridge</h3>
           <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
             {(['playback', 'live'] as const).map(m => {
-              const liveBlocked = m === 'live' && liveCap !== null && !liveCap.available
+              const blocked = m === 'live' && liveBlocked
               return (
                 <button
                   key={m}
-                  onClick={() => setMode(m)}
-                  disabled={false}
-                  title={liveBlocked ? 'Live mode needs rclpy (ROS 2)' : undefined}
+                  onClick={() => bridge.setMode(m)}
+                  aria-pressed={mode === m}
+                  title={blocked ? 'Live mode needs rclpy (ROS 2)' : undefined}
                   style={{
                     background: mode === m ? '#1f6feb22' : '#21262d',
                     border: mode === m ? '1px solid #1f6feb' : '1px solid #30363d',
                     borderRadius: 6,
                     padding: '6px 14px',
-                    color: liveBlocked ? '#6e7681' : '#e1e4e8',
+                    color: blocked ? '#8b949e' : '#e1e4e8',
                     cursor: 'pointer',
                     fontSize: 13,
                   }}
@@ -170,7 +89,7 @@ export default function Bridge() {
             })}
           </div>
 
-          {mode === 'live' && liveCap && !liveCap.available && (
+          {mode === 'live' && liveBlocked && liveCap && (
             <InstallBanner
               capability={liveCap}
               title="Bridge live mode needs rclpy (ROS 2)."
@@ -183,11 +102,16 @@ export default function Bridge() {
 
           {mode === 'playback' ? (
             <>
+              {bridge.bags.length > 0 && (
+                <div style={{ marginBottom: 12 }}>
+                  <BagPicker classic label="Bags in the library" bags={bridge.bags} chosen={bridge.chosen} onToggle={bridge.toggleBag} />
+                </div>
+              )}
               <label style={{ display: 'block', marginBottom: 12 }}>
                 <span style={{ fontSize: 13, color: '#8b949e' }}>Bag path</span>
                 <input
                   value={bagPath}
-                  onChange={e => setBagPath(e.target.value)}
+                  onChange={e => bridge.setBagPath(e.target.value)}
                   placeholder="/path/to/recording.mcap"
                   style={{
                     width: '100%',
@@ -205,7 +129,7 @@ export default function Bridge() {
                 <input
                   type="number"
                   value={speed}
-                  onChange={e => setSpeed(e.target.value)}
+                  onChange={e => bridge.setSpeed(e.target.value)}
                   min={0.1}
                   max={20}
                   step={0.1}
@@ -227,7 +151,7 @@ export default function Bridge() {
               <span style={{ fontSize: 13, color: '#8b949e' }}>Topics (comma-separated)</span>
               <input
                 value={topics}
-                onChange={e => setTopics(e.target.value)}
+                onChange={e => bridge.setTopics(e.target.value)}
                 placeholder="/imu/data, /joint_states, /camera/rgb"
                 style={{
                   width: '100%',
@@ -246,7 +170,7 @@ export default function Bridge() {
             <input
               type="number"
               value={port}
-              onChange={e => setPort(e.target.value)}
+              onChange={e => bridge.setPort(e.target.value)}
               min={1024}
               max={65535}
               style={{
@@ -263,28 +187,22 @@ export default function Bridge() {
           </label>
 
           <div style={{ marginTop: 8 }}>
-            {(() => {
-              const startBlocked = mode === 'live' && liveCap !== null && !liveCap.available
-              const disabled = starting || startBlocked
-              return (
-                <button
-                  onClick={startBridge}
-                  disabled={disabled}
-                  title={startBlocked ? 'Install ROS 2 (rclpy) to use live mode' : undefined}
-                  style={{
-                    background: disabled ? '#21262d' : '#238636',
-                    color: '#fff',
-                    border: 'none',
-                    borderRadius: 6,
-                    padding: '8px 20px',
-                    cursor: disabled ? 'not-allowed' : 'pointer',
-                    fontWeight: 600,
-                  }}
-                >
-                  {starting ? 'Starting…' : 'Start bridge'}
-                </button>
-              )
-            })()}
+            <button
+              onClick={bridge.start}
+              disabled={starting || startBlocked}
+              title={startBlocked ? 'Install ROS 2 (rclpy) to use live mode' : undefined}
+              style={{
+                background: starting || startBlocked ? '#21262d' : '#238636',
+                color: '#fff',
+                border: 'none',
+                borderRadius: 6,
+                padding: '8px 20px',
+                cursor: starting || startBlocked ? 'not-allowed' : 'pointer',
+                fontWeight: 600,
+              }}
+            >
+              {starting ? 'Starting…' : 'Start bridge'}
+            </button>
           </div>
         </div>
       ) : (
@@ -296,10 +214,10 @@ export default function Bridge() {
             {playback ? playbackText(playback) : 'Asking the bridge…'}
           </p>
           <div style={{ display: 'flex', gap: 8 }}>
-            {status.mode !== 'live' && ['play', 'pause'].map(cmd => (
+            {status.mode !== 'live' && (['play', 'pause'] as const).map(cmd => (
               <button
                 key={cmd}
-                onClick={() => sendControl(cmd)}
+                onClick={() => bridge.control(cmd)}
                 style={{
                   background: '#238636',
                   color: '#fff',

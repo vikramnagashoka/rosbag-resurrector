@@ -1,9 +1,10 @@
 import { useParams, Link } from 'react-router-dom'
 import HealthBadge from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
-import { api } from '../api'
+import { api, bagLabel } from '../api'
 import { fmtSec } from '../lib/format'
 import { useLoad } from '../lib/useLoad'
+import { useTitle } from '../lib/useTitle'
 
 const severityColors: Record<string, string> = {
   info: '#8b949e',
@@ -14,18 +15,23 @@ const severityColors: Record<string, string> = {
 
 export default function Health() {
   const { id } = useParams<{ id: string }>()
-  const { data: report, problem, retry } = useLoad(
-    () => api.getBagAt(id).then(bag => api.getBagHealth(bag.id)), [id])
+  const { data, problem, retry } = useLoad(async () => {
+    const bag = await api.getBagAt(id)
+    return { name: bagLabel(bag), report: await api.getBagHealth(bag.id) }
+  }, [id])
+  useTitle(data && `Health of ${data.name}`)
 
   if (problem) return <PageProblem title="No health report" message={problem} onRetry={retry} />
-  if (!report) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
+  if (!data) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
+  const { name, report } = data
 
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
-        <div>
+        <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <Link to={`/classic/bag/${id}`} style={{ color: '#8b949e', fontSize: '13px' }}>Back to Explorer</Link>
           <h1 style={{ fontSize: '24px', fontWeight: 600, marginTop: '4px' }}>Health Report</h1>
+          <p style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>{name}</p>
         </div>
         <HealthBadge score={report.score} size="large" />
       </div>

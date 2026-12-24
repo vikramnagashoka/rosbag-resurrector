@@ -36,21 +36,23 @@ export function noTopicsReason(filter: string | null | undefined, images: string
 }
 
 function parseRate(rate: string): number | undefined {
-  return rate.trim() ? parseFloat(rate) : undefined
+  return rate.trim() ? Number(rate) : undefined
 }
 
 /**
- * Why the rate field must block Export, or null when it can be sent.
+ * Why the rate field must block Export, or null when it can be sent. Blank
+ * is fine: every message, or LeRobot's 30 fps.
  *
- * Only LeRobot has a floor: the backend reads the fps as
- * `downsample_hz or 30`, so a value that rounds to 0 would silently become
- * a 30 fps dataset. Blank is fine (the backend default applies).
+ * What isn't a number would go out as null, which reads as blank: the export
+ * then ran at full rate and said nothing. A LeRobot fps that rounds to 0
+ * would become the default 30, as the backend reads `downsample_hz or 30`.
  */
 export function rateError(format: string, rate: string): string | null {
   const n = parseRate(rate)
-  if (!isLerobot(format) || n === undefined) return null
-  if (!Number.isFinite(n)) return LEROBOT_FPS_NOT_A_NUMBER
-  return Math.round(n) >= 1 ? null : LEROBOT_MIN_FPS_ERROR
+  if (n === undefined) return null
+  if (!Number.isFinite(n)) return isLerobot(format) ? LEROBOT_FPS_NOT_A_NUMBER : 'The rate must be a number, e.g. 50.'
+  if (isLerobot(format)) return Math.round(n) >= 1 ? null : LEROBOT_MIN_FPS_ERROR
+  return n > 0 ? null : 'The rate must be above 0 Hz.'
 }
 
 /**
@@ -59,8 +61,8 @@ export function rateError(format: string, rate: string): string | null {
  * stale value the hidden state holds) and the fps already rounded, so the
  * request names the frame rate the dataset will actually get.
  *
- * Throws when `rateError` would block the form, so no LeRobot request ever
- * carries an fps of 0 even if a caller skips the disabled-button gate.
+ * Throws when `rateError` would block the form, so no request ever carries a
+ * rate the form refuses, even if a caller skips the disabled-button gate.
  */
 export function syncAndRateParams(
   format: string,
@@ -68,9 +70,9 @@ export function syncAndRateParams(
   rate: string,
 ): { sync?: boolean; downsample_hz?: number } {
   const n = parseRate(rate)
-  if (!isLerobot(format)) return { sync, downsample_hz: n }
   const error = rateError(format, rate)
   if (error) throw new Error(error)
+  if (!isLerobot(format)) return { sync, downsample_hz: n }
   return { downsample_hz: n === undefined ? undefined : Math.round(n) }
 }
 

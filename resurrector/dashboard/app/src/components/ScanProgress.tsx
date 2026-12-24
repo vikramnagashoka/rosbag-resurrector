@@ -14,8 +14,9 @@ export default function ScanProgress({ job, stopping, onStop, buttonClass, style
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, flexBasis: '100%', fontSize: 13, ...style }}>
       <progress value={job.progress} max={1} aria-label="Scan progress" style={{ width: 160 }} />
-      <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
-        {stopping ? 'Stopping after this bag' : 'Reading'} {job.message}
+      {/* Under the bar where there's no room beside it, as in the notebook's rail. */}
+      <span style={{ flex: '1 1 140px', minWidth: 0, overflowWrap: 'anywhere' }}>
+        {stopping && 'Stopping after this bag. '}{job.message}
       </span>
       <button
         type="button" className={buttonClass} onClick={onStop} disabled={stopping}

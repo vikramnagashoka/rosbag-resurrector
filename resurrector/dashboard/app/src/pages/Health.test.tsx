@@ -23,7 +23,7 @@ const page = (
 )
 
 beforeEach(() => {
-  vi.spyOn(api, 'getBagAt').mockResolvedValue({ id: 1 } as Bag)
+  vi.spyOn(api, 'getBagAt').mockResolvedValue({ id: 1, path: '/data/run_1.mcap' } as Bag)
 })
 
 it('shows EMPTY instead of a score for a topic that recorded nothing', async () => {
@@ -39,6 +39,9 @@ it('shows EMPTY instead of a score for a topic that recorded nothing', async () 
   render(page)
   const card = (await screen.findAllByText('/tf'))[0].closest('div')!
   expect(card.textContent).toBe('/tfEMPTY')
+  // Which bag this is, on the page and in the browser's tab.
+  expect(screen.getByText('run_1.mcap')).toBeTruthy()
+  expect(document.title).toBe('Health of run_1.mcap · RosBag Resurrector')
   expect(screen.queryByText('100/100')).toBeNull()
   expect(screen.getAllByText('97/100')).toHaveLength(2)
 })

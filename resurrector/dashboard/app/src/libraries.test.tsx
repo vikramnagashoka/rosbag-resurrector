@@ -52,7 +52,7 @@ describe.each([
     // Would catch: "Scanning…" for minutes with no way to stop, and a
     // stopped scan that doesn't say what's in the library now.
     vi.spyOn(api, 'startScan').mockResolvedValue({ job_id: 'j1' })
-    let status = job({ progress: 0.25, message: '2 of 4: run_2.mcap' })
+    let status = job({ progress: 0.25, message: 'Reading 2 of 4: run_2.mcap' })
     vi.spyOn(api, 'getScanJob').mockImplementation(async () => status)
     const cancel = vi.spyOn(api, 'cancelJob').mockImplementation(async () => {
       status = job({
@@ -65,7 +65,7 @@ describe.each([
     await scan('/d')
     expect(await screen.findByText('Reading 2 of 4: run_2.mcap')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
-    expect(await screen.findByText('Stopping after this bag 2 of 4: run_2.mcap')).toBeInTheDocument()
+    expect(await screen.findByText('Stopping after this bag. Reading 2 of 4: run_2.mcap')).toBeInTheDocument()
     await waitFor(() => expect(scanLine())
       .toHaveTextContent('Stopped. Indexed 1 of 4 bags. One couldn’t be read:'))
     expect(screen.getByRole('listitem')).toHaveTextContent('bad.mcap: the file is empty')
@@ -76,10 +76,29 @@ describe.each([
   it('picks up a scan that was running when the page was left', async () => {
     // Would catch: coming back to a page with no sign of the scan it started.
     vi.mocked(api.listScanJobs).mockResolvedValue({ jobs: [job({ id: 'j0', status: 'succeeded' }), job({})] })
-    vi.spyOn(api, 'getScanJob').mockResolvedValue(job({ message: '3 of 9: run_3.mcap' }))
+    vi.spyOn(api, 'getScanJob').mockResolvedValue(job({ message: 'Reading 3 of 9: run_3.mcap' }))
     open()
     expect(await screen.findByText('Reading 3 of 9: run_3.mcap')).toBeInTheDocument()
     expect(api.getScanJob).toHaveBeenCalledWith('j1')
+  })
+
+  it('shows the bags as they come in, and keeps the search that is on', async () => {
+    // Would catch: "No indexed bags yet" until the last of 56 bags was read.
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      vi.spyOn(api, 'startScan').mockResolvedValue({ job_id: 'j1' })
+      let n = 1
+      vi.spyOn(api, 'getScanJob').mockImplementation(async () => job({ progress: n++ / 100, message: `Reading ${n} of 100: x` }))
+      open()
+      await scan('/d')
+      vi.mocked(api.listBags).mockResolvedValue([bag(1), bag(2)])
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(await screen.findByText('run_2.mcap')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+      expect(vi.mocked(api.listBags).mock.calls.length).toBeLessThan(4)   // not at every poll
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps why a scan did not start on the page', async () => {

@@ -5,6 +5,10 @@ import { useDialog } from '../../lib/useDialog'
 import NotebookPageShell from '../NotebookPageShell'
 import ExportFailure from '../../components/ExportFailure'
 import ExportLeftovers from '../../components/ExportLeftovers'
+import NewVersion from '../../components/NewVersion'
+import VersionContents from '../../components/VersionContents'
+import { fmtWhen } from '../../lib/format'
+import CopyCommand from '../CopyCommand'
 
 // Warm-themed port of the classic Datasets page. Same workflow (list /
 // create / delete / versions / export) in the notebook paper palette.
@@ -50,6 +54,7 @@ export default function DatasetsPage() {
   const ds = useDatasets()
   const { selected, exported } = ds
   const [creating, setCreating] = useState(false)
+  const [adding, setAdding] = useState(false)
 
   return (
     <NotebookPageShell
@@ -106,23 +111,27 @@ export default function DatasetsPage() {
                 <input className="nb-scan-input" value={ds.exportPath} onChange={e => ds.setExportPath(e.target.value)} />
               </label>
 
-              <h3 className="nb-panel-h3">Versions</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 className="nb-panel-h3">Versions</h3>
+                <button className="nb-btn nb-btn-sm" onClick={() => setAdding(true)}>New version</button>
+              </div>
               {!selected.versions || selected.versions.length === 0 ? (
                 <div className="nb-panel-empty nb-panel-empty-dashed">
-                  No versions yet. Create one with{' '}
-                  <code>{addVersionHint(cliPrefix, selected.name)}</code>
+                  <p style={{ margin: '0 0 10px' }}>No versions yet. A version is a set of bags and how to export them. Add one here, or in a terminal:</p>
+                  <CopyCommand cmd={addVersionHint(cliPrefix, selected.name)} />
                 </div>
               ) : (
                 <table className="nb-dtable">
                   <thead>
-                    <tr><th>Version</th><th>Format</th><th>Created</th><th /></tr>
+                    <tr><th>Version</th><th>Holds</th><th>Format</th><th>Created</th><th /></tr>
                   </thead>
                   <tbody>
                     {selected.versions.map(v => (
                       <tr key={v.version}>
                         <td className="nb-td-accent">{v.version}</td>
+                        <td><VersionContents version={v} bags={ds.bags} /></td>
                         <td>{v.export_format}</td>
-                        <td className="nb-td-muted">{v.created_at}</td>
+                        <td className="nb-td-muted">{fmtWhen(v.created_at)}</td>
                         <td className="nb-td-right">
                           <button
                             className="nb-btn nb-btn-accent nb-btn-sm" disabled={ds.exporting}
@@ -146,6 +155,12 @@ export default function DatasetsPage() {
         </div>
       </div>
 
+      {adding && selected && (
+        <NewVersion
+          dataset={selected.name} taken={(selected.versions ?? []).map(v => v.version)}
+          onAdd={body => ds.addVersion(selected.name, body)} onClose={() => setAdding(false)}
+        />
+      )}
       {creating && <NewDataset onCreate={ds.create} onClose={() => setCreating(false)} />}
     </NotebookPageShell>
   )

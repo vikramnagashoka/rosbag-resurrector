@@ -86,7 +86,7 @@ def test_cancelling_a_scan_stops_it_after_the_bag_it_is_on(client, folder, monke
     job_id = client.post("/api/jobs/scan", json={"path": str(folder)}).json()["job_id"]
     assert on_second.wait(20)
     running = client.get(f"/api/jobs/{job_id}").json()
-    assert (running["message"], running["progress"]) == ("2 of 4: run_1.mcap", 0.25)
+    assert (running["message"], running["progress"]) == ("Reading 2 of 4: run_1.mcap", 0.25)
     assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
     go.set()
     job = _finished(client, job_id)

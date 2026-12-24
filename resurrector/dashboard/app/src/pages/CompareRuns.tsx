@@ -14,6 +14,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api, Bag, bagLabel, CompareSeriesResponse, FieldStats } from '../api'
+import BagPicker from '../components/BagPicker'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { defaultColumn, hasLonePoint, isClockName, Line } from '../lib/plotSeries'
 import { useLoad } from '../lib/useLoad'
@@ -110,32 +111,7 @@ export default function CompareRuns() {
         ) : allBags.length === 1 ? (
           <OnlyOneBag onGenerated={retry} />
         ) : null}
-        <div role="group" aria-label="Bags to compare" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {(allBags ?? []).map(b => {
-            const selected = selectedBagIds.includes(b.id)
-            return (
-              <button
-                key={b.id}
-                onClick={() => toggleBag(b.id)}
-                disabled={b.missing}
-                aria-pressed={selected}
-                title={b.missing ? `The file isn't at ${b.path} any more` : b.path}
-                style={{
-                  background: selected ? '#1f6feb22' : '#21262d',
-                  border: selected ? '1px solid #1f6feb' : '1px solid #30363d',
-                  borderRadius: 16,
-                  padding: '6px 14px',
-                  color: b.missing ? '#8b949e' : '#e1e4e8',
-                  cursor: b.missing ? 'not-allowed' : 'pointer',
-                  fontSize: 12,
-                  overflowWrap: 'anywhere',
-                }}
-              >
-                {bagLabel(b)}{b.missing && ' (file missing)'}
-              </button>
-            )
-          })}
-        </div>
+        <BagPicker classic label="Bags to compare" bags={allBags ?? []} chosen={selectedBagIds} onToggle={b => toggleBag(b.id)} />
       </div>
 
       {chosen.length >= 1 && (

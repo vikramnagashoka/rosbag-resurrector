@@ -20,6 +20,7 @@ import { api, Annotation, Bag, bagLabel, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
+import { useTitle } from '../lib/useTitle'
 import { fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
   Line, defaultColumn, drawnLine, leftOutLine, shownLines, signalsFirst, toLines,
@@ -53,6 +54,7 @@ type Tab = 'plot' | 'sync' | 'images' | 'scene'
 export default function Explorer() {
   const { id } = useParams<{ id: string }>()
   const { data: bag, problem, retry } = useLoad(() => api.getBagAt(id), [id])
+  useTitle(bag && bagLabel(bag))
 
   if (problem) return <PageProblem title="Can't open this bag" message={problem} onRetry={retry} />
   if (!bag) return <p style={{ color: '#8b949e' }}>Loading...</p>

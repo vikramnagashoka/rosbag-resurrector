@@ -10,7 +10,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 
 const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
   margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 6,
-  maxHeight: 220, overflowY: 'auto', color: '#8b949e', overflowWrap: 'anywhere',
+  color: '#8b949e', overflowWrap: 'anywhere',
 }
 
 export default function Library() {
@@ -28,7 +28,7 @@ export default function Library() {
   const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors } = useScan(() => {
     setSearch('')  // the list shows every bag again, the new ones too
     return fetchBags()
-  })
+  }, () => api.listBags(searched ? { search: searched } : undefined).then(setBags, () => {}))
   const removeBag = useRemoveBag(() => fetchBags(searched || undefined))
   const scanning = scanRuns || makingDemo
   const caps = useCapabilities()

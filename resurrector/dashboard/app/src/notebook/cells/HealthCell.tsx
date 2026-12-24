@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, HealthReport } from '../../api'
-import FirstFew from '../FirstFew'
+import FirstFew from '../../components/FirstFew'
 import { issueText } from '../../lib/format'
 import { tierForScore } from '../types'
 

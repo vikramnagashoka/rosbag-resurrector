@@ -358,7 +358,7 @@ report = bf.health_report()
 print(f"{report.score}/100, {len(report.issues)} issues")
 
 # Export
-bf.export(topics=["/imu/data"], format="parquet", output="./out",
+bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out",
           sync=True, sync_method="nearest", downsample_hz=50)
 
 # Search across the index

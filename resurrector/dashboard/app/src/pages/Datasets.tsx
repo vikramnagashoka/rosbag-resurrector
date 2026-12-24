@@ -4,6 +4,9 @@ import { useDatasets } from '../lib/useDatasets'
 import { useDialog } from '../lib/useDialog'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from '../components/ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from '../components/ExportLeftovers'
+import NewVersion from '../components/NewVersion'
+import VersionContents from '../components/VersionContents'
+import { fmtWhen } from '../lib/format'
 
 const fieldStyle: React.CSSProperties = {
   width: '100%',
@@ -89,6 +92,7 @@ export default function Datasets() {
   const ds = useDatasets()
   const { selected, exported } = ds
   const [creating, setCreating] = useState(false)
+  const [adding, setAdding] = useState(false)
 
   return (
     <div>
@@ -239,7 +243,15 @@ export default function Datasets() {
                 />
               </div>
 
-              <h3 style={{ fontSize: 14, color: '#8b949e', marginBottom: 8 }}>Versions</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <h3 style={{ fontSize: 14, color: '#8b949e' }}>Versions</h3>
+                <button
+                  onClick={() => setAdding(true)}
+                  style={{ background: '#21262d', border: '1px solid #30363d', borderRadius: 6, padding: '4px 12px', color: '#e1e4e8', cursor: 'pointer', fontSize: 12 }}
+                >
+                  New version
+                </button>
+              </div>
               {!selected.versions || selected.versions.length === 0 ? (
                 <div
                   style={{
@@ -252,14 +264,15 @@ export default function Datasets() {
                     textAlign: 'center',
                   }}
                 >
-                  No versions yet. Create one with{' '}
-                  <code>{addVersionHint(cliPrefix, selected.name)}</code>
+                  No versions yet. A version is a set of bags and how to export them. Add one here, or in a terminal:
+                  <code style={{ display: 'block', marginTop: 8, overflowWrap: 'anywhere' }}>{addVersionHint(cliPrefix, selected.name)}</code>
                 </div>
               ) : (
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid #30363d' }}>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Version</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Holds</th>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Format</th>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Created</th>
                       <th style={{ padding: '6px 8px', textAlign: 'right' }} />
@@ -267,11 +280,12 @@ export default function Datasets() {
                   </thead>
                   <tbody>
                     {selected.versions.map(v => (
-                      <tr key={v.version} style={{ borderBottom: '1px solid #21262d' }}>
+                      <tr key={v.version} style={{ borderBottom: '1px solid #21262d', verticalAlign: 'top' }}>
                         <td style={{ padding: '6px 8px', color: '#58a6ff' }}>{v.version}</td>
+                        <td style={{ padding: '6px 8px' }}><VersionContents version={v} bags={ds.bags} /></td>
                         <td style={{ padding: '6px 8px' }}>{v.export_format}</td>
-                        <td style={{ padding: '6px 8px', color: '#8b949e' }}>{v.created_at}</td>
-                        <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                        <td style={{ padding: '6px 8px', color: '#8b949e' }}>{fmtWhen(v.created_at)}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <button
                             onClick={() => ds.exportVersion(selected.name, v.version)}
                             disabled={ds.exporting}
@@ -328,6 +342,12 @@ export default function Datasets() {
         </div>
       </div>
 
+      {adding && selected && (
+        <NewVersion
+          classic dataset={selected.name} taken={(selected.versions ?? []).map(v => v.version)}
+          onAdd={body => ds.addVersion(selected.name, body)} onClose={() => setAdding(false)}
+        />
+      )}
       {creating && <NewDataset onCreate={ds.create} onClose={() => setCreating(false)} />}
     </div>
   )

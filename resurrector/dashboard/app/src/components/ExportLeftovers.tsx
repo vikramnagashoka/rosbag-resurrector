@@ -6,6 +6,7 @@
 
 import React from 'react'
 import type { ExportLeftovers as Leftovers } from '../api'
+import { useFirstFew } from './FirstFew'
 
 const MANY = 3 // bags or splits named in full
 
@@ -42,19 +43,21 @@ export default function ExportLeftovers({ result, className, style }: {
   style?: React.CSSProperties
 }) {
   const skipped = skippedTopics(result.skipped_topics)
+  const [shown, more] = useFirstFew(result.fields_left_out, 5, 'topics with fields left out')
   if (!skipped.length && !result.fields_left_out.length) return null
   return (
     <div className={className} style={{ overflowWrap: 'anywhere', ...style }} data-testid="export-leftovers">
       {skipped.length > 0 && <p style={{ margin: 0 }}>No messages, so no data: {skipped.join('; ')}.</p>}
-      {result.fields_left_out.map(f => (
+      {shown.map(f => (
         <p key={f.topic} style={{ margin: 0 }}><strong>{f.topic}</strong>: {f.note}</p>
       ))}
+      {more}
     </div>
   )
 }
 
 // The classic (dark) pages' look; the notebook uses .nb-export-left.
 export const CLASSIC_LEFTOVERS_STYLE: React.CSSProperties = {
-  display: 'grid', gap: 6, maxHeight: 160, overflowY: 'auto',
+  display: 'grid', gap: 6,
   color: '#8b949e', fontSize: 12, lineHeight: 1.45, marginBottom: 16,
 }

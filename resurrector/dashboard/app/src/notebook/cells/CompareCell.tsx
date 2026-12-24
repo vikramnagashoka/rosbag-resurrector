@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, Bag, bagLabel, CompareSeriesResponse } from '../../api'
+import BagPicker from '../../components/BagPicker'
 import { fmtValue } from '../../lib/format'
 import { defaultColumn, isClockName, Line } from '../../lib/plotSeries'
 import LineChart from './LineChart'
@@ -35,7 +36,7 @@ export default function CompareCell({
   useEffect(() => {
     if (bagPaths?.length) return
     const seed = allBags.filter(b => b.id === defaultBagId)
-    const other = allBags.find(b => b.id !== defaultBagId && (!topic || hasTopic(b, topic)))
+    const other = allBags.find(b => b.id !== defaultBagId && !b.missing && (!topic || hasTopic(b, topic)))
     if (other) seed.push(other)
     if (seed.length) onPatch({ bagPaths: seed.map(b => b.path) })
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -108,20 +109,7 @@ export default function CompareCell({
 
   return (
     <div className="nb-compare">
-      <div className="nb-cmp-bags">
-        <span className="nb-cmp-lbl">Bags</span>
-        {allBags.map(b => (
-          <button
-            key={b.id}
-            className={`nb-cmp-bagchip${selected.includes(b.id) ? ' on' : ''}`}
-            onClick={() => toggleBag(b)}
-            aria-pressed={selected.includes(b.id)}
-            title={b.path}
-          >
-            {bagLabel(b)}
-          </button>
-        ))}
-      </div>
+      <BagPicker label="Bags to compare" bags={allBags} chosen={selected} onToggle={toggleBag} />
 
       <div className="nb-cmp-controls">
         <label className="nb-tf-field">

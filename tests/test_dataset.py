@@ -99,6 +99,18 @@ class TestDatasetManager:
         assert len(ds["versions"]) == 1
         assert ds["versions"][0]["version"] == "1.0"
 
+    def test_a_list_of_versions_says_what_each_holds(self, mgr, healthy_bag):
+        # Would catch: versions told apart by name and format only.
+        mgr.create("myds")
+        bag = str(healthy_bag)
+        mgr.create_version("myds", "all", [BagRef(path=bag)])
+        mgr.create_version("myds", "per-bag", [BagRef(path=bag, topics=["/joint_states"]), BagRef(path=bag)],
+                           topics=["/imu/data"], sync_config=SyncConfig("nearest", 25.0), downsample_hz=50)
+        held = {v["version"]: (v["bags"], v["topics"], v["sync"] and v["sync"]["method"], v["downsample_hz"])
+                for v in mgr.list_datasets()[0]["versions"]}
+        assert held == {"all": ([bag], None, None, None),
+                        "per-bag": ([bag, bag], ["/imu/data", "/joint_states"], "nearest", 50)}
+
     def test_create_version_nonexistent_dataset(self, mgr, healthy_bag):
         with pytest.raises(KeyError):
             mgr.create_version(

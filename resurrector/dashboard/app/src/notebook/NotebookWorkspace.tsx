@@ -17,6 +17,7 @@ import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
+import { useTitle } from '../lib/useTitle'
 import ScanErrors from '../components/ScanErrors'
 import ScanProgress from '../components/ScanProgress'
 import AddBag from './AddBag'
@@ -219,6 +220,7 @@ export default function NotebookWorkspace() {
 
   const activeId = notebookId ?? startId
   const active = notebooks.find(n => n.id === activeId) ?? null
+  useTitle(active?.title)
   const activeBagId = active?.bagId
   const activeBag = bags.find(b => b.id === activeBagId)
   const openNotebook = (id: string) => { setLinkProblem(null); navigate(`/n/${id}`) }
@@ -638,7 +640,8 @@ export default function NotebookWorkspace() {
           )}
           {notebooks.length === 0 && folders.length === 0 && !loading && !loadError && (
             <div style={{ padding: '10px 11px', fontSize: 12, color: 'var(--nb-text-faint)' }}>
-              No indexed bags yet. Use <strong>+ → Scan folder</strong> to import a directory of bags.
+              {scanning ? 'Your bags appear here as they are read.'
+                : <>No indexed bags yet. Use <strong>+ → Scan folder</strong> to import a directory of bags.</>}
             </div>
           )}
 
@@ -900,6 +903,11 @@ export default function NotebookWorkspace() {
                   Notebooks are kept in the browser they were made in. To open one here, use Share
                   there and paste the link. Or pick a notebook on the left.
                 </div>
+              </div>
+            ) : !active && scanning ? (
+              <div className="nb-empty">
+                <div className="nb-empty-title">Reading your bags</div>
+                <div className="nb-empty-sub">The first one opens here once it’s read.</div>
               </div>
             ) : !active && !loading && !loadError ? (
               <div className="nb-empty">

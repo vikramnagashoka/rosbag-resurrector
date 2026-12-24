@@ -61,6 +61,13 @@ export function justAfter(sec: number): number {
   return (Math.floor(sec * 1000 + 1e-6) + 1) / 1000
 }
 
+// When something was made, from the server's time without a zone, which is
+// this computer's: 2026-12-23 14:05.
+export function fmtWhen(stamp: string): string {
+  const at = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)/.exec(stamp)
+  return at ? `${at[1]} ${at[2]}` : stamp
+}
+
 // A recording's length: 4.2s, 2m 05s, 3h 04m. Rounded before it's split, so
 // 119.7 seconds is 2m 00s and not 1m 60s.
 export function fmtDuration(sec: number): string {

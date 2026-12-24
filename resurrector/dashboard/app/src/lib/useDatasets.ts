@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, Dataset, isOutputInUse, type ExportLeftovers } from '../api'
+import { api, Bag, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import type { ExportProblem } from './useExport'
@@ -11,6 +11,7 @@ type FailedExport = ExportProblem & { name: string; version: string }
 export function useDatasets() {
   const toast = useErrorToast()
   const [datasets, setDatasets] = useState<Dataset[]>([])
+  const [bags, setBags] = useState<Bag[]>([])   // to name a version's bags as the Library does
   const [selectedName, setSelectedName] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [exportPath, setExportPath] = useState('./datasets')
@@ -27,10 +28,11 @@ export function useDatasets() {
   // Nobody asked for this one, so it fails quietly.
   const refreshOnFocus = () => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) }
 
-  // Versions are added in a terminal, so the list is read again when the
+  // Versions can be added in a terminal too, so the list is read again when the
   // page is back in front, and when a dataset is picked.
   useEffect(() => {
     refresh()
+    api.listBags().then(setBags, () => {})
     window.addEventListener('focus', refreshOnFocus)
     return () => window.removeEventListener('focus', refreshOnFocus)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -66,6 +68,18 @@ export function useDatasets() {
     refresh()
   }
 
+  // Why it wasn't added, for the form to show; null when it was.
+  async function addVersion(name: string, body: NewDatasetVersion): Promise<string | null> {
+    try {
+      await api.createDatasetVersion(name, body)
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e)
+    }
+    toast.push('info', `Added ${name}@${body.version}`)
+    refresh()
+    return null
+  }
+
   async function exportVersion(name: string, version: string, overwrite = false) {
     setExporting(true)
     setFailed(null)
@@ -83,7 +97,7 @@ export function useDatasets() {
   }
 
   return {
-    datasets, loadError, select, create, remove, removeVersion, exportVersion, exporting, exported, failed,
+    datasets, bags, loadError, select, create, addVersion, remove, removeVersion, exportVersion, exporting, exported, failed,
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
     // Another folder: whether to overwrite the last one is no longer the question.

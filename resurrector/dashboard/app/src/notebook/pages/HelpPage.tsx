@@ -111,14 +111,15 @@ df = bf["/imu/data"].to_polars()               # any topic → Polars
 
 # Stream a large topic without OOM
 for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
-    process(chunk)
+    print(chunk.height, "messages")
 
 # Multi-stream sync
 synced = bf.sync(["/imu/data", "/joint_states"], method="nearest", tolerance_ms=50)
 
 # Health + export
 report = bf.health_report()
-bf.export(topics=["/imu/data"], format="parquet", output="./out", sync=True)`}</Block>
+print(report.score, len(report.issues), "issues")
+bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out", sync=True)`}</Block>
         </section>
 
         <section className="nb-panel nb-doc-card" id="rest">
