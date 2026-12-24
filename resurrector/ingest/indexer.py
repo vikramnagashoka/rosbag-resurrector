@@ -120,6 +120,18 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
         time.sleep(0.05)
 
 
+def catch_up_ids(conn: duckdb.DuckDBPyConnection, tables: dict[str, str]) -> None:
+    """Move each ID counter past the IDs its table holds, given as
+    ``{counter: table}``. DuckDB loses the counters of a writer killed before
+    it closed the index, and the next bag then got an ID that was taken."""
+    for counter, table in tables.items():
+        [behind] = conn.execute(
+            f"SELECT coalesce(max(id), 0) - (SELECT coalesce(max(last_value), 0) FROM duckdb_sequences() "
+            f"WHERE sequence_name = '{counter}') FROM {table}").fetchone()
+        if behind > 0:
+            conn.execute(f"SELECT max(nextval('{counter}')) FROM range({behind})").fetchone()
+
+
 def _remove_index(path: Path) -> None:
     for p in (path, Path(f"{path}.wal")):
         with contextlib.suppress(OSError):
@@ -321,6 +333,9 @@ class BagIndex:
             # it fails while another connection of this process is writing, so
             # the Library failed to load during a scan.
             self.conn.execute("CHECKPOINT")
+        catch_up_ids(self.conn, {
+            "bag_id_seq": "bags", "topic_id_seq": "topics", "tag_id_seq": "tags",
+            "annotation_id_seq": "annotations", "frame_embedding_id_seq": "frame_embeddings"})
 
     def upsert_bag(self, scanned: ScannedFile, metadata: BagMetadata) -> int:
         """Insert or update a bag in the index. Returns the bag ID."""

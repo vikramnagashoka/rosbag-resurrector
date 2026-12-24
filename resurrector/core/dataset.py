@@ -29,7 +29,7 @@ import duckdb
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
-from resurrector.ingest.indexer import connect_index, index_lock
+from resurrector.ingest.indexer import catch_up_ids, connect_index, index_lock
 from resurrector.core.exceptions import (  # noqa: F401
     BagChangedError,
     DatasetExistsError,
@@ -224,6 +224,7 @@ class DatasetManager:
                 UNIQUE(dataset_id, version)
             )
         """)
+        catch_up_ids(self.conn, {"dataset_id_seq": "datasets", "dataset_version_id_seq": "dataset_versions"})
 
     def create(self, name: str, description: str = "") -> int:
         """Create a new (empty) dataset.
