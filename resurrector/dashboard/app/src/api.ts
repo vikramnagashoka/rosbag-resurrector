@@ -107,6 +107,8 @@ export interface Bag {
   // same name. Absent from backends older than the field: use bagLabel().
   label?: string
   missing?: boolean   // the file was moved or deleted
+  changed?: boolean   // the file isn't the one that was scanned
+  fingerprint?: string   // of its content: the same wherever the file is
   duration_sec: number
   size_bytes: number
   message_count: number

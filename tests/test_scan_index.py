@@ -63,7 +63,7 @@ def test_ctrl_c_stops_the_scan_and_keeps_what_is_done(folder, db, monkeypatch, i
     assert result.exit_code == 130 and "Stopped. Indexed 1 of 3 bag(s)" in result.output
     assert "Error" not in result.output
     monkeypatch.undo()
-    assert "Indexed 3 of 3" in scan(folder, "--db", db).output
+    assert "Indexed 2 of 3 bag(s), 1 unchanged. The index holds 3." in scan(folder, "--db", db).output
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")
@@ -95,6 +95,70 @@ def test_full_hash_fills_in_bags_that_were_indexed_without_it(folder, db):
     bag = index.get_bag_by_path((folder / "a.mcap").resolve())
     index.close()
     assert bag["sha256_full"] == hashlib.sha256((folder / "a.mcap").read_bytes()).hexdigest()
+
+
+def test_only_new_and_changed_bags_are_read_again(folder, db, monkeypatch):
+    """Would have caught: a folder with one new recording taking as long as its first scan."""
+    read = []
+    monkeypatch.setattr(indexer, "index_bag", lambda index, f, **kw: read.append(f.path.name) or index_bag(index, f, **kw))
+
+    def scanned(*args):
+        read.clear()
+        out = scan(folder, "--db", db, *args).output.splitlines()[-1]
+        return out, sorted(read)
+
+    assert scanned() == ("Indexed 3 of 3 bag(s). The index holds 3.", ["a.mcap", "b.mcap", "c.mcap"])
+    assert scanned() == ("Indexed 0 of 3 bag(s), 3 unchanged. The index holds 3.", [])
+    generate_bag(folder / "d.mcap", BagConfig(duration_sec=0.5))
+    generate_bag(folder / "b.mcap", BagConfig(duration_sec=1.0))
+    assert scanned() == ("Indexed 2 of 4 bag(s), 2 unchanged. The index holds 4.", ["b.mcap", "d.mcap"])
+    index = BagIndex(db)
+    index.conn.execute("UPDATE bags SET scored_by = '0.1' WHERE path LIKE '%a.mcap'")  # rules may have changed
+    index.conn.execute("DELETE FROM frame_offsets WHERE bag_id = (SELECT id FROM bags WHERE path LIKE '%c.mcap')")
+    index.close()
+    assert scanned("--skip-frame-index") == ("Indexed 1 of 4 bag(s), 3 unchanged. The index holds 4.", ["a.mcap"])
+    assert scanned()[1] == ["c.mcap"]
+    assert scanned()[1] == []
+
+
+def test_a_bag_whose_scan_was_killed_before_its_score_is_read_again(folder, db):
+    """Would have caught: the old score standing for a bag that was recorded again."""
+    index = BagIndex(db)
+    [first, *_] = scan_path(folder)
+    index_bag(index, first)
+    assert index.up_to_date(first)
+    generate_bag(folder / "a.mcap", BagConfig(duration_sec=1.0))
+    [changed, *_] = scan_path(folder)
+    from resurrector import BagFrame
+
+    index.upsert_bag(changed, BagFrame(changed.path).metadata)
+    assert not index.up_to_date(changed) and index.get_bag_by_path(changed.path)["health_score"] is None
+    index.close()
+
+
+def test_a_moved_bag_keeps_its_tags_and_notes(folder, db):
+    """Would have caught: a renamed folder's bags coming back as new ones, and
+    the tags and notes left on entries whose files are gone."""
+    index = BagIndex(db)
+    a, b, _ = scan_path(folder)
+    ids = [index_bag(index, f)[0] for f in (a, b)]
+    index.add_tag(ids[0], "robot", "arm")
+    topics = index.get_bag(ids[0])["topics"]
+    moved = folder / "kept" / "renamed.mcap"
+    moved.parent.mkdir()
+    a.path.rename(moved)
+    [again] = scan_path(moved)
+    assert index_bag(index, again)[0] == ids[0]
+    bag = index.get_bag(ids[0])
+    assert (bag["path"], bag["tags"], bag["topics"]) == (str(moved.resolve()), [{"key": "robot", "value": "arm"}], topics)
+
+    # A copy is another bag for as long as the first one is there.
+    copy = folder / "copy.mcap"
+    copy.write_bytes(moved.read_bytes())
+    [other] = scan_path(copy)
+    assert index_bag(index, other)[0] not in ids
+    assert index.count() == 3
+    index.close()
 
 
 def test_a_bag_recorded_again_gets_its_own_frame_times(folder, db):

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, resolve_bag_path
+from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, parse_bag, resolve_bag_path
 
 logger = logging.getLogger("resurrector.bridge.playback")
 
@@ -44,7 +44,7 @@ class PlaybackState(enum.Enum):
 
 
 class PlaybackEngine:
-    """Replays MCAP bag messages with timing control.
+    """Replays a bag's messages with timing control.
 
     The playback loop is an asyncio coroutine that integrates cleanly
     with FastAPI/uvicorn's event loop.
@@ -59,7 +59,7 @@ class PlaybackEngine:
         message_callback: Callable[[Message], None] | None = None,
     ):
         self._bag_path = resolve_bag_path(bag_path)
-        self._parser = MCAPParser(self._bag_path)
+        self._parser = parse_bag(self._bag_path)  # converts a .bag or .db3, or finds its copy
         self._metadata: BagMetadata = self._parser.get_metadata()
         self._speed = max(MIN_SPEED, min(speed, MAX_SPEED))
         self._topics = topics
@@ -267,7 +267,7 @@ class PlaybackEngine:
             emitted = 0
 
             # Create a fresh parser for each loop iteration (to support seek)
-            parser = MCAPParser(self._bag_path)
+            parser = MCAPParser(self._parser.path)
 
             for msg in parser.read_messages(
                 topics=self._topics,

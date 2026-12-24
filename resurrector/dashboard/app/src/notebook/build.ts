@@ -15,6 +15,7 @@ export function bagFields(b: Bag) {
   return {
     bag: bagLabel(b),
     bagPath: b.path,
+    fingerprint: b.fingerprint,
     bagId: b.id,
     missing: b.missing,
     health: bagHealth(b),

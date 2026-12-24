@@ -82,6 +82,30 @@ describe('a reload', () => {
     expect(left.map(n => [n.id, n.bagId, n.bagPath, n.cells.length])).toEqual([['nb-5', undefined, '/data/a.mcap', 1]])
   })
 
+  it('follows a bag that was moved or renamed', () => {
+    // Would catch: the bag at its new place opening empty, its cells left
+    // under the old path where nothing leads to them.
+    const here = { ...A, fingerprint: 'f1' }, there = { ...A, path: '/kept/run 7.mcap', fingerprint: 'f1' }
+    const [own] = loadNotebooks([here]).notebooks
+    const worked = { ...own, cells: [plot()] }
+    saveNotebook(worked)
+    saveNotebook(blank('nb-5', { title: 'Drop test', cells: [plot()], bagPath: A.path, fingerprint: 'f1' }))
+    // Scanned while the page is open, and on the next visit.
+    expect(mergeBags([worked], [there]).map(n => [n.id, n.title, n.bagPath, n.cells.length])).toEqual([
+      ['nb-bag-1', 'run 7', there.path, 1]])
+    expect(loadNotebooks([there]).notebooks.map(n => [n.id, n.bagId, n.bagPath, n.cells.length])).toEqual([
+      ['nb-bag-1', 1, there.path, 1], ['nb-5', 1, there.path, 1]])
+    expect(storage.getItem(`rr.notebook.bag:${A.path}`)).toBeNull()
+  })
+
+  it('leaves a copy of a bag its own notebook', () => {
+    const one = { ...A, fingerprint: 'f1' }, copy = { ...B, fingerprint: 'f1' }
+    const [own, other] = loadNotebooks([one, copy]).notebooks
+    saveNotebook({ ...own, cells: [plot()] })
+    expect(loadNotebooks([one, copy]).notebooks.map(n => n.cells.length)).toEqual([1, 0])
+    expect(mergeBags([own, other], [copy]).map(n => n.id)).toEqual(['nb-bag-2'])
+  })
+
   it('drops what it can’t read and keeps the rest', () => {
     // Would catch: one damaged entry leaving the page blank.
     storage.setItem('rr.notebook.nb-1', '{not json')

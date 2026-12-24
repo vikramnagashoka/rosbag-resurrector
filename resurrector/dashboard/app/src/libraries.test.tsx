@@ -109,6 +109,15 @@ describe.each([
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
   })
 
+  it('doesn’t show an old score for a bag that changed since its scan', async () => {
+    // Would catch: a green 93 for a file that was recorded again.
+    vi.mocked(api.listBags).mockResolvedValueOnce([bag(1, { health_score: 93, changed: true }), bag(2, { health_score: 71 })])
+    open()
+    expect(await screen.findByText(/^changed/i)).toBeInTheDocument()
+    expect(screen.getByText(/71/)).toBeInTheDocument()
+    expect(screen.queryByText(/93/)).toBeNull()
+  })
+
   it('marks a bag whose file is gone and removes it when told to', async () => {
     // Would catch: a dead entry that looks like the others and stays for good,
     // and two run.mcap that look the same.
@@ -125,7 +134,7 @@ describe.each([
     expect(button).toHaveAccessibleName('Remove b/run.mcap from the library')
     fireEvent.click(button)
     expect(ask.mock.calls[0][0]).toBe(
-      'Remove b/run.mcap from the library? Its tags and notes are deleted too. No file is touched.')
+      'Remove b/run.mcap from the library? Its tags and notes are deleted too; its notebook comes back if you scan it again. No file is touched.')
     expect(remove).not.toHaveBeenCalled()
     ask.mockReturnValue(true)
     fireEvent.click(button)

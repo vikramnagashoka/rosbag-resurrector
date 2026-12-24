@@ -308,7 +308,7 @@ class TestIndexer:
         scanned, meta = scan_path(healthy_bag)[0], parse_bag(healthy_bag).get_metadata()
         for day in (1, 2, 3):
             start = int(datetime(2024, 1, day, tzinfo=timezone.utc).timestamp()) * 10**9
-            index.upsert_bag(dataclasses.replace(scanned, path=tmp_dir / f"day{day}.mcap"),
+            index.upsert_bag(dataclasses.replace(scanned, path=tmp_dir / f"day{day}.mcap", fingerprint=str(day)),
                              dataclasses.replace(meta, start_time_ns=start, end_time_ns=start + 10**9))
 
         def names(bags):

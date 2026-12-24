@@ -789,7 +789,7 @@ The scan endpoint supports **Server-Sent Events** for real-time progress streami
 POST /api/scan?path=/data/bags&stream=true
 ```
 
-It sends an event for each bag as it is indexed.
+It sends an event for each bag as it is indexed. A bag that hasn't changed since its last scan isn't read again.
 
 ### Searchable Index
 
@@ -801,7 +801,7 @@ from resurrector import search
 results = search("topic:/camera/rgb health:>80 after:2025-01")
 ```
 
-**Moved and deleted bags** stay in the index, with their tags and notes, until you drop them. `resurrector list` marks them `missing`; `resurrector prune` names them, asks, and drops them. In Python:
+**Moved bags** keep their tags and notes: scan the folder they're in now. **Deleted bags** stay in the index, with theirs, until you drop them. `resurrector list` marks them `missing`; `resurrector prune` names them, asks, and drops them. In Python:
 
 ```python
 from resurrector.ingest.indexer import BagIndex
@@ -814,7 +814,7 @@ removed = index.remove_stale()   # drop them from the index
 ## CLI Reference
 
 ```bash
-# Scan and index a directory
+# Scan and index a directory (the next scan reads only new and changed bags)
 resurrector scan /path/to/bags/
 resurrector scan /path/to/bags/ --verbose --log-file scan.log
 
@@ -861,11 +861,9 @@ resurrector export experiment.mcap \
 resurrector diff bag1.mcap bag2.mcap
 
 # CI gates: exit non-zero on a problem, and on a bag, baseline or contract they can't read
-# (`resurrector benchmark --help` shows a metrics.json)
+# (`resurrector benchmark --help` shows a metrics.json). Write the contract and the baseline once, as above
 resurrector qc /path/to/bags/ --fail-on-error
-resurrector contract init good_run.mcap
 resurrector contract check candidate.mcap --fail-on-violation
-resurrector benchmark good_run.mcap --metrics metrics.json --baseline baseline.json --update-baseline
 resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
 
 # Tag bags for organization

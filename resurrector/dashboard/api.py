@@ -1519,8 +1519,9 @@ def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
 def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     """Index every bag under ``root``, one by one, telling what happens:
     ``start``, ``reading`` before and ``indexed`` or ``error`` after each bag,
-    ``complete`` with the counts and every error. Stop asking and it stops
-    after the bag it's on.
+    ``complete`` with the counts and every error. A bag that hasn't changed
+    since its last scan isn't read again, only counted as ``unchanged``. Stop
+    asking and it stops after the bag it's on.
 
     Blocking, so it runs in a worker thread. The index is open only while a
     bag is written, not while it's read.
@@ -1529,11 +1530,17 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
 
     files, errors = _scan_files(root)
     total = len(files) + len(errors)
+    index = _get_index()
+    try:
+        new = [f for f in files if not index.up_to_date(f)]
+    finally:
+        index.close()
+    unchanged = len(files) - len(new)
     indexed = 0
-    yield {"event": "start", "total": total}
-    for i, err in enumerate(list(errors), start=1):
+    yield {"event": "start", "total": total, "unchanged": unchanged}
+    for i, err in enumerate(list(errors), start=unchanged + 1):
         yield {"event": "error", **err, "progress": i, "total": total}
-    for i, scanned in enumerate(files, start=len(errors) + 1):
+    for i, scanned in enumerate(new, start=unchanged + len(errors) + 1):
         at = {"file": str(scanned.path), "progress": i, "total": total}
         yield {"event": "reading", **at}
         try:
@@ -1544,13 +1551,13 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
         else:
             indexed += 1
             yield {"event": "indexed", "health": report.score, **at}
-    yield {"event": "complete", "scanned": total, "indexed": indexed, "errors": errors}
+    yield {"event": "complete", "scanned": total, "indexed": indexed, "unchanged": unchanged, "errors": errors}
 
 
 def _scan_blocking(root: Path) -> dict[str, Any]:
     """The whole scan: its counts and errors."""
     *_, done = _scan_events(root)
-    return {k: done[k] for k in ("scanned", "indexed", "errors")}
+    return {k: done[k] for k in ("scanned", "indexed", "unchanged", "errors")}
 
 
 def _scan_stream(root: Path) -> Iterator[str]:
@@ -1651,13 +1658,13 @@ def _scan_job_worker(root: Path):
     def worker(progress) -> dict[str, Any]:
         progress(0.0, "Looking for bags…")
         # ``scanned`` is how many it got to, of ``total`` in the folder.
-        done = {"scanned": 0, "indexed": 0, "errors": [], "total": 0}
+        done = {"scanned": 0, "indexed": 0, "unchanged": 0, "errors": [], "total": 0}
         for event in _scan_events(root):
             kind = event["event"]
             if kind == "start":
-                done["total"] = event["total"]
+                done.update(total=event["total"], unchanged=event["unchanged"], scanned=event["unchanged"])
             if kind == "complete":
-                return {**{k: event[k] for k in ("scanned", "indexed", "errors")}, "total": done["total"]}
+                return {**{k: event[k] for k in ("scanned", "indexed", "unchanged", "errors")}, "total": done["total"]}
             if kind == "reading":
                 i, total = event["progress"], event["total"]
                 if not progress((i - 1) / total, f"Reading {i} of {total}: {Path(event['file']).name}"):

@@ -1512,7 +1512,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         try:
             from resurrector.ingest.indexer import BagIndex
 
-            idx = BagIndex(read_only=True)
+            idx = BagIndex(read_only=True, wait_sec=1.0)
             try:
                 index_paths = {str(Path(r["path"]).resolve())
                                for r in idx.search(" ".join(index_terms), limit=None)}

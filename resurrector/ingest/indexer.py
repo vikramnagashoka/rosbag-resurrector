@@ -26,6 +26,7 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 
+from resurrector import __version__
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import apply_pending
@@ -172,9 +173,9 @@ def _write_bag(index: "BagIndex", scanned: ScannedFile, bf, report: BagHealthRep
     from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
 
     bag_id = index.upsert_bag(scanned, bf.metadata)
-    index.update_health_score(bag_id, report.score)
     for topic, health in report.topic_scores.items():
         index.update_topic_health(bag_id, topic, None if health.empty else health.score)
+    index.update_health_score(bag_id, report.score)  # last: a bag with a score isn't read again
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
@@ -344,34 +345,49 @@ class BagIndex:
             "bag_id_seq": "bags", "topic_id_seq": "topics", "tag_id_seq": "tags",
             "annotation_id_seq": "annotations", "frame_embedding_id_seq": "frame_embeddings"})
 
+    def up_to_date(self, scanned: ScannedFile, frame_offsets: bool = False) -> bool:
+        """Whether the index holds this bag as it is on disk, scored by this
+        version of resurrector, so that reading it again would change nothing.
+        With ``frame_offsets``, its cameras' frame times too. A
+        ``sha256_full`` that ``scanned`` brings is kept."""
+        from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id FROM bags WHERE path = ? AND fingerprint = ? AND mtime = ? "
+                "AND health_score IS NOT NULL AND scored_by = ?",
+                [str(scanned.path), scanned.fingerprint, scanned.mtime, __version__]).fetchone()
+            if row is None:
+                return False
+            if frame_offsets and self.conn.execute(
+                    "SELECT 1 FROM topics t WHERE bag_id = ? AND message_count > 0 AND list_contains(?, message_type) "
+                    "AND NOT EXISTS (SELECT 1 FROM frame_offsets o WHERE o.bag_id = t.bag_id AND o.topic = t.name)",
+                    [row[0], sorted(IMAGE_TOPIC_TYPES)]).fetchone():
+                return False
+            if scanned.sha256_full is not None:
+                self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?", [scanned.sha256_full, row[0]])
+            return True
+
     def upsert_bag(self, scanned: ScannedFile, metadata: BagMetadata) -> int:
-        """Insert or update a bag in the index. Returns the bag ID."""
+        """Insert or update a bag in the index. Returns the bag ID.
+
+        A bag that was moved keeps its ID, and with it its tags, notes, frame
+        embeddings and place in datasets.
+        """
         with self._lock:
             existing = self.conn.execute(
-                "SELECT id, fingerprint, mtime FROM bags WHERE path = ?",
-                [str(scanned.path)],
-            ).fetchone()
-
-            if existing and existing[1] == scanned.fingerprint and existing[2] == scanned.mtime:
-                if scanned.sha256_full is not None:
-                    self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?",
-                                      [scanned.sha256_full, existing[0]])
-                return existing[0]
-
-            if existing:
-                bag_id = existing[0]
-                self.conn.execute("DELETE FROM topics WHERE bag_id = ?", [bag_id])
-                if existing[1] != scanned.fingerprint:
-                    # Another recording at the same path, or one that grew:
-                    # its frames aren't the ones these rows describe.
-                    self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
-                    self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
-            else:
-                bag_id = self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
+                "SELECT id, fingerprint FROM bags WHERE path = ?", [str(scanned.path)],
+            ).fetchone() or self._moved_from(scanned)
+            bag_id = existing[0] if existing else self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
             # The bag and its topics together, or a scan stopped in between
             # leaves a bag that looks indexed and has no topics.
             self.conn.begin()
             try:
+                if existing and existing[1] != scanned.fingerprint:
+                    # Another recording at the same path, or one that grew:
+                    # its frames aren't the ones these rows describe.
+                    self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
+                    self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
                 self._write_bag(bag_id, scanned, metadata, is_new=not existing)
                 self.conn.commit()
             except BaseException:
@@ -381,6 +397,16 @@ class BagIndex:
                     self.conn.rollback()
                 raise
             return bag_id
+
+    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str] | None:
+        """ID and fingerprint of the bag this file was before it was moved or
+        renamed: the same recording at a path where there's no file any more.
+        One of the same name first, when copies of it are gone too."""
+        same = self.conn.execute("SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND size_bytes = ? "
+                                 "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
+        gone = [row for row in same if is_missing(row[2])]
+        gone.sort(key=lambda row: Path(row[2]).name != scanned.path.name)
+        return gone[0][:2] if gone else None
 
     def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
         if is_new:
@@ -398,27 +424,39 @@ class BagIndex:
         else:
             self.conn.execute("""
                 UPDATE bags SET
-                    format = ?, fingerprint = ?, sha256_full = ?, size_bytes = ?,
+                    health_score = CASE WHEN fingerprint = ? AND mtime = ? THEN health_score END,
+                    sha256_full = coalesce(?, CASE WHEN fingerprint = ? THEN sha256_full END),
+                    path = ?, format = ?, fingerprint = ?, size_bytes = ?,
                     duration_sec = ?, start_time_ns = ?, end_time_ns = ?,
                     message_count = ?, mtime = ?, indexed_at = current_timestamp
                 WHERE id = ?
             """, [
-                metadata.format, scanned.fingerprint, scanned.sha256_full,
-                scanned.size_bytes,
+                scanned.fingerprint, scanned.mtime, scanned.sha256_full, scanned.fingerprint,
+                str(scanned.path), metadata.format, scanned.fingerprint, scanned.size_bytes,
                 metadata.duration_sec, metadata.start_time_ns, metadata.end_time_ns,
                 metadata.message_count, scanned.mtime, bag_id,
             ])
+        # In place: DuckDB refuses a row deleted and inserted again in one transaction.
+        held = dict(self.conn.execute("SELECT name, id FROM topics WHERE bag_id = ?", [bag_id]).fetchall())
         for topic in metadata.topics:
+            values = [topic.message_type, topic.message_count, topic.frequency_hz]
+            if (tid := held.pop(topic.name, None)) is not None:
+                self.conn.execute("UPDATE topics SET message_type = ?, message_count = ?, frequency_hz = ? WHERE id = ?",
+                                  [*values, tid])
+                continue
             tid = self.conn.execute("SELECT nextval('topic_id_seq')").fetchone()[0]
             self.conn.execute("""
-                INSERT INTO topics (id, bag_id, name, message_type, message_count, frequency_hz)
+                INSERT INTO topics (message_type, message_count, frequency_hz, id, bag_id, name)
                 VALUES (?, ?, ?, ?, ?, ?)
-            """, [tid, bag_id, topic.name, topic.message_type, topic.message_count, topic.frequency_hz])
+            """, [*values, tid, bag_id, topic.name])
+        for tid in held.values():
+            self.conn.execute("DELETE FROM topics WHERE id = ?", [tid])
 
     def update_health_score(self, bag_id: int, score: int):
         """Update the health score for a bag."""
         with self._lock:
-            self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
+            self.conn.execute("UPDATE bags SET health_score = ?, scored_by = ? WHERE id = ?",
+                              [score, __version__, bag_id])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""

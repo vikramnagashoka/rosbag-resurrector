@@ -7,7 +7,7 @@ export function useRemoveBag(onRemoved: () => unknown): (bag: Bag) => Promise<vo
   const toast = useErrorToast()
   return async bag => {
     const name = bagLabel(bag)
-    if (!confirm(`Remove ${name} from the library? Its tags and notes are deleted too. No file is touched.`)) return
+    if (!confirm(`Remove ${name} from the library? Its tags and notes are deleted too; its notebook comes back if you scan it again. No file is touched.`)) return
     const r = await runWithToast(toast, () => api.removeBag(bag.id), { errorPrefix: `Can't remove ${name}` })
     if (!r) return
     toast.push('info', `Removed ${name}`)

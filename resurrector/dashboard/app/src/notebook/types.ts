@@ -58,6 +58,7 @@ export interface Notebook {
   folderId?: string | null  // null / undefined = top level (ungrouped)
   bag: string          // the bag's label, shown in the rail + header chip
   bagPath?: string     // full path: what a saved notebook finds its bag by
+  fingerprint?: string // the bag's: what finds it once it was moved
   bagId?: number       // backend bag id
   missing?: boolean    // the bag's file was moved or deleted
   health: BagHealth
@@ -103,10 +104,11 @@ export function tierForScore(score: number): HealthTier {
 export const NO_BAG_HEALTH: BagHealth = { tier: 'none', label: '—', title: 'No bag attached' }
 
 export function bagHealth(
-  { health_score: score, message_count, missing }: Pick<Bag, 'health_score' | 'message_count' | 'missing'>,
+  { health_score: score, message_count, missing, changed }: Pick<Bag, 'health_score' | 'message_count' | 'missing' | 'changed'>,
 ): BagHealth {
   // The server stores 0 for a bag without messages, and -1 for a lost file.
   if (missing || (score != null && score < 0)) return { tier: 'none', label: 'NO FILE', title: 'The file isn’t where it was indexed any more' }
+  if (changed) return { tier: 'none', label: 'CHANGED', title: 'The file changed since its last scan. Scan its folder again to score it.' }
   if (message_count === 0) return { tier: 'none', label: 'EMPTY', title: 'Empty: this bag has no messages to score' }
   if (score == null) return { tier: 'none', label: 'NOT SCORED', title: 'Not scored yet: a Health report shows its score' }
   return { tier: tierForScore(score), label: String(score), title: `Health score ${score} of 100` }

@@ -765,15 +765,17 @@ class TestFindBags:
         r = ok(tools.call("find_bags", {"path": str(folder)}, ctx))
         assert r["scan_truncated"] and r["bags_total"] == 3
 
+    @pytest.mark.parametrize("held_for", [30, 0.4])
     def test_index_filters_skipped_while_another_process_holds_the_index(self, ctx, tmp_path, demo_bag,
-                                                                          monkeypatch):
+                                                                          monkeypatch, held_for):
+        """Another command has it open for well under a second: that much is waited for."""
         db = tmp_path / "index.db"
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
         ready = tmp_path / "ready"
         holder = subprocess.Popen([sys.executable, "-c", (
             "import sys, time, pathlib\n"
             "from resurrector.ingest.indexer import BagIndex\n"
-            f"idx = BagIndex({str(db)!r}); pathlib.Path({str(ready)!r}).write_text('1'); time.sleep(30)\n"
+            f"idx = BagIndex({str(db)!r}); pathlib.Path({str(ready)!r}).write_text('1'); time.sleep({held_for})\n"
         )])
         try:
             for _ in range(200):
@@ -785,7 +787,8 @@ class TestFindBags:
             folder.mkdir()
             (folder / "a.mcap").write_bytes(demo_bag.read_bytes())
             r = ok(tools.call("find_bags", {"path": str(folder), "query": "health:>10"}, ctx))
-            assert r["filters_skipped"] == ["health:>10"] and r["bags_total"] == 1
+            assert r.get("filters_skipped") == (["health:>10"] if held_for == 30 else None)
+            assert r["bags_total"] == (held_for == 30)  # with the filter, none: it isn't indexed
         finally:
             holder.kill()
             holder.wait()

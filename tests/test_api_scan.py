@@ -4,6 +4,7 @@ other pages meanwhile."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -64,8 +65,8 @@ def test_every_failed_file_has_a_reason(client, folder):
     blocking = client.post("/api/scan", params={"path": str(folder)}).json()
     streamed = _events(client.post("/api/scan", params={"path": str(folder), "stream": "true"}).text)[-1]
     job = _finished(client, client.post("/api/jobs/scan", json={"path": str(folder)}).json()["job_id"])["result"]
-    for result in (blocking, streamed, job):
-        assert (result["scanned"], result["indexed"]) == (4, 1)
+    for result, indexed in (blocking, 1), (streamed, 0), (job, 0):  # the good one is read once
+        assert (result["scanned"], result["indexed"], result["unchanged"]) == (4, indexed, 1 - indexed)
         reasons = {e["file"].rsplit("/")[-1]: e["error"] for e in result["errors"]}
         assert reasons.keys() == says.keys()
         assert all(says[name] in reason for name, reason in reasons.items()), reasons
@@ -91,7 +92,7 @@ def test_cancelling_a_scan_stops_it_after_the_bag_it_is_on(client, folder, monke
     go.set()
     job = _finished(client, job_id)
     assert job["status"] == "cancelled"
-    assert job["result"] == {"scanned": 2, "indexed": 2, "errors": [], "total": 4}
+    assert job["result"] == {"scanned": 2, "indexed": 2, "unchanged": 0, "errors": [], "total": 4}
     assert len(client.get("/api/bags").json()) == 2
     assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 409
 
@@ -200,6 +201,8 @@ def test_other_pages_answer_while_a_bag_is_read(client, slow_bag, tmp_path, name
         return value
 
     method, url, body = SLOW[name]
+    if name.endswith("scan"):
+        os.utime(bag["path"], (1, 1))  # or it isn't read again
     kw = {"content": open(bag["path"], "rb").read()} if body == b"upload" else {"json": fill(body)} if body else {}
     with ThreadPoolExecutor(2) as pool:
         slow = pool.submit(client.request, method, fill(url), **kw)

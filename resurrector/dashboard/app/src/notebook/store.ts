@@ -21,6 +21,7 @@ export interface SavedNotebook {
   title: string
   folderId?: string | null
   bagPath?: string
+  fingerprint?: string
   cells: Cell[]
 }
 
@@ -33,7 +34,15 @@ export function storageKey(nb: Pick<Notebook, 'id' | 'bagPath'>): string {
 }
 
 function toSaved(nb: Notebook): SavedNotebook {
-  return { id: nb.id, title: nb.title, folderId: nb.folderId ?? null, bagPath: nb.bagPath, cells: nb.cells }
+  return { id: nb.id, title: nb.title, folderId: nb.folderId ?? null, bagPath: nb.bagPath, fingerprint: nb.fingerprint, cells: nb.cells }
+}
+
+// The bag a notebook is about: the one at its path, else the same recording
+// at another, which is where it was moved to (or, for a share link, where the
+// reader has it).
+function bagOf(nb: Pick<SavedNotebook, 'bagPath' | 'fingerprint'>, bags: Bag[]): Bag | undefined {
+  if (!nb.bagPath) return undefined
+  return bags.find(b => b.path === nb.bagPath) ?? bags.find(b => !!b.fingerprint && b.fingerprint === nb.fingerprint)
 }
 
 const CELL_TYPES = new Set<CellType>([
@@ -73,6 +82,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
       title: raw.title.slice(0, 200),
       folderId: isText(raw.folderId) ? raw.folderId : null,
       bagPath: isText(raw.bagPath) ? raw.bagPath : undefined,
+      fingerprint: isText(raw.fingerprint) ? raw.fingerprint : undefined,
       cells: raw.cells.slice(0, 500).map(readCell).filter((c): c is Cell => c !== null),
     }
   } catch {
@@ -82,7 +92,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
 
 function blankNotebook(saved: SavedNotebook): Notebook {
   return {
-    id: saved.id, title: saved.title, folderId: saved.folderId, bag: '—', bagPath: saved.bagPath,
+    id: saved.id, title: saved.title, folderId: saved.folderId, bag: '—', bagPath: saved.bagPath, fingerprint: saved.fingerprint,
     health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
     topicCount: 0, messageCount: 0, bagTopics: [], cells: saved.cells,
   }
@@ -91,7 +101,7 @@ function blankNotebook(saved: SavedNotebook): Notebook {
 // A saved notebook with its bag's facts filled in. Without the bag (deleted,
 // or not indexed here) it keeps its cells and asks for one.
 export function withBag(saved: SavedNotebook, bags: Bag[]): Notebook {
-  const bag = bags.find(b => b.path === saved.bagPath)
+  const bag = bagOf(saved, bags)
   return bag ? { ...blankNotebook(saved), ...bagFields(bag) } : blankNotebook(saved)
 }
 
@@ -115,6 +125,13 @@ export function loadNotebooks(bags: Bag[]): Loaded {
       if (!nb) continue
       if (key.startsWith(`${PREFIX}bag:`)) byPath.set(key.slice(PREFIX.length + 4), nb)
       else saved.push(nb)
+    }
+    for (const [path, nb] of [...byPath]) {
+      const to = bagOf({ ...nb, bagPath: path }, bags)?.path ?? path
+      if (byPath.has(to)) continue
+      byPath.set(to, nb)
+      localStorage.setItem(`${PREFIX}bag:${to}`, JSON.stringify({ ...nb, bagPath: to }))
+      localStorage.removeItem(`${PREFIX}bag:${path}`)
     }
     // Ids start with the time they were made.
     saved.sort((a, b) => a.id.localeCompare(b.id))
@@ -149,9 +166,10 @@ export function sameSaved(a: Notebook, b: Notebook): boolean {
 // notebook, as it was left if the bag was here before. One that was taken out
 // takes its own notebook with it; the others keep their cells and ask for a bag.
 export function mergeBags(notebooks: Notebook[], bags: Bag[]): Notebook[] {
-  const byPath = new Map(bags.map(b => [b.path, b]))
   const known = notebooks.flatMap(nb => {
-    const bag = nb.bagPath ? byPath.get(nb.bagPath) : undefined
+    // A copy of a bag that was taken out has its own notebook.
+    const found = bagOf(nb, bags)
+    const bag = isBagNotebook(nb.id) && found?.id !== nb.bagId && found?.path !== nb.bagPath ? undefined : found
     if (bag) return [withBagFacts(nb, bag)]
     if (nb.bagId == null) return [nb]
     return isBagNotebook(nb.id) ? [] : [blankNotebook(nb)]
@@ -267,7 +285,7 @@ const sameCells = (a: Cell[], b: Cell[]) => JSON.stringify(a) === JSON.stringify
 export function openShared(
   shared: SavedNotebook, notebooks: Notebook[], bags: Bag[], newId: () => string,
 ): { notebooks: Notebook[]; openId: string } {
-  const bag = bags.find(b => b.path === shared.bagPath)
+  const bag = bagOf(shared, bags)
   const own = notebooks.find(nb => (isBagNotebook(shared.id) ? !!bag && nb.id === `nb-bag-${bag.id}` : nb.id === shared.id))
   if (own && sameCells(own.cells, shared.cells)) return { notebooks, openId: own.id }
   if (own && !own.cells.length) {
@@ -276,7 +294,7 @@ export function openShared(
     return { notebooks: notebooks.map(nb => (nb === own ? next : nb)), openId: own.id }
   }
   // Opening the same link twice shouldn't pile up copies.
-  const copy = notebooks.find(nb => nb.bagPath === shared.bagPath && nb.title === `${shared.title} (shared)` && sameCells(nb.cells, shared.cells))
+  const copy = notebooks.find(nb => nb.bagPath === (bag?.path ?? shared.bagPath) && nb.title === `${shared.title} (shared)` && sameCells(nb.cells, shared.cells))
   if (copy) return { notebooks, openId: copy.id }
   const id = own || isBagNotebook(shared.id) ? newId() : shared.id
   const title = own ? `${shared.title} (shared)` : shared.title

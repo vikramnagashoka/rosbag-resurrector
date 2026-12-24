@@ -102,11 +102,14 @@ const BagRow = memo(function BagRow({ bag, height, onRemove }: BagRowProps) {
                 <span>{formatSize(bag.size_bytes)}</span>
                 <span>{bag.topics.length} topics</span>
                 <span>{bag.message_count?.toLocaleString()} msgs</span>
+                {bag.changed && (
+                  <span style={{ color: 'var(--color-warning)' }}>Changed since its last scan: scan its folder again</span>
+                )}
               </>
             )}
           </div>
         </div>
-        {!bag.missing && <HealthBadge score={bag.health_score} />}
+        {!bag.missing && !bag.changed && <HealthBadge score={bag.health_score} />}
       </Link>
       {bag.missing && onRemove && (
         <button

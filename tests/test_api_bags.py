@@ -100,7 +100,7 @@ def test_typed_paths_are_read_like_a_shell_reads_them(client, tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     for typed in ("~/my bags", "~/my bags/ ", "$HOME/my bags", "${HOME}/my bags", f"'{home}/my bags'", '"~/my bags"'):
         r = client.post("/api/scan", params={"path": typed})
-        assert r.status_code == 200 and r.json()["indexed"] == 1, (typed, r.text)
+        assert r.status_code == 200 and r.json()["scanned"] == 1 and not r.json()["errors"], (typed, r.text)
     [bag] = client.get("/api/bags").json()
     window = {"start_sec": 0, "end_sec": 1, "topics": ["/signal"], "format": "mcap"}
     r = client.post(f"/api/bags/{bag['id']}/trim", json={**window, "output_path": "~/out/cut.mcap"})

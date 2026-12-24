@@ -345,6 +345,9 @@ def scan(
     so the dashboard's ImageViewer and semantic search thumbnails are
     fast on the first access. Use --skip-frame-index to defer that work.
 
+    A bag that hasn't changed since its last scan isn't read again, so
+    scanning a folder with one new bag takes as long as that bag.
+
     Scanning doesn't make camera frames searchable. For `search-frames` and
     the dashboard's search, run `resurrector index-frames <path>` after it.
     """
@@ -381,13 +384,16 @@ def scan(
 
     # Open only while a bag is written, never while one is read: that takes
     # minutes, and the dashboard and other commands need the index meanwhile.
-    _open_index(db, create=True).close()
+    index = _open_index(db, create=True)
+    new = [f for f in files if not index.up_to_date(f, frame_offsets=not skip_frame_index)]
+    index.close()
+    unchanged = f", {len(files) - len(new)} unchanged" if len(new) < len(files) else ""
     failed = skipped
     indexed = 0
     try:
         with create_progress() as progress:
-            task = progress.add_task("Indexing bags...", total=len(files))
-            for scanned_file in files:
+            task = progress.add_task("Indexing bags...", total=len(new))
+            for scanned_file in new:
                 try:
                     index_bag(lambda: BagIndex(db, wait_sec=_INDEX_WRITE_WAIT_SEC), scanned_file,
                               frame_offsets=not skip_frame_index)
@@ -397,7 +403,7 @@ def scan(
                 except Exception as e:
                     if about_the_index(e):  # the next bag couldn't be written either
                         err_console.print(f"[red]Can't write to the index: {rich_escape(index_trouble(db, e))}[/red]")
-                        err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
+                        err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s){unchanged}; "
                                           "run it again for the rest.[/yellow]")
                         raise typer.Exit(1)
                     failed += 1
@@ -407,17 +413,18 @@ def scan(
                     _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
                 progress.advance(task)
     except KeyboardInterrupt:
-        console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); run it again for the rest.[/yellow]")
+        console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s){unchanged}; "
+                      "run it again for the rest.[/yellow]")
         raise typer.Exit(130)
 
     index = _open_index(db, create=True, wait_sec=_INDEX_WRITE_WAIT_SEC)
     total = index.count()
     index.close()
-    _log_to_file(logging.INFO, f"Indexed {total_bags - failed} of {total_bags} bag(s). The index holds {total}.")
+    _log_to_file(logging.INFO, f"Indexed {indexed} of {total_bags} bag(s){unchanged}. The index holds {total}.")
     if failed == total_bags:
         # Nothing indexed: `resurrector scan x.mcap && ...` must not go on.
         raise typer.Exit(1)
-    console.print(f"[green]Indexed {indexed} of {total_bags} bag(s). "
+    console.print(f"[green]Indexed {indexed} of {total_bags} bag(s){unchanged}. "
                   f"The index holds {total}.[/green]")
 
 
@@ -2292,7 +2299,7 @@ def watch(
     import duckdb
 
     from resurrector.core.exceptions import bag_problem
-    from resurrector.ingest.indexer import BagIndex, OnDemandIndex, index_holder
+    from resurrector.ingest.indexer import BagIndex, index_holder
     from resurrector.ingest.indexer import index_bag as write_bag
     from resurrector.ingest.scanner import scan_path
     from resurrector.cli.formatters import health_badge
@@ -2339,16 +2346,13 @@ def watch(
             show_traceback(e)
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]", soft_wrap=True)
 
-    def up_to_date(scanned) -> bool:
-        bag = OnDemandIndex(open_index).get_bag_by_path(scanned.path)
-        return (bag is not None and bag["health_score"] is not None
-                and bag["fingerprint"] == scanned.fingerprint and bag["mtime"] == scanned.mtime)
-
     def signature(scanned) -> tuple:
         return scanned.fingerprint, scanned.mtime, scanned.size_bytes
 
     existing, _ = _scan_path(path, on_skip=skip)
-    _open_index(db, create=True).close()
+    index = _open_index(db, create=True)
+    todo = [f for f in existing if not index.up_to_date(f)]
+    index.close()
     # What each bag looked like when it was last indexed or tried. A bag that
     # failed (cut off mid-write, still recording) is tried again once it changes.
     tried = {str(f.path): signature(f) for f in existing}
@@ -2357,7 +2361,6 @@ def watch(
     settling: dict[str, tuple] = {}
 
     try:
-        todo = [f for f in existing if not up_to_date(f)]
         for i, scanned in enumerate(todo, 1):
             console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {rich_escape(scanned.path.name)}")
             index_bag(scanned)

@@ -30,6 +30,19 @@ class TestPlaybackEngine:
         assert engine.metadata.duration_sec > 0
         assert len(engine.get_topics_info()) >= 4
 
+    @pytest.mark.asyncio
+    async def test_a_ros1_bag_plays_from_its_converted_copy(self, test_bag, tmp_dir, monkeypatch):
+        """Would have caught: "Can't read run.bag: it isn't an MCAP file" for a bag every other command reads."""
+        ros1 = tmp_dir / "run.bag"
+        ros1.write_bytes(b"#ROSBAG V2.0\n")
+        monkeypatch.setattr("resurrector.ingest.convert.converted_mcap", lambda path: test_bag)
+        received = []
+        engine = PlaybackEngine(ros1, speed=20.0, message_callback=received.append)
+        await engine.play()
+        await asyncio.sleep(0.5)
+        await engine.stop()
+        assert received and engine.error is None
+
     def test_progress_starts_at_zero(self, test_bag):
         engine = PlaybackEngine(test_bag)
         assert engine.progress == 0.0

@@ -13,6 +13,9 @@ indexer.py applies whatever's missing on every connect.
 Migration 1 was the v0.3.x → v0.4.0 SHA fingerprint rename — it renames
 `bags.sha256` to `bags.fingerprint` and adds a nullable `bags.sha256_full`
 column for users who opt into real full-file hashing via `scan --full-hash`.
+
+Migration 2 added `bags.scored_by`, so that a scan can leave out the bags that
+haven't changed and still score those again that an older version scored.
 """
 
 from __future__ import annotations
@@ -36,6 +39,11 @@ MIGRATIONS: list[Migration] = [
             ALTER TABLE bags RENAME COLUMN sha256 TO fingerprint;
             ALTER TABLE bags ADD COLUMN sha256_full VARCHAR;
         """,
+    ),
+    Migration(
+        version=2,
+        description="Add bags.scored_by, the resurrector version that scored the bag",
+        sql="ALTER TABLE bags ADD COLUMN scored_by VARCHAR",
     ),
 ]
 
