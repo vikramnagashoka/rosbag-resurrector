@@ -33,7 +33,7 @@ import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
-from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_from_view, stream_series
+from resurrector.core.streaming import concat_chunks, series_of_view, stream_bucketed_minmax_from_view, stream_series
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
 
@@ -290,6 +290,5 @@ def align_bags_by_offset(
             "bag_label": [], "relative_t_sec": [], "timestamp_ns": [],
         })
 
-    # diagonal_relaxed handles the case where one bag has additional
-    # nested columns the other doesn't — fills nulls instead of erroring.
-    return pl.concat(pieces, how="diagonal_relaxed")
+    # One bag can have nested columns the other doesn't: null there.
+    return concat_chunks(pieces)

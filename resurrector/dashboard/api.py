@@ -52,6 +52,7 @@ from resurrector.core.paths import (
     resurrector_home, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
+from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, json_floats, series_json
 
@@ -918,7 +919,7 @@ def get_topic_data(
             if rows_collected >= limit:
                 break
         df = (
-            pl.concat(collected, how="diagonal_relaxed")
+            concat_chunks(collected)
             if collected else pl.DataFrame({"timestamp_ns": []})
         )
         return {

@@ -50,6 +50,7 @@ import platform
 import re
 import shutil
 import sys
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -81,7 +82,7 @@ logger = logging.getLogger("resurrector.core.export")
 CHUNK_SIZE = 50_000
 
 # NumPy .npz can't append; we have to hold every column in memory until
-# savez_compressed flushes. Past ~1 M rows the materialized arrays plus
+# the end. Past ~1 M rows the materialized arrays plus
 # compression buffers easily exceed 1 GB. Refuse early with a clear
 # error pointing to Parquet, which streams.
 NUMPY_HARD_CAP = 1_000_000
@@ -1866,7 +1867,9 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
     The schema comes from the first chunk (see :class:`_FixedColumns`).
     A later chunk whose column has another type is cast to the file's
     type only when every value survives the cast; otherwise the column
-    is reported and written as null from that chunk on. Text and
+    is reported and written as null from that chunk on. A uint64 field is
+    the exception: its chunks are Int64 until a value reaches 2**63, and the
+    rows written so far are then rewritten as uint64. Text and
     non-text never convert into each other (Int64 values in a String
     column, or "1.5" in a Float64 one, are reported), the same rule the
     HDF5, Zarr and ``.npz`` writers apply.
@@ -1880,6 +1883,8 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
     schema = None
     fixed: _FixedColumns | None = None
     rows_written = 0
+    written = filepath
+    negative: set[str] = set()  # columns that had a negative value
     try:
         for chunk in chunks:
             table = to_arrow(chunk)
@@ -1888,17 +1893,63 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
                 writer = pq.ParquetWriter(str(filepath), schema)
                 fixed = _FixedColumns(schema.names, "Parquet schema")
             else:
+                wider = _uint64_schema(table, schema, negative)
+                if wider != schema:
+                    writer.close()
+                    writer, schema = None, wider
+                    old, written = written, output_path / f"{name}.from-{rows_written}.parquet"
+                    writer = _rewrite_parquet(old, written, schema)
+                    old.unlink()
                 table = _fit_arrow_table(table, schema, fixed, rows_written)
+            negative.update(
+                c for c, dtype in chunk.schema.items()
+                if dtype == pl.Int64 and c not in negative and (chunk[c].min() or 0) < 0
+            )
             writer.write_table(table)
             rows_written += chunk.height
     finally:
         if writer is not None:
             writer.close()
+    if written != filepath:
+        os.replace(written, filepath)
 
     logger.info("Streamed %d rows to %s", rows_written, filepath)
     if fixed is not None and fixed.failures:
         raise ExportError(fixed.failures, filepath)
     return ExportResult(path=filepath, rows_written=rows_written)
+
+
+def _uint64_schema(table, schema, negative: set[str]):
+    """``schema`` with uint64 for each int64 column whose values in ``table``
+    need it: a uint64 field that reached 2**63. A column that had a negative
+    value can't become unsigned, and stays as it is."""
+    import pyarrow as pa
+
+    for i, spec in enumerate(schema):
+        at = table.schema.get_field_index(spec.name)
+        if (
+            at >= 0 and spec.type == pa.int64() and table.schema.field(at).type == pa.uint64()
+            and spec.name not in negative
+            and _lossless_cast(table.column(at), spec.type) is None
+        ):
+            schema = schema.set(i, spec.with_type(pa.uint64()))
+    return schema
+
+
+def _rewrite_parquet(src: Path, dst: Path, schema):
+    """Copy ``src`` to ``dst`` as ``schema``, one row group in memory at a
+    time. Returns the open writer, to go on with."""
+    import pyarrow.parquet as pq
+
+    writer = pq.ParquetWriter(str(dst), schema)
+    try:
+        with pq.ParquetFile(str(src)) as source:
+            for i in range(source.num_row_groups):
+                writer.write_table(source.read_row_group(i).cast(schema))
+    except BaseException:
+        writer.close()
+        raise
+    return writer
 
 
 def _fit_arrow_table(table, schema, fixed: _FixedColumns, start: int):
@@ -2139,13 +2190,12 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
     """Write chunks into an .npz archive.
 
     NumPy's .npz format can't be incrementally appended, so this writer
-    accumulates column arrays in memory and ``savez_compressed`` flushes
-    at the end. Memory scales with total topic size, NOT chunk size —
+    accumulates column arrays in memory and writes them at the end. Memory scales with total topic size, NOT chunk size —
     the v0.4.0 ``Exporter.export`` pre-flight refuses topics larger
     than ``NUMPY_HARD_CAP`` (1 M rows) before reaching here, raising
     :class:`LargeTopicError` with a pointer to Parquet (which streams).
     The cap exists because past ~1 M rows the materialized arrays
-    plus ``savez_compressed`` buffers easily exceed 1 GB. Column dtypes
+    plus compression buffers easily exceed 1 GB. Column dtypes
     follow :class:`_NumpyColumns`, as for HDF5 and Zarr.
 
     String columns are fixed-width unicode (``<U``, every row as wide as
@@ -2168,19 +2218,22 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
     rows_written, failures = _write_numpy_columns(chunks, append)
     failed_cols = {failure.column for failure in failures}
 
-    # Joined one column at a time, its parts released as it goes, so the
-    # parts and the joined arrays are never all held at once.
-    arrays = {}
-    for col in list(col_chunks):
-        parts = col_chunks.pop(col)
-        if col in failed_cols:
-            continue
-        if col in text_cols:
-            arrays[col] = _fixed_width_text(col, parts)
-        else:
-            arrays[col] = np.concatenate(parts) if len(parts) > 1 else parts[0]
-        del parts
-    np.savez_compressed(filepath, **arrays)
+    # Written here and not by np.savez_compressed, which takes the arrays as
+    # keyword arguments: a field called `file` (/rosout has one) clashed with
+    # its own. Joined one column at a time, its parts released as it goes, so
+    # the parts and the joined arrays are never all held at once.
+    with zipfile.ZipFile(filepath, "w", zipfile.ZIP_DEFLATED) as archive:
+        for col in list(col_chunks):
+            parts = col_chunks.pop(col)
+            if col in failed_cols:
+                continue
+            if col in text_cols:
+                array = _fixed_width_text(col, parts)
+            else:
+                array = np.concatenate(parts) if len(parts) > 1 else parts[0]
+            del parts
+            with archive.open(f"{col}.npy", "w", force_zip64=True) as f:
+                np.lib.format.write_array(f, array, allow_pickle=False)
 
     logger.info("Streamed %d rows to %s", rows_written, filepath)
     if failures:

@@ -36,6 +36,38 @@ import numpy as np
 import polars as pl
 
 
+def concat_chunks(chunks: Iterable[pl.DataFrame]) -> pl.DataFrame:
+    """``chunks`` as one table, with every column any of them has.
+
+    A column whose dtype differs between chunks gets the one that holds
+    both, an int then a float being Float64. One case isn't left to polars:
+    a uint64 field is Int64 in a chunk of small values and UInt64 in one with
+    a value of 2**63 or more, and polars makes Float64 of the two, which
+    rounds. It stays an integer here.
+    """
+    chunks = list(chunks)
+    if len(chunks) < 2:
+        return chunks[0] if chunks else pl.DataFrame()
+    if all(c.schema == chunks[0].schema for c in chunks):
+        return pl.concat(chunks)
+    unsigned = {col for c in chunks for col, dtype in c.schema.items() if dtype == pl.UInt64}
+    signed = [c[col].min() for c in chunks for col in unsigned if c.schema.get(col) == pl.Int64]
+    if not any(low is not None and low < 0 for low in signed):
+        chunks = [
+            c.with_columns(pl.col([col for col in unsigned if col in c.columns]).cast(pl.UInt64))
+            for c in chunks
+        ]
+    return pl.concat(chunks, how="diagonal_relaxed")
+
+
+def for_expression(df: pl.DataFrame) -> pl.DataFrame:
+    """``df`` to run a polars expression on: UInt64 columns as Int128, where
+    that type exists. In UInt64 ``0 - 1`` is 18446744073709551615, and any
+    value of 2**63 or more compared with ``-1`` is null."""
+    wide = [c for c, dtype in df.schema.items() if dtype == pl.UInt64]
+    return df.with_columns(pl.col(wide).cast(pl.Int128)) if wide and hasattr(pl, "Int128") else df
+
+
 def _plottable(dtype: pl.DataType) -> bool:
     return dtype.is_numeric() or dtype == pl.Boolean
 
@@ -209,7 +241,7 @@ def stream_series(
         rows = [c for c in chunks if c.height]
         if not rows:
             return {}
-        df = pl.concat(rows, how="diagonal_relaxed") if len(rows) > 1 else rows[0]
+        df = concat_chunks(rows)
         t = df[time_col].to_numpy()
         out = {}
         for col in df.columns:

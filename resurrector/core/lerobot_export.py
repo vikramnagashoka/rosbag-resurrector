@@ -63,6 +63,7 @@ from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     LeRobotFrameShapeError,
     MissingExtraError,
 )
+from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import safe_names
 
 if TYPE_CHECKING:
@@ -256,7 +257,7 @@ def asof_on_grid(
         )
         hi = int(np.searchsorted(grid, chunk["timestamp_ns"][-1], side="right"))
         if hi > gi:
-            src = chunk if carry is None else pl.concat([carry, chunk], how="diagonal_relaxed")
+            src = chunk if carry is None else concat_chunks([carry, chunk])
             _resolve(hi, src)
         carry = chunk.tail(1)
 
@@ -269,7 +270,7 @@ def asof_on_grid(
 
     if not parts:
         return pl.DataFrame({"timestamp_ns": grid})
-    return pl.concat(parts, how="diagonal_relaxed")
+    return concat_chunks(parts)
 
 
 def to_rgb(arr: np.ndarray, topic: str | None = None) -> np.ndarray:

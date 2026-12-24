@@ -115,6 +115,7 @@ from resurrector.core.exceptions import (
     UndecodableTopic,
     UndecodableTopicError,
 )
+from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
 
 log = logging.getLogger("resurrector.core.sync")
@@ -261,8 +262,7 @@ def synchronize(
         return pl.DataFrame()
     # The last chunk's columns differ from the first's when a field starts
     # late in a large topic.
-    same = chunks[-1].schema == chunks[0].schema
-    df = pl.concat(chunks, how="vertical" if same else "diagonal_relaxed", rechunk=True)
+    df = concat_chunks(chunks).rechunk()
     if streaming_anchor is None:
         return df
     # A late field's gaps are null so far; in every other topic's numbers
@@ -485,17 +485,18 @@ def _warn_rounded(topic: str, df: pl.DataFrame, warned: set[str]) -> None:
     exactly, once each: IDs and nanosecond times come out changed."""
     from resurrector.core.export import _beyond_float64_exact
 
-    for col, dtype in df.schema.items():
-        if (
-            dtype.is_integer() and col != "timestamp_ns" and col not in warned
-            and _beyond_float64_exact(df[col])
-        ):
-            warned.add(col)
-            log.warning(
-                "%s has integers beyond +/-2**53 in %s, and the synced table rounds them "
-                "(its columns are Float64). To keep them exact, make %s the anchor or read "
-                "it without sync.", topic, col, topic,
-            )
+    rounded = [
+        col for col, dtype in df.schema.items()
+        if dtype.is_integer() and col != "timestamp_ns" and col not in warned
+        and _beyond_float64_exact(df[col])
+    ]
+    if rounded:
+        warned.update(rounded)
+        log.warning(
+            "%s has integers beyond +/-2**53 in %s, and the synced table rounds them "
+            "(its columns are Float64). To keep them exact, read or export %s without sync.",
+            topic, ", ".join(rounded), topic,
+        )
 
 
 def _warn_too_few(
@@ -831,7 +832,7 @@ def _streaming_chunks(
 
             def add_column(col: str, dtype: pl.DataType) -> pl.DataType | None:
                 out_col = f"{prefix}__{col}"
-                if out_col in schema and out_col not in added:
+                if out_col in schema and col not in topic_schema and out_col not in added:
                     return None  # /p's field q__x and /p/_q's x are both p__q__x
                 added.add(out_col)
                 schema[out_col] = _output_dtype(dtype, name == anchor, method)
@@ -948,9 +949,7 @@ def _merge_schemas(a: pl.Schema, b: pl.Schema, topic_name: str) -> pl.Schema:
     if a == b:
         return a
     try:
-        return pl.concat(
-            [pl.DataFrame(schema=a), pl.DataFrame(schema=b)], how="diagonal_relaxed",
-        ).schema
+        return concat_chunks([pl.DataFrame(schema=a), pl.DataFrame(schema=b)]).schema
     except pl.exceptions.SchemaError:
         # No common dtype (a list, then a number): name the column.
         for col, dtype in b.items():
@@ -1057,10 +1056,14 @@ def _check_chunk_schemas(
                 if out == pl.Float64:
                     float_out.add(col)
                 continue
-            if dtype == expected:
+            if dtype == expected or (dtype, expected) == (pl.Int64, pl.UInt64):
                 continue
             if dtype.is_integer() or dtype.is_float():
                 if col in float_out:
+                    continue
+                if (dtype, expected) == (pl.UInt64, pl.Int64) and add_column is not None:
+                    add_column(col, dtype)  # a uint64 field's first value of 2**63 or more
+                    known[col] = dtype
                     continue
                 if col in late and (expected.is_integer() or expected.is_float()):
                     add_column(col, pl.Float64())

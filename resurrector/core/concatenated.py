@@ -31,6 +31,7 @@ import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
+from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import Message, TopicInfo
 
 
@@ -93,10 +94,7 @@ class ConcatenatedTopicView:
         N-bag concatenations, prefer ``iter_chunks()`` and process
         chunk-by-chunk.
         """
-        chunks = list(self.iter_chunks())
-        if not chunks:
-            return pl.DataFrame()
-        return pl.concat(chunks, how="diagonal_relaxed")
+        return concat_chunks(self.iter_chunks())
 
     def __len__(self) -> int:
         return self.message_count

@@ -2287,6 +2287,8 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     import numpy as np
     import polars as pl
 
+    from resurrector.core.streaming import for_expression
+
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
@@ -2305,6 +2307,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     open_start: int | None = None
     open_last: int | None = None
     open_count = 0
+    schema = None  # of the last chunk, as the expression saw it
 
     def close():
         nonlocal total, open_start, open_last, open_count
@@ -2331,6 +2334,11 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
                 # A field with no value in this whole chunk has no column in it.
                 chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
             seen += chunk.height
+            chunk = for_expression(chunk)
+            if schema not in (None, chunk.schema):
+                # polars keeps the types an expression first ran on.
+                expr, names = _compile_row_wise(where, nan)
+            schema = chunk.schema
             try:
                 mask_s = chunk.select(expr.alias("_m")).to_series()
             except Exception as ex:  # noqa: BLE001
