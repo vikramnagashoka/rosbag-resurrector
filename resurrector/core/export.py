@@ -71,6 +71,7 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.stopping import HeldSignals
 from resurrector.core.topic_names import renamed, safe_names
 from resurrector.core.transforms import check_rate
 
@@ -1242,6 +1243,16 @@ def check_export(
     return list(dict.fromkeys(topics))
 
 
+def check_times(start, end, duration_sec: float) -> None:
+    """Refuse a negative ``time_slice`` time, as the reports and the agent
+    tools do: ``-1`` for "the last second" would export the whole bag."""
+    from resurrector.core.bag_frame import _parse_time
+
+    if any((_parse_time(t) or 0) < 0 for t in (start, end)):
+        raise ValueError(f"start and end are seconds from the bag's first message and can't be negative. "
+                         f"This bag runs from 0 to {duration_sec:.3f} s.")
+
+
 def check_fps(fps: float, name: str = "fps") -> int:
     """``fps`` as the whole number LeRobot needs, or ValueError. ``name`` is
     what the user set it with."""
@@ -2261,15 +2272,28 @@ def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     ``timestamp_ns`` (see :func:`_write_numpy_columns`). Columns that fail
     to serialize are removed from the file and reported.
     """
+    with HeldSignals() as signals:
+        # A call of its own, so h5py's objects are gone before signals run again.
+        rows_written, failures = _write_hdf5(chunks, output_path, name, signals)
+    filepath = output_path / f"{name}.h5"
+    logger.info("Streamed %d rows to %s", rows_written, filepath)
+    if failures:
+        raise ExportError(failures, filepath)
+    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+
+
+def _write_hdf5(
+    chunks: Iterable, output_path: Path, name: str, signals: HeldSignals,
+) -> tuple[int, list[ExportColumnFailure]]:
+    """:func:`_stream_hdf5`'s file. A stop waits for a column at most."""
     import h5py
 
-    filepath = output_path / f"{name}.h5"
-
-    with h5py.File(filepath, "w", **_HDF5_CHUNK_CACHE) as f:
+    with h5py.File(output_path / f"{name}.h5", "w", **_HDF5_CHUNK_CACHE) as f:
         group = f.create_group(name)
         datasets: dict[str, h5py.Dataset] = {}
 
         def append(col: str, arr: np.ndarray, text: bool) -> None:
+            signals.check()
             if col not in datasets:
                 if text:
                     datasets[col] = group.create_dataset(
@@ -2292,15 +2316,11 @@ def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult
             ds.resize((start + len(arr),))
             ds[start:] = arr
 
-        rows_written, failures = _write_numpy_columns(chunks, append)
+        rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
         for failure in failures:
             if failure.column in datasets:
                 del group[failure.column]
-
-    logger.info("Streamed %d rows to %s", rows_written, filepath)
-    if failures:
-        raise ExportError(failures, filepath)
-    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+    return rows_written, failures
 
 
 def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResult:
