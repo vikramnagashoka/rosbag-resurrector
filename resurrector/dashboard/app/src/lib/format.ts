@@ -10,6 +10,33 @@ export function count(n: number, what: string): string {
   return `${n.toLocaleString('en-US')} ${noun(n, what)}`
 }
 
+// A topic name in at most `max` characters: its middle goes first, since
+// topics of one robot share a long start and differ at either end.
+export function shortName(name: string, max: number): string {
+  if (name.length <= max) return name
+  const parts = name.replace(/^\//, '').split('/')
+  let head = '/', tail = `/${parts.pop()}`
+  if (tail.length + 1 > max) return `…${name.slice(1 - max)}`
+  const fits = (part: string) => head.length + part.length + 1 + tail.length + 1 <= max
+  while (parts.length && fits(parts[0])) {
+    head += `${parts.shift()}/`
+    if (parts.length && fits(parts[parts.length - 1])) tail = `/${parts.pop()}${tail}`
+  }
+  return `${head}…${tail}`
+}
+
+// The names of one list, those that would read the same a bit longer.
+export function shortNames(names: string[], max: number): string[] {
+  const out = [...names]
+  let left = names.map((_, i) => i)
+  for (let size = max; left.length; size += 8) {
+    const short = left.map(i => shortName(names[i], size))
+    left.forEach((i, j) => { out[i] = short[j] })
+    left = left.filter((i, j) => short[j] !== names[i] && short.indexOf(short[j]) !== short.lastIndexOf(short[j]))
+  }
+  return out
+}
+
 export function fmtValue(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
   const abs = Math.abs(v)

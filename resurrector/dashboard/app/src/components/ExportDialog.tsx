@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, ExportPreset } from '../api'
+import AllOrNone from './AllOrNone'
 import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportExtras from './ExportExtras'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
@@ -280,9 +281,10 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <label style={labelStyle}>
-            Topics ({selectedTopics.length} of {availableTopics.length} selected)
-          </label>
+          <div style={labelStyle}>
+            Topics ({selectedTopics.length} of {availableTopics.length} selected){' '}
+            <AllOrNone onAll={() => setSelectedTopics(availableTopics)} onNone={() => setSelectedTopics([])} />
+          </div>
           {availableTopics.map(topic => (
             <label
               key={topic}

@@ -3,8 +3,8 @@
 // converts them (resurrector/dashboard/series.py), since a nanosecond
 // timestamp doesn't fit a JavaScript number.
 
-import type { SeriesLine, TransformPreviewResponse } from '../api'
-import { count, fmtValue } from './format'
+import type { SeriesLine, TopicSeriesResponse, TransformPreviewResponse } from '../api'
+import { count, fmtValue, justAfter } from './format'
 
 export interface Line extends SeriesLine {
   label: string
@@ -103,6 +103,28 @@ export function leftOutLine(leftOut: Record<string, string> | undefined, what = 
   if (!fields.length) return null
   const named = fields.slice(0, 4).map(([name, holds]) => `${name} (${holds})`).join(', ')
   return `${what}: ${named}${fields.length > 4 ? ` and ${fields.length - 4} more` : ''}.`
+}
+
+// Where the lines break because the bag is damaged there, or null.
+export function damagedLine(damaged: TopicSeriesResponse['damaged']): string | null {
+  if (!damaged.length) return null
+  const parts = damaged.slice(0, 3).map(d => `${d.start_sec.toFixed(3)} s to ${d.end_sec.toFixed(3)} s`).join(', ')
+  return `The bag's data from ${parts}${damaged.length > 3 ? ` and in ${damaged.length - 3} more places` : ''} is damaged and not shown.`
+}
+
+// The longest stretch of the topic that reads: all of it, its last message
+// included, unless part of the bag is damaged.
+export function readablePart(
+  { first_sec, last_sec, damaged }: TopicSeriesResponse, bagSec: number,
+): { start: number; end: number } {
+  const edges = [
+    { end: Math.floor((first_sec ?? 0) * 1000) / 1000 },
+    ...damaged.map(d => ({ start: d.start_sec, end: d.end_sec })),
+    { start: justAfter(last_sec ?? bagSec) },
+  ]
+  return edges.slice(1)
+    .map((edge, i) => ({ start: edges[i].end!, end: edge.start! }))
+    .reduce((best, part) => (part.end - part.start > best.end - best.start ? part : best))
 }
 
 // "2,001 messages", or how many points stand for them.

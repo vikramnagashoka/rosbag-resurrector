@@ -8,11 +8,11 @@
 // Renders as a Plotly heatmap with one trace, since we already pull
 // plotly.js-cartesian-dist-min for the main chart.
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
-import { api, DensityResponse } from '../api'
-import { count } from '../lib/format'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import { api } from '../api'
+import { count, shortNames } from '../lib/format'
+import { useLoad } from '../lib/useLoad'
 
 interface Props {
   bagId: number
@@ -29,6 +29,8 @@ interface Props {
   // A drag along the ribbon zooms the chart to that window. The ribbon
   // itself always shows the whole bag.
   onZoom?: (startSec: number, endSec: number) => void
+  // The page says what's wrong with the bag, or is about to: not here too.
+  quiet?: boolean
 }
 
 const RIBBON_BINS = 200
@@ -40,22 +42,10 @@ export default function DensityRibbon({
   zoomRangeSec,
   onJumpToTimestampSec,
   onZoom,
+  quiet = false,
 }: Props) {
   const [, setDrags] = useState(0)
-  const toast = useErrorToast()
-  const [data, setData] = useState<DensityResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-
-  useEffect(() => {
-    setLoading(true)
-    runWithToast(toast, () => api.getDensity(bagId, { bins: RIBBON_BINS })).then(
-      r => {
-        if (r) setData(r)
-        setLoading(false)
-      },
-    )
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  const { data, problem } = useLoad(() => api.getDensity(bagId, { bins: RIBBON_BINS }), [bagId])
 
   const { topics, durationSec, z, hover } = useMemo(() => {
     if (!data)
@@ -112,9 +102,11 @@ export default function DensityRibbon({
     ]
   }, [zoomRangeSec, data])
 
-  if (loading || !data || topics.length === 0) {
+  if (problem && quiet) return null
+  if (!data || topics.length === 0) {
     return (
       <div
+        role={problem ? 'alert' : undefined}
         style={{
           background: '#161b22',
           border: '1px solid #30363d',
@@ -125,7 +117,7 @@ export default function DensityRibbon({
           marginBottom: 8,
         }}
       >
-        {loading ? 'Loading density…' : 'No density data available.'}
+        {problem ? `No message density. ${problem}` : data ? 'No density data available.' : 'Loading density…'}
       </div>
     )
   }
@@ -192,7 +184,9 @@ export default function DensityRibbon({
           dragmode: 'zoom',
           yaxis: {
             autorange: 'reversed',   // the first topic is the top row
-            dtick: 1,
+            // Every row labelled, and the bars get most of the width.
+            tickvals: topics,
+            ticktext: shortNames(topics, 30),
             color: '#8b949e',
             tickfont: { size: 10 },
             automargin: true,

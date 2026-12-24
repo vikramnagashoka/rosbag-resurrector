@@ -122,6 +122,17 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(checked()).toEqual(['/front'])
   })
 
+  it('takes all topics or none with one click', () => {
+    // Would catch: 22 clicks to export one topic of 23.
+    renderDialog(Dialog)
+    const checked = () => screen.getAllByRole('checkbox', { name: /^\// }).map(c => (c as HTMLInputElement).checked)
+    fireEvent.click(screen.getByRole('button', { name: 'None' }))
+    expect(checked()).toEqual([false, false])
+    expect(exportButton()).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    expect(checked()).toEqual([true, true])
+  })
+
   it('says why Export is off when no topic is checked', async () => {
     vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
     renderDialog(Dialog)

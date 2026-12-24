@@ -143,6 +143,10 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 "${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/known_values_bag.py" \
   "${E2E_ROOT}/known_values.fixture" 1600000000000000000
 
+# An empty bag, one of a single message, and a robot's long topic names; also
+# for the specs to upload.
+"${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/odd_bags.py" "${E2E_ROOT}"
+
 # Pre-index so the Library page shows the bag immediately.
 "${RESURRECTOR_CMD}" scan "${E2E_ROOT}" --db "${E2E_ROOT}/index.db" >/dev/null 2>&1 || true
 

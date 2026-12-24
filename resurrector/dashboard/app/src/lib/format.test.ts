@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, count, fmtDuration, fmtValue, fmtWindow, issueText, issueWindow, justAfter, snapWindow,
+  axisLabels, count, fmtDuration, fmtValue, fmtWindow, issueText, issueWindow, justAfter, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
@@ -8,6 +8,27 @@ describe('values', () => {
     // Would catch: 0.00012 shown as 0.00.
     expect([0, 1234, 0.5, 0.00012, 0.00001, 15.606, null, NaN].map(fmtValue))
       .toEqual(['0', '1,234', '0.5000', '0.0001200', '1.000e-5', '15.61', '—', '—'])
+  })
+})
+
+describe('topic names', () => {
+  it('loses its middle when it is long, so names of one robot stay apart', () => {
+    // Would catch: 18 rows that all read "/garmi/left/franka_robot_state_br…".
+    const at = '/franka_robot_state_broadcaster'
+    expect(shortNames([
+      `/garmi/left${at}/measured_joint_states`, `/garmi/right${at}/measured_joint_states`,
+      `/garmi/left${at}/robot_state`, '/tf', '/one_long_name_without_another_slash_in_it',
+    ], 36)).toEqual([
+      '/garmi/left/…/measured_joint_states', '/garmi/right/…/measured_joint_states',
+      '/garmi/left/…/robot_state', '/tf', '…ng_name_without_another_slash_in_it',
+    ])
+  })
+
+  it('is as long as it takes to tell two topics apart', () => {
+    const long = ['left', 'right'].map(side => `/garmi/${side}/franka_robot_state_broadcaster/measured_joint_states`)
+    expect(shortNames(long, 20)).toEqual(['/garmi/left/…/measured_joint_states', '/garmi/right/…/measured_joint_states'])
+    const cameras = ['left', 'right'].map(side => `/camera_${side}/camera_${side}/color/image_raw/compressed`)
+    expect(shortNames(cameras, 30)).toEqual(['/camera_left/…/compressed', '/camera_right/…/compressed'])
   })
 })
 

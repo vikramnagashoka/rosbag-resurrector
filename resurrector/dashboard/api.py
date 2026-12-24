@@ -35,6 +35,7 @@ from resurrector.core.exceptions import (
     BagNotFoundError,
     ClipModelError,
     ConversionError,
+    DamagedBagError,
     DatasetExistsError,
     DecodeFailedError,
     EarlierExportError,
@@ -53,7 +54,9 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.dashboard.docs_page import add_docs
-from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, json_floats, series_json
+from resurrector.dashboard.series import (
+    bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
+)
 
 app = FastAPI(
     title="RosBag Resurrector",
@@ -198,11 +201,11 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
         raise HTTPException(400 if e.reason == "traversal" else 403, str(e)) from e
 
 
-def _output_folder(raw: Any) -> Path:
-    """The folder a route writes to, absolute. ``~`` is the home folder, and
-    it doesn't have to exist yet."""
+def _output_folder(raw: Any, what: str = "an output folder") -> Path:
+    """The folder (or ``what`` else) a route writes to, absolute. ``~`` is the
+    home folder, and it doesn't have to exist yet."""
     if not _typed_path(raw or ""):
-        raise HTTPException(400, "Enter an output folder.")
+        raise HTTPException(400, f"Enter {what}.")
     return _validate_path(raw)
 
 
@@ -813,7 +816,10 @@ def get_topic_data(
          of each silence, where a line should break. ``downsampled`` says whether points
          were left out, ``first_sec`` and ``last_sec`` when the topic runs,
          and ``left_out`` which message fields have no column (a laser
-         scan's ranges). ``max_points`` defaults to 1000.
+         scan's ranges). ``damaged`` lists the parts of the window that can't
+         be read, ``{"start_sec", "end_sec"}`` each: the lines break there, and
+         the counts leave them out. ``max_points`` defaults to 1000, for each
+         part between two damaged ones.
 
     The ``{topic_name:path}`` wildcard is greedy, so it also matches
     sub-routes like ``.../frame/N`` and ``.../thumbnail``. We dispatch
@@ -858,33 +864,38 @@ def get_topic_data(
             return JSONResponse(cached) if layout == "series" else cached
 
     bf = BagFrame(bag["path"])
-    view = _topic_view(bf, topic_name, start_sec, end_sec)
-
-    # message_count counts headers at most (for a window), instead of
-    # materializing the topic just to count rows. This is the
-    # streaming hot path — never call view.to_polars() here.
-    total = view.message_count
-
     bag_range = {
         "bag_start_ns": int(bf.metadata.start_time_ns or 0),
         "bag_end_ns": int(bf.metadata.end_time_ns or 0),
     }
     if layout == "series":
         from resurrector.core.streaming import series_of_view
+
+        def read(start: float | None, end: float | None) -> tuple[int, dict, dict]:
+            view = _topic_view(bf, topic_name, start, end)
+            lines = series_json(
+                series_of_view(view, max_points=max_points, **bag_range), bag_range["bag_start_ns"])
+            return view.message_count, lines, view.left_out_fields()  # after the read that finds them
+
+        parts, damaged = _around_damage(read, start_sec, end_sec)
         response = {
             "topic": topic_name,
-            "total": total,
-            "downsampled": total > max_points,
+            "total": sum(n for n, _, _ in parts),
+            "downsampled": any(n > max_points for n, _, _ in parts),
             "max_points": max_points,
             **_topic_extent(bf, topic_name),
-            "series": series_json(
-                series_of_view(view, max_points=max_points, **bag_range),
-                bag_range["bag_start_ns"],
-            ),
-            "left_out": view.left_out_fields(),  # after the read that finds them
+            "series": joined_series([lines for _, lines, _ in parts]),
+            "left_out": {name: holds for _, _, fields in parts for name, holds in fields.items()},
+            "damaged": damaged,
         }
         set_topic_cache(cache_key, response)
         return JSONResponse(response)
+
+    view = _topic_view(bf, topic_name, start_sec, end_sec)
+    # message_count counts headers at most (for a window), instead of
+    # materializing the topic just to count rows. This is the
+    # streaming hot path — never call view.to_polars() here.
+    total = view.message_count
     if max_points is not None and total > max_points:
         # Stream-aggregate to ~max_points via bucketed min/max. Memory
         # bounded by num_buckets, NOT by topic size. Replaces the
@@ -941,6 +952,34 @@ def get_topic_data(
             "columns": df.columns,
             "data": df.to_dicts(),
         }
+
+
+# A plot around more damaged parts than this says so instead of drawing.
+_MAX_DAMAGED_PARTS = 50
+
+
+def _around_damage(
+    read, start_sec: float | None, end_sec: float | None,
+) -> tuple[list[Any], list[dict[str, float]]]:
+    """``read(start, end)`` of the window, or of each part of it between the
+    damaged ones, with where those are. The read's own error when no part of
+    the window reads."""
+    todo, parts, damaged = [(start_sec, end_sec)], [], []
+    while todo:
+        start, end = todo.pop()
+        try:
+            parts.append(read(start, end))
+        except DamagedBagError as e:
+            before = start is None and e.start_sec > 0 or start is not None and start < e.start_sec
+            after = end is None or e.end_sec < end
+            if len(damaged) == _MAX_DAMAGED_PARTS or not (before or after or parts):
+                raise
+            damaged.append({"start_sec": e.start_sec, "end_sec": e.end_sec})
+            if after:
+                todo.append((e.end_sec, end))
+            if before:
+                todo.append((start, e.start_sec))
+    return parts, damaged
 
 
 def _topic_view(bf, topic: str, start_sec: float | None = None, end_sec: float | None = None):
@@ -1247,7 +1286,19 @@ async def _unreadable_bag_handler(request: Request, exc: Exception) -> JSONRespo
     """The bag is damaged, unfinished, needs a converter this machine
     doesn't have, or has a topic no message of which decodes: 422 that says
     which, and what to do."""
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+    return JSONResponse(status_code=422, content={"detail": _bag_error_text(exc)})
+
+
+def _bag_error_text(exc: Exception) -> str:
+    """What's wrong with a bag, with the way out a page has: the exception's
+    own names flags and Python calls."""
+    if not isinstance(exc, DamagedBagError):
+        return str(exc)
+    return (
+        f"Can't read {exc.path}: its data from {exc.start_sec:.3f} s to {exc.end_sec:.3f} s is damaged "
+        f"({exc.reason}). Copy the bag again from where it was recorded if you can. To save the rest as a bag "
+        f"of its own, plot a topic in the Explorer and use Trim manually."
+    )
 
 
 def _undecodable_detail(topics: list) -> dict[str, Any]:
@@ -2865,7 +2916,10 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "'topics' must contain at least one topic")
 
     format_str = str(payload["format"])
-    output_path = _output_folder(payload["output_path"])
+    one_file = format_str in ("mcap", "mp4")
+    output_path = _output_folder(payload["output_path"], "a file name" if one_file else "an output folder")
+    if one_file and output_path.is_dir():
+        raise HTTPException(400, f"{output_path} is a folder. Add a file name.")
 
     bag = _indexed_bag(bag_id)
     overwrite = bool(payload.get("overwrite"))
@@ -2888,6 +2942,10 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         )
     except UndecodableTopicError:
         raise  # 422, see _undecodable_handler
+    except DamagedBagError as e:
+        raise HTTPException(400, (
+            f"The bag's data from {e.start_sec:.3f} s to {e.end_sec:.3f} s is damaged. "
+            f"Choose a start and end that leave it out."))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except OSError as e:

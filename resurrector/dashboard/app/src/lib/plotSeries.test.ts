@@ -2,9 +2,10 @@
 // says it left out.
 
 import { describe, expect, it } from 'vitest'
+import type { TopicSeriesResponse } from '../api'
 import {
-  defaultColumn, defaultShown, drawnLine, hasLonePoint, leftOutLine, nearestIndex, resultLine,
-  shownLines, signalsFirst, toLines,
+  damagedLine, defaultColumn, defaultShown, drawnLine, hasLonePoint, leftOutLine, nearestIndex, readablePart,
+  resultLine, shownLines, signalsFirst, toLines,
 } from './plotSeries'
 
 const at = (v: (number | null)[]) => ({ t: v.map((_, i) => i), v })
@@ -83,6 +84,27 @@ it('names the fields it doesn’t plot', () => {
   expect(leftOutLine({ a: '1 text', b: '1 text', c: '1 text', d: '1 text', e: '1 text', f: '1 text' }))
     .toBe('Not plotted: a (1 text), b (1 text), c (1 text), d (1 text) and 2 more.')
   expect(leftOutLine({})).toBeNull()
+})
+
+describe('a damaged bag', () => {
+  const plot = (...damaged: [number, number][]) => ({
+    first_sec: 0.0004, last_sec: 20, damaged: damaged.map(([start_sec, end_sec]) => ({ start_sec, end_sec })),
+  } as TopicSeriesResponse)
+
+  it('names the parts that are not drawn', () => {
+    expect(damagedLine([])).toBeNull()
+    expect(damagedLine(plot([14, 20.001]).damaged)).toBe('The bag\'s data from 14.000 s to 20.001 s is damaged and not shown.')
+    expect(damagedLine(plot([1, 2], [3, 4], [5, 6], [7, 8], [9, 10]).damaged)).toContain('5.000 s to 6.000 s and in 2 more places is')
+  })
+
+  it('is cut to its longest readable part, last message included', () => {
+    // Would catch: Trim manually starting on a window that can't be exported.
+    const whole = readablePart(plot(), 20)
+    expect(whole.start).toBe(0)
+    expect(whole.end).toBeGreaterThan(20)
+    expect(readablePart(plot([14, 20.001]), 20)).toEqual({ start: 0, end: 14 })
+    expect(readablePart(plot([1, 2], [18, 19]), 20)).toEqual({ start: 2, end: 18 })
+  })
 })
 
 it('says how many messages the points stand for', () => {

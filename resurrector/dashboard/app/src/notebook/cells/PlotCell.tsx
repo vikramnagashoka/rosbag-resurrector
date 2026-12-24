@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
 import { count, fmtValue, fmtWindow } from '../../lib/format'
-import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { damagedLine, drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
 import LineChart, { TimeWindow } from './LineChart'
@@ -82,10 +82,12 @@ export default function PlotCell({
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Loading {topic}…</div>
   const leftOut = leftOutLine(resp.left_out)
+  const damaged = damagedLine(resp.damaged)
   if (!all.length) {
     return (
       <div className="nb-cell-loading">
         No numeric series to plot on {topic}.
+        {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
     )
@@ -145,6 +147,7 @@ export default function PlotCell({
           onSelect={w => onWindow?.(w ?? undefined)}
         />
       )}
+      {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}
 
       {selected && (

@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, Capability, ExportPreset } from '../api'
+import AllOrNone from '../components/AllOrNone'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
@@ -233,7 +234,10 @@ export default function ExportDialog({
         </label>
 
         <div className="nb-modal-field">
-          <span>Topics ({selectedTopics.length} of {availableTopics.length})</span>
+          <span>
+            Topics ({selectedTopics.length} of {availableTopics.length}){' '}
+            <AllOrNone onAll={() => setSelectedTopics(availableTopics)} onNone={() => setSelectedTopics([])} />
+          </span>
           <div className="nb-export-topics">
             {availableTopics.map(topic => (
               <label key={topic} className="nb-export-topic">
