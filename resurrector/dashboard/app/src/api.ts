@@ -389,6 +389,11 @@ export interface ExportLeftovers {
   skipped_topics: { topic: string; reason: string; bag?: string; split?: string }[]
   // `note` says what the fields hold and what gets them.
   fields_left_out: { topic: string; fields: string[]; note: string }[]
+  // It took the place of an earlier export in that folder.
+  replaced?: boolean
+  // Anything else to know: numbers that were rounded, a bag modified since
+  // its dataset version was made.
+  notes?: string[]
 }
 
 // GET /api/search/frames. `*offset_sec` is seconds from the start of the bag;

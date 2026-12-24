@@ -54,6 +54,9 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
         expect(existsSync(csv), csv).toBe(true)
         expect(readFileSync(csv, 'utf8').trim().split('\n').length).toBeLessThan(210)  // 2,001 at full rate
       }
+      await expect(page.getByTestId('export-leftovers')).toHaveCount(0)
+      await page.getByRole('button', { name: `Export ${name} 1.0` }).click()
+      await expect(page.getByTestId('export-leftovers')).toHaveText('Took the place of the earlier export there.')
     } finally {
       await request.delete(`/api/datasets/${name}`)
       await removeCopies(request, bag.root, folder)

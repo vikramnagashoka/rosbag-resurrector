@@ -1,4 +1,5 @@
-// What a finished export doesn't hold, under its "Exported to ..." line.
+// What to know about a finished export, under its "Exported to ..." line:
+// above all what it doesn't hold.
 //
 // Nothing failed: a topic without messages gets no file, and a table has no
 // column for pixels, points or long arrays. Without this the files look
@@ -34,7 +35,8 @@ export function exportedMessage(output: string, r: Leftovers): string {
     r.fields_left_out.length && `some fields of ${r.fields_left_out.map(f => f.topic).slice(0, MANY).join(', ')}` +
       (r.fields_left_out.length > MANY ? ` and ${r.fields_left_out.length - MANY} more` : ''),
   ].filter(Boolean)
-  return `Exported to ${output}${parts.length ? `. Not in it: ${parts.join('; ')}.` : ''}`
+  const where = `Exported to ${output}${r.replaced ? ', in place of the earlier export there' : ''}`
+  return `${where}${parts.length ? `. Not in it: ${parts.join('; ')}.` : ''}`
 }
 
 export default function ExportLeftovers({ result, className, style }: {
@@ -44,7 +46,8 @@ export default function ExportLeftovers({ result, className, style }: {
 }) {
   const skipped = skippedTopics(result.skipped_topics)
   const [shown, more] = useFirstFew(result.fields_left_out, 5, 'topics with fields left out')
-  if (!skipped.length && !result.fields_left_out.length) return null
+  const notes = [...(result.replaced ? ['Took the place of the earlier export there.'] : []), ...(result.notes ?? [])]
+  if (!skipped.length && !result.fields_left_out.length && !notes.length) return null
   return (
     <div className={className} style={{ overflowWrap: 'anywhere', ...style }} data-testid="export-leftovers">
       {skipped.length > 0 && <p style={{ margin: 0 }}>No messages, so no data: {skipped.join('; ')}.</p>}
@@ -52,6 +55,7 @@ export default function ExportLeftovers({ result, className, style }: {
         <p key={f.topic} style={{ margin: 0 }}><strong>{f.topic}</strong>: {f.note}</p>
       ))}
       {more}
+      {notes.map(note => <p key={note} style={{ margin: 0 }}>{note}</p>)}
     </div>
   )
 }

@@ -522,7 +522,7 @@ class TestNotes:
 # ---------------------------------------------------------------- hints and messages that fit the call
 
 
-def test_an_export_of_an_empty_bag_says_it_is_empty(tmp_path, ctx):
+def test_an_export_of_an_empty_bag_says_it_is_empty(tmp_path, ctx, caplog):
     """It said "No topics selected", though nobody had selected any."""
     from resurrector import BagFrame
 
@@ -530,7 +530,8 @@ def test_an_export_of_an_empty_bag_says_it_is_empty(tmp_path, ctx):
     e = err("export", {"bag": bag}, ctx)
     assert e["message"].startswith("empty.mcap has no messages") and "find_bags" in e["hint"]
     with pytest.raises(ValueError, match="empty.mcap has no messages, so nothing was exported"):
-        BagFrame(bag).export(output=tmp_path / "o")
+        BagFrame(bag).export(output=tmp_path / "o", sync=True)
+    assert "sync needs two topics" not in caplog.text
 
 
 def test_a_numpy_export_too_big_points_at_a_format_not_at_itself(robot, ctx, monkeypatch):

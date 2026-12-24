@@ -1357,7 +1357,7 @@ class BagFrame:
             unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
         elif sync and not synced:
             unused.append("sync_method only applies with sync=True")
-        elif sync and n_topics < 2:
+        elif sync and n_topics == 1:  # with none, the export fails and says that
             unused.append("sync needs two topics or more")
         if split_strategy != "time":
             unused.append("split_strategy only applies with a split")
