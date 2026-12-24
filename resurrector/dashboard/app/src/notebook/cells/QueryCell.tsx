@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
-import { count, fmtSec, fmtValue } from '../../lib/format'
+import { count, fmtSec, fmtValue, noMessages } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
 import { isMac } from '../CopyCommand'
@@ -31,6 +31,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   const [draft, setDraft] = useState(expression ?? '')
   const [columns, setColumns] = useState<string[] | null>(null)
   const [columnsProblem, setColumnsProblem] = useState<string | null>(null)
+  const [empty, setEmpty] = useState(false)
   const [resp, setResp] = useState<TransformPreviewResponse | null>(null)
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -43,9 +44,13 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null); setColumnsProblem(null)
+    setColumns(null); setColumnsProblem(null); setEmpty(false)
     api.getTopicSeries(bagId, topic, { maxPoints: 200 })
-      .then(r => { if (!cancelled) setColumns(signalsFirst(toLines(r.series)).map(l => l.label)) })
+      .then(r => {
+        if (cancelled) return
+        setColumns(signalsFirst(toLines(r.series)).map(l => l.label))
+        setEmpty(!r.total)
+      })
       .catch(err => { if (!cancelled) setColumnsProblem(String(err?.message ?? err)) })
     return () => { cancelled = true }
   }, [bagId, topic])
@@ -109,7 +114,9 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
         <span className="nb-cmp-lbl">Columns</span>
         {columnsProblem && <span className="nb-query-colhint" role="alert">{columnsProblem}</span>}
         {columns == null && !columnsProblem && <span className="nb-query-colhint">loading…</span>}
-        {columns?.length === 0 && <span className="nb-query-colhint">no numeric columns on {topic}</span>}
+        {columns?.length === 0 && (
+          <span className="nb-query-colhint">{empty ? noMessages(topic) : `no numeric columns on ${topic}`}</span>
+        )}
         {columns?.map(c => (
           <button key={c} className="nb-query-col" title={`Insert pl.col("${c}")`} onClick={() => insertCol(c)}>
             {c}
@@ -131,13 +138,13 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
         <span className="nb-query-hint">
           Polars: <code>pl.col()</code>, <code>pl.lit()</code>, arithmetic, <code>.abs()</code>, <code>.diff()</code>, <code>.rolling_mean(N)</code>, <code>.pow(2)</code>… (imports + IO blocked)
         </span>
-        <button className="nb-search-go" onClick={() => run()} disabled={running || !draft.trim()}>
+        <button className="nb-search-go" onClick={() => run()} disabled={running || empty || !draft.trim()}>
           {running ? 'Running…' : `Run ${isMac() ? '⌘' : 'Ctrl+'}⏎`}
         </button>
       </div>
 
-      {error && <div className="nb-cell-loading nb-query-error" role="alert">{error}</div>}
-      {columns?.length === 0 && <Messages bagId={bagId} topic={topic} />}
+      {error && !empty && <div className="nb-cell-loading nb-query-error" role="alert">{error}</div>}
+      {columns?.length === 0 && !empty && <Messages bagId={bagId} topic={topic} />}
 
       {resp && !error && resp.scalar !== undefined && (
         <div className="nb-query-out">

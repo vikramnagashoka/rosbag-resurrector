@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
-import { count, fmtValue, fmtWindow } from '../../lib/format'
+import { count, fmtValue, fmtWindow, noMessages } from '../../lib/format'
 import { damagedLine, drawnLine, leftOutLine, pointAt, shownLines, signalsFirst, spreadOf, toLines } from '../../lib/plotSeries'
 import { useAtRest } from '../../lib/useAtRest'
 import { ExplainNote } from '../../components/ExplainNote'
@@ -96,6 +96,7 @@ export default function PlotCell({
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Loading {topic}…</div>
+  if (!resp.total && !resp.damaged.length) return <div className="nb-cell-loading">{noMessages(topic)}</div>
   const leftOut = leftOutLine(resp.left_out)
   const damaged = damagedLine(resp.damaged)
   if (!all.length) {

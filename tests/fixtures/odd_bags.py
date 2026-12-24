@@ -8,7 +8,8 @@
   latitude changes in its fifth decimal) at a constant altitude; ``/steady``,
   0.3 times the time, whose derivative is 0.3 but for its rounding;
   ``/dropouts``, 1.5 with every tenth value infinite and every other tenth
-  missing; and ``/quiet``, a topic without a message.
+  missing; and three topics without a message, ``/quiet``, ``/quiet_too``
+  and the camera ``/dark``.
 
 Run (the e2e launcher does)::
 
@@ -53,12 +54,14 @@ def write_odd_bags(folder: Path) -> None:
                 "f64": w.register_msgdef("std_msgs/msg/Float64", "float64 data"),
                 "text": w.register_msgdef("std_msgs/msg/String", "string data"),
                 "fix": w.register_msgdef("acme_msgs/msg/Fix", _FIX),
+                "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", "string format\nuint8[] data"),
             }
             for t, topic, schema, data in rows:
                 message = data if isinstance(data, dict) else {"data": data}
                 w.write_message(topic, schemas[schema], message, log_time=T0 + t, publish_time=T0 + t)
             if name == "hard_numbers":
-                w._writer.register_channel(topic="/quiet", message_encoding="cdr", schema_id=schemas["f64"].id)
+                for topic, schema in (("/quiet", "f64"), ("/quiet_too", "f64"), ("/dark", "image")):
+                    w._writer.register_channel(topic=topic, message_encoding="cdr", schema_id=schemas[schema].id)
             w.finish()
 
 

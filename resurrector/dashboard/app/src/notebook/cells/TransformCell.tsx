@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
 import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
-import { fmtValue } from '../../lib/format'
+import { fmtValue, noMessages } from '../../lib/format'
 import { enterNumber, OP_PARAM, typedNumber } from '../types'
 import LineChart from './LineChart'
 import { Tabs, type TabItem } from '../Tabs'
@@ -50,6 +50,7 @@ export default function TransformCell({
   const [mode, setMode] = useState<'common' | 'expression'>(expression ? 'expression' : 'common')
   const [columns, setColumns] = useState<string[] | null>(null)
   const [colErr, setColErr] = useState<string | null>(null)
+  const [empty, setEmpty] = useState(false)
 
   const [expr, setExpr] = useState(expression ?? '')
   const [preview, setPreview] = useState<TransformPreviewResponse | null>(null)
@@ -70,7 +71,7 @@ export default function TransformCell({
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null); setColErr(null); setPreview(null); setError(null)
+    setColumns(null); setColErr(null); setPreview(null); setError(null); setEmpty(false)
     api.getTopicSeries(bagId, topic, { maxPoints: 200 })
       .then(r => {
         if (cancelled) return
@@ -78,6 +79,7 @@ export default function TransformCell({
         const cols = lines.map(l => l.label)
         const first = defaultColumn(lines)
         setColumns(cols)
+        setEmpty(!r.total)
         // One that was asked for by name stays, with a note if it isn't here:
         // another field's curve under this command would pass for its own.
         onPatch({ op: op ?? 'derivative', column: column ?? first })
@@ -190,7 +192,9 @@ export default function TransformCell({
       </Tabs>
 
       <div className="nb-tf-preview">
-        {missing || error || colErr || unknown ? (
+        {empty ? (
+          <div className="nb-cell-loading">{noMessages(topic)}</div>
+        ) : missing || error || colErr || unknown ? (
           <div className="nb-cell-loading" role="alert">{missing ?? error ?? colErr ?? unknown}</div>
         ) : preview && preview.scalar !== undefined ? (
           <div className="nb-query-scalar">{preview.label} = {typeof preview.scalar === 'number' ? fmtValue(preview.scalar) : String(preview.scalar ?? 'no value')}</div>

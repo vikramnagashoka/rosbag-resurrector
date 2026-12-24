@@ -1013,7 +1013,7 @@ export default function NotebookWorkspace() {
                 plottableTopics={plottableTopics(active)}
                 imageTopics={imageTopics(active)}
                 pointcloudTopics={pointcloudTopics(active)}
-                frameCountFor={t => topicMessageCount(active, t)}
+                messageCountFor={t => topicMessageCount(active, t)}
                 sceneTimeNs={active.startNs + Math.round(active.durationSec * 0.5 * 1e9)}
                 runtime={runtime}
                 cursorFor={cursorFor}

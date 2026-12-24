@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, FieldStats, TopicStatsResponse } from '../../api'
-import { count, fmtValue } from '../../lib/format'
+import { count, fmtValue, noMessages } from '../../lib/format'
 import Messages from '../../components/Messages'
 import { isClockName, leftOutLine } from '../../lib/plotSeries'
 
@@ -37,6 +37,7 @@ export default function StatsCell({
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Computing statistics for {topic}…</div>
+  if (!resp.messages) return <div className="nb-cell-loading">{noMessages(topic)}</div>
   const leftOut = leftOutLine(resp.left_out, 'No statistics for')
   if (!fields.length) {
     return (

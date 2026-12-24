@@ -23,7 +23,7 @@ it('gives up on the rows it no longer needs', async () => {
       } as unknown as SyncedDataResponse)),
     })))
   const cell = (cursor: number, method = 'nearest') => (
-    <SyncCell bagId={1} topics={['/a', '/b']} choices={[]} method={method} cursor={cursor} onPatch={() => {}} />)
+    <SyncCell bagId={1} topics={['/a', '/b']} choices={[]} messageCountFor={() => 1000} method={method} cursor={cursor} onPatch={() => {}} />)
   const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 
   const { rerender } = render(cell(0))

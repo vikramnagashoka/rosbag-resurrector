@@ -3150,6 +3150,8 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             f"bf[{e.topic_name!r}].iter_chunks() and apply_transform "
             f"per chunk in a notebook.",
         )
+    if not df.height:
+        raise HTTPException(400, f"{topic} has no messages in this bag.")
 
     label = "result"
     try:

@@ -361,6 +361,14 @@ class TestTransformPreview:
         r = await client.post("/api/transforms/preview", json={**body, "start_sec": 6, "end_sec": 5})
         assert r.status_code == 400 and "ends before it starts" in r.json()["detail"]
 
+    async def test_a_topic_without_messages_is_named(self, client, tmp_path):
+        # Would catch: "there's no column 'data' here. It has ."
+        write_odd_bags(tmp_path)
+        bag = (tmp_path / "hard_numbers.fixture").read_bytes()
+        bag_id = (await client.post("/api/bags/upload", params={"filename": "hard.mcap"}, content=bag)).json()["id"]
+        r = await self._preview(client, bag_id, 'pl.col("data")', "/quiet")
+        assert (r.status_code, r.json()["detail"]) == (400, "/quiet has no messages in this bag.")
+
     async def test_missing_values_stay_missing(self, client, known):
         # Would catch: a column with one NaN previewed as nothing at all.
         r = await self._preview(client, known[1], 'pl.col("data") + 1', "/with_nan", max_points=100)

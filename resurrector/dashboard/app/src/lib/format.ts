@@ -5,6 +5,9 @@ export function noun(n: number, what: string): string {
   return n === 1 ? what : `${what}s`
 }
 
+// What every cell says of a topic with no message to show.
+export const noMessages = (topic: string, where = 'this bag') => `${topic} has no messages in ${where}.`
+
 // "1 message", "12,345 messages".
 export function count(n: number, what: string): string {
   return `${n.toLocaleString('en-US')} ${noun(n, what)}`

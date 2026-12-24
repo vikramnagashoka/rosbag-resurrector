@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, Bag, bagLabel, CompareSeriesResponse } from '../../api'
 import BagPicker from '../../components/BagPicker'
-import { fmtValue } from '../../lib/format'
+import { fmtValue, noMessages } from '../../lib/format'
 import { defaultColumn, isClockName, Line, spreadOf } from '../../lib/plotSeries'
 import LineChart from './LineChart'
 import { SERIES_COLORS } from './series'
@@ -49,6 +49,8 @@ export default function CompareCell({
   )
   const chosen = allBags.filter(b => selected.includes(b.id))
   const without = topic ? chosen.filter(b => !hasTopic(b, topic)) : []
+  const silent = topic
+    ? chosen.filter(b => b.topics.some(t => t.name === topic && t.message_count === 0)).map(bagLabel).join(' and ') : ''
 
   // Every topic of the chosen bags; only those all of them recorded can be
   // overlaid, and they come first.
@@ -147,7 +149,9 @@ export default function CompareCell({
         <div className="nb-cell-loading" role="alert">{error}</div>
       ) : !hasValues ? (
         <div className="nb-cell-loading">
-          {loading ? 'Overlaying…' : `No numeric series to overlay for ${topic ?? 'this topic'}.`}
+          {loading ? 'Overlaying…'
+            : topic && silent ? noMessages(topic, silent)
+              : `No numeric series to overlay for ${topic ?? 'this topic'}.`}
         </div>
       ) : (
         <>
@@ -162,6 +166,7 @@ export default function CompareCell({
             <span className="nb-plot-meta">{valueCol}</span>
           </div>
           <LineChart lines={lines} />
+          {topic && silent && <div className="nb-plot-note">{noMessages(topic, silent)}</div>}
         </>
       )}
     </div>

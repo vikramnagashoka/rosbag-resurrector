@@ -4,7 +4,7 @@ import { knownBag, withBag } from './knownBag'
 // How the notebook writes numbers that are easy to write wrong, against
 // tests/fixtures/odd_bags.py's hard_numbers: a drone that moves 6 m, a slope
 // whose derivative is 0.3 but for its rounding, infinite and missing values,
-// and a topic without a message.
+// and topics without a message.
 
 let root: string
 test.beforeAll(async ({ request }) => { root = (await knownBag(request)).root })
@@ -60,5 +60,27 @@ test('the derivative of a steady slope is a flat line', async ({ page, request }
     const dialog = page.getByRole('dialog')
     await expect(dialog.locator('.js-plotly-plot')).toBeVisible()
     for (const end of await axis(dialog.locator('.js-plotly-plot'), 'yaxis')) expect(Math.abs(end - 0.3)).toBeCloseTo(0.003, 5)
+  })
+})
+
+test('a topic without messages says so, whatever the cell', async ({ page, request }) => {
+  // Would catch: "No numeric series to plot on /quiet.", as if it held text,
+  // and "there's no column 'data' here. It has ." from a formula.
+  await withBag(request, root, 'hard_numbers', 'quiet', async ({ id }) => {
+    await page.goto(`/n/nb-bag-${id}`)
+    for (const [command, says] of [
+      ['bf["/quiet"].plot()', '/quiet has no messages in this bag.'],
+      ['bf["/quiet"].stats()', '/quiet has no messages in this bag.'],
+      ['bf["/quiet"].derivative("data")', '/quiet has no messages in this bag.'],
+      ['bf["/quiet"].query(pl.col("data") * 2)', '/quiet has no messages in this bag.'],
+      ['bf["/dark"].frame(0)', '/dark has no messages in this bag.'],
+      ['bf.sync(["/quiet", "/quiet_too"])', '/quiet has no messages in this bag. /quiet_too has no messages in this bag.'],
+    ]) {
+      const cell = await run(page, command)
+      await expect(cell.getByText(says, { exact: true }), command).toHaveCount(1)
+      await expect(cell.getByRole('alert'), command).toHaveCount(0)
+    }
+    await page.goto(`/classic/bag/${id}?topic=/quiet`)
+    await expect(page.getByText('No messages on /quiet.', { exact: true })).toBeVisible()
   })
 })
