@@ -10,6 +10,8 @@
   ``/dropouts``, 1.5 with every tenth value infinite and every other tenth
   missing; and three topics without a message, ``/quiet``, ``/quiet_too``
   and the camera ``/dark``.
+- ``many_fields``: 10 s at 10 Hz of ``/many``, 14 fields, each its number;
+  and ``/encoder``, a counter from 2**53 on that moves by 100.
 
 Run (the e2e launcher does)::
 
@@ -46,12 +48,18 @@ def write_odd_bags(folder: Path) -> None:
             (i * 100_000_000, "/steady", "f64", 0.3 * (i / 10)),
             (i * 100_000_000, "/dropouts", "f64", {3: math.inf, 7: math.nan}.get(i % 10, 1.5)),
         )],
+        "many_fields": [row for i in range(101) for row in (
+            (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),
+            (i * 100_000_000, "/encoder", "i64", 2**53 + i),
+        )],
     }
     for name, rows in bags.items():
         with open(folder / f"{name}.fixture", "wb") as f:
             w = Writer(f)
             schemas = {
                 "f64": w.register_msgdef("std_msgs/msg/Float64", "float64 data"),
+                "i64": w.register_msgdef("std_msgs/msg/Int64", "int64 data"),
+                "many": w.register_msgdef("acme_msgs/msg/Many", "\n".join(f"float64 q{n:02}" for n in range(14))),
                 "text": w.register_msgdef("std_msgs/msg/String", "string data"),
                 "fix": w.register_msgdef("acme_msgs/msg/Fix", _FIX),
                 "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", "string format\nuint8[] data"),

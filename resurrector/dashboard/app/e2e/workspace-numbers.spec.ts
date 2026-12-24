@@ -94,3 +94,36 @@ test('a topic without messages says so, whatever the cell', async ({ page, reque
     await expect(page.getByText('No messages on /quiet.', { exact: true })).toBeVisible()
   })
 })
+
+test('a counter with 16 digits moves in a query as it does in the bag', async ({ page, request }) => {
+  // Would catch: pl.col("data") of an encoder drawn as a flat line with one
+  // number beside it, as if its steps were a formula's rounding.
+  await withBag(request, root, 'many_fields', 'encoder', async ({ id }) => {
+    await page.goto(`/n/nb-bag-${id}`)
+    const heights = async (cell: Locator) => new Set(await cell.locator('.nb-chart polyline').evaluateAll(
+      lines => lines.flatMap(l => l.getAttribute('points')!.split(' ').map(p => p.split(',')[1]))))
+    const cell = await run(page, 'bf["/encoder"].query("pl.col(\\"data\\")")')
+    await expect(cell.locator('.nb-chart-y')).toHaveCount(2)
+    expect((await heights(cell)).size).toBeGreaterThan(50)
+  })
+})
+
+test('each of fourteen lines has one dot, at the cursor', async ({ page, request }) => {
+  // Would catch: dots left where the cursor was before, once a line had been
+  // hidden and shown: the colours start over after twelve lines.
+  await withBag(request, root, 'many_fields', 'many', async ({ id }) => {
+    await page.goto(`/n/nb-bag-${id}`)
+    const cell = await run(page, 'bf["/many"].plot()')
+    await cell.getByRole('button', { name: 'All', exact: true }).click()
+    const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
+    const hover = (at: number) => page.mouse.move(box.x + box.width * at, box.y + 60)
+    await hover(0.3)
+    await expect(cell.locator('circle')).toHaveCount(14)
+    for (const name of ['q00', 'q01', 'q02']) await cell.getByTitle(`Hide ${name}`).click()
+    await hover(0.6)
+    for (const name of ['q00', 'q01', 'q02']) await cell.getByTitle(`Show ${name}`).click()
+    await hover(0.8)
+    await expect.poll(() => cell.locator('circle').evaluateAll(dots => dots.map(d => d.getAttribute('cx'))))
+      .toEqual(Array(14).fill('800'))
+  })
+})

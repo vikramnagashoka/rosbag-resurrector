@@ -8,6 +8,7 @@ import { count, fmtValue, justAfter } from './format'
 
 export interface Line extends SeriesLine {
   label: string
+  recorded?: boolean   // a result that is one of the topic's columns, as it is
 }
 
 export function toLines(series: Record<string, SeriesLine>): Line[] {
@@ -103,7 +104,8 @@ export function isRounding(spread: number, size: number): boolean {
 }
 
 // The Plotly range that draws a computed line flat when it's only rounding.
-export function flatRange(line: SeriesLine): [number, number] | undefined {
+export function flatRange(line: SeriesLine & { recorded?: boolean }): [number, number] | undefined {
+  if (line.recorded) return undefined
   const [low, high] = extent([line])
   const size = Math.max(Math.abs(low), Math.abs(high))
   return high >= low && isRounding(high - low, size) ? [low - size / 100, high + size / 100] : undefined
@@ -184,6 +186,7 @@ export function drawnLine(total: number, downsampled: boolean, lines: Line[]): s
 export function resultLine(resp: TransformPreviewResponse): Line {
   return {
     label: resp.label,
+    recorded: resp.recorded,
     t: resp.t_sec ?? [],
     v: resp.data.map(row => {
       const value = row[resp.label]

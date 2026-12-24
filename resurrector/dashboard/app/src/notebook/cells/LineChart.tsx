@@ -59,7 +59,7 @@ export function segments({ t, v }: SeriesLine, scale: ChartScale): string[] {
 }
 
 // A message on one of the lines, at the time it was recorded.
-export interface Dot { t: number; v: number; color: string }
+export interface Dot { label: string; t: number; v: number; color: string }
 
 interface Props {
   lines: ChartLine[]
@@ -147,7 +147,7 @@ export default function LineChart({ lines, computed, cursor, dots, onCursor, sel
               stroke="#2563c9" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke"
             />
             {dots?.map(dot => (
-              <circle key={dot.color} cx={scale.x(dot.t)} cy={scale.y(dot.v)} r="3.5"
+              <circle key={dot.label} cx={scale.x(dot.t)} cy={scale.y(dot.v)} r="3.5"
                 fill={dot.color} stroke="#fffdf9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
             ))}
           </>

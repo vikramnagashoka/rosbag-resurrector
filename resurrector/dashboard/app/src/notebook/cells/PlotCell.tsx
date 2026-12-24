@@ -42,7 +42,10 @@ export default function PlotCell({
   const [explainErr, setExplainErr] = useState<string | null>(null)
   const [resp, setResp] = useState<TopicSeriesResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The bag files this plot found replaced by another; each is a new read.
+  const [replaced, setReplaced] = useState(0)
 
+  useEffect(() => setReplaced(0), [bagId, topic])
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
@@ -53,7 +56,7 @@ export default function PlotCell({
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topic])
+  }, [bagId, topic, replaced])
 
   // An explanation belongs to the window it was asked for.
   const windowKey = selected?.join()
@@ -75,7 +78,10 @@ export default function PlotCell({
     asked ? signal => api.getValueAt(bagId!, topic!, sec, signal).then(at => ({ ...at, sec })) : null,
     REST_MS, [bagId, topic, asked, sec],
   )
-  const answer = recorded.data?.sec === sec ? recorded.data : null
+  // Read from another file than the lines: draw them again, from that one.
+  const other = !!resp && !!recorded.data && recorded.data.file !== resp.file
+  useEffect(() => { if (other) setReplaced(n => n + 1) }, [other])
+  const answer = !other && recorded.data?.sec === sec ? recorded.data : null
 
   function runExplain() {
     if (bagId == null || !selected) return
@@ -126,7 +132,7 @@ export default function PlotCell({
   // Until the answer is there, the dot sits on the nearest drawn point.
   const dots = cursor == null ? [] : lines.flatMap((line): Dot[] => {
     const at = asked && !answer ? pointAt(line, cursor) : recordedAt(line)
-    return at ? [{ ...at, color: line.color }] : []
+    return at ? [{ ...at, label: line.label, color: line.color }] : []
   })
 
   return (
@@ -177,6 +183,12 @@ export default function PlotCell({
       )}
       {recorded.problem && (
         <div className="nb-plot-note" role="alert">Couldn’t read the value at the cursor: {recorded.problem}</div>
+      )}
+      {replaced > 0 && (
+        <div className="nb-plot-note" role="status">
+          The bag file was replaced while this page was open, so the plot was drawn again from the new one. Scan its
+          folder again to update the rest.
+        </div>
       )}
       {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}

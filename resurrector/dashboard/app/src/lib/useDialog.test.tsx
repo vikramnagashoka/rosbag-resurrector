@@ -7,23 +7,23 @@ import { useDialog } from './useDialog'
 
 afterEach(cleanup)
 
-function Box({ onClose }: { onClose: () => void }) {
+function Box({ onClose, typing }: { onClose: () => void; typing?: boolean }) {
   const dialog = useDialog(onClose)
   return (
     <div {...dialog} aria-label="Export">
-      <input aria-label="first" />
+      <input aria-label="first" autoFocus={typing} />
       <button disabled>off</button>
       <button>last</button>
     </div>
   )
 }
 
-function Page() {
+function Page({ typing }: { typing?: boolean }) {
   const [open, setOpen] = useState(false)
   return (
     <>
       <button onClick={() => setOpen(true)}>open</button>
-      {open && <Box onClose={() => setOpen(false)} />}
+      {open && <Box typing={typing} onClose={() => setOpen(false)} />}
     </>
   )
 }
@@ -46,5 +46,17 @@ it('takes the focus, keeps Tab inside, closes on Escape and gives the focus back
 
   fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).toBeNull()
+  expect(document.activeElement).toBe(opener)
+})
+
+it('gives the focus back from a dialog that opens on a field', () => {
+  // Would catch: the bookmark dialog, whose note takes the focus first,
+  // leaving the keyboard at the top of the page.
+  render(<Page typing />)
+  const opener = screen.getByText('open')
+  opener.focus()
+  fireEvent.click(opener)
+  expect(document.activeElement).toBe(screen.getByLabelText('first'))
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
   expect(document.activeElement).toBe(opener)
 })

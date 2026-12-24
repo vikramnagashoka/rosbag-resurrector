@@ -502,9 +502,17 @@ def test_camera_frames_after_the_damage_are_found(tmp_path, client, compression)
     assert body["indexed"] == 1 and body["errors"] == [] and body["damaged"][0]["file"] == str(path)
     bag_id = client.get("/api/bags").json()[0]["id"]
     good = [i for i in range(100) if not start <= i / 10 <= end]
-    last = client.get(f"/api/bags/{bag_id}/scene/camera-frame-at", params={"topic": "/cam", "t_sec": 9.9}).json()
+    at = f"/api/bags/{bag_id}/scene/camera-frame-at"
+    last = client.get(at, params={"topic": "/cam", "t_sec": 9.9}).json()
     assert last["t_sec"] == 9.9 and len(good) - 1 <= last["frame_index"] <= 99
     assert client.get(f"/api/bags/{bag_id}/topics/cam/frame/{last['frame_index']}").status_code == 200
+    # Would catch: a slider to frame 99, with nothing to show for its last ones.
+    frames = client.get(at, params={"topic": "/cam", "frame": 0}).json()["frames"]
+    assert frames == last["frames"] == last["frame_index"] + 1 < 100
+    for past in (client.get(at, params={"topic": "/cam", "frame": 99}),
+                 client.get(f"/api/bags/{bag_id}/topics/cam/frame/99")):
+        assert past.status_code == 404 and past.json()["detail"] == (
+            f"/cam has no frame 99: {frames} of its 100 frames can be read. The others are in damaged parts of the bag.")
 
 
 def test_qc_and_contract_say_what_is_wrong_without_the_exceptions_name(bag):

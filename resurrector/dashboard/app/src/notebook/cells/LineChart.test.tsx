@@ -57,3 +57,17 @@ it('a brush on a topic that starts at 8 s gives seconds of the bag', () => {
   fireEvent.mouseLeave(wrap, { clientX: 1300 })
   expect(onSelect).toHaveBeenLastCalledWith([14, 20])
 })
+
+it('one dot per line, also when lines share a colour', () => {
+  // Would catch: dots of lines 13 and up left behind where the cursor was
+  // when a line was hidden, since the colours start over after twelve.
+  const t = [0, 10]
+  const lines = Array.from({ length: 14 }, (_, i) => ({ label: `q${i}`, color: `#${i % 12}`, t, v: [i, i] }))
+  const at = (sec: number, which: typeof lines) => (
+    <LineChart lines={which} cursor={sec} dots={which.map(l => ({ label: l.label, t: sec, v: l.v[0], color: l.color }))} />
+  )
+  const { container, rerender } = render(at(3, lines))
+  rerender(at(6, lines.slice(4)))
+  rerender(at(8, lines))
+  expect([...container.querySelectorAll('circle')].map(c => c.getAttribute('cx'))).toEqual(Array(14).fill('800'))
+})

@@ -82,6 +82,7 @@ it('gives the classic charts a range that hides rounding', () => {
   const line = (v: (number | null)[]) => ({ t: v.map((_, i) => i), v })
   expect(flatRange(line([0.3, null, 0.3 + 1e-13]))![0]).toBeCloseTo(0.297)
   expect(flatRange(line([-2, -2]))).toEqual([-2.02, -1.98])
+  expect(flatRange({ ...line([0.3, 0.3 + 1e-13]), recorded: true })).toBeUndefined()   // it did move
   expect([line([1, 1.001]), line([0, 0]), line([null]), line([])].map(flatRange)).toEqual(Array(4).fill(undefined))
 })
 

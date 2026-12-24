@@ -61,7 +61,7 @@ export default function Health() {
       {/* Per-topic scores */}
       <div style={{ marginBottom: '24px' }}>
         <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '12px' }}>Per-Topic Scores</h3>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))', gap: '12px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(250px, 100%), 1fr))', gap: '12px' }}>
           {Object.entries(report.topic_scores).sort(([, a], [, b]) => a.score - b.score).map(([topic, ts]) => (
             <div key={topic} style={{
               background: '#161b22',
@@ -69,8 +69,8 @@ export default function Health() {
               borderRadius: '8px',
               padding: '12px',
             }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: '#58a6ff', fontSize: '13px', fontWeight: 500 }}>{topic}</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                <span style={{ color: '#58a6ff', fontSize: '13px', fontWeight: 500, minWidth: 0, overflowWrap: 'anywhere' }}>{topic}</span>
                 <HealthBadge score={ts.score} empty={ts.empty} size="small" />
               </div>
               {ts.issue_count > 0 && (

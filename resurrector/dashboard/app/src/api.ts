@@ -209,6 +209,7 @@ export interface TopicSeriesResponse {
   left_out: Record<string, string>  // message fields with no column, and what they hold
   text: string[]              // the fields that hold text; frame names aside
   damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
+  file: string                // which version of the bag file this is from
   series: Record<string, SeriesLine>
 }
 
@@ -218,6 +219,7 @@ export interface RecordedValue {
   topic: string
   t_sec: number | null   // the message's own time
   values: Record<string, number | null>
+  file: string           // as in TopicSeriesResponse; another one: the bag was replaced since
 }
 
 export interface FieldStats {
@@ -691,7 +693,7 @@ export const api = {
       { query: { topic, t_sec: tSec } },
     ),
   getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
-    request<{ t_sec: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
+    request<{ t_sec: number; frames: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
   getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
     request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
@@ -896,6 +898,7 @@ export interface TransformPreviewResponse {
   topic: string
   label: string
   total: number
+  recorded: boolean      // the result is one of the topic's columns, as it is
   downsampled: boolean
   data: Array<Record<string, unknown>>
   t_sec?: number[]                               // each data row's time, seconds from the bag's start

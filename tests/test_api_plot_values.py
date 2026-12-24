@@ -7,6 +7,7 @@ One axis everywhere: seconds from the bag's start.
 from __future__ import annotations
 
 import math
+import os
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -192,6 +193,21 @@ class TestValueAtACursor:
         monkeypatch.setattr(fast_mcap, "_read_chunk", lambda fd, ci, *a, **k: read.append(ci) or real(fd, ci, *a, **k))
         await value("/sine", 12)
         assert 1 <= len(read) <= 6
+
+    async def test_it_says_when_the_file_is_another_one(self, client, outage):
+        # Would catch: a new recording's value on the line of the file it
+        # replaced, since both were read under one name.
+        with open(outage, "rb") as f:
+            bag = (await client.post("/api/bags/upload", params={"filename": "again.mcap"}, content=f.read())).json()
+        url, at = f"/api/bags/{bag['id']}/value", {"topic": "/sine", "t_sec": 1}
+        drawn = await _series(client, bag["id"], "/sine", max_points=100)
+        assert (await client.get(url, params=at)).json()["file"] == drawn["file"]
+        assert (await client.get(url, params={**at, "t_sec": 5})).json()["file"] == drawn["file"], "in a silence too"
+        stat = os.stat(bag["path"])
+        os.utime(bag["path"], ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+        later = (await client.get(url, params=at)).json()["file"]
+        assert later != drawn["file"]
+        assert (await _series(client, bag["id"], "/sine", max_points=100))["file"] == later
 
     async def test_missing_values_and_other_topics(self, client, known):
         url = f"/api/bags/{known[1]}/value"

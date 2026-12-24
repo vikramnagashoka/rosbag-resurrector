@@ -7,7 +7,7 @@
 // Persistence is via the existing annotations API (built in v0.3.0). Adding
 // one is the parent's: the same dialog opens from a click on the chart.
 
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import { api, Annotation, ApiError } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
@@ -35,6 +35,7 @@ export default function BookmarksPanel({
 }: Props) {
   const toast = useErrorToast()
   const [search, setSearch] = useState('')
+  const panel = useRef<HTMLDivElement>(null)
 
   const filtered = useMemo(() => {
     if (!search.trim()) return annotations
@@ -53,6 +54,11 @@ export default function BookmarksPanel({
       throw e
     }))
     if (r) {
+      // Its button goes with it, so the keyboard moves on to the next one.
+      const at = filtered.findIndex(a => a.id === id)
+      const next = filtered[at + 1] ?? filtered[at - 1]
+      const button = panel.current?.querySelector<HTMLElement>(next ? `[data-deletes="${next.id}"]` : 'button')
+      button?.focus()
       onAnnotationsChanged(now => now.filter(a => a.id !== id))
       toast.push('info', 'Bookmark deleted')
     }
@@ -60,6 +66,7 @@ export default function BookmarksPanel({
 
   return (
     <div
+      ref={panel}
       className="explorer-side explorer-bookmarks"
       style={{
         background: '#161b22',
@@ -179,6 +186,7 @@ export default function BookmarksPanel({
               </button>
               <button
                 onClick={() => handleDelete(a.id)}
+                data-deletes={a.id}
                 style={{
                   position: 'absolute',
                   top: 0,

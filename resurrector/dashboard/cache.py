@@ -57,6 +57,14 @@ set_topic_cache = _topic_cache.set
 clear_topic_cache = _topic_cache.clear
 
 
+def file_version(bag_path: str | Path) -> int:
+    """Changes whenever the bag file does; -1 when there is none."""
+    try:
+        return Path(bag_path).stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
 def topic_cache_key(
     bag_id: int,
     topic: str,
@@ -66,11 +74,7 @@ def topic_cache_key(
     bag_path: str | Path,
 ) -> tuple:
     """Build a cache key that auto-invalidates when the .mcap is modified."""
-    try:
-        mtime_ns = Path(bag_path).stat().st_mtime_ns
-    except OSError:
-        mtime_ns = -1
-    return (bag_id, str(bag_path), topic, start_sec, end_sec, max_points, mtime_ns)
+    return (bag_id, str(bag_path), topic, start_sec, end_sec, max_points, file_version(bag_path))
 
 
 _FRAME_LOCK_DICT_LOCK = threading.Lock()

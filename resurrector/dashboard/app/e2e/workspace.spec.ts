@@ -712,10 +712,16 @@ test.describe('classic Explorer', () => {
     await dialog.getByLabel('Note').fill('typed')
     await dialog.getByRole('button', { name: 'Save' }).press('Enter')
     await expect(page.locator('.explorer-bookmarks')).toContainText('t=12.500s')
-    for (const name of ['bumped the table', 'typed']) {
-      await bookmark(name).click()
-      await expect(bookmark(name)).toHaveCount(0)
-    }
+    // Would catch: the keyboard back at the top of the page after the dialog,
+    // whose note takes the focus first, and after a deleted bookmark.
+    const add = page.getByRole('button', { name: 'Add bookmark' })
+    await expect(add).toBeFocused()
+    await bookmark('bumped the table').press('Enter')
+    await expect(bookmark('bumped the table')).toHaveCount(0)
+    await expect(bookmark('typed')).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(bookmark('typed')).toHaveCount(0)
+    await expect(add).toBeFocused()
   })
 
   test('a bookmark deleted in another tab can be cleared here', async ({ page, context }) => {

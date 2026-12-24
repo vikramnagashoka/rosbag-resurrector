@@ -3,6 +3,7 @@ import { api } from '../../api'
 import { noMessages } from '../../lib/format'
 import { useFrameError } from '../../lib/useFrameError'
 import { useFrameLine } from '../../lib/useFrameLine'
+import { useFrames } from '../../lib/useFrames'
 
 // `image` cell body: a camera-frame viewer with a scrubber over the topic's
 // frames. On shared time it shows the frame recorded nearest the linked
@@ -34,7 +35,8 @@ export default function ImageCell({
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [bagId, topic, target])
 
-  const maxIdx = Math.max(0, frameCount - 1)
+  const { frames, missing } = useFrames(bagId, topic, frameCount)
+  const maxIdx = Math.max(0, frames - 1)
   const followed = target !== null && atCursor?.topic === topic ? atCursor : null
   const idx = Math.min(followed ? followed.frame : frame, maxIdx)
   const src = bagId == null || !topic ? '' : api.frameUrl(bagId, topic, idx, 480)
@@ -68,6 +70,7 @@ export default function ImageCell({
             : line}
         </span>
       </div>
+      {missing && <div className="nb-plot-note" role="alert">{missing}</div>}
     </div>
   )
 }

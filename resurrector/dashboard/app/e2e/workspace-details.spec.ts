@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
@@ -47,6 +47,18 @@ test.describe('Explorer', () => {
       const cell = page.locator('.nb-cell', { hasText: 'bf["/ramp"].plot()' })
       await expect(cell).toContainText('is damaged and not shown')
       await expect(cell.locator('.nb-chart-xaxis')).toContainText('14.0s')
+
+      // Would catch: a camera slider whose last positions all fail, since it
+      // counted the frames in the damaged part too.
+      for (const slider of ['Frame scrubber', 'Frame']) {
+        if (slider === 'Frame') await page.goto(`/classic/bag/${id}?topic=/cam_b`)
+        else await page.locator('.nb-cmd-input').fill('bf["/cam_b"].frame(0)').then(() => page.keyboard.press('Enter'))
+        await expect(page.getByLabel(slider, { exact: true })).toHaveAttribute('max', '13')
+        await page.getByLabel(slider, { exact: true }).press('End')
+        await expect(page.getByText('frame 13 / 13 at 13.0')).toBeVisible()
+        await expect(page.getByText('6 of the 20 frames can’t be shown: they are in damaged parts of the bag.')).toBeVisible()
+        await expect(page.getByRole('img', { name: /frame 13$/i })).toHaveJSProperty('naturalWidth', slider === 'Frame' ? 640 : 480)
+      }
     })
   })
 
@@ -121,6 +133,44 @@ test.describe('Explorer', () => {
       await expect(ribbon.locator('.ytick text')).toHaveCount(9, { timeout: 15_000 })
       const [all, bars] = await Promise.all([ribbon.boundingBox(), ribbon.locator('.nsewdrag').boundingBox()])
       expect(bars!.width).toBeGreaterThan(all!.width * 0.6)
+    })
+  })
+
+  test('scores stay beside their topics, however long the names', async ({ page, request }) => {
+    // Would catch: names that push their score over the next card, or off a phone.
+    await withBag(request, bag.root, 'robot_names', 'scores', async ({ id }) => {
+      for (const width of [375, 1280]) {
+        await page.setViewportSize({ width, height: 900 })
+        await page.goto(`/classic/bag/${id}/health`)
+        const names = page.getByText(/^\/garmi\/.*measured_joint_states$/)
+        await expect(names).toHaveCount(2)
+        for (const card of await names.locator('xpath=../..').all()) {
+          const [outer, score] = [(await card.boundingBox())!, (await card.getByText('/100').boundingBox())!]
+          expect(score.x + score.width, `at ${width}`).toBeLessThanOrEqual(outer.x + outer.width)
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), `at ${width}`).toBeLessThanOrEqual(width)
+      }
+    })
+  })
+
+  test('a bag replaced while its plot is open is drawn again', async ({ page, request }) => {
+    // Would catch: the new recording's value at the cursor, on the old one's line.
+    await withBag(request, bag.root, 'known_values', 'twice', async ({ id, path }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      await page.locator('.nb-cmd-input').fill('bf["/spiky"].plot()')
+      await page.locator('.nb-cmd-input').press('Enter')
+      const cell = page.locator('.nb-cell', { hasText: 'bf["/spiky"].plot()' })
+      const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
+      await page.mouse.move(box.x + box.width * 0.3, box.y + 60)
+      await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
+      const said = cell.getByText('The bag file was replaced while this page was open')
+      await expect(said).toHaveCount(0)
+      const drawn = page.waitForRequest(r => r.url().includes('/topics/spiky?'))
+      utimesSync(path, new Date(), new Date(Date.now() + 5000))
+      await page.mouse.move(box.x + box.width * 0.6, box.y + 60)
+      await drawn
+      await expect(said).toBeVisible()
+      await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
     })
   })
 

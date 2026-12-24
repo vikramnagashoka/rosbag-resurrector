@@ -869,10 +869,11 @@ def get_topic_data(
         )
 
     from resurrector.dashboard.cache import (
-        get_topic_cache, set_topic_cache, topic_cache_key,
+        file_version, get_topic_cache, set_topic_cache, topic_cache_key,
     )
 
     bag = _indexed_bag(bag_id)
+    file = str(file_version(bag["path"]))  # before the read: a file replaced during it counts as another
 
     from resurrector.core.bag_frame import BagFrame
     topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
@@ -917,6 +918,7 @@ def get_topic_data(
             "left_out": {name: holds for _, _, fields, _ in parts for name, holds in fields.items()},
             "text": next((text for *_, text in parts if text), []),
             "damaged": damaged,
+            "file": file,
         }
         set_topic_cache(cache_key, response)
         return JSONResponse(response)
@@ -1069,9 +1071,12 @@ def get_value_at(
 
     For the plot of a long topic, which has only its lows and highs to show
     at a time in between. Reads the messages around ``t_sec``, not the topic.
+    ``file`` is the plot's own when both were read from the same file; another
+    one means the bag was replaced since.
     """
     from resurrector.core.bag_frame import BagFrame, TopicView
     from resurrector.core.streaming import stream_series
+    from resurrector.dashboard.cache import file_version
 
     bag = _indexed_bag(bag_id)
     bf = BagFrame(bag["path"])
@@ -1093,7 +1098,7 @@ def get_value_at(
         parts = []
     ts = nearest(t for t in parts if t is not None)
     if ts is None:
-        return {"topic": topic, "t_sec": None, "values": {}}
+        return {"topic": topic, "t_sec": None, "values": {}, "file": str(file_version(bag["path"]))}
     message = TopicView(bf.path, topic, view._topic_info, ts, ts + 1)  # noqa: SLF001
     try:
         lines = stream_series(message.iter_chunks(), max_points=1, time_range=(ts, ts), message_count=1)
@@ -1103,6 +1108,7 @@ def get_value_at(
         "topic": topic,
         "t_sec": bag_seconds(ts, start_ns),
         "values": {col: json_floats(v[-1:])[0] for col, (_, v) in lines.items()},
+        "file": str(file_version(bag["path"])),
     }
 
 
@@ -2024,11 +2030,8 @@ def get_frame_image(
                 index, bag_id, bag["path"], topic_name, frame_index,
             )
         if ts is None:
-            raise HTTPException(
-                404,
-                f"Frame {frame_index} not found on '{topic_name}' "
-                f"(bag has {index.count_frames(bag_id, topic_name)} frames)",
-            )
+            raise HTTPException(404, _no_such_frame(
+                topic_name, frame_index, index.count_frames(bag_id, topic_name), topic_info["message_count"]))
 
         try:
             arr, _ = read_single_frame(bag["path"], topic_name, ts)
@@ -2054,6 +2057,15 @@ def get_frame_image(
         return Response(content=buf.getvalue(), media_type="image/jpeg")
     finally:
         index.close()
+
+
+def _no_such_frame(topic: str, frame: int, frames: int, recorded: int) -> str:
+    """Why a camera has no frame of that number: ``frames`` of the
+    ``recorded`` ones read."""
+    said = f"{topic} has no frame {frame}: "
+    if frames >= recorded:
+        return said + f"it has {frames:,}, counted from 0."
+    return said + f"{frames:,} of its {recorded:,} frames can be read. The others are in damaged parts of the bag."
 
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}/thumbnail")
@@ -3185,8 +3197,10 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     (seconds from the bag's start, either can be left out) return that part
     of the result; it is still computed from the topic's first message on, so
     an integral or a filter has the value it has on the whole. ``head`` is
-    the first 8 messages' results. An aggregate returns ``scalar`` and no rows. Whatever is wrong
-    with the expression comes back as a 400 that says what to change.
+    the first 8 messages' results. An aggregate returns ``scalar`` and no rows.
+    ``recorded`` is true when the result is one of the topic's columns as it is.
+    Whatever is wrong with the expression comes back as a 400 that says what to
+    change.
     """
     from resurrector.core.bag_frame import BagFrame
     from resurrector.core.exceptions import LargeTopicError
@@ -3249,7 +3263,10 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, TypeError) as e:  # TypeError: a parameter the op doesn't take
         raise HTTPException(400, str(e))
 
-    response: dict[str, Any] = {"topic": topic, "label": label, "total": df.height}
+    response: dict[str, Any] = {
+        "topic": topic, "label": label, "total": df.height,
+        "recorded": any(df[c].dtype == result.dtype and df[c].equals(result) for c in df.columns),
+    }
     start_ns = int(bf.metadata.start_time_ns or 0)
     # An aggregate (a mean, a count) is one value for the topic, not a line.
     if len(result) == 1 and df.height != 1:
@@ -3599,13 +3616,15 @@ def get_camera_frame_at(
     image bytes via the existing ``/topics/{name}/frame/{idx}`` endpoint
     so we don't double-pay the JPEG-encode cost when the frame is cached.
 
-    Returns ``{frame_index, frame_time_ns, t_sec, dt_ns}`` (t_sec = the
-    frame's time in seconds from the bag's start, dt_ns = signed
+    Returns ``{frame_index, frame_time_ns, t_sec, dt_ns, frames}`` (t_sec =
+    the frame's time in seconds from the bag's start, dt_ns = signed
     difference frame_time - target_time, useful for "frame is N ms old"
-    UI hints).
+    UI hints, frames = how many the topic has, without those in damaged
+    parts of the bag).
     """
     if sum(given is not None for given in (time_ns, t_sec, frame)) != 1:
         raise HTTPException(422, "Give the time to look for as t_sec or time_ns, or a frame number as frame")
+    from resurrector.dashboard.cache import get_frame_build_lock
     from resurrector.ingest.frame_index import (
         IMAGE_TOPIC_TYPES, build_frame_offsets,
     )
@@ -3627,16 +3646,18 @@ def get_camera_frame_at(
             )
 
         # Lazy-build the frame offsets if not already indexed
-        if not index.has_frame_offsets(int(bag_id), topic):
-            build_frame_offsets(index, int(bag_id), bag["path"], topics=[topic])
+        with get_frame_build_lock(int(bag_id), topic):
+            if not index.has_frame_offsets(int(bag_id), topic):
+                build_frame_offsets(index, int(bag_id), bag["path"], topics=[topic])
 
         bag_start = int(bag["start_time_ns"] or 0)
+        frames = index.count_frames(int(bag_id), topic)
         if frame is not None:
             time_ns = index.get_frame_timestamp(int(bag_id), topic, frame)
             if time_ns is None:
-                raise HTTPException(
-                    404, f"Topic {topic!r} has no frame {frame}. It has {index.count_frames(int(bag_id), topic)}, counted from 0.")
-            return {"frame_index": frame, "frame_time_ns": time_ns, "t_sec": bag_seconds(time_ns, bag_start), "dt_ns": 0}
+                raise HTTPException(404, _no_such_frame(topic, frame, frames, topic_info["message_count"]))
+            return {"frame_index": frame, "frame_time_ns": time_ns, "t_sec": bag_seconds(time_ns, bag_start),
+                    "dt_ns": 0, "frames": frames}
         if time_ns is None:
             try:
                 time_ns = bag_start + round(t_sec * 1e9)
@@ -3663,6 +3684,7 @@ def get_camera_frame_at(
             "frame_time_ns": int(frame_ts),
             "t_sec": bag_seconds(int(frame_ts), bag_start),
             "dt_ns": int(frame_ts - int(time_ns)),
+            "frames": frames,
         }
     finally:
         index.close()

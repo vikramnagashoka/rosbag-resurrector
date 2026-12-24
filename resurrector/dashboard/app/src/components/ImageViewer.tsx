@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react'
 import { api } from '../api'
 import { useFrameError } from '../lib/useFrameError'
 import { useFrameLine } from '../lib/useFrameLine'
+import { useFrames } from '../lib/useFrames'
 
 interface Props {
   bagId: number
@@ -12,10 +13,10 @@ interface Props {
 
 // Camera frames of one topic. The parent keys it by topic, so another topic
 // starts at its own first frame.
-export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 0 }: Props) {
-  const [currentFrame, setCurrentFrame] = useState(
-    () => Math.min(Math.max(0, Math.trunc(initialFrame) || 0), Math.max(0, totalFrames - 1)),
-  )
+export default function ImageViewer({ bagId, topic, totalFrames: recorded, initialFrame = 0 }: Props) {
+  const { frames: totalFrames, missing } = useFrames(bagId, topic, recorded)
+  const [asked, setCurrentFrame] = useState(() => Math.max(0, Math.trunc(initialFrame) || 0))
+  const currentFrame = Math.min(asked, Math.max(0, totalFrames - 1))
   const [loading, setLoading] = useState(false)
 
   const url = useMemo(
@@ -127,6 +128,7 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
       <div style={{ fontSize: 12, color: '#8b949e', textAlign: 'center', marginBottom: 12 }}>
         {line}
         {loading && ' (loading...)'}
+        {missing && <div role="alert" style={{ color: '#d29922', marginTop: 4 }}>{missing}</div>}
       </div>
 
       <div

@@ -210,7 +210,7 @@ export default function TransformCell({
                 {loading && ', updating…'}
               </span>
             </div>
-            <LineChart lines={lines} computed />
+            <LineChart lines={lines} computed={!preview.recorded} />
           </>
         ) : (
           <div className="nb-cell-loading">{loading ? 'Computing transform…' : 'Adjust the controls to preview.'}</div>

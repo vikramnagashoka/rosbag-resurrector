@@ -1,4 +1,4 @@
-import { RefObject, useEffect, useRef } from 'react'
+import { RefObject, useEffect, useRef, useState } from 'react'
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), '
   + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -14,13 +14,13 @@ export function useDialog(onClose: () => void): {
   tabIndex: -1
 } {
   const ref = useRef<HTMLDivElement>(null)
+  // Read while rendering: an autoFocus field inside takes it before any effect.
+  const [opener] = useState(() => document.activeElement as HTMLElement | null)
   const close = useRef(onClose)
   close.current = onClose
 
   useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null
-    // An autoFocus field inside already has it.
-    if (!ref.current?.contains(opener)) ref.current?.focus()
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus()
 
     function onKey(e: KeyboardEvent) {
       const box = ref.current
