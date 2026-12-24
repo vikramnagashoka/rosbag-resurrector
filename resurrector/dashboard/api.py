@@ -1517,7 +1517,7 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     total = len(files) + len(errors)
     index = _get_index()
     try:
-        new = [f for f in files if not index.up_to_date(f)]
+        new = index.to_read(files)
     finally:
         index.close()
     unchanged = len(files) - len(new)

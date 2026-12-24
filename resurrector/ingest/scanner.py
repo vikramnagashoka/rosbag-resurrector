@@ -95,6 +95,11 @@ def _fingerprint_fast(path: Path, chunk_size: int = 8192) -> str:
     return h.hexdigest()
 
 
+def fingerprint_of(path: Path) -> str:
+    """The fingerprint a scan gives the bag file or ROS 2 folder ``path``."""
+    return _fingerprint_fast(path / ROS2_BAG_MARKER if path.is_dir() else path)
+
+
 def _compute_sha256_full(path: Path, chunk_size: int = 1024 * 1024) -> str:
     """Compute a real SHA256 over every byte of the file.
 

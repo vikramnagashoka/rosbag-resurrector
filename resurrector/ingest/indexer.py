@@ -13,6 +13,7 @@ safely share one BagIndex instance.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import re
 import shlex
@@ -368,21 +369,40 @@ class BagIndex:
                 self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?", [scanned.sha256_full, row[0]])
             return True
 
+    def to_read(self, files: list[ScannedFile], frame_offsets: bool = False) -> list[ScannedFile]:
+        """The ones of ``files`` that aren't :meth:`up_to_date`, those at a
+        path the index doesn't know first: a recording that made room for a
+        new one of its name (``latest.mcap``) is then found under its new
+        name before the new one is read, and takes its tags along."""
+        new = [f for f in files if not self.up_to_date(f, frame_offsets)]
+        known = set(self.bag_paths().values())
+        return sorted(new, key=lambda f: str(f.path) in known)
+
     def upsert_bag(self, scanned: ScannedFile, metadata: BagMetadata) -> int:
         """Insert or update a bag in the index. Returns the bag ID.
 
-        A bag that was moved keeps its ID, and with it its tags, notes, frame
-        embeddings and place in datasets.
+        A bag that was moved or renamed keeps its ID, and with it its tags,
+        notes, frame embeddings and place in datasets. So does one that grew
+        or was recorded again under the same name, unless the index knows
+        what is there now under another name.
         """
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT id, fingerprint FROM bags WHERE path = ?", [str(scanned.path)],
-            ).fetchone() or self._moved_from(scanned)
+            here = self.conn.execute(
+                "SELECT id, fingerprint, path FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
+            moved = None if here and here[1] == scanned.fingerprint else self._moved_from(scanned)
+            existing = moved or here
             bag_id = existing[0] if existing else self.conn.execute("SELECT nextval('bag_id_seq')").fetchone()[0]
+            if moved and here:
+                # Two known bags traded names. This one's place is taken until
+                # its own file is scanned; if that is gone, it shows as missing.
+                aside = scanned.path.with_name(f"{scanned.path.stem} (replaced {here[0]}){scanned.path.suffix}")
+                self.conn.execute("UPDATE bags SET path = ? WHERE id = ?", [str(aside), here[0]])
             # The bag and its topics together, or a scan stopped in between
             # leaves a bag that looks indexed and has no topics.
             self.conn.begin()
             try:
+                if not here or moved:
+                    self._datasets_follow(moved[2] if moved else None, scanned)
                 if existing and existing[1] != scanned.fingerprint:
                     # Another recording at the same path, or one that grew:
                     # its frames aren't the ones these rows describe.
@@ -398,15 +418,39 @@ class BagIndex:
                 raise
             return bag_id
 
-    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str] | None:
-        """ID and fingerprint of the bag this file was before it was moved or
-        renamed: the same recording at a path where there's no file any more.
-        One of the same name first, when copies of it are gone too."""
+    def _moved_from(self, scanned: ScannedFile) -> tuple[int, str, str] | None:
+        """ID, fingerprint and path of the bag this file was before it was
+        moved or renamed: the same recording at a path where there's no file
+        any more, or another recording. One of the same name first, when
+        copies of it are gone too."""
         same = self.conn.execute("SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND size_bytes = ? "
                                  "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
-        gone = [row for row in same if is_missing(row[2])]
+        gone = [row for row in same if not _is_at(row[2], scanned.fingerprint)]
         gone.sort(key=lambda row: Path(row[2]).name != scanned.path.name)
-        return gone[0][:2] if gone else None
+        return gone[0] if gone else None
+
+    def _datasets_follow(self, old_path: str | None, scanned: ScannedFile) -> None:
+        """Point the dataset versions that hold this recording at its new
+        path: those with the path the index had for it, and those with its
+        fingerprint whose own path leads to it no more."""
+        if not self.conn.execute(
+                "SELECT 1 FROM duckdb_tables() WHERE table_name = 'dataset_versions'").fetchone():
+            return
+        for version_id, text in self.conn.execute(
+                "SELECT id, config_json FROM dataset_versions WHERE contains(config_json, ?) OR contains(config_json, ?)",
+                [scanned.fingerprint, json.dumps(Path(old_path or scanned.path).name)[1:]]).fetchall():
+            config = json.loads(text)
+            changed = False
+            for ref in config.get("bag_refs", []):
+                path = str(user_path(ref["path"]).resolve())
+                # A folder's fingerprint in a version is "<size>-<fingerprint>".
+                same = ref.get("fingerprint", scanned.fingerprint).rpartition("-")[2] == scanned.fingerprint
+                if path != str(scanned.path) and same and (
+                        path == old_path or "fingerprint" in ref and not _is_at(path, scanned.fingerprint)):
+                    ref["path"], changed = str(scanned.path), True
+            if changed:
+                self.conn.execute("UPDATE dataset_versions SET config_json = ? WHERE id = ?",
+                                  [json.dumps(config), version_id])
 
     def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
         if is_new:
@@ -675,8 +719,8 @@ class BagIndex:
                 conditions.append("b.start_time_ns < ?")
                 params.append(_parse_date_to_ns(token[7:]))
             else:
-                conditions.append("b.path LIKE ?")
-                params.append(f"%{token}%")
+                conditions.append("b.path LIKE ? ESCAPE '\\'")
+                params.append("%" + re.sub(r"([\\%_])", r"\\\1", token) + "%")  # typed as they are
 
         # SAFETY: see _list_filters — `conditions` is constructed from string
         # literals and a whitelisted operator; user input flows through `params`.
@@ -1071,6 +1115,19 @@ class BagIndex:
 
 
 _NO_LIMIT = 2**62  # a LIMIT that cuts nothing
+
+
+def _is_at(path: str, fingerprint: str) -> bool:
+    """Whether the recording with this fingerprint is the one at ``path``. One
+    that can't be read counts as there."""
+    from resurrector.ingest.scanner import fingerprint_of
+
+    if is_missing(path):
+        return False
+    try:
+        return fingerprint_of(Path(path)) == fingerprint
+    except OSError:
+        return True
 
 
 def is_missing(path: str | Path) -> bool:

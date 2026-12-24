@@ -9,16 +9,19 @@ again under the same name kept the frame times of the old one.
 from __future__ import annotations
 
 import hashlib
+import json
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import duckdb
 import pytest
 from typer.testing import CliRunner
 
 from resurrector.cli.main import app
+from resurrector.core.dataset import BagRef, DatasetManager
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest import indexer
 from resurrector.ingest.indexer import BagIndex, index_bag
@@ -159,6 +162,130 @@ def test_a_moved_bag_keeps_its_tags_and_notes(folder, db):
     assert index_bag(index, other)[0] not in ids
     assert index.count() == 3
     index.close()
+
+
+@pytest.fixture
+def runs(folder):
+    """Three recordings that differ (``folder``'s are copies of one)."""
+    for i, name in enumerate(("a", "b", "c")):
+        generate_bag(folder / f"{name}.mcap", BagConfig(duration_sec=0.5 + i / 10))
+    return folder
+
+
+def tags(db):
+    """``{file name: value of its robot tag}``."""
+    index = BagIndex(db)
+    try:
+        return {Path(b["path"]).name: "".join(t["value"] for t in b["tags"]) for b in index.list_bags()}
+    finally:
+        index.close()
+
+
+def tag(db, folder, *names):
+    index = BagIndex(db)
+    for name in names:
+        index.add_tag(index.get_bag_by_path(folder / f"{name}.mcap")["id"], "robot", f"{name}'s")
+    index.close()
+
+
+def test_tags_follow_the_recording_when_its_name_is_used_again(runs, db):
+    """Would have caught: latest.mcap set aside as z-first.mcap, a new
+    recording in its place, and the old one's tags and notes on the new one."""
+    (runs / "a.mcap").rename(runs / "latest.mcap")
+    assert scan(runs, "--db", db).exit_code == 0
+    tag(db, runs, "latest")
+    (runs / "latest.mcap").rename(runs / "z-first.mcap")
+    generate_bag(runs / "latest.mcap", BagConfig(duration_sec=0.7))
+    assert "Indexed 2 of 4 bag(s)" in scan(runs, "--db", db).output
+    assert tags(db) == {"b.mcap": "", "c.mcap": "", "latest.mcap": "", "z-first.mcap": "latest's"}
+
+
+def test_tags_follow_two_bags_that_trade_names(runs, db):
+    assert scan(runs, "--db", db).exit_code == 0
+    tag(db, runs, "a", "b")
+    for old, new in (("a", "x"), ("b", "a"), ("x", "b")):
+        (runs / f"{old}.mcap").rename(runs / f"{new}.mcap")
+    index = BagIndex(db)
+    index_bag(index, scan_path(runs / "a.mcap")[0])  # one scanned, the other not yet
+    index.close()
+    assert tags(db) == {"a.mcap": "b's", "a (replaced 1).mcap": "a's", "c.mcap": ""}
+    assert scan(runs, "--db", db).exit_code == 0
+    assert tags(db) == {"a.mcap": "b's", "b.mcap": "a's", "c.mcap": ""}
+
+
+def test_a_bag_that_grew_keeps_its_tags(folder, db):
+    """The same name and nothing else to go by: it is the same bag."""
+    assert scan(folder, "--db", db).exit_code == 0
+    tag(db, folder, "a")
+    generate_bag(folder / "a.mcap", BagConfig(duration_sec=0.9))
+    assert scan(folder, "--db", db).exit_code == 0
+    assert tags(db)["a.mcap"] == "a's"
+
+
+def version_refs(datasets):
+    return {version: json.loads(text)["bag_refs"] for version, text in
+            datasets.conn.execute("SELECT version, config_json FROM dataset_versions").fetchall()}
+
+
+def test_dataset_versions_follow_a_moved_bag(runs, db, tmp_path, monkeypatch):
+    """Would have caught: a renamed folder whose bags kept their tags after a
+    scan, and whose dataset versions could no longer be exported."""
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    assert scan(runs, "--db", db).exit_code == 0
+    datasets = DatasetManager(db)
+    datasets.create("grasps")
+    refs = [BagRef(str(runs / f"{n}.mcap"), topics=["/imu/data"]) for n in ("a", "b")]
+    datasets.create_version("grasps", "1.0", refs)
+    # As 0.9.0 stored one: the path and no fingerprint.
+    datasets.create_version("grasps", "0.9", refs[:1])
+    [(old, text)] = datasets.conn.execute(
+        "SELECT id, config_json FROM dataset_versions WHERE version = '0.9'").fetchall()
+    config = json.loads(text)
+    config["bag_refs"] = [{k: v for k, v in r.items() if k not in ("fingerprint", "size", "mtime_ns")}
+                          for r in config["bag_refs"]]
+    datasets.conn.execute("UPDATE dataset_versions SET config_json = ? WHERE id = ?", [json.dumps(config), old])
+    datasets.close()
+
+    # The folder has a new name, and so has b; its old one is another recording's.
+    moved = runs.rename(tmp_path / "2026 runs")
+    (moved / "b.mcap").rename(moved / "grasp.mcap")
+    generate_bag(moved / "b.mcap", BagConfig(duration_sec=0.8))
+    result = CliRunner().invoke(app, ["dataset", "export", "grasps", "1.0", "-o", str(tmp_path / "out"), "--db", str(db)],
+                                env={"COLUMNS": "2000"})
+    assert result.exit_code == 1 and "run `resurrector scan` on its new folder" in " ".join(result.output.split())
+    assert scan(moved, "--db", db).exit_code == 0
+    datasets = DatasetManager(db)
+    assert {version: [Path(r["path"]).name for r in refs] for version, refs in version_refs(datasets).items()} == {
+        "0.9": ["a.mcap"], "1.0": ["a.mcap", "grasp.mcap"]}
+    for version in ("0.9", "1.0"):
+        out = datasets.export_version("grasps", version, str(tmp_path / "out"))
+        assert (Path(out) / "README.md").exists()
+    datasets.close()
+
+
+def test_a_copy_leaves_dataset_versions_alone(folder, db, tmp_path):
+    datasets = DatasetManager(db)
+    datasets.create("grasps")
+    datasets.create_version("grasps", "1.0", [BagRef(str(folder / "a.mcap"))])
+    datasets.close()
+    (folder / "0-copy.mcap").write_bytes((folder / "a.mcap").read_bytes())
+    assert scan(folder, "--db", db).exit_code == 0
+    datasets = DatasetManager(db)
+    assert version_refs(datasets)["1.0"][0]["path"] == str((folder / "a.mcap").resolve())
+    datasets.close()
+
+
+def test_a_search_word_is_taken_as_typed(folder, db):
+    """Would have caught: run_1 finding runs of any name with one letter
+    there, and 100% finding every bag."""
+    for old, new in (("a", "run_1"), ("b", "run-1"), ("c", "100%")):
+        (folder / f"{old}.mcap").rename(folder / f"{new}.mcap")
+    assert scan(folder, "--db", db).exit_code == 0
+    index = BagIndex(db)
+    found = {q: [Path(b["path"]).name for b in index.search(q)] for q in ("run_1", "100%", "run", "\\")}
+    index.close()
+    assert found["run_1"] == ["run_1.mcap"] and found["100%"] == ["100%.mcap"]
+    assert len(found["run"]) == 2 and not found["\\"]
 
 
 def test_a_bag_recorded_again_gets_its_own_frame_times(folder, db):
