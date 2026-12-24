@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { api, Bag, ApiError, bagLabel } from '../../api'
 import ScanErrors from '../../components/ScanErrors'
 import ScanProgress from '../../components/ScanProgress'
-import { fmtDuration } from '../../lib/format'
+import { count, fmtDuration } from '../../lib/format'
 import { useRemoveBag } from '../../lib/useRemoveBag'
 import { useScan } from '../../lib/useScan'
 import AddBag from '../AddBag'
@@ -83,14 +83,14 @@ export default function LibraryPage() {
           <button className="nb-btn" type="submit">Search</button>
           {searched && <button className="nb-btn" type="button" onClick={showAll}>Show all</button>}
           <span className="nb-lib-scan-msg" role="status">
-            {searched && bags.length === 0 ? 'No bags' : `${bags.length.toLocaleString()} bag${bags.length === 1 ? '' : 's'}`}
+            {searched && bags.length === 0 ? 'No bags' : count(bags.length, 'bag')}
             {searched && ` match${bags.length === 1 ? 'es' : ''} “${searched}”`}
           </span>
         </form>
       )}
 
       {loadError && (
-        <div className="nb-panel nb-panel-empty" role="alert">
+        <div className="nb-export-error nb-ds-export-error" role="alert">
           {bags.length > 0 ? loadError : `Couldn’t read the library. ${loadError}`}
         </div>
       )}
@@ -131,7 +131,7 @@ export default function LibraryPage() {
                   <span className={`nb-lib-badge ${health.tier}`} title={health.title}>{health.label}</span>
                 </div>
                 <div className="nb-lib-meta">
-                  {fmtDuration(b.duration_sec)} · {b.topics.length} topics · {b.message_count.toLocaleString()} msgs
+                  {fmtDuration(b.duration_sec)} · {count(b.topics.length, 'topic')} · {count(b.message_count, 'msg')}
                 </div>
                 <div className="nb-lib-sub">{fmtSize(b.size_bytes)}</div>
               </button>

@@ -75,9 +75,21 @@ it('counts every message with a value, not the points drawn', async () => {
   // run of 60,000 messages.
   await overlay()
   await waitFor(() => expect(rows()).toEqual([
-    ['run_a/run', '900 of 1,000', '5.000e+0', '4.000e+0', '6.000e+0', '5.000e-1'],
-    ['run_b/run', '60,000', '9.000e+0', '8.000e+0', '1.000e+1', '5.000e-1'],
+    ['run_a/run', '900 of 1,000', '5', '4', '6', '0.5000'],
+    ['run_b/run', '60,000', '9', '8', '10', '0.5000'],
   ]))
+})
+
+it('writes numbers the way the notebook does', async () => {
+  // Would catch: a mean of 0.2362 written 2.362e-1, a hover box that rounds
+  // 0.00012 to 0.0001, an axis from 0 to 200μ.
+  const answer = await compare({ bag_ids: [1, 2], topic: '/signal' })
+  compare.mockResolvedValue({ ...answer, series: [{ data: { t: [0, 1], v: [0.00012, 0.2362] } }, answer.series[1]] })
+  await overlay()
+  await screen.findByTestId('chart')
+  expect(plotted.data[0].customdata).toEqual(['0.0001200', '0.2362'])
+  expect(plotted.data[0].hovertemplate).toContain('%{customdata}')
+  expect(plotted.layout.yaxis).toMatchObject({ exponentformat: 'e', minexponent: 6 })
 })
 
 it('asks the server for the difference, only of a column both have', async () => {

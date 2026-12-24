@@ -413,7 +413,7 @@ test.describe('Many bags', () => {
       const row = (name: string) => page.getByRole('row', { name: new RegExp(name) })
       for (const name of ['run_a/run.mcap', 'run_b/run.mcap']) {
         await expect(row(name)).toContainText('10,001')
-        await expect(row(name)).toContainText('2.500e+0')
+        await expect(row(name)).toContainText('2.5000')
       }
       const asked = page.waitForResponse(r => r.url().endsWith('/api/compare/topics') && !!r.request().postDataJSON().diff)
       await page.getByLabel('Show diff (B − A)').check()

@@ -22,8 +22,12 @@ export function useDatasets() {
   const [exported, setExported] = useState<({ output: string } & ExportLeftovers) | null>(null)
 
   async function refresh() {
-    const r = await runWithToast(toast, () => api.listDatasets(), { onError: setLoadError })
-    if (r) { setDatasets(r.datasets); setLoadError(null) }
+    try {
+      setDatasets((await api.listDatasets()).datasets)
+      setLoadError(null)
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e))
+    }
   }
   // Nobody asked for this one, so it fails quietly.
   const refreshOnFocus = () => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) }

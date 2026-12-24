@@ -122,6 +122,17 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(checked()).toEqual(['/front'])
   })
 
+  it('takes all topics or none with one click', () => {
+    // Would catch: 22 clicks to export one topic of 23.
+    renderDialog(Dialog)
+    const checked = () => screen.getAllByRole('checkbox', { name: /^\// }).map(c => (c as HTMLInputElement).checked)
+    fireEvent.click(screen.getByRole('button', { name: 'None' }))
+    expect(checked()).toEqual([false, false])
+    expect(exportButton()).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    expect(checked()).toEqual([true, true])
+  })
+
   it('says why Export is off when no topic is checked', async () => {
     vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
     renderDialog(Dialog)
@@ -305,7 +316,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
   })
 
   it('explains an rlds preset pip cannot fix and offers no install command', async () => {
-    // Would catch: "1 preset(s) unavailable — Zarr / RLDS extras not
+    // Would catch: "1 preset unavailable — Zarr / RLDS extras not
     // installed." plus a copy block for the [all-exports] command, and an
     // "rlds (extras not installed)" option, on an interpreter where running
     // that command can't make RLDS work.
@@ -345,7 +356,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
     renderDialog(Dialog)
 
     expect(await screen.findByText(ALL_EXPORTS_CMD)).toBeInTheDocument()
-    expect(document.body).toHaveTextContent(/1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\./)
+    expect(document.body).toHaveTextContent(/1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\./)
     const rlds = await presetOption('rlds')
     expect(rlds.disabled).toBe(true)
     expect(rlds.textContent).toBe('rlds (extras not installed)')

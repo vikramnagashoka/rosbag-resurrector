@@ -69,7 +69,7 @@ describe('VirtualizedBagList', () => {
     })]
     render(withRouter(<VirtualizedBagList bags={bags} />))
     expect(screen.getByText('12.5s')).toBeInTheDocument()
-    expect(screen.getByText('1 topics')).toBeInTheDocument()
+    expect(screen.getByText('1 topic')).toBeInTheDocument()
     expect(screen.getByText('7,500 msgs')).toBeInTheDocument()
   })
 

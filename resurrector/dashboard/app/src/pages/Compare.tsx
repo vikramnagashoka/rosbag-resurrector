@@ -3,6 +3,7 @@ import HealthBadge from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
 import { useLoad } from '../lib/useLoad'
+import { useTitle } from '../lib/useTitle'
 
 function formatSize(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -15,6 +16,7 @@ function formatSize(bytes: number): string {
 }
 
 export default function Compare() {
+  useTitle('Compare')
   // Everything compared here is in the index, so a bag whose file is gone
   // can still be compared.
   const { data: bags, problem, retry } = useLoad(() => api.listBags(), [])

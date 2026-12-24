@@ -139,6 +139,32 @@ describe('trim popover', () => {
     expect(trim.mock.calls[0][1].output_path).toBe('./clip.npz')
   })
 
+  it('says what is missing before it exports', async () => {
+    // Would catch: "Enter an output folder." for an empty Output file, and an
+    // offer to overwrite the folder typed there.
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/run_7.mcap', label: 'run_7.mcap' } as Bag)
+    const trim = vi.spyOn(api, 'trimRange').mockResolvedValue(TRIM_RESPONSE)
+    renderPopover(['/joint_states', '/imu/data'], ['/imu/data'])
+    const box = within(popover())
+    const type = (label: string | RegExp, value: string) => fireEvent.change(box.getByLabelText(label), { target: { value } })
+    const status = () => { expect(exportButton()).toBeDisabled(); return box.getByRole('status').textContent }
+    type('Output file', '')
+    expect(status()).toBe('Enter a file name.')
+    type('Output file', '~/outdir/')
+    expect(status()).toBe('That’s a folder. Add a file name.')
+    type('Format', 'csv')   // which takes a folder
+    expect(exportButton()).toBeEnabled()
+    fireEvent.click(box.getByRole('button', { name: 'None' }))
+    expect(status()).toBe('Pick at least one topic.')
+    fireEvent.click(box.getByRole('button', { name: 'All' }))
+    expect(box.getAllByRole('checkbox', { name: /^\// }).map(c => (c as HTMLInputElement).checked)).toEqual([true, true])
+    type('Start (sec)', '3')
+    expect(status()).toBe('The end has to be after the start.')
+    type('End (sec)', '4')
+    fireEvent.click(exportButton())
+    await waitFor(() => expect(trim.mock.calls[0][1].topics).toEqual(['/imu/data', '/joint_states'].sort().reverse()))
+  })
+
   it('asks before it replaces a file, and drops the question when the form changes', async () => {
     // Would catch: no way on from "is there already" but another name; and
     // Overwrite pressed after the path changed replacing another file.

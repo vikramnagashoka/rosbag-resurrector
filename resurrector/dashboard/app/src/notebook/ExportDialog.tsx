@@ -1,11 +1,14 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, Capability, ExportPreset } from '../api'
+import AllOrNone from '../components/AllOrNone'
 import { useCapabilities } from '../components/InstallBanner'
 import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
+import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
+import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -30,7 +33,7 @@ import {
 function InstallCommand({ capability }: { capability: Capability }) {
   return (
     <>
-      <code>{capability.install_command}</code>
+      <CopyCommand cmd={capability.install_command} />
       {capability.install_note && <div className="nb-bridge-banner-note">{capability.install_note}</div>}
     </>
   )
@@ -114,6 +117,7 @@ export default function ExportDialog({
   const stuckPresets = presets.filter(p => installWontFix(p, caps))
   const nAllExports = allExportsGap.fixable.length
   const nAllExportsStuck = allExportsGap.stuck.length
+  const needs = nAllExports === 1 ? 'needs' : 'need'
 
   return (
     <div className="nb-modal-backdrop" onClick={onClose}>
@@ -167,10 +171,10 @@ export default function ExportDialog({
             <div className="nb-bridge-banner">
               <div className="nb-bridge-banner-title">
                 {nAllExportsStuck === 0
-                  ? `${nAllExports} preset(s) need the Zarr / RLDS extras.`
+                  ? `${count(nAllExports, 'preset')} ${needs} the Zarr / RLDS extras.`
                   : nAllExports === 0
-                    ? `${nAllExportsStuck} preset(s) unavailable on this interpreter.`
-                    : `${nAllExports} preset(s) need the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
+                    ? `${count(nAllExportsStuck, 'preset')} unavailable on this interpreter.`
+                    : `${count(nAllExports, 'preset')} ${needs} the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
               </div>
               <div className="nb-bridge-banner-body">
                 {nAllExportsStuck > 0
@@ -231,7 +235,10 @@ export default function ExportDialog({
         </label>
 
         <div className="nb-modal-field">
-          <span>Topics ({selectedTopics.length} of {availableTopics.length})</span>
+          <span>
+            Topics ({selectedTopics.length} of {availableTopics.length}){' '}
+            <AllOrNone onAll={() => setSelectedTopics(availableTopics)} onNone={() => setSelectedTopics([])} />
+          </span>
           <div className="nb-export-topics">
             {availableTopics.map(topic => (
               <label key={topic} className="nb-export-topic">

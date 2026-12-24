@@ -1,8 +1,7 @@
 import React from 'react'
 import type { Bag, DatasetVersion } from '../api'
 import { bagLabel } from '../api'
-
-const count = (n: number, what: string) => `${n.toLocaleString('en-US')} ${what}${n === 1 ? '' : 's'}`
+import { count } from '../lib/format'
 
 /** "3 bags, 5 topics, nearest within 25 ms, 30 Hz" */
 export function versionSummary(v: DatasetVersion): string {

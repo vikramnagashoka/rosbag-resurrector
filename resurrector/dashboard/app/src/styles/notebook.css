@@ -139,6 +139,7 @@
 }
 .nb-new-btn:hover { background: #f1ebdf; }
 
+.nb-rail-filter { margin: 0 14px 8px; }
 .nb-list { flex: 1; overflow-y: auto; padding: 2px 10px; }
 .nb-list-item {
   display: block;
@@ -347,6 +348,16 @@
   gap: 16px;
 }
 .nb-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+.nb-title-btn {
+  display: block; border: 0; background: none; padding: 0; color: inherit; font-family: inherit;
+  line-height: inherit; text-align: left; overflow-wrap: anywhere; cursor: text;
+}
+.nb-title-btn:hover { text-decoration: underline dotted; text-underline-offset: 4px; }
+.nb-title-btn:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 3px; border-radius: 4px; }
+.nb-title-input {
+  width: min(420px, 100%); font-family: inherit; color: var(--nb-text); background: var(--nb-card-bg);
+  border: 1px solid var(--nb-accent); border-radius: 6px; padding: 0 6px; margin: -1px 0 -1px -7px; height: 29px;
+}
 .nb-header-meta { display: flex; align-items: center; gap: 10px; margin-top: 7px; flex-wrap: wrap; }
 .nb-bag-chip {
   font-size: 11px; font-family: var(--nb-font-mono);
@@ -411,6 +422,9 @@
 .nb-decoder-input:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 1px; }
 .nb-decoder-input[aria-invalid="true"] { border-color: var(--nb-health-bad); }
 .nb-decoder-error { margin-top: 8px; font-size: 11.5px; color: var(--nb-health-bad); }
+.nb-decoder-keep { flex-basis: 100%; min-width: 0; margin-top: 8px; font-size: 12px; color: var(--nb-text-muted); }
+.nb-decoder-ok .nb-decoder-keep { margin-top: 0; }
+.nb-decoder-keep .nb-cmd-row { margin-top: 6px; }
 .nb-decoder-note { margin-top: 8px; font-size: 11.5px; color: var(--nb-text-muted); }
 .nb-decoder-folded,
 .nb-decoder-ok {
@@ -478,10 +492,7 @@
 }
 .nb-bagpick-import-card:hover:not(:disabled) { background: var(--nb-accent-band); }
 .nb-bagpick-import-card:disabled { opacity: 0.65; cursor: progress; }
-.nb-bagpick-uploaderr {
-  font-size: 11.5px; color: var(--nb-health-bad, #c0392b);
-  margin-top: 8px;
-}
+.nb-bagpick-uploaderr { margin-top: 8px; }
 .nb-bagpick-import-icon {
   display: flex; align-items: center; justify-content: center;
   width: 30px; height: 30px; flex: 0 0 30px;
@@ -553,8 +564,9 @@
   border-radius: 12px 12px 0 0;
   padding: 11px 14px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
 }
 .nb-cell-header.collapsed { border-radius: 12px; }
 .nb-cell-chevron {
@@ -563,9 +575,10 @@
 }
 .nb-cell-index { font-size: 10px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest2); }
 .nb-cell-cmd {
-  flex: 1; min-width: 0;
+  flex: 1 1 200px; min-width: 0;
   font-size: 12.5px; font-family: var(--nb-font-mono); color: var(--nb-accent);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
 }
 .nb-cell-runtime { font-size: 10px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest3); }
 .nb-cell-del {
@@ -575,6 +588,13 @@
 .nb-cell-del:hover { color: var(--nb-health-bad); }
 .nb-cell-body { padding: 14px 16px; }
 .nb-cell-loading { color: var(--nb-text-faint); font-size: 12px; }
+/* What went wrong, framed so it can't be taken for a caption. */
+.nb-cell-loading[role="alert"], .nb-query-colhint[role="alert"], .nb-bagpick-uploaderr {
+  color: var(--nb-text-2); background: var(--nb-health-bad-bg);
+  border: 1px solid var(--nb-health-bad); border-radius: 8px;
+  padding: 8px 12px; font-size: 12.5px; font-style: normal; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
 
 /* Health cell */
 .nb-health { display: flex; align-items: center; gap: 20px; }
@@ -627,7 +647,7 @@
   font-family: var(--nb-font-mono); font-size: 11px;
   background: var(--nb-card-bg); color: var(--nb-text-2);
   border: 1px solid var(--nb-border-control); border-radius: 7px;
-  padding: 3px 6px;
+  padding: 3px 6px; max-width: 240px; text-overflow: ellipsis;
 }
 /* Shared tab strip (src/notebook/Tabs.tsx): Transform cell modes, Help's
    agent hosts. .nb-tf-tabs / .nb-tf-tab are the old names, kept as aliases
@@ -768,7 +788,7 @@
 .nb-query-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0 4px; }
 .nb-query-hint { font-size: 11px; color: var(--nb-text-faintest); }
 .nb-query-hint code { font-size: 10.5px; }
-.nb-query-error { color: var(--nb-health-bad); white-space: pre-wrap; }
+.nb-query-error { margin-top: 10px; }
 .nb-query-out { margin-top: 10px; }
 .nb-query-scalar {
   display: flex; align-items: baseline; gap: 12px;
@@ -838,6 +858,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-chart-y.top { top: 3px; }
 .nb-chart-y.bottom { top: 174px; }
 .nb-plot-note { font-size: 11px; color: var(--nb-text-muted); margin-top: 8px; }
+.nb-plot-note[role="alert"] { font-size: 12px; color: var(--nb-indep-text); }
 .nb-chart-xaxis {
   display: flex; justify-content: space-between;
   font-size: 9.5px; font-family: var(--nb-font-mono); color: var(--nb-text-faintest);
@@ -1159,7 +1180,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 }
 .nb-bridge-banner-title { font-size: 13px; font-weight: 600; color: var(--nb-accent); }
 .nb-bridge-banner-body { font-size: 12px; color: var(--nb-text-faint); margin: 5px 0 8px; }
-.nb-bridge-banner code {
+.nb-bridge-banner > code {
   font-size: 11.5px; background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
   border-radius: 5px; padding: 3px 7px; display: inline-block; color: var(--nb-text-2);
   max-width: 100%; overflow-wrap: anywhere;
@@ -1290,6 +1311,8 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   .nb-col { min-height: 0; }
   .nb-header { flex-wrap: wrap; padding: 10px 16px; }
   .nb-feed-inner, .nb-cmdbar-inner { padding: 12px 12px 14px; }
+  .nb-cell-cmd { flex-basis: calc(100% - 70px); }   /* the rest of the header goes under it */
+  .nb-cell-select { flex: 1 1 110px; min-width: 0; }
   .nb-chips { flex-wrap: nowrap; overflow-x: auto; }
   .nb-chip { flex: 0 0 auto; }
 }

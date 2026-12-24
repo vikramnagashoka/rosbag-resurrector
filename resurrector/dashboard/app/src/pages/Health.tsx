@@ -2,7 +2,7 @@ import { useParams, Link } from 'react-router-dom'
 import HealthBadge from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
-import { fmtSec } from '../lib/format'
+import { count, fmtSec, issueWindow } from '../lib/format'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -13,17 +13,21 @@ const severityColors: Record<string, string> = {
   critical: '#da3633',
 }
 
+function plotLink(id: string, topic: string, [start, end]: [number, number]): string {
+  return `/classic/bag/${id}?${new URLSearchParams({ topic, start: String(start), end: String(end) })}`
+}
+
 export default function Health() {
   const { id } = useParams<{ id: string }>()
   const { data, problem, retry } = useLoad(async () => {
     const bag = await api.getBagAt(id)
-    return { name: bagLabel(bag), report: await api.getBagHealth(bag.id) }
+    return { name: bagLabel(bag), empty: bag.message_count === 0, report: await api.getBagHealth(bag.id) }
   }, [id])
   useTitle(data && `Health of ${data.name}`)
 
   if (problem) return <PageProblem title="No health report" message={problem} onRetry={retry} />
   if (!data) return <p style={{ color: '#8b949e' }}>Loading health report...</p>
-  const { name, report } = data
+  const { name, empty, report } = data
 
   return (
     <div>
@@ -33,7 +37,7 @@ export default function Health() {
           <h1 style={{ fontSize: '24px', fontWeight: 600, marginTop: '4px' }}>Health Report</h1>
           <p style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>{name}</p>
         </div>
-        <HealthBadge score={report.score} size="large" />
+        <HealthBadge score={report.score} empty={empty} size="large" />
       </div>
 
       {/* Recommendations */}
@@ -67,13 +71,11 @@ export default function Health() {
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ color: '#58a6ff', fontSize: '13px', fontWeight: 500 }}>{topic}</span>
-                {ts.empty
-                  ? <span style={{ color: '#8b949e', fontSize: '11px' }}>EMPTY</span>
-                  : <HealthBadge score={ts.score} size="small" />}
+                <HealthBadge score={ts.score} empty={ts.empty} size="small" />
               </div>
               {ts.issue_count > 0 && (
                 <div style={{ color: '#8b949e', fontSize: '12px', marginTop: '4px' }}>
-                  {ts.issue_count} issue(s)
+                  {count(ts.issue_count, 'issue')}
                 </div>
               )}
             </div>
@@ -114,7 +116,11 @@ export default function Health() {
                   <td style={{ padding: '8px 12px', fontSize: '13px' }}>{issue.message}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px' }}>
                     <span title={issue.start_time != null ? new Date(issue.start_time * 1000).toLocaleString() : undefined}>
-                      {issue.start_sec != null ? fmtSec(issue.start_sec) : '-'}
+                      {issue.start_sec == null ? '-' : !issue.topic ? fmtSec(issue.start_sec) : (
+                        <Link title={`Plot ${issue.topic} around this time`} to={plotLink(id!, issue.topic, issueWindow(issue))} style={{ color: '#58a6ff' }}>
+                          {fmtSec(issue.start_sec)}
+                        </Link>
+                      )}
                     </span>
                   </td>
                 </tr>

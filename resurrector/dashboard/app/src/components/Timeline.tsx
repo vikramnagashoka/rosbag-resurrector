@@ -1,4 +1,5 @@
 import React from 'react'
+import { count, shortNames } from '../lib/format'
 
 interface Topic {
   name: string
@@ -23,6 +24,9 @@ function healthColor(score: number | null): string {
 
 export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props) {
   const maxCount = Math.max(...topics.map(t => t.message_count), 1)
+  const names = shortNames(topics.map(t => t.name), 44)
+  const longest = Math.max(...names.map(n => n.length))
+  if (!topics.length) return null
 
   return (
     <div style={{
@@ -32,18 +36,18 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
       padding: '16px',
     }}>
       <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#8b949e', marginBottom: '12px' }}>
-        Messages per topic
+        Messages per topic ({count(topics.length, 'topic')})
       </h3>
       {/* A box of its own height, so a bag with hundreds of topics doesn't
           push the chart off the screen. */}
       <div style={{ maxHeight: 170, overflowY: 'auto' }} tabIndex={0} role="region" aria-label="Messages per topic">
-      {topics.map(topic => {
+      {topics.map((topic, i) => {
         const widthPct = (topic.message_count / maxCount) * 100
         const isSelected = selectedTopic === topic.name
         return (
           <div
             key={topic.name}
-            title={`${topic.name}: ${topic.message_count.toLocaleString()} messages`}
+            title={`${topic.name}: ${count(topic.message_count, 'message')}`}
             onClick={() => onSelectTopic(topic.name)}
             style={{
               display: 'flex',
@@ -57,7 +61,7 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
             }}
           >
             <div style={{
-              width: '200px',
+              width: `${longest + 1}ch`,
               minWidth: '80px',
               fontSize: '12px',
               color: '#58a6ff',
@@ -65,7 +69,7 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
             }}>
-              {topic.name}
+              {names[i]}
             </div>
             <div style={{ flex: 1, height: '16px', background: '#0d1117', borderRadius: '4px', overflow: 'hidden' }}>
               <div style={{

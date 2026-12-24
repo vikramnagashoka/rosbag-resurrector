@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import TopicPlot from '../components/TopicPlot'
+import Messages, { TextFields } from '../components/Messages'
 import Timeline from '../components/Timeline'
 import HealthBadge from '../components/HealthBadge'
 import ExportDialog from '../components/ExportDialog'
@@ -21,9 +22,9 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
-import { fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
+import { count, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
-  Line, defaultColumn, drawnLine, leftOutLine, shownLines, signalsFirst, toLines,
+  Line, damagedLine, defaultColumn, drawnLine, leftOutLine, readablePart, shownLines, signalsFirst, toLines,
 } from '../lib/plotSeries'
 
 
@@ -176,11 +177,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isImageTopic])
 
-  // Another topic: its own lines, over all of its time. Derived series go,
-  // since they are computed from the last topic's columns.
+  // Another topic: its own lines, in the window that's open, to see one
+  // moment on several topics. Derived series go, since they are computed from
+  // the last topic's columns.
   const centerRef = useRef<HTMLDivElement>(null)
   function selectTopic(name: string) {
-    setXRangeSec(null)
     if (name !== selectedTopic) {
       setSelectedTopic(name)
       setShown(undefined)
@@ -232,8 +233,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
         <div style={{ minWidth: 0 }}>
           <h1 title={bag.path} style={{ fontSize: '24px', fontWeight: 600, overflowWrap: 'anywhere' }}>{bagLabel(bag)}</h1>
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
-            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} |{' '}
-            {bag.message_count?.toLocaleString()} messages
+            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
@@ -281,13 +281,15 @@ function BagExplorer({ bag }: { bag: Bag }) {
           </button>
           <button
             onClick={() => setShowExport(true)}
+            disabled={bag.message_count === 0}
+            title={bag.message_count === 0 ? 'This bag has no messages to export' : undefined}
             style={{
               background: '#21262d',
               border: '1px solid #30363d',
               borderRadius: '6px',
               padding: '6px 12px',
-              color: '#e1e4e8',
-              cursor: 'pointer',
+              color: bag.message_count === 0 ? '#484f58' : '#e1e4e8',
+              cursor: bag.message_count === 0 ? 'not-allowed' : 'pointer',
               fontSize: '13px',
             }}
           >
@@ -307,7 +309,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
           >
             View Health Report
           </Link>
-          <HealthBadge score={bag.health_score} />
+          <HealthBadge score={bag.health_score} empty={bag.message_count === 0} />
         </div>
       </div>
 
@@ -338,8 +340,9 @@ function BagExplorer({ bag }: { bag: Bag }) {
                 color: '#8b949e',
               }}
             >
-              Select a topic to view its data, or a bookmark to see what was
-              recorded around it.
+              {bag.message_count === 0
+                ? 'This bag has no messages, so there is nothing to show.'
+                : 'Select a topic to view its data, or a bookmark to see what was recorded around it.'}
             </div>
           ) : (
             <>
@@ -379,6 +382,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
                     zoomRangeSec={xRangeSec}
                     onJumpToTimestampSec={handleJumpToTimestamp}
                     onZoom={zoomTo}
+                    quiet={!plot || plot.error !== null || plot.resp!.damaged.length > 0}
                   />
 
                   {!plot ? (
@@ -386,6 +390,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
                   ) : plot.error !== null ? (
                     <PlotMessage alert>
                       {plot.error}
+                      {xRangeSec && (
+                        <div style={{ marginTop: 8 }}>
+                          <button onClick={() => setXRangeSec(null)} style={toolButtonStyle}>Reset zoom</button>
+                        </div>
+                      )}
                       {undecodable.includes(selectedTopic) && (
                         <div style={{ marginTop: 8 }}>
                           <Link to={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>Open this bag&apos;s notebook</Link>
@@ -434,11 +443,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           {selectMode ? '✓ Drag to select range' : 'Select range…'}
                         </button>
                         <button
-                          onClick={() => setTrimRange(xRangeSec ?? {
-                            // All of the topic, its last message included.
-                            start: Math.floor((topicData.first_sec ?? 0) * 1000) / 1000,
-                            end: justAfter(topicData.last_sec ?? bag.duration_sec ?? 1),
-                          })}
+                          onClick={() => setTrimRange(xRangeSec ?? readablePart(topicData, bag.duration_sec ?? 1))}
                           title={
                             xRangeSec
                               ? 'Use the current zoom range'
@@ -449,6 +454,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           {xRangeSec ? 'Trim current zoom…' : 'Trim manually…'}
                         </button>
                       </div>
+                      {damagedLine(topicData.damaged) && (
+                        <div role="alert" style={{ fontSize: 12, color: '#d29922', marginBottom: 8 }}>
+                          {damagedLine(topicData.damaged)} To save the rest as a bag of its own, use Trim manually.
+                        </div>
+                      )}
                       <SeriesPicker lines={lines} on={on} shown={shown} onShown={setShown} />
                       {derived.length > 0 && (
                         <DerivedList derived={derived} onRemove={id => setDerived(prev => prev.filter(d => d.id !== id))} />
@@ -466,6 +476,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           No messages on {selectedTopic}{xRangeSec && ` between ${fmtWindow([xRangeSec.start, xRangeSec.end])}`}.
                           {topicData.first_sec !== null && topicData.last_sec !== null &&
                             ` It runs from ${fmtSec(topicData.first_sec)} to ${fmtSec(topicData.last_sec)}.`}
+                        </PlotMessage>
+                      ) : lines.length === 0 && topicData.text.length > 0 ? (
+                        <PlotMessage>
+                          {selectedTopic} holds no numbers to plot. Its messages:
+                          <Messages classic bagId={bagId} topic={selectedTopic} range={xRangeSec} />
                         </PlotMessage>
                       ) : series.length === 0 && derivedSeries.length === 0 && lines.length > 0 ? (
                         <PlotMessage>Every line is hidden. Click a name above to show it.</PlotMessage>
@@ -489,6 +504,9 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           annotations={annotations}
                           onAnnotationsChanged={setAnnotations}
                         />
+                      )}
+                      {lines.length > 0 && (
+                        <TextFields classic key={selectedTopic} fields={topicData.text} bagId={bagId} topic={selectedTopic} range={xRangeSec} />
                       )}
                     </>
                   )}
@@ -850,13 +868,15 @@ function TopicList({ topics, undecodable, selected, onSelect }: {
               {topic.name}
             </div>
             <div style={{ fontSize: '12px', color: '#8b949e', overflowWrap: 'anywhere' }}>
-              {topic.message_type} | {topic.message_count.toLocaleString()} msgs
+              {topic.message_type} | {count(topic.message_count, 'msg')}
               {undecodable.includes(topic.name) && ' | no decoder'}
             </div>
           </button>
         ))}
         {listed.length === 0 && (
-          <div style={{ fontSize: 12, color: '#8b949e', padding: 8 }}>No topic matches “{filter}”.</div>
+          <div style={{ fontSize: 12, color: '#8b949e', padding: 8 }}>
+            {topics.length ? `No topic matches “${filter}”.` : 'This bag has no topics.'}
+          </div>
         )}
       </div>
     </div>

@@ -1,5 +1,42 @@
 // Numbers and times as the dashboard writes them.
 
+// "topic", or "topics" for any number but one.
+export function noun(n: number, what: string): string {
+  return n === 1 ? what : `${what}s`
+}
+
+// "1 message", "12,345 messages".
+export function count(n: number, what: string): string {
+  return `${n.toLocaleString('en-US')} ${noun(n, what)}`
+}
+
+// A topic name in at most `max` characters: its middle goes first, since
+// topics of one robot share a long start and differ at either end.
+export function shortName(name: string, max: number): string {
+  if (name.length <= max) return name
+  const parts = name.replace(/^\//, '').split('/')
+  let head = '/', tail = `/${parts.pop()}`
+  if (tail.length + 1 > max) return `…${name.slice(1 - max)}`
+  const fits = (part: string) => head.length + part.length + 1 + tail.length + 1 <= max
+  while (parts.length && fits(parts[0])) {
+    head += `${parts.shift()}/`
+    if (parts.length && fits(parts[parts.length - 1])) tail = `/${parts.pop()}${tail}`
+  }
+  return `${head}…${tail}`
+}
+
+// The names of one list, those that would read the same a bit longer.
+export function shortNames(names: string[], max: number): string[] {
+  const out = [...names]
+  let left = names.map((_, i) => i)
+  for (let size = max; left.length; size += 8) {
+    const short = left.map(i => shortName(names[i], size))
+    left.forEach((i, j) => { out[i] = short[j] })
+    left = left.filter((i, j) => short[j] !== names[i] && short.indexOf(short[j]) !== short.lastIndexOf(short[j]))
+  }
+  return out
+}
+
 export function fmtValue(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
   const abs = Math.abs(v)
@@ -22,11 +59,25 @@ export function fmtSec(sec: number, spanSec = 1): string {
   return `${sec.toFixed(timeDigits(spanSec))}s`
 }
 
-// A health finding with when it happened. One about how late a topic starts
-// or how early it ends says so itself.
-export function issueText(issue: { check: string; message: string; start_sec?: number | null }): string {
-  const timed = issue.start_sec != null && issue.check !== 'topic_completeness' && !issue.message.includes(', from ')
-  return timed ? `${issue.message}, at ${fmtSec(issue.start_sec!)}` : issue.message
+interface Finding { check: string; message: string; start_sec?: number | null; end_sec?: number | null }
+
+// When a health finding happened, or null where its message says so: how late
+// a topic starts, how early it ends.
+export function issueSec(issue: Finding): number | null {
+  const says = issue.check === 'topic_completeness' || issue.message.includes(', from ')
+  return says ? null : issue.start_sec ?? null
+}
+
+export function issueText(issue: Finding): string {
+  const sec = issueSec(issue)
+  return sec === null ? issue.message : `${issue.message}, at ${fmtSec(sec)}`
+}
+
+// The finding's time with some of what's around it, to plot.
+export function issueWindow(issue: Finding): [number, number] {
+  const start = issue.start_sec ?? 0, end = Math.max(start, issue.end_sec ?? start)
+  const around = Math.max(0.5, end - start)
+  return snapWindow([Math.max(0, start - around), end + around])
 }
 
 // "14.00s – 15.20s"
@@ -77,4 +128,9 @@ export function fmtDuration(sec: number): string {
   if (whole < 3600) return `${Math.floor(whole / 60)}m ${two(whole % 60)}s`
   const minutes = Math.round(sec / 60)
   return `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`
+}
+
+// Whether every word typed in a filter is somewhere in the text.
+export function matchesWords(filter: string, text: string): boolean {
+  return filter.toLowerCase().split(/\s+/).every(word => text.toLowerCase().includes(word))
 }

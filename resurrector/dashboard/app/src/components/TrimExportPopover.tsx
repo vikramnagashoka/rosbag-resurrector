@@ -5,7 +5,7 @@
 
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
-import { useErrorToast } from '../ErrorToast'
+import AllOrNone from './AllOrNone'
 import { timeDigits } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
@@ -50,6 +50,12 @@ function fitPath(path: string, ending: string | null): string {
   return ending ? `${stem}.${ending}` : stem
 }
 
+function pathProblem(path: string, format: FormatStr, oneFile: boolean): string | null {
+  if (!path.trim()) return oneFile ? 'Enter a file name.' : 'Enter an output folder.'
+  const isFolder = /[/\\]\s*$/.test(path)
+  return isFolder && (format === 'mcap' || format === 'mp4') ? 'That’s a folder. Add a file name.' : null
+}
+
 export default function TrimExportPopover({
   bagId,
   startSec,
@@ -59,7 +65,6 @@ export default function TrimExportPopover({
   defaultTopics,
   onClose,
 }: Props) {
-  const toast = useErrorToast()
   const dialog = useDialog(onClose)
   const [format, setFormat] = useState<FormatStr>('mcap')
   // Output directory persists across sessions via localStorage so users
@@ -119,19 +124,13 @@ export default function TrimExportPopover({
     { outputOf: r => r.output, errorPrefix: 'Trim export', form: [start, end, picked, format, outputPath] },
   )
 
+  // Why Export is off.
+  const wrong = end <= start ? 'The end has to be after the start.'
+    : topics.length === 0 ? 'Pick at least one topic.'
+    : format === 'mp4' && topics.length !== 1 ? 'MP4 takes one image topic.'
+    : pathProblem(outputPath, format, oneFile)
+
   async function handleExport(overwrite = false) {
-    if (end <= start) {
-      toast.push('error', 'End must be greater than start')
-      return
-    }
-    if (topics.length === 0) {
-      toast.push('error', 'Select at least one topic')
-      return
-    }
-    if (format === 'mp4' && topics.length !== 1) {
-      toast.push('error', 'MP4 export requires exactly one image topic')
-      return
-    }
     // The folder of an export that worked is likely where the next one goes.
     if (await run(overwrite) && rememberDir) {
       const dir = outputPath.replace(/[\/\\][^\/\\]*$/, '') || '.'
@@ -275,7 +274,8 @@ export default function TrimExportPopover({
 
         <div style={{ marginBottom: 16 }}>
           <span style={{ fontSize: 13, color: '#8b949e', display: 'block', marginBottom: 6 }}>
-            Topics
+            Topics ({topics.length} of {availableTopics.length}){' '}
+            <AllOrNone onAll={() => setPicked(availableTopics)} onNone={() => setPicked([])} />
           </span>
           <div
             style={{
@@ -338,7 +338,8 @@ export default function TrimExportPopover({
           />
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
+          {wrong && <span role="status" style={{ flex: 1, fontSize: 13, color: '#d29922' }}>{wrong}</span>}
           <button
             onClick={onClose}
             style={{
@@ -354,14 +355,14 @@ export default function TrimExportPopover({
           </button>
           <button
             onClick={() => handleExport()}
-            disabled={exporting}
+            disabled={exporting || !!wrong}
             style={{
-              background: exporting ? '#21262d' : '#238636',
+              background: exporting || wrong ? '#21262d' : '#238636',
               color: '#fff',
               border: 'none',
               borderRadius: 6,
               padding: '8px 16px',
-              cursor: exporting ? 'not-allowed' : 'pointer',
+              cursor: exporting || wrong ? 'not-allowed' : 'pointer',
               fontWeight: 600,
             }}
           >

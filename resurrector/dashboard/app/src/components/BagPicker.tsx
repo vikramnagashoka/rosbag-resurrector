@@ -1,11 +1,12 @@
 import React, { useState } from 'react'
 import { Bag, bagLabel } from '../api'
+import { matchesWords } from '../lib/format'
 
 // The bags to work with, as chips: a click puts one in, another takes it out.
 // A long library shows the chosen ones and the first matches of a filter:
 // four hundred chips can't be read.
 
-const SHOW_ALL = 12
+export const SHOW_ALL = 12
 const FIRST = 8
 
 const CLASSIC: Record<'chip' | 'on' | 'input' | 'note', React.CSSProperties> = {
@@ -30,12 +31,9 @@ export default function BagPicker({ bags, chosen, onToggle, label, classic = fal
 }) {
   const [filter, setFilter] = useState('')
   const long = bags.length > SHOW_ALL
-  const words = filter.toLowerCase().split(/\s+/).filter(Boolean)
   const isOn = (b: Bag) => chosen.includes(b.id)
   const rest = bags.filter(b => !isOn(b))
-  const matches = words.length
-    ? rest.filter(b => words.every(w => `${bagLabel(b)} ${b.path}`.toLowerCase().includes(w)))
-    : rest
+  const matches = rest.filter(b => matchesWords(filter, `${bagLabel(b)} ${b.path}`))
   const shown = long ? [...bags.filter(isOn), ...matches.slice(0, FIRST)] : bags
   const more = matches.length - FIRST
 
@@ -68,7 +66,7 @@ export default function BagPicker({ bags, chosen, onToggle, label, classic = fal
       })}
       {long && (more > 0 || !matches.length) && (
         <span role="status" className={classic ? undefined : 'nb-panel-sub'} style={classic ? CLASSIC.note : { fontSize: 12 }}>
-          {more > 0 ? `and ${more.toLocaleString('en-US')} more` : words.length ? `No other bag matches “${filter.trim()}”` : ''}
+          {more > 0 ? `and ${more.toLocaleString('en-US')} more` : filter.trim() ? `No other bag matches “${filter.trim()}”` : ''}
         </span>
       )}
     </div>

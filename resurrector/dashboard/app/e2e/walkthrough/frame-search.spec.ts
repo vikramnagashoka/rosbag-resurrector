@@ -28,7 +28,7 @@ test('find a moment by describing it, then open that frame', async ({ page, requ
 
   await caption('A result opens that camera at that frame')
   await first.click()
-  await expect(page.getByText('Frame 81 / 200')).toBeVisible()
+  await expect(page.getByText('frame 80 / 199 at 8.00s')).toBeVisible()
   await expect(page.getByAltText('Frame 80')).toBeVisible()
 
   await caption('Back: the search and its results are still there')

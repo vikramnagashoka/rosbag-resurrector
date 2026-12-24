@@ -718,6 +718,9 @@ class BagIndex:
             elif token.startswith("before:"):
                 conditions.append("b.start_time_ns < ?")
                 params.append(_parse_date_to_ns(token[7:]))
+            elif unknown := re.match(r"([A-Za-z_]{2,}):", token):  # not C:\bags or run_12:30.mcap
+                raise ValueError(f"Unknown filter {unknown[1]!r} in {token!r}. "
+                                 f"Use topic, health, after, before or tag.")
             else:
                 conditions.append("b.path LIKE ? ESCAPE '\\'")
                 params.append("%" + re.sub(r"([\\%_])", r"\\\1", token) + "%")  # typed as they are

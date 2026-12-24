@@ -7,7 +7,7 @@ import ExportFailure from '../../components/ExportFailure'
 import ExportLeftovers from '../../components/ExportLeftovers'
 import NewVersion from '../../components/NewVersion'
 import VersionContents from '../../components/VersionContents'
-import { fmtWhen } from '../../lib/format'
+import { count, fmtWhen } from '../../lib/format'
 import CopyCommand from '../CopyCommand'
 
 // Warm-themed port of the classic Datasets page. Same workflow (list /
@@ -41,7 +41,7 @@ function NewDataset({ onCreate, onClose }: {
           </label>
           <div className="nb-modal-actions">
             <button type="button" className="nb-btn" onClick={onClose}>Cancel</button>
-            <button type="submit" className="nb-btn nb-btn-accent">Create</button>
+            <button type="submit" className="nb-btn nb-btn-accent" disabled={!name.trim()}>Create</button>
           </div>
         </form>
       </div>
@@ -62,6 +62,9 @@ export default function DatasetsPage() {
       subtitle="Versioned dataset collections for ML training pipelines."
       actions={<button className="nb-btn nb-btn-accent" onClick={() => setCreating(true)}>New dataset</button>}
     >
+      {ds.loadError && (
+        <div className="nb-export-error nb-ds-export-error" role="alert">Couldn’t read the datasets. {ds.loadError}</div>
+      )}
       {/* Page level, not in the selected dataset's panel, so it stays on
           screen whichever dataset is selected. */}
       {ds.failed && (
@@ -77,9 +80,9 @@ export default function DatasetsPage() {
       )}
       <div className="nb-ds-grid">
         <div>
-          {ds.datasets.length === 0 ? (
+          {ds.datasets.length === 0 ? !ds.loadError && (
             <div className="nb-panel nb-panel-empty">
-              {ds.loadError ? `Couldn’t read the datasets. ${ds.loadError}` : 'No datasets yet. Click “New dataset” to create one.'}
+              No datasets yet. Click “New dataset” to create one.
             </div>
           ) : (
             ds.datasets.map(d => (
@@ -89,7 +92,7 @@ export default function DatasetsPage() {
                 <button className="nb-ds-open" aria-pressed={selected?.id === d.id} onClick={() => ds.select(d.name)}>
                   <span className="nb-ds-name">{d.name}</span>
                   {d.description && <span className="nb-ds-desc">{d.description}</span>}
-                  <span className="nb-ds-meta">{d.versions?.length || 0} version(s)</span>
+                  <span className="nb-ds-meta">{count(d.versions?.length ?? 0, 'version')}</span>
                 </button>
                 <button
                   className="nb-ds-del" aria-label={`Delete ${d.name}`} title="Delete dataset"

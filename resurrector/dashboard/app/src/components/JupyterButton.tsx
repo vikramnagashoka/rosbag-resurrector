@@ -85,10 +85,13 @@ export default function JupyterButton({
       // Default "whole bag" is hard to know without metadata; pass a
       // sentinel large value and let the backend clamp via time_slice.
       const end = endSec ?? 1e12
-      const stamp = Date.now()
       // One topic goes to the file named; several get a file each in a folder.
+      // The same data goes to the same file: a new one per click filled the
+      // folder.
       const one = topics.length === 1
-      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${stamp}${one ? '.parquet' : ''}`)
+      const what = one ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : `${topics.length}_topics`
+      const range = startSec == null ? '' : `_${startSec}-${endSec}s`
+      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${what}${range}${one ? '.parquet' : ''}`)
       const r = await runWithToast(
         toast,
         () =>
@@ -98,6 +101,7 @@ export default function JupyterButton({
             topics,
             format: 'parquet',
             output_path: path,
+            overwrite: true,
           }),
         { errorPrefix: 'Jupyter export' },
       )
@@ -138,7 +142,7 @@ export default function JupyterButton({
       } else {
         toast.push(
           'warn',
-          `No Jupyter server at localhost:8888. Parquet is at ${r.output} — paste the snippet into any Python REPL, or run "jupyter notebook" first.`,
+          `Jupyter isn't running at localhost:8888. Start it with "jupyter lab", then paste the snippet into a notebook. It reads ${r.output}`,
         )
       }
     } finally {

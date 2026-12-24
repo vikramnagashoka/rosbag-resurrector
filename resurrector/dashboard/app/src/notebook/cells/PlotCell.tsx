@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
-import { fmtValue, fmtWindow } from '../../lib/format'
-import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
+import { count, fmtValue, fmtWindow } from '../../lib/format'
+import { damagedLine, drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
+import Messages, { TextFields } from '../../components/Messages'
 import LineChart, { TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -82,10 +83,13 @@ export default function PlotCell({
   if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!resp) return <div className="nb-cell-loading">Loading {topic}…</div>
   const leftOut = leftOutLine(resp.left_out)
+  const damaged = damagedLine(resp.damaged)
   if (!all.length) {
     return (
       <div className="nb-cell-loading">
-        No numeric series to plot on {topic}.
+        {resp.text.length ? `${topic} holds no numbers to plot. Its messages:` : `No numeric series to plot on ${topic}.`}
+        {resp.text.length > 0 && <Messages bagId={bagId} topic={topic} />}
+        {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
     )
@@ -145,7 +149,9 @@ export default function PlotCell({
           onSelect={w => onWindow?.(w ?? undefined)}
         />
       )}
+      {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}
+      <TextFields key={topic} fields={resp.text} bagId={bagId} topic={topic} />
 
       {selected && (
         <div className="nb-sel-toolbar">
@@ -176,8 +182,8 @@ export default function PlotCell({
               <ExplainNote result={explain} className="nb-explain-note" />
               <div className="nb-explain-body">{explain.narrative}</div>
               <div className="nb-explain-evidence">
-                {explain.evidence.totals.messages_in_window.toLocaleString()} msgs ·{' '}
-                {explain.evidence.totals.active_topics} active topics
+                {count(explain.evidence.totals.messages_in_window, 'msg')} ·{' '}
+                {count(explain.evidence.totals.active_topics, 'active topic')}
               </div>
               <FirstFew items={explain.evidence.health_issues} count={3} what="findings">
                 {(h, i) => (

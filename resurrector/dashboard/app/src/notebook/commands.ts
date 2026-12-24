@@ -81,11 +81,13 @@ export function buildCatalog(nb: Notebook | null): CommandEntry[] {
     })
   }
 
-  out.push({
-    id: 'search', cmd: 'search("…")', kind: 'search',
-    description: 'CLIP semantic frame search', keywords: 'search semantic clip find frame',
-    makeCell: () => ({ id: nextCellId(), type: 'search' }),
-  })
+  if (imageTopics(nb).length) {
+    out.push({
+      id: 'search', cmd: 'search("…")', kind: 'search',
+      description: 'CLIP semantic frame search', keywords: 'search semantic clip find frame',
+      makeCell: () => ({ id: nextCellId(), type: 'search' }),
+    })
+  }
 
   return out
 }
@@ -165,6 +167,7 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
 
   const search = /^search\((.*)\)$/s.exec(typed)
   if (search) {
+    if (!imageTopics(nb).length) return { problem: 'This bag has no camera topics to search.' }
     const query = readString(search[1].trim())
     return query === null ? { problem: 'Put what to look for in quotes: search("a red cup")' } : cell({ type: 'search', query })
   }

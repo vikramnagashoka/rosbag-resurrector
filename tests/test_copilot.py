@@ -60,7 +60,7 @@ class TestWindow:
         # A bag of one message has no length, but it can still be reported on.
         path = generate_bag(tmp_path / "one.mcap", BagConfig(
             duration_sec=0.05, imu_hz=20.0, joint_hz=0.0, camera_hz=0.0, lidar_hz=0.0, include_tf=False))
-        assert "1 messages" in explain_time_range(path, 0, 0, use_llm=False).narrative
+        assert "1 message was" in explain_time_range(path, 0, 0, use_llm=False).narrative
         assert "Hz" not in generate_incident_report(path, 0, 0, fmt="md").content.split("| Topic |")[1].splitlines()[2]
 
 

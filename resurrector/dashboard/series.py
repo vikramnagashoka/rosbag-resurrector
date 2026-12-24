@@ -43,6 +43,26 @@ def series_json(
     }
 
 
+def joined_series(parts: list[dict[str, dict[str, list]]]) -> dict[str, dict[str, list]]:
+    """:func:`series_json` output for consecutive parts of a window as one,
+    with a gap in every line between two parts."""
+    if len(parts) == 1:
+        return parts[0]
+    joined: dict[str, dict[str, list]] = {}
+    for part in parts:
+        for col, line in part.items():
+            if not line["t"]:
+                joined.setdefault(col, {"t": [], "v": []})
+                continue
+            kept = joined.setdefault(col, {"t": [], "v": []})
+            if kept["t"]:
+                kept["t"].append(line["t"][0])
+                kept["v"].append(None)
+            kept["t"] += line["t"]
+            kept["v"] += line["v"]
+    return joined
+
+
 def exact_integers(df: pl.DataFrame) -> dict[str, list[str | None]]:
     """The integer columns a JavaScript number would round, as text."""
     out = {}

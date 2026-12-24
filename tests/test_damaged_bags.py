@@ -443,3 +443,44 @@ def test_dashboard_scan_uses_the_cli_words(bag, client):
     streamed = client.post("/api/scan?stream=true", params={"path": str(bag.parent)}).text
     for text in (body["errors"][0]["error"], streamed):
         assert "it was cut off or damaged" in text and "mcap recover" in text and "opcode" not in text
+
+
+@pytest.fixture
+def twice(bag, client):
+    """The bag, indexed while it was whole, then damaged in two places: where those are."""
+    client.post("/api/scan", params={"path": str(bag.parent)})
+    last = len(summary(bag).chunk_indexes) - 1
+    return [damage(bag, chunk=1), damage(bag, chunk=last - 1)]
+
+
+def test_a_plot_shows_what_reads_around_the_damage(client, twice):
+    """Would have caught: every plot of a bag with one bad chunk replaced by an error."""
+    r = client.get("/api/bags/1/topics/a", params={"layout": "series", "max_points": 2000})
+    got = r.json()
+    assert r.status_code == 200, got
+    assert [(round(d["start_sec"], 2), round(d["end_sec"], 2)) for d in got["damaged"]] == [
+        (round(a, 2), round(b, 2)) for a, b in twice]
+    t, v = got["series"]["x"]["t"], got["series"]["x"]["v"]
+    assert t == sorted(t) and v.count(None) == 2  # one break per damaged part
+    good = [i for i in range(800) if not any(a <= i / 100 <= b for a, b in twice)]
+    assert [x for x in v if x is not None] == good and got["total"] == len(good)
+    # One window clear of the damage has nothing to say about it.
+    clear = client.get("/api/bags/1/topics/a", params={"layout": "series", "end_sec": got["damaged"][0]["start_sec"]})
+    assert clear.json()["damaged"] == []
+
+
+def test_a_window_that_is_all_damaged_says_so(client, twice):
+    start, end = twice[0]
+    r = client.get("/api/bags/1/topics/a", params={"layout": "series", "start_sec": start + 0.01, "end_sec": end})
+    assert r.status_code == 422 and "is damaged" in r.json()["detail"]
+
+
+def test_the_pages_name_a_way_out_they_have(client, twice, tmp_path):
+    """Would have caught: "--start and --end, or time_slice(start, end) in Python" on a page."""
+    detail = client.get("/api/bags/1/stats", params={"topic": "/a"}).json()["detail"]
+    assert "Trim manually" in detail and "--start" not in detail
+    trim = {"topics": ["/a"], "format": "mcap", "output_path": str(tmp_path / "good.mcap"), "start_sec": 0}
+    refused = client.post("/api/bags/1/trim", json={**trim, "end_sec": 8})
+    assert refused.status_code == 400 and "leave it out" in refused.json()["detail"]
+    kept = client.post("/api/bags/1/trim", json={**trim, "end_sec": twice[0][0]})
+    assert kept.status_code == 200 and BagFrame(kept.json()["output"]).topics[0].message_count > 0

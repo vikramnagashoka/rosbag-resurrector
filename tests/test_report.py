@@ -172,7 +172,7 @@ class TestWhatIsListedFirst:
         found = [i["severity"] for i in data["health_issues"]]
         assert found.count("error") == 1 and found[0] == "error" and len(found) > 6
         lines = data["narrative"].splitlines()
-        first = next(i for i, line in enumerate(lines) if "health finding(s)" in line)
+        first = next(i for i, line in enumerate(lines) if "health finding" in line)
         assert "ERROR time_gaps [/joints]" in lines[first + 1]
         assert lines[-1] == f"  - and {len(found) - 5} more"
 

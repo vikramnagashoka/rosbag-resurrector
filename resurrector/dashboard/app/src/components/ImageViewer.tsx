@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { api } from '../api'
 import { useFrameError } from '../lib/useFrameError'
+import { useFrameLine } from '../lib/useFrameLine'
 
 interface Props {
   bagId: number
@@ -23,6 +24,7 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
   )
 
   const { error, onError } = useFrameError(url)
+  const line = useFrameLine(bagId, topic, currentFrame, Math.max(0, totalFrames - 1))
 
   // Thumbnail strip — up to 10 evenly-spaced frames across the recording.
   const thumbs = useMemo(
@@ -123,7 +125,7 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
       </div>
 
       <div style={{ fontSize: 12, color: '#8b949e', textAlign: 'center', marginBottom: 12 }}>
-        Frame {currentFrame + 1} / {totalFrames}
+        {line}
         {loading && ' (loading...)'}
       </div>
 
@@ -139,7 +141,7 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
           <button
             key={idx}
             onClick={() => setCurrentFrame(idx)}
-            aria-label={`Go to frame ${idx + 1}`}
+            aria-label={`Go to frame ${idx}`}
             aria-current={currentFrame === idx}
             style={{
               padding: 0,

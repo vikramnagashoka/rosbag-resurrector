@@ -156,6 +156,7 @@ export interface TopicDataResponse {
   max_points?: number
   offset?: number
   limit?: number
+  t_sec?: number[]     // of a page of rows: each one's time, seconds from the bag's start
 }
 
 // One line to draw: seconds from the bag's start, and the recorded values.
@@ -174,6 +175,8 @@ export interface TopicSeriesResponse {
   first_sec: number | null    // when the topic runs, in the whole bag
   last_sec: number | null
   left_out: Record<string, string>  // message fields with no column, and what they hold
+  text: string[]              // the fields that hold text; frame names aside
+  damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   series: Record<string, SeriesLine>
 }
 
@@ -639,6 +642,8 @@ export const api = {
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
       { query: { topic, t_sec: tSec } },
     ),
+  getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
+    request<{ t_sec: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
   getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
     request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,

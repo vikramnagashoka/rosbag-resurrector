@@ -28,6 +28,16 @@ import { CAMERA, mockFrameSearch } from './frameSearchMock'
 // like*, interactions catch *what it does*. Both layers need to exist
 // for features that ship with new UI affordances.
 
+// Every bag with a camera to search: the indexed ones have none.
+async function withCameras(page: Page) {
+  await page.route(/\/api\/bags(\?|$)/, async route => {
+    const r = await route.fetch()
+    const bags = await r.json()
+    for (const bag of bags) bag.topics.push({ name: '/camera/front', message_type: 'sensor_msgs/msg/Image', message_count: 28 })
+    await route.fulfill({ response: r, json: bags })
+  })
+}
+
 test.describe('Notebook workspace (v0.8 overhaul)', () => {
   test('rail is backed by real indexed bags + switching swaps the header', async ({ page }) => {
     // Would catch: notebooks not loading from /api/bags, or rail clicks
@@ -609,6 +619,7 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     const caps = await request.get('/api/system/capabilities').then(r => r.ok() ? r.json() : null)
     const visionInstalled = caps?.vision?.available === true
 
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -692,6 +703,7 @@ test.describe('Copy-paste commands name this install', () => {
     await mockVisionInstalled(page, request)
     const copied = await captureClipboard(page)
 
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -810,7 +822,7 @@ test.describe('Frame search results', () => {
     await card.click()
     await expect(page).toHaveURL(/\/classic\/bag\/999\?topic=%2Fcamera%2Ffront&frame=86$/)
     await expect(page.getByText(`Image Viewer — ${CAMERA}`)).toBeVisible()
-    await expect(page.getByText('Frame 87 / 200')).toBeVisible()
+    await expect(page.getByText('frame 86 / 199 at 8.60s')).toBeVisible()
     await expect(page.getByAltText('Frame 86')).toHaveAttribute('src', /\/frame\/86\?/)
 
     await page.goBack()
@@ -870,6 +882,7 @@ test.describe('Frame search results', () => {
     let indexed = false
     await page.route(/\/api\/bags\/\d+\/frame-index-status/, route => route.fulfill({ json: {
       bag_id: 0, indexed, frame_count: 28, topics_indexed: indexed ? ['/camera/front'] : [], topics_missing: indexed ? [] : ['/camera/front'] } }))
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
     const bar = page.locator('.nb-cmd-input')
@@ -901,6 +914,7 @@ test.describe('Frame search results', () => {
     // Would catch: "24 frames matched" when 28 did, an epoch time, and a
     // camera left out of the search without a word.
     const mock = await mockFrameSearch(page, request)
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: /Semantic search/ }).click()
@@ -989,6 +1003,7 @@ test.describe('Install banner', () => {
       // the extra, restart the dashboard" and no note, which never clears
       // the gate for this install.
       await mockVisionMissing(page, { ...install, restart_applies: false })
+      await withCameras(page)
       await page.goto('/n')
       await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
       await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -1004,6 +1019,7 @@ test.describe('Install banner', () => {
     // Would catch: the restart line lost where it is the whole follow-up
     // (a pip install; a backend without restart_applies).
     await mockVisionMissing(page, { install_command: "pip install 'rosbag-resurrector[vision]'", install_note: '' })
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -1387,7 +1403,7 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
   await expect(rlds).toHaveAttribute('title', RLDS_NO_WHEEL_REASON)
   await expect(rlds).not.toContainText('extras not installed')
   await expect(modal).not.toContainText('extras not installed')
-  await expect(modal).not.toContainText('need the Zarr / RLDS extras')
+  await expect(modal).not.toContainText('the Zarr / RLDS extras')
   // No copy block or <code> line holding the bare command.
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toHaveCount(0)
   await expect(modal.getByRole('button', { name: 'Copy' })).toHaveCount(0)
@@ -1401,7 +1417,7 @@ async function expectPipOfferedForRlds(modal: Locator) {
   await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toBeVisible()
   await expect(modal.getByText(
-    /^1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\.$/,
+    /^1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\.$/,
   )).toBeVisible()
   await expect(rlds).toHaveAttribute('disabled', '')
   await expect(rlds).toHaveText('rlds (extras not installed)')
@@ -1410,7 +1426,7 @@ async function expectPipOfferedForRlds(modal: Locator) {
 
 test.describe('Export dialog when pip cannot install tensorflow', () => {
   test('notebook dialog says why rlds is off instead of offering pip', async ({ page }) => {
-    // Would catch: the notebook dialog showing "1 preset(s) need the Zarr /
+    // Would catch: the notebook dialog showing "1 preset needs the Zarr /
     // RLDS extras." with the [all-exports] command, and "rlds (extras not
     // installed)", on Python 3.14 where that command can't install
     // tensorflow; the backend's unavailable_reason never reaching the UI.
@@ -1834,6 +1850,8 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await notice.getByRole('button', { name: 'Health only' }).click()
     await expect(notice).toHaveCount(0)
     await expect(page.getByText('/gizmo: health only, no decoder.')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('/gizmo: health only, no decoder.')).toBeVisible()
     await page.getByRole('button', { name: 'Load definitions…' }).click()
     await expect(notice).toBeVisible()
 
@@ -1848,6 +1866,8 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await field.fill(`${root}/ws/src`)
     await notice.getByRole('button', { name: 'Load definitions' }).click()
     await expect(page.getByText(/Loaded 1 message type from .*\/gizmo decodes now\./)).toBeVisible()
+    // They go when the dashboard stops; the command that keeps them is there.
+    await expect(page.locator('.nb-decoder-ok code')).toContainText(/ dashboard .*--decoders .*ws\/src$/)
     await expect(notice).toHaveCount(0)
     const after = await (await request.get(`/api/bags/${bagId}/decoders`)).json()
     expect(after.undecodable).toEqual([])
@@ -2002,6 +2022,7 @@ test.describe('Help: use with your coding agent', () => {
       },
     } }))
     await noClipboard(page)
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: /Semantic search/ }).click()

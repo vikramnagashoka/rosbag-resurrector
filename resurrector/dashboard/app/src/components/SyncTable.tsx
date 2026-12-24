@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import type { SyncedDataResponse } from '../api'
-import { fmtSec } from '../lib/format'
+import { count, fmtSec } from '../lib/format'
 
 // Synced rows as a table, for the notebook's sync cell and the classic Sync
 // tab: every column under the name bf.sync gives it, timestamps to the
@@ -58,9 +58,9 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
   }, [resp, cursorRow])
 
   const total = resp.total.toLocaleString('en-US')
-  let which = `${total} rows`
+  let which = count(resp.total, 'row')
   if (first > 0) which = `Rows ${(first + 1).toLocaleString('en-US')} to ${(first + rows).toLocaleString('en-US')} of ${total}`
-  else if (rows < resp.total) which = `First ${rows} of ${total} rows`
+  else if (rows < resp.total) which = `First ${rows} of ${count(resp.total, 'row')}`
 
   return (
     <div>
@@ -83,7 +83,7 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
         </table>
       </div>
       <div className={footClass}>
-        {`${which}, ${resp.columns.length} columns. — means no match at that time, or no value in the message.`}
+        {`${which}, ${count(resp.columns.length, 'column')}. — means no match at that time, or no value in the message.`}
       </div>
       {resp.notes?.map(note => <div key={note} className={footClass}>{note}</div>)}
     </div>

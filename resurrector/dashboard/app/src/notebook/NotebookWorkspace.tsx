@@ -4,9 +4,9 @@ import '../styles/notebook.css'
 import { api, CapabilityMap, Bag, ApiError, bagLabel, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
-  plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
+  plottableTopics, imageTopics, pointcloudTopics, nothingFor, topicMessageCount,
 } from './types'
-import { attachBagToNotebook } from './build'
+import { UNTITLED, attachBagToNotebook, defaultTitle } from './build'
 import {
   FOLDERS_KEY, applyStorageEvent, forgetNotebook, isBagNotebook, lastOpened, loadNotebooks, mergeBags,
   openShared, readFolders, readShared, rememberOpened, saveFolders, saveNotebook, sameSaved, shareUrl,
@@ -15,6 +15,8 @@ import { buildCatalog, matchCommands, CommandEntry } from './commands'
 import CommandPalette, { PALETTE_ROWS, paletteRowId } from './CommandPalette'
 import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
+import { count, matchesWords } from '../lib/format'
+import { SHOW_ALL } from '../components/BagPicker'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
@@ -51,9 +53,8 @@ const RAIL_LINKS: { to: string; label: string; glyph: string; title?: string }[]
   },
 ]
 
-// Suggestion chips. `type` is the cell they add (null = not wired yet —
-// those land in their respective PRs alongside the command palette).
-const SUGGESTIONS: { label: string; type: CellType | null }[] = [
+// Suggestion chips. `type` is the cell they add.
+const SUGGESTIONS: { label: string; type: CellType }[] = [
   { label: 'Plot signal', type: 'plot' },
   { label: 'Transform', type: 'transform' },
   { label: 'Statistics', type: 'stats' },
@@ -76,6 +77,10 @@ export default function NotebookWorkspace() {
   const [bags, setBags] = useState<Bag[]>([])   // indexed bags, for the attach picker
   const [folders, setFolders] = useState<Folder[]>([])
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState(false)   // the open notebook, in the header
+  // Which notebooks the rail lists, and which bags a blank one is offered.
+  const [railFilter, setRailFilter] = useState('')
+  const [bagFilter, setBagFilter] = useState('')
   // The rail "+" popover (New notebook / New folder / Scan folder).
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   // Rail "Scan folder" form — bulk-import bags from a server-side directory.
@@ -102,11 +107,9 @@ export default function NotebookWorkspace() {
   const [linkProblem, setLinkProblem] = useState<string | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
   // Per bag id: topics with no decoder (fetched when a bag's notebook opens),
-  // whether the user chose "Health only" for them, and the line shown once
-  // a loaded folder made them decodable.
+  // and what's shown once a loaded folder made them decodable.
   const [undecodable, setUndecodable] = useState<Record<number, UndecodableTopicInfo[]>>({})
-  const [healthOnly, setHealthOnly] = useState<Record<number, boolean>>({})
-  const [decodedNote, setDecodedNote] = useState<Record<number, string>>({})
+  const [decodedNote, setDecodedNote] = useState<Record<number, { text: string; path: string }>>({})
   // Per-cell UI state, keyed by cell id.
   const [runtime, setRuntime] = useState<Record<string, number>>({})
   // Linked time cursor, in seconds from the bag's start. Cells on "Own time"
@@ -115,6 +118,7 @@ export default function NotebookWorkspace() {
   const [localCursor, setLocalCursor] = useState<Record<string, number>>({})
   const inputRef = useRef<HTMLInputElement>(null)
   const feedRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
   // Last seen (notebook id, cell count) — drives the append auto-scroll.
   const prevCells = useRef<{ id: string | null; n: number }>({ id: null, n: 0 })
 
@@ -229,7 +233,18 @@ export default function NotebookWorkspace() {
     if (active) rememberOpened(active.id)
     // Another notebook is another recording: its clock starts over.
     setCursor(null)
+    setRenaming(false)
+    setBagFilter('')
     setShareText(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id])
+
+  // The open notebook can be far down a long rail.
+  useEffect(() => {
+    const list = listRef.current?.getBoundingClientRect()
+    const entry = listRef.current?.querySelector('.nb-list-item.active')
+    const at = entry?.getBoundingClientRect()
+    if (list && at && (at.top < list.top || at.bottom > list.bottom)) entry!.scrollIntoView({ block: 'center' })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.id])
 
@@ -265,12 +280,9 @@ export default function NotebookWorkspace() {
     setUndecodable({})
     const remaining = await refreshUndecodable(bagId)
     if (remaining.length === 0) {
-      const count = types.length
-      setDecodedNote(prev => ({
-        ...prev,
-        [bagId]: `Loaded ${count} message type${count === 1 ? '' : 's'} from ${path}. ` +
-          `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`,
-      }))
+      const text = `Loaded ${count(types.length, 'message type')} from ${path}. ` +
+        `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`
+      setDecodedNote(prev => ({ ...prev, [bagId]: { text, path } }))
     }
   }
 
@@ -326,7 +338,7 @@ export default function NotebookWorkspace() {
   function newNotebook(folderId: string | null = null) {
     const id = newNotebookId()
     const blank: Notebook = {
-      id, title: 'Untitled investigation', folderId, bag: '—',
+      id, title: UNTITLED, folderId, bag: '—',
       health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
       topicCount: 0, messageCount: 0, bagTopics: [], cells: [],
     }
@@ -338,11 +350,9 @@ export default function NotebookWorkspace() {
   // Only for notebooks the user made; a bag's own stays with its bag.
   function deleteNotebook(nb: Notebook) {
     const n = nb.cells.length
-    if (n && !window.confirm(`Delete “${nb.title}” and its ${n} cell${n === 1 ? '' : 's'}?`)) return
-    forgetNotebook(nb)
-    saved.current?.notebooks.delete(nb.id)
+    if (n && !window.confirm(`Delete “${nb.title}” and its ${count(n, 'cell')}?`)) return
+    drop(nb)
     const rest = notebooks.filter(x => x.id !== nb.id)
-    setNotebooks(rest)
     if (nb.id === activeId) {
       setStartId(rest[0]?.id ?? null)
       navigate(rest.length ? `/n/${rest[0].id}` : '/n', { replace: true })
@@ -350,9 +360,31 @@ export default function NotebookWorkspace() {
   }
 
   // Bind an indexed bag to the active (blank) notebook so it has data to
-  // analyze. Preserves the notebook's id, folder, and any cells.
-  function attachBag(nbId: string, bag: Bag) {
-    setNotebooks(prev => prev.map(n => (n.id === nbId ? attachBagToNotebook(n, bag) : n)))
+  // analyze. Preserves the notebook's id, folder, and any cells. One with
+  // nothing in it gives way to the bag's own, unless that is in use: two empty
+  // notebooks on one bag can't be told apart.
+  function attachBag(nb: Notebook, bag: Bag) {
+    const ownId = `nb-bag-${bag.id}`
+    const own = notebooks.find(n => n.id === ownId)
+    if (nb.cells.length || nb.title !== UNTITLED || nb.bagPath || own?.cells.length) {
+      setNotebooks(prev => prev.map(n => (n.id === nb.id ? attachBagToNotebook(n, bag, prev.map(x => x.title)) : n)))
+      return
+    }
+    drop(nb)
+    if (nb.folderId) moveNotebook(ownId, nb.folderId)
+    navigate(`/n/${ownId}`, { replace: true })
+  }
+
+  function drop(nb: Notebook) {
+    forgetNotebook(nb)
+    saved.current?.notebooks.delete(nb.id)
+    setNotebooks(prev => prev.filter(x => x.id !== nb.id))
+  }
+
+  function rename(nb: Notebook, typed: string) {
+    const title = typed.trim() || (nb.bagId == null ? UNTITLED : defaultTitle(nb.bag))
+    setNotebooks(prev => prev.map(n => (n.id === nb.id ? { ...n, title } : n)))
+    setRenaming(false)
   }
 
   // The library changed: bring its bags and their notebooks up to date.
@@ -392,7 +424,7 @@ export default function NotebookWorkspace() {
     try {
       const bag = await api.uploadBag(file)
       const loaded = await refreshBags()
-      attachBag(active.id, loaded.find(b => b.id === bag.id) ?? bag)
+      attachBag(active, loaded.find(b => b.id === bag.id) ?? bag)
     } catch (e) {
       setUploadErr(e instanceof ApiError ? e.message : `Upload failed: ${String(e)}`)
     } finally {
@@ -514,7 +546,7 @@ export default function NotebookWorkspace() {
         </div>
         <div className="nb-item-file" title={nb.bagPath}>{nb.bag}{nb.missing && ' · file missing'}</div>
         <div className="nb-item-row">
-          <span className="nb-item-cells">{nb.cells.length} cell{nb.cells.length === 1 ? '' : 's'}</span>
+          <span className="nb-item-cells">{count(nb.cells.length, 'cell')}</span>
           {folders.length > 0 && (
             <select
               className="nb-move-select"
@@ -542,7 +574,15 @@ export default function NotebookWorkspace() {
     )
   }
 
-  const topLevel = notebooks.filter(n => !n.folderId)
+  const railLong = notebooks.length > SHOW_ALL
+  const filtering = railLong && railFilter.trim() !== ''
+  const listed = filtering
+    ? notebooks.filter(n => matchesWords(railFilter, `${n.title} ${n.bagPath ?? n.bag}`))
+    : notebooks
+  const topLevel = listed.filter(n => !n.folderId)
+  const offered = bags.length > SHOW_ALL
+    ? bags.filter(b => matchesWords(bagFilter, `${bagLabel(b)} ${b.path}`))
+    : bags
 
   // The link carries the notebook itself, so it opens in another browser
   // that reaches this dashboard. No account and no server copy.
@@ -626,7 +666,14 @@ export default function NotebookWorkspace() {
           </form>
         )}
 
-        <div className="nb-list">
+        {railLong && (
+          <input
+            type="search" className="nb-scan-input nb-rail-filter" value={railFilter} onChange={e => setRailFilter(e.target.value)}
+            placeholder="Part of a name or folder" aria-label="Filter notebooks" spellCheck={false}
+          />
+        )}
+
+        <div className="nb-list" ref={listRef}>
           {loadError && (
             <div className="nb-rail-note" role="alert">
               Couldn’t load your bags: {loadError}. Reload the page to try again.
@@ -647,8 +694,9 @@ export default function NotebookWorkspace() {
 
           {/* Folder groups first, each collapsible with its own new-notebook + */}
           {folders.map(f => {
-            const kids = notebooks.filter(n => n.folderId === f.id)
-            const isCollapsed = !!f.collapsed
+            const kids = listed.filter(n => n.folderId === f.id)
+            if (filtering && !kids.length) return null
+            const isCollapsed = !!f.collapsed && !filtering
             return (
               <div className="nb-folder" key={f.id}>
                 <div className="nb-folder-head">
@@ -703,6 +751,9 @@ export default function NotebookWorkspace() {
 
           {/* Ungrouped notebooks below the folders */}
           {topLevel.map(renderItem)}
+          {filtering && !listed.length && (
+            <div className="nb-folder-empty" role="status">No notebook matches “{railFilter.trim()}”</div>
+          )}
         </div>
 
         {/* Classic workflows without a notebook-cell equivalent yet. */}
@@ -747,9 +798,23 @@ export default function NotebookWorkspace() {
       <div className="nb-col">
         <header className="nb-header">
           <div>
-            <div className="nb-title">
-              {active?.title ?? (loading ? 'Loading…' : notebookId && !loadError ? 'Notebook not found' : 'No notebook')}
-            </div>
+            {active && renaming ? (
+              <input
+                className="nb-title nb-title-input" autoFocus aria-label="Notebook name" defaultValue={active.title} maxLength={200}
+                onFocus={e => e.currentTarget.select()}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') rename(active, e.currentTarget.value)
+                  else if (e.key === 'Escape') setRenaming(false)
+                }}
+                onBlur={e => rename(active, e.target.value)}
+              />
+            ) : active ? (
+              <button className="nb-title nb-title-btn" title="Rename this notebook" onClick={() => setRenaming(true)}>
+                {active.title}
+              </button>
+            ) : (
+              <div className="nb-title">{loading ? 'Loading…' : notebookId && !loadError ? 'Notebook not found' : 'No notebook'}</div>
+            )}
             {active && !active.bagId && (
               <div className="nb-header-meta">
                 <span className="nb-bag-chip nb-bag-chip-empty">no bag attached</span>
@@ -768,7 +833,7 @@ export default function NotebookWorkspace() {
                   {active.health.label}
                 </span>
                 <span className="nb-duration">
-                  {active.durationLabel} · {active.topicCount} topics · {active.messageCount.toLocaleString()} msgs
+                  {active.durationLabel} · {count(active.topicCount, 'topic')} · {count(active.messageCount, 'msg')}
                 </span>
               </div>
             )}
@@ -782,8 +847,10 @@ export default function NotebookWorkspace() {
             >{copied ? 'Copied ✓' : 'Share'}</button>
             <button
               className="nb-btn nb-btn-accent"
-              disabled={!active?.bagId}
-              title={active?.bagId ? 'Export this bag to Parquet / HDF5 / CSV / LeRobot / RLDS…' : 'Attach a bag first'}
+              disabled={!active?.bagId || !active.messageCount}
+              title={!active?.bagId ? 'Attach a bag first'
+                : active.messageCount ? 'Export this bag to Parquet / HDF5 / CSV / LeRobot / RLDS…'
+                : 'This bag has no messages to export'}
               onClick={() => setExportOpen(true)}
             >Export</button>
           </div>
@@ -812,14 +879,12 @@ export default function NotebookWorkspace() {
                 or <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
               </div>
             )}
-            {activeBagId != null && !activeBag?.missing && (
+            {activeBagId != null && activeBag && !activeBag.missing && (
               <DecoderNotice
                 key={activeBagId}
                 topics={undecodable[activeBagId] ?? []}
-                healthOnly={!!healthOnly[activeBagId]}
+                bagPath={activeBag.path}
                 success={decodedNote[activeBagId] ?? null}
-                onHealthOnly={() => setHealthOnly(prev => ({ ...prev, [activeBagId]: true }))}
-                onReopen={() => setHealthOnly(prev => ({ ...prev, [activeBagId]: false }))}
                 onDismissSuccess={() => setDecodedNote(prev => {
                   const next = { ...prev }
                   delete next[activeBagId]
@@ -835,7 +900,7 @@ export default function NotebookWorkspace() {
                 {active.bagPath && (
                   <div className="nb-bagpick-sub">
                     It was made with <strong>{active.bagPath}</strong>, which isn’t in this library.
-                    {active.cells.length > 0 && ` Its ${active.cells.length} cell${active.cells.length === 1 ? '' : 's'} run again on the bag you pick.`}
+                    {active.cells.length > 0 && ` Its ${count(active.cells.length, 'cell')} run again on the bag you pick.`}
                   </div>
                 )}
                 <div className="nb-bagpick-sub">
@@ -866,7 +931,7 @@ export default function NotebookWorkspace() {
                     </span>
                   </span>
                 </button>
-                {uploadErr && <div className="nb-bagpick-uploaderr">{uploadErr}</div>}
+                {uploadErr && <div className="nb-bagpick-uploaderr" role="alert">{uploadErr}</div>}
 
                 <div className="nb-bagpick-or">
                   <span>{bags.length > 0 ? `or pick from your library (${bags.length})` : 'your library is empty'}</span>
@@ -877,23 +942,33 @@ export default function NotebookWorkspace() {
                     No bags indexed yet — <strong>Upload a new bag</strong> above, or use the rail's <strong>+ → Scan folder</strong> to import a whole directory.
                   </div>
                 ) : (
+                  <>
+                  {bags.length > SHOW_ALL && (
+                    <input
+                      type="search" className="nb-scan-input" style={{ width: '100%', marginBottom: 8 }}
+                      value={bagFilter} onChange={e => setBagFilter(e.target.value)}
+                      placeholder="Part of a name or folder" aria-label="Filter bags" spellCheck={false}
+                    />
+                  )}
                   <div className="nb-bagpick-list">
-                    {bags.map(b => {
+                    {!offered.length && <div className="nb-bagpick-empty" role="status">No bag matches “{bagFilter.trim()}”</div>}
+                    {offered.map(b => {
                       const health = bagHealth(b)
                       return (
                         <button
                           key={b.id} className="nb-bagpick-item" title={b.path} disabled={b.missing}
-                          onClick={() => attachBag(active.id, b)}
+                          onClick={() => attachBag(active, b)}
                         >
                           <span className="nb-dot" title={health.title} style={{ background: TIER_VARS[health.tier].color }} />
                           <span className="nb-bagpick-name">{bagLabel(b)}</span>
                           <span className="nb-bagpick-meta">
-                            {b.missing ? 'file missing' : `${b.topics.length} topics · ${b.message_count.toLocaleString()} msgs`}
+                            {b.missing ? 'file missing' : `${count(b.topics.length, 'topic')} · ${count(b.message_count, 'msg')}`}
                           </span>
                         </button>
                       )
                     })}
                   </div>
+                  </>
                 )}
               </div>
             ) : !active && notebookId && !loading && !loadError ? (
@@ -917,6 +992,11 @@ export default function NotebookWorkspace() {
                 </div>
                 <button className="nb-btn nb-btn-accent" onClick={() => setScanOpen(true)}>Scan a folder</button>{' '}
                 <AddBag onAdded={refreshBags} />
+              </div>
+            ) : active?.bagId && !active.cells.length && !active.messageCount ? (
+              <div className="nb-empty">
+                <div className="nb-empty-title">This bag is empty</div>
+                <div className="nb-empty-sub">It has no messages, so there is nothing to plot or export.</div>
               </div>
             ) : !active || active.cells.length === 0 ? (
               <div className="nb-empty">
@@ -943,6 +1023,7 @@ export default function NotebookWorkspace() {
                 onCursor={moveCursor}
                 onToggleLink={toggleLink}
                 onOpenFrame={openFrame}
+                onPlot={(topic, window) => appendCell({ id: nextCellId(), type: 'plot', topic, window })}
               />
             )}
           </div>
@@ -978,18 +1059,20 @@ export default function NotebookWorkspace() {
               </span>
             </div>
             <div className="nb-chips">
-              {SUGGESTIONS.map(s => (
-                <button
-                  key={s.label}
-                  className="nb-chip"
-                  disabled={!s.type || !active?.bagId}
-                  title={!active?.bagId ? 'Attach a bag first' : s.type ? `Add a ${s.type} cell` : 'Lands in a later slice'}
-                  style={!s.type ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
-                  onClick={() => s.type && addCell(s.type)}
-                >
-                  <span className="nb-chip-plus">+</span> {s.label}
-                </button>
-              ))}
+              {SUGGESTIONS.map(s => {
+                const why = active?.bagId ? nothingFor(s.type, active) : 'Attach a bag first'
+                return (
+                  <button
+                    key={s.label}
+                    className="nb-chip"
+                    disabled={why !== null}
+                    title={why ?? `Add a ${s.type} cell`}
+                    onClick={() => addCell(s.type)}
+                  >
+                    <span className="nb-chip-plus">+</span> {s.label}
+                  </button>
+                )
+              })}
             </div>
           </div>
         </div>

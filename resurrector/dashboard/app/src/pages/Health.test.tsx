@@ -2,7 +2,7 @@
 // score to show.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api, Bag } from '../api'
 import { ErrorToastProvider } from '../ErrorToast'
@@ -41,7 +41,7 @@ it('shows EMPTY instead of a score for a topic that recorded nothing', async () 
   expect(card.textContent).toBe('/tfEMPTY')
   // Which bag this is, on the page and in the browser's tab.
   expect(screen.getByText('run_1.mcap')).toBeTruthy()
-  expect(document.title).toBe('Health of run_1.mcap · RosBag Resurrector')
+  await waitFor(() => expect(document.title).toBe('Health of run_1.mcap · RosBag Resurrector'))
   expect(screen.queryByText('100/100')).toBeNull()
   expect(screen.getAllByText('97/100')).toHaveLength(2)
 })
@@ -58,7 +58,8 @@ it('gives the time of an issue from the start of the bag', async () => {
     topic_scores: {},
   })
   render(page)
-  expect(await screen.findByText('5.00s')).toBeTruthy()
+  // Would also catch: a time that leads nowhere.
+  expect((await screen.findByText('5.00s')).getAttribute('href')).toBe('/classic/bag/1?topic=%2Fimu%2Fdata&start=4.5&end=5.5')
   expect(screen.queryByText(/1700000005/)).toBeNull()
 })
 
