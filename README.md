@@ -32,7 +32,7 @@ source .venv/bin/activate          # Windows: py -m venv .venv, then .venv\Scrip
 pip install rosbag-resurrector
 ```
 
-Requires Python 3.10+. No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
+Requires Python 3.10 to 3.14 (on a newer one, pip has to compile `h5py` and `lz4` until they publish wheels for it). No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
 
 This pulls in the **`mcap`** and **`mcap-ros2-support`** Python libraries automatically — they're hard dependencies and required for native MCAP read/write. You don't need to install them separately, but if you ever want to upgrade them on their own (or pin a specific version), they're plain PyPI packages:
 
