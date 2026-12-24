@@ -1,5 +1,15 @@
 // Numbers and times as the dashboard writes them.
 
+// "topic", or "topics" for any number but one.
+export function noun(n: number, what: string): string {
+  return n === 1 ? what : `${what}s`
+}
+
+// "1 message", "12,345 messages".
+export function count(n: number, what: string): string {
+  return `${n.toLocaleString('en-US')} ${noun(n, what)}`
+}
+
 export function fmtValue(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
   const abs = Math.abs(v)
@@ -22,11 +32,25 @@ export function fmtSec(sec: number, spanSec = 1): string {
   return `${sec.toFixed(timeDigits(spanSec))}s`
 }
 
-// A health finding with when it happened. One about how late a topic starts
-// or how early it ends says so itself.
-export function issueText(issue: { check: string; message: string; start_sec?: number | null }): string {
-  const timed = issue.start_sec != null && issue.check !== 'topic_completeness' && !issue.message.includes(', from ')
-  return timed ? `${issue.message}, at ${fmtSec(issue.start_sec!)}` : issue.message
+interface Finding { check: string; message: string; start_sec?: number | null; end_sec?: number | null }
+
+// When a health finding happened, or null where its message says so: how late
+// a topic starts, how early it ends.
+export function issueSec(issue: Finding): number | null {
+  const says = issue.check === 'topic_completeness' || issue.message.includes(', from ')
+  return says ? null : issue.start_sec ?? null
+}
+
+export function issueText(issue: Finding): string {
+  const sec = issueSec(issue)
+  return sec === null ? issue.message : `${issue.message}, at ${fmtSec(sec)}`
+}
+
+// The finding's time with some of what's around it, to plot.
+export function issueWindow(issue: Finding): [number, number] {
+  const start = issue.start_sec ?? 0, end = Math.max(start, issue.end_sec ?? start)
+  const around = Math.max(0.5, end - start)
+  return snapWindow([Math.max(0, start - around), end + around])
 }
 
 // "14.00s – 15.20s"

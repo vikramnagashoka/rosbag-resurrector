@@ -302,6 +302,10 @@ def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> l
     return lines
 
 
+def _counted(n: int, noun: str) -> str:
+    return f"{n:,} {noun}{'' if n == 1 else 's'}"
+
+
 def summarize_rule_based(evidence: dict[str, Any]) -> str:
     """Deterministic, fully-grounded narrative built from the evidence dict.
 
@@ -313,8 +317,9 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
     lines = [
         f"In the window {w['start_sec']:.2f}s–{w['end_sec']:.2f}s "
         f"({w['duration_sec']:.2f}s of a {w['bag_duration_sec']:.1f}s bag), "
-        f"{totals['messages_in_window']:,} messages were recorded across "
-        f"{totals['active_topics']} topic(s)."
+        f"{_counted(totals['messages_in_window'], 'message')} "
+        f"{'was' if totals['messages_in_window'] == 1 else 'were'} recorded across "
+        f"{_counted(totals['active_topics'], 'topic')}."
     ]
 
     topics = evidence["topics"]
@@ -322,7 +327,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
         top = topics[0]
         rate = top["rate_in_window_hz"]
         lines.append(
-            f"Most active: {top['topic']} ({top['count_in_window']:,} msgs"
+            f"Most active: {top['topic']} ({_counted(top['count_in_window'], 'msg')}"
             + ("" if rate is None else f", {rate:.1f} Hz") + ")."
         )
         lines += _in_this_window(topics, w)
@@ -336,7 +341,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
 
     issues = evidence["health_issues"]
     if issues:
-        lines.append(f"{len(issues)} health finding(s) overlap this window:")
+        lines.append(f"{_counted(len(issues), 'health finding')} in this window:")
         for iss in issues[:5]:
             topic_str = f" [{iss['topic']}]" if iss.get("topic") else ""
             lines.append(f"  - {iss['severity'].upper()} {iss['check']}{topic_str}: {issue_text(iss)}")

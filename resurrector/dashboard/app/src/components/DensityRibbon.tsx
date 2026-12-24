@@ -11,6 +11,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api, DensityResponse } from '../api'
+import { count } from '../lib/format'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
 interface Props {
@@ -87,7 +88,7 @@ export default function DensityRibbon({
       hoverTexts.push(
         row.map(
           (c, i) =>
-            `${t}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${c} msgs`,
+            `${t}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${count(c, 'msg')}`,
         ),
       )
     }

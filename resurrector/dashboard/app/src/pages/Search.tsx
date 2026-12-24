@@ -5,6 +5,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
 import { useCliCommand } from '../lib/cliCommand'
 import { copyText } from '../lib/copyText'
+import { count } from '../lib/format'
 import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
 import { isMac } from '../notebook/CopyCommand'
 
@@ -224,7 +225,7 @@ export default function Search() {
             <div style={{ marginTop: 8, fontSize: 12, color: '#6e7681' }}>
               Currently searching across {status.indexed_bags.length} indexed
               bag{status.indexed_bags.length === 1 ? '' : 's'} (
-              {status.indexed_bags.reduce((s, b) => s + b.frame_count, 0).toLocaleString()} frames).
+              {count(status.indexed_bags.reduce((s, b) => s + b.frame_count, 0), 'frame')}).
             </div>
           )}
         </div>
@@ -284,7 +285,7 @@ function ClipCard({ hit }: { hit: ClipHit }) {
     <ResultCard hit={hit} frame={hit.peak_frame_index}>
       <div title={recordedText(hit.start_timestamp_sec)}>
         {secondsText(hit.start_offset_sec, 1)} to {secondsText(hit.end_offset_sec, 1)} ({secondsText(hit.duration_sec, 1)},{' '}
-        {hit.frame_count} frame{hit.frame_count === 1 ? '' : 's'})
+        {count(hit.frame_count, 'frame')})
       </div>
       <div>similarity {hit.avg_similarity.toFixed(3)}, best {hit.peak_similarity.toFixed(3)}</div>
     </ResultCard>

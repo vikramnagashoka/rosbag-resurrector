@@ -37,6 +37,7 @@ interface Props {
   onCursor: (cell: Cell, sec: number | null) => void
   onToggleLink: (cell: Cell) => void
   onOpenFrame: (bagId: number, topic: string, frameIndex: number) => void
+  onPlot: (topic: string, window: [number, number]) => void
 }
 
 // The clock pill in a time-based cell's header: Shared time ⇄ Own time.
@@ -73,7 +74,7 @@ export default function CellFeed(props: Props) {
   const {
     cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, frameCountFor,
     sceneTimeNs, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
-    onCursor, onToggleLink, onOpenFrame,
+    onCursor, onToggleLink, onOpenFrame, onPlot,
   } = props
 
   return (
@@ -89,7 +90,7 @@ export default function CellFeed(props: Props) {
 
         switch (cell.type) {
           case 'health':
-            body = <HealthCell bagId={bagId} onRuntime={rt} />
+            body = <HealthCell bagId={bagId} plottable={plottableTopics} onRuntime={rt} onPlot={onPlot} />
             break
           case 'plot':
             body = (

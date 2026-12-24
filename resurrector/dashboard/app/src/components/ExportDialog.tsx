@@ -4,6 +4,7 @@ import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportExtras from './ExportExtras'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
+import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
 import {
@@ -35,9 +36,9 @@ interface Props {
 // "Extras not installed" only for what installing them fixes; presets the
 // extra can't unlock on this interpreter are counted apart.
 function allExportsTitle(fixable: number, stuck: number): string {
-  if (stuck === 0) return `${fixable} preset(s) unavailable — Zarr / RLDS extras not installed.`
-  if (fixable === 0) return `${stuck} preset(s) unavailable on this interpreter.`
-  return `${fixable} preset(s) unavailable — extras not installed. ` +
+  if (stuck === 0) return `${count(fixable, 'preset')} unavailable — Zarr / RLDS extras not installed.`
+  if (fixable === 0) return `${count(stuck, 'preset')} unavailable on this interpreter.`
+  return `${count(fixable, 'preset')} unavailable — extras not installed. ` +
     `${stuck} more can't run on this interpreter.`
 }
 

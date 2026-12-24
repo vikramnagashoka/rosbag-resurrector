@@ -4,6 +4,7 @@
 // timestamp doesn't fit a JavaScript number.
 
 import type { SeriesLine, TransformPreviewResponse } from '../api'
+import { count } from './format'
 
 export interface Line extends SeriesLine {
   label: string
@@ -100,10 +101,10 @@ export function leftOutLine(leftOut: Record<string, string> | undefined, what = 
 
 // "2,001 messages", or how many points stand for them.
 export function drawnLine(total: number, downsampled: boolean, lines: Line[]): string {
-  const messages = `${total.toLocaleString('en-US')} message${total === 1 ? '' : 's'}`
+  const messages = count(total, 'message')
   if (!downsampled) return messages
   const points = Math.max(0, ...lines.map(l => l.t.length))
-  return `${messages}, drawn as ${points.toLocaleString('en-US')} points (lows and highs)`
+  return `${messages}, drawn as ${count(points, 'point')} (lows and highs)`
 }
 
 // A transform's or query's result as a line. Missing values stay gaps:

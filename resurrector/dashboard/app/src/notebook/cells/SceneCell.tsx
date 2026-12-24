@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { count } from '../../lib/format'
 import SceneCanvas from './SceneCanvas'
 
 // `scene` cell body — a live 3D render (point cloud + TF triads) sized to
@@ -21,8 +22,8 @@ export default function SceneCell({
 
   const caption = [
     topic,
-    stats ? `${stats.nPoints.toLocaleString()} pts` : null,
-    stats && stats.nFrames ? `TF ${stats.nFrames} frame${stats.nFrames === 1 ? '' : 's'}` : null,
+    stats ? count(stats.nPoints, 'pt') : null,
+    stats && stats.nFrames ? `TF ${count(stats.nFrames, 'frame')}` : null,
   ].filter(Boolean).join(' · ')
 
   return (

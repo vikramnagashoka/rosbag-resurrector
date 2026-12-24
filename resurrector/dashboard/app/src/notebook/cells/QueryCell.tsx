@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
-import { fmtSec, fmtValue } from '../../lib/format'
+import { count, fmtSec, fmtValue } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import { isMac } from '../CopyCommand'
 import LineChart from './LineChart'
@@ -141,7 +141,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
         <div className="nb-query-out">
           <div className="nb-query-scalar">
             {typeof resp.scalar === 'number' ? fmtValue(resp.scalar) : String(resp.scalar ?? 'no value')}
-            <span className="nb-plot-meta">one value for all {resp.total.toLocaleString('en-US')} messages</span>
+            <span className="nb-plot-meta">one value for {resp.total === 1 ? 'the one message' : `all ${count(resp.total, 'message')}`}</span>
           </div>
         </div>
       )}
@@ -168,7 +168,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
                   ))}
                 </tbody>
               </table>
-              <div className="nb-table-foot">The first {head.length} of {resp.total.toLocaleString('en-US')} messages.</div>
+              <div className="nb-table-foot">{resp.total === 1 ? 'The only message.' : `The first ${head.length} of ${count(resp.total, 'message')}.`}</div>
             </>
           )}
         </div>

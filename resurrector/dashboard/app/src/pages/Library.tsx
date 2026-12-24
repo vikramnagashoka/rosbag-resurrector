@@ -6,6 +6,7 @@ import ScanProgress from '../components/ScanProgress'
 import { api, Bag } from '../api'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
+import { count } from '../lib/format'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
 const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
@@ -243,7 +244,7 @@ export default function Library() {
       {scanErrors.some(e => e.kind === 'ros1_convert_unavailable') && caps?.ros1_convert && (
         <InstallBanner
           capability={caps.ros1_convert}
-          title={`${scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length} ROS 1 .bag file(s) skipped: they have to be converted to MCAP first.`}
+          title={`${count(scanErrors.filter(e => e.kind === 'ros1_convert_unavailable').length, 'ROS 1 .bag file')} skipped: they have to be converted to MCAP first.`}
           helperText={
             <>Conversion takes the <code>[ros1]</code> extra or
               the <code>mcap</code> command-line tool, and neither is here.

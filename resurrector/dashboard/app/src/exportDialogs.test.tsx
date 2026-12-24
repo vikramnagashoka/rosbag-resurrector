@@ -305,7 +305,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
   })
 
   it('explains an rlds preset pip cannot fix and offers no install command', async () => {
-    // Would catch: "1 preset(s) unavailable — Zarr / RLDS extras not
+    // Would catch: "1 preset unavailable — Zarr / RLDS extras not
     // installed." plus a copy block for the [all-exports] command, and an
     // "rlds (extras not installed)" option, on an interpreter where running
     // that command can't make RLDS work.
@@ -345,7 +345,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
     renderDialog(Dialog)
 
     expect(await screen.findByText(ALL_EXPORTS_CMD)).toBeInTheDocument()
-    expect(document.body).toHaveTextContent(/1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\./)
+    expect(document.body).toHaveTextContent(/1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\./)
     const rlds = await presetOption('rlds')
     expect(rlds.disabled).toBe(true)
     expect(rlds.textContent).toBe('rlds (extras not installed)')

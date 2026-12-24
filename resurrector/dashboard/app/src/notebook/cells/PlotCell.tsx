@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, ExplainResult, TopicSeriesResponse } from '../../api'
-import { fmtValue, fmtWindow } from '../../lib/format'
+import { count, fmtValue, fmtWindow } from '../../lib/format'
 import { drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
@@ -176,8 +176,8 @@ export default function PlotCell({
               <ExplainNote result={explain} className="nb-explain-note" />
               <div className="nb-explain-body">{explain.narrative}</div>
               <div className="nb-explain-evidence">
-                {explain.evidence.totals.messages_in_window.toLocaleString()} msgs ·{' '}
-                {explain.evidence.totals.active_topics} active topics
+                {count(explain.evidence.totals.messages_in_window, 'msg')} ·{' '}
+                {count(explain.evidence.totals.active_topics, 'active topic')}
               </div>
               <FirstFew items={explain.evidence.health_issues} count={3} what="findings">
                 {(h, i) => (

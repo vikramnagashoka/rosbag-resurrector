@@ -2,12 +2,20 @@ import React from 'react'
 
 interface Props {
   score: number | null
+  empty?: boolean   // no messages, so nothing to score: the server's 0 isn't a bad mark
   size?: 'small' | 'medium' | 'large'
 }
 
-export default function HealthBadge({ score, size = 'medium' }: Props) {
-  if (score === null || score === undefined) {
-    return <span style={{ color: '#8b949e', fontSize: '13px' }}>?</span>
+export default function HealthBadge({ score, empty = false, size = 'medium' }: Props) {
+  if (empty || score === null || score === undefined) {
+    return (
+      <span
+        title={empty ? 'No messages to score' : 'Not scored yet: the health report shows its score'}
+        style={{ color: '#8b949e', fontSize: size === 'small' ? '11px' : '13px', whiteSpace: 'nowrap' }}
+      >
+        {empty ? 'EMPTY' : 'NOT SCORED'}
+      </span>
+    )
   }
 
   let bg: string

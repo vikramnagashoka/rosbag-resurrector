@@ -15,6 +15,7 @@ import { buildCatalog, matchCommands, CommandEntry } from './commands'
 import CommandPalette, { PALETTE_ROWS, paletteRowId } from './CommandPalette'
 import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
+import { count } from '../lib/format'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
@@ -338,7 +339,7 @@ export default function NotebookWorkspace() {
   // Only for notebooks the user made; a bag's own stays with its bag.
   function deleteNotebook(nb: Notebook) {
     const n = nb.cells.length
-    if (n && !window.confirm(`Delete “${nb.title}” and its ${n} cell${n === 1 ? '' : 's'}?`)) return
+    if (n && !window.confirm(`Delete “${nb.title}” and its ${count(n, 'cell')}?`)) return
     forgetNotebook(nb)
     saved.current?.notebooks.delete(nb.id)
     const rest = notebooks.filter(x => x.id !== nb.id)
@@ -514,7 +515,7 @@ export default function NotebookWorkspace() {
         </div>
         <div className="nb-item-file" title={nb.bagPath}>{nb.bag}{nb.missing && ' · file missing'}</div>
         <div className="nb-item-row">
-          <span className="nb-item-cells">{nb.cells.length} cell{nb.cells.length === 1 ? '' : 's'}</span>
+          <span className="nb-item-cells">{count(nb.cells.length, 'cell')}</span>
           {folders.length > 0 && (
             <select
               className="nb-move-select"
@@ -768,7 +769,7 @@ export default function NotebookWorkspace() {
                   {active.health.label}
                 </span>
                 <span className="nb-duration">
-                  {active.durationLabel} · {active.topicCount} topics · {active.messageCount.toLocaleString()} msgs
+                  {active.durationLabel} · {count(active.topicCount, 'topic')} · {count(active.messageCount, 'msg')}
                 </span>
               </div>
             )}
@@ -835,7 +836,7 @@ export default function NotebookWorkspace() {
                 {active.bagPath && (
                   <div className="nb-bagpick-sub">
                     It was made with <strong>{active.bagPath}</strong>, which isn’t in this library.
-                    {active.cells.length > 0 && ` Its ${active.cells.length} cell${active.cells.length === 1 ? '' : 's'} run again on the bag you pick.`}
+                    {active.cells.length > 0 && ` Its ${count(active.cells.length, 'cell')} run again on the bag you pick.`}
                   </div>
                 )}
                 <div className="nb-bagpick-sub">
@@ -888,7 +889,7 @@ export default function NotebookWorkspace() {
                           <span className="nb-dot" title={health.title} style={{ background: TIER_VARS[health.tier].color }} />
                           <span className="nb-bagpick-name">{bagLabel(b)}</span>
                           <span className="nb-bagpick-meta">
-                            {b.missing ? 'file missing' : `${b.topics.length} topics · ${b.message_count.toLocaleString()} msgs`}
+                            {b.missing ? 'file missing' : `${count(b.topics.length, 'topic')} · ${count(b.message_count, 'msg')}`}
                           </span>
                         </button>
                       )
@@ -943,6 +944,7 @@ export default function NotebookWorkspace() {
                 onCursor={moveCursor}
                 onToggleLink={toggleLink}
                 onOpenFrame={openFrame}
+                onPlot={(topic, window) => appendCell({ id: nextCellId(), type: 'plot', topic, window })}
               />
             )}
           </div>

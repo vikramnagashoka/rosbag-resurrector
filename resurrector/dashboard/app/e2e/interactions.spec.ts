@@ -1387,7 +1387,7 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
   await expect(rlds).toHaveAttribute('title', RLDS_NO_WHEEL_REASON)
   await expect(rlds).not.toContainText('extras not installed')
   await expect(modal).not.toContainText('extras not installed')
-  await expect(modal).not.toContainText('need the Zarr / RLDS extras')
+  await expect(modal).not.toContainText('the Zarr / RLDS extras')
   // No copy block or <code> line holding the bare command.
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toHaveCount(0)
   await expect(modal.getByRole('button', { name: 'Copy' })).toHaveCount(0)
@@ -1401,7 +1401,7 @@ async function expectPipOfferedForRlds(modal: Locator) {
   await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toBeVisible()
   await expect(modal.getByText(
-    /^1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\.$/,
+    /^1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\.$/,
   )).toBeVisible()
   await expect(rlds).toHaveAttribute('disabled', '')
   await expect(rlds).toHaveText('rlds (extras not installed)')
@@ -1410,7 +1410,7 @@ async function expectPipOfferedForRlds(modal: Locator) {
 
 test.describe('Export dialog when pip cannot install tensorflow', () => {
   test('notebook dialog says why rlds is off instead of offering pip', async ({ page }) => {
-    // Would catch: the notebook dialog showing "1 preset(s) need the Zarr /
+    // Would catch: the notebook dialog showing "1 preset needs the Zarr /
     // RLDS extras." with the [all-exports] command, and "rlds (extras not
     // installed)", on Python 3.14 where that command can't install
     // tensorflow; the backend's unavailable_reason never reaching the UI.

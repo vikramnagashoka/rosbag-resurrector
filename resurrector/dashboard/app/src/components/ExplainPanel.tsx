@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
-import { fmtSec, fmtWindow, issueText } from '../lib/format'
+import { count, fmtSec, fmtWindow, issueText } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { ExplainNote } from './ExplainNote'
 
@@ -112,8 +112,8 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
             </div>
 
             <h3 style={{ fontSize: 13, color: '#8b949e', margin: '0 0 8px' }}>
-              Evidence ({result.evidence.totals.messages_in_window.toLocaleString()} msgs,{' '}
-              {result.evidence.totals.active_topics} active topics)
+              Evidence ({count(result.evidence.totals.messages_in_window, 'msg')},{' '}
+              {count(result.evidence.totals.active_topics, 'active topic')})
             </h3>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
               <thead>

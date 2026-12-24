@@ -7,7 +7,7 @@ import ExportFailure from '../../components/ExportFailure'
 import ExportLeftovers from '../../components/ExportLeftovers'
 import NewVersion from '../../components/NewVersion'
 import VersionContents from '../../components/VersionContents'
-import { fmtWhen } from '../../lib/format'
+import { count, fmtWhen } from '../../lib/format'
 import CopyCommand from '../CopyCommand'
 
 // Warm-themed port of the classic Datasets page. Same workflow (list /
@@ -89,7 +89,7 @@ export default function DatasetsPage() {
                 <button className="nb-ds-open" aria-pressed={selected?.id === d.id} onClick={() => ds.select(d.name)}>
                   <span className="nb-ds-name">{d.name}</span>
                   {d.description && <span className="nb-ds-desc">{d.description}</span>}
-                  <span className="nb-ds-meta">{d.versions?.length || 0} version(s)</span>
+                  <span className="nb-ds-meta">{count(d.versions?.length ?? 0, 'version')}</span>
                 </button>
                 <button
                   className="nb-ds-del" aria-label={`Delete ${d.name}`} title="Delete dataset"

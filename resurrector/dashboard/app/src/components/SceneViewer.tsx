@@ -68,6 +68,7 @@ import {
   SceneMarker,
   SceneTopics,
 } from '../api'
+import { count } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useLatest } from '../lib/useLatest'
 import { resolveFramePoses, posesCentroid } from './sceneMath'
@@ -627,7 +628,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
         </label>
         {tree && (
           <span style={{ color: '#8b949e' }}>
-            {tree.frames.length} frames · {tree.dynamic_count} dynamic + {tree.static_count} static
+            {count(tree.frames.length, 'frame')} · {tree.dynamic_count} dynamic + {tree.static_count} static
           </span>
         )}
         {tf.loading && <span style={{ color: '#8b949e' }}>(loading…)</span>}

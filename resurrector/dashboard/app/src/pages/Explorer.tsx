@@ -21,7 +21,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
-import { fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
+import { count, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
   Line, defaultColumn, drawnLine, leftOutLine, shownLines, signalsFirst, toLines,
 } from '../lib/plotSeries'
@@ -232,8 +232,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
         <div style={{ minWidth: 0 }}>
           <h1 title={bag.path} style={{ fontSize: '24px', fontWeight: 600, overflowWrap: 'anywhere' }}>{bagLabel(bag)}</h1>
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
-            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} |{' '}
-            {bag.message_count?.toLocaleString()} messages
+            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
@@ -307,7 +306,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
           >
             View Health Report
           </Link>
-          <HealthBadge score={bag.health_score} />
+          <HealthBadge score={bag.health_score} empty={bag.message_count === 0} />
         </div>
       </div>
 
@@ -850,7 +849,7 @@ function TopicList({ topics, undecodable, selected, onSelect }: {
               {topic.name}
             </div>
             <div style={{ fontSize: '12px', color: '#8b949e', overflowWrap: 'anywhere' }}>
-              {topic.message_type} | {topic.message_count.toLocaleString()} msgs
+              {topic.message_type} | {count(topic.message_count, 'msg')}
               {undecodable.includes(topic.name) && ' | no decoder'}
             </div>
           </button>

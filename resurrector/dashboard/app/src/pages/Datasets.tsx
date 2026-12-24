@@ -6,7 +6,7 @@ import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from '../components/Expor
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from '../components/ExportLeftovers'
 import NewVersion from '../components/NewVersion'
 import VersionContents from '../components/VersionContents'
-import { fmtWhen } from '../lib/format'
+import { count, fmtWhen } from '../lib/format'
 
 const fieldStyle: React.CSSProperties = {
   width: '100%',
@@ -188,7 +188,7 @@ export default function Datasets() {
                 >
                   <strong style={{ display: 'block', color: '#58a6ff', fontSize: 14 }}>{d.name}</strong>
                   {d.description && <span style={{ display: 'block', marginTop: 4 }}>{d.description}</span>}
-                  <span style={{ display: 'block', fontSize: 11, marginTop: 4 }}>{d.versions?.length || 0} version(s)</span>
+                  <span style={{ display: 'block', fontSize: 11, marginTop: 4 }}>{count(d.versions?.length ?? 0, 'version')}</span>
                 </button>
                 <button
                   aria-label={`Delete ${d.name}`}

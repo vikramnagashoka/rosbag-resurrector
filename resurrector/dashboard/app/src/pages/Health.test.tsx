@@ -58,7 +58,8 @@ it('gives the time of an issue from the start of the bag', async () => {
     topic_scores: {},
   })
   render(page)
-  expect(await screen.findByText('5.00s')).toBeTruthy()
+  // Would also catch: a time that leads nowhere.
+  expect((await screen.findByText('5.00s')).getAttribute('href')).toBe('/classic/bag/1?topic=%2Fimu%2Fdata&start=4.5&end=5.5')
   expect(screen.queryByText(/1700000005/)).toBeNull()
 })
 

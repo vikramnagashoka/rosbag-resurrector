@@ -1,4 +1,5 @@
 import React from 'react'
+import { count } from '../lib/format'
 
 interface Topic {
   name: string
@@ -43,7 +44,7 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
         return (
           <div
             key={topic.name}
-            title={`${topic.name}: ${topic.message_count.toLocaleString()} messages`}
+            title={`${topic.name}: ${count(topic.message_count, 'message')}`}
             onClick={() => onSelectTopic(topic.name)}
             style={{
               display: 'flex',

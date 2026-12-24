@@ -18,6 +18,7 @@ import {
   TransformPreviewResponse,
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
+import { count } from '../lib/format'
 import { resultLine } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
 import { useDialog } from '../lib/useDialog'
@@ -276,7 +277,7 @@ export default function TransformEditor({
             <div style={{ color: '#e1e4e8', fontSize: 13, padding: 8 }}>
               {preview.label} = {String(preview.scalar ?? 'no value')}
               <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
-                One value for all {preview.total.toLocaleString()} messages, so there is no line to add.
+                One value for {preview.total === 1 ? 'the one message' : `all ${count(preview.total, 'message')}`}, so there is no line to add.
               </div>
             </div>
           ) : line && !canSave ? (
