@@ -470,6 +470,24 @@ def test_ci_gate_contract_example_loads_and_checks(demo, tmp_path):
 # ---------------------------------------------------------------- tests: generated parts
 
 
+def test_ci_gate_says_which_json_has_the_times(tmp_path):
+    # Would catch: sending the agent from `health --json` to health_check for
+    # times that the JSON has.
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    says = _flat(parse("resurrector-ci-gate")[2])
+    assert "in tool results and in `resurrector health --json`" in says and "`qc` issues carry no times" in says
+    bag = generate_bag(tmp_path / "gap.mcap", BagConfig(time_gap=True, gap_topic="/imu/data", gap_start_sec=4.0))
+    health, qc = (json.loads(CliRunner().invoke(app, [c, str(bag), "--json", "-"]).stdout) for c in ("health", "qc"))
+    [gap] = [i for i in health[str(bag)]["issues"] if i["topic"] == "/imu/data"]
+    assert gap["start_sec"] == pytest.approx(4.0, abs=0.1)
+    [checked] = qc["bags"]
+    assert checked["issues"] and not any("sec" in key or "time" in key for i in checked["issues"] for key in i)
+
+
 def test_references_are_current():
     # Would catch: a tool renamed, an argument or default changed, or a cap
     # changed without regenerating the reference the skills link to.
