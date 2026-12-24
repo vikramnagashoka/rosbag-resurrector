@@ -821,6 +821,24 @@ test.describe('Index open in another process', () => {
       await expect(page.getByText(empty)).toHaveCount(0)
     })
   }
+
+  test('/n says so once, offers nothing to start, and loads when it is free again', async ({ page }) => {
+    // Would catch: "it's done.. Reload the page" beside "Start your analysis",
+    // with no bag to start on.
+    let held = true
+    await page.route(/\/api\/bags(\?.*)?$/, route => held
+      ? route.fulfill({ status: 503, json: { detail: { kind: 'index_busy', message: HELD } } })
+      : route.continue())
+    await page.goto('/n')
+    await expect(page.getByRole('alert')).toHaveText(['Couldn’t read the library' + HELD + 'Try again'])
+    await expect(page.getByText(/Start your analysis|No indexed bags yet/)).toHaveCount(0)
+    await expect(page.getByTitle('Add notebook or folder')).toBeDisabled()
+    held = false
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(page.locator('.nb-list-item').first()).toBeVisible()
+    await expect(page.getByText('Start your analysis')).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+  })
 })
 
 test.describe('Frame search results', () => {

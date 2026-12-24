@@ -312,30 +312,46 @@ class FieldStats:
 
     count: int = 0       # finite values, the ones the statistics cover
     infinite: int = 0
-    mean: float = 0.0
+    base: int = 0        # what the mean counts from: 2**62 + 1 isn't a float64
+    offset: float = 0.0
     m2: float = 0.0
     min: float = math.inf
     max: float = -math.inf
+
+    @property
+    def mean(self) -> float:
+        return self.base + self.offset
 
     @property
     def std(self) -> float:
         """Population standard deviation (divides by ``count``)."""
         return math.sqrt(self.m2 / self.count) if self.count else math.nan
 
-    def add(self, values: np.ndarray) -> None:
-        """Fold in float64 ``values``; NaN is a missing value."""
+    def add_integers(self, values: pl.Series) -> None:
+        """Fold in 64-bit integers exactly: as steps up from the lowest one."""
+        values = values.drop_nulls()
+        if len(values):
+            low = int(values.min())
+            # Wraps around twice and lands right, even over the full range.
+            steps = values.to_numpy().astype(np.uint64) - np.uint64(low % 2**64)
+            self.add(steps.astype(np.float64), base=low)
+
+    def add(self, values: np.ndarray, base: int = 0) -> None:
+        """Fold in float64 ``values``, counted from ``base``; NaN is a missing value."""
         self.infinite += int(np.isinf(values).sum())
         values = values[np.isfinite(values)]
         n = len(values)
         if not n:
             return
+        if not self.count:
+            self.base = base
         mean = float(values.mean())
-        total, delta = self.count + n, mean - self.mean
+        total, delta = self.count + n, (base - self.base) + (mean - self.offset)
         self.m2 += float(((values - mean) ** 2).sum()) + delta * delta * self.count * n / total
-        self.mean += delta * n / total
+        self.offset += delta * n / total
         self.count = total
-        self.min = min(self.min, float(values.min()))
-        self.max = max(self.max, float(values.max()))
+        self.min = min(self.min, base + float(values.min()))
+        self.max = max(self.max, base + float(values.max()))
 
 
 def stream_field_stats(
@@ -355,7 +371,11 @@ def stream_field_stats(
         messages += chunk.height
         for col in chunk.columns:
             if col != time_col and _plottable(chunk.schema[col]):
-                stats.setdefault(col, FieldStats()).add(_values(chunk, col))
+                field = stats.setdefault(col, FieldStats())
+                if chunk.schema[col] in (pl.Int64, pl.UInt64):
+                    field.add_integers(chunk[col])
+                else:
+                    field.add(_values(chunk, col))
     return messages, stats
 
 

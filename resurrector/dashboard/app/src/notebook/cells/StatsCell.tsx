@@ -48,8 +48,8 @@ export default function StatsCell({
       </div>
     )
   }
-  // Only worth a column when some field lacks values somewhere.
-  const gaps = fields.some(f => f.missing || f.infinite)
+  // Only worth a column when some field has them.
+  const missing = fields.some(f => f.missing), infinite = fields.some(f => f.infinite)
 
   return (
     <div>
@@ -58,7 +58,8 @@ export default function StatsCell({
           <thead>
             <tr>
               <th>field</th><th>count</th><th>min</th><th>mean</th><th>max</th><th>σ</th>
-              {gaps && <th title="Messages without a finite value for the field: absent, NaN or infinite">no value</th>}
+              {infinite && <th title="Infinite values, which the other numbers leave out">infinite</th>}
+              {missing && <th title="Messages without a value for the field: absent or NaN">no value</th>}
             </tr>
           </thead>
           <tbody>
@@ -70,7 +71,8 @@ export default function StatsCell({
                 <td>{fmtValue(f.mean, spread(f))}</td>
                 <td>{fmtValue(f.max, spread(f))}</td>
                 <td>{fmtValue(f.std, f.std ?? 0)}</td>
-                {gaps && <td>{(f.missing + f.infinite).toLocaleString('en-US')}</td>}
+                {infinite && <td>{f.infinite.toLocaleString('en-US')}</td>}
+                {missing && <td>{f.missing.toLocaleString('en-US')}</td>}
               </tr>
             ))}
           </tbody>

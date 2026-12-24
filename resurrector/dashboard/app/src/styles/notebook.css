@@ -381,7 +381,7 @@
 /* .nb-btn:hover outranks .nb-btn-accent, so restate the fill: without it a
    hovered accent button turned near-white under its white label. */
 .nb-btn-accent:hover { background: var(--nb-accent); filter: brightness(1.05); }
-.nb-btn:disabled, .nb-chip:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
+.nb-btn:disabled, .nb-chip:disabled, .nb-new-btn:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
 
 /* ----------------------------------------------------------------- Feed */
 .nb-feed { flex: 1; overflow-y: auto; }

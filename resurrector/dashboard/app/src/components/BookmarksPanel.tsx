@@ -8,7 +8,7 @@
 // one is the parent's: the same dialog opens from a click on the chart.
 
 import React, { useMemo, useState } from 'react'
-import { api, Annotation } from '../api'
+import { api, Annotation, ApiError } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
 interface Props {
@@ -47,7 +47,11 @@ export default function BookmarksPanel({
   }, [annotations, search])
 
   async function handleDelete(id: number) {
-    const r = await runWithToast(toast, () => api.deleteAnnotation(id))
+    // One that's gone already, deleted in another tab or by a script, is deleted.
+    const r = await runWithToast(toast, () => api.deleteAnnotation(id).catch(e => {
+      if (e instanceof ApiError && e.status === 404) return { deleted: id }
+      throw e
+    }))
     if (r) {
       onAnnotationsChanged(now => now.filter(a => a.id !== id))
       toast.push('info', 'Bookmark deleted')

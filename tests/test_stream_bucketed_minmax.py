@@ -12,6 +12,7 @@ the dashboard plot endpoint. It must:
 from __future__ import annotations
 
 import math
+import statistics
 
 import numpy as np
 import polars as pl
@@ -259,6 +260,25 @@ class TestFieldStats:
         assert v.mean == pytest.approx(df["v"].mean(), rel=1e-12)
         assert v.std == pytest.approx(df["v"].std(ddof=0), rel=1e-6)
         assert stats["flag"].mean == pytest.approx(df["flag"].mean())
+
+    @pytest.mark.parametrize("base, dtype", [
+        (2**62, pl.Int64), (-(2**63), pl.Int64), (2**64 - 5_000, pl.UInt64), (-500, pl.Int64)])
+    def test_integers_past_float64_are_exact(self, base, dtype):
+        # Would catch: a sigma of 733 for values whose sigma is 289, because
+        # float64 only holds every 1,024th integer near 2**62.
+        steps = np.random.default_rng(5).integers(0, 1001, 4_000).tolist()
+        df = pl.DataFrame({"timestamp_ns": np.arange(4_000),
+                           "v": pl.Series([base + s for s in steps], dtype=dtype)})
+        _, stats = stream_field_stats(_chunks(df, 13))
+        v = stats["v"]
+        assert v.std == pytest.approx(statistics.pstdev(steps), rel=1e-9)
+        assert v.mean == pytest.approx(base + statistics.fmean(steps), rel=1e-15)
+        assert (v.min, v.max) == (float(base + min(steps)), float(base + max(steps)))
+
+    def test_the_whole_integer_range(self):
+        df = pl.DataFrame({"timestamp_ns": [0, 1, 2], "v": [-(2**63), None, 2**63 - 1]})
+        v = stream_field_stats([df])[1]["v"]
+        assert (v.count, v.std, v.min, v.max) == (2, 2.0**63, -(2.0**63), 2.0**63)
 
     def test_missing_and_infinite_values_are_left_out(self):
         df = pl.DataFrame({"timestamp_ns": range(5), "v": [1.0, None, float("nan"), float("inf"), 3.0]})

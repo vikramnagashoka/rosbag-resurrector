@@ -97,6 +97,7 @@ export default function NotebookWorkspace() {
   const [paletteRow, setPaletteRow] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [loads, setLoads] = useState(0)   // tries at loading the bags
   // False once the browser refuses to keep notebooks (blocked or full).
   const [storageOk, setStorageOk] = useState(true)
   // Real system status for the rail footer (replaces the old fake bars).
@@ -128,6 +129,7 @@ export default function NotebookWorkspace() {
 
   useEffect(() => {
     let cancelled = false
+    setLoading(true); setLoadError(null)
     api.listBags()
       .then(loaded => {
         if (cancelled) return
@@ -143,7 +145,7 @@ export default function NotebookWorkspace() {
       .catch(e => { if (!cancelled) setLoadError(String(e?.message ?? e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [])
+  }, [loads])
 
   // Save what changed as it changes: leaving the page needs no goodbye.
   useEffect(() => {
@@ -622,6 +624,7 @@ export default function NotebookWorkspace() {
               title="Add notebook or folder"
               aria-haspopup="menu"
               aria-expanded={addMenuOpen}
+              disabled={loadError !== null}
               onClick={() => setAddMenuOpen(o => !o)}
             >+</button>
             {addMenuOpen && (
@@ -674,11 +677,6 @@ export default function NotebookWorkspace() {
         )}
 
         <div className="nb-list" ref={listRef}>
-          {loadError && (
-            <div className="nb-rail-note" role="alert">
-              Couldn’t load your bags: {loadError}. Reload the page to try again.
-            </div>
-          )}
           {!storageOk && (
             <div className="nb-rail-note" role="alert">
               This browser isn’t saving notebooks (site storage is blocked or full).
@@ -875,8 +873,10 @@ export default function NotebookWorkspace() {
             {linkProblem && <div className="nb-rail-note" role="alert">{linkProblem}</div>}
             {activeBag?.missing && (
               <div className="nb-rail-note" role="alert">
-                There’s no file at {activeBag.path} any more, so its cells can’t load. Put it back,
-                or <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
+                There’s no file at {activeBag.path} any more, so its cells can’t load. Put it back, or if you moved
+                it, <button className="nb-decoder-link" onClick={() => setScanOpen(true)}>scan the folder it’s in now</button>:
+                it keeps this notebook, its tags and its notes. To drop all of
+                them, <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
               </div>
             )}
             {activeBagId != null && activeBag && !activeBag.missing && (
@@ -971,7 +971,13 @@ export default function NotebookWorkspace() {
                   </>
                 )}
               </div>
-            ) : !active && notebookId && !loading && !loadError ? (
+            ) : loadError ? (
+              <div className="nb-empty" role="alert">
+                <div className="nb-empty-title">Couldn’t read the library</div>
+                <div className="nb-empty-sub" style={{ marginBottom: 14 }}>{loadError}</div>
+                <button className="nb-btn nb-btn-accent" onClick={() => setLoads(n => n + 1)}>Try again</button>
+              </div>
+            ) : !active && notebookId && !loading ? (
               <div className="nb-empty">
                 <div className="nb-empty-title">This browser has no notebook “{notebookId}”</div>
                 <div className="nb-empty-sub">
@@ -984,7 +990,7 @@ export default function NotebookWorkspace() {
                 <div className="nb-empty-title">Reading your bags</div>
                 <div className="nb-empty-sub">The first one opens here once it’s read.</div>
               </div>
-            ) : !active && !loading && !loadError ? (
+            ) : !active && !loading ? (
               <div className="nb-empty">
                 <div className="nb-empty-title">Your library has no bags yet</div>
                 <div className="nb-empty-sub" style={{ marginBottom: 14 }}>
@@ -998,7 +1004,9 @@ export default function NotebookWorkspace() {
                 <div className="nb-empty-title">This bag is empty</div>
                 <div className="nb-empty-sub">It has no messages, so there is nothing to plot or export.</div>
               </div>
-            ) : !active || active.cells.length === 0 ? (
+            ) : !active ? (
+              <div className="nb-empty">Loading your bags…</div>
+            ) : active.cells.length === 0 ? (
               <div className="nb-empty">
                 <div className="nb-empty-title">Start your analysis</div>
                 <div className="nb-empty-sub">
@@ -1007,6 +1015,8 @@ export default function NotebookWorkspace() {
               </div>
             ) : (
               <CellFeed
+                // Scanned again after it moved, changed or came back: the cells ask again.
+                key={`${activeBag?.path} ${activeBag?.fingerprint} ${activeBag?.missing}`}
                 cells={active.cells}
                 bagId={active.bagId}
                 allBags={bags}

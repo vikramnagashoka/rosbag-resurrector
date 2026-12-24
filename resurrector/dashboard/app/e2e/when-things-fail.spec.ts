@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 import { addCopies, knownBag, listBags, removeCopies } from './knownBag'
@@ -75,6 +75,31 @@ test.describe('A bag that can’t be opened', () => {
       await removeBags(request, 'moved')
     }
   })
+})
+
+test('a moved bag comes back with its notebook when its new folder is scanned', async ({ page, request }) => {
+  // Would catch: "Put it back, or remove it from the library" as the only
+  // ways out, one of which deletes its tags, notes and notebook, or cells that
+  // still say the file is gone after the scan.
+  const [was] = await addBags(request, 'before-move', ['wandered.mcap'])
+  try {
+    await page.goto(`/n/nb-bag-${was.id}`)
+    await page.locator('.nb-cmd-input').fill('bf["/ramp"].stats()')
+    await page.locator('.nb-cmd-input').press('Enter')
+    await expect(page.locator('.nb-table')).toContainText('2,001')
+    mkdirSync(join(bag.root, 'after-move'), { recursive: true })
+    renameSync(was.path, join(bag.root, 'after-move', 'wandered.mcap'))
+    await page.reload()
+    await page.getByRole('button', { name: 'scan the folder it’s in now' }).click()
+    await page.getByPlaceholder('/path/to/bags').fill(join(bag.root, 'after-move'))
+    await page.getByRole('button', { name: 'Scan + import all' }).click()
+    await expect(page.locator('.nb-feed').getByText('There’s no file at')).toHaveCount(0)
+    await expect(page.locator('.nb-title')).toHaveText('wandered')
+    await expect(page.locator('.nb-table')).toContainText('2,001')
+  } finally {
+    await removeBags(request, 'before-move')
+    await removeBags(request, 'after-move')
+  }
 })
 
 test('the notebook takes a missing bag out of the library, and its notebook with it', async ({ page, request }) => {

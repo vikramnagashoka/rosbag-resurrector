@@ -64,7 +64,7 @@ export default function Explorer() {
     return (
       <PageProblem
         title={`${bagLabel(bag)}: file missing`}
-        message={`It isn't at ${bag.path} any more. Move it back and try again, or remove it in the Library.`}
+        message={`It isn't at ${bag.path} any more. Put it back and try again, or scan the folder it's in now. To drop it, remove it in the Library.`}
         onRetry={retry}
       />
     )

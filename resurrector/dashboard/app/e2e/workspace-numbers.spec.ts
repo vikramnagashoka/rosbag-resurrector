@@ -42,6 +42,16 @@ test('values that differ are written apart', async ({ page, request }) => {
   })
 })
 
+test('statistics count infinite values apart from missing ones', async ({ page, request }) => {
+  // Would catch: 20 messages with "no value", 10 of which hold infinity.
+  await withBag(request, root, 'hard_numbers', 'dropouts', async ({ id }) => {
+    await page.goto(`/n/nb-bag-${id}`)
+    const cell = await run(page, 'bf["/dropouts"].stats()')
+    await expect(cell.getByRole('columnheader')).toHaveText(['field', 'count', 'min', 'mean', 'max', 'σ', 'infinite', 'no value'])
+    await expect(cell.getByRole('row', { name: /^data/ }).getByRole('cell')).toHaveText(['data', '81', '1.500', '1.500', '1.500', '0', '10', '10'])
+  })
+})
+
 test('the derivative of a steady slope is a flat line', async ({ page, request }) => {
   // Would catch: rounding in the thirteenth digit drawn as noise over the
   // whole height, between two ends that both read 0.3000.

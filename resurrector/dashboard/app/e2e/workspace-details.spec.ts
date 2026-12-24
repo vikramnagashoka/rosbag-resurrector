@@ -201,7 +201,7 @@ test.describe('Notebook', () => {
     await page.locator('.nb-cmd-input').press('Enter')
     const why = page.locator('.nb-cell').getByRole('alert')
     await expect(why).toHaveText('its data from 14 s to 20 s is damaged')
-    await expect(why).toHaveCSS('border-top-color', 'rgb(199, 92, 75)')
+    await expect(why).toHaveCSS('border-top-color', 'rgb(176, 74, 58)')
   })
 
   test('an uploaded bag gets one notebook, in view, and says which file was refused', async ({ page, request }) => {

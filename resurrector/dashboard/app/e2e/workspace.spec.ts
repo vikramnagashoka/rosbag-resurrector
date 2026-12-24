@@ -326,7 +326,7 @@ test.describe('notebook: around the cells', () => {
       'Not scored yet: a Health report shows its score', 'Empty: this bag has no messages to score']
     const dots = (scope: string) => page.locator(`${scope} .nb-dot`).evaluateAll(all =>
       all.map(el => ({ title: (el as HTMLElement).title, color: getComputedStyle(el).backgroundColor })))
-    const good = 'rgb(47, 143, 95)', bad = 'rgb(199, 92, 75)', none = 'rgb(107, 100, 87)'
+    const good = 'rgb(39, 119, 79)', bad = 'rgb(176, 74, 58)', none = 'rgb(107, 100, 87)'
     const expected = [good, bad, none, none].map((color, i) => ({ title: titles[i], color }))
 
     await page.goto('/n/nb-bag-9003')
@@ -716,6 +716,23 @@ test.describe('classic Explorer', () => {
       await bookmark(name).click()
       await expect(bookmark(name)).toHaveCount(0)
     }
+  })
+
+  test('a bookmark deleted in another tab can be cleared here', async ({ page, context }) => {
+    // Would catch: "Annotation not found" on every try, and the bookmark on
+    // the page until a reload.
+    await page.request.post(`/api/bags/${bag.id}/annotations`, { data: { t_sec: 4, text: 'twice', topic: '/ramp' } })
+    const other = await context.newPage()
+    for (const tab of [page, other]) {
+      await plot(tab, '/ramp')
+      await expect(tab.locator('.explorer-bookmarks')).toContainText('twice')
+    }
+    for (const tab of [page, other]) {
+      await tab.getByRole('button', { name: 'Delete bookmark twice' }).click()
+      await expect(tab.locator('.explorer-bookmarks')).not.toContainText('twice')
+      await expect(tab.getByText('Bookmark deleted')).toBeVisible()
+    }
+    await other.close()
   })
 
   test('axe finds no accessibility violations in the Explorer and its dialogs', async ({ page }) => {
