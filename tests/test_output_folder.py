@@ -797,17 +797,69 @@ class TestNothingHalfWritten:
         assert "Traceback" not in r.output and not isinstance(r.exception, PermissionError)
         assert not list(locked.iterdir())
 
-    def test_what_a_kill_9_left_is_swept_after_a_day(self, tmp_path):
-        old, new = tmp_path / ".resurrector-partial-aaa", tmp_path / ".resurrector-partial-bbb"
-        for p in (old, new):
+    @pytest.mark.parametrize("locks", [pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="flock")), False])
+    def test_what_a_kill_9_left_goes_with_the_next_export(self, tmp_path, monkeypatch, locks):
+        """All of a 50 GB export stayed in a hidden folder that nothing told
+        you of, for a day. Without locks that is still so: the export may be
+        running."""
+        old, new, running = (tmp_path / f".resurrector-partial-{name}" for name in ("aaa", "bbb", "ccc"))
+        for p in (old, new, running):
             p.mkdir()
             (p / "x.parquet").write_text("half")
         long_ago = time.time() - 2 * 24 * 3600
         for p in (old / "x.parquet", old):
             os.utime(p, (long_ago, long_ago))
+        if not locks:
+            def flock(*args):
+                raise OSError(errno.ENOTSUP, "Operation not supported")
+
+            if os.name != "nt":
+                monkeypatch.setattr(folder_lock.fcntl, "flock", flock)
+        in_use = folder_lock.InUse(running)
         _put(tmp_path, {"a.csv": "1"})
-        assert not old.exists()
-        assert new.exists()  # maybe another export, running now
+        assert not old.exists() and new.exists() is not locks and running.exists()
+        in_use.end()
+
+    @pytest.mark.skipif(os.name == "nt", reason="flock")
+    def test_a_running_export_is_not_swept(self, tmp_path):
+        """However long it hasn't written anything."""
+        with output_folder(tmp_path, ["a.csv"], overwrite=True) as folder:
+            (folder / "a.csv").write_text("1")
+            long_ago = time.time() - 2 * 24 * 3600
+            for p in (folder / "a.csv", folder, folder.parent):
+                os.utime(p, (long_ago, long_ago))
+            _put(tmp_path, {"b.csv": "2"})
+            assert folder.exists()
+        assert _names(tmp_path) == ["a.csv"]
+
+    @pytest.mark.parametrize("command", [["export", "-t", IMU, "-f", "csv"], ["export-frames", "-t", "/camera/rgb"]])
+    @pytest.mark.parametrize("here", [".", "./"])
+    def test_into_the_folder_you_are_in(self, bag, tmp_path, monkeypatch, command, here):
+        """`-o .`: "PosixPath('.') has an empty name"."""
+        monkeypatch.chdir(tmp_path)
+        r = CliRunner().invoke(cli, [command[0], str(bag), *command[1:], "-o", here])
+        assert r.exit_code == 0 and len(_names(tmp_path)) >= 1, r.output
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows doesn't rename a folder with open files in it")
+    @pytest.mark.parametrize("again", [False, True])
+    @pytest.mark.parametrize("what", ["renamed", "deleted"])
+    def test_a_folder_that_goes_away_under_it(self, tmp_path, what, again):
+        """"Exported to out", and there was no such folder: the files were in
+        a hidden one in the renamed folder. ``again``: Zarr makes its folders
+        when it needs them, so the store was there without its first half."""
+        out, elsewhere = tmp_path / "out", tmp_path / "elsewhere"
+        out.mkdir()
+        (out / "mine").write_text("1")
+        with pytest.raises(OSError, match="moved or deleted while the export ran") as e:
+            with output_folder(out, ["a.zarr"]) as folder:
+                (folder / "a.zarr").mkdir()
+                (folder / "a.zarr" / "x").write_text("1")
+                out.rename(elsewhere) if what == "renamed" else shutil.rmtree(out)
+                if again:
+                    (folder / "a.zarr").mkdir(parents=True)
+                (folder / "a.zarr" / "y").write_text("1")
+        assert e.value.filename == str(out) and not out.exists()
+        assert not elsewhere.exists() or os.listdir(elsewhere) == ["mine"]
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
     @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
@@ -986,6 +1038,84 @@ class TestTheMoves:
         shutil.rmtree(edited.parent.parent)
         _put(tmp_path, {"a.csv": "4", "b.csv": "4"})
         assert self._read(tmp_path) == {"a.csv": "4", "b.csv": "4"} and len(caplog.messages) == 1
+
+    @pytest.mark.parametrize("new", ["old", "new"])
+    def test_old_files_you_put_back_yourself(self, tmp_path, monkeypatch, new):
+        """The next export took them for the new ones: it deleted them where
+        both were the same, and hid them where they weren't."""
+        _put(tmp_path, {"a.csv": "old", "b.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 6, {"a.csv": new, "b.csv": new}, None)
+        for p in tmp_path.glob(".resurrector-partial-*/old/*.csv"):
+            os.replace(p, tmp_path / p.name)
+        for _ in range(2):
+            with pytest.raises(EarlierExportError):
+                _put(tmp_path, {"c.csv": "3"})
+            assert self._read(tmp_path) == {"a.csv": "old", "b.csv": "old"}
+        assert not list(tmp_path.glob(".resurrector-partial-*"))
+
+    def test_moves_are_taken_back_once(self, tmp_path, monkeypatch, caplog):
+        """A file "stays until you move or delete" it. Once you had, the next
+        export took the moves back again, and the restored file with them."""
+        _put(tmp_path, {"a.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 10, {"a.csv": "old", "b.csv": "new", "c.csv": "new"}, None)
+        (tmp_path / "a.csv").write_text("edited")
+        _put(tmp_path, {"a.csv": "old", "b.csv": "new"})  # and these are exported since
+        [edited] = tmp_path.glob(".resurrector-partial-*/new/a.csv")
+        shutil.rmtree(edited.parent)
+        with pytest.raises(EarlierExportError):
+            _put(tmp_path, {"d.csv": "3"})
+        assert self._read(tmp_path) == {"a.csv": "old", "b.csv": "new"}
+        assert not list(tmp_path.glob(".resurrector-partial-*")) and len(caplog.messages) == 1
+
+    def test_a_new_file_you_edited_with_no_earlier_one(self, tmp_path, monkeypatch, caplog):
+        """Nothing has to go back to its name, so it can stay there."""
+        new = {"a.csv": "new", "b.csv": "new", "s.zarr/x/0": "new", "t.zarr/x/0": "new"}
+        self._killed(monkeypatch, tmp_path, 10, new, [*new][:2] + ["s.zarr", "t.zarr"])
+        (tmp_path / "a.csv").write_text("edited")
+        (tmp_path / "s.zarr" / "label").write_text("mine")
+        (tmp_path / "t.zarr" / ".DS_Store").write_text("")
+        _put(tmp_path, {"c.csv": "3"})
+        assert self._read(tmp_path) == {"a.csv": "edited", "c.csv": "3", "s.zarr/label": "mine", "s.zarr/x/0": "new"}
+        assert "back as it was before that export, but for s.zarr, a.csv, which changed since." in caplog.text
+        assert not list(tmp_path.glob(".resurrector-partial-*"))
+
+    def test_your_file_where_the_folder_of_an_old_one_was(self, tmp_path, monkeypatch, caplog):
+        _put(tmp_path, {"train/a.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 3, {"train/a.csv": "new"}, None)
+        assert not (tmp_path / "train").exists() or not (tmp_path / "train").rmdir()
+        (tmp_path / "train").write_text("mine")
+        for _ in range(2):
+            with pytest.raises((EarlierExportError, NotADirectoryError)):
+                _put(tmp_path, {"train/a.csv": "3"})
+        [old] = tmp_path.glob(".resurrector-partial-*/old/train/a.csv")
+        assert old.read_text() == "old" and (tmp_path / "train").read_text() == "mine"
+        assert f"stay until you move or delete them: {old}." in caplog.text
+
+    def test_no_export_into_half_of_two(self, tmp_path, monkeypatch):
+        """A new file that can't leave yet (on Windows, one that is open)."""
+        _put(tmp_path, {"a.csv": "old", "b.csv": "old"})
+        self._killed(monkeypatch, tmp_path, 5, {"a.csv": "new", "b.csv": "new"}, None)
+        with monkeypatch.context() as m:
+            _fail_at(m, 1, PermissionError(errno.EACCES, "in use", "x"))
+            with pytest.raises(PermissionError, match="in use") as e:
+                _put(tmp_path, {"a.csv": "3"}, overwrite=True)
+        assert e.value.filename == str(tmp_path / "a.csv")
+        with pytest.raises(EarlierExportError):
+            _put(tmp_path, {"c.csv": "3"})
+        assert self._read(tmp_path) == {"a.csv": "old", "b.csv": "old"}
+
+    def test_a_disk_that_is_full_before_the_first_move(self, tmp_path, monkeypatch):
+        """The record of the moves was there, empty, so nothing deleted the
+        new files: a whole export in a hidden folder on a full disk."""
+        _put(tmp_path, {"a.csv": "old"})
+
+        def fsync(fd):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as m, pytest.raises(OSError, match="No space left"):
+            m.setattr(os, "fsync", fsync)
+            _put(tmp_path, {"a.csv": "new"})
+        assert sorted(os.listdir(tmp_path)) == [LISTING, "a.csv"] and self._read(tmp_path) == {"a.csv": "old"}
 
     def test_a_record_that_leads_out_of_the_folder(self, tmp_path, monkeypatch):
         """It is a file in a folder someone can send you."""

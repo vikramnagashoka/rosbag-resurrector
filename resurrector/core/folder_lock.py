@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -61,6 +62,49 @@ def locked(folder: Path, check: Callable[[], None] = lambda: None) -> Iterator[b
         if held:
             opened.callback(_give_back, fd)
         yield held
+
+
+class InUse:
+    """Says that a running program works in ``folder``, until :meth:`end` or
+    the end of the program. Other programs can ask; none waits for it."""
+
+    def __init__(self, folder: Path):
+        self._fd = None
+        if fcntl is not None:  # Windows: an open folder can't be deleted
+            with contextlib.suppress(OSError):
+                self._fd = os.open(folder, os.O_RDONLY)
+                _take(self._fd)
+
+    @staticmethod
+    def asked(folder: Path) -> bool | None:
+        """None where there is no telling: Windows, and disks without locks."""
+        if fcntl is None:
+            return None
+        try:
+            fd = os.open(folder, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            return _take(fd) is None  # closing it gives it back
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def where(self) -> Path | None:
+        """The folder's path now: it, or one above it, may have been renamed."""
+        with contextlib.suppress(OSError, TypeError):  # TypeError: it was never open
+            if sys.platform == "darwin":
+                return Path(os.fsdecode(fcntl.fcntl(self._fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
+            return Path(os.readlink(f"/proc/self/fd/{self._fd}"))
+        return None
+
+    def end(self) -> None:
+        if self._fd is not None:
+            with contextlib.suppress(OSError):
+                _give_back(self._fd)
+            os.close(self._fd)
+            self._fd = None
 
 
 def _open(folder: Path) -> int:

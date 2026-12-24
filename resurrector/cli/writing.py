@@ -91,16 +91,16 @@ def exporting(ctx: typer.Context, output: Path, bag: Path, write: Callable[[Path
 
     asked = ctx.get_parameter_source("output")
     may_move = asked is not None and asked.name == "DEFAULT" and _interactive()
-    own = output.with_name(f"{output.name}-{bag.stem}")
+    own = [f"{output.name}-{bag.stem}{n}" for n in ["", *(f"-{n}" for n in range(2, 100))]] if may_move else []
     first = None
-    for folder in [output, own, *(own.with_name(f"{own.name}-{n}") for n in range(2, 100))]:
+    for folder in [output, *map(output.with_name, own)]:
         try:
             with writing(folder, "Export"):
                 if first is not None:
                     err_console.print(f"[dim]{rich_escape(first)} This one goes to {rich_escape(str(folder))}.[/dim]")
                 return write(folder)
         except EarlierExportError as e:
-            if not (may_move and e.other_recording):
+            if not (own and e.other_recording):
                 raise
             first = first or e.problem.replace(", so nothing was written", "")
     raise AssertionError("no free folder in a hundred")
@@ -115,7 +115,8 @@ def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
     hidden = any(p.startswith(".") and ("partial" in p or p.startswith(f".{output.name}.")) for p in named.parts)
     where = output if hidden else named
-    return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
+    todo = "Run it again" if e.errno == errno.ESTALE else f"Choose another place with {option}"
+    return f"Can't write to {where}: {os_reason(e)}. {todo}."
 
 
 @contextlib.contextmanager

@@ -31,6 +31,8 @@ HIDDEN = ".resurrector-partial-"  # what an export is writing, in a folder of it
 # `resurrector publish` writes the dataset card beside an export. It describes
 # that export, so a new one takes it away, and doesn't stop for it.
 _CARD = "README.md"
+# What a file browser puts in a folder by itself.
+NOT_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 _KINDS = {"files": dict, "tables": dict, "fields_left_out": dict, "settings": dict, "beside": list, "bags": list,
           "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list, "format": str}

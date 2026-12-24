@@ -57,6 +57,7 @@ from resurrector.core.exceptions import EarlierExportError
 from resurrector.core.export_listing import (
     HIDDEN,
     LISTING,
+    NOT_FILES,
     SPLIT_MANIFEST,
     Inside,
     exports_in,
@@ -77,8 +78,6 @@ from resurrector.core.zarr_stores import entry_of, store_of
 
 logger = logging.getLogger("resurrector.core.output_folder")
 
-# What a file browser puts in a folder by itself.
-_NOT_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 _WHOLE_FOLDER = {"rlds": "an RLDS dataset", "lerobot": "a LeRobot dataset"}
 
 
@@ -140,6 +139,8 @@ def output_folder(
         with hidden.signals.passing():
             files = {name: stamp_of(hidden.new / name) for name in files_in(hidden.new)}
         with settled(output, hidden.signals.check):
+            if not hidden.is_there():
+                raise hidden.lost()
             plan = _check(output, writes, about, earlier, overwrite, alone, hidden.new, files)
             if not replacing and ((plan.ours | plan.changed) - plan.stay or _there(output, list(files))):
                 return False
@@ -391,7 +392,7 @@ def _there(output: Path, writes: Sequence[str]) -> list[str]:
             at_these = [at] if os.path.lexists(at) else []
         for p in at_these:
             files = [p / f for f in files_in(p)] if p.is_dir() and not p.is_symlink() else [p]
-            found += [f.relative_to(output).as_posix() for f in files if f.name not in _NOT_FILES]
+            found += [f.relative_to(output).as_posix() for f in files if f.name not in NOT_FILES]
     return found
 
 
@@ -503,7 +504,7 @@ def _yours_in(output: Path, store: str, ours: set[str], stage: Path | None) -> l
 
     return sorted(
         p.name for p in (output / store).iterdir()
-        if p.name not in (_NOT_FILES | zarr_stores.ABOUT_THE_STORE) - root
+        if p.name not in (NOT_FILES | zarr_stores.ABOUT_THE_STORE) - root
         and not (stage and os.path.lexists(stage / store / p.name))
         and any(f"{store}/{f}" not in ours for f in files(p))
     )
