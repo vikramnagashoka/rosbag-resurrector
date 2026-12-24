@@ -1070,10 +1070,10 @@ def _declared_types(info, columns: list[str]) -> dict[str, str]:
     return found
 
 
-def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int) -> dict[str, str]:
-    """What this topic's tables leave out, and what each field holds, from its first messages in
-    the window (elsewhere the bag may be damaged)."""
-    return _view(bf, topic, s_ns, stop_ns).left_out_fields()
+def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int, scan: bool = True) -> dict[str, str]:
+    """What this topic's tables leave out, and what each field holds, in the window (elsewhere the
+    bag may be damaged). Without ``scan``, from its first messages there."""
+    return _view(bf, topic, s_ns, stop_ns).left_out_fields(scan=scan)
 
 
 def _note_left_out(out: dict[str, Any], left: dict[str, Any]) -> None:
@@ -1093,7 +1093,7 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
     no table holds. ``chunk`` is some of the topic's rows."""
     columns = [c for c in chunk.columns if c != "timestamp_ns"]
     declared = _declared_types(info, columns)
-    left = _left_out(bf, info.name, s_ns, stop_ns)
+    left = _left_out(bf, info.name, s_ns, stop_ns, scan=False)
     data: dict[str, Any] = {}
     budget.put_list(data, "fields", [{"field": c, "type": declared.get(c) or _kind(chunk.schema[c])} for c in columns],
                     FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")

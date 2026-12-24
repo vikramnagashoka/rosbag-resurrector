@@ -99,6 +99,109 @@ class TestLists:
         assert "ranges (300 numbers)" in caplog.text
 
 
+LISTS = "float64[] data\nfloat64 x\n"
+ITEMS = "t/Item[] parts\nstring[] names\nfloat64 x\n" + "=" * 80 + "\nMSG: t/Item\nfloat64 q\n"
+PARTLY = "data (in the rows where it has more than 128 numbers; up to {})"
+
+
+def _later(n_of, kind="t/msg/L", definition=LISTS):
+    return (kind, definition, [(i / 10, {"data": [float(i + k) for k in range(n_of(i))], "x": i}) for i in range(60)])
+
+
+class TestWhatALaterMessageHolds:
+    """Would catch: a field that is too long, or first filled, only after the
+    first 20 messages, gone from every table without a word."""
+
+    CASES = {
+        "/grows": (_later(lambda i: 10 if i < 30 else 500), [PARTLY.format(500)]),
+        "/shrinks": (_later(lambda i: 500 if i < 30 else 10), [PARTLY.format(500)]),
+        "/hovers": (_later(lambda i: 126 + i // 10), [PARTLY.format(131)]),
+        "/fills": (_later(lambda i: 0 if i < 30 else 200), ["data (200 numbers)"]),
+        "/longer": (_later(lambda i: 200 + i), ["data (up to 259 numbers)"]),
+        "/short": (_later(lambda i: 0 if i < 30 else 5), []),
+        "/things": (("t/msg/I", ITEMS, [(i / 10, {"parts": [{"q": 1.0}] * 2 * (i > 30), "names": ["a"] * (i > 40),
+                                                  "x": i}) for i in range(60)]),
+                    ["parts (2 items with q); names (1 string: a)"]),
+    }
+
+    @pytest.fixture
+    def bag(self, tmp_path):
+        return write(tmp_path / "later.mcap", {
+            **{t: topic for t, (topic, _) in self.CASES.items()}, "/ref": scalars([i / 10 for i in range(60)])})
+
+    @staticmethod
+    def expected(topic):
+        """Each message's list as the table must hold it: whole up to 128 values, else not at all."""
+        return [m["data"] if len(m["data"]) <= 128 else [] for _, m in topic[2]]
+
+    @staticmethod
+    def lists(df, prefix=""):
+        cols = [c for i in range(500) if (c := f"{prefix}data.{i}") in df.columns]
+        return [[v for v in row if v is not None and v == v] for row in df.select(cols).rows()] if cols else [[]] * df.height
+
+    @pytest.mark.parametrize("topic", CASES)
+    @pytest.mark.parametrize("read", ["polars", "chunks", "eager", "streaming", "parquet", "csv"])
+    def test_is_in_the_table_or_named_once(self, bag, topic, read, tmp_path, caplog, monkeypatch):
+        import polars as pl
+
+        from resurrector.core import export
+
+        monkeypatch.setattr(export, "_WARNED", set())
+        case, named = self.CASES[topic]
+        bf, prefix = BagFrame(bag), ""
+        if read == "polars":
+            df = bf[topic].to_polars()
+        elif read == "chunks":
+            df = pl.concat(bf[topic].iter_chunks(7), how="diagonal_relaxed")
+        elif read in ("eager", "streaming"):
+            df, prefix = bf.sync(["/ref", topic], anchor="/ref", engine=read), topic[1:] + "__"
+        else:
+            out = bf.export(topics=[topic], format=read, output=str(tmp_path / "o")) / f"{topic[1:]}.{read}"
+            df = pl.read_parquet(out) if read == "parquet" else pl.read_csv(out, infer_schema_length=None)
+        if topic != "/things":
+            assert self.lists(df, prefix) == self.expected(case)
+        assert df[f"{prefix}x"].to_list() == list(range(60))
+        lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert [f"not in the {'export' if read in ('parquet', 'csv') else 'table'}: {n}. " in line
+                for n, line in zip(named, lines, strict=True)] == [True] * len(named), lines
+
+    @pytest.mark.parametrize("topic", CASES)
+    def test_left_out_fields_is_the_same_before_and_after_a_read(self, bag, topic, monkeypatch):
+        after = BagFrame(bag)[topic]
+        after.to_polars()
+        read = after.left_out_fields()
+        monkeypatch.setattr(bag_frame, "_LEFT_OUT", type(bag_frame._LEFT_OUT)())
+        assert BagFrame(bag)[topic].left_out_fields() == read
+        assert "; ".join(f"{k} ({v})" for k, v in read.items()) == "".join(self.CASES[topic][1])
+
+    def test_a_read_that_stops_early_names_what_it_read_and_the_next_the_rest(self, bag, caplog):
+        view = BagFrame(bag)["/things"]
+        for chunk in view.iter_chunks(35):
+            break
+        assert "parts (2 items with q). Read it" in caplog.text and "names" not in caplog.text
+        assert view.left_out_fields() == {"parts": "2 items with q", "names": "1 string: a"}
+        caplog.clear()
+        view.to_polars()
+        assert "1 field is not in the table: names (1 string: a)" in caplog.text
+
+    def test_naming_them_after_a_read_reads_nothing(self, bag, monkeypatch):
+        """Would catch: an export of a long topic followed by a second pass to list what it left out."""
+        from resurrector.ingest.parser import MCAPParser
+
+        BagFrame(bag)["/hovers"].to_polars()
+        monkeypatch.setattr(MCAPParser, "iter_rows", None)
+        assert list(BagFrame(bag)["/hovers"].left_out_fields()) == ["data"]
+
+
+def test_concatenated_bags_warn_once(tmp_path, caplog):
+    from resurrector.core.concatenated import ConcatenatedBagFrame
+
+    scan = ("t/msg/L", LISTS, [(i / 10, {"data": [1.0] * 300, "x": 1.0}) for i in range(5)])
+    bags = [write(tmp_path / f"{n}.mcap", {"/scan": scan}) for n in "abc"]
+    assert ConcatenatedBagFrame(bags)["/scan"].to_polars().height == 15
+    assert caplog.text.count("data (300 numbers)") == 1
+
+
 def test_a_field_named_timestamp_ns_does_not_replace_the_bag_time(tmp_path):
     """Would catch: sync matching nothing because a message has its own ``timestamp_ns``."""
     times = [i / 10 for i in range(10)]

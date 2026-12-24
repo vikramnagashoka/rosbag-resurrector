@@ -1312,18 +1312,31 @@ def topic_chunks(view, downsample_hz: float | None) -> Iterator:
     downsampled as one stream when ``downsample_hz`` is set."""
     from resurrector.core.transforms import iter_downsample_temporal
 
-    warn_left_out_of_export([view])
-    chunks = view.iter_chunks(CHUNK_SIZE)
+    chunks = _then_warn(view.iter_chunks(CHUNK_SIZE), [view])
     return iter_downsample_temporal(chunks, downsample_hz) if downsample_hz else chunks
 
 
-def fields_left_out(view, format: str | None = None) -> dict[str, str]:
+def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
+    """``chunks``, then :func:`warn_left_out_of_export`: any message can hold
+    a list too long for the table, so it's known once they are read."""
+    from resurrector.core.bag_frame import _WARNED_LEFT_OUT
+
+    views = [v for v in views if hasattr(v, "left_out_fields")]
+    # The table's own warning names fewer fields, so it adds nothing.
+    _WARNED_LEFT_OUT.update((str(v._bag_path), v.name) for v in views)
+    try:
+        yield from chunks
+    finally:
+        warn_left_out_of_export(views)
+
+
+def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> dict[str, str]:
     """``{field: what it holds}`` for the data an exported table of ``view``
     leaves out, pixels and points included. Covariances are left to the
-    docs, as in :meth:`TopicView.warn_left_out`."""
+    docs. ``scan`` as in :meth:`TopicView.left_out_fields`."""
     if not hasattr(view, "left_out_fields") or format == "lerobot" and view.is_image_topic:
         return {}
-    fields = {name: what for name, what in view.left_out_fields().items() if not name.endswith("covariance")}
+    fields = {name: what for name, what in view.left_out_fields(scan=scan).items() if not name.endswith("covariance")}
     if "data" not in fields and view.message_count:  # the built-in decoders skip it
         if view.is_image_topic:
             fields["data"] = "the pixels"
@@ -1339,14 +1352,8 @@ def warn_left_out_of_export(views: Iterable) -> None:
     """Log one warning per topic naming its :func:`fields_left_out` and
     what gets them. Once for all the bags of a dataset that leave out the
     same fields, or 100 bags would say it 100 times."""
-    from resurrector.core.bag_frame import _WARNED_LEFT_OUT
-
     for view in views:
-        if not hasattr(view, "left_out_fields"):
-            continue
-        # The table's own warning names fewer fields, so it adds nothing.
-        _WARNED_LEFT_OUT.add((str(view._bag_path), view.name))
-        fields = fields_left_out(view)
+        fields = fields_left_out(view, scan=False)
         key = (view.name, view.message_type, *fields)
         if not fields or key in _WARNED:
             continue
@@ -1386,12 +1393,11 @@ def synced_chunks(
     from resurrector.core.transforms import iter_downsample_temporal
 
     views = {name: bag_frame[name] for name in topics}
-    warn_left_out_of_export(views.values())
-    chunks = sync_module.iter_synchronize(
+    chunks = _then_warn(sync_module.iter_synchronize(
         views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
         late_columns="add",
-    )
+    ), views.values())
     if downsample_hz:
         chunks = iter_downsample_temporal(chunks, downsample_hz)
     return chunks

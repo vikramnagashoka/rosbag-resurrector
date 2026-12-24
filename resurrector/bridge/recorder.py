@@ -138,7 +138,8 @@ class BridgeRecorder:
             self._channel_id_by_topic[topic] = -1
             return None
 
-        if not ti.schema_encoding or not ti.schema_data:
+        # A ros2msg definition without text is a type without fields (std_msgs/Empty).
+        if not ti.schema_encoding or not ti.schema_data and ti.schema_encoding != "ros2msg":
             logger.warning(
                 "BridgeRecorder: dropping message on topic %r — "
                 "schema_encoding or schema_data missing on TopicInfo",

@@ -33,7 +33,9 @@ topics that would get the same prefix (``/a/b`` and ``/a_b``) get
 different ones, with a warning (:mod:`resurrector.core.topic_names`).
 A topic with no messages in the range keeps its columns, without values,
 when the bag has messages of it elsewhere, and is left out when it has
-none; a warning names it either way. Anchor columns keep their dtype
+none; a warning names it either way, and a topic whose messages have no
+fields (``std_msgs/Empty``), which has no column to give unless it is the
+anchor. Anchor columns keep their dtype
 (Float32, UInt and Int32 included). A non-anchor integer (signed or
 unsigned) or float column (Float32 included) is Float64, with NaN,
 never null, where a row has no match or the source value is null; a
@@ -106,7 +108,7 @@ from typing import Callable, Iterable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, TopicView, warn_left_out
+from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, TopicView
 from resurrector.core.exceptions import (
     SyncBoundaryError,
     SyncBufferExceededError,
@@ -116,6 +118,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
+from resurrector.ingest.parser import peeking
 
 log = logging.getLogger("resurrector.core.sync")
 
@@ -407,7 +410,6 @@ def _start(
             "boundary=%r only applies to method='interpolate', so it does nothing here.", boundary,
         )
 
-    warn_left_out(topic_views.values())
     names = safe_names(topic_views)
     if engine == "auto":
         engine = (
@@ -476,7 +478,10 @@ def _columns_elsewhere(view: "TopicView") -> pl.Schema | None:
     if not isinstance(view, TopicView) or (view._start_time_ns is None and view._end_time_ns is None):
         return None
     whole = TopicView(view._bag_path, view.name, view._topic_info)
-    first = next(whole.iter_chunks(_COLUMNS_PROBE), None)
+    with peeking():
+        chunks = whole.iter_chunks(_COLUMNS_PROBE)
+        first = next(chunks, None)
+        chunks.close()
     return first.schema if first is not None and first.height else None
 
 
@@ -496,6 +501,25 @@ def _warn_rounded(topic: str, df: pl.DataFrame, warned: set[str]) -> None:
                 "(its columns are Float64). To keep them exact, make %s the anchor or read "
                 "it without sync.", topic, col, topic,
             )
+
+
+def _warn_no_fields(
+    topic_views: dict[str, "TopicView"], columns: dict[str, Iterable[str]], anchor: str,
+) -> None:
+    """Name the topics whose messages hold nothing but their time
+    (``std_msgs/Empty``), which the synced table has no column for."""
+    bare = [
+        name for name, cols in columns.items()
+        if name != anchor and set(cols) == {"timestamp_ns"}
+        and isinstance(topic_views[name], TopicView) and not topic_views[name].left_out_fields(scan=False)
+    ]
+    if bare:
+        one = len(bare) == 1
+        log.warning(
+            "%s: the messages have no fields, only a time, so the synced table has no column for %s. "
+            "Make %s the anchor for a row per message, or read %s without sync.",
+            ", ".join(bare), "it" if one else "them", "it" if one else "one", "it" if one else "them",
+        )
 
 
 def _warn_too_few(
@@ -572,6 +596,7 @@ def _iter_eager(
         return
     if anchor is None:
         anchor = max(rows, key=lambda k: rows[k])
+    _warn_no_fields(topic_views, {name: dfs[name].columns for name, n in rows.items() if n}, anchor)
 
     for name, df in dfs.items():
         if name != anchor:
@@ -819,6 +844,7 @@ def _streaming_chunks(
         method, anchor, rows_read, {name: schema is not None for name, (schema, _) in sources.items()},
     ):
         return
+    _warn_no_fields(topic_views, {name: sources[name][0] or () for name, n in rows_read.items() if n}, anchor)
     schema, as_float = _streaming_schema(
         anchor, {name: s for name, (s, _) in sources.items()}, names, method,
     )

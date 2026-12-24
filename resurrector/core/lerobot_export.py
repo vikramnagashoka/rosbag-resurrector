@@ -473,13 +473,12 @@ def _resample_topics(
     would make LeRobot's statistics for the field NaN. Fields with no
     value at any frame are dropped.
     """
-    from resurrector.core.export import warn_left_out_of_export
+    from resurrector.core.export import topic_chunks
 
     blocks: list[np.ndarray] = []
     names: list[str] = []
     for topic in topics:
-        warn_left_out_of_export([bf[topic]])
-        chunks = iter(bf[topic].iter_chunks())
+        chunks = topic_chunks(bf[topic], None)
         first = next(chunks, None)
         if first is None:
             continue

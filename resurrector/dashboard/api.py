@@ -866,11 +866,11 @@ def get_topic_data(
             "downsampled": total > max_points,
             "max_points": max_points,
             **_topic_extent(bf, topic_name),
-            "left_out": view.left_out_fields(),
             "series": series_json(
                 series_of_view(view, max_points=max_points, **bag_range),
                 bag_range["bag_start_ns"],
             ),
+            "left_out": view.left_out_fields(),  # after the read that finds them
         }
         set_topic_cache(cache_key, response)
         return JSONResponse(response)
