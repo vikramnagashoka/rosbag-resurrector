@@ -113,7 +113,7 @@ def _index_damage(db: Path) -> tuple[str, str] | None:
     it reads (or another process has it open, so it was fine for that one)."""
     import duckdb
 
-    from resurrector.cli.errors import damaged_index
+    from resurrector.ingest.indexer import index_holder, index_problem
 
     try:
         with duckdb.connect(str(db), read_only=True) as conn:
@@ -123,7 +123,7 @@ def _index_damage(db: Path) -> tuple[str, str] | None:
                 if table != "frame_embeddings":
                     conn.execute(f'SELECT bit_xor(hash(t)) FROM "{table}" t').fetchone()
     except duckdb.Error as e:
-        return damaged_index(db, e)
+        return None if index_holder(e) else index_problem(db, e)
     return None
 
 

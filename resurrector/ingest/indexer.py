@@ -12,8 +12,10 @@ safely share one BagIndex instance.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
+import shlex
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -32,8 +34,6 @@ from resurrector.ingest.scanner import ScannedFile
 
 logger = logging.getLogger("resurrector.ingest.indexer")
 
-DEFAULT_INDEX_PATH = Path.home() / ".resurrector" / "index.db"
-
 
 def index_holder(error: Exception) -> str | None:
     """Who has the index open, when that's why DuckDB couldn't open it:
@@ -46,23 +46,72 @@ def index_holder(error: Exception) -> str | None:
     return f"another process (PID {pid[1]})" if pid else "another process"
 
 
+def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str, str] | None:
+    """Why the index at ``path`` can't be used and what to do about it, for an
+    error that opening, reading or writing it raised. None when the error isn't
+    about the file.
+
+    Tags, notes and datasets live only in the index, so the advice never
+    deletes it. ``db_flag`` is the option that names this index, for the
+    commands in the advice (empty for the default one).
+    """
+    text = str(error)
+    if who := index_holder(error):
+        return (f"{who} has it open, such as a Python session or a dataset export",
+                "Try again when it's done, or pass another index with --db.")
+    if re.search(r"(?i)no space left|not enough space on the disk|quota exceeded", text):
+        return "the disk is full", "Free some space, or pass an index on another disk with --db."
+    if path.is_dir():
+        return "it's a folder", f"Pass an index file with --db, e.g. --db {shlex.quote(str(path / 'index.db'))}."
+    if "version number" in text:
+        from resurrector.core.invocation import frozen_name, install_kind, package_upgrade_command
+
+        # Upgrading Resurrector doesn't help: pip keeps the DuckDB it has. The
+        # desktop app and a venv share the default index, each with its own.
+        upgrade = package_upgrade_command("duckdb")
+        if upgrade is not None:
+            fix = f"Upgrade DuckDB with: {upgrade}"
+        else:
+            whose = frozen_name() if install_kind() == "frozen" else "This temporary copy"
+            fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with --db."
+        return f"a newer DuckDB than this install's {duckdb.__version__} wrote it", fix
+    if not (isinstance(error, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
+            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)):
+        return None
+    files = [path, *(p for p in (Path(f"{path}.wal"),) if p.exists())]
+    rebuild = " && ".join([*(f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in files),
+                           f"resurrector scan FOLDER{db_flag}"])
+    if "not a valid DuckDB" in text:
+        return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
+    return "it's damaged", f"Build it again, without its tags, notes and datasets: {rebuild}"
+
+
 def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
     """``duckdb.connect``, trying again for ``wait_sec`` while another process
     has the file open. DuckDB lets one process at a time open it for writing,
     and most hold it for well under a second."""
     start = time.monotonic()
     said = False
+    is_new = not path.exists()
     while True:
         try:
             return duckdb.connect(str(path), read_only=read_only)
         except duckdb.IOException as e:
             holder, waited = index_holder(e), time.monotonic() - start
+            if holder is None and is_new:
+                _remove_index(path)  # begun on a full disk; it would read as damaged from then on
+            is_new = False  # someone else's now
             if holder is None or waited >= wait_sec:
                 raise
             if waited > 3 and not said:
                 logger.warning("Waiting for the index: %s has %s open.", holder, path)
                 said = True
         time.sleep(0.05)
+
+
+def _remove_index(path: Path) -> None:
+    for p in (path, Path(f"{path}.wal")):
+        p.unlink(missing_ok=True)
 
 
 def index_bag(
@@ -127,6 +176,8 @@ class BagIndex:
 
         ``wait_sec`` is how long to keep trying while another process has the
         index open. By default the open fails at once.
+
+        When it can't be used, :func:`index_problem` says why in words.
         """
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self._lock = threading.Lock()
@@ -135,7 +186,14 @@ class BagIndex:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = connect_index(self.db_path, wait_sec=wait_sec)
-        self._init_schema()
+        is_new = self.conn.execute("SELECT 1 FROM duckdb_tables() LIMIT 1").fetchone() is None
+        try:
+            self._init_schema()
+        except BaseException:
+            self.conn.close()
+            if is_new:  # as in connect_index
+                _remove_index(self.db_path)
+            raise
 
     def _init_schema(self):
         """Create tables if they don't exist, then apply any pending migrations.
@@ -282,7 +340,10 @@ class BagIndex:
                 self._write_bag(bag_id, scanned, metadata, is_new=not existing)
                 self.conn.commit()
             except BaseException:
-                self.conn.rollback()
+                # A commit that failed, on a full disk say, has already rolled
+                # back, and saying so here would hide why.
+                with contextlib.suppress(duckdb.TransactionException):
+                    self.conn.rollback()
                 raise
             return bag_id
 

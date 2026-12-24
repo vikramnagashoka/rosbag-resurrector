@@ -95,6 +95,7 @@ def test_list_refuses_a_bad_filter(db, args, option):
 def test_an_empty_index_says_how_to_fill_it(db):
     # Would catch: "No bags found." with no next step on a first run, or a
     # hint that forgets the --db in use.
+    BagIndex(db).close()
     assert f"resurrector scan FOLDER --db {db}" in _run("list", "--db", db).stdout
 
 

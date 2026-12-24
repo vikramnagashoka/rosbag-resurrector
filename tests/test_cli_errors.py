@@ -26,6 +26,7 @@ from resurrector.cli.main import app
 from resurrector.core.export import EXPORT_FORMATS
 from resurrector.core.sync import SYNC_METHODS
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.indexer import BagIndex
 
 # chmod 000 doesn't stop root, and Windows ignores it.
 needs_posix_permissions = pytest.mark.skipif(
@@ -574,7 +575,10 @@ def test_setup_logging_failure_leaves_logger_as_it_was(tmp_path):
 
 @pytest.fixture
 def db(tmp_path):
-    return tmp_path / "index.db"
+    """An index with nothing in it."""
+    db = tmp_path / "index.db"
+    BagIndex(db).close()
+    return db
 
 
 def _create(db, name="ds1"):
@@ -603,6 +607,7 @@ def test_add_version_to_unknown_dataset(db, good_bag):
 
 def test_dataset_hints_quote_the_db_path(tmp_path, good_bag):
     db = tmp_path / "my db [1].db"
+    BagIndex(db).close()
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
     assert f"resurrector dataset create --db '{db}' nosuch" in line
@@ -745,10 +750,11 @@ INDEX_COMMANDS = {
 
 
 @pytest.mark.parametrize("command", INDEX_COMMANDS)
-def test_index_held_by_another_process(command, held_index, good_bag):
+def test_index_held_by_another_process(command, held_index, good_bag, monkeypatch):
     # Would catch: duckdb's "IO Error: Could not set lock on file ...
     # Conflicting lock is held" ending in a traceback, in every command
     # that opens the index.
+    monkeypatch.setattr("resurrector.cli.main._INDEX_WAIT_SEC", 0.1)
     db, pid = held_index
     result = _run(*INDEX_COMMANDS[command](good_bag), "--db", db)
     line = _assert_one_line_error(result, f"Can't open the index {db}: another process")
@@ -770,7 +776,7 @@ def test_db_under_a_file(tmp_path):
     # The index's folder can't be created (OSError from mkdir, before duckdb).
     (tmp_path / "notes").write_text("a file")
     db = tmp_path / "notes" / "index.db"
-    result = _run("dataset", "list", "--db", db)
+    result = _run("dataset", "create", "ds1", "--db", db)
     _assert_one_line_error(result, f"Can't open the index {db}: part of that path is a file")
 
 

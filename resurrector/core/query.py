@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import Any
 
-from resurrector.ingest.indexer import BagIndex
+import duckdb
+
+from resurrector.core.exceptions import IndexUnusableError
+from resurrector.core.paths import default_index_path, user_path
+from resurrector.ingest.indexer import BagIndex, index_problem
 
 
 def search(
@@ -45,6 +50,8 @@ def search(
 
     Raises:
         ValueError: A term can't be read, such as ``health:high``.
+        IndexUnusableError: The index is damaged, or another program has it
+            open. The message says what to do.
 
     Example::
 
@@ -55,8 +62,16 @@ def search(
         for bag in hits:
             print(bag["path"], "score:", bag["health_score"])
     """
-    index = BagIndex(db_path)
     try:
-        return index.search(query, limit=limit)
-    finally:
-        index.close()
+        # Two seconds: another program has it open only while it writes a bag.
+        index = BagIndex(db_path, wait_sec=2.0)
+        try:
+            return index.search(query, limit=limit)
+        finally:
+            index.close()
+    except duckdb.Error as e:
+        path = user_path(db_path) if db_path else default_index_path()
+        flag = f" --db {shlex.quote(str(path))}" if db_path else ""
+        if problem := index_problem(path, e, flag):
+            raise IndexUnusableError(path, ". ".join(problem)) from e
+        raise

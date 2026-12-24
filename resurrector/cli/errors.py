@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import errno
 import os
-import re
 import shlex
 import struct
 from pathlib import Path
@@ -51,24 +50,29 @@ def os_reason(e: OSError) -> str:
     return e.strerror.lower() if e.strerror else str(e)
 
 
-def damaged_index(path: Path, e: Exception, db_flag: str = "") -> tuple[str, str] | None:
-    """What's wrong with an index DuckDB can't read and what to do about it,
-    or None when ``e`` isn't about the file's bytes (a lock, a folder). Tags,
-    notes and datasets live only in the index, so the advice keeps the file."""
+def about_the_index(e: Exception) -> bool:
+    """Whether ``e`` came from an index nothing can be written to, not from
+    one bag that didn't fit in."""
     import duckdb
 
-    msg = str(e)
-    if "version number" in msg:
-        return "a newer version wrote it", "Upgrade this install, or pass another index with --db."
-    if not (isinstance(e, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
-            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", msg)):
-        return None
-    files = [path, *(p for p in (Path(f"{path}.wal"),) if p.exists())]
-    rebuild = " && ".join([*(f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in files),
-                           f"resurrector scan FOLDER{db_flag}"])
-    if "not a valid DuckDB" in msg:
-        return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
-    return "it's damaged", f"Build it again, without its tags, notes and datasets: {rebuild}"
+    from resurrector.ingest.indexer import index_problem
+
+    return isinstance(e, duckdb.IOException) or (
+        isinstance(e, duckdb.Error) and index_problem(Path("index.db"), e) is not None)
+
+
+def index_trouble(db: Path | None, e: Exception) -> str:
+    """Why the index at ``db`` (None: the default one) can't be used, and what to do."""
+    from resurrector.core.paths import default_index_path
+    from resurrector.ingest.indexer import index_problem
+
+    path = Path(db) if db else default_index_path()
+    flag = f" --db {shlex.quote(str(db))}" if db else ""
+    if problem := index_problem(path, e, flag):
+        return ". ".join(problem)
+    if isinstance(e, OSError):  # its folder couldn't be made
+        return f"{os_reason(e)}. Pass an index in a folder you can write to with --db."
+    return _text(e).removeprefix("IO Error: ").partition("\n")[0]
 
 
 def explain(e: Exception, values: dict[str, Any] | None = None) -> str:
@@ -89,10 +93,7 @@ def explain(e: Exception, values: dict[str, Any] | None = None) -> str:
         from resurrector.core.paths import default_index_path
 
         db = values.get("db")
-        path = Path(db) if db else default_index_path()
-        flag = f" --db {shlex.quote(str(db))}" if db else ""
-        damage = damaged_index(path, e, flag) or ((_text(e).splitlines() or ["DuckDB failed"])[0].rstrip("."), "")
-        return f"Can't read the index {path}: {'. '.join(damage)}".rstrip()
+        return f"Can't read the index {db or default_index_path()}: {index_trouble(db, e)}"
     if isinstance(e, (McapError, struct.error)):
         bag = next((v for k in ("path", "bag") if isinstance(v := values.get(k), Path)), None)
         return (f"Can't read {bag or 'the bag'}: it isn't an MCAP file, or it was cut off mid-write "

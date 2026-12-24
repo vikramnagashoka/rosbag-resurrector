@@ -14,7 +14,7 @@ from rich.markup import escape as rich_escape
 
 from resurrector.cli.app import App
 from resurrector.cli.console import Console
-from resurrector.cli.errors import damaged_index, os_reason as _os_reason
+from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import file_to_write, writing
@@ -144,28 +144,6 @@ def _db_flag(db: Path | None) -> str:
     return f" --db {shlex.quote(str(db))}" if db else ""
 
 
-def _index_reason(path: Path, e: Exception) -> str:
-    """Why DuckDB couldn't open the index at ``path``, and what to do."""
-    from resurrector.ingest.indexer import index_holder
-
-    from resurrector.core.paths import default_index_path
-
-    if isinstance(e, OSError):
-        # Its folder couldn't be created.
-        return f"{_os_reason(e)}. Pass an index in a folder you can write to with --db."
-    msg = str(e)
-    who = index_holder(e)
-    if who:
-        return (f"{who} has it open, such as a Python session or a dataset export. "
-                f"Try again when it's done, or pass another index with --db.")
-    if path.is_dir():
-        return (f"it's a folder. Pass an index file with --db, "
-                f"e.g. --db {shlex.quote(str(path / 'index.db'))}.")
-    if damage := damaged_index(path, e, _db_flag(None if path == default_index_path() else path)):
-        return ". ".join(damage)
-    return (msg.removeprefix("IO Error: ").splitlines() or [type(e).__name__])[0]
-
-
 # How long a command waits for an index another program has open: on its way
 # in, and with a bag already read (minutes, for a big one) and only its row to write.
 _INDEX_WAIT_SEC = 2.0
@@ -178,35 +156,41 @@ def _db_path(db: Path | None) -> Path:
     return Path(db) if db else default_index_path()
 
 
-def _open_db(cls, db: Path | None, **options):
+def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | None = None):
     """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
     one-line error on stderr and exit 1 when its DuckDB file can't be
-    opened: locked by another process, a folder, damaged, not a DuckDB file."""
+    opened: locked by another process, a folder, damaged, not a DuckDB file.
+
+    ``create_with`` is for a command that has nothing to do in a new index:
+    the command that makes one. A ``--db`` that isn't there is then most
+    likely a typo, and an error; the default index not being there yet is an
+    empty one, in memory so that no file is left.
+    """
     import duckdb
 
+    if create_with and not _db_path(db).exists():
+        if db:
+            raise _stop(f"No index at {db}. To make one: resurrector {create_with}{_db_flag(db)}")
+        db = Path(":memory:")
     try:
-        return cls(db, **options) if db else cls(**options)
+        return cls(db, wait_sec=_INDEX_WAIT_SEC if wait_sec is None else wait_sec)
     except (duckdb.Error, OSError) as e:
-        path = _db_path(db)
-        err_console.print(
-            f"[red]Can't open the index {rich_escape(str(path))}: "
-            f"{rich_escape(_index_reason(path, e))}[/red]"
-        )
-        raise typer.Exit(1)
+        raise _stop(f"Can't open the index {_db_path(db)}: {index_trouble(db, e)}")
 
 
-def _open_index(db: Path | None = None, wait_sec: float = 0.0):
-    """The bag index at ``db`` (default: the user's), via :func:`_open_db`."""
+def _open_index(db: Path | None = None, *, create: bool = False, wait_sec: float | None = None):
+    """The bag index at ``db`` (default: the user's), via :func:`_open_db`.
+    With ``create``, a new one is made when it isn't there."""
     from resurrector.ingest.indexer import BagIndex
 
-    return _open_db(BagIndex, db, wait_sec=wait_sec)
+    return _open_db(BagIndex, db, None if create else "scan FOLDER", wait_sec)
 
 
-def _open_datasets(db: Path | None = None):
+def _open_datasets(db: Path | None = None, *, create: bool = False):
     """A DatasetManager on the index at ``db``, via :func:`_open_db`."""
     from resurrector.core.dataset import DatasetManager
 
-    return _open_db(DatasetManager, db)
+    return _open_db(DatasetManager, db, None if create else "dataset create NAME")
 
 
 # --json on the read commands: one option (json_option), one writer
@@ -369,7 +353,7 @@ def scan(
 
     # Open only while a bag is written, never while one is read: that takes
     # minutes, and the dashboard and other commands need the index meanwhile.
-    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
+    _open_index(db, create=True).close()
     failed = skipped
     indexed = 0
     try:
@@ -382,13 +366,12 @@ def scan(
                     indexed += 1
                 except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
                     raise KeyboardInterrupt from None
-                except duckdb.IOException as e:  # the next bag couldn't be written either
-                    err_console.print(f"[red]Can't write to the index: "
-                                      f"{rich_escape(_index_reason(_db_path(db), e))}[/red]")
-                    err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
-                                      "run it again for the rest.[/yellow]")
-                    raise typer.Exit(1)
                 except Exception as e:
+                    if about_the_index(e):  # the next bag couldn't be written either
+                        err_console.print(f"[red]Can't write to the index: {rich_escape(index_trouble(db, e))}[/red]")
+                        err_console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); "
+                                          "run it again for the rest.[/yellow]")
+                        raise typer.Exit(1)
                     failed += 1
                     err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
                                       f"{rich_escape(bag_problem(e))}[/red]")
@@ -398,7 +381,7 @@ def scan(
         console.print(f"[yellow]Stopped. Indexed {indexed} of {total_bags} bag(s); run it again for the rest.[/yellow]")
         raise typer.Exit(130)
 
-    index = _open_index(db, wait_sec=_INDEX_WRITE_WAIT_SEC)
+    index = _open_index(db, create=True, wait_sec=_INDEX_WRITE_WAIT_SEC)
     total = index.count()
     index.close()
     _log_to_file(logging.INFO, f"Indexed {total_bags - failed} of {total_bags} bag(s). The index holds {total}.")
@@ -2273,12 +2256,15 @@ def watch(
             console.print(health_badge(report.score))
         except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
             raise KeyboardInterrupt from None
-        except duckdb.IOException as e:
-            tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
-            who = index_holder(e)
-            why = f"{who} has it open." if who else _index_reason(_db_path(db), e)
-            err_console.print(f"  [yellow]Can't write to the index: {rich_escape(why)} Trying again.[/yellow]")
         except Exception as e:
+            if who := index_holder(e):
+                tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
+                err_console.print(f"  [yellow]Can't write to the index: {rich_escape(who)} has it open. "
+                                  f"Trying again.[/yellow]")
+                return
+            if about_the_index(e):  # damaged, or on a full disk: reading the bags again won't help
+                raise _stop(f"Stopped watching. Can't write to the index: {index_trouble(db, e)} "
+                            "Then start this again: it picks up what it missed.")
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
 
     def up_to_date(scanned) -> bool:
@@ -2290,7 +2276,7 @@ def watch(
         return scanned.fingerprint, scanned.mtime, scanned.size_bytes
 
     existing, _ = _scan_path(path, on_skip=skip)
-    _open_index(db, wait_sec=_INDEX_WAIT_SEC).close()
+    _open_index(db, create=True).close()
     # What each bag looked like when it was last indexed or tried. A bag that
     # failed (cut off mid-write, still recording) is tried again once it changes.
     tried = {str(f.path): signature(f) for f in existing}
@@ -2378,7 +2364,7 @@ def dataset_create(
           --desc "Pick-and-place runs across April"
     """
     from resurrector.core.dataset import DatasetExistsError, InvalidNameError
-    mgr = _open_datasets(db)
+    mgr = _open_datasets(db, create=True)
     try:
         did = mgr.create(name, description)
     except InvalidNameError as e:
@@ -2929,7 +2915,7 @@ def index_frames_cmd(
         console.print("[yellow]No bag files found.[/yellow]")
         raise typer.Exit()
 
-    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    index = _open_index(db)
     bags = [(p, index.get_bag_by_path(p)) for p in bag_paths]
     index.close()
     # From here the index is only open while something is read or written. The
@@ -2964,7 +2950,7 @@ def index_frames_cmd(
                 raise typer.Exit(1)
             except Exception as e:
                 failed += 1
-                why = _index_reason(bag_path, e) if isinstance(e, duckdb.IOException) else str(e)
+                why = index_trouble(db, e) if isinstance(e, duckdb.Error) else str(e)
                 err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
                 continue
             if not results:
@@ -3082,7 +3068,7 @@ def search_frames_cmd(
         err_console.print("[red]Say what to look for, e.g. resurrector search-frames \"a red box\".[/red]")
         raise typer.Exit(1)
 
-    index = _open_index(db, wait_sec=_INDEX_WAIT_SEC)
+    index = _open_index(db)
     count = index.count_frame_embeddings()
     index.close()
     # Checked before anything loads CLIP: embedding the query downloads a
@@ -3108,9 +3094,8 @@ def search_frames_cmd(
         # No [vision] extra (frames indexed by another install), or no model.
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
-    except duckdb.IOException as e:
-        err_console.print(f"[red]Can't open the index: {rich_escape(_index_reason(Path(db or '.'), e))}[/red]")
-        raise typer.Exit(1)
+    except duckdb.Error as e:
+        raise _stop(f"Can't open the index: {index_trouble(db, e)}")
 
     what = "clip" if clips else "frame"
     if not results:
@@ -3470,7 +3455,7 @@ def dashboard(
 
     # Before saying "Open ...": an index the pages can't read, or a port
     # another program already answers on.
-    _open_index(db).close()
+    _open_index(db, create=True).close()
     from resurrector.bridge.server import port_problem
 
     if problem := port_problem(host, port):

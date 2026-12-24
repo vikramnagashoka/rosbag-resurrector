@@ -540,6 +540,20 @@ def package_install_command(package: str) -> str | None:
     return shell_line(_pip_argv(package, kind))
 
 
+def package_upgrade_command(package: str) -> str | None:
+    """The command that upgrades a package this install depends on, or None for a copy
+    that can't change (a temporary one, the desktop app)."""
+    kind = install_kind()
+    if kind == "frozen" or kind in TEMPORARY_KINDS:
+        return None
+    if kind == "uv-tool":  # upgrades what the tool depends on too
+        return shell_line(["uv", "tool", "upgrade", _install_prefix().name])
+    if kind == "pipx":
+        return shell_line(["pipx", "runpip", _install_prefix().name, "install", "-U", package])
+    *argv, package = _pip_argv(package, kind)
+    return shell_line([*argv, "-U", package])
+
+
 def version_install_command(version: str) -> str:
     """The command that turns this install into ``version``, extras kept."""
     extras = installed_extras()
