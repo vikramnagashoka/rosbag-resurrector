@@ -1,8 +1,8 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
-import { knownBag, withBag } from './knownBag'
+import { knownBag, removeCopies, withBag } from './knownBag'
 
 // The bags a page can trip over (damaged in one place, empty, one message,
 // long topic names, text) and the small things that get in the way of using
@@ -11,6 +11,14 @@ import { knownBag, withBag } from './knownBag'
 let bag: { id: number; root: string }
 test.beforeAll(async ({ request }) => { bag = await knownBag(request) })
 
+// The known bag's bytes, with its data from 14 s on (its second chunk) damaged.
+function damagedBytes(path: string): Buffer {
+  const bytes = readFileSync(path)
+  const at = Math.floor(bytes.length * 0.75)
+  for (let i = at; i < at + 40; i++) bytes[i] ^= 0xff
+  return bytes
+}
+
 const topicRow = (page: Page, name: string) => page.getByRole('button', { name: new RegExp(`^${name} `) })
 
 test.describe('Explorer', () => {
@@ -18,10 +26,7 @@ test.describe('Explorer', () => {
     // Would catch: every view replaced by "its data from 14 s to 20 s is
     // damaged", with the readable seconds reachable only from Python.
     await withBag(request, bag.root, 'known_values', 'hurt', async ({ id, path }) => {
-      const bytes = readFileSync(path)
-      const at = Math.floor(bytes.length * 0.75)   // in the bag's second chunk, from 14 s on
-      for (let i = at; i < at + 40; i++) bytes[i] ^= 0xff
-      writeFileSync(path, bytes)
+      writeFileSync(path, damagedBytes(path))
 
       await page.goto(`/classic/bag/${id}?topic=/ramp`)
       const note = page.getByRole('alert').filter({ hasText: 'is damaged and not shown' })
@@ -43,6 +48,37 @@ test.describe('Explorer', () => {
       await expect(cell).toContainText('is damaged and not shown')
       await expect(cell.locator('.nb-chart-xaxis')).toContainText('14.0s')
     })
+  })
+
+  test('a recording cut by a crash is scanned, marked and opened', async ({ page, request }) => {
+    // Would catch: "One couldn't be read" for a bag of which 14 of 20 seconds
+    // read, with advice to use --start and --end on a page that has neither.
+    const what = 'its data from 14.000 s to 20.001 s is damaged'
+    mkdirSync(join(bag.root, 'crash'), { recursive: true })
+    writeFileSync(join(bag.root, 'crash', 'crash_run.mcap'), damagedBytes(join(bag.root, 'known_values.fixture')))
+    try {
+      await page.goto('/n/library')
+      await page.getByPlaceholder(/scan a folder to import/).fill(join(bag.root, 'crash'))
+      await page.getByRole('button', { name: 'Scan folder' }).click()
+      await expect(page.getByRole('status').filter({ hasText: 'Indexed 1 of 1 bag.' })).toBeVisible({ timeout: 15_000 })
+      const list = page.getByRole('list', { name: 'Bags with a damaged part' })
+      await expect(list).toContainText(`crash_run.mcap: ${what}`)
+      await expect(list).not.toContainText('--start')
+      const card = page.getByRole('button', { name: /^crash_run\.mcap/ })
+      await expect(card).toContainText('DAMAGED')
+      await card.click()
+      await expect(page.locator('.nb-health-pill')).toContainText('DAMAGED')
+
+      await page.goto('/classic')
+      const row = page.getByRole('link', { name: /crash_run\.mcap/ })
+      await expect(row).toContainText('DAMAGED')
+      await row.click()
+      await expect(page.getByText(`Damaged in part: ${what}`)).toBeVisible()
+      await topicRow(page, '/ramp').click()
+      await expect(page.getByRole('alert').filter({ hasText: 'is damaged and not shown' })).toBeVisible({ timeout: 15_000 })
+    } finally {
+      await removeCopies(request, bag.root, 'crash')
+    }
   })
 
   test('another topic keeps the time window, and one button goes back to all of it', async ({ page }) => {
