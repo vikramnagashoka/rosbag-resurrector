@@ -2525,9 +2525,9 @@ def _write_zarr(
         root = zarr.create_group(store=store, overwrite=True, zarr_format=zarr_format)
     elif zarr_format == 3:
         raise ValueError(
-            f"{filepath.name} in the output folder has arrays that no export wrote, in Zarr format 3, and Zarr "
-            f"{zarr.__version__} here can't write that. Choose another output folder, or install Zarr 3 "
-            f"(Python 3.11 and newer)."
+            f"{filepath.name} in the output folder has arrays that no export is known to have written, in Zarr format 3, "
+            f"and Zarr {zarr.__version__} here can't write that. Choose another output folder, delete that store, or "
+            f"install Zarr 3 (Python 3.11 and newer)."
         )
     else:
         store = zarr.DirectoryStore(str(filepath))  # type: ignore[attr-defined]

@@ -113,6 +113,24 @@ def test_your_array_can_be_read_in_the_new_store(bags, tmp_path, zarr_format):
     assert (store / ".zgroup").exists() == (zarr_format == 2)
 
 
+def test_your_array_in_a_store_without_a_record(bags, tmp_path, zarr_format, caplog):
+    """0.9.0 left no record, and a folder copied without its hidden files has
+    none. `--overwrite` deleted what you had added, and didn't say so."""
+    store = _export(bags[0], tmp_path)
+    _label(store, 3)
+    (tmp_path / output_folder.LISTING).unlink()
+    with pytest.raises(EarlierExportError, match="No record says an export wrote them"):
+        _export(bags[0], tmp_path)
+    _export(bags[0], tmp_path, overwrite=True)
+    assert _arrays(store)["label"] == 3 and "rows" not in caplog.text
+    assert f"Kept in {tmp_path}: imu_data.zarr/label. No record says whether an export wrote that" in caplog.text
+    (tmp_path / output_folder.LISTING).unlink()
+    _export(bags[1], tmp_path, overwrite=True)
+    rows = [bag[IMU].message_count for bag in bags]
+    assert _arrays(store) == {**dict.fromkeys(_arrays(store), rows[1]), "label": 3}
+    assert f"The rows of imu_data.zarr are other ones now ({rows[1]} instead of {rows[0]})" in caplog.text
+
+
 @pytest.mark.skipif(not V3, reason="Zarr 2 writes format 2 only")
 def test_without_one_of_yours_it_gets_the_newer_format(bags, tmp_path, monkeypatch):
     with monkeypatch.context() as m:

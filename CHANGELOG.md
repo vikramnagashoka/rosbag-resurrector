@@ -102,8 +102,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   recording again replaces its files, and another topic or format goes
   beside them, in the same splits too. RLDS and LeRobot datasets need a
   folder of their own. Another recording's export, or a file you put there
-  or changed, stops it unless you pass `--overwrite`. So does a folder that
-  0.9.0 exported to: the first export there needs `--overwrite` once.
+  or changed, stops it unless you pass `--overwrite`. So does a file that
+  0.9.0 exported, the first time it is replaced: 0.9.0 left no record of
+  what it wrote.
   Without `-o` at a terminal, a second recording goes to
   `./export-<bag name>`. The folder holds a hidden
   `.resurrector-export.json` that lists what was written.

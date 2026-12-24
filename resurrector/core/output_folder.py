@@ -217,6 +217,8 @@ class _Plan:
     kept: list[str] = field(default_factory=list)  # changed ones it has no new version of
     # In each Zarr store that it replaces or removes, what someone added or changed.
     yours: dict[str, list[str]] = field(default_factory=dict)
+    # Stores without a record (0.9.0 left none): there, what the new one doesn't have.
+    unknown: set[str] = field(default_factory=set)
     other_rows: dict[str, str] = field(default_factory=dict)  # and why that may not fit the new rows
 
     @functools.cached_property
@@ -237,10 +239,11 @@ def _check(
     plan = _Plan(ours, changed, [kept for part in parts if (kept := _beside(part, writes, about))])
     listed, there = ours | changed, _there(output, writes)
     made_by = {store: part for part in [about, *parts] for f in part.get("files", listed) if (store := store_of(f))}
-    for store in sorted({store_of(f) for f in [*(ours - plan.stay), *listed.intersection(there)]} - {None}):
+    plan.unknown = {store_of(f) for f in there} - {store_of(f) for f in listed} - {None}
+    for store in sorted(({store_of(f) for f in [*(ours - plan.stay), *listed.intersection(there)]} | plan.unknown) - {None}):
         plan.yours[store] = yours = _yours_in(output, store, ours, stage)
         if _covered(store, writes) and any((output / store / name).is_dir() for name in yours):
-            if why := _other_rows(made_by[store], about, output / store, stage and stage / store):
+            if why := _other_rows(made_by.get(store), about, output / store, stage and stage / store):
                 plan.other_rows[store] = why
     plan.kept = sorted(f for f in changed - plan.stay - set(new) if store_of(f) not in plan.yours)
     if alone:
@@ -263,15 +266,14 @@ def _check(
                                  other_recording=True)
     # What someone added to a store moves to the new one, unless that has an array of the same name.
     known = {entry_of(f) for f in [*listed, *new]}
-    added = {entry_of(f) for f in there if store_of(f) in plan.yours} - known
+    added = {entry_of(f) for f in there if store_of(f) in plan.yours and store_of(f) not in plan.unknown} - known
     if in_the_way := [f for f in there if f not in plan.ours and entry_of(f) not in added]:
         edited, them = set(in_the_way) & plan.changed, "it" if len(in_the_way) == 1 else "them"
-        if not parts:
-            why = f". No record says an export wrote {them} (0.9.0 and earlier left none)"
-        elif edited == set(in_the_way):
+        if edited == set(in_the_way):
             why = f", which changed since an earlier export wrote {them}"
         else:
-            why = ", which no earlier export wrote" + (", or which changed since" if edited else "")
+            why = (f". No record says an export wrote {them} (0.9.0 and earlier left none)"
+                   + (", or they changed since" if edited else ""))
         raise EarlierExportError(output, f"{output} already holds {some(in_the_way)}{why}, so nothing was written.",
                                  in_the_way)
     if lost := _topics_lost(parts, writes, about):
@@ -367,15 +369,17 @@ def _other_recording(listing: dict[str, Any], about: dict[str, Any]) -> str | No
     return f"an export of {names}"
 
 
-def _other_rows(part: dict[str, Any], about: dict[str, Any], old: Path, new: Path | None) -> str | None:
+def _other_rows(part: dict[str, Any] | None, about: dict[str, Any], old: Path, new: Path | None) -> str | None:
     """Why an array that fits the rows of the store ``old`` may not fit those
     of the one that takes its place. Before that is written (``new`` is
-    None), what the settings say."""
+    None), what the settings say; nothing for a store without a record."""
     before, now = zarr_stores.rows(old), new and zarr_stores.rows(new)
-    if other := _other_recording(part, about):
+    if part and (other := _other_recording(part, about)):
         return f"it held {other}"
     if None not in (before, now) and before != now:
         return f"{now:,} instead of {before:,}"
+    if part is None:
+        return None
     return "other export settings" if part.get("settings") != about.get("settings") else None
 
 
@@ -487,7 +491,9 @@ def _place(hidden: Hidden, output: Path, new: dict[str, list], plan: _Plan, abou
     if yours:
         rows = "".join(f" The rows of {store} are other ones now ({why}), so check that what you added still fits."
                        for store in yours if (why := plan.other_rows.get(store)))
-        logger.warning("Kept in %s: %s, which no export wrote or which changed since.%s", output, some(staying), rows)
+        why = (". No record says whether an export wrote that (0.9.0 and earlier left none), so delete what isn't yours."
+               if plan.unknown.intersection(yours) else ", which no export wrote or which changed since.")
+        logger.warning("Kept in %s: %s%s%s", output, some(staying), why, rows)
     if strangers:
         logger.warning("%s also holds data this export didn't write: %s.", output, some(strangers))
 
@@ -513,7 +519,7 @@ def _yours_in(output: Path, store: str, ours: set[str], stage: Path | None) -> l
 def zarr_format_for(store: Path, usual: int) -> int:
     """The Zarr format to write ``store`` in, one of an export's in its hidden
     folder: ``usual``, unless it takes the place of a store in another one
-    and what someone added to that has to stay readable in it."""
+    and what someone added to that, or may have, has to stay readable in it."""
     hidden = next((p for p in store.parents if p.name.startswith(HIDDEN)), None)
     if hidden is None or hidden / "new" not in store.parents:
         return usual
@@ -523,7 +529,7 @@ def zarr_format_for(store: Path, usual: int) -> int:
         return usual
     listing = read_listing(output)
     listed = {f for part in [listing, *listing.get("beside", [])] for f in part.get("files", []) if store_of(f) == name}
-    return old if listed and _yours_in(output, name, listed, None) else usual
+    return old if not listed or _yours_in(output, name, listed, None) else usual
 
 
 def _check_kinds(output: Path, units: list[str], stores: Sequence[str]) -> None:

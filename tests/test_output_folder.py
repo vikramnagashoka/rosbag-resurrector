@@ -446,7 +446,7 @@ def test_a_file_you_put_beside_an_export(bag, tmp_path):
     bf = BagFrame(bag)
     bf.export(topics=[IMU], output=str(tmp_path))
     (tmp_path / "joint_states.parquet").write_text("mine")
-    with pytest.raises(EarlierExportError, match="joint_states.parquet, which no earlier export wrote, so"):
+    with pytest.raises(EarlierExportError, match=r"joint_states.parquet\. No record says an export wrote it \(0.9.0"):
         bf.export(topics=[JOINTS], output=str(tmp_path))
 
 
@@ -645,20 +645,29 @@ class TestFilesThatAreNotOurs:
         (tmp_path / "imu.zarr" / "x").mkdir()
         (tmp_path / "imu.zarr" / "x" / "0").write_text("mine")
         new = {"imu.zarr/.zgroup": "2", "imu.zarr/x/0": "2"}
-        with pytest.raises(EarlierExportError, match="imu.zarr/x/0, which no earlier export wrote"):
+        with pytest.raises(EarlierExportError, match=r"imu.zarr/x/0\. No record says"):
             _put(tmp_path, new, ["imu.zarr"])
         assert (tmp_path / "imu.zarr" / "x" / "0").read_text() == "mine"
         _put(tmp_path, new, ["imu.zarr"], overwrite=True)
         assert (tmp_path / "imu.zarr" / "x" / "0").read_text() == "2"
 
-    def test_a_store_no_export_is_known_to_have_made_goes_whole(self, tmp_path):
-        """One from 0.9, say: its old arrays would be mixed into the new one."""
-        (tmp_path / "imu.zarr" / "old").mkdir(parents=True)
-        (tmp_path / "imu.zarr" / "old" / "0").write_text("1")
-        with pytest.raises(EarlierExportError, match="imu.zarr/old/0"):
+    @pytest.mark.parametrize("beside", [False, True])
+    def test_a_store_no_export_is_known_to_have_made(self, tmp_path, caplog, beside):
+        """One from 0.9.0, or in a copied folder without its hidden listing.
+        --overwrite deleted what someone had added to it, without a word."""
+        if beside:
+            _put(tmp_path, {"b.csv": "1"})
+        for name in ("x/0", "label/0"):
+            (tmp_path / "imu.zarr" / name).parent.mkdir(parents=True)
+            (tmp_path / "imu.zarr" / name).write_text("1")
+        caplog.clear()
+        with pytest.raises(EarlierExportError, match=r"imu.zarr/x/0\. No record says an export wrote them \(0.9.0 and"):
             _put(tmp_path, {"imu.zarr/x/0": "2"}, ["imu.zarr"])
+        assert not caplog.messages and (tmp_path / "imu.zarr" / "x" / "0").read_text() == "1"
         _put(tmp_path, {"imu.zarr/x/0": "2"}, ["imu.zarr"], overwrite=True)
-        assert _names(tmp_path) == ["imu.zarr/x/0"]
+        assert _names(tmp_path) == ["imu.zarr/label/0", "imu.zarr/x/0"]
+        assert (tmp_path / "imu.zarr" / "x" / "0").read_text() == "2"
+        assert f"Kept in {tmp_path}: imu.zarr/label. No record says whether an export wrote that" in caplog.text
 
     @pytest.mark.parametrize("text", [
         "not json", "[]", '{"files": []}', '{"files": {"a.csv": 3}}', '{"files": {"a.csv": ["1", 2]}}',
