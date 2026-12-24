@@ -931,7 +931,7 @@ class CodexFile:
 
     path: Path
     text: str
-    lines: list[str]
+    lines: list[str]  # without the byte order mark some Windows editors start a file with
     ours: set[int]  # line numbers of our tables, the marker lines and the blank lines between them
     our_headers: set[int]  # line numbers of our [mcp_servers.resurrector...] headers
     entry: dict | None  # our tables, parsed
@@ -942,6 +942,10 @@ class CodexFile:
     @property
     def nl(self) -> str:
         return _nl(self.text)
+
+    @property
+    def bom(self) -> str:
+        return "\ufeff" if self.text.startswith("\ufeff") else ""
 
     def _runs(self) -> list[tuple[int, int]]:
         runs: list[tuple[int, int]] = []
@@ -1030,7 +1034,7 @@ def _foreign_without_parser(rest: str) -> str | None:
 def read_codex(path: Path) -> CodexFile:
     """Read ``path`` and find our tables; ConfigError when the file isn't valid TOML."""
     text = _read_text(path)
-    lines = _lines(text)
+    lines = _lines(text.removeprefix("\ufeff"))
     headers: list[tuple[int, list[str], bool]] = []
     in_string: str | None = None  # inside a multi-line string, a "[x]" line isn't a header
     for i, ln in enumerate(lines):
@@ -1132,13 +1136,13 @@ def codex_install_text(cf: CodexFile, block: str) -> str:
     new = cf.with_block(block)
     want = _toml_loads(block)
     _check_toml(cf, new, (want or {}).get("mcp_servers", {}).get(SERVER_NAME) if want else None, block)
-    return new
+    return cf.bom + new
 
 
 def codex_uninstall_text(cf: CodexFile) -> str:
     new = cf.without_block()
     _check_toml(cf, new, None, None)
-    return new
+    return cf.bom + new
 
 
 # ---------------------------------------------------------------- reading entries

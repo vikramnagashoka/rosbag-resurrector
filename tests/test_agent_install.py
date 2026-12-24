@@ -1339,6 +1339,22 @@ class TestCodexRewrite:
         assert cfg.read_bytes() == original
 
 
+    @pytest.mark.parametrize("first", ['model = "o3"\r\n\r\n[mcp_servers.other]', "[mcp_servers.other]"])
+    def test_a_byte_order_mark_is_kept(self, env, first):
+        """Would have caught: "isn't valid TOML ... Codex can't read it either" for a file from a
+        Windows editor, which Codex reads."""
+        cfg = env["ws"] / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        original = f'\ufeff{first}\r\ncommand = "x"\r\n'.encode()
+        cfg.write_bytes(original)
+        install(env, ["codex"])
+        text = cfg.read_bytes().decode()
+        assert text.startswith("\ufeff") and text.count("\ufeff") == 1
+        assert set(tomllib().loads(text[1:])["mcp_servers"]) == {"other", "resurrector"}
+        uninstall(env, ["codex"])
+        assert cfg.read_bytes() == original
+
+
 class TestOwnership:
     HAND = {"command": "uvx", "args": ["--from", "rosbag-resurrector[vision]==0.10.0", "resurrector", "mcp"],
             "env": {"FOO": "1"}}
