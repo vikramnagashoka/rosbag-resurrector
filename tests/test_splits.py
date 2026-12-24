@@ -61,6 +61,16 @@ class TestValidateSplitRatios:
         ratios = {f"s{i}": 0.1 for i in range(10)}
         validate_split_ratios(ratios)  # should not raise
 
+    def test_names_that_are_one_folder_on_macos(self):
+        """Would catch: "part of that path is a file" half-way through, or test data in the train folder."""
+        with pytest.raises(ValueError, match="'Train' and 'train' would be one folder"):
+            validate_split_ratios({"Train": 0.8, "train": 0.2})
+
+    def test_nan(self):
+        """Would catch: NaN passing every check here, then an error about times."""
+        with pytest.raises(ValueError, match="out of range"):
+            validate_split_ratios({"train": float("nan")})
+
     def test_empty_dict_raises(self):
         with pytest.raises(ValueError, match="non-empty"):
             validate_split_ratios({})
@@ -498,6 +508,12 @@ class TestBagFrameExportSplit:
 # ---------------------------------------------------------------------------
 
 class TestCLISplit:
+    def test_a_split_given_twice(self, synth_bag, tmp_dir):
+        """Would catch: train=0.8 and train=0.2 "don't sum to 1"."""
+        r = CliRunner().invoke(app, ["export", str(synth_bag), "--split", "train=0.8", "--split", "train=0.2",
+                                     "-o", str(tmp_dir / "o")])
+        assert r.exit_code == 2 and "--split train is given twice" in r.output
+
     def test_cli_split_runs(self, synth_bag, tmp_dir):
         runner = CliRunner()
         result = runner.invoke(app, [

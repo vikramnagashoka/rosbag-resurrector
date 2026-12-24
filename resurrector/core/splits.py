@@ -45,7 +45,8 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     - Empty dict not allowed
     - Each ratio in (0.0, 1.0]
     - Ratios sum to 1.0 within ``_RATIO_SUM_TOLERANCE``
-    - Names can be folder names (:func:`~resurrector.core.paths.check_name`)
+    - Names can be folder names (:func:`~resurrector.core.paths.check_name`),
+      no two the same but for case
 
     Args:
         split: The split-ratios dict to validate.
@@ -55,11 +56,15 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     """
     if not split:
         raise ValueError("split must be a non-empty dict like {'train': 0.8, 'val': 0.1, 'test': 0.1}")
+    folders: dict[str, str] = {}
     for name, ratio in split.items():
         check_name("split", name)
+        if (other := folders.setdefault(name.casefold(), name)) != name:
+            raise ValueError(f"The splits {other!r} and {name!r} would be one folder on macOS and Windows. "
+                             f"Rename one of them.")
         if not isinstance(ratio, (int, float)):
             raise ValueError(f"split[{name!r}] must be numeric; got {type(ratio).__name__}")
-        if ratio <= 0.0 or ratio > 1.0:
+        if not 0.0 < ratio <= 1.0:  # NaN too
             raise ValueError(
                 f"split[{name!r}]={ratio} out of range (0.0, 1.0]"
             )

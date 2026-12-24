@@ -33,21 +33,20 @@ def safe_names(
     in alphabetical order keeps it and the others get ``_2``, ``_3``, ...,
     and a warning says which topic got which name. The names depend on
     which topics are in the list, not on their order, so exporting the same
-    topics again gives the same names.
+    topics again gives the same names, as files and as a synced table's
+    columns. Names that differ only in case clash too: they are one file, or
+    one array of a Zarr store, on macOS and Windows. A name that is empty or
+    only dots becomes ``topic``.
 
     Args:
         topics: Topic names. Repeats are fine.
-        files: The names become files or folders. Names that differ only in
-            case clash too (they are one file on macOS and Windows), and one
-            that is empty or only dots becomes ``topic``.
+        files: The names become files or folders, and the warning says so.
         flatten: How to turn one topic into a name.
         quiet: Don't log the warning (the caller already did).
     """
     topics = list(dict.fromkeys(topics))
-    names = {t: flatten(t) for t in topics}
-    if files:
-        names = {t: n if n.strip(".") else "topic" for t, n in names.items()}
-    key = str.casefold if files else str
+    names = {t: n if (n := flatten(t)).strip(".") else "topic" for t in topics}
+    key = str.casefold
     wanted: dict[str, list[str]] = {}
     for topic in sorted(topics):
         wanted.setdefault(key(names[topic]), []).append(topic)

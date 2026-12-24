@@ -1203,6 +1203,9 @@ def export(
                 )
                 raise typer.Exit(2)
             k, _, v = item.partition("=")
+            if k.strip() in split_dict:
+                err_console.print(f"[red]--split {rich_escape(k.strip())} is given twice; give each split once[/red]")
+                raise typer.Exit(2)
             try:
                 split_dict[k.strip()] = float(v.strip())
             except ValueError:
