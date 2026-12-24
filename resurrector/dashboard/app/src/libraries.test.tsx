@@ -129,7 +129,7 @@ describe.each([
     const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
     open()
     expect(await screen.findByText('a/run.mcap')).toBeInTheDocument()
-    expect(screen.getByText(/scan the folder it.s in now\. It was at \/b\/run\.mcap/)).toBeInTheDocument()
+    expect(screen.getByText(/scan the folder it.s in now/)).toHaveTextContent('/b/run.mcap')
     const button = screen.getByRole('button', { name: /^Remove/ })  // the others have none
     expect(button).toHaveAccessibleName('Remove b/run.mcap from the library')
     fireEvent.click(button)
