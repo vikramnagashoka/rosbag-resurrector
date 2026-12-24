@@ -73,6 +73,13 @@ describe('VirtualizedBagList', () => {
     expect(screen.getByText('7,500 msgs')).toBeInTheDocument()
   })
 
+  it('marks a damaged bag instead of calling it not scored yet', () => {
+    const damage = 'its data from 14.000 s to 20.001 s is damaged (it doesn’t decompress).'
+    render(withRouter(<VirtualizedBagList bags={[makeBag(1, { health_score: null, damage })]} />))
+    expect(screen.getByText('DAMAGED')).toHaveAttribute('title', `Not scored: ${damage} The rest of it reads.`)
+    expect(screen.queryByText('NOT SCORED')).toBeNull()
+  })
+
   it('formats sizes in MB', () => {
     const bags = [makeBag(1, { size_bytes: 50 * 1024 * 1024 })]
     render(withRouter(<VirtualizedBagList bags={bags} />))

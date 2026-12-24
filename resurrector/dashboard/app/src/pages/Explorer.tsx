@@ -3,7 +3,7 @@ import { useParams, useSearchParams, Link } from 'react-router-dom'
 import TopicPlot from '../components/TopicPlot'
 import Messages, { TextFields } from '../components/Messages'
 import Timeline from '../components/Timeline'
-import HealthBadge from '../components/HealthBadge'
+import { BagBadge } from '../components/HealthBadge'
 import ExportDialog from '../components/ExportDialog'
 import { IMAGE_TYPES } from '../lib/imageTypes'
 import SyncView from '../components/SyncView'
@@ -235,6 +235,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
             {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
+          {bag.damage && (
+            <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>
+              Damaged in part: {bag.damage} The rest of it reads.
+            </div>
+          )}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
           <button
@@ -309,7 +314,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
           >
             View Health Report
           </Link>
-          <HealthBadge score={bag.health_score} empty={bag.message_count === 0} />
+          <BagBadge bag={bag} />
         </div>
       </div>
 

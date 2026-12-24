@@ -28,7 +28,7 @@ export default function Library() {
   // it'd be loud to show a permanent input above the list. The
   // empty state already exposes the same form prominently.
   const [showHeaderScan, setShowHeaderScan] = useState(false)
-  const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors } = useScan(() => {
+  const { scan, stop, job, stopping, scanning: scanRuns, line: scanMsg, errors: scanErrors, damaged } = useScan(() => {
     setSearch('')  // the list shows every bag again, the new ones too
     return fetchBags()
   }, () => api.listBags(searched ? { search: searched } : undefined).then(setBags, () => {}))
@@ -237,7 +237,7 @@ export default function Library() {
       {scanMsg && (
         <div style={{ marginBottom: 16, fontSize: 13, color: '#c9d1d9' }}>
           <p role="status" style={{ margin: '0 0 6px', overflowWrap: 'anywhere' }}>{scanMsg}</p>
-          <ScanErrors errors={scanErrors} style={CLASSIC_SCAN_ERRORS_STYLE} />
+          <ScanErrors errors={scanErrors} damaged={damaged} style={CLASSIC_SCAN_ERRORS_STYLE} />
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ScanError, ScanJob } from '../api'
-import { scanLine } from './scanSummary'
+import { DamagedBag, scanLine } from './scanSummary'
 
 const POLL_MS = 400
 const SHOW_NEW_MS = 2000
@@ -13,9 +13,10 @@ export function useScan(onDone: () => unknown, onNew: () => unknown = onDone) {
   const [job, setJob] = useState<ScanJob | null>(null)   // the one running
   const [starting, setStarting] = useState(false)
   const [stopping, setStopping] = useState(false)
-  // What the last scan did, and the bags it couldn't read.
+  // What the last scan did, and the bags it couldn't read or only in part.
   const [line, setLine] = useState<string | null>(null)
   const [errors, setErrors] = useState<ScanError[]>([])
+  const [damaged, setDamaged] = useState<DamagedBag[]>([])
   const done = useRef(onDone)
   done.current = onDone
   const fresh = useRef(onNew)
@@ -40,6 +41,7 @@ export function useScan(onDone: () => unknown, onNew: () => unknown = onDone) {
       else {
         setLine(scanLine(path, now.result ?? { scanned: 0, indexed: 0, errors: [] }, now.status === 'cancelled'))
         setErrors(now.result?.errors ?? [])
+        setDamaged(now.result?.damaged ?? [])
       }
       await done.current()
       return
@@ -63,7 +65,7 @@ export function useScan(onDone: () => unknown, onNew: () => unknown = onDone) {
 
   // Resolves once the scan is over.
   async function scan(path: string) {
-    setStarting(true); setLine(null); setErrors([])
+    setStarting(true); setLine(null); setErrors([]); setDamaged([])
     try {
       const { job_id } = await api.startScan(path)
       await follow(job_id, path)
@@ -80,5 +82,5 @@ export function useScan(onDone: () => unknown, onNew: () => unknown = onDone) {
     await api.cancelJob(job.id).catch(() => {})
   }
 
-  return { scan, stop, job, stopping, scanning: starting || job !== null, line, errors }
+  return { scan, stop, job, stopping, scanning: starting || job !== null, line, errors, damaged }
 }

@@ -15,7 +15,7 @@ import { List, type RowComponentProps } from 'react-window'
 
 import { Bag, bagLabel } from '../api'
 import { count } from '../lib/format'
-import HealthBadge from './HealthBadge'
+import { BagBadge } from './HealthBadge'
 
 const VIRTUALIZE_AT = 100  // < 100 bags: render flat. >= 100: virtualize.
 const ROW_HEIGHT = 92      // the bag card and the space under it
@@ -110,7 +110,7 @@ const BagRow = memo(function BagRow({ bag, height, onRemove }: BagRowProps) {
             )}
           </div>
         </div>
-        {!bag.missing && !bag.changed && <HealthBadge score={bag.health_score} empty={bag.message_count === 0} />}
+        {!bag.missing && !bag.changed && <BagBadge bag={bag} />}
       </Link>
       {bag.missing && onRemove && (
         <button

@@ -115,6 +115,7 @@ export interface Bag {
   start_time_ns?: number
   end_time_ns?: number
   health_score: number | null
+  damage?: string | null   // the part that can't be read, of a bag that reads in part: it has no score
   topics: { name: string; message_type: string; message_count: number }[]
   tags: { key: string; value: string }[]
 }

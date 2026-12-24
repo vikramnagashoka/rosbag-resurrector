@@ -4,10 +4,13 @@ import type { ScanError } from '../api'
 // classic Library say it. The reason a bag couldn't be read comes from the
 // server, in the CLI's words; components/ScanErrors.tsx lists them.
 
+export interface DamagedBag { file: string; damage: string }
+
 export interface ScanResult {
   scanned: number
   indexed: number
   unchanged?: number   // not read again: as they were at their last scan
+  damaged?: DamagedBag[]   // indexed, with a part that can't be read
   errors: ScanError[]
   total?: number   // bags in the folder; more than scanned when it was stopped
 }

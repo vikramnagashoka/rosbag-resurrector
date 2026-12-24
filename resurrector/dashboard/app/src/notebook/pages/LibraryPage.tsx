@@ -41,7 +41,7 @@ export default function LibraryPage() {
   const showAll = () => { setSearch(''); return refresh() }   // new bags are among them
   useEffect(() => { refresh() }, [])
 
-  const { scan, stop, job, stopping, scanning, line, errors } = useScan(showAll, () => refresh(searched))
+  const { scan, stop, job, stopping, scanning, line, errors, damaged } = useScan(showAll, () => refresh(searched))
   const removeBag = useRemoveBag(() => refresh(searched))
 
   function runScan(e: React.FormEvent) {
@@ -67,7 +67,7 @@ export default function LibraryPage() {
         </button>
         <ScanProgress job={job} stopping={stopping} onStop={stop} buttonClass="nb-btn nb-btn-sm" />
         {line && <span className="nb-lib-scan-msg" role="status">{line}</span>}
-        <ScanErrors errors={errors} className="nb-scan-errors nb-lib-scan-errors" />
+        <ScanErrors errors={errors} damaged={damaged} className="nb-scan-errors nb-lib-scan-errors" />
       </form>
 
       {(bags.length > 0 || searched) && (

@@ -397,7 +397,7 @@ export default function NotebookWorkspace() {
   }
 
   // Rail "Scan folder": bulk-import every bag under a server-side directory.
-  const { scan, stop: stopScan, job: scanJob, stopping, scanning, line: scanLine, errors: scanErrors } = useScan(refreshBags)
+  const { scan, stop: stopScan, job: scanJob, stopping, scanning, line: scanLine, errors: scanErrors, damaged } = useScan(refreshBags)
   const scanRunning = scanJob !== null
   useEffect(() => { if (scanRunning) setScanOpen(true) }, [scanRunning])   // one that was already running
 
@@ -662,7 +662,7 @@ export default function NotebookWorkspace() {
             </button>
             <ScanProgress job={scanJob} stopping={stopping} onStop={stopScan} buttonClass="nb-btn nb-btn-sm" />
             {scanLine && <div className="nb-scan-msg" role="status">{scanLine}</div>}
-            <ScanErrors errors={scanErrors} className="nb-scan-errors" />
+            <ScanErrors errors={scanErrors} damaged={damaged} className="nb-scan-errors" />
           </form>
         )}
 

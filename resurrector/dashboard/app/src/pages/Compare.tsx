@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import HealthBadge from '../components/HealthBadge'
+import { BagBadge } from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
 import { useLoad } from '../lib/useLoad'
@@ -99,8 +99,8 @@ export default function Compare() {
               ))}
               <tr style={{ borderBottom: '1px solid #21262d' }}>
                 <td style={{ padding: '8px 10px', color: '#8b949e', fontWeight: 500 }}>Health</td>
-                <td style={cell}><HealthBadge score={bag1.health_score} size="small" /></td>
-                <td style={cell}><HealthBadge score={bag2.health_score} size="small" /></td>
+                <td style={cell}><BagBadge bag={bag1} size="small" /></td>
+                <td style={cell}><BagBadge bag={bag2} size="small" /></td>
               </tr>
             </tbody>
           </table>
