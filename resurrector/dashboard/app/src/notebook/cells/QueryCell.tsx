@@ -29,6 +29,7 @@ interface Props {
 export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch }: Props) {
   const [draft, setDraft] = useState(expression ?? '')
   const [columns, setColumns] = useState<string[] | null>(null)
+  const [columnsProblem, setColumnsProblem] = useState<string | null>(null)
   const [resp, setResp] = useState<TransformPreviewResponse | null>(null)
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -41,10 +42,10 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   useEffect(() => {
     if (bagId == null || !topic) return
     let cancelled = false
-    setColumns(null)
+    setColumns(null); setColumnsProblem(null)
     api.getTopicSeries(bagId, topic, { maxPoints: 200 })
       .then(r => { if (!cancelled) setColumns(signalsFirst(toLines(r.series)).map(l => l.label)) })
-      .catch(() => { if (!cancelled) setColumns([]) })
+      .catch(err => { if (!cancelled) setColumnsProblem(String(err?.message ?? err)) })
     return () => { cancelled = true }
   }, [bagId, topic])
 
@@ -105,7 +106,8 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
     <div className="nb-query">
       <div className="nb-query-cols">
         <span className="nb-cmp-lbl">Columns</span>
-        {columns == null && <span className="nb-query-colhint">loading…</span>}
+        {columnsProblem && <span className="nb-query-colhint" role="alert">{columnsProblem}</span>}
+        {columns == null && !columnsProblem && <span className="nb-query-colhint">loading…</span>}
         {columns?.length === 0 && <span className="nb-query-colhint">no numeric columns on {topic}</span>}
         {columns?.map(c => (
           <button key={c} className="nb-query-col" title={`Insert pl.col("${c}")`} onClick={() => insertCol(c)}>

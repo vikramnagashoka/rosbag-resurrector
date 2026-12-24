@@ -73,9 +73,18 @@ test.describe('A bag that can’t be opened', () => {
       await page.goto(`/n/nb-bag-${gone.id}`)
       await expect(page.locator('.nb-list-item.active')).toContainText('gone.mcap · file missing')
       await expect(page.locator('.nb-feed').getByRole('alert')).toContainText(`There’s no file at ${gone.path} any more`)
+      // Would catch: "no numeric columns", as if the topic had none.
+      await page.getByRole('button', { name: /^\+ Query/ }).click()
+      await expect(page.locator('.nb-query-cols').getByRole('alert')).toContainText('file is gone')
       await page.locator('.nb-new-btn').click()
       await page.getByRole('menuitem', { name: 'New notebook' }).click()
       await expect(page.locator('.nb-bagpick-item', { hasText: 'gone.mcap' })).toBeDisabled()
+
+      // Compared from the index, which works, but not as if the file were there.
+      await page.goto('/classic/compare')
+      await page.getByLabel('First bag').selectOption({ label: 'gone.mcap (file missing)' })
+      await page.getByLabel('Second bag').selectOption(String(bag.id))
+      await expect(page.getByText(/^gone\.mcap: file missing/)).toContainText('from the last scan')
 
       await page.goto('/n/library')
       await expect(page.locator('.nb-lib-card', { hasText: 'gone.mcap' })).toContainText('File missing')
@@ -104,6 +113,58 @@ test('the notebook takes a missing bag out of the library, and its notebook with
   } finally {
     await removeBags(request, 'moved-too')
   }
+})
+
+test.describe('A 3D scene with a part that can’t be shown', () => {
+  const failing = (page: Page, part: string, detail: string) =>
+    page.route(url => url.pathname.endsWith(`/scene/${part}`), route => route.fulfill({ status: 404, json: { detail } }))
+
+  test('the Explorer names it, keeps the rest, and forgets it once it loads', async ({ page, request }) => {
+    // Would catch: one point cloud without messages taking the whole tab's
+    // place, dropdown and all, and markers or a camera missing without a word.
+    const scene = (await listBags(request)).find(b => b.path.endsWith('/scene_demo.mcap'))!
+    await failing(page, 'pointcloud', "No PointCloud2 messages on '/lidar/points'")
+    await failing(page, 'markers', 'The markers are damaged')
+    await page.goto(`/classic/bag/${scene.id}`)
+    await page.getByText('sensor_msgs/msg/PointCloud2 | 80 msgs').click()
+    await page.getByRole('button', { name: /^scene$/i }).click()
+    await expect(page.getByText("/lidar/points: No PointCloud2 messages on '/lidar/points'")).toBeVisible()
+    await expect(page.locator('canvas').first()).toBeVisible()
+    await expect(page.getByText(/\d+ frames · /)).toBeVisible()
+
+    await page.unrouteAll()
+    await page.getByLabel('Max points:').selectOption('1000')
+    await expect(page.getByText('No PointCloud2 messages')).toHaveCount(0)
+  })
+
+  test('the Explorer says which URDF it can’t draw, and that meshes are left out', async ({ page, request }) => {
+    // Would catch: a robot that isn't there, or is there in part, under "loaded from".
+    const scene = (await listBags(request)).find(b => b.path.endsWith('/scene_demo.mcap'))!
+    writeFileSync(join(bag.root, 'notes.xml'), '<note>not a robot</note>')
+    const link = (name: string, shape: string) => `<link name="${name}"><visual><geometry>${shape}</geometry></visual></link>`
+    writeFileSync(join(bag.root, 'arm.urdf'), `<robot name="arm">${link('base', '<box size="1 1 1"/>')}`
+      + `${link('hand', '<mesh filename="package://arm/hand.stl"/>')}<joint name="j" type="fixed"><parent link="base"/><child link="hand"/></joint></robot>`)
+    await page.goto(`/classic/bag/${scene.id}`)
+    await page.getByText('sensor_msgs/msg/PointCloud2 | 80 msgs').click()
+    await page.getByRole('button', { name: /^scene$/i }).click()
+    const path = page.getByPlaceholder(/robot\.urdf/)
+    await path.fill(join(bag.root, 'notes.xml'))
+    await path.press('Enter')
+    await expect(page.getByText(/^This URDF can't be drawn: it isn't XML with a <robot>/)).toBeVisible()
+    await path.fill(join(bag.root, 'arm.urdf'))
+    await path.press('Enter')
+    await expect(page.getByText("1 mesh isn't drawn: only boxes, cylinders and spheres are.")).toBeVisible()
+  })
+
+  test('the notebook cell gives the reason over what it can draw', async ({ page, request }) => {
+    // Would catch: "0 pts" or "No scene data at this time" for a cloud that couldn't be read.
+    const scene = (await listBags(request)).find(b => b.path.endsWith('/scene_demo.mcap'))!
+    await failing(page, 'pointcloud', 'The point cloud is damaged')
+    await page.goto(`/n/nb-bag-${scene.id}`)
+    await page.getByRole('button', { name: /3D scene/ }).click()
+    await expect(page.locator('.nb-scene-live').getByRole('alert')).toHaveText('/lidar/points: The point cloud is damaged')
+    await expect(page.locator('.nb-scene-live canvas')).toBeVisible()
+  })
 })
 
 test('an empty library says how to fill it', async ({ page }) => {

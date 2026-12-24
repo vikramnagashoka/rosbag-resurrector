@@ -140,7 +140,7 @@ it('Compare says why it has no bags to pick, and tells two of one name apart', a
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   const first = await screen.findByLabelText('First bag')
   await waitFor(() => expect(within(first).getAllByRole('option').map(o => o.textContent))
-    .toEqual(['Select first bag...', 'run_a/run', 'run_b/run', 'gone', 'other']))
+    .toEqual(['Select first bag...', 'run_a/run', 'run_b/run', 'gone (file missing)', 'other']))
   fireEvent.change(first, { target: { value: '1' } })
   fireEvent.change(screen.getByLabelText('Second bag'), { target: { value: '2' } })
   expect(screen.getByRole('columnheader', { name: 'Messages in run_b/run' })).toBeTruthy()

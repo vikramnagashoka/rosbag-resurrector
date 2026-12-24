@@ -52,12 +52,12 @@ export default function Compare() {
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px 24px', marginBottom: '32px' }}>
         <select aria-label="First bag" style={selectStyle} onChange={e => setBag1Id(Number(e.target.value) || null)} value={bag1Id || ''}>
           <option value="">Select first bag...</option>
-          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}</option>)}
+          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{b.missing && ' (file missing)'}</option>)}
         </select>
         <span style={{ color: '#8b949e', alignSelf: 'center', fontSize: '18px' }}>vs</span>
         <select aria-label="Second bag" style={selectStyle} onChange={e => setBag2Id(Number(e.target.value) || null)} value={bag2Id || ''}>
           <option value="">Select second bag...</option>
-          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}</option>)}
+          {bags?.map(b => <option key={b.id} value={b.id}>{bagLabel(b)}{b.missing && ' (file missing)'}</option>)}
         </select>
       </div>
       {bags && bags.length < 2 && (
@@ -68,6 +68,11 @@ export default function Compare() {
 
       {bag1 && bag2 && (
         <>
+          {[bag1, bag2].filter(b => b.missing).map(b => (
+            <p key={b.id} style={{ color: '#d29922', marginBottom: '12px', overflowWrap: 'anywhere' }}>
+              {bagLabel(b)}: file missing, it isn't at {b.path} any more. Its numbers are from the last scan.
+            </p>
+          ))}
           {/* Comparison table */}
           <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '24px' }}>
             <thead>
