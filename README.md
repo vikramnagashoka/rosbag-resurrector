@@ -332,7 +332,7 @@ pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensor
 pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
 pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
 pip install 'rosbag-resurrector[publish]'       # publish a dataset to the Hugging Face Hub
-pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool
+pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool; has rosbags-convert for .db3
 ```
 
 Live ROS 2 topics (`resurrector bridge live`) need no extra but a sourced ROS 2: see [Resurrector Bridge](#resurrector-bridge-plotjuggler-compatible-websocket-streaming).
