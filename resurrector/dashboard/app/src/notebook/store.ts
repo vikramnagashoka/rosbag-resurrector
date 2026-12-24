@@ -1,5 +1,5 @@
 import type { Bag } from '../api'
-import { attachBagToNotebook, bagFields, notebooksFromBags, withBagFacts } from './build'
+import { attachBagToNotebook, bagFields, defaultTitle, notebooksFromBags, withBagFacts } from './build'
 import { Cell, CellType, Folder, NO_BAG_HEALTH, Notebook } from './types'
 
 // Where notebooks live: this browser's localStorage. No account and no
@@ -165,7 +165,7 @@ export function mergeBags(notebooks: Notebook[], bags: Bag[]): Notebook[] {
 // bag's notebook nobody touched isn't worth an entry.
 export function saveNotebook(nb: Notebook): boolean {
   try {
-    const untouched = isBagNotebook(nb.id) && !nb.cells.length && !nb.folderId
+    const untouched = isBagNotebook(nb.id) && !nb.cells.length && !nb.folderId && nb.title === defaultTitle(nb.bag)
     if (untouched) localStorage.removeItem(storageKey(nb))
     else localStorage.setItem(storageKey(nb), JSON.stringify(toSaved(nb)))
     return true
@@ -224,7 +224,7 @@ export function applyStorageEvent(
   if (!saved) {
     // Removed: a bag's notebook is empty again, one the user made is gone.
     return isBagNotebook(mine.id)
-      ? notebooks.map(nb => (nb === mine ? { ...nb, cells: [], folderId: null } : nb))
+      ? notebooks.map(nb => (nb === mine ? { ...nb, title: defaultTitle(nb.bag), cells: [], folderId: null } : nb))
       : notebooks.filter(nb => nb !== mine)
   }
   const next = mine.bagPath === saved.bagPath

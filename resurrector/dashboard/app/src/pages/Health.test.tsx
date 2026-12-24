@@ -2,7 +2,7 @@
 // score to show.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api, Bag } from '../api'
 import { ErrorToastProvider } from '../ErrorToast'
@@ -41,7 +41,7 @@ it('shows EMPTY instead of a score for a topic that recorded nothing', async () 
   expect(card.textContent).toBe('/tfEMPTY')
   // Which bag this is, on the page and in the browser's tab.
   expect(screen.getByText('run_1.mcap')).toBeTruthy()
-  expect(document.title).toBe('Health of run_1.mcap · RosBag Resurrector')
+  await waitFor(() => expect(document.title).toBe('Health of run_1.mcap · RosBag Resurrector'))
   expect(screen.queryByText('100/100')).toBeNull()
   expect(screen.getAllByText('97/100')).toHaveLength(2)
 })

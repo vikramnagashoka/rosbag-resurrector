@@ -185,4 +185,72 @@ test.describe('Notebook', () => {
     await expect(why).toHaveText('its data from 14 s to 20 s is damaged')
     await expect(why).toHaveCSS('border-top-color', 'rgb(199, 92, 75)')
   })
+
+  test('an uploaded bag gets one notebook, in view, and says which file was refused', async ({ page, request }) => {
+    // Would catch: two entries for one upload, the open one far down the
+    // rail, and "it isn't an MCAP file" without the file's name.
+    await page.goto('/n')
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: 'New notebook' }).click()
+    const input = page.locator('.nb-bagpick input[type="file"]')
+    await input.setInputFiles({ name: 'text.mcap', mimeType: 'application/octet-stream', buffer: Buffer.from('not a recording at all') })
+    await expect(page.locator('.nb-bagpick').getByRole('alert')).toHaveText("text.mcap isn't an MCAP file.")
+    await input.setInputFiles({
+      name: 'just uploaded.mcap', mimeType: 'application/octet-stream', buffer: readFileSync(join(bag.root, 'one_message.fixture')),
+    })
+    await expect(page.locator('.nb-title')).toHaveText('just uploaded', { timeout: 20_000 })
+    const id = Number(/nb-bag-(\d+)$/.exec(page.url())![1])
+    try {
+      const entry = page.locator('.nb-list-item', { hasText: 'just uploaded' })
+      await expect(entry).toHaveCount(1)
+      await expect(entry).toBeInViewport()
+      await expect(page.locator('.nb-list-item', { hasText: 'Untitled' })).toHaveCount(0)
+      await page.reload()
+      await expect(entry).toHaveCount(1)
+    } finally {
+      const { path } = (await (await request.get('/api/bags')).json() as Uploaded[]).find(b => b.id === id)!
+      await request.delete(`/api/bags/${id}`)
+      rmSync(path, { force: true })
+    }
+  })
+
+  test('a library of forty bags: filter the rail, find the open one, rename it', async ({ page }) => {
+    // Would catch: a rail that can only be scrolled, the open notebook out of
+    // sight in it, and two notebooks on one bag that read the same.
+    await page.route(/\/api\/bags(\?|$)/, async route => {
+      const known = (await (await route.fetch()).json() as { id: number }[]).find(b => b.id === bag.id)!
+      await route.fulfill({ json: Array.from({ length: 40 }, (_, i) =>
+        ({ ...known, id: i === 30 ? bag.id : 5000 + i, path: `/data/day${i % 4}/run_${i}.mcap`, label: `run_${i}.mcap` })) })
+    })
+    await page.goto(`/n/nb-bag-${bag.id}`)
+    const entries = page.locator('.nb-list-item')
+    await expect(entries).toHaveCount(40)
+    await expect(page.locator('.nb-list-item.active')).toBeInViewport()
+
+    await page.locator('.nb-title').click()
+    const name = page.getByLabel('Notebook name')
+    await name.fill('gripper slips')
+    await name.press('Escape')
+    await expect(page.locator('.nb-title')).toHaveText('run_30')
+    await page.locator('.nb-title').click()
+    await name.fill('gripper slips')
+    await name.press('Enter')
+    await expect(page.locator('.nb-title')).toHaveText('gripper slips')
+    await page.reload()
+    await expect(page.locator('.nb-title')).toHaveText('gripper slips')
+
+    const filter = page.getByLabel('Filter notebooks')
+    await filter.fill('slips')
+    await expect(entries).toHaveCount(1)
+    await filter.fill('day3 run_1')
+    await expect(entries).toHaveCount(3)   // 11, 15 and 19
+    await filter.fill('nowhere')
+    await expect(page.getByText('No notebook matches “nowhere”')).toBeVisible()
+    await filter.fill('')
+
+    await page.locator('.nb-new-btn').click()
+    await page.getByRole('menuitem', { name: 'New notebook' }).click()
+    await page.getByLabel('Filter bags').fill('run_30')
+    await expect(page.locator('.nb-bagpick-item')).toHaveCount(1)
+  })
 })

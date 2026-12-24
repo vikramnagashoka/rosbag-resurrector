@@ -2,9 +2,11 @@ import { Bag, bagLabel } from '../api'
 import { fmtDuration } from '../lib/format'
 import { bagHealth, Notebook } from './types'
 
+export const UNTITLED = 'Untitled investigation'
+
 // "explain-demo.mcap" -> "explain-demo", the title a bag's notebook starts
 // with.
-function defaultTitle(label: string): string {
+export function defaultTitle(label: string): string {
   return label.replace(/\.(mcap|bag|db3)$/i, '')
 }
 
@@ -42,14 +44,16 @@ export function notebooksFromBags(bags: Bag[]): Notebook[] {
 
 // Attach an indexed bag to an existing (usually blank) notebook, preserving
 // its identity, folder, and any cells. A still-default title adopts the bag
-// stem so the rail stops reading "Untitled investigation".
-export function attachBagToNotebook(nb: Notebook, b: Bag): Notebook {
-  const retitle = nb.title === 'Untitled investigation'
-  return {
-    ...nb,
-    ...bagFields(b),
-    title: retitle ? defaultTitle(bagLabel(b)) : nb.title,
+// stem so the rail stops reading "Untitled investigation", with a number
+// where another notebook has that title.
+export function attachBagToNotebook(nb: Notebook, b: Bag, taken: string[] = []): Notebook {
+  const stem = defaultTitle(bagLabel(b))
+  let title = nb.title
+  if (title === UNTITLED) {
+    title = stem
+    for (let n = 2; taken.includes(title); n++) title = `${stem} (${n})`
   }
+  return { ...nb, ...bagFields(b), title }
 }
 
 // The notebook with its bag's facts as they are now. A title nobody changed

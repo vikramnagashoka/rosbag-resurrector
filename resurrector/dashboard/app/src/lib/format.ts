@@ -129,3 +129,8 @@ export function fmtDuration(sec: number): string {
   const minutes = Math.round(sec / 60)
   return `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`
 }
+
+// Whether every word typed in a filter is somewhere in the text.
+export function matchesWords(filter: string, text: string): boolean {
+  return filter.toLowerCase().split(/\s+/).every(word => text.toLowerCase().includes(word))
+}
