@@ -4,6 +4,7 @@ import { count, fmtValue, fmtWindow } from '../../lib/format'
 import { damagedLine, drawnLine, leftOutLine, nearestIndex, shownLines, signalsFirst, toLines } from '../../lib/plotSeries'
 import { ExplainNote } from '../../components/ExplainNote'
 import FirstFew from '../../components/FirstFew'
+import Messages, { TextFields } from '../../components/Messages'
 import LineChart, { TimeWindow } from './LineChart'
 import { SERIES_COLORS } from './series'
 
@@ -86,7 +87,8 @@ export default function PlotCell({
   if (!all.length) {
     return (
       <div className="nb-cell-loading">
-        No numeric series to plot on {topic}.
+        {resp.text.length ? `${topic} holds no numbers to plot. Its messages:` : `No numeric series to plot on ${topic}.`}
+        {resp.text.length > 0 && <Messages bagId={bagId} topic={topic} />}
         {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
@@ -149,6 +151,7 @@ export default function PlotCell({
       )}
       {damaged && <div className="nb-plot-note" role="alert">{damaged}</div>}
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}
+      <TextFields key={topic} fields={resp.text} bagId={bagId} topic={topic} />
 
       {selected && (
         <div className="nb-sel-toolbar">

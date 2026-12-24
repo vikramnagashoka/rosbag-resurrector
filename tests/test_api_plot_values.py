@@ -16,6 +16,7 @@ from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.scanner import scan_path
 from resurrector.ingest.parser import parse_bag
 from tests.fixtures.known_values_bag import SPIKY_COUNT, T0, write_known_values_bag
+from tests.fixtures.odd_bags import write_odd_bags
 
 
 @pytest.fixture(scope="module")
@@ -96,6 +97,21 @@ class TestSeriesLayout:
             joint = body["series"]["position.2"]
             drawn = [t for t, v in zip(joint["t"], joint["v"]) if v is not None]
             assert drawn[0] == 5.0 and joint["v"][-1] == pytest.approx(2 + 19.9)
+
+    async def test_text_is_named_and_its_rows_carry_their_time(self, client, tmp_path):
+        # Would catch: "No numeric series to plot on /log." with no way to
+        # read what it says, and rows with a time only in nanoseconds.
+        write_odd_bags(tmp_path)
+        bag = (tmp_path / "robot_names.fixture").rename(tmp_path / "robot.mcap")
+        bag_id = (await client.post("/api/bags/upload", params={"filename": "robot.mcap"}, content=bag.read_bytes())).json()["id"]
+        body = await _series(client, bag_id, "/log")
+        assert body["series"] == {} and body["text"] == ["data"]
+        assert (await _series(client, bag_id, "/garmi/left/franka_robot_state_broadcaster/robot_state"))["text"] == []
+        page = (await client.get(f"/api/bags/{bag_id}/topics/log", params={"limit": 2, "offset": 9})).json()
+        assert page["t_sec"] == [0.9, 1.0]
+        assert [row["data"] for row in page["data"]] == ["step 9: pick up the red cube", "step 10: pick up the red cube"]
+        past = await client.get(f"/api/bags/{bag_id}/topics/log", params={"start_sec": 5})
+        assert (past.status_code, past.json()["t_sec"]) == (200, [])
 
     async def test_says_which_fields_have_no_column(self, client, known):
         body = await _series(client, known[1], "/wide")

@@ -125,6 +125,10 @@ body {
   border-bottom: 1px solid var(--color-border);
 }
 .sync-table th { position: sticky; top: 0; background: var(--color-bg-card); color: var(--color-text-secondary); }
+/* Recorded text (Messages.tsx), wrapped as it was written. */
+.messages-table.messages-table :is(th, td) { text-align: left; vertical-align: top; }
+.messages-table.messages-table td:not(:first-child) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.messages-table td:first-child { white-space: nowrap; }
 .sync-table-foot { font-size: 12px; color: var(--color-text-secondary); margin-top: 8px; }
 
 /* The classic Explorer: topics, chart, bookmarks. The chart gives way first

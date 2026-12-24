@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { api, TopicStatsResponse } from '../../api'
 import { count, fmtValue } from '../../lib/format'
+import Messages from '../../components/Messages'
 import { isClockName, leftOutLine } from '../../lib/plotSeries'
 
 // `stats` cell body: count / min / mean / max / σ per numeric field, computed
@@ -39,6 +40,7 @@ export default function StatsCell({
     return (
       <div className="nb-cell-loading">
         No numeric fields on {topic}.
+        <Messages bagId={bagId} topic={topic} />
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
     )

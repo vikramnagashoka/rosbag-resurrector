@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
 import { count, fmtSec, fmtValue } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
+import Messages from '../../components/Messages'
 import { isMac } from '../CopyCommand'
 import LineChart from './LineChart'
 
@@ -136,6 +137,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
       </div>
 
       {error && <div className="nb-cell-loading nb-query-error" role="alert">{error}</div>}
+      {columns?.length === 0 && <Messages bagId={bagId} topic={topic} />}
 
       {resp && !error && resp.scalar !== undefined && (
         <div className="nb-query-out">

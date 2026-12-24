@@ -119,3 +119,22 @@ test.describe('Explorer', () => {
     })
   })
 })
+
+test.describe('Notebook', () => {
+  test('a text topic can be read, in a cell and in the Explorer', async ({ page, request }) => {
+    // Would catch: "No numeric series to plot on /log." as all that any page
+    // said about a topic of text.
+    await withBag(request, 'robot_names', 'robot', async ({ id }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      for (const command of ['bf["/log"].plot()', 'bf["/log"].stats()']) {
+        await page.locator('.nb-cmd-input').fill(command)
+        await page.locator('.nb-cmd-input').press('Enter')
+        const cell = page.locator('.nb-cell', { hasText: command })
+        await expect(cell.getByRole('row', { name: '0.300s step 3: pick up the red cube' })).toBeVisible()
+        await expect(cell.getByText('11 messages')).toBeVisible()
+      }
+      await page.goto(`/classic/bag/${id}?topic=/log`)
+      await expect(page.getByRole('row', { name: '1.000s step 10: pick up the red cube' })).toBeVisible()
+    })
+  })
+})

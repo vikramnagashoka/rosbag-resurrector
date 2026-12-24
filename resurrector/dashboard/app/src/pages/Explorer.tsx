@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import TopicPlot from '../components/TopicPlot'
+import Messages, { TextFields } from '../components/Messages'
 import Timeline from '../components/Timeline'
 import HealthBadge from '../components/HealthBadge'
 import ExportDialog from '../components/ExportDialog'
@@ -476,6 +477,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           {topicData.first_sec !== null && topicData.last_sec !== null &&
                             ` It runs from ${fmtSec(topicData.first_sec)} to ${fmtSec(topicData.last_sec)}.`}
                         </PlotMessage>
+                      ) : lines.length === 0 && topicData.text.length > 0 ? (
+                        <PlotMessage>
+                          {selectedTopic} holds no numbers to plot. Its messages:
+                          <Messages classic bagId={bagId} topic={selectedTopic} range={xRangeSec} />
+                        </PlotMessage>
                       ) : series.length === 0 && derivedSeries.length === 0 && lines.length > 0 ? (
                         <PlotMessage>Every line is hidden. Click a name above to show it.</PlotMessage>
                       ) : (
@@ -498,6 +504,9 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           annotations={annotations}
                           onAnnotationsChanged={setAnnotations}
                         />
+                      )}
+                      {lines.length > 0 && (
+                        <TextFields classic key={selectedTopic} fields={topicData.text} bagId={bagId} topic={selectedTopic} range={xRangeSec} />
                       )}
                     </>
                   )}

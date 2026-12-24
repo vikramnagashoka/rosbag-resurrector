@@ -804,7 +804,8 @@ def get_topic_data(
 
     Three modes:
       1. Paginated (default): returns up to ``limit`` raw rows starting
-         at ``offset``. For table views and exact inspection.
+         at ``offset``, and each one's ``t_sec``. For table views and exact
+         inspection.
       2. ``max_points`` set: at most that many rows across the window: the
          messages as recorded when they fit, else each time bucket's lowest
          and highest values. Cached in memory keyed on (bag, topic, window,
@@ -816,7 +817,7 @@ def get_topic_data(
          of each silence, where a line should break. ``downsampled`` says whether points
          were left out, ``first_sec`` and ``last_sec`` when the topic runs,
          and ``left_out`` which message fields have no column (a laser
-         scan's ranges). ``damaged`` lists the parts of the window that can't
+         scan's ranges), and ``text`` those that hold text. ``damaged`` lists the parts of the window that can't
          be read, ``{"start_sec", "end_sec"}`` each: the lines break there, and
          the counts leave them out. ``max_points`` defaults to 1000, for each
          part between two damaged ones.
@@ -871,21 +872,23 @@ def get_topic_data(
     if layout == "series":
         from resurrector.core.streaming import series_of_view
 
-        def read(start: float | None, end: float | None) -> tuple[int, dict, dict]:
+        def read(start: float | None, end: float | None) -> tuple[int, dict, dict, list[str]]:
             view = _topic_view(bf, topic_name, start, end)
             lines = series_json(
                 series_of_view(view, max_points=max_points, **bag_range), bag_range["bag_start_ns"])
-            return view.message_count, lines, view.left_out_fields()  # after the read that finds them
+            left_out = view.left_out_fields()  # after the read that finds them
+            return view.message_count, lines, left_out, _text_fields(view)
 
         parts, damaged = _around_damage(read, start_sec, end_sec)
         response = {
             "topic": topic_name,
-            "total": sum(n for n, _, _ in parts),
-            "downsampled": any(n > max_points for n, _, _ in parts),
+            "total": sum(n for n, *_ in parts),
+            "downsampled": any(n > max_points for n, *_ in parts),
             "max_points": max_points,
             **_topic_extent(bf, topic_name),
-            "series": joined_series([lines for _, lines, _ in parts]),
-            "left_out": {name: holds for _, _, fields in parts for name, holds in fields.items()},
+            "series": joined_series([lines for _, lines, *_ in parts]),
+            "left_out": {name: holds for _, _, fields, _ in parts for name, holds in fields.items()},
+            "text": next((text for *_, text in parts if text), []),
             "damaged": damaged,
         }
         set_topic_cache(cache_key, response)
@@ -951,6 +954,7 @@ def get_topic_data(
             "downsampled": False,
             "columns": df.columns,
             "data": df.to_dicts(),
+            "t_sec": bag_seconds(df["timestamp_ns"], bag_range["bag_start_ns"]).tolist(),
         }
 
 
@@ -980,6 +984,15 @@ def _around_damage(
             if before:
                 todo.append((start, e.start_sec))
     return parts, damaged
+
+
+def _text_fields(view) -> list[str]:
+    """The topic's fields that hold text, by its first message. Not the frame
+    names, which nearly every topic has."""
+    first = next((chunk for chunk in view.iter_chunks(chunk_size=1) if chunk.height), None)
+    if first is None:
+        return []
+    return [name for name, kind in first.schema.items() if kind == pl.String and not name.endswith("frame_id")]
 
 
 def _topic_view(bf, topic: str, start_sec: float | None = None, end_sec: float | None = None):
