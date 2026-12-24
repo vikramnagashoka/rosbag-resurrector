@@ -530,7 +530,7 @@ def zarr_format_for(store: Path, usual: int) -> int:
         return usual
     listing = read_listing(output)
     listed = {f for part in [listing, *listing.get("beside", [])] for f in part.get("files", []) if store_of(f) == name}
-    return old if not listed or _yours_in(output, name, listed, None) else usual
+    return old if _yours_in(output, name, listed, None) else usual
 
 
 def _check_kinds(output: Path, units: list[str], stores: Sequence[str]) -> None:
