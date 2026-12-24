@@ -567,6 +567,211 @@ class TestSeveralBags:
         assert "SVT_LOG" not in os.environ
 
 
+class TestABagWithNoMessages:
+    """Of a version's several bags, one with nothing in its topics and time
+    range is skipped, as in the other formats."""
+
+    times = [i / 30 for i in range(31)]
+
+    @pytest.fixture
+    def export(self, tmp_dir, fake_lerobot, monkeypatch):
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bag = str(_values_bag(tmp_dir / "a.mcap", {"/arm": self.times, "/grip": self.times}))
+
+        def run(*slices, topics=("/arm",)):
+            mgr = DatasetManager(tmp_dir / "idx.db")
+            seen = []
+            try:
+                mgr.create("ds")
+                mgr.create_version("ds", "1", [BagRef(bag, start_time=a, end_time=b) for a, b in slices],
+                                   topics=list(topics), export_format="lerobot")
+                out = mgr.export_version("ds", "1", tmp_dir / "out", on_bag=lambda *a: seen.append(a))
+            finally:
+                mgr.close()
+            return out, seen
+
+        return run
+
+    def test_is_skipped(self, export, fake_lerobot, caplog):
+        """Would catch: one empty bag failing the whole dataset, and a README
+        that numbers the episodes after it wrong."""
+        out, seen = export((0, 0.5), (50, 60), (0.5, None))
+        assert "a.mcap" in caplog.text and "Skipping that bag" in caplog.text
+        assert "so it is not in the dataset" not in caplog.text  # it is, from the other bags
+        assert seen == [(1, 2, seen[0][2]), (2, 2, seen[1][2])]
+        assert [f["observation.state"][0] for f in fake_lerobot.frames] == pytest.approx(
+            self.times)
+        readme = (out / "README.md").read_text()
+        assert "- Episode 0: `a.mcap` (slice: 0" in readme and "- Episode 1: `a.mcap` (slice: 0.5" in readme
+        assert "- `a.mcap` (no messages to export, so no episode) (slice: 50" in readme and "Episode 2" not in readme
+        assert "one per source bag that has messages" in readme
+
+    def test_nothing_left(self, export, fake_lerobot, tmp_dir):
+        from resurrector.core.exceptions import EmptyExportError
+
+        with pytest.raises(EmptyExportError, match="any of the 2 bags"):
+            export((50, 60), (70, 80))
+        with pytest.raises(EmptyExportError, match="from a.mcap"):
+            BagFrame(tmp_dir / "a.mcap").time_slice(50, 60).export(format="lerobot", output=tmp_dir / "o")
+        assert not fake_lerobot.create and not (tmp_dir / "o").exists()
+
+
+class TestWholeNumbers:
+    """observation.state and action are float32, which rounds past 2**24."""
+
+    def _bag(self, tmp_dir, rows):
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        kinds = {"/n": ("my_msgs/msg/N", "int32 sec\nint64 id\nint32 small\n")}
+        return BagFrame(write_typed_bag(tmp_dir / "b.mcap", kinds, [
+            (i * 100_000_000, "/n", dict(zip(("sec", "id", "small"), row))) for i, row in enumerate(rows)]))
+
+    def test_rounded_fields_are_named_once(self, tmp_dir, fake_lerobot, caplog):
+        """Would catch: a count or an id of 9 digits in every frame a little
+        off, with nothing said."""
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = self._bag(tmp_dir, [(1_700_000_101, 2**25, 2**24 + 1), (1_700_000_102, 0, -5)])
+        export_lerobot([bag, bag], ["/n"], tmp_dir / "lr", fps=10)
+        said = [r.getMessage() for r in caplog.records if "float32" in r.getMessage()]
+        assert len(said) == 1 and "Rounded here: n/sec, n/small." in said[0] and "Parquet" in said[0]
+        assert fake_lerobot.frames[0]["observation.state"].tolist() == [1_700_000_128, 2**25, 2**24]
+
+    def test_nothing_said_when_all_are_exact(self, tmp_dir, fake_lerobot, caplog):
+        from resurrector.core.lerobot_export import export_lerobot
+
+        bag = self._bag(tmp_dir, [(2**24, 2**62, -2**24), (3 * 2**28, -2**63, 7)])
+        export_lerobot([bag], ["/n"], tmp_dir / "lr", fps=10)
+        assert "float32" not in caplog.text
+
+
+class TestActionTopics:
+    """A policy needs an observation beside each action."""
+
+    times = [i / 30 for i in range(31)]
+
+    @pytest.fixture
+    def bag(self, tmp_dir, fake_lerobot, monkeypatch):
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        return BagFrame(_values_bag(tmp_dir / "b.mcap", {"/arm": self.times, "/cmd": self.times}))
+
+    @pytest.mark.parametrize("format", ["lerobot", "rlds"])
+    def test_only_actions_selected(self, bag, tmp_dir, format):
+        """Would catch: "No numeric or image data in the selected topics"
+        for a topic full of numbers."""
+        with pytest.raises(ValueError, match=r"Every selected topic is an action \(/cmd\).*observation.*-t"):
+            bag.export(topics=["/cmd"], format=format, sync=True, action_topics=["/cmd"], output=tmp_dir / "o")
+        assert not (tmp_dir / "o").exists()
+
+    @pytest.mark.parametrize("split", [None, {"train": 0.5, "val": 0.5}])
+    def test_rlds_without_sync(self, bag, tmp_dir, split):
+        """Would catch: actions in one dataset and observations in another,
+        neither of which can train a policy, reported as a success."""
+        with pytest.raises(ValueError, match=r"no step would hold both.*\(/cmd\).*--sync nearest"):
+            bag.export(format="rlds", action_topics=["/cmd"], output=tmp_dir / "o", split=split)
+        assert not (tmp_dir / "o").exists()
+
+    def test_a_version_is_refused_when_it_is_made(self, bag, tmp_dir):
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        mgr = DatasetManager(tmp_dir / "idx.db")
+        try:
+            mgr.create("ds")
+            for format, topics, what in (("rlds", None, "--sync nearest"), ("lerobot", ["/cmd"], "Every selected")):
+                with pytest.raises(ValueError, match=what):
+                    mgr.create_version("ds", "1", [BagRef(str(bag.path))], topics=topics, export_format=format,
+                                       action_topics=["/cmd"])
+            assert mgr.get_dataset("ds")["versions"] == []
+        finally:
+            mgr.close()
+
+    def test_an_action_topic_need_not_be_selected(self, bag, tmp_dir, fake_lerobot):
+        from resurrector.core.export import with_action_topics
+
+        assert with_action_topics(["/arm"], ["/cmd"], "rlds", True) == ["/arm", "/cmd"]
+        bag.export(topics=["/arm"], format="lerobot", action_topics=["/cmd"], output=tmp_dir / "o")
+        assert set(fake_lerobot.frames[0]) == {"task", "observation.state", "action"}
+
+
+class TestFps:
+    @pytest.mark.parametrize("rate", [0.2, 29.97])
+    def test_not_a_whole_number(self, tmp_dir, fake_lerobot, monkeypatch, rate):
+        """Would catch: "fps must be a positive integer, got 0" for
+        --downsample 0.2, and 29.97 exported as 30 in silence."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.lerobot_export import export_lerobot
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        bag = _values_bag(tmp_dir / "b.mcap", {"/arm": [0.0, 1.0]})
+        r = CliRunner().invoke(app, ["export", str(bag), "-f", "lerobot", "--downsample", str(rate),
+                                     "-o", str(tmp_dir / "o")], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and not (tmp_dir / "o").exists()
+        assert "--downsample" in r.output and f"a whole number of 1 or more, not {rate}" in " ".join(r.output.split())
+        with pytest.raises(ValueError, match="^fps sets"):
+            export_lerobot([BagFrame(bag)], None, tmp_dir / "o", fps=rate)
+
+
+class TestLogLines:
+    """LeRobot calls logging.info() and the like."""
+
+    def _stderr(self, tmp_dir, code: str) -> list[str]:
+        """Of a script that imports a LeRobot that logs as the real one does."""
+        import os
+        import subprocess
+
+        folder = tmp_dir / "lerobot" / "datasets"
+        folder.mkdir(parents=True)
+        for package in (folder, folder.parent):  # so an installed LeRobot doesn't win
+            (package / "__init__.py").touch()
+        (folder / "lerobot_dataset.py").write_text(
+            "import logging\nlogging.info('hi')\nlogging.warning('theirs')\nclass LeRobotDataset: pass\n")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_dir), str(Path(__file__).parent.parent)])}
+        script = f"""
+import logging
+from resurrector.core.lerobot_export import import_lerobot_dataset
+{code}
+import_lerobot_dataset()
+logging.getLogger("resurrector.x").warning("ours")
+assert not logging.getLogger().handlers
+"""
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stderr
+        return r.stderr.splitlines()
+
+    def test_our_warnings_look_the_same_after_lerobot(self, tmp_dir):
+        """Would catch: "WARNING:resurrector.core.lerobot_export:Topic /js: ..."
+        in the terminal, where the other formats print the message alone."""
+        assert self._stderr(tmp_dir, "") == ["theirs", "ours"]
+
+    def test_logging_set_up_by_the_caller_is_left_alone(self, tmp_dir):
+        """With --log-file or a handler of ours, a warning isn't printed twice."""
+        setup = "from resurrector.logging_config import setup_logging; setup_logging()"
+        theirs, ours = self._stderr(tmp_dir, setup)
+        assert theirs == "theirs" and ours.endswith("[WARNING] resurrector.x: ours")
+
+
+def test_what_does_not_decode_is_counted_once(tmp_dir, fake_lerobot, caplog):
+    """An export reads each topic twice. Would catch: twice the failures in
+    its JSON, and each reported twice."""
+    from resurrector.core.lerobot_export import export_lerobot
+    from resurrector.ingest.parser import DECODE_FAILURES
+    from tests.fixtures.clash_bag import write_clash_bag
+
+    bag = BagFrame(write_clash_bag(tmp_dir / "b.mcap"))
+    failures: dict = {}
+    token = DECODE_FAILURES.set(failures)
+    try:
+        export_lerobot([bag], ["/a_b"], tmp_dir / "lr")
+    finally:
+        DECODE_FAILURES.reset(token)
+    assert {t: n for t, (n, _) in failures.items()} == {"sensor_msgs/msg/JointState": 7}
+    assert caplog.text.count("failed to decode") == 1
+
+
 def test_stats_have_a_stable_order(tmp_dir):
     """LeRobot writes meta/stats.json from a set. Would catch: another
     manifest hash for the same dataset on every export."""

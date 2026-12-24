@@ -31,6 +31,7 @@ from typing import Any, Iterator
 
 from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
 from resurrector.core.export import first_missing_dir, refuse_to_overwrite_source, remove_empty_dirs
+from resurrector.core.output_folder import refuse_to_replace_file
 from resurrector.core.paths import user_path
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
@@ -103,6 +104,7 @@ def trim_to_mcap(
     start_sec: float,
     end_sec: float,
     topics: list[str] | None = None,
+    overwrite: bool = False,
 ) -> Path:
     """Copy a time-range slice of a bag to a new MCAP, preserving schemas.
 
@@ -123,11 +125,16 @@ def trim_to_mcap(
         end_sec: Exclusive end, same reference. At the bag's end or past it,
             the last message is included.
         topics: Optional allowlist. If None, every topic is preserved.
+        overwrite: Replace a file that is at ``output_path`` already.
+            Without it that raises: it may be another recording. The source
+            itself is refused either way.
 
     Returns:
         The output path. The file appears there only once it is complete.
 
     Raises:
+        EarlierExportError: ``output_path`` is there already (a
+            ``FileExistsError``).
         ValueError: The output is the source bag itself, or the range is
             empty.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
@@ -151,6 +158,7 @@ def trim_to_mcap(
     known = [t.name for t in metadata.topics]
     if missing := [t for t in topics or [] if t not in known]:
         raise TopicNotFoundError(missing, known, source)
+    refuse_to_replace_file(output, overwrite)
     created = first_missing_dir(output.parent)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(f".{output.name}.partial")
@@ -276,9 +284,9 @@ def trim_to_format(
     holds the window's own rows only.
 
     ``mcap``, ``mp4`` and one topic of a table format named like a file
-    (``clip.csv``) write that file, over one that's there. Everything else
-    writes one file per topic into a folder, as :meth:`Exporter.export`
-    does, with its ``overwrite``; ``clip.csv`` for several topics is the
+    (``clip.csv``) write that file, and ``overwrite`` allows replacing one
+    that's there. Everything else writes one file per topic into a folder,
+    as :meth:`Exporter.export` does, with its ``overwrite``; ``clip.csv`` for several topics is the
     folder ``clip``, not files loose beside it. Returns the file or the
     folder (see :func:`trim_target`).
     """
@@ -294,7 +302,7 @@ def trim_to_format(
         )
 
     if format == "mcap":
-        return trim_to_mcap(source_path, output_path, start_sec, end_sec, topics)
+        return trim_to_mcap(source_path, output_path, start_sec, end_sec, topics, overwrite)
 
     from resurrector.core.bag_frame import BagFrame
 
@@ -314,23 +322,24 @@ def trim_to_format(
             raise ValueError(
                 f"Topic '{topic}' is not an image topic; cannot export to MP4"
             )
-        return Exporter().export_video(view, output_path)
+        return Exporter().export_video(view, output_path, overwrite=overwrite)
 
     # All other formats go through the standard streaming exporter.
     from resurrector.core.export import Exporter
     output, is_file = trim_target(output_path, topics, format)
     if is_file:
-        return _export_one_file(sliced, topics, format, output)
+        return _export_one_file(sliced, topics, format, output, overwrite)
     return Exporter()._export(
         sliced, topics, format, output, overwrite=overwrite, sync=False, downsample_hz=None)
 
 
-def _export_one_file(sliced, topics: list[str], format: str, output: Path) -> Path:
+def _export_one_file(sliced, topics: list[str], format: str, output: Path, overwrite: bool) -> Path:
     """One topic's table, in the file the caller named. Its folder is not an
     export's own, so nothing else in it is looked at and no listing is kept."""
     from resurrector.core.export import ExportError, Exporter, check_export
 
     topics = check_export(sliced, topics, format, None)
+    refuse_to_replace_file(output, overwrite)
     created = first_missing_dir(output.parent)
     output.parent.mkdir(parents=True, exist_ok=True)
     # Beside the file, so the move is within one disk: whole or not at all.

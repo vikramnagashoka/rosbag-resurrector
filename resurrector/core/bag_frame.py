@@ -26,6 +26,7 @@ from resurrector.core.exceptions import (
     BagNotFoundError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError, UnreadableBagError,
 )
 from resurrector.core.paths import user_path
+from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -412,9 +413,9 @@ class TopicView:
                        for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000))
 
             # A large topic at 1 Hz: the message nearest each second
+            from resurrector.core.streaming import concat_chunks  # chunks can differ in columns
             from resurrector.core.transforms import iter_downsample_temporal
-            slow = pl.concat(iter_downsample_temporal(bf["/imu/data"].iter_chunks(), 1),
-                             how="diagonal_relaxed")  # chunks can differ in columns
+            slow = concat_chunks(iter_downsample_temporal(bf["/imu/data"].iter_chunks(), 1))
         """
         parser = parse_bag(self._bag_path)
         undecodable = parser.undecodable_topics([self._topic_name])
@@ -596,9 +597,7 @@ class TopicView:
         for chunk in self.iter_chunks():
             if chunk.height == 0:
                 continue
-            result = chunk if result is None else pl.concat(
-                [result, chunk], how="diagonal_relaxed"
-            )
+            result = chunk if result is None else concat_chunks([result, chunk])
 
         if result is None:
             result = pl.DataFrame({"timestamp_ns": []})
@@ -621,7 +620,25 @@ class TopicView:
             df_pd = bf["/imu/data"].to_pandas()
             df_pd.plot.line(x="timestamp_ns", y="linear_acceleration.x")
         """
-        return _narrow(self.to_polars(force=force)).to_pandas()
+        df = self.to_polars(force=force)
+        self._warn_gaps_round(df)
+        return df.to_pandas()
+
+    def _warn_gaps_round(self, df: pl.DataFrame) -> None:
+        """Name the integer columns NumPy and Pandas can't hold exactly: with a
+        value missing (a list that is shorter in some messages) they are float64."""
+        from resurrector.core.export import _beyond_float64_exact
+
+        rounded = [
+            col for col, dtype in df.schema.items()
+            if dtype.is_integer() and df[col].null_count() and _beyond_float64_exact(df[col])
+        ]
+        if rounded:
+            logger.warning(
+                "%s: %s has integers beyond +/-2**53 and no value in some messages, so it is "
+                "float64 here, which rounds them. to_polars() keeps them exact.",
+                self._topic_name, ", ".join(rounded),
+            )
 
     def to_numpy(self, force: bool = False) -> dict[str, np.ndarray]:
         """Materialize the topic as a dict of column-name → numpy array.
@@ -645,6 +662,7 @@ class TopicView:
             print(arrays.get("__skipped__"))   # any columns that didn't convert
         """
         df = self.to_polars(force=force)
+        self._warn_gaps_round(df)
         result: dict[str, np.ndarray] = {}
         skipped: list[str] = []
         for col in df.columns:
@@ -1156,7 +1174,7 @@ class BagFrame:
                 resamples causally onto its fps grid.
             sync_method: ``nearest`` / ``interpolate`` / ``sample_and_hold``.
             downsample_hz: Resample to this rate before writing. For
-                ``lerobot``, the dataset fps, rounded to an integer
+                ``lerobot``, the dataset fps, a whole number
                 (default 30).
             preset: Optional named preset (``lerobot``, ``rlds``,
                 ``training-tabular``, ``camera-only``, ``multimodal``).
@@ -1179,9 +1197,12 @@ class BagFrame:
             skip_undecodable: Leave out topics whose message type can't be
                 decoded (see :meth:`undecodable_topics`) and export the rest,
                 instead of raising. A warning names the topics left out.
-            overwrite: Also remove an earlier export's files that this one
-                doesn't write (a ``val`` split it no longer has), instead
-                of raising. Files no export of ours wrote are never removed.
+            overwrite: Replace what is in the way (another recording's
+                export, a file no export wrote or that was changed since)
+                and remove an earlier export's files that this one doesn't
+                write (a ``val`` split it no longer has), instead of raising.
+                Files under other names that no export wrote are never
+                removed.
 
         Returns:
             ``Path`` to the output directory.
@@ -1196,9 +1217,11 @@ class BagFrame:
                 sum to ~1.0, ``split_strategy`` is unknown, the preset's
                 topic filter matches none of the bag's topics, or a random
                 split is asked to write ``lerobot`` or ``rlds``.
-            EarlierExportError: ``output`` holds an earlier export with
-                files this one doesn't write, and ``overwrite`` is False
-                (a ``FileExistsError``); nothing is written.
+            EarlierExportError: ``output`` holds an export of another
+                recording, a file this one would write that isn't the
+                earlier export's own, or files this one doesn't write, and
+                ``overwrite`` is False (a ``FileExistsError``); nothing is
+                written.
             EpisodeTooLargeError: ``rlds`` of more data than one 2 GB
                 record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a
@@ -1264,12 +1287,14 @@ class BagFrame:
             resolved.pop("topic_filter")
 
         selected = list(topic_names) if topic_names is not None else self.topic_names
-        undecodable = self.undecodable_topics(selected)
+        actions = list(action_topics or []) if resolved["format"] in ("lerobot", "rlds") else []
+        undecodable = self.undecodable_topics([*selected, *(t for t in actions if t not in selected)])
         if undecodable:
             if not skip_undecodable:
                 raise UndecodableTopicError(undecodable, export=True)
             left_out = {t.topic for t in undecodable}
             topic_names = [t for t in selected if t not in left_out]
+            action_topics = [t for t in action_topics or [] if t not in left_out]
             if not topic_names:
                 raise UndecodableTopicError(undecodable)
             logger.warning(
@@ -1285,7 +1310,7 @@ class BagFrame:
         check_topics(self, action_topics or [])
         chosen = list(topic_names) if topic_names is not None else self.topic_names
         self._warn_unused(
-            resolved["format"], n_topics=len(set(chosen)), sync=bool(sync or sync_method),
+            resolved["format"], n_topics=len({*chosen, *actions}), sync=bool(sync or sync_method),
             synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
         )
 
@@ -1586,7 +1611,7 @@ def _combine_chunks(chunk: pl.DataFrame, schema) -> pl.DataFrame:
     """``chunk`` with every column of ``schema`` and its own, each as the
     supertype of the two dtypes, a missing one null: how
     :meth:`TopicView.to_polars` combines chunks."""
-    return pl.concat([pl.DataFrame(schema=schema), chunk], how="diagonal_relaxed")
+    return concat_chunks([pl.DataFrame(schema=schema), chunk])
 
 
 def _rewrite_ipc(src: Path, dst: Path, schema):
@@ -1619,14 +1644,15 @@ def _rows_to_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
     first seen after that is dropped, an int-then-float field is
     truncated to int, a bool-then-int field turns 3 into False, and a
     null-then-str field raises."""
-    return pl.DataFrame(rows, infer_schema_length=None)
+    return _narrow(pl.DataFrame(rows, infer_schema_length=None))
 
 
 def _narrow(df: pl.DataFrame) -> pl.DataFrame:
     """``df`` with its Int128 columns as UInt64. polars reads a uint64
-    field as Int128 once a value is 2**63 or more, and neither Arrow nor
-    Pandas has that type."""
-    wide = [c for c, t in df.schema.items() if t == getattr(pl, "Int128", None)]
+    field as Int128 once a value is 2**63 or more. NumPy, Arrow and Pandas
+    don't have that type, and converting to it ends in a PanicException, which
+    isn't an Exception."""
+    wide = [c for c, t in df.schema.items() if t == getattr(pl, "Int128", None) and not (df[c].min() or 0) < 0]
     return df.with_columns(pl.col(wide).cast(pl.UInt64)) if wide else df
 
 

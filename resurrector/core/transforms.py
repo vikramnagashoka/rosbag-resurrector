@@ -19,6 +19,8 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 import polars as pl
 
+from resurrector.core.streaming import concat_chunks, for_expression
+
 
 def quaternion_to_euler(
     qx: float | np.ndarray,
@@ -208,10 +210,7 @@ def iter_downsample_temporal(
         else:
             # A column that starts partway through the stream is null in the
             # carried rows, which take the chunk's dtypes where they differ.
-            work = pl.concat(
-                [carry, chunk],
-                how="vertical" if carry.schema == chunk.schema else "diagonal_relaxed",
-            )
+            work = concat_chunks([carry, chunk])
             ts = np.concatenate([carry[timestamp_col].to_numpy(), chunk_ts])
             index = np.concatenate([carry_index, chunk_index])
 
@@ -489,7 +488,7 @@ def apply_polars_expression(
     safe_globals = {"__builtins__": {}, "pl": pl}
     try:
         expr = eval(compile(tree, "<expression>", "eval"), safe_globals, {})
-        result_df = df.select(expr)
+        result_df = for_expression(df).select(expr)
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 

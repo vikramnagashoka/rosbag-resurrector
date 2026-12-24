@@ -830,6 +830,9 @@ class TestApi:
             params={"topics": "/imu/data", "format": "csv", "output_dir": str(out)},
         )
         assert r.status_code == 200, r.text
-        assert r.json() == {"status": "completed", "output_path": str(out),
-                            "skipped_topics": [], "fields_left_out": []}
+        body = r.json()
+        [left] = body.pop("fields_left_out")
+        assert body == {
+            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "notes": []}
+        assert left["topic"] == "/imu/data" and all(f.endswith("_covariance") for f in left["fields"])
         assert (out / "imu_data.csv").is_file()

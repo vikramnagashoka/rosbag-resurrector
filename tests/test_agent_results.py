@@ -479,7 +479,7 @@ class TestNotes:
         bag = self.bag(tmp_path / "n.mcap", ["/hw"])
         r = ok("sync_topics", {"bag": bag, "topics": ["/base", "/hw"]}, ctx)
         (note,) = r["notes"]
-        assert "/hw has integers beyond +/-2**53 in id, stamp" in note and "make /hw the anchor" in note
+        assert "/hw has integers beyond +/-2**53 in id, stamp" in note and "export /hw without sync" in note
         assert json.loads((Path(r["path"]).parent / "result.json").read_text())["notes"] == [note]
         assert "notes" not in ok("sync_topics", {"bag": bag, "topics": ["/base", "/hw"], "anchor": "/hw"}, ctx)
 

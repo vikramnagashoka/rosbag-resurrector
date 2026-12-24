@@ -17,7 +17,7 @@ from resurrector.cli.console import Console
 from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import file_to_write, writing
+from resurrector.cli.writing import exporting, file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 
 app = App(
@@ -1069,9 +1069,12 @@ def export(
              "e.g. -f hdf5",
     )] = None,
     output: Annotated[Path, typer.Option("--output", "-o",
-        help="Output directory. Created if missing. Exporting into it again "
-             "replaces what the earlier export wrote (lerobot: it can't hold "
-             "files of your own). e.g. -o ./training_data",
+        help="Output directory. Created if missing. Exporting the same bag "
+             "into it again replaces what the earlier export wrote; another "
+             "bag's export or your own files there stop it (lerobot needs a "
+             "folder of its own). Without -o, when ./export holds another "
+             "bag's export, a terminal gets `./export-<bag name>` instead. "
+             "e.g. -o ./training_data",
     )] = Path("./export"),
     start: Annotated[Optional[str], typer.Option("--start",
         help="Export from this time on: seconds from the bag's start, or text "
@@ -1090,7 +1093,7 @@ def export(
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this rate in Hz before writing. Overrides the "
              "preset's downsample_hz if --preset is set. For lerobot this is "
-             "the dataset fps, rounded to an integer (default 30). "
+             "the dataset fps, a whole number (default 30). "
              "e.g. --downsample 50",
     )] = None,
     preset: Annotated[Optional[str], typer.Option("--preset",
@@ -1130,9 +1133,10 @@ def export(
              "the observation. Repeatable. e.g. --action-topic /cmd_vel",
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
-        help="When the output directory holds an earlier export with files this "
-             "one doesn't write (a split it no longer has), remove them instead "
-             "of stopping. Never removes files no export wrote. e.g. --overwrite",
+        help="Replace what is in the way in the output directory (another "
+             "bag's export, files of your own with the same names) and remove "
+             "an earlier export's files this one doesn't write, instead of "
+             "stopping. Your files under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -1227,11 +1231,15 @@ def export(
         ctx.fail("Missing argument 'PATH'. e.g. resurrector export run.mcap --preset lerobot")
 
     from resurrector.cli import undecodable
-    from resurrector.core.exceptions import ResurrectorError, UndecodableTopicError
+    from resurrector.agent.tools import _count_failures as count_decode_failures
+    from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
 
     bf = _open_bag(path)
     if start is not None or end is not None:
+        from resurrector.core.export import check_times
+
         try:
+            check_times(start, end, bf.duration_sec)
             bf = bf.time_slice(start, end)
         except ValueError as e:
             err_console.print(f"[red]--start/--end: {rich_escape(str(e))}[/red]")
@@ -1254,6 +1262,9 @@ def export(
                 )
                 raise typer.Exit(2)
             k, _, v = item.partition("=")
+            if k.strip() in split_dict:
+                err_console.print(f"[red]--split {rich_escape(k.strip())} is given twice; give each split once[/red]")
+                raise typer.Exit(2)
             try:
                 split_dict[k.strip()] = float(v.strip())
             except ValueError:
@@ -1264,16 +1275,18 @@ def export(
     # per line, which hard wrapping at 80 columns would break up.
     # An undecodable topic is raised before anything is written, so asking
     # and then exporting again is safe.
-    skip, left_out = False, []
-    with writing(output, "Export"):
+    skip, left_out, failures = False, [], {}
+
+    def write(folder: Path) -> Path:
+        nonlocal skip, left_out, failures
         try:
             while True:
                 try:
-                    with undecodable.own_note():
-                        result_path = bf.export(
+                    with undecodable.own_note(), count_decode_failures() as failures:
+                        return bf.export(
                             topics=topics,
                             format=format,
-                            output=str(output),
+                            output=str(folder),
                             sync=do_sync,
                             sync_method=sync_method,
                             downsample_hz=downsample,
@@ -1285,7 +1298,6 @@ def export(
                             skip_undecodable=skip,
                             overwrite=overwrite,
                         )
-                    break
                 except UndecodableTopicError as e:
                     if skip:
                         err_console.print(
@@ -1298,21 +1310,35 @@ def export(
         except ImportError as e:
             err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
             raise typer.Exit(1)
+        except EarlierExportError:
+            raise
         except (ValueError, FileExistsError, NotImplementedError, ResurrectorError) as e:
             _export_failed(e)
+
+    try:
+        result_path = exporting(ctx, output, bf.path, write)
+    except EarlierExportError as e:
+        _export_failed(e)
 
     if left_out:
         undecodable.left_out_note(left_out)  # stderr with --json -
     if json_output is not None:
-        emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
+        emit_json(_export_payload(bf, Path(result_path), preset, split_dict, left_out, failures),
                   json_output, "Export summary")
         return
-    console.print(f"[green]Exported to {rich_escape(str(result_path))}[/green]", soft_wrap=True)
+    _say_exported(Path(result_path))
     if preset:
         console.print(f"[dim]Used preset: {rich_escape(preset)}[/dim]")
     if split_dict:
         names = ", ".join(split_dict.keys())
         console.print(f"[dim]Split ({split_strategy}): {rich_escape(names)}[/dim]")
+
+
+def _say_exported(output: Path) -> None:
+    from resurrector.core.output_folder import read_listing
+
+    instead = ", in place of the earlier export there" if read_listing(output).get("replaced") else ""
+    console.print(f"[green]Exported to {rich_escape(str(output))}[/green]{instead}", soft_wrap=True)
 
 
 def _export_failed(e: Exception) -> None:
@@ -1324,32 +1350,33 @@ def _export_failed(e: Exception) -> None:
     raise typer.Exit(1)
 
 
-def _export_payload(bf, result: Path, format: Optional[str], preset: Optional[str],
-                    split: Optional[dict], left_out: list) -> dict:
+def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dict], left_out: list,
+                    failures: dict) -> dict:
     """``export --json``: keyed like the export agent tool's result (bag,
-    format, path, files, files_total, bytes), plus the preset, the split,
-    the topics left out (undecodable, or no messages to write) and the fields
-    the format can't hold. ``files`` and ``bytes`` count what this run wrote."""
+    format, path, files with the topic each holds, files_total, bytes), plus
+    the preset, the split, the topics left out (undecodable, or no messages
+    to write), the fields the format can't hold and the messages that failed
+    to decode. ``files`` and ``bytes`` count what this run wrote."""
     from resurrector.agent import budget
-    from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP
-    from resurrector.core.export import fields_left_out, resolve_preset
+    from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP, _note_failures as note_failures
+    from resurrector.core.export import listed_files, listed_prefixes
     from resurrector.core.output_folder import read_listing
 
     listing = read_listing(result)
-    found = sorted((name, size) for name, (size, _) in listing["files"].items())
-    format = resolve_preset(preset, format=format)["format"]  # what was written, preset or not
-    fields = [{"topic": t, "fields": list(names)} for t in listing["topics"]
-              if (names := fields_left_out(bf[t], format))]
+    files = listed_files(listing)
+    fields = [{"topic": t, "fields": list(names)} for t, names in listing["fields_left_out"].items()]
     skipped = [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason} for t in left_out]
     skipped += [{"topic": s["topic"], "message_type": bf[s["topic"]].message_type, **s}
                 for s in listing.get("skipped_topics", [])]
-    out = {"bag": str(bf.path.resolve()), "format": format, "preset": preset, "path": str(result.resolve())}
-    budget.put_list(out, "files", [{"file": f, "bytes": n} for f, n in found], EXPORT_FILE_CAP,
-                    "The folder at path holds them all.")
-    out |= {"bytes": sum(n for _, n in found), "split": split}
+    out = {"bag": str(bf.path.resolve()), "format": listing["format"], "preset": preset, "path": str(result.resolve())}
+    budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
+    out |= {"bytes": sum(f["bytes"] for f in files), "split": split}
+    if prefixes := listed_prefixes(listing):
+        out["column_prefixes"] = prefixes
     fewer = "Export fewer topics at a time to see the rest."
     budget.put_list(out, "skipped_topics", skipped, TOPIC_CAP, fewer)
     budget.put_list(out, "fields_left_out", fields, TOPIC_CAP, fewer)
+    note_failures(out, failures)
     return out
 
 
@@ -1391,6 +1418,8 @@ def publish(
     directory's manifest + config, optionally embeds a `resurrector qc`
     quality grade, writes it into the directory, and uploads the folder.
     `dataset_config.json` goes up with bag names in place of their paths.
+    Publishing to the same repo again removes the files an earlier publish
+    put there that this dataset doesn't have, and no others.
 
     The published page documents the sensor inventory, topic list, and data
     quality so consumers can judge the dataset before training — and credits
@@ -1406,8 +1435,8 @@ def publish(
       Publish for real:
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
     """
-    from resurrector.core.exceptions import InvalidRepoIdError, PublishError
-    from resurrector.core.publish import check_repo_id, publish_dataset, read_dataset_config
+    from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
+    from resurrector.core.publish import check_dataset_dir, check_repo_id, publish_dataset, read_dataset_config
 
     if not dataset_dir.is_dir():
         raise _stop(f"Not a directory: {dataset_dir}")
@@ -1416,6 +1445,11 @@ def publish(
     except InvalidRepoIdError as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(2)
+    try:
+        check_dataset_dir(dataset_dir)
+    except NotADatasetError as e:
+        err_console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
+        raise typer.Exit(1)
 
     # Optional QC pass over the source bags, if the config records them.
     qc_summary = None
@@ -1473,12 +1507,24 @@ def publish(
             f"{result.n_files} file(s) would upload to {rich_escape(result.url)}", soft_wrap=True
         )
         for name in result.files[:20]:
-            note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
+            note = "  (with bag names in place of paths)" if name in result.without_paths else ""
             console.print(f"[dim]  {rich_escape(name)}{note}[/dim]", soft_wrap=True)
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
         console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]", soft_wrap=True)
+        if result.removed:
+            console.print(f"Removed {len(result.removed)} file(s) an earlier publish put there and this dataset "
+                          f"doesn't have: {_some_names(result.removed)}", markup=False, soft_wrap=True)
+        if result.left:
+            err_console.print(f"[yellow]The repo also holds {len(result.left)} data file(s) this dataset doesn't "
+                              f"have: {rich_escape(_some_names(result.left))}. Publish didn't put them there, or can't "
+                              f"tell, so it left them. If they are from an earlier version, delete them on the "
+                              f"Hub.[/yellow]", soft_wrap=True)
+
+
+def _some_names(names: list[str], n: int = 5) -> str:
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
 
 
 @app.command()
@@ -2489,7 +2535,7 @@ def dataset_add_version(
     )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this Hz before export. For lerobot, the dataset "
-             "fps, rounded to an integer (default 30). e.g. --downsample 50",
+             "fps, a whole number (default 30). e.g. --downsample 50",
     )] = None,
     task: Annotated[Optional[str], typer.Option("--task",
         help="lerobot and rlds: what the robot was told to do, stored on every "
@@ -2507,7 +2553,8 @@ def dataset_add_version(
 
     The dataset itself is just metadata; this command attaches concrete
     bags. Re-export the same version later and you get the same data: a bag
-    that changed since is refused.
+    whose size or first megabyte changed since is refused, and one that was
+    only modified since gets a warning.
 
     Example:
       resurrector dataset add-version pick-place-experiments 1.0 \\
@@ -2583,9 +2630,10 @@ def dataset_export(
         help="Path to a non-default index database. e.g. --db /data/myindex.db",
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
-        help="When the version's folder holds an earlier export with files this "
-             "one doesn't write, remove them instead of stopping. Never removes "
-             "files no export wrote. e.g. --overwrite",
+        help="Replace files in the version's folder that were changed since the "
+             "last export or that no export wrote, and remove an earlier "
+             "export's files this one doesn't write, instead of stopping. Your "
+             "files under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
@@ -2663,7 +2711,7 @@ def dataset_export(
                 _export_failed(e)
     finally:
         mgr.close()
-    console.print(f"[green]Exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
+    _say_exported(Path(result))
 
 
 @dataset_app.command("delete")
@@ -2792,6 +2840,7 @@ VIDEO_ENDINGS = ("", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".mpg", ".mpeg")
 
 @app.command(name="export-frames")
 def export_frames_cmd(
+    ctx: typer.Context,
     path: Annotated[Path, typer.Argument(
         help="Path to a bag file (.mcap). "
              "e.g. resurrector export-frames experiment.mcap -t /camera/rgb",
@@ -2831,6 +2880,10 @@ def export_frames_cmd(
              "thin a 30 Hz camera to 6 Hz output. Combine with --max-frames "
              "to bound both the rate and the count. e.g. --every-n 5",
     )] = 1,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace what is in the way: another bag's frames, files of your "
+             "own with the same names, or the video file. e.g. --overwrite",
+    )] = False,
 ):
     """Extract images from a single image topic to a folder or MP4 video.
 
@@ -2859,6 +2912,7 @@ def export_frames_cmd(
           resurrector export-frames bag.mcap -t /camera/rgb \\
               -f jpeg --every-n 5 -o ./frames_thin
     """
+    from resurrector.core.exceptions import EarlierExportError
     from resurrector.core.export import Exporter, frames_name
     from resurrector.core.vision import no_image_topic
 
@@ -2876,20 +2930,25 @@ def export_frames_cmd(
         raise _stop(f"Can't write a video as {output.suffix}: {output}. Give the file an .mp4 name.")
 
     exporter = Exporter()
+
+    def write(folder: Path) -> None:
+        if video:
+            target = folder if folder.suffix else folder / f"{frames_name(bf[topic])}.mp4"
+            result = exporter.export_video(
+                bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n, overwrite=overwrite)
+            console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
+        else:
+            result = exporter.export_frames(
+                bf[topic], folder, format=format, max_frames=max_frames, every_n=every_n, overwrite=overwrite)
+            with open(result / "timestamps.csv", encoding="utf-8") as f:
+                n = sum(1 for _ in f) - 1
+            console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
+                          f"{rich_escape(str(result))}[/green]", soft_wrap=True)
+
     try:
-        with writing(output, "Export"):
-            if video:
-                target = output if output.suffix else output / f"{frames_name(bf[topic])}.mp4"
-                result = exporter.export_video(
-                    bf[topic], target, fps=fps, max_frames=max_frames, every_n=every_n)
-                console.print(f"[green]Video exported to {rich_escape(str(result))}[/green]", soft_wrap=True)
-            else:
-                result = exporter.export_frames(
-                    bf[topic], output, format=format, max_frames=max_frames, every_n=every_n)
-                with open(result / "timestamps.csv", encoding="utf-8") as f:
-                    n = sum(1 for _ in f) - 1
-                console.print(f"[green]{n:,} frame{'' if n == 1 else 's'} exported to "
-                              f"{rich_escape(str(result))}[/green]", soft_wrap=True)
+        exporting(ctx, output, bf.path, write)
+    except EarlierExportError as e:
+        _export_failed(e)
     except ImportError as e:  # no OpenCV: the message ends with the command that adds it
         err_console.print(f"[yellow]{rich_escape(str(e))}[/yellow]")
         raise typer.Exit(1)
@@ -3713,7 +3772,8 @@ def demo(
         export_dir = output.parent / "demo_export"
         console.print(f"[cyan]Exporting /imu/data to Parquet at {rich_escape(str(export_dir))}...[/cyan]",
                       soft_wrap=True)
-        bf.export(topics=["/imu/data"], format="parquet", output=str(export_dir))
+        # demo_export is this command's own folder, and a new demo bag another recording.
+        bf.export(topics=["/imu/data"], format="parquet", output=str(export_dir), overwrite=True)
         console.print(f"[green][OK] Exported[/green]\n")
 
     _next_steps(

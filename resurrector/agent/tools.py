@@ -85,7 +85,7 @@ from resurrector.core.paths import (
     working_folder,
 )
 from resurrector.ingest.convert import converted_copy, converted_path, is_converted_copy, missing_converter
-from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
+from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
 
@@ -646,6 +646,7 @@ _REPORTED = {
     "%s would get the same": "column_prefixes",
     "Topic %s gained columns": "left_out_columns",
     "Topic '%s' has no messages": "skipped_topics",
+    "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
     "%d messages of type": "decode_failures",
 }
@@ -683,6 +684,8 @@ class _CoreWarnings(logging.Handler):
         """What ``result`` doesn't say already, each at most 500 characters (a long list of names
         is cut in the middle: what to do comes last)."""
         said = tuple(start for start, key in _REPORTED.items() if key in result)
+        if any("topic" in f for f in result.get("files", [])):  # an export's, one per topic
+            said += ("%s would get the same",)
         return [text if len(text) <= 500 else f"{text[:300]} ... {text[-190:]}"
                 for text, start in self._records.items() if not start.startswith(said)]
 
@@ -2374,6 +2377,8 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     import numpy as np
     import polars as pl
 
+    from resurrector.core.streaming import for_expression
+
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
@@ -2392,6 +2397,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     open_start: int | None = None
     open_last: int | None = None
     open_count = 0
+    schema = None  # of the last chunk, as the expression saw it
 
     def close():
         nonlocal total, open_start, open_last, open_count
@@ -2418,6 +2424,11 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
                 # A field with no value in this whole chunk has no column in it.
                 chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
             seen += chunk.height
+            chunk = for_expression(chunk)
+            if schema not in (None, chunk.schema):
+                # polars keeps the types an expression first ran on.
+                expr, names = _compile_row_wise(where, nan)
+            schema = chunk.schema
             try:
                 mask_s = chunk.select(expr.alias("_m")).to_series()
             except Exception as ex:  # noqa: BLE001
@@ -2756,8 +2767,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
             raise ToolError("tool_failed", "The sync produced no rows.",
                             hint="Check the window and the anchor topic, or raise tolerance_ms.",
                             **({"no_messages": empty} if empty else {}))
-        held = [{"topic": t, "field": k, "holds": v} for t in topics
-                for k, v in _left_out(bf, t, s_ns, stop_ns).items() if not k.endswith("covariance")]
+        held = [{"topic": t, "field": k, "holds": v}
+                for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
         late = sorted(left_out.values(), key=lambda c: c["starts_sec"])
         out = {
             "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": tolerance_ms,
@@ -2768,7 +2779,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
         if columns_total > 12:
             out["preview_note"] = f"The preview has the first 12 of {columns_total} columns; the file has them all."
         _note_failures(out, failures)
-        if any(name != safe_name(t) for t, name in names.items()):
+        if renamed(topics):
             out["column_prefixes"] = {t: f"{name}__" for t, name in names.items()}
         if empty:
             out["no_messages"] = empty
@@ -2813,12 +2824,21 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
     ``format`` defaults to the preset's, else parquet. Topics that can't be
     decoded stop the export unless ``skip_undecodable`` is true. Returns the
-    folder, the files written and their sizes, and what they leave out:
-    ``skipped_topics`` have no messages, and ``fields_left_out`` are the
-    pixels, points and long arrays no table holds.
+    folder, the files written with their sizes and the ``topic`` each holds
+    (none when it holds several), and what they leave out:
+    ``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
+    points, covariances and long arrays no table holds, and
+    ``decode_failures`` count messages that couldn't be read.
     """
-    from resurrector.core.export import EXPORT_FORMATS, check_format, dependency_error, fields_left_out, resolve_preset
-    from resurrector.core.output_folder import LISTING, read_listing
+    from resurrector.core.export import (
+        EXPORT_FORMATS,
+        check_format,
+        dependency_error,
+        listed_files,
+        listed_prefixes,
+        resolve_preset,
+    )
+    from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -2852,19 +2872,15 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     except BaseException as e:
         _drop_partial(partial, e)
         raise
-    files = []
-    total_bytes = 0
-    for p in sorted(final.rglob("*")):
-        if p.is_file() and p.name != LISTING:
-            size = p.stat().st_size
-            total_bytes += size
-            files.append({"file": str(p.relative_to(final)), "bytes": size})
+    listing = read_listing(final)
+    files = listed_files(listing)
     out = {"bag": str(bf.path), "format": format, "path": str(final)}
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
-    out["bytes"] = total_bytes
-    listing = read_listing(final)
+    out["bytes"] = sum(f["bytes"] for f in files)
+    if prefixes := listed_prefixes(listing):
+        out["column_prefixes"] = prefixes
     fields = [{"topic": t, "field": f, "holds": what}
-              for t in listing.get("topics", []) for f, what in fields_left_out(bf[t], format).items()]
+              for t, held in listing.get("fields_left_out", {}).items() for f, what in held.items()]
     for key, entries, cap in (("skipped_topics", listing.get("skipped_topics", []), TOPIC_CAP),
                               ("fields_left_out", fields, LEFT_OUT_CAP)):
         if entries:

@@ -68,8 +68,8 @@ def test_another_bags_export_is_not_replaced_unasked(client, runs, tmp_path):
         return client.post(f"/api/bags/{bag_id}/export", params={
             "topics": "/signal", "format": "parquet", "output_dir": str(tmp_path / "out"), **more})
 
-    assert export(runs[0]).status_code == 200
-    assert export(runs[0]).status_code == 200  # the same bag again: its own files
+    assert export(runs[0]).json()["replaced"] is False
+    assert export(runs[0], downsample_hz=1).json()["replaced"] is True  # the same bag again: its own files
     assert _in_use(export(runs[1]), "run_1.mcap", "nothing was written")
     assert pl.read_parquet(tmp_path / "out" / "signal.parquet")["data"][0] == 100
     assert export(runs[1], overwrite=True).status_code == 200
@@ -84,8 +84,9 @@ def test_a_trim_names_what_it_left_out(client, tmp_path, fmt):
     assert r.status_code == 200, r.text
     assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
     left_out = [(f["topic"], f["fields"]) for f in r.json()["fields_left_out"]]
-    assert left_out == ([] if fmt == "mcap" else [("/camera/rgb", ["data"])])
-    assert all("(the pixels)" in f["note"] for f in r.json()["fields_left_out"])
+    covariances = ["orientation_covariance", "angular_velocity_covariance", "linear_acceleration_covariance"]
+    assert left_out == ([] if fmt == "mcap" else [("/imu/data", covariances), ("/camera/rgb", ["data"])])
+    assert all("(the pixels)" in f["note"] for f in r.json()["fields_left_out"] if f["topic"] == "/camera/rgb")
 
 
 def test_a_trim_of_several_topics_leaves_a_full_export_alone(client, tmp_path):

@@ -193,6 +193,9 @@ Explain a time window: which topics were active, which went silent, and overlapp
 Use it around an event ("why did the robot stop at 222 s?"): pass a
 window a few seconds either side. Counts messages per topic in the window
 without decoding, and lists health issues whose time range overlaps it.
+An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
+message in the bag is inside the window, and ``silent_from_sec`` with
+``silent_for_sec`` when it stopped for a second or more.
 Uses the cached health report (one full pass per bag, then instant);
 on a bag with a damaged part elsewhere, ``health_note`` replaces it.
 Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
@@ -282,9 +285,11 @@ sync, rate and topics together: lerobot, rlds, training-tabular (synced
 Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
 ``format`` defaults to the preset's, else parquet. Topics that can't be
 decoded stop the export unless ``skip_undecodable`` is true. Returns the
-folder, the files written and their sizes, and what they leave out:
-``skipped_topics`` have no messages, and ``fields_left_out`` are the
-pixels, points and long arrays no table holds.
+folder, the files written with their sizes and the ``topic`` each holds
+(none when it holds several), and what they leave out:
+``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
+points, covariances and long arrays no table holds, and
+``decode_failures`` count messages that couldn't be read.
 
 | Argument | Type | Default |
 |---|---|---|

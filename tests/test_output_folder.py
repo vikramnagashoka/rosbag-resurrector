@@ -3,7 +3,7 @@
 Would catch, each seen before 0.10.0: a truncated Parquet under its final
 name after a full disk or Ctrl-C; a second export with ``--split`` into the
 same folder leaving the old ``val`` beside the new one; and an export
-deleting a file it didn't write.
+deleting or replacing a file it didn't write.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,7 +24,9 @@ from typer.testing import CliRunner
 
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.core.exceptions import EarlierExportError
+from resurrector.core.export import Exporter
 from resurrector.core.output_folder import LISTING, output_folder, read_listing
+from resurrector.core.trim import trim_to_format, trim_to_mcap
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 IMU, JOINTS = "/imu/data", "/joint_states"
@@ -103,6 +106,220 @@ class TestSecondExport:
         r = run("-t", IMU, "--overwrite")
         assert r.exit_code == 0, r.output
         assert _names(out) == ["imu_data.parquet"]
+
+
+@pytest.fixture(scope="module")
+def other(tmp_path_factory):
+    return generate_bag(tmp_path_factory.mktemp("bag") / "run2.mcap", BagConfig(duration_sec=0.5))
+
+
+def _dataset(bag: Path, out: Path, overwrite: bool) -> None:
+    """A dataset called d, version 1, of this bag: made again, as after `dataset delete`."""
+    from resurrector.core.dataset import BagRef, DatasetManager
+
+    mgr = DatasetManager(out.parent / "index.db")
+    mgr.delete_dataset("d")
+    mgr.create("d")
+    mgr.create_version("d", "1", [BagRef(str(bag), topics=[IMU])])
+    mgr.export_version("d", "1", str(out), overwrite=overwrite)
+    mgr.close()
+
+
+def _cli(bag: Path, out: Path, overwrite: bool, *args: str) -> None:
+    from resurrector.cli.main import app
+
+    r = CliRunner().invoke(app, ["export", str(bag), "-t", IMU, "-o", str(out), *args, *["--overwrite"] * overwrite],
+                           env={"COLUMNS": "300"})
+    if r.exit_code:
+        assert "Export failed" in r.output and "--overwrite" in r.output and "Traceback" not in r.output, r.output
+        raise EarlierExportError(out, r.output)
+
+
+# What exports into a folder, and one of the files it writes there.
+DOORS = {
+    "python": (lambda bag, out, ow: BagFrame(bag).export(topics=[IMU], output=str(out), overwrite=ow), "imu_data.parquet"),
+    "split": (lambda bag, out, ow: BagFrame(bag).export(
+        topics=[IMU], output=str(out), split={"train": 0.5, "val": 0.5}, overwrite=ow), "train/imu_data.parquet"),
+    "frames": (lambda bag, out, ow: Exporter().export_frames(BagFrame(bag)["/camera/rgb"], out, overwrite=ow),
+               "camera_rgb/frame_000000.png"),
+    "trim": (lambda bag, out, ow: trim_to_format(bag, out, 0, 0.4, [IMU], "parquet", overwrite=ow), "imu_data.parquet"),
+    "dataset": (_dataset, "d/1/imu_data.parquet"),
+    "cli": (_cli, "imu_data.parquet"),
+}
+
+
+@pytest.mark.parametrize("door", DOORS)
+class TestWhatIsInTheWay:
+    """One rule for everything that exports into a folder: it replaces what
+    the last export of the same recording wrote, and nothing else unasked.
+    Each of these was replaced without a word before."""
+
+    def test_the_same_export_again_needs_no_flag(self, bag, tmp_path, door):
+        export, file = DOORS[door]
+        out = tmp_path / "out"
+        export(bag, out, False)
+        first = _names(out)
+        export(bag, out, False)
+        assert _names(out) == first and file in first
+
+    def test_another_recordings_export(self, bag, other, tmp_path, door):
+        export, file = DOORS[door]
+        out = tmp_path / "out"
+        export(bag, out, False)
+        before = (out / file).read_bytes()
+        with pytest.raises(EarlierExportError, match="holds an export of run1.mcap.*othing was written"):
+            export(other, out, False)
+        assert (out / file).read_bytes() == before
+        export(other, out, True)
+        assert read_listing((out / file).parent if door != "split" else out)["bags"] == ["run2.mcap"]
+
+    def test_a_file_you_edited(self, bag, tmp_path, door):
+        export, file = DOORS[door]
+        out = tmp_path / "out"
+        export(bag, out, False)
+        (out / file).write_text("edited by hand")
+        with pytest.raises(EarlierExportError, match=f"{Path(file).name}, which changed since"):
+            export(bag, out, False)
+        assert (out / file).read_text() == "edited by hand"
+        export(bag, out, True)
+        assert (out / file).stat().st_size > 20
+
+    def test_a_file_you_put_there(self, bag, tmp_path, door):
+        export, file = DOORS[door]
+        mine = tmp_path / "out" / file
+        mine.parent.mkdir(parents=True)
+        mine.write_text("mine")
+        with pytest.raises(EarlierExportError, match=f"{mine.name}, which no earlier export wrote"):
+            export(bag, tmp_path / "out", False)
+        assert _names(tmp_path / "out") == [file] and mine.read_text() == "mine"
+        export(bag, tmp_path / "out", True)
+        assert mine.stat().st_size > 20
+
+
+def test_another_part_of_the_same_recording_is_other_data(bag, tmp_path):
+    bf = BagFrame(bag)
+    bf.time_slice(0, 0.5).export(topics=[IMU], output=str(tmp_path))
+    bf.time_slice(0, 0.5).export(topics=[IMU], output=str(tmp_path))
+    with pytest.raises(EarlierExportError, match="another part of run1.mcap"):
+        bf.time_slice(0.5, 1).export(topics=[IMU], output=str(tmp_path))
+
+
+def test_two_recordings_of_one_name(bag, other, tmp_path):
+    for n, source in enumerate((bag, other)):
+        (tmp_path / str(n)).mkdir()
+        shutil.copy(source, tmp_path / str(n) / "run.mcap")
+    BagFrame(tmp_path / "0" / "run.mcap").export(topics=[IMU], output=str(tmp_path / "out"))
+    with pytest.raises(EarlierExportError, match="another run.mcap"):
+        BagFrame(tmp_path / "1" / "run.mcap").export(topics=[IMU], output=str(tmp_path / "out"))
+
+
+def test_concatenated_bags_are_told_apart(bag, other, tmp_path):
+    """Their listing had no fingerprint, so any two were the same."""
+    from resurrector.core.concatenated import concatenate_bags
+
+    Exporter().export(concatenate_bags([bag, bag]), [IMU], "parquet", tmp_path)
+    Exporter().export(concatenate_bags([bag, bag]), [IMU], "parquet", tmp_path)
+    with pytest.raises(EarlierExportError):
+        Exporter().export(concatenate_bags([bag, other]), [IMU], "parquet", tmp_path)
+
+
+def test_a_listing_that_names_no_recording_is_not_trusted(bag, tmp_path):
+    BagFrame(bag).export(topics=[IMU], output=str(tmp_path))
+    listing = read_listing(tmp_path)
+    (tmp_path / LISTING).write_text(json.dumps({"files": listing["files"]}))
+    with pytest.raises(EarlierExportError, match="doesn't say which recording"):
+        BagFrame(bag).export(topics=[IMU], output=str(tmp_path))
+
+
+def test_a_file_put_there_during_the_export_is_kept(tmp_path):
+    """The check before the work can be an hour old by the end of it."""
+    with pytest.raises(EarlierExportError):
+        with output_folder(tmp_path, ["a.csv"]) as folder:
+            (folder / "a.csv").write_text("ours")
+            (tmp_path / "a.csv").write_text("theirs")
+    assert (tmp_path / "a.csv").read_text() == "theirs" and _names(tmp_path) == ["a.csv"]
+
+
+def test_a_folder_where_a_file_goes_stops_it_before_the_old_files_go(tmp_path):
+    _put(tmp_path, {"a.csv": "1", "b.csv": "1"})
+    (tmp_path / "b.csv").unlink()
+    (tmp_path / "b.csv").mkdir()
+    with pytest.raises(IsADirectoryError):
+        _put(tmp_path, {"b.csv": "2"}, overwrite=True)
+    assert (tmp_path / "a.csv").read_text() == "1"
+
+
+def test_finder_files_are_not_in_the_way(tmp_path):
+    (tmp_path / "imu.zarr").mkdir()
+    (tmp_path / "imu.zarr" / ".DS_Store").write_text("x")
+    _put(tmp_path, {"imu.zarr/.zgroup": "1"}, ["imu.zarr"])
+    assert _names(tmp_path) == ["imu.zarr/.zgroup"]
+
+
+@pytest.mark.parametrize("name", ["clip.mcap", "clip.csv", "clip.mp4"])
+def test_a_named_file_that_is_there_needs_overwrite(bag, other, tmp_path, name):
+    """trim_to_mcap replaced any other recording at its output."""
+    if name == "clip.mp4":
+        pytest.importorskip("cv2")
+    out = tmp_path / name
+    shutil.copy(other, out)
+    before = out.read_bytes()
+    topic = "/camera/rgb" if name == "clip.mp4" else IMU
+    trim = lambda **kw: trim_to_format(bag, out, 0, 0.5, [topic], name.split(".")[1], **kw)
+    with pytest.raises(EarlierExportError, match=f"{name} is there already, so nothing was written"):
+        trim()
+    assert out.read_bytes() == before
+    trim(overwrite=True)
+    assert out.read_bytes() != before
+    if name == "clip.mcap":
+        with pytest.raises(EarlierExportError):
+            trim_to_mcap(bag, out, 0, 0.5)
+        trim_to_mcap(bag, out, 0, 0.5, overwrite=True)
+
+
+class TestTheDefaultFolder:
+    """`resurrector export a.mcap`, then `resurrector export b.mcap`, no -o."""
+
+    @pytest.fixture
+    def run(self, tmp_path, monkeypatch, bag, other):
+        from resurrector.cli import undecodable
+        from resurrector.cli.main import app
+
+        monkeypatch.chdir(tmp_path)
+
+        def run(command: str, source: Path, *args: str, terminal: bool = True):
+            monkeypatch.setattr(undecodable, "_interactive", lambda: terminal)
+            return CliRunner().invoke(app, [command, str(source), *args], env={"COLUMNS": "300"})
+        return run
+
+    def test_a_terminal_gets_a_folder_of_the_bags_own(self, run, bag, other, tmp_path):
+        assert run("export", bag, "-t", IMU).exit_code == 0
+        for _ in range(2):  # the second time replaces its own
+            r = run("export", other, "-t", IMU)
+            assert r.exit_code == 0 and "export holds an export of run1.mcap. This one goes to export-run2." in r.output
+            assert "Exported to export-run2" in r.output, r.output
+        assert read_listing(tmp_path / "export")["bags"] == ["run1.mcap"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["export", "export-run2"]
+        third = generate_bag(tmp_path / "x" / "run2.mcap", BagConfig(duration_sec=0.2))
+        r = run("export", third, "-t", IMU)
+        assert r.exit_code == 0 and "Exported to export-run2-2" in r.output, r.output
+
+    def test_a_script_stops(self, run, bag, other, tmp_path):
+        """It reads ./export next, which holds the other recording."""
+        assert run("export", bag, "-t", IMU, terminal=False).exit_code == 0
+        r = run("export", other, "-t", IMU, terminal=False)
+        assert r.exit_code == 1 and "export holds an export of run1.mcap, so nothing was written" in r.output, r.output
+        assert [p.name for p in tmp_path.iterdir()] == ["export"]
+
+    def test_a_folder_you_named_is_never_swapped(self, run, bag, other, tmp_path):
+        assert run("export", bag, "-t", IMU, "-o", "export").exit_code == 0
+        r = run("export", other, "-t", IMU, "-o", "export")
+        assert r.exit_code == 1 and [p.name for p in tmp_path.iterdir()] == ["export"], r.output
+
+    def test_frames_too(self, run, bag, other, tmp_path):
+        assert run("export-frames", bag, "-t", "/camera/rgb").exit_code == 0
+        r = run("export-frames", other, "-t", "/camera/rgb")
+        assert r.exit_code == 0 and (tmp_path / "frames-run2" / "camera_rgb" / "timestamps.csv").is_file(), r.output
 
 
 class TestFilesThatAreNotOurs:

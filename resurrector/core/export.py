@@ -50,6 +50,7 @@ import platform
 import re
 import shutil
 import sys
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -70,7 +71,8 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
-from resurrector.core.topic_names import safe_names
+from resurrector.core.stopping import HeldSignals
+from resurrector.core.topic_names import renamed, safe_names
 from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
@@ -81,7 +83,7 @@ logger = logging.getLogger("resurrector.core.export")
 CHUNK_SIZE = 50_000
 
 # NumPy .npz can't append; we have to hold every column in memory until
-# savez_compressed flushes. Past ~1 M rows the materialized arrays plus
+# the end. Past ~1 M rows the materialized arrays plus
 # compression buffers easily exceed 1 GB. Refuse early with a clear
 # error pointing to Parquet, which streams.
 NUMPY_HARD_CAP = 1_000_000
@@ -778,9 +780,11 @@ class Exporter:
                 are the ``action`` instead of the observation.
             sync_tolerance_ms / sync_anchor: ``tolerance_ms`` and ``anchor``
                 of :meth:`BagFrame.sync`, for ``sync=True``.
-            overwrite: Also remove an earlier export's files that this one
-                doesn't write, instead of raising ``EarlierExportError``.
-                Files no export of ours wrote are never removed.
+            overwrite: Replace what is in the way (another recording's
+                export, a file no export wrote or that was changed since)
+                and remove an earlier export's files that this one doesn't
+                write, instead of raising ``EarlierExportError``. Files
+                under other names that no export wrote are never removed.
 
         Each unsynced topic's file is named after it (``/imu/data`` ->
         ``imu_data.<ext>``). Topics that would share a file (``/a/b`` and
@@ -797,9 +801,11 @@ class Exporter:
             messages to write.
 
         Raises:
-            EarlierExportError: ``output_dir`` holds an earlier export with
-                files this one doesn't write, and ``overwrite`` is False
-                (a ``FileExistsError``). Raised before anything is written.
+            EarlierExportError: ``output_dir`` holds an export of another
+                recording, a file this one would write that isn't the
+                earlier export's own, or files this one doesn't write, and
+                ``overwrite`` is False (a ``FileExistsError``). Raised
+                before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
             LargeTopicError: If ``format == "numpy"`` and a topic has
@@ -839,6 +845,7 @@ class Exporter:
         from resurrector.core.output_folder import output_folder
 
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"])
+        topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
         output_path = user_path(output_dir)
         about = export_about(format, topics, [bag_frame])
         with output_folder(
@@ -847,6 +854,8 @@ class Exporter:
         ) as folder:
             empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
             about["skipped_topics"] = skipped_topics(empty)
+            about["tables"] = export_tables(topics, format, settings["sync"])
+            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         return output_path
 
     def _write(
@@ -864,6 +873,7 @@ class Exporter:
         action_topics: Sequence[str] = (),
         sync_tolerance_ms: float | None = None,
         sync_anchor: str | None = None,
+        sync_boundary: str = "null",
         split: str = "train",
     ) -> list[str]:
         """Write one export's files into ``folder``, which exists and is
@@ -877,7 +887,7 @@ class Exporter:
             from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
             write_lerobot(
                 [(bag_frame, topics)], folder, name=name,
-                fps=int(round(downsample_hz or DEFAULT_FPS)),
+                fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
                 action_topics=action_topics,
             )
@@ -887,14 +897,14 @@ class Exporter:
             from resurrector.core.rlds_export import export_rlds
             export_rlds(
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
-                sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor,
+                sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
                 task=task, action_topics=action_topics, split=split,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
-            chunks = nonempty_chunks(
-                synced_chunks(bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor)
-            )
+            chunks = nonempty_chunks(synced_chunks(
+                bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
+            ))
             if chunks is None:
                 raise EmptyExportError(topics, bag_label(bag_frame))
             self._stream_dataframe_chunks(chunks, format, folder, "synced")
@@ -956,6 +966,7 @@ class Exporter:
         format: str = "png",
         max_frames: int | None = None,
         every_n: int = 1,
+        overwrite: bool = False,
     ) -> Path:
         """Write every frame of an image topic as a numbered image file.
 
@@ -964,7 +975,7 @@ class Exporter:
         saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
         holds 8 bits, so depth is scaled per frame for viewing. The files
         appear once all are written, in place of the frames an earlier
-        export wrote there.
+        export of this recording wrote there.
 
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
@@ -975,11 +986,16 @@ class Exporter:
             max_frames: Stop after this many frames. ``None`` for no limit.
             every_n: Sample every Nth frame (1 = every frame, 5 = thin a
                 30 Hz stream to 6 Hz).
+            overwrite: Replace another recording's frames, or files no
+                export wrote, instead of raising.
 
         Returns:
             ``Path`` to the topic's frames directory.
 
         Raises:
+            EarlierExportError: The topic's folder holds frames of another
+                recording, or files that aren't an earlier export's (a
+                ``FileExistsError``; nothing is written).
             ImportError: If Pillow, a base dependency, is missing (a
                 partial install).
             ValueError: An unknown ``format``, ``every_n`` or
@@ -1011,8 +1027,11 @@ class Exporter:
         frames_dir = user_path(output_dir) / frames_name(topic_view)
         count = 0
         with output_folder(
-            frames_dir, ["timestamps.csv", "frame_*"], earlier=_listed_frames(frames_dir / "timestamps.csv"),
-            about={"format": ext, "topics": [topic_view.name]},
+            frames_dir, ["timestamps.csv", "frame_*"], overwrite=overwrite,
+            # Frames from before 0.10.0: nothing says which recording they are of.
+            earlier=_listed_frames(frames_dir / "timestamps.csv") if overwrite else (),
+            about=_about(ext, [topic_view.name],
+                         [(topic_view._bag_path, topic_view._start_time_ns, topic_view._end_time_ns)]),
         ) as folder, open(folder / "timestamps.csv", "w", newline="", encoding="utf-8") as f:
             f.write("file,timestamp_ns\n")
             for ts, arr in itertools.chain([first], frames):
@@ -1032,6 +1051,7 @@ class Exporter:
         codec: str = "mp4v",
         max_frames: int | None = None,
         every_n: int = 1,
+        overwrite: bool = False,
     ) -> Path:
         """Encode an image topic as a single MP4 video file (via OpenCV).
 
@@ -1048,6 +1068,8 @@ class Exporter:
                 use ``"avc1"`` for broader compatibility on some players.
             max_frames: Stop after this many frames. ``None`` for no limit.
             every_n: Use every Nth frame.
+            overwrite: Replace a file that is at ``output_path`` already,
+                instead of raising.
 
         Depth and 16-bit frames are scaled to 8 bits over the range of the
         whole topic, which reads it twice.
@@ -1057,6 +1079,8 @@ class Exporter:
 
         Raises:
             ImportError: If OpenCV isn't installed (in ``[vision-lite]``).
+            EarlierExportError: ``output_path`` is there already (a
+                ``FileExistsError``).
             ValueError: ``fps`` isn't positive, OpenCV can't write this
                 file type or codec, or the topic has no frame that decodes.
 
@@ -1068,6 +1092,7 @@ class Exporter:
             import cv2
         except ImportError:
             raise MissingExtraError("vision-lite", "Video export", "OpenCV")
+        from resurrector.core.output_folder import refuse_to_replace_file
 
         if fps is not None and not fps > 0:
             raise ValueError(f"fps must be more than 0, not {fps}")
@@ -1077,6 +1102,7 @@ class Exporter:
             raise ValueError(_no_frames(topic_view))
         output_file = user_path(output_path)
         refuse_to_overwrite_source(output_file, topic_view._bag_path)
+        refuse_to_replace_file(output_file, overwrite)
         output_file.parent.mkdir(parents=True, exist_ok=True)
         if fps is None:
             fps = (_recorded_rate(topic_view) or 30.0) / every_n
@@ -1158,20 +1184,31 @@ def _listed_frames(listing: Path) -> list[str]:
 
 
 def refuse_to_overwrite_source(output: str | Path, *sources: str | Path) -> None:
-    """Raise ValueError if ``output`` is one of the bags being read.
+    """Raise ValueError if ``output`` is one of the bags being read, or a
+    file of one that is a rosbag2 folder: opening it for writing would empty
+    the recording before it was read.
 
-    Opening it for writing would empty the recording before it was read.
+    For any file a command or function writes. ``output`` is compared as it
+    will be opened, once the folders it names are made: ``new/../run.mcap``
+    is ``run.mcap`` though ``new`` isn't there yet.
     """
-    out = user_path(output)
-    for source in sources:
-        try:
-            same = out.exists() and os.path.samefile(out, source)
-        except OSError:
-            same = False
-        if same:
-            raise ValueError(
-                f"{out} is the recording being read, and writing there would destroy it. Choose another file name."
-            )
+    from resurrector.ingest.scanner import ROS2_BAG_MARKER, ros2_mcap_files, ros2_shards
+
+    opened = os.path.realpath(user_path(output))
+    for source in map(user_path, sources):
+        files = [source]
+        if source.is_dir():
+            files += [source / ROS2_BAG_MARKER, *ros2_mcap_files(source), *ros2_shards(source)]
+        for file in files:
+            try:
+                same = os.path.samefile(opened, file)
+            except OSError:  # one of them isn't there
+                continue
+            if same:
+                raise ValueError(
+                    f"{user_path(output)} is the recording being read, and writing there would destroy it. "
+                    f"Choose another file name."
+                )
 
 
 EXPORT_FORMATS = ("parquet", "hdf5", "csv", "numpy", "zarr", "lerobot", "rlds")
@@ -1202,10 +1239,55 @@ def check_export(
         raise ValueError(f"{what}, so nothing was exported.")
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
+        if format == "lerobot":
+            check_fps(downsample_hz, "--downsample (downsample_hz)")
     if format == "numpy":
         for part in parts or [bag_frame]:
             check_numpy_cap(part, topics, downsample_hz)
     return list(dict.fromkeys(topics))
+
+
+def check_times(start, end, duration_sec: float) -> None:
+    """Refuse a negative ``time_slice`` time, as the reports and the agent
+    tools do: ``-1`` for "the last second" would export the whole bag."""
+    from resurrector.core.bag_frame import _parse_time
+
+    if any((_parse_time(t) or 0) < 0 for t in (start, end)):
+        raise ValueError(f"start and end are seconds from the bag's first message and can't be negative. "
+                         f"This bag runs from 0 to {duration_sec:.3f} s.")
+
+
+def check_fps(fps: float, name: str = "fps") -> int:
+    """``fps`` as the whole number LeRobot needs, or ValueError. ``name`` is
+    what the user set it with."""
+    if fps != int(fps) or fps < 1:
+        raise ValueError(
+            f"{name} sets a LeRobot dataset's frames per second, which is a whole number of 1 or more, not {fps:g}."
+        )
+    return int(fps)
+
+
+def with_action_topics(
+    topics: Sequence[str], action_topics: Sequence[str] | None, format: str, synced: bool,
+) -> list[str]:
+    """The topics of an export, with the action topics of a LeRobot or RLDS
+    one, which need not be listed twice. Raises ValueError when no frame or
+    step would hold both an observation and an action."""
+    if not action_topics or format not in ("lerobot", "rlds"):
+        return list(topics)
+    topics = list(dict.fromkeys([*topics, *action_topics]))
+    label = {"lerobot": "a LeRobot", "rlds": "an RLDS"}[format]
+    if set(topics) <= set(action_topics):
+        raise ValueError(
+            f"Every selected topic is an action ({', '.join(topics)}), and {label} dataset needs an observation "
+            f"too. Add the topics to observe (-t, topics=[...])."
+        )
+    if format == "rlds" and not synced:
+        raise ValueError(
+            f"Without sync each topic becomes a dataset of its own, so no step would hold both an observation and "
+            f"the action ({', '.join(dict.fromkeys(action_topics))}). Sync the topics (--sync nearest, sync=True)."
+        )
+    return topics
 
 
 def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
@@ -1221,19 +1303,77 @@ def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
     return [name + _SUFFIXES[format] for name in names]
 
 
+def export_tables(topics: Sequence[str], format: str, sync: bool, folder: str = "") -> dict[str, str]:
+    """``{file or folder: topic}`` for each one an export writes for a single
+    topic, under ``folder``: kept in its listing, because ``a_b_2.parquet``
+    can be ``/a_b``. Empty when the topics share a table or a dataset."""
+    if format == "lerobot" or len(topics) > 1 and sync or format == "rlds" and len(topics) == 1:
+        return {}
+    names = export_names(topics, format, sync)
+    return {f"{folder}/{name}" if folder else name: topic for name, topic in zip(names, topics)}
+
+
+def topic_of_file(listing: dict, name: str) -> str | None:
+    """The one topic a file of an export holds, from its listing. None for a
+    file about several, or about none."""
+    tables = listing.get("tables") or {}
+    parts = name.split("/")
+    return next((tables[t] for n in range(len(parts), 0, -1) if (t := "/".join(parts[:n])) in tables), None)
+
+
+def listed_files(listing: dict) -> list[dict]:
+    """The files an export wrote, as its results name them: each with its
+    size and, when it holds only one, its topic."""
+    return [
+        {"file": name, **({"topic": topic} if (topic := topic_of_file(listing, name)) else {}), "bytes": size}
+        for name, (size, _) in sorted(listing.get("files", {}).items())
+    ]
+
+
+def listed_prefixes(listing: dict) -> dict[str, str]:
+    """``{topic: the start of its columns}`` for an export whose topics share
+    a table, if two of them would have had the same."""
+    if listing.get("tables") or listing.get("format") == "lerobot":
+        return {}
+    return {t: f"{name}__" for t, name in renamed(listing.get("topics", [])).items()}
+
+
+def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]:
+    """``{topic: its fields_left_out}`` over ``(bag, topics)`` pairs, for an
+    export's listing."""
+    found: dict[str, dict[str, str]] = {}
+    for bf, topics in bags:
+        for topic in topics:
+            if fields := fields_left_out(bf[topic], format):
+                found[topic] = {**fields, **found.get(topic, {})}
+    return found
+
+
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
     """What an export's listing says about it. Bag names without folders:
     the listing can end up on another machine. ``fingerprints`` tells apart
-    two bags of one name (``run_a/run.mcap``, ``run_b/run.mcap``); None for
-    concatenated bags."""
+    two bags of one name (``run_a/run.mcap``, ``run_b/run.mcap``), and
+    ``windows``, there when any bag is a slice, the parts of one:
+    ``[start_ns, end_ns]`` each, None where it's open."""
+    parts = []
+    for bf in bags:
+        # Of concatenated bags, each is a source.
+        for path in getattr(bf, "bag_paths", None) or [bf.path]:
+            parts.append((path, getattr(bf, "_start_ns", None), getattr(bf, "_end_ns", None)))
+    return _about(format, topics, parts)
+
+
+def _about(format: str, topics: Sequence[str], parts: list[tuple[str | Path, int | None, int | None]]) -> dict:
+    """:func:`export_about`, of ``(bag path, start_ns, end_ns)`` parts."""
     from resurrector.core.dataset import bag_stamp
 
-    bags = list(bags)
-    return {
-        "format": format, "topics": list(topics), "bags": [Path(bag_label(bf)).name for bf in bags],
-        "fingerprints": [bag_stamp(Path(bf.path))["fingerprint"] if getattr(bf, "path", None) else None
-                         for bf in bags],
+    about = {
+        "format": format, "topics": list(topics), "bags": [Path(p).name for p, *_ in parts],
+        "fingerprints": [bag_stamp(user_path(p))["fingerprint"] for p, *_ in parts],
     }
+    if any(window != [None, None] for _, *window in parts):
+        about["windows"] = [window for _, *window in parts]
+    return about
 
 
 def topics_without_messages(bag_frame, topics: Sequence[str]) -> list[str]:
@@ -1336,11 +1476,11 @@ def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
 
 def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> dict[str, str]:
     """``{field: what it holds}`` for the data an exported table of ``view``
-    leaves out, pixels and points included. Covariances are left to the
-    docs. ``scan`` as in :meth:`TopicView.left_out_fields`."""
+    leaves out, pixels and points included. ``scan`` as in
+    :meth:`TopicView.left_out_fields`."""
     if not hasattr(view, "left_out_fields") or format == "lerobot" and view.is_image_topic:
         return {}
-    fields = {name: what for name, what in view.left_out_fields(scan=scan).items() if not name.endswith("covariance")}
+    fields = view.left_out_fields(scan=scan)
     if "data" not in fields and view.message_count:  # the built-in decoders skip it
         if view.is_image_topic:
             fields["data"] = "the pixels"
@@ -1365,12 +1505,17 @@ def warn_left_out_of_export(views: Iterable) -> None:
         logger.warning("%s: %s", view.name, left_out_text(view, fields))
 
 
-def left_out_text(view, fields: dict[str, str]) -> str:
+def left_out_text(view, fields: dict[str, str], others: Sequence[str] = ()) -> str:
     """What an export of ``view`` leaves out (its :func:`fields_left_out`)
-    and what gets it, in one or two sentences."""
+    and what gets it, in one or two sentences. ``others`` are the export's
+    other bags with the topic: a command names one bag."""
     count = "1 field is" if len(fields) == 1 else f"{len(fields)} fields are"
     named = "; ".join(f"{name} ({what})" for name, what in fields.items())
-    return f"{count} not in the export: {named}. {_how_to_get(view)}"
+    text = f"{count} not in the export: {named}. {_how_to_get(view)}"
+    if others and view.is_image_topic:
+        more = f" and {len(others) - 3} more" if len(others) > 3 else ""
+        text += f" (and the same for {', '.join(others[:3])}{more})"
+    return text
 
 
 def _how_to_get(view) -> str:
@@ -1385,6 +1530,7 @@ def _how_to_get(view) -> str:
 def synced_chunks(
     bag_frame: "BagFrame", topics: Sequence[str], sync_method: str,
     downsample_hz: float | None, tolerance_ms: float | None = None, anchor: str | None = None,
+    boundary: str = "null",
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
@@ -1398,7 +1544,7 @@ def synced_chunks(
 
     views = sync_module.views_of(bag_frame, topics)
     chunks = _then_warn(sync_module.iter_synchronize(
-        views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor,
+        views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor, boundary=boundary,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
         late_columns="add",
     ), views.values())
@@ -1865,7 +2011,9 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
     The schema comes from the first chunk (see :class:`_FixedColumns`).
     A later chunk whose column has another type is cast to the file's
     type only when every value survives the cast; otherwise the column
-    is reported and written as null from that chunk on. Text and
+    is reported and written as null from that chunk on. A uint64 field is
+    the exception: its chunks are Int64 until a value reaches 2**63, and the
+    rows written so far are then rewritten as uint64. Text and
     non-text never convert into each other (Int64 values in a String
     column, or "1.5" in a Float64 one, are reported), the same rule the
     HDF5, Zarr and ``.npz`` writers apply.
@@ -1879,6 +2027,8 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
     schema = None
     fixed: _FixedColumns | None = None
     rows_written = 0
+    written = filepath
+    negative: set[str] = set()  # columns that had a negative value
     try:
         for chunk in chunks:
             table = to_arrow(chunk)
@@ -1887,17 +2037,63 @@ def _stream_parquet(chunks: Iterable, output_path: Path, name: str) -> ExportRes
                 writer = pq.ParquetWriter(str(filepath), schema)
                 fixed = _FixedColumns(schema.names, "Parquet schema")
             else:
+                wider = _uint64_schema(table, schema, negative)
+                if wider != schema:
+                    writer.close()
+                    writer, schema = None, wider
+                    old, written = written, output_path / f"{name}.from-{rows_written}.parquet"
+                    writer = _rewrite_parquet(old, written, schema)
+                    old.unlink()
                 table = _fit_arrow_table(table, schema, fixed, rows_written)
+            negative.update(
+                c for c, dtype in chunk.schema.items()
+                if dtype == pl.Int64 and c not in negative and (chunk[c].min() or 0) < 0
+            )
             writer.write_table(table)
             rows_written += chunk.height
     finally:
         if writer is not None:
             writer.close()
+    if written != filepath:
+        os.replace(written, filepath)
 
     logger.info("Streamed %d rows to %s", rows_written, filepath)
     if fixed is not None and fixed.failures:
         raise ExportError(fixed.failures, filepath)
     return ExportResult(path=filepath, rows_written=rows_written)
+
+
+def _uint64_schema(table, schema, negative: set[str]):
+    """``schema`` with uint64 for each int64 column whose values in ``table``
+    need it: a uint64 field that reached 2**63. A column that had a negative
+    value can't become unsigned, and stays as it is."""
+    import pyarrow as pa
+
+    for i, spec in enumerate(schema):
+        at = table.schema.get_field_index(spec.name)
+        if (
+            at >= 0 and spec.type == pa.int64() and table.schema.field(at).type == pa.uint64()
+            and spec.name not in negative
+            and _lossless_cast(table.column(at), spec.type) is None
+        ):
+            schema = schema.set(i, spec.with_type(pa.uint64()))
+    return schema
+
+
+def _rewrite_parquet(src: Path, dst: Path, schema):
+    """Copy ``src`` to ``dst`` as ``schema``, one row group in memory at a
+    time. Returns the open writer, to go on with."""
+    import pyarrow.parquet as pq
+
+    writer = pq.ParquetWriter(str(dst), schema)
+    try:
+        with pq.ParquetFile(str(src)) as source:
+            for i in range(source.num_row_groups):
+                writer.write_table(source.read_row_group(i).cast(schema))
+    except BaseException:
+        writer.close()
+        raise
+    return writer
 
 
 def _fit_arrow_table(table, schema, fixed: _FixedColumns, start: int):
@@ -2092,15 +2288,28 @@ def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     ``timestamp_ns`` (see :func:`_write_numpy_columns`). Columns that fail
     to serialize are removed from the file and reported.
     """
+    with HeldSignals() as signals:
+        # A call of its own, so h5py's objects are gone before signals run again.
+        rows_written, failures = _write_hdf5(chunks, output_path, name, signals)
+    filepath = output_path / f"{name}.h5"
+    logger.info("Streamed %d rows to %s", rows_written, filepath)
+    if failures:
+        raise ExportError(failures, filepath)
+    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+
+
+def _write_hdf5(
+    chunks: Iterable, output_path: Path, name: str, signals: HeldSignals,
+) -> tuple[int, list[ExportColumnFailure]]:
+    """:func:`_stream_hdf5`'s file. A stop waits for a column at most."""
     import h5py
 
-    filepath = output_path / f"{name}.h5"
-
-    with h5py.File(filepath, "w", **_HDF5_CHUNK_CACHE) as f:
+    with h5py.File(output_path / f"{name}.h5", "w", **_HDF5_CHUNK_CACHE) as f:
         group = f.create_group(name)
         datasets: dict[str, h5py.Dataset] = {}
 
         def append(col: str, arr: np.ndarray, text: bool) -> None:
+            signals.check()
             if col not in datasets:
                 if text:
                     datasets[col] = group.create_dataset(
@@ -2123,28 +2332,23 @@ def _stream_hdf5(chunks: Iterable, output_path: Path, name: str) -> ExportResult
             ds.resize((start + len(arr),))
             ds[start:] = arr
 
-        rows_written, failures = _write_numpy_columns(chunks, append)
+        rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
         for failure in failures:
             if failure.column in datasets:
                 del group[failure.column]
-
-    logger.info("Streamed %d rows to %s", rows_written, filepath)
-    if failures:
-        raise ExportError(failures, filepath)
-    return ExportResult(path=filepath, rows_written=rows_written, failures=failures)
+    return rows_written, failures
 
 
 def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResult:
     """Write chunks into an .npz archive.
 
     NumPy's .npz format can't be incrementally appended, so this writer
-    accumulates column arrays in memory and ``savez_compressed`` flushes
-    at the end. Memory scales with total topic size, NOT chunk size —
+    accumulates column arrays in memory and writes them at the end. Memory scales with total topic size, NOT chunk size —
     the v0.4.0 ``Exporter.export`` pre-flight refuses topics larger
     than ``NUMPY_HARD_CAP`` (1 M rows) before reaching here, raising
     :class:`LargeTopicError` with a pointer to Parquet (which streams).
     The cap exists because past ~1 M rows the materialized arrays
-    plus ``savez_compressed`` buffers easily exceed 1 GB. Column dtypes
+    plus compression buffers easily exceed 1 GB. Column dtypes
     follow :class:`_NumpyColumns`, as for HDF5 and Zarr.
 
     String columns are fixed-width unicode (``<U``, every row as wide as
@@ -2167,19 +2371,22 @@ def _stream_numpy(chunks: Iterable, output_path: Path, name: str) -> ExportResul
     rows_written, failures = _write_numpy_columns(chunks, append)
     failed_cols = {failure.column for failure in failures}
 
-    # Joined one column at a time, its parts released as it goes, so the
-    # parts and the joined arrays are never all held at once.
-    arrays = {}
-    for col in list(col_chunks):
-        parts = col_chunks.pop(col)
-        if col in failed_cols:
-            continue
-        if col in text_cols:
-            arrays[col] = _fixed_width_text(col, parts)
-        else:
-            arrays[col] = np.concatenate(parts) if len(parts) > 1 else parts[0]
-        del parts
-    np.savez_compressed(filepath, **arrays)
+    # Written here and not by np.savez_compressed, which takes the arrays as
+    # keyword arguments: a field called `file` (/rosout has one) clashed with
+    # its own. Joined one column at a time, its parts released as it goes, so
+    # the parts and the joined arrays are never all held at once.
+    with zipfile.ZipFile(filepath, "w", zipfile.ZIP_DEFLATED) as archive:
+        for col in list(col_chunks):
+            parts = col_chunks.pop(col)
+            if col in failed_cols:
+                continue
+            if col in text_cols:
+                array = _fixed_width_text(col, parts)
+            else:
+                array = np.concatenate(parts) if len(parts) > 1 else parts[0]
+            del parts
+            with archive.open(f"{col}.npy", "w", force_zip64=True) as f:
+                np.lib.format.write_array(f, array, allow_pickle=False)
 
     logger.info("Streamed %d rows to %s", rows_written, filepath)
     if failures:

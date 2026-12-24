@@ -208,7 +208,8 @@ class TestTrimToFormat:
 class TestSourceIsNeverTouched:
     """Trimming a recording onto itself used to leave a 0-byte file."""
 
-    @pytest.mark.parametrize("how", ["same", "relative", "symlink"])
+    # "not made yet": the check ran before the folder was made, so sub/../sample.mcap passed it.
+    @pytest.mark.parametrize("how", ["same", "relative", "symlink", "folder not made yet"])
     def test_refuses_to_write_onto_the_source(self, sample_bag, tmp_dir, monkeypatch, how):
         before = sample_bag.read_bytes()
         out = sample_bag
@@ -218,9 +219,48 @@ class TestSourceIsNeverTouched:
         elif how == "symlink":
             out = tmp_dir / "link.mcap"
             out.symlink_to(sample_bag)
+        elif how == "folder not made yet":
+            out = tmp_dir / "sub" / ".." / "sample.mcap"
         with pytest.raises(ValueError, match="recording being read"):
             trim_to_mcap(sample_bag, out, start_sec=1.0, end_sec=2.0)
         assert sample_bag.read_bytes() == before
+        assert not (tmp_dir / "sub").exists()
+
+    def test_a_report_refuses_it_too(self, sample_bag, tmp_dir):
+        """A report written onto its own bag replaced the recording with a page."""
+        from resurrector.core.report import generate_incident_report
+
+        before = sample_bag.read_bytes()
+        out = tmp_dir / "sub" / ".." / "sample.mcap"
+        with pytest.raises(ValueError, match="recording being read"):
+            generate_incident_report(sample_bag, 0, 1, output_path=out)
+        with pytest.raises(ValueError, match="recording being read"):
+            generate_incident_report(tmp_dir / "other.mcap", 0, 1, output_path=out, baseline_bag=sample_bag)
+        assert sample_bag.read_bytes() == before
+
+    def test_a_video_refuses_it_too(self, sample_bag, tmp_dir):
+        from resurrector.core.bag_frame import BagFrame
+        from resurrector.core.export import Exporter
+
+        pytest.importorskip("cv2")
+        before = sample_bag.read_bytes()
+        with pytest.raises(ValueError, match="recording being read"):
+            Exporter().export_video(BagFrame(sample_bag)["/camera/rgb"], tmp_dir / "sub" / ".." / "sample.mcap")
+        assert sample_bag.read_bytes() == before
+
+    def test_any_file_of_a_recording_folder_is_refused(self, tmp_dir):
+        """A rosbag2 folder is given by its own path, and read from the files in it."""
+        from resurrector.core.export import refuse_to_overwrite_source
+
+        folder = tmp_dir / "run"
+        folder.mkdir()
+        (folder / "metadata.yaml").write_text("storage_identifier: mcap")
+        (folder / "run_0.mcap").write_bytes(b"x")
+        for name in ("metadata.yaml", "run_0.mcap", "new/../run_0.mcap"):
+            with pytest.raises(ValueError, match="recording being read"):
+                refuse_to_overwrite_source(folder / name, tmp_dir / "other.mcap", folder)
+        refuse_to_overwrite_source(folder / "summary.json", folder)
+        refuse_to_overwrite_source(tmp_dir / "run_0.mcap", folder)
 
     def test_a_failed_trim_leaves_the_old_output_and_no_partial(self, sample_bag, tmp_dir, monkeypatch):
         import mcap.writer
@@ -232,7 +272,7 @@ class TestSourceIsNeverTouched:
             raise OSError(28, "No space left on device")
         monkeypatch.setattr(mcap.writer.Writer, "add_message", full)
         with pytest.raises(OSError, match="No space left"):
-            trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=3.0)
+            trim_to_mcap(sample_bag, out, start_sec=0.0, end_sec=3.0, overwrite=True)
         assert out.read_bytes() == before and [p.name for p in out.parent.iterdir()] == ["t.mcap"]
 
 

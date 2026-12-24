@@ -45,10 +45,14 @@ class TestSafeNames:
         names = safe_names(["/a/b", "/a_b", "/a_b_2", "/a/b_2"], quiet=True)
         assert names == {"/a/b": "a_b", "/a_b": "a_b_3", "/a/b_2": "a_b_2", "/a_b_2": "a_b_2_2"}
 
-    def test_file_names_that_differ_only_in_case_clash(self):
+    def test_names_that_differ_only_in_case_clash(self):
         """Would catch: /Odom overwriting /odom on macOS and Windows, where they are one file."""
         assert safe_names(["/odom", "/Odom"], files=True, quiet=True) == {"/Odom": "Odom", "/odom": "odom_2"}
-        assert safe_names(["/odom", "/Odom"]) == {"/Odom": "Odom", "/odom": "odom"}  # columns are case-sensitive
+
+    def test_files_and_columns_have_the_same_names(self):
+        """Would catch: a_b_2.parquet holding one topic while the synced table's a_b_2__ columns are another's."""
+        topics = ["/a_b", "/A_b", "/a/b", "/odom", "/Odom", "/", "/.."]
+        assert safe_names(topics, quiet=True) == safe_names(topics, files=True, quiet=True)
 
     def test_a_file_name_is_never_empty_or_a_parent_folder(self):
         """Would catch: a topic called /.. writing frames into the folder above."""
@@ -79,6 +83,15 @@ class TestExports:
         assert {p.stem: read(p).height for p in out.glob(f"*.{fmt}")} == {"a_b": 100, "a_b_2": 60}
         assert caplog.text.count(WARNING) == 1
 
+    def test_zarr_sync_with_names_that_differ_only_in_case(self, tmp_path):
+        """Would catch: "An array exists in store" on macOS, where Imu__x and imu__x are one folder."""
+        zarr = pytest.importorskip("zarr")
+        bag = write_two_joint_topics(tmp_path / "case.mcap", 20, 0, topics=("/Imu", "/imu"), second_rows=10)
+        BagFrame(bag).export(topics=["/Imu", "/imu"], format="zarr", output=str(tmp_path / "o"), sync=True)
+        store = zarr.open_group(str(tmp_path / "o" / "synced.zarr"), mode="r")
+        assert store["Imu__position.0"][:].tolist() == list(range(20))
+        assert store["imu_2__position.0"][:].tolist()[:10] == list(range(10))
+
     def test_one_of_them_alone_keeps_the_plain_name(self, clash_bag, tmp_path, caplog):
         """Would catch: a single-topic export renamed because of a topic it doesn't write."""
         out = tmp_path / "o"
@@ -94,12 +107,13 @@ class TestExports:
         assert [c for c in df.columns if c.startswith("a_b_2__")] == [f"a_b_2__{c}" for c in one if c != "timestamp_ns"]
 
     @pytest.mark.parametrize("strategy", ["time", "random"])
-    def test_splits_keep_both_topics(self, clash_bag, tmp_path, strategy):
+    def test_splits_keep_both_topics(self, clash_bag, tmp_path, strategy, caplog):
         out = tmp_path / "o"
         BagFrame(clash_bag).export(topics=["/a/b", "/a_b"], format="parquet", output=str(out),
                                    split={"train": 0.5, "test": 0.5}, split_strategy=strategy)
         rows = {n: sum(pl.read_parquet(p).height for p in out.glob(f"*/{n}.parquet")) for n in ("a_b", "a_b_2")}
         assert rows == {"a_b": 100, "a_b_2": 60}
+        assert caplog.text.count(WARNING) == 1  # not once per split
 
 
 @pytest.fixture

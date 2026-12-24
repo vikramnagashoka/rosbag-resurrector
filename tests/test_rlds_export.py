@@ -177,10 +177,10 @@ def test_several_bags_are_episodes_of_one_dataset(tf, bags, tmp_path):
     """A field only one bag has is a missing value in the other's steps."""
     wide = [(BagFrame(bags[0]), ["/imu/data"]), (BagFrame(bags[1]), ["/imu/data", "/joint_states"])]
     seen = []
-    steps = export_rlds(wide, tmp_path, sync=True, on_bag=lambda *a: seen.append(a))
+    assert export_rlds(wide, tmp_path, sync=True, on_bag=lambda *a: seen.append(a)) == []
     first, second = read_rlds(tmp_path)
     assert [first["bag"], second["bag"]] == ["run0.mcap", "run1.mcap"]
-    assert len(first["steps"]["timestamp_ns"]) + len(second["steps"]["timestamp_ns"]) == steps
+    assert [len(e["steps"]["timestamp_ns"]) for e in (first, second)] == [bf["/imu/data"].message_count for bf, _ in wide]
     assert all(math.isnan(v) for v in first["steps"]["observation/joint_states__position.0"])
     assert not any(math.isnan(v) for v in second["steps"]["observation/joint_states__position.0"][10:])
     assert seen == [(1, 2, "run0.mcap"), (2, 2, "run1.mcap")]

@@ -52,6 +52,7 @@ from resurrector.core.paths import (
     resurrector_home, validate_definitions_path, validate_path,
 )
 from resurrector.core.export import ExportError
+from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.series import bag_seconds, exact_integers, held_value_notes, json_floats, series_json
 
@@ -212,7 +213,7 @@ def _export_problem(e: OSError, output: Path, bag: str | None = None) -> Excepti
     if isinstance(e, BagNotFoundError) or (bag and e.filename and os.fsdecode(e.filename) == bag):
         return e
     if isinstance(e, EarlierExportError):
-        return _output_in_use(f"{e.problem} Choose another output folder, or overwrite the old files.")
+        return _output_in_use(f"{e.problem} Choose {e.choose}, or overwrite {'it' if len(e.files) == 1 else 'the old files'}.")
     if isinstance(e, FileExistsError) and e.errno is None:
         return HTTPException(409, str(e))  # LeRobot needs an empty folder
     if e.errno == errno.ENOSPC:
@@ -226,48 +227,33 @@ def _output_in_use(message: str) -> HTTPException:
     return HTTPException(409, {"kind": "output_in_use", "message": message})
 
 
-def _refuse_to_replace(
-    output: Path, topics: list[str], format: str, sync: bool = False, bag: str | None = None,
-) -> None:
-    """Raise :func:`_output_in_use` if an export into the folder ``output``
-    would replace files the user hasn't asked it to: another bag's export
-    (``bag``'s own is fine to do again; for a trim, none is), or files no
-    export wrote."""
-    from resurrector.core.dataset import bag_stamp
-    from resurrector.core.export import check_format, export_names
-    from resurrector.core.output_folder import read_listing
+def _core_notes():
+    """Collects what the core warns about in the block (rounded numbers, a
+    bag modified since its version was made): ``notes(result)`` has what
+    ``result`` doesn't say already. The page can't see the server's log."""
+    from resurrector.agent.tools import _CoreWarnings
 
-    check_format(format)
-    listing = read_listing(output)
-    ways = "so nothing was written. Choose another output folder, or overwrite the old files."
-    held = listing.get("bags", [])
-    if held and (bag is None or listing.get("fingerprints") != [bag_stamp(Path(bag))["fingerprint"]]):
-        whose = ", ".join(held[:3])
-        if bag and held == [Path(bag).name]:
-            whose = f"another {whose}, or of this one before it changed"
-        raise _output_in_use(f"{output} holds an export of {whose}, {ways}")
-    ours = {f.split("/")[0] for f in listing.get("files", {})}
-    # LeRobot refuses a folder that holds anything else by itself.
-    names = [] if format == "lerobot" else export_names(topics, format, sync)
-    if there := [n for n in names if n not in ours and not n.endswith("*") and (output / n).exists()]:
-        raise _output_in_use(f"{output} already holds {', '.join(there[:3])}, {ways}")
+    return _CoreWarnings()
 
 
-def _export_leftovers(output: Path, topics_of: dict[str, Any]) -> dict[str, Any]:
+def _export_leftovers(
+    output: Path, topics_of: dict[str, Any], others: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
-    fields a table can't hold, with a ``note`` on what gets them.
-    ``topics_of`` maps a topic to its view."""
-    from resurrector.core.export import fields_left_out, left_out_text
+    fields a table can't hold, with a ``note`` on what gets them. And whether
+    it ``replaced`` an earlier export there. ``topics_of`` maps a topic to its
+    view, ``others`` to the names of the other bags that have it."""
+    from resurrector.core.export import left_out_text
     from resurrector.core.output_folder import read_listing
 
     listing = read_listing(output)
     return {
         "skipped_topics": listing.get("skipped_topics", []),
         "fields_left_out": [
-            {"topic": t, "fields": list(fields), "note": left_out_text(topics_of[t], fields)}
-            for t in listing.get("topics", [])
-            if t in topics_of and (fields := fields_left_out(topics_of[t], listing.get("format")))
+            {"topic": t, "fields": list(fields), "note": left_out_text(topics_of[t], fields, (others or {}).get(t, []))}
+            for t, fields in listing.get("fields_left_out", {}).items() if t in topics_of
         ],
+        "replaced": listing.get("replaced", False),
     }
 
 
@@ -929,7 +915,7 @@ def get_topic_data(
             if rows_collected >= limit:
                 break
         df = (
-            pl.concat(collected, how="diagonal_relaxed")
+            concat_chunks(collected)
             if collected else pl.DataFrame({"timestamp_ns": []})
         )
         return {
@@ -1362,20 +1348,23 @@ def export_bag(
     ),
     overwrite: bool = Query(
         default=False,
-        description="Replace another bag's export, and remove files an earlier one left there that this "
-                    "one doesn't write, instead of answering 409 (kind output_in_use)",
+        description="Replace another bag's export or files that no export wrote, and remove files an earlier "
+                    "one left there that this one doesn't write, instead of answering 409 (kind output_in_use)",
     ),
 ) -> dict[str, Any]:
     """Run a synchronous bag export. Returns the output path on completion,
-    with ``skipped_topics`` (no messages, so no file) and ``fields_left_out``
-    (pixels, points and long arrays, which a table doesn't hold).
+    with ``skipped_topics`` (no messages, so no file), ``fields_left_out``
+    (pixels, points and long arrays, which a table doesn't hold), ``replaced``
+    (an earlier export there is gone) and ``notes`` (anything else to know,
+    such as numbers that were rounded).
 
     The dashboard's ExportDialog hits this. Writes the chosen format
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
     frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 409 when the folder holds an earlier
-    export this one would mix with (or, for lerobot, any other file), and 422 (``export_column_failures``, see
+    when an export's extra is missing, 409 when the folder holds files this
+    export may not replace or would mix with (see
+    ``resurrector.core.output_folder``), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
     columns. ``output_dir`` is validated against
     ``RESURRECTOR_ALLOWED_ROOTS`` to prevent writing outside trusted
@@ -1392,24 +1381,20 @@ def export_bag(
     bag = _indexed_bag(bag_id)
 
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.export import apply_topic_filter, resolve_preset
     bf = BagFrame(bag["path"])
     topic_list = [t.strip() for t in topics.split(",")] if topics else None
     try:
-        if not overwrite:
-            asked = resolve_preset(preset, format=format, sync=sync, topics=topic_list)
-            chosen = asked["topics"] or apply_topic_filter(bf, asked["topic_filter"]) or bf.topic_names
-            _refuse_to_replace(output, chosen, asked["format"], asked["sync"], bag["path"])
-        output_path = bf.export(
-            topics=topic_list,
-            format=format,
-            output=str(output),
-            sync=sync,
-            downsample_hz=downsample_hz,
-            preset=preset,
-            skip_undecodable=skip_undecodable,
-            overwrite=overwrite,
-        )
+        with _core_notes() as said:
+            output_path = bf.export(
+                topics=topic_list,
+                format=format,
+                output=str(output),
+                sync=sync,
+                downsample_hz=downsample_hz,
+                preset=preset,
+                skip_undecodable=skip_undecodable,
+                overwrite=overwrite,
+            )
     except UndecodableTopicError:
         raise  # 422, see _undecodable_handler
     except LeRobotFrameShapeError as e:
@@ -1421,8 +1406,8 @@ def export_bag(
         raise _export_problem(e, output, bag["path"])
     except ImportError as e:
         raise _capability_unavailable(e)
-    return {"status": "completed", "output_path": str(output_path),
-            **_export_leftovers(output_path, {t: bf[t] for t in bf.topic_names})}
+    left = _export_leftovers(output_path, {t: bf[t] for t in bf.topic_names})
+    return {"status": "completed", "output_path": str(output_path), **left, "notes": said.notes(left)}
 
 
 @app.get("/api/search")
@@ -2316,20 +2301,27 @@ def create_dataset_version_api(
         mgr.close()
 
 
-def _version_topics(output: Path) -> dict[str, Any]:
-    """Each topic of the dataset version exported to ``output``, as a view
-    of the version's first bag that has it."""
+def _version_leftovers(output: Path) -> dict[str, Any]:
+    """:func:`_export_leftovers` of the dataset version exported to ``output``."""
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.cross_bag import unique_labels
     from resurrector.core.output_folder import read_listing
 
-    wanted = set(read_listing(output).get("topics", []))
+    wanted = set(read_listing(output).get("fields_left_out", {}))
+    refs = json.loads((output / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]
+    paths = list(dict.fromkeys(ref["path"] for ref in refs))
     found: dict[str, Any] = {}
-    for ref in json.loads((output / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]:
-        if not wanted - found.keys():
+    others: dict[str, list[str]] = {}
+    for path, name in zip(paths, unique_labels(paths, extension=True)):
+        if not wanted:
             break
-        bf = BagFrame(ref["path"])
-        found.update({t: bf[t] for t in bf.topic_names if t in wanted and t not in found})
-    return found
+        bf = BagFrame(path)
+        for t in wanted & set(bf.topic_names):
+            if t in found:
+                others.setdefault(t, []).append(name)
+            else:
+                found[t] = bf[t]
+    return _export_leftovers(output, found, others)
 
 
 @app.post("/api/datasets/{name:path}/versions/{version:path}/export")
@@ -2342,12 +2334,12 @@ def export_dataset_version_api(
     downsample / format settings, and writes data + manifest +
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
-    as ``output``, with ``skipped_topics`` (no messages, so no data) and
-    ``fields_left_out`` as the single-bag export route gives them.
-    Synchronous; large datasets
-    block the request. Returns 404 for an unknown dataset or version; 400
-    when LeRobot can't store a camera's frames; 409 when the folder holds an
-    earlier export this one would mix with (``overwrite`` removes its files);
+    as ``output``, with ``skipped_topics`` (no messages, so no data),
+    ``fields_left_out``, ``replaced`` and ``notes`` as the single-bag export
+    route gives them. Synchronous; large datasets block the request. Returns 404 for an unknown dataset or version; 400
+    when LeRobot can't store a camera's frames; 409 when the folder holds
+    files that were changed since the last export or that no export wrote, or
+    an export this one would mix with (``overwrite`` goes ahead);
     503 (``capability_unavailable``) when the version's format needs an
     extra that isn't installed; and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the format can't store some columns,
@@ -2366,8 +2358,9 @@ def export_dataset_version_api(
         if not any(v["version"] == version for v in ds["versions"]):
             raise HTTPException(404, f"Version '{version}' not found for dataset '{name}'")
         try:
-            path = mgr.export_version(name, version, output_dir=str(output_dir),
-                                      overwrite=bool(payload.get("overwrite")))
+            with _core_notes() as said:
+                path = mgr.export_version(name, version, output_dir=str(output_dir),
+                                          overwrite=bool(payload.get("overwrite")))
         except UndecodableTopicError:
             raise  # 422, see _undecodable_handler
         except LeRobotFrameShapeError as e:
@@ -2394,10 +2387,11 @@ def export_dataset_version_api(
         except Exception as e:
             logger.exception("Export of dataset %s %s failed", name, version)
             raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
-        return {"name": name, "version": version, "output": str(path),
-                **_export_leftovers(path, _version_topics(path))}
     finally:
         mgr.close()
+    # The index is closed: this looks into the bags again.
+    left = _version_leftovers(path)
+    return {"name": name, "version": version, "output": str(path), **left, "notes": said.notes(left)}
 
 
 # ============================================================================
@@ -2849,10 +2843,10 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     ``skipped_topics`` and ``fields_left_out`` as the export route gives them.
 
     409 (``output_in_use``) when that file is there, or the folder holds an
-    export; ``overwrite`` goes ahead. Columns that fail to serialize return
+    export of anything but this part of this bag; ``overwrite`` goes ahead. Columns that fail to serialize return
     422 (see ``_export_error_handler``).
     """
-    from resurrector.core.trim import trim_target, trim_to_format
+    from resurrector.core.trim import trim_to_format
 
     required = {"start_sec", "end_sec", "topics", "format", "output_path"}
     missing = required - set(payload)
@@ -2878,21 +2872,16 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     overwrite = bool(payload.get("overwrite"))
 
     try:
-        if not overwrite:
-            target, is_file = trim_target(output_path, topics_in, format_str)
-            if not is_file:
-                _refuse_to_replace(target, topics_in, format_str)
-            elif target.exists():
-                raise _output_in_use(f"{target} is there already. Choose another name, or overwrite it.")
-        result_path = trim_to_format(
-            source_path=bag["path"],
-            output_path=output_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            topics=topics_in,
-            format=format_str,
-            overwrite=overwrite,
-        )
+        with _core_notes() as said:
+            result_path = trim_to_format(
+                source_path=bag["path"],
+                output_path=output_path,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                topics=topics_in,
+                format=format_str,
+                overwrite=overwrite,
+            )
     except UndecodableTopicError:
         raise  # 422, see _undecodable_handler
     except ValueError as e:
@@ -2901,13 +2890,15 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         raise _export_problem(e, output_path, bag["path"])
     except ImportError as e:
         raise _capability_unavailable(e)
+    left = _trim_leftovers(bag["path"], result_path, topics_in, format_str, start_sec, end_sec)
     return {
         "bag_id": bag_id,
         "format": format_str,
         "start_sec": start_sec,
         "end_sec": end_sec,
         "output": str(result_path),
-        **_trim_leftovers(bag["path"], result_path, topics_in, format_str, start_sec, end_sec),
+        **left,
+        "notes": said.notes(left),
     }
 
 

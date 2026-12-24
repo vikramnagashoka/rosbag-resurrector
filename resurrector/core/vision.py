@@ -692,4 +692,4 @@ def _save_clip(r: ClipSearchResult, path: Path) -> None:
 
     # A second more on each side, so a one-frame clip still plays.
     clip = BagFrame(r.bag_path).time_slice(max(0.0, r.start_offset_sec - 1.0), r.end_offset_sec + 1.0)
-    Exporter().export_video(clip[r.topic], path)
+    Exporter().export_video(clip[r.topic], path, overwrite=True)

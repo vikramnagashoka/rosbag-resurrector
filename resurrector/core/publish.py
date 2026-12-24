@@ -15,8 +15,18 @@ robot and task from the version's metadata, format and topics from its config
 or, for a plain export, from the listing the export left. A license nobody
 gave isn't made up.
 
-Only the data goes up: local paths stay here (``dataset_config.json`` is
-uploaded with bag names in place of their paths).
+Only the data goes up: local paths stay here. Every ``dataset_config.json``
+is uploaded with bag names in place of their paths, and so is any other text
+file that names one of those bags by its path.
+
+One repo is one dataset. A folder that only holds datasets in folders of
+their own is refused, and so is one with no data in it.
+
+A file an earlier publish put in the repo and this one doesn't have is
+removed, or old and new data would load as one dataset. To know which are
+ours, each publish leaves ``.resurrector-publish.json`` in the repo: the
+files it uploaded and the Hub's id of each one's content. A file that isn't
+in it, or that changed since, is never removed.
 
 Design split:
 - ``build_dataset_card(...)`` is a **pure function** — no network, fully
@@ -39,6 +49,7 @@ of resurrector — never require it.
 from __future__ import annotations
 
 import fnmatch
+import glob
 import json
 import re
 from collections.abc import Iterable
@@ -47,10 +58,16 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from resurrector.core.exceptions import InvalidRepoIdError, PublishError
+from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
+from resurrector.core.output_folder import note_written, read_listing
 from resurrector.core.paths import user_path
 
 _CONFIG_FILE = "dataset_config.json"
+_LEROBOT_INFO = "meta/info.json"
+# In the Hub repo: which files publish put there (see the module's docstring).
+_RECORD = ".resurrector-publish.json"
+# Files about the data, not data: they may name a bag by its path.
+_ABOUT_SUFFIXES = {".json", ".jsonl", ".md", ".txt", ".html", ".yaml", ".yml"}
 # Our own hidden files (an export's listing) and the system's. Not every
 # dotfile: a Zarr 2 store's metadata is .zarray and .zgroup.
 _NOT_UPLOADED = [f"{prefix}{name}" for prefix in ("", "*/") for name in (".resurrector-*", ".DS_Store", ".git/*")]
@@ -81,6 +98,9 @@ class PublishResult:
     dry_run: bool
     files: list[str] = field(default_factory=list)  # what goes up, relative to the folder
     license: str = ""  # "" when none was given
+    without_paths: list[str] = field(default_factory=list)  # of files: uploaded with bag names in place of paths
+    removed: list[str] = field(default_factory=list)  # an earlier publish's files, now gone from the repo
+    left: list[str] = field(default_factory=list)  # data files in the repo that this publish didn't upload
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +111,9 @@ class PublishResult:
             "dry_run": self.dry_run,
             "files": self.files,
             "license": self.license or None,
+            "without_paths": self.without_paths,
+            "removed": self.removed,
+            "left": self.left,
         }
 
 
@@ -223,6 +246,29 @@ def _uploaded_files(dataset_dir: Path) -> list[str]:
     return [n for n in names if not any(fnmatch.fnmatch(n, pattern) for pattern in _NOT_UPLOADED)]
 
 
+def _is_data(name: str) -> bool:
+    return PurePosixPath(name).suffix not in (".json", ".md") and PurePosixPath(name).name != ".gitattributes"
+
+
+def check_dataset_dir(dataset_dir: str | Path) -> None:
+    """Raise :class:`NotADatasetError` unless ``dataset_dir`` is one dataset:
+    it has data, and isn't a folder of datasets."""
+    dataset_dir = user_path(dataset_dir)
+    files = _uploaded_files(dataset_dir)
+    if not any(_is_data(f) for f in files):
+        raise NotADatasetError(dataset_dir)
+    if _lerobot_codebase_version(dataset_dir):
+        return
+    lerobot = [folder for f in files if f.endswith("/" + _LEROBOT_INFO)
+               and _lerobot_codebase_version(dataset_dir / (folder := f.removesuffix("/" + _LEROBOT_INFO)))]
+    if _CONFIG_FILE not in files and not read_listing(dataset_dir):
+        ours = [str(PurePosixPath(f).parent) for f in files if PurePosixPath(f).name == _CONFIG_FILE]
+        if inside := sorted({*ours, *lerobot}):
+            raise NotADatasetError(dataset_dir, inside)
+    if lerobot:  # the splits of one export, for one
+        raise NotADatasetError(dataset_dir, lerobot, lerobot=True)
+
+
 def _format_of(files: Iterable[str]) -> str | None:
     """The format of an export that left no record of it, from its files."""
     from resurrector.core.export import _FORMAT_BY_SUFFIX
@@ -327,7 +373,7 @@ def build_dataset_card(
         The full card markdown (YAML frontmatter + body).
     """
     from resurrector.core.dataset_readme import loading_code
-    from resurrector.core.output_folder import read_listing
+    from resurrector.core.export import listed_prefixes
 
     dataset_dir = user_path(dataset_dir)
     manifest = _load_json(dataset_dir / "manifest.json")
@@ -461,8 +507,16 @@ def build_dataset_card(
     # Topics
     if topics:
         body += ["## Topics", ""]
+        # Which file is which topic's: a_b_2.parquet can be /a_b.
+        files_of: dict[str, list[str]] = {}
+        for table, t in (listing.get("tables") or {}).items():
+            if (dataset_dir / table).exists():
+                files_of.setdefault(t, []).append(table)
+        prefixes = listed_prefixes(listing)
         for t in topics[:50]:
-            body.append(f"- `{t}`")
+            files = files_of.get(t, [])
+            where = ", ".join(f"`{f}`" for f in files[:3]) + (f" and {len(files) - 3} more" if len(files) > 3 else "")
+            body.append(f"- `{t}`" + (f": {where}" if where else f": columns `{prefixes[t]}…`" if t in prefixes else ""))
         if len(topics) > 50:
             body.append(f"- … and {len(topics) - 50} more")
         if n_unfiltered:
@@ -541,8 +595,9 @@ def publish_dataset(
     """Publish a dataset directory to the HuggingFace Hub.
 
     Builds the dataset card, writes it as ``README.md`` into the directory,
-    and uploads the folder, with bag names in place of the local paths in
-    ``dataset_config.json``. A LeRobot dataset's repo is then tagged
+    and uploads the folder, with bag names in place of their local paths.
+    Files an earlier publish put in the repo and this one doesn't have are
+    removed from it; nothing else there is. A LeRobot dataset's repo is then tagged
     with its codebase version (e.g. ``v3.0``), which ``LeRobotDataset``
     requires before it will load from the Hub. With ``dry_run=True`` it does
     everything except the network calls (checks the repo id, writes the
@@ -565,6 +620,8 @@ def publish_dataset(
     Raises:
         FileNotFoundError: dataset_dir doesn't exist.
         InvalidRepoIdError: ``repo_id`` isn't ``owner/name`` (a ``ValueError``).
+        NotADatasetError: The folder has no data in it, or holds datasets in
+            folders of their own (a ``ValueError``). Nothing is written.
         PublishError: The Hub refused the upload (no token, no write
             access) or can't be reached.
         ImportError: huggingface_hub not installed (only when not dry_run).
@@ -573,6 +630,7 @@ def publish_dataset(
     dataset_dir = user_path(dataset_dir)
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+    check_dataset_dir(dataset_dir)
 
     card = build_dataset_card(
         dataset_dir, repo_id, qc_summary=qc_summary, license=license,
@@ -582,13 +640,16 @@ def publish_dataset(
     # The card carries user-written descriptions; the locale default
     # (cp1252 on Windows) can't encode most non-Latin text.
     card_path.write_text(card, encoding="utf-8")
+    note_written(card_path)
 
     config, metadata = read_dataset_config(dataset_dir)
     files = _uploaded_files(dataset_dir)
+    cleaned = _without_paths(dataset_dir, files)
     result = PublishResult(
         repo_id=repo_id, url=f"https://huggingface.co/datasets/{repo_id}", card_path=str(card_path),
         n_files=len(files), dry_run=dry_run, files=files,
         license=license or metadata.get("license") or config.get("license") or "",
+        without_paths=sorted(cleaned),
     )
     if dry_run:
         return result
@@ -605,19 +666,23 @@ def publish_dataset(
             repo_id=repo_id, repo_type="dataset",
             private=private, exist_ok=True,
         )
+        there = _repo_files(api, repo_id)
+        ours = _published_before(api, repo_id) if _RECORD in there else {}
+        result.removed = sorted(f for f, blob in ours.items() if f not in files and there.get(f) == blob)
+        result.left = sorted(f for f in there if f not in files and f not in result.removed and f != _RECORD
+                             and _is_data(f))
         api.upload_folder(
             folder_path=str(dataset_dir),
             repo_id=repo_id,
             repo_type="dataset",
-            ignore_patterns=[*_NOT_UPLOADED, _CONFIG_FILE],
+            ignore_patterns=[*_NOT_UPLOADED, *map(glob.escape, cleaned)],
+            delete_patterns=[glob.escape(f) for f in result.removed] or None,
         )
-        if _CONFIG_FILE in files:
-            api.upload_file(
-                path_or_fileobj=_config_without_paths(dataset_dir / _CONFIG_FILE),
-                path_in_repo=_CONFIG_FILE,
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
+        for name, content in cleaned.items():
+            _upload_bytes(api, repo_id, name, content)
+        there = _repo_files(api, repo_id)
+        _upload_bytes(api, repo_id, _RECORD,
+                      json.dumps({"files": {f: there[f] for f in files if f in there}}, indent=1).encode())
         codebase_version = _lerobot_codebase_version(dataset_dir)
         if codebase_version:
             _tag_codebase_version(api, repo_id, codebase_version)
@@ -629,18 +694,64 @@ def publish_dataset(
     return result
 
 
-def _config_without_paths(path: Path) -> bytes:
-    """``dataset_config.json`` with each bag's name in place of its path."""
+def _upload_bytes(api: Any, repo_id: str, name: str, content: bytes) -> None:
+    api.upload_file(path_or_fileobj=content, path_in_repo=name, repo_id=repo_id, repo_type="dataset")
+
+
+def _repo_files(api: Any, repo_id: str) -> dict[str, str]:
+    """``{path: id of its content}`` for every file in the Hub repo."""
+    tree = api.list_repo_tree(repo_id, recursive=True, repo_type="dataset")
+    return {f.path: f.blob_id for f in tree if hasattr(f, "blob_id")}  # the others are folders
+
+
+def _published_before(api: Any, repo_id: str) -> dict[str, str]:
+    """What the last publish recorded in the repo, in the shape of
+    :func:`_repo_files`."""
+    path = api.hf_hub_download(repo_id, _RECORD, repo_type="dataset")
+    files = _load_json(Path(path)).get("files")
+    return files if isinstance(files, dict) else {}
+
+
+def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
+    """The files that name a bag by its local path, as they go up: with its
+    name there instead."""
+    about = [f for f in files if PurePosixPath(f).suffix in _ABOUT_SUFFIXES]
+    names: dict[str, str] = {}
+    cleaned = {}
+    for name in about:
+        if PurePosixPath(name).name == _CONFIG_FILE:
+            config, paths = _config_without_paths(dataset_dir / name)
+            names |= {p: _bag_name(p) for p in paths}
+            cleaned[name] = config
+    # The longest first: one bag's path may start with another's.
+    paths = sorted(names, key=len, reverse=True)
+    for name in about:
+        # A Windows path has its backslashes doubled in JSON.
+        old = cleaned.get(name) or (dataset_dir / name).read_bytes()
+        new = old
+        for path in paths:
+            for written in {path, json.dumps(path)[1:-1], json.dumps(path, ensure_ascii=False)[1:-1]}:
+                new = new.replace(written.encode(), names[path].encode())
+        if new != old:
+            cleaned[name] = new
+    return cleaned
+
+
+def _config_without_paths(path: Path) -> tuple[bytes, list[str]]:
+    """A ``dataset_config.json`` with each bag's name in place of its path,
+    and the paths."""
     raw = _load_json(path)
     config = raw["config"] if isinstance(raw.get("config"), dict) else raw
-    refs = []
+    refs, paths = [], []
     for ref in config.get("bag_refs") or []:
-        if isinstance(ref, dict) and "path" in ref:
-            ref = {**ref, "path": _bag_name(ref["path"])}
-        refs.append(_bag_name(ref) if isinstance(ref, str) else ref)
+        named = ref.get("path") if isinstance(ref, dict) else ref
+        if isinstance(named, str):
+            paths.append(named)
+            ref = {**ref, "path": _bag_name(named)} if isinstance(ref, dict) else _bag_name(named)
+        refs.append(ref)
     if refs:
         config["bag_refs"] = refs
-    return json.dumps(raw, indent=2).encode()
+    return json.dumps(raw, indent=2).encode(), [p for p in paths if _bag_name(p) != p]
 
 
 def _bag_name(path: str) -> str:

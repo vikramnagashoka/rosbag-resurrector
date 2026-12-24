@@ -8,10 +8,26 @@ so every topic in it keeps its own data.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import Callable, Iterable
 
 log = logging.getLogger("resurrector.core.topic_names")
+
+_said: ContextVar[set[str] | None] = ContextVar("resurrector_said_names", default=None)
+
+
+@contextlib.contextmanager
+def each_clash_once() -> Iterator[None]:
+    """:func:`safe_names` warns once about a clash in the block, which names
+    the same topics again for every split or bag."""
+    token = _said.set(set())
+    try:
+        yield
+    finally:
+        _said.reset(token)
 
 
 def safe_name(topic: str) -> str:
@@ -33,21 +49,20 @@ def safe_names(
     in alphabetical order keeps it and the others get ``_2``, ``_3``, ...,
     and a warning says which topic got which name. The names depend on
     which topics are in the list, not on their order, so exporting the same
-    topics again gives the same names.
+    topics again gives the same names, as files and as a synced table's
+    columns. Names that differ only in case clash too: they are one file, or
+    one array of a Zarr store, on macOS and Windows. A name that is empty or
+    only dots becomes ``topic``.
 
     Args:
         topics: Topic names. Repeats are fine.
-        files: The names become files or folders. Names that differ only in
-            case clash too (they are one file on macOS and Windows), and one
-            that is empty or only dots becomes ``topic``.
+        files: The names become files or folders, and the warning says so.
         flatten: How to turn one topic into a name.
         quiet: Don't log the warning (the caller already did).
     """
     topics = list(dict.fromkeys(topics))
-    names = {t: flatten(t) for t in topics}
-    if files:
-        names = {t: n if n.strip(".") else "topic" for t, n in names.items()}
-    key = str.casefold if files else str
+    names = {t: n if (n := flatten(t)).strip(".") else "topic" for t in topics}
+    key = str.casefold
     wanted: dict[str, list[str]] = {}
     for topic in sorted(topics):
         wanted.setdefault(key(names[topic]), []).append(topic)
@@ -61,11 +76,21 @@ def safe_names(
             names[topic] = f"{names[topic]}_{n}"
             taken.add(key(names[topic]))
         if len(clashing) > 1 and not quiet:
-            log.warning(
-                "%s would get the same %sname, so they are named: %s.",
-                " and ".join(clashing), "file " if files else "", ", ".join(f"{t} -> {names[t]}" for t in clashing),
-            )
+            named, said = ", ".join(f"{t} -> {names[t]}" for t in clashing), _said.get()
+            if said is not None:
+                if named in said:
+                    continue
+                said.add(named)
+            log.warning("%s would get the same %sname, so they are named: %s.",
+                        " and ".join(clashing), "file " if files else "", named)
     return names
+
+
+def renamed(topics: Iterable[str]) -> dict[str, str]:
+    """:func:`safe_names` of all ``topics`` if it changed any one's plain
+    name, else ``{}``: what a result has to say about its names."""
+    names = safe_names(topics, quiet=True)
+    return names if any(name != safe_name(t) for t, name in names.items()) else {}
 
 
 def topic_of_column(column: str, names: dict[str, str]) -> str | None:

@@ -562,12 +562,14 @@ def export_rlds(
     downsample_hz: float | None = None,
     sync_tolerance_ms: float | None = None,
     sync_anchor: str | None = None,
+    sync_boundary: str = "null",
     task: str | None = None,
     action_topics: Sequence[str] = (),
     split: str = "train",
     on_bag: Callable[[int, int, str], None] | None = None,
-) -> int:
-    """Write ``bags`` as RLDS, one episode per bag, and return the steps written.
+) -> list[int]:
+    """Write ``bags`` as RLDS, one episode per bag. Returns the places in
+    ``bags`` of those with no messages to export, which have no episode.
 
     Args:
         bags: ``(bag, topics)`` pairs. The bags may have different columns:
@@ -592,58 +594,55 @@ def export_rlds(
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
     split = re.sub(r"\W", "_", split)
+    empty = set(range(len(bags)))
 
-    def write(where: Path, tables: Iterable[tuple[str, Iterable[pl.DataFrame]]], is_action) -> int:
+    def write(where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], is_action, of: str = "") -> bool:
         where.mkdir(exist_ok=True)
         writer = RldsWriter(where, split, task=task, is_action=is_action)
         names = []
         tables = list(tables)  # each bag's chunks are read when its turn comes
-        for i, (bag, chunks) in enumerate(tables, 1):
+        for i, (at, chunks) in enumerate(tables, 1):
+            bag = Path(bag_label(bags[at][0])).name
             if on_bag:
                 on_bag(i, len(tables), bag if where == folder else f"{bag}, {where.name}")
             if writer.episode(bag, chunks):
                 names.append(bag)
+                empty.discard(at)
             elif len(bags) > 1:
-                logger.warning("%s has no messages to export, so it has no episode.", bag)
+                logger.warning("%s has no messages to export%s, so it has no episode.", bag, of)
         if not names:
             shutil.rmtree(where)
-            return 0
+            return False
         shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
         writer.finish(f"Recorded in {shown}. Exported with RosBag Resurrector.")
         if writer.failures:
             raise ExportError(writer.failures, where, "rlds")
-        return writer.steps
-
-    def name(bf) -> str:
-        return Path(bag_label(bf)).name
+        return True
 
     if len(topics) == 1:
-        steps = write(folder, ((name(bf), topic_chunks(bf[topics[0]], downsample_hz)) for bf, _ in bags),
-                      lambda column: topics[0] in action_topics)
+        write(folder, ((i, topic_chunks(bf[topics[0]], downsample_hz)) for i, (bf, _) in enumerate(bags)),
+              lambda column: topics[0] in action_topics)
     elif sync:
         columns = safe_names(topics, quiet=True)
 
         def table(bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
             if len(chosen) > 1:
-                return synced_chunks(bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor)
+                return synced_chunks(
+                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary)
             # Named as the other bags' synced tables name them.
             return (
                 chunk.rename({c: f"{columns[chosen[0]]}__{c}" for c in chunk.columns if c != "timestamp_ns"})
                 for chunk in topic_chunks(bf[chosen[0]], downsample_hz)
             )
 
-        steps = write(folder, ((name(bf), table(bf, chosen)) for bf, chosen in bags),
-                      lambda column: topic_of_column(column, columns) in action_topics)
+        write(folder, ((i, table(bf, chosen)) for i, (bf, chosen) in enumerate(bags)),
+              lambda column: topic_of_column(column, columns) in action_topics)
     else:
-        steps = 0
         for topic, folder_name in safe_names(topics, files=True).items():
-            n = write(folder / folder_name,
-                      ((name(bf), topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
-                       for bf, chosen in bags if topic in chosen),
-                      lambda column: topic in action_topics)
-            if not n:
+            tables = ((i, topic_chunks(views_of(bf, chosen)[topic], downsample_hz))
+                      for i, (bf, chosen) in enumerate(bags) if topic in chosen)
+            if not write(folder / folder_name, tables, lambda column: topic in action_topics, f" on {topic}"):
                 logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)
-            steps += n
-    if not steps:
+    if len(empty) == len(bags):
         raise EmptyExportError(topics, bag_label(bags[0][0]) if len(bags) == 1 else f"any of the {len(bags)} bags")
-    return steps
+    return sorted(empty)

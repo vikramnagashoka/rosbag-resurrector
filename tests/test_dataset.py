@@ -1,6 +1,7 @@
 """Tests for the Dataset layer."""
 
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -44,7 +45,8 @@ def _edit_config(mgr, change) -> None:
 def _forget_fingerprints(mgr) -> None:
     def forget(config):
         for ref in config["bag_refs"]:
-            ref.pop("size"), ref.pop("fingerprint")
+            for key in ("size", "fingerprint", "mtime_ns"):
+                ref.pop(key)
     _edit_config(mgr, forget)
 
 
@@ -235,8 +237,9 @@ class TestMultiBagExport:
         # The README doesn't point at a folder that wasn't written.
         readme = (out / "README.md").read_text()
         assert "- `run.mcap` (no messages to export, so no `000_run/` folder)" in readme
+        # Both bags are called run.mcap, so the folder says which one.
         assert read_listing(out)["skipped_topics"] == [
-            {"topic": "/tf", "reason": "no messages", "bag": "run.mcap"}]
+            {"topic": "/tf", "reason": "no messages", "bag": f"{a.parent.name}/run.mcap"}]
 
     def test_synced_bag_with_an_empty_slice_is_skipped(self, mgr, two_bags, tmp_dir):
         """Would catch: a synced version writing a header-only
@@ -577,21 +580,6 @@ class TestSyncSettingsApply:
         assert df["b__position.0"].is_nan().sum() == 0
         assert "**Sync tolerance**: no limit" in card
 
-    def test_an_older_version_exports_the_same_rows_as_before(self, mgr, tmp_dir, bag):
-        """Would catch: the 50 ms every old version recorded, never applied to a held topic,
-        emptying its columns on the next export of the same version."""
-        import json
-
-        import polars as pl
-        self._export(mgr, tmp_dir, bag, SyncConfig("sample_and_hold", 50.0, "/a"))
-        [text] = mgr.conn.execute("SELECT config_json FROM dataset_versions").fetchone()
-        config = json.loads(text)
-        del config["sync_config"]["tolerance_applies"]
-        mgr.conn.execute("UPDATE dataset_versions SET config_json = ?", [json.dumps(config)])
-        out = mgr.export_version("ds", "1.0", str(tmp_dir / "again"))
-        assert pl.read_parquet(out / "synced.parquet")["b__position.0"].is_nan().sum() == 0
-        assert "**Sync tolerance**: no limit" in (out / "README.md").read_text()
-
     def test_an_anchor_the_version_does_not_take_writes_nothing(self, mgr, tmp_dir, bag):
         with pytest.raises(ValueError, match="syncs to /imu, which isn't one of the topics"):
             self._export(mgr, tmp_dir, bag, SyncConfig("nearest", anchor="/imu"))
@@ -602,6 +590,72 @@ class TestSyncSettingsApply:
         with pytest.raises(ValueError, match="tolerance_ms must be a number, 0 or more, got -5"):
             mgr.create_version("ds", "1.0", [BagRef(path=str(bag))], sync_config=SyncConfig("nearest", -5))
         assert mgr.get_dataset("ds")["versions"] == []
+
+
+class TestVersionsMadeBefore010:
+    """A version from 0.9.0 exports what 0.9.0 exported (compared with the real 0.9.0 when this was
+    written), whatever the settings it recorded and didn't apply mean now."""
+
+    @pytest.fixture
+    def bag(self, tmp_dir):
+        """/a every 10 ms from 0 to 0.99 s, /b the same up to 0.19 s; position.0 counts up from 0."""
+        from tests.test_agent_tools import write_two_joint_topics
+        return write_two_joint_topics(tmp_dir / "two.mcap", 100, 0, second_rows=20)
+
+    def _export(self, mgr, tmp_dir, bag, fmt="parquet", start=None, end=None, **settings) -> Path:
+        """Store a version the way 0.9.0 did, and export it."""
+        mgr.create("ds")
+        config = {"bag_refs": [{"path": str(bag), "topics": None, "start_time": start, "end_time": end}],
+                  "topics": ["/a", "/b"], "sync_config": None, "export_format": fmt, "downsample_hz": None, **settings}
+        mgr.conn.execute(
+            "INSERT INTO dataset_versions (id, dataset_id, version, config_json) VALUES (1, 1, '1.0', ?)",
+            [json.dumps(config)])
+        return mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+
+    def _sync(self, method, tolerance_ms=50.0, anchor=None):
+        return {"method": method, "tolerance_ms": tolerance_ms, "anchor": anchor}
+
+    def test_interpolate_holds_the_edges(self, mgr, tmp_dir, bag):
+        """Would catch: 80 of 100 rows of /b turned NaN, those outside its time."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, sync_config=self._sync("interpolate"))
+        held = pl.read_parquet(out / "synced.parquet")["b__position.0"].to_list()
+        assert held == [*map(float, range(20)), *[19.0] * 80]
+
+    @pytest.mark.parametrize("method", ["nearest", "interpolate", "sample_and_hold"])
+    def test_a_tolerance_and_anchor_it_never_applied(self, mgr, tmp_dir, bag, caplog, method):
+        """Would catch: the same version with 20 rows instead of 100, or with emptied columns."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, sync_config=self._sync(method, 1.0, "/b"))
+        df = pl.read_parquet(out / "synced.parquet")
+        assert df.height == 100
+        assert df["b__position.0"].is_not_nan().sum() == (25 if method == "nearest" else 100)  # up to 0.24 s
+        assert "0.9.0 didn't apply the sync tolerance of 1 ms, the anchor /b" in caplog.text
+        card = (out / "README.md").read_text()
+        assert "Anchor topic" not in card
+        assert ("`50.0ms`" if method == "nearest" else "no limit") in card
+        # What was recorded stays recorded.
+        assert json.loads((out / "dataset_config.json").read_text())["config"]["sync_config"]["anchor"] == "/b"
+
+    @pytest.mark.parametrize("start, end, rows", [
+        (0, 0.5, 100), ("0.5s", None, 100), ("0.5s", "0.8s", 30), ("0s", "0.99s", 99), ("0.6s", "5s", 40)])
+    def test_time_ranges(self, mgr, tmp_dir, bag, caplog, start, end, rows):
+        """0.9.0 used a range with two ends (a start of 0 counted as none) and never the message at its end."""
+        import polars as pl
+        out = self._export(mgr, tmp_dir, bag, start=start, end=end, topics=["/a"])
+        assert pl.read_parquet(out / "a.parquet").height == rows
+        assert ("didn't apply the time range of two.mcap" in caplog.text) is (rows == 100)
+
+    def test_the_export_says_the_version_is_old(self, mgr, tmp_dir, bag, caplog):
+        self._export(mgr, tmp_dir, bag, downsample_hz=10)
+        assert "Version 1.0 of ds was made before 0.10.0" in caplog.text
+        assert "keeps each topic's last message" in caplog.text
+
+    def test_a_new_version_says_nothing(self, mgr, tmp_dir, bag, caplog):
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(bag), start_time="0.5s")], topics=["/a"])
+        mgr.export_version("ds", "1.0", str(tmp_dir / "out"))
+        assert "0.10.0" not in caplog.text
 
 
 class TestDashboardDatasetRoutes:
@@ -774,6 +828,50 @@ class TestChangedBag:
         _forget_fingerprints(mgr)  # a version from before 0.10.0 has none
         mgr.export_version("ds", "1.0", tmp_dir / "out")
 
+    def test_a_change_past_the_first_megabyte_is_not_silent(self, mgr, tmp_dir, caplog):
+        """Would catch: other values under the same version, "Exported to" and
+        nothing else, when the bag that took the place of the recorded one has
+        its size and its first megabyte."""
+        import os
+
+        bag = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=20.0))
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(bag), topics=["/imu/data"])])
+        mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert "was modified" not in caplog.text
+        data = bytearray(bag.read_bytes())
+        assert len(data) > 2**20 + 2**16
+        data[2**20 + 5000] ^= 0xFF
+        bag.write_bytes(data)
+        os.utime(bag, (1e9, 1e9))
+        try:
+            mgr.export_version("ds", "1.0", tmp_dir / "out")
+        except Exception:
+            pass  # the byte can be one the reader trips on; the warning comes first
+        assert "b.mcap was modified after version 1.0 of ds was made" in caplog.text
+
+
+class TestNegativeTime:
+    @pytest.mark.parametrize("ref", [{"start_time": "-1s"}, {"start_time": -2, "end_time": -1}])
+    def test_is_refused(self, mgr, healthy_bag, ref):
+        """Would catch: the whole bag for someone who meant its last second."""
+        mgr.create("ds")
+        with pytest.raises(ValueError, match="can't be negative. This bag runs from 0 to"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag), **ref)])
+        assert mgr.get_dataset("ds")["versions"] == []
+
+
+class TestRelativePath:
+    def test_exports_from_another_folder(self, mgr, healthy_bag, tmp_dir, monkeypatch):
+        """Would catch: "Bag file not found: healthy.mcap" for a version made
+        with the README's own BagRef(path="session_001.mcap")."""
+        monkeypatch.chdir(healthy_bag.parent)
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=healthy_bag.name, topics=["/imu/data"])])
+        (tmp_dir / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_dir / "elsewhere")
+        assert (mgr.export_version("ds", "1.0", tmp_dir / "out") / "imu_data.parquet").exists()
+
 
 class TestDescription:
     def test_the_datasets_own_reaches_the_readme_and_the_card(self, mgr, healthy_bag, tmp_dir):
@@ -802,6 +900,7 @@ class TestTaskAndAction:
         def record(episodes, root, **kw):
             seen.update(kw)
             (root / "x.parquet").write_text("x")
+            return lerobot_export.LeRobotExportResult(root, 1, 1, 10)
 
         monkeypatch.setattr(lerobot_export, "write_lerobot", record)
         monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
@@ -877,6 +976,61 @@ class TestDelete:
         assert "3.0" not in self._versions(db)["ds"]
 
 
+@pytest.fixture
+def index_when_a_bag_opens(monkeypatch):
+    """Whether another process could use the index, each time a bag was opened."""
+    import subprocess
+    import sys
+
+    from resurrector.core.bag_frame import BagFrame
+
+    class Seen(list):
+        db = ""
+
+    seen = Seen()
+    real = BagFrame.__init__
+
+    def opening(self, *args, **kwargs):
+        done = subprocess.run([sys.executable, "-c", "import sys, duckdb; duckdb.connect(sys.argv[1]).close()",
+                               seen.db], capture_output=True, text=True)
+        seen.append("free" if done.returncode == 0 else done.stderr[-200:])
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(BagFrame, "__init__", opening)
+    return seen
+
+
+def test_index_is_free_while_a_version_is_made(mgr, healthy_bag, index_when_a_bag_opens):
+    """Would catch: "the index is in use" from every other command while
+    add-version opens a hundred bags on a slow disk."""
+    index_when_a_bag_opens.db = str(mgr.db_path)
+    mgr.create("ds")
+    mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))] * 2, topics=["/imu/data"])
+    assert index_when_a_bag_opens == ["free", "free"]
+    assert [v["version"] for v in mgr.get_dataset("ds")["versions"]] == ["1.0"]
+
+
+def test_a_version_made_meanwhile_by_another_process_is_kept(mgr, healthy_bag, monkeypatch):
+    from resurrector.core import dataset
+    from resurrector.core.exceptions import DatasetExistsError
+
+    mgr.create("ds")
+    real = dataset._check_version_topics
+
+    def slow(config):
+        real(config)
+        monkeypatch.setattr(dataset, "_check_version_topics", real)
+        other = DatasetManager(mgr.db_path)
+        other.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/joint_states"])
+        other.close()
+
+    monkeypatch.setattr(dataset, "_check_version_topics", slow)
+    with pytest.raises(DatasetExistsError):
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
+    [(config,)] = mgr.conn.execute("SELECT config_json FROM dataset_versions").fetchall()
+    assert json.loads(config)["topics"] == ["/joint_states"]
+
+
 def test_index_is_free_during_an_export(mgr, tmp_dir):
     """Would catch: "the index is in use" from every other command for the
     hours a LeRobot export can take. Another process opens the index for
@@ -910,7 +1064,7 @@ def test_export_is_whole_when_the_index_is_busy_at_the_end(mgr, healthy_bag, tmp
 
     from resurrector.core import dataset
 
-    monkeypatch.setattr(dataset, "_MANIFEST_WAIT_SEC", 0.2)
+    monkeypatch.setattr(dataset, "_REOPEN_WAIT_SEC", 0.2)
     mgr.create("ds")
     mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
     code = "import sys, duckdb; c = duckdb.connect(sys.argv[1]); print('open', flush=True); sys.stdin.read()"
@@ -928,7 +1082,43 @@ def test_export_is_whole_when_the_index_is_busy_at_the_end(mgr, healthy_bag, tmp
         for p in others:
             p.communicate("")
     assert (out / "manifest.json").exists() and (out / "imu_data.parquet").exists()
-    assert "The export is complete" in caplog.text
+    assert "The export is complete" in caplog.text and "has it open" in caplog.text
+
+
+def test_export_is_whole_when_the_disk_is_full_at_the_end(mgr, healthy_bag, tmp_dir, monkeypatch, caplog):
+    """Would catch: a finished export reported as failed, because the index
+    couldn't grow (DuckDB raises a TransactionException for that)."""
+    import duckdb
+
+    from resurrector.core.dataset import DatasetManager
+
+    mgr.create("ds")
+    mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
+    full = duckdb.TransactionException("TransactionContext Error: Failed to commit: No space left on device")
+
+    class Full:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, *args):
+            if sql.startswith("UPDATE dataset_versions"):
+                raise full
+            return self.conn.execute(sql, *args)
+
+        def close(self):
+            self.conn.close()
+
+    real = DatasetManager._reopen
+
+    def reopen(self):
+        real(self)
+        self._conn = Full(self._conn)
+
+    monkeypatch.setattr(DatasetManager, "_reopen", reopen)
+    out = mgr.export_version("ds", "1.0", tmp_dir / "out")
+    assert (out / "manifest.json").exists() and (out / "imu_data.parquet").exists()
+    assert "The export is complete, but the index doesn't hold its manifest: " in caplog.text
+    assert "disk" in caplog.text and "has it open" not in caplog.text
 
 
 class TestDatasetExportRoute:
@@ -962,7 +1152,15 @@ class TestDatasetExportRoute:
         assert not Path("~").exists()
         # The topic that has no messages is in the answer.
         assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
-        assert r.json()["fields_left_out"] == []
+        assert [f["topic"] for f in r.json()["fields_left_out"]] == ["/imu/data"]  # the covariances
+
+    def test_index_is_free_whenever_it_reads_a_bag(self, client, tmp_dir, index_when_a_bag_opens):
+        """Would catch: `resurrector scan` told the index is in use by the
+        dashboard, which is looking for the fields an export left out."""
+        index_when_a_bag_opens.db = str(tmp_dir / "index.db")
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root / "o")})
+        assert r.status_code == 200, r.text
+        assert len(index_when_a_bag_opens) == 2 and set(index_when_a_bag_opens) == {"free"}
 
     def test_pixels_no_table_holds(self, client):
         """Would catch: a version with a camera exported as Parquet, with a
@@ -972,9 +1170,37 @@ class TestDatasetExportRoute:
             "version": "2.0", "bag_refs": [{"path": str(bag)}], "topics": ["/imu/data", "/camera/rgb"]})
         assert r.status_code == 200, r.text
         r = client.post("/api/datasets/ds/versions/2.0/export", json={"output_dir": str(client.root / "o")})
-        (left,) = r.json()["fields_left_out"]
+        _, left = r.json()["fields_left_out"]
         assert (left["topic"], left["fields"]) == ("/camera/rgb", ["data"])
         assert "(the pixels)" in left["note"] and f"export-frames {bag} -t /camera/rgb" in left["note"]
+
+    def test_a_warning_reaches_the_page(self, client):
+        """Would catch: a bag modified since the version was made exported
+        with the only word about it in the server's log."""
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root / "o")})
+        assert (r.json()["notes"], r.json()["replaced"]) == ([], False)
+        os.utime(client.root / "b.mcap", (1e9, 1e9))
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root / "o")})
+        [note] = r.json()["notes"]
+        assert "b.mcap was modified after version 1.0 of ds was made" in note and r.json()["replaced"] is True
+
+    def test_two_bags_of_one_name(self, client):
+        """Would catch: "/tf in run.mcap, run.mcap", and the command for the
+        pixels naming one bag of the two."""
+        refs = []
+        for folder in ("run_a", "run_b"):
+            (client.root / folder).mkdir()
+            shutil.copy(client.root / "b.mcap", client.root / folder / "run.mcap")
+            refs.append({"path": str(client.root / folder / "run.mcap")})
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": "2.0", "bag_refs": refs, "topics": ["/camera/rgb", "/tf"]})
+        assert r.status_code == 200, r.text
+        body = client.post("/api/datasets/ds/versions/2.0/export", json={"output_dir": str(client.root / "o")}).json()
+        assert [(s["topic"], s["bag"]) for s in body["skipped_topics"]] == [
+            ("/tf", "run_a/run.mcap"), ("/tf", "run_b/run.mcap")]
+        [left] = body["fields_left_out"]
+        assert left["note"].endswith(
+            f"export-frames {client.root}/run_a/run.mcap -t /camera/rgb (and the same for run_b/run.mcap)")
 
     def test_an_allowed_root_itself(self, client):
         """Would catch: 403 "outside the allowed roots" for a folder in the

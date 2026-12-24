@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from resurrector.core.paths import check_name, user_path
-from resurrector.core.topic_names import safe_names
+from resurrector.core.streaming import quietly
+from resurrector.core.topic_names import each_clash_once, safe_names
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -45,7 +46,8 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     - Empty dict not allowed
     - Each ratio in (0.0, 1.0]
     - Ratios sum to 1.0 within ``_RATIO_SUM_TOLERANCE``
-    - Names can be folder names (:func:`~resurrector.core.paths.check_name`)
+    - Names can be folder names (:func:`~resurrector.core.paths.check_name`),
+      no two the same but for case
 
     Args:
         split: The split-ratios dict to validate.
@@ -55,11 +57,15 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     """
     if not split:
         raise ValueError("split must be a non-empty dict like {'train': 0.8, 'val': 0.1, 'test': 0.1}")
+    folders: dict[str, str] = {}
     for name, ratio in split.items():
         check_name("split", name)
+        if (other := folders.setdefault(name.casefold(), name)) != name:
+            raise ValueError(f"The splits {other!r} and {name!r} would be one folder on macOS and Windows. "
+                             f"Rename one of them.")
         if not isinstance(ratio, (int, float)):
             raise ValueError(f"split[{name!r}] must be numeric; got {type(ratio).__name__}")
-        if ratio <= 0.0 or ratio > 1.0:
+        if not 0.0 < ratio <= 1.0:  # NaN too
             raise ValueError(
                 f"split[{name!r}]={ratio} out of range (0.0, 1.0]"
             )
@@ -116,8 +122,10 @@ def split_export(
             them. ``"random"`` assigns rows after syncing and downsampling,
             and can't write ``lerobot`` or ``rlds`` (an episode is a
             contiguous run of frames).
-        overwrite: Remove an earlier export's files that this one doesn't
-            write (a ``val`` split it no longer has), instead of raising.
+        overwrite: Replace what is in the way, and remove an earlier
+            export's files that this one doesn't write (a ``val`` split it
+            no longer has), instead of raising: see
+            :meth:`~resurrector.core.export.Exporter.export`.
 
     Returns:
         ``Path`` to ``output`` (same as the single-export case, except the
@@ -131,23 +139,31 @@ def split_export(
             before anything is written).
         TopicNotFoundError: A topic isn't in the bag (raised before
             anything is written).
-        EarlierExportError: ``output`` holds an earlier export with files
-            this one doesn't write (a ``FileExistsError``; raised before
-            anything is written).
+        EarlierExportError: ``output`` holds an export of another
+            recording, a file in the way, or files this one doesn't write
+            (a ``FileExistsError``; raised before anything is written).
         EmptyExportError: No split has any rows.
     """
-    from resurrector.core.export import check_export, export_about, export_names
+    from resurrector.core.export import (
+        check_export,
+        export_about,
+        export_names,
+        export_tables,
+        left_out_of,
+        with_action_topics,
+    )
     from resurrector.core.output_folder import output_folder
 
     validate_split_ratios(split)
     check_strategy(strategy, format)
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
     topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows])
+    topics = with_action_topics(topics, action_topics, format, sync)
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + ["split_manifest.json"]
     about = {**export_about(format, topics, [bag_frame]), "splits": list(split)}
-    with output_folder(
+    with each_clash_once(), output_folder(
         output, writes, overwrite=overwrite, alone=format == "lerobot", about=about,
     ) as folder:
         if strategy == "time":
@@ -161,6 +177,8 @@ def split_export(
                 format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
             )
         about["skipped_topics"] = skipped
+        about["tables"] = {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()}
+        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
         _write_manifest(folder, manifest)
     logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
     return output
@@ -305,7 +323,8 @@ def _split_export_random(
             def rows_for_split(idx=idx, counter=counter, name=name, make_chunks=make_chunks):
                 # zlib.crc32 is stable across runs (hash() of a str isn't).
                 rng = np.random.default_rng([RANDOM_SPLIT_SEED, zlib.crc32(name.encode())])
-                for chunk in make_chunks():
+                # What doesn't decode was reported in the first split's pass.
+                for chunk in make_chunks() if idx == 0 else quietly(make_chunks()):
                     labels = np.searchsorted(thresholds, rng.random(chunk.height), side="right")
                     picked = chunk.filter(pl.Series(np.minimum(labels, len(split_names) - 1) == idx))
                     counter[0] += picked.height
