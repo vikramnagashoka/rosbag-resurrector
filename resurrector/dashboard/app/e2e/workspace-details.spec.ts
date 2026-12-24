@@ -326,7 +326,7 @@ test.describe('Every page', () => {
       await route.fulfill({ json: bags.map((b: object) => ({ ...b, message_count: 1_086_165, size_bytes: 587_000_000 })) })
     })
     await page.goto('/classic')
-    const row = page.getByRole('link', { name: /scene_demo\.mcap/ })
+    const row = page.getByRole('link', { name: /scene_demo\.mcap/ }).first()
     const [counted, badge] = [await row.getByText('1,086,165 msgs').boundingBox(), await row.getByText('/100').boundingBox()]
     expect(counted!.x + counted!.width).toBeLessThanOrEqual(badge!.x)
     const card = await row.boundingBox()
