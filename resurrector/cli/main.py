@@ -1252,12 +1252,12 @@ def export(
         emit_json(_export_payload(bf, Path(result_path), format, preset, split_dict, left_out),
                   json_output, "Export summary")
         return
-    console.print(f"[green]Exported to {result_path}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result_path))}[/green]")
     if preset:
-        console.print(f"[dim]Used preset: {preset}[/dim]")
+        console.print(f"[dim]Used preset: {rich_escape(preset)}[/dim]")
     if split_dict:
         names = ", ".join(split_dict.keys())
-        console.print(f"[dim]Split ({split_strategy}): {names}[/dim]")
+        console.print(f"[dim]Split ({split_strategy}): {rich_escape(names)}[/dim]")
 
 
 def _export_failed(e: Exception) -> None:
@@ -1354,8 +1354,7 @@ def publish(
     from resurrector.core.publish import check_repo_id, publish_dataset, read_dataset_config
 
     if not dataset_dir.is_dir():
-        console.print(f"[red]Not a directory: {dataset_dir}[/red]")
-        raise typer.Exit(1)
+        raise _stop(f"Not a directory: {dataset_dir}")
     try:
         check_repo_id(repo_id)
     except InvalidRepoIdError as e:
@@ -1414,8 +1413,8 @@ def publish(
                       "Set one with --license.[/yellow]")
     if result.dry_run:
         console.print(
-            f"[yellow]Dry run[/yellow] — card written to {result.card_path}. "
-            f"{result.n_files} file(s) would upload to {result.url}"
+            f"[yellow]Dry run[/yellow] — card written to {rich_escape(str(result.card_path))}. "
+            f"{result.n_files} file(s) would upload to {rich_escape(result.url)}"
         )
         for name in result.files[:20]:
             note = "  (with bag names in place of paths)" if name == "dataset_config.json" else ""
@@ -1423,7 +1422,7 @@ def publish(
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
     else:
-        console.print(f"[green]Published {result.n_files} file(s) → {result.url}[/green]")
+        console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]")
 
 
 @app.command()
@@ -2602,7 +2601,7 @@ def dataset_export(
                 _export_failed(e)
     finally:
         mgr.close()
-    console.print(f"[green]Exported to {result}[/green]")
+    console.print(f"[green]Exported to {rich_escape(str(result))}[/green]")
 
 
 @dataset_app.command("delete")
@@ -3223,13 +3222,14 @@ def _bridge_banner(host: str, port: int) -> str:
     """Print where to connect. Returns ``host:port`` as this machine reaches it."""
     everywhere = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host)
     here = f"{everywhere or (f'[{host}]' if ':' in host else host)}:{port}"
+    shown = rich_escape(here)  # [fe80::1] reads as markup
 
     def line(text: str) -> None:
         console.print(f"  {text}", soft_wrap=True, highlight=False)
 
-    line(f"Viewer:      [cyan]http://{here}/[/cyan]")
-    line(f"WebSocket:   [cyan]ws://{here}/ws[/cyan]")
-    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{here}[/cyan] (3.16 or newer)")
+    line(f"Viewer:      [cyan]http://{shown}/[/cyan]")
+    line(f"WebSocket:   [cyan]ws://{shown}/ws[/cyan]")
+    line(f"PlotJuggler: Streaming > PlotJuggler Bridge > Start, URL [cyan]ws://{shown}[/cyan] (3.16 or newer)")
     if everywhere:
         lan = _lan_address()
         there = f"{lan}:{port}" if lan else f"<this machine's address>:{port}"
@@ -3358,7 +3358,7 @@ def bridge_playback(
                       f"{'from the start' if play else 'once playback starts'}", soft_wrap=True, highlight=False)
     if not play:
         console.print("  [bold]Waiting at the start of the bag.[/bold] Press Play in the viewer, or run:", highlight=False)
-        console.print(f"    curl -X POST http://{here}/api/playback/play", soft_wrap=True, highlight=False)
+        console.print(f"    curl -X POST http://{rich_escape(here)}/api/playback/play", soft_wrap=True, highlight=False)
     console.print()
 
     if not no_browser:
@@ -3421,7 +3421,7 @@ def bridge_live(
     console.print("[bold]Resurrector Bridge: live ROS 2 topics[/bold]")
     _bridge_banner(host, port)
     rate = f"at most {max_rate:g} messages/s per topic" if max_rate else "every message"
-    console.print(f"  Topics: {', '.join(topics) if topics else 'all, as they appear'}; {rate}", highlight=False)
+    console.print(f"  Topics: {rich_escape(', '.join(topics)) if topics else 'all, as they appear'}; {rate}", highlight=False)
     if record:
         console.print(f"  Recording to [cyan]{rich_escape(str(record))}[/cyan]", soft_wrap=True, highlight=False)
     console.print()
@@ -3883,8 +3883,7 @@ def tool_cmd(
     spec = agent_tools.REGISTRY.get(name)
     if describe:
         if spec is None:
-            err_console.print(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
-            raise typer.Exit(1)
+            raise _stop(f"Unknown tool {name!r}. Tools: {', '.join(sorted(agent_tools.REGISTRY))}")
         params = [
             {"name": p.name, "default": None if p.default is _inspect.Parameter.empty else p.default,
              "required": p.default is _inspect.Parameter.empty, "type": str(p.annotation)}
@@ -3948,8 +3947,7 @@ def mcp_cmd(
     from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders, load_env_decoders
 
     if http and (problem := port_problem(port)):
-        err_console.print(problem)
-        raise typer.Exit(1)
+        raise _stop(problem)
 
     # A Python decoder file runs here, before the stdio transport exists: its prints go to stderr.
     with quiet_stdout():
@@ -3957,10 +3955,9 @@ def mcp_cmd(
         for p in decoders or []:
             try:
                 types = load_decoders(p)
-                err_console.print(f"Loaded {len(types)} message type(s) from {p}")
+                err_console.print(f"Loaded {len(types)} message type(s) from {rich_escape(str(p))}")
             except (OSError, ValueError) as e:
-                err_console.print(f"Can't load decoders from {p}: {e}")
-                raise typer.Exit(1)
+                raise _stop(f"Can't load decoders from {p}: {e}")
             # Recorded so the terminal commands in timeout_risk hints load the same
             # definitions (and so share this server's cache keys).
             prior = _os.environ.get(ENV_VAR, "").strip()

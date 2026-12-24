@@ -134,6 +134,36 @@ def test_brackets_in_names_are_text(tmp_path):
         assert says in r.output, (args, r.output)
 
 
+def test_brackets_in_output_paths_are_text(tmp_path, monkeypatch):
+    # Would catch: `export -o 'e[/a]'` crashing in MarkupError after the files
+    # were written, and "Exported to run" for a folder named run[left].
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "i[/x].db"))
+    bag = _bag(tmp_path / "a.mcap")
+    for args, code, says in (
+        (["export", bag, "-o", "e[/a]"], 0, "Exported to e[/a]"),
+        (["export", bag, "-o", "run[left]"], 0, "Exported to run[left]"),
+        (["export", bag, "-o", "run[left]2", "--json", "s[left].json"], 0, "Export summary saved to s[left].json"),
+        (["export", bag, "-o", "o", "-t", "/no[/t]"], 1, "/no[/t]"),
+        (["publish", "e[/a]", "--repo-id", "a/b", "--dry-run"], 0, "card written to e[/a]/README.md"),
+        (["publish", "none[left]", "--repo-id", "a/b", "--dry-run"], 1, "Not a directory: none[left]"),
+        (["dataset", "create", "dd"], 0, "Created dataset"),
+        (["dataset", "add-version", "dd", "1.0", "-b", bag], 0, "Added version"),
+        (["dataset", "export", "dd", "1.0", "-o", "ds[/left]"], 0, "Exported to ds[/left]/dd/1.0"),
+        (["scan", bag, "--log-file", "l[/x]/s[left].log"], 0, "Indexed 1 of 1"),
+        (["demo", "-o", "demo[/x].mcap"], 0, "Generating demo bag at demo[/x].mcap"),
+        (["export-frames", "demo[/x].mcap", "-t", "/camera/rgb", "--max-frames", "1", "-o", "f[/x]"], 0, "to f[/x]"),
+        (["report", bag, "-o", "r[/x].html"], 0, "Report written to r[/x].html"),
+        (["watch", "none[/x]"], 1, "Not a folder: none[/x]"),
+        (["tool", "no[/x]", "--describe"], 1, "Unknown tool 'no[/x]'"),
+        (["mcp", "--decoders", "none[/x]"], 1, "none[/x]"),
+        (["info", bag, "--decoders", "none[/x]"], 1, "none[/x]"),
+    ):
+        r = _run(*args, columns="2000")
+        assert r.exit_code == code and "Traceback" not in r.output, (args, r.output)
+        assert "Something went wrong" not in r.output and says in r.output, (args, r.output)
+
+
 @pytest.mark.parametrize("encoding", ["ascii", "iso8859-1"])
 @pytest.mark.parametrize("command", ["info", "quicklook", "qc"])
 def test_a_stream_that_cant_print_a_character(tmp_path, encoding, command):
