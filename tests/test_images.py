@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from mcap.writer import Writer
+from PIL import Image
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import ResurrectorError, UnsupportedImageEncodingError
@@ -185,6 +186,41 @@ class TestWhatCantBeRead:
         bag = write_images(tmp_path / "d.mcap", {"/cam": [good, cut, good, cut]})
         assert len(list(BagFrame(bag)["/cam"].iter_images())) == 2
         assert f"2 frame(s) on /cam couldn't be decoded and were skipped (first at {T0 + 10**8})" in caplog.text
+        assert "fewer bytes than the image size needs" in caplog.text
+
+    def test_a_compressed_frame_that_is_no_picture_says_so(self, tmp_path, caplog):
+        good = io.BytesIO()
+        Image.fromarray(scene()).save(good, "PNG")
+        msgs = [_cdr(1, 0, "cam", "jxl", data) for data in (b"not a picture", good.getvalue())]
+        bag = write_images(tmp_path / "d.mcap", {"/cam": msgs}, kind="sensor_msgs/msg/CompressedImage")
+        [(_, frame)] = BagFrame(bag)["/cam"].iter_images()
+        assert np.array_equal(frame, scene())
+        assert f"1 frame(s) on /cam couldn't be decoded and were skipped (first at {T0}): " in caplog.text
+        assert "not a whole JPEG or PNG picture; their format says 'jxl'" in caplog.text
+
+    @pytest.mark.parametrize("fmt", ["h264", "H.265", "hevc", "av1", "libx264", "bgr8; hevc_nvenc", "libsvtav1"])
+    def test_a_video_codec_is_named(self, tmp_path, fmt):
+        """Would catch: "3 frame(s) couldn't be decoded" and "no frame that decodes" for a
+        camera recorded as H.264, without the reason or a way out."""
+        view = BagFrame(video(tmp_path / "v.mcap", fmt))["/cam"]
+        with pytest.raises(UnsupportedImageEncodingError) as e:
+            next(view.iter_images())
+        assert f"/cam are encoded {fmt!r}, a video codec" in str(e.value) and "ffmpeg" in str(e.value)
+
+    @pytest.mark.parametrize("fmt", ["jpeg", "mjpeg", "bgr8; jpeg compressed bgr8", "h264"])
+    def test_a_real_picture_is_read_whatever_its_format_says(self, tmp_path, fmt):
+        buf = io.BytesIO()
+        Image.fromarray(scene()).save(buf, "PNG")
+        bag = write_images(tmp_path / "p.mcap", {"/cam": [_cdr(1, 0, "cam", fmt, buf.getvalue())]},
+                           kind="sensor_msgs/msg/CompressedImage")
+        [(_, frame)] = BagFrame(bag)["/cam"].iter_images()
+        assert np.array_equal(frame, scene())
+
+
+def video(path, fmt="h264"):
+    """A camera that records a video codec: a NAL unit a message, no picture of its own."""
+    msgs = [_cdr(1, 0, "cam", fmt, b"\0\0\0\1\x67" + bytes(range(100)))] * 3
+    return write_images(path, {"/cam": msgs}, kind="sensor_msgs/msg/CompressedImage")
 
 
 @pytest.fixture
@@ -278,6 +314,10 @@ class TestCli:
         r = self.run(cameras, "-t", "/cam", "--video", "-o", tmp_path / "vids")
         assert r.exit_code == 0 and (tmp_path / "vids" / "cam.mp4").stat().st_size > 500
 
+    def test_a_video_codec(self, tmp_path):
+        r = self.run(video(tmp_path / "v.mcap"), "-t", "/cam", "-o", tmp_path / "g")
+        assert r.exit_code == 1 and "encoded 'h264', a video codec" in r.output and not (tmp_path / "g").exists()
+
 
 def test_dashboard_and_agent_frames_show_the_right_colours(cameras, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
@@ -299,6 +339,25 @@ def test_dashboard_and_agent_frames_show_the_right_colours(cameras, tmp_path, mo
         assert np.abs(px - RED).max() < 25
     for topic in ("depth", "depth_m"):
         assert client.get(f"/api/bags/{bag['id']}/topics/{topic}/frame/0").status_code == 200
+
+
+def test_dashboard_and_agent_name_a_video_codec(tmp_path, monkeypatch):
+    """Would catch: "Frame 0 is damaged. The frames next to it may decode" for all of them."""
+    from fastapi.testclient import TestClient
+
+    from resurrector.agent import tools
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "i.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    path = video(tmp_path / "v.mcap")
+    client = TestClient(app)
+    client.post("/api/scan", params={"path": str(tmp_path)})
+    [bag] = client.get("/api/bags").json()
+    answer = client.get(f"/api/bags/{bag['id']}/topics/cam/frame/0")
+    assert answer.status_code == 422 and "encoded 'h264', a video codec" in answer.json()["detail"]
+    r = tools.call("get_frame", {"bag": str(path), "topic": "/cam", "time_sec": 0}, tools.make_context(tmp_path / "o"))
+    assert "encoded 'h264', a video codec" in r["error"]["message"]
 
 
 def test_agent_names_an_encoding_it_cannot_read(tmp_path, monkeypatch):

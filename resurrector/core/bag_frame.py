@@ -351,7 +351,7 @@ class TopicView:
             TypeError: If this topic is not an image type — see
                 :attr:`is_image_topic`.
             UnsupportedImageEncodingError: The frames are in an encoding
-                that can't be read.
+                that can't be read, or in a video codec (h264, h265, av1).
 
         Example::
 
@@ -373,9 +373,11 @@ class TopicView:
                 yield msg.timestamp_ns, arr
             else:
                 damaged, first = damaged + 1, first or msg.timestamp_ns
+                why = (f"not a whole JPEG or PNG picture; their format says {msg.data.get('format', '')!r}"
+                       if is_compressed else "fewer bytes than the image size needs")
         if damaged:
-            logger.warning("%d frame(s) on %s couldn't be decoded and were skipped (first at %d).",
-                           damaged, self._topic_name, first)
+            logger.warning("%d frame(s) on %s couldn't be decoded and were skipped (first at %d): %s.",
+                           damaged, self._topic_name, first, why)
 
     def iter_chunks(self, chunk_size: int = 50_000) -> Iterator[pl.DataFrame]:
         """Yield the topic as Polars DataFrames in fixed-size chunks. Bounded memory.

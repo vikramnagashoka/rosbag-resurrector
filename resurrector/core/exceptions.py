@@ -609,14 +609,19 @@ class UnsupportedImageEncodingError(ResurrectorError, ValueError):
     """An image topic's frames are in an encoding Resurrector can't turn into pixels.
 
     Raised on the first such frame, so a camera that can't be read never
-    looks like one that recorded nothing.
+    looks like one that recorded nothing. ``video``: ``encoding`` is a video
+    codec, whose frames need the ones before them.
     """
 
-    def __init__(self, topic: str | None, encoding: str, readable: str):
+    def __init__(self, topic: str | None, encoding: str, readable: str, video: bool = False):
         self.topic = topic
         self.encoding = encoding
+        frames = f"Frames on {topic}" if topic else "These frames"
         super().__init__(
-            f"{f'Frames on {topic}' if topic else 'These frames'} are encoded {encoding!r}, which Resurrector "
+            f"{frames} are encoded {encoding!r}, a video codec, which Resurrector can't decode. It reads {readable}. "
+            f"Decode the video with ffmpeg or its image_transport plugin and record it as one of those."
+            if video else
+            f"{frames} are encoded {encoding!r}, which Resurrector "
             f"can't turn into pixels. It reads {readable}. iter_messages() still gives the raw bytes."
         )
 
