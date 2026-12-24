@@ -41,7 +41,7 @@ function NewDataset({ onCreate, onClose }: {
           </label>
           <div className="nb-modal-actions">
             <button type="button" className="nb-btn" onClick={onClose}>Cancel</button>
-            <button type="submit" className="nb-btn nb-btn-accent">Create</button>
+            <button type="submit" className="nb-btn nb-btn-accent" disabled={!name.trim()}>Create</button>
           </div>
         </form>
       </div>
@@ -62,6 +62,9 @@ export default function DatasetsPage() {
       subtitle="Versioned dataset collections for ML training pipelines."
       actions={<button className="nb-btn nb-btn-accent" onClick={() => setCreating(true)}>New dataset</button>}
     >
+      {ds.loadError && (
+        <div className="nb-export-error nb-ds-export-error" role="alert">Couldn’t read the datasets. {ds.loadError}</div>
+      )}
       {/* Page level, not in the selected dataset's panel, so it stays on
           screen whichever dataset is selected. */}
       {ds.failed && (
@@ -77,9 +80,9 @@ export default function DatasetsPage() {
       )}
       <div className="nb-ds-grid">
         <div>
-          {ds.datasets.length === 0 ? (
+          {ds.datasets.length === 0 ? !ds.loadError && (
             <div className="nb-panel nb-panel-empty">
-              {ds.loadError ? `Couldn’t read the datasets. ${ds.loadError}` : 'No datasets yet. Click “New dataset” to create one.'}
+              No datasets yet. Click “New dataset” to create one.
             </div>
           ) : (
             ds.datasets.map(d => (

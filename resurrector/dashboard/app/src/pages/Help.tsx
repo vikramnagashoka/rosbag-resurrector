@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { useTitle } from '../lib/useTitle'
 
 const cardStyle: React.CSSProperties = {
   background: '#161b22',
@@ -98,6 +99,7 @@ function CodeBlock({ children }: { children: string }) {
 }
 
 export default function Help() {
+  useTitle('Help')
   return (
     <div className="help-grid">
       {/* Sidebar TOC */}

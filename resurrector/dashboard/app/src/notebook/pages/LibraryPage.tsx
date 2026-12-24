@@ -90,7 +90,7 @@ export default function LibraryPage() {
       )}
 
       {loadError && (
-        <div className="nb-panel nb-panel-empty" role="alert">
+        <div className="nb-export-error nb-ds-export-error" role="alert">
           {bags.length > 0 ? loadError : `Couldn’t read the library. ${loadError}`}
         </div>
       )}

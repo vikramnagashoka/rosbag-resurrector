@@ -113,7 +113,7 @@ function CopyBlock({ text }: { text: string }) {
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
       <pre ref={textRef} style={{
-        flex: 1, background: '#0d1117', border: '1px solid #30363d',
+        flex: 1, minWidth: 0, background: '#0d1117', border: '1px solid #30363d',
         borderRadius: 4, padding: '8px 10px', fontSize: 12, color: '#e1e4e8',
         fontFamily: 'monospace', margin: 0, whiteSpace: 'pre-wrap',
         wordBreak: 'break-word',

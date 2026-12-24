@@ -1,6 +1,7 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
 import { knownBag } from './knownBag'
 
 // The bags a page can trip over (damaged in one place, empty, one message,
@@ -252,5 +253,99 @@ test.describe('Notebook', () => {
     await page.getByRole('menuitem', { name: 'New notebook' }).click()
     await page.getByLabel('Filter bags').fill('run_30')
     await expect(page.locator('.nb-bagpick-item')).toHaveCount(1)
+  })
+})
+
+test.describe('Every page', () => {
+  test('each page names itself in the browser tab', async ({ page }) => {
+    // Would catch: five open tabs, all of them "RosBag Resurrector".
+    for (const [path, title] of [
+      ['/n/library', 'Library'], ['/n/datasets', 'Datasets'], ['/n/bridge', 'Bridge control'], ['/n/help', 'Help & Docs'],
+      ['/classic', 'Library'], ['/classic/datasets', 'Datasets'], ['/classic/bridge', 'Bridge'], ['/classic/help', 'Help'],
+      ['/classic/search', 'Search'], ['/classic/compare', 'Compare'], ['/classic/compare-runs', 'Compare runs'],
+      ['/no-such-page', 'Page not found'],
+    ]) {
+      await page.goto(path)
+      await expect(page).toHaveTitle(`${title} · RosBag Resurrector`)
+    }
+    // Moving inside the app, not only a fresh load.
+    await page.goto('/classic/datasets')
+    await page.getByRole('link', { name: 'Compare', exact: true }).click()
+    await expect(page).toHaveTitle('Compare · RosBag Resurrector')
+  })
+
+  test('a mistyped filter is named, once, with the bags still there', async ({ page }) => {
+    // Would catch: "No bags match" for heath:>80, and the same sentence in a
+    // red box in the corner and again on the page.
+    for (const path of ['/n/library', '/classic']) {
+      await page.goto(path)
+      const card = page.getByText('scene_demo.mcap').first()
+      await expect(card).toBeVisible()
+      const box = page.getByPlaceholder(/topic:/)
+      await box.fill('heath:>80')
+      await box.press('Enter')
+      await expect(page.getByRole('alert')).toHaveText(["Unknown filter 'heath' in 'heath:>80'. Use topic, health, after, before or tag."])
+      await expect(card).toBeVisible()
+    }
+  })
+
+  test('datasets that can\'t be read are reported once, and none is not claimed', async ({ page }) => {
+    // Would catch: a toast and a line on the page with the same error, and
+    // "No datasets yet" for an index another program holds.
+    await page.route(/\/api\/datasets$/, route => route.fulfill({
+      status: 503, json: { detail: { kind: 'index_busy', message: 'Another program is using the index.' } },
+    }))
+    for (const path of ['/n/datasets', '/classic/datasets']) {
+      await page.goto(path)
+      await expect(page.getByRole('alert')).toHaveText([/^Couldn.t read the datasets\. Another program is using the index\.$/])
+      await expect(page.getByText(/No datasets yet/)).toHaveCount(0)
+    }
+  })
+
+  test('a dataset can be created once it has a name', async ({ page }) => {
+    // Would catch: Create doing nothing, and saying nothing, on an empty name.
+    for (const path of ['/n/datasets', '/classic/datasets']) {
+      await page.goto(path)
+      await page.getByRole('button', { name: 'New dataset' }).click()
+      const dialog = page.getByRole('dialog', { name: 'New dataset' })
+      const create = dialog.getByRole('button', { name: 'Create' })
+      await expect(create).toBeDisabled()
+      await dialog.getByLabel('Name').fill('  ')
+      await expect(create).toBeDisabled()
+      await dialog.getByLabel('Name').fill('picks')
+      await expect(create).toBeEnabled()
+    }
+  })
+
+  test('phone width: nothing covers a count, and Copy stays in the dialog', async ({ page }) => {
+    // Would catch: the health badge over "86,165 msgs", and install commands
+    // running out of the export dialog with their copy buttons.
+    await page.setViewportSize({ width: 375, height: 812 })
+    await page.route(/\/api\/bags$/, async route => {
+      const bags = await (await route.fetch()).json()
+      await route.fulfill({ json: bags.map((b: object) => ({ ...b, message_count: 1_086_165, size_bytes: 587_000_000 })) })
+    })
+    await page.goto('/classic')
+    const row = page.getByRole('link', { name: /scene_demo\.mcap/ })
+    const [counted, badge] = [await row.getByText('1,086,165 msgs').boundingBox(), await row.getByText('/100').boundingBox()]
+    expect(counted!.x + counted!.width).toBeLessThanOrEqual(badge!.x)
+    const card = await row.boundingBox()
+    expect(counted!.y + counted!.height).toBeLessThanOrEqual(card!.y + card!.height)
+    await page.unroute(/\/api\/bags$/)
+
+    await page.route(/\/api\/export-presets(\?|$)/, route => route.fulfill({ json: exportPresetsFor('tensorflow-missing') }))
+    await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: capabilitiesFor('tensorflow-missing') }))
+    await page.goto(`/n/nb-bag-${bag.id}`)
+    await page.getByRole('button', { name: 'Export', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Export data' })
+    await dialog.locator('summary', { hasText: 'can’t run yet' }).click()
+    const [left, right] = await dialog.boundingBox().then(b => [b!.x, b!.x + b!.width])
+    const copies = dialog.getByRole('button', { name: /^Copy: / })
+    expect(await copies.count()).toBeGreaterThanOrEqual(1)
+    for (const copy of await copies.all()) {
+      const box = await copy.boundingBox()
+      expect(box!.x).toBeGreaterThanOrEqual(left)
+      expect(box!.x + box!.width).toBeLessThanOrEqual(right)
+    }
   })
 })

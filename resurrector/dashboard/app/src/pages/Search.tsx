@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, ClipHit, FrameHit, FrameSearchResult, SearchIndexStatus, SearchIndexBagEntry } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
 import { InstallBanner, useCapability } from '../components/InstallBanner'
 import { useCliCommand } from '../lib/cliCommand'
 import { copyText } from '../lib/copyText'
 import { count } from '../lib/format'
 import { FIRST_SEARCH_NOTE, frameLink, matchCount, recordedText, secondsText, useSlow } from '../lib/frameSearch'
+import { useTitle } from '../lib/useTitle'
 import { isMac } from '../notebook/CopyCommand'
 
 const DEFAULTS = { pause: 2, topK: 20, minSimilarity: 0.15 }
@@ -27,6 +27,7 @@ function searchFromUrl(params: URLSearchParams) {
 }
 
 export default function Search() {
+  useTitle('Search')
   const [params, setParams] = useSearchParams()
   const url = params.toString()
   const [form, setForm] = useState(() => searchFromUrl(params))
@@ -38,7 +39,6 @@ export default function Search() {
   const [status, setStatus] = useState<SearchIndexStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const visionCap = useCapability('vision')
-  const toast = useErrorToast()
   const slow = useSlow(loading)
 
   useEffect(() => {
@@ -57,21 +57,15 @@ export default function Search() {
     if (!search.query.trim()) return
     let cancelled = false
     setLoading(true)
-    runWithToast(
-      toast,
-      () =>
-        api.searchFrames(search.query, {
-          topK: search.topK,
-          clips: search.clips,
-          clipDuration: search.pause,
-          minSimilarity: search.minSimilarity,
-        }),
-      { errorPrefix: 'Search', onError: message => { if (!cancelled) setError(message) } },
-    ).then(r => {
-      if (cancelled) return
-      setResult(r)
-      setLoading(false)
-    })
+    api.searchFrames(search.query, {
+      topK: search.topK,
+      clips: search.clips,
+      clipDuration: search.pause,
+      minSimilarity: search.minSimilarity,
+    }).then(
+      r => { if (!cancelled) setResult(r) },
+      e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)) },
+    ).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true; setLoading(false) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, submits])
@@ -210,9 +204,8 @@ export default function Search() {
         <p style={{ color: '#8b949e', fontSize: 13, marginBottom: 16 }}>{FIRST_SEARCH_NOTE}</p>
       )}
 
-      {/* The toast announces it to screen readers; this copy stays. */}
       {error && (
-        <div style={bannerStyle('#3a1a1a', '#f85149')}>
+        <div role="alert" style={bannerStyle('#3a1a1a', '#f85149')}>
           <strong>The search didn't run.</strong>
           <div style={{ marginTop: 8, fontSize: 13 }}>{error}</div>
         </div>
@@ -359,8 +352,8 @@ function EmptyIndexBanner({ unindexed }: { unindexed: SearchIndexBagEntry[] }) {
     <div style={bannerStyle('#0e1c1c', '#39d0a4')}>
       <strong>Pick a bag to index.</strong>
       <div style={{ marginTop: 8, fontSize: 13, color: '#e1e4e8' }}>
-        {unindexed.length} bag{unindexed.length === 1 ? '' : 's'} with image topics
-        haven't been indexed yet. Run the command below for one (or pass the
+        {count(unindexed.length, 'bag')} with image topics {unindexed.length === 1 ? "isn't" : "aren't"} indexed
+        yet. Copy a bag's command and run it in a terminal (or pass it the
         whole folder). The first run downloads the CLIP model (~600 MB).
       </div>
       <UnindexedList bags={unindexed} />
@@ -396,7 +389,7 @@ function UnindexedList({ bags }: { bags: SearchIndexBagEntry[] }) {
             <div style={{ color: '#58a6ff', fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {b.name}
             </div>
-            <div style={{ color: '#8b949e', fontSize: 11, fontFamily: 'monospace' }}>
+            <div style={{ color: '#8b949e', fontSize: 11, fontFamily: 'monospace', overflowWrap: 'anywhere' }}>
               {b.missing_topics.join(', ')}
             </div>
           </div>

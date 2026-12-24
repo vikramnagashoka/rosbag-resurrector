@@ -3,8 +3,10 @@ import BagPicker from '../components/BagPicker'
 import { InstallBanner } from '../components/InstallBanner'
 import { playbackText } from '../components/useBridgePlayback'
 import { useBridge } from '../lib/useBridge'
+import { useTitle } from '../lib/useTitle'
 
 export default function Bridge() {
+  useTitle('Bridge')
   const bridge = useBridge()
   const { status, playback, mode, topics, speed, port, bagPath, starting, startBlocked, liveBlocked, liveCap } = bridge
 

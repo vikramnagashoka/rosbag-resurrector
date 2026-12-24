@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { addVersionHint, useCliPrefix } from '../lib/cliCommand'
 import { useDatasets } from '../lib/useDatasets'
 import { useDialog } from '../lib/useDialog'
+import { useTitle } from '../lib/useTitle'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from '../components/ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from '../components/ExportLeftovers'
 import NewVersion from '../components/NewVersion'
@@ -76,7 +77,8 @@ function NewDataset({ onCreate, onClose }: {
             </button>
             <button
               type="submit"
-              style={{ background: '#238636', border: 'none', borderRadius: 6, padding: '6px 14px', color: '#fff', cursor: 'pointer' }}
+              disabled={!name.trim()}
+              style={{ background: name.trim() ? '#238636' : '#21262d', border: 'none', borderRadius: 6, padding: '6px 14px', color: name.trim() ? '#fff' : '#8b949e', cursor: name.trim() ? 'pointer' : 'not-allowed' }}
             >
               Create
             </button>
@@ -88,6 +90,7 @@ function NewDataset({ onCreate, onClose }: {
 }
 
 export default function Datasets() {
+  useTitle('Datasets')
   const cliPrefix = useCliPrefix()
   const ds = useDatasets()
   const { selected, exported } = ds
@@ -126,6 +129,11 @@ export default function Datasets() {
         </button>
       </div>
 
+      {ds.loadError && (
+        <p role="alert" style={{ color: '#ffa198', marginBottom: 24, overflowWrap: 'anywhere' }}>
+          Couldn't read the datasets. {ds.loadError}
+        </p>
+      )}
       {/* Page level, not in the selected dataset's panel, so it stays on
           screen whichever dataset is selected. */}
       {ds.failed && (
@@ -152,7 +160,7 @@ export default function Datasets() {
         }}
       >
         <div>
-          {ds.datasets.length === 0 ? (
+          {ds.datasets.length === 0 ? !ds.loadError && (
             <div
               style={{
                 background: '#161b22',
@@ -163,7 +171,7 @@ export default function Datasets() {
                 textAlign: 'center',
               }}
             >
-              {ds.loadError ? `Couldn't read the datasets. ${ds.loadError}` : 'No datasets yet. Click "New dataset" to create one.'}
+              No datasets yet. Click "New dataset" to create one.
             </div>
           ) : (
             ds.datasets.map(d => (

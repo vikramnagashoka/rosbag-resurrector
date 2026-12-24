@@ -19,6 +19,7 @@ import { runWithToast, useErrorToast } from '../ErrorToast'
 import { fmtValue } from '../lib/format'
 import { defaultColumn, hasLonePoint, hoverValues, isClockName, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useLoad } from '../lib/useLoad'
+import { useTitle } from '../lib/useTitle'
 
 const TRACE_COLORS = [
   '#58a6ff',
@@ -64,6 +65,7 @@ const primary: React.CSSProperties = {
 const plain: React.CSSProperties = { ...primary, background: '#21262d', color: '#e1e4e8', border: '1px solid #30363d' }
 
 export default function CompareRuns() {
+  useTitle('Compare runs')
   const { data: allBags, problem, retry } = useLoad(() => api.listBags(), [])
   // In the order they were picked: the difference is the second minus the first.
   const [selectedBagIds, setSelectedBagIds] = useState<number[]>([])

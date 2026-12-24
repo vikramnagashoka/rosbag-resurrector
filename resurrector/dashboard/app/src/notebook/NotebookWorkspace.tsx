@@ -241,7 +241,10 @@ export default function NotebookWorkspace() {
 
   // The open notebook can be far down a long rail.
   useEffect(() => {
-    if (active) listRef.current?.querySelector('.nb-list-item.active')?.scrollIntoView({ block: 'nearest' })
+    const list = listRef.current?.getBoundingClientRect()
+    const entry = listRef.current?.querySelector('.nb-list-item.active')
+    const at = entry?.getBoundingClientRect()
+    if (list && at && (at.top < list.top || at.bottom > list.bottom)) entry!.scrollIntoView({ block: 'center' })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.id])
 

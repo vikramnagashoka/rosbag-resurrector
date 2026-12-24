@@ -6,6 +6,7 @@ import ScanProgress from '../components/ScanProgress'
 import { api, Bag } from '../api'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
+import { useTitle } from '../lib/useTitle'
 import { count } from '../lib/format'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 
@@ -15,6 +16,7 @@ const CLASSIC_SCAN_ERRORS_STYLE: React.CSSProperties = {
 }
 
 export default function Library() {
+  useTitle('Library')
   const [bags, setBags] = useState<Bag[]>([])
   const [search, setSearch] = useState('')
   const [searched, setSearched] = useState('')  // what the list below is filtered by
@@ -42,14 +44,12 @@ export default function Library() {
 
   async function fetchBags(query?: string) {
     setLoading(true)
-    const result = await runWithToast(toast, () =>
-      api.listBags(query ? { search: query } : undefined),
-      { onError: setLoadError },
-    )
-    if (result) {
-      setBags(result)
+    try {
+      setBags(await api.listBags(query ? { search: query } : undefined))
       setSearched(query ?? '')
       setLoadError(null)
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e))
     }
     setLoading(false)
   }
@@ -254,12 +254,12 @@ export default function Library() {
       )}
 
       {/* A filter the server can't read, with the last list still there. */}
-      {loadError && bags.length > 0 && <p style={{ color: '#ffa198', marginBottom: 12 }}>{loadError}</p>}
+      {loadError && bags.length > 0 && <p role="alert" style={{ color: '#ffa198', marginBottom: 12 }}>{loadError}</p>}
 
       {loading ? (
         <p style={{ color: '#8b949e' }}>Loading...</p>
       ) : loadError && bags.length === 0 ? (
-        <p style={{ color: '#8b949e' }}>Couldn't read the library. {loadError}</p>
+        <p role="alert" style={{ color: '#ffa198' }}>Couldn't read the library. {loadError}</p>
       ) : bags.length === 0 && searched ? (
         <p style={{ color: '#8b949e' }}>
           No bags match “{searched}”.{' '}

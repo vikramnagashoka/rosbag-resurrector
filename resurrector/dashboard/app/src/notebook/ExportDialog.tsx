@@ -8,6 +8,7 @@ import ExportLeftovers from '../components/ExportLeftovers'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
+import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -32,7 +33,7 @@ import {
 function InstallCommand({ capability }: { capability: Capability }) {
   return (
     <>
-      <code>{capability.install_command}</code>
+      <CopyCommand cmd={capability.install_command} />
       {capability.install_note && <div className="nb-bridge-banner-note">{capability.install_note}</div>}
     </>
   )
