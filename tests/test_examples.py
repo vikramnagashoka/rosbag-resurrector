@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -228,6 +229,27 @@ def test_placeholder_sample_is_regenerated(tmp_path):
     assert "Regenerating" in proc.stdout and "1x1 placeholders" in proc.stdout, proc.stdout
     assert "decoded shape=(48, 64, 3)" in proc.stdout
     assert "decoded shape=(1, 1)" not in proc.stdout
+
+
+def test_every_example_runs(tmp_path):
+    """README: "On a fresh install with no extras, all 26 exit 0". 15 isn't
+    run here: it starts the dashboard and opens a browser.
+
+    Would catch: 13 ending in a traceback, because a derivative has no value
+    for the first message and the sparkline couldn't draw that.
+    """
+    def run(script):
+        home = tmp_path / script.stem
+        home.mkdir()
+        env = {**os.environ, "HOME": str(home), "RESURRECTOR_HOME": str(home / ".resurrector")}
+        return script.name, subprocess.run([sys.executable, str(script)], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                                           capture_output=True, text=True, timeout=180)
+
+    scripts = [p for p in sorted(EXAMPLES.glob("[0-9][0-9]_*.py")) if p.name[:2] != "15"]
+    with ThreadPoolExecutor(4) as pool:
+        failed = [f"{name}: exit {p.returncode}\n{p.stdout[-500:]}{p.stderr[-1500:]}"
+                  for name, p in pool.map(run, scripts) if p.returncode or "Traceback" in p.stderr]
+    assert not failed, "\n\n".join(failed)
 
 
 def test_scene_bag_is_never_left_half_written(tmp_path, monkeypatch):
