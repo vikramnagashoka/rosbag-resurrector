@@ -715,16 +715,19 @@ def test_rlds_export_bounded(agent_bags, tmp_path):
 # takes /imu/data only: /joint_states at 100 Hz is under one 50,000-row
 # chunk on the 1x bag (29 MB) and one full chunk on the 8x (146 MB of
 # JointState rows), so its 1x-to-8x growth measures the chunk filling up.
+# The export's memory levels off later than the other tools': 128, 150, 172,
+# 174 and 176 MB for 0.1, 0.25, 0.8, 1.6 and 3.2 million messages (Python
+# 3.12, polars 2.2, Dec 24; 120 to 145 MB on polars 1.42), hence its limit.
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
-@pytest.mark.parametrize("name,template,cap_mb", [
-    ("bag_summary", {"bag": "{bag}"}, 150),
-    ("compare_bags", {"a": "{bag}", "b": "{bag}"}, 150),
-    ("find_bags", {"path": "{dir}"}, 150),
-    ("run_qc", {"path": "{bag}"}, 150),
-    ("run_qc", {"path": "{bag}", "contract": "{contract}"}, 150),
-    ("export", {"bag": "{bag}", "topics": ["/imu/data"]}, 200),
+@pytest.mark.parametrize("name,template,cap_mb,growth_mb", [
+    ("bag_summary", {"bag": "{bag}"}, 150, 40),
+    ("compare_bags", {"a": "{bag}", "b": "{bag}"}, 150, 40),
+    ("find_bags", {"path": "{dir}"}, 150, 40),
+    ("run_qc", {"path": "{bag}"}, 150, 40),
+    ("run_qc", {"path": "{bag}", "contract": "{contract}"}, 150, 40),
+    ("export", {"bag": "{bag}", "topics": ["/imu/data"]}, 200, 65),
 ])
-def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb):
+def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb, growth_mb):
     contract = tmp_path / "contract.json"
     contract.write_text(json.dumps({"version": 1, "topics": {"/imu/data": {"type": "sensor_msgs/msg/Imu"}, "/gone": {
         "type": "std_msgs/msg/Bool"}}, "tf_frames": []}))
@@ -735,7 +738,7 @@ def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb):
         assert r["bytes"] <= r["max_bytes"], f"{name} on {label}: {r['bytes']} B over the output budget"
     small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
     assert big < cap_mb, f"{name} peak RSS delta {big:.1f} MB > {cap_mb} MB on the 8x bag"
-    assert big - small < 40, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
+    assert big - small < growth_mb, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
 
 
 @pytest.fixture(scope="session")
