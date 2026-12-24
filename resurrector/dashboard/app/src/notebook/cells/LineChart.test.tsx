@@ -20,6 +20,21 @@ it('centres a constant and a single message', () => {
   expect(chartScale([{ t: [0, 1], v: [null, null] }])).toBeNull()
 })
 
+it('draws a result that differs by rounding only as the constant it is', () => {
+  // Would catch: the derivative of a steady slope as full-height noise, with
+  // 0.3000 at both ends of its axis.
+  const t = [0, 1, 2, 3], v = [0.3, 0.3000000000001, 0.2999999999999, 0.3]
+  const { container, rerender } = render(<LineChart computed lines={[{ label: 'd', color: '#000', t, v }]} />)
+  const heights = () => container.querySelector('polyline')!.getAttribute('points')!.split(' ').map(p => p.split(',')[1])
+  const labels = () => [...container.querySelectorAll('.nb-chart-y')].map(e => e.textContent)
+  expect([heights(), labels()]).toEqual([['100.00', '100.00', '100.00', '100.00'], ['0.3000']])
+
+  // A recorded value that moved by as little did move.
+  const moved = [47.397712, 47.39771201, 47.397712]
+  rerender(<LineChart lines={[{ label: 'latitude', color: '#000', t: [0, 1, 2], v: moved }]} />)
+  expect([heights(), labels()]).toEqual([['190.00', '10.00', '190.00'], ['47.3977120100', '47.3977120000']])
+})
+
 it('a brush on a topic that starts at 8 s gives seconds of the bag', () => {
   // Would catch: the window taken as a fraction of the bag, 10-12 s here
   // instead of 14-15.2 s.

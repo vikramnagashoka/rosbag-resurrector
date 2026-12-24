@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import type { SeriesLine } from '../../api'
 import { axisLabels, fmtSec, fmtValue, snapWindow } from '../../lib/format'
+import { isRounding } from '../../lib/plotSeries'
 
 // The notebook's line chart (inline SVG): plot, transform, query and compare
 // cells draw with it, so they agree on the time axis, the value scale and
@@ -22,7 +23,7 @@ export interface ChartScale {
   y: (value: number) => number   // 0-200, the viewBox's height
 }
 
-export function chartScale(lines: SeriesLine[]): ChartScale | null {
+export function chartScale(lines: SeriesLine[], computed = false): ChartScale | null {
   let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity
   for (const { t, v } of lines) {
     if (t.length) { tMin = Math.min(tMin, t[0]); tMax = Math.max(tMax, t[t.length - 1]) }
@@ -32,6 +33,7 @@ export function chartScale(lines: SeriesLine[]): ChartScale | null {
     }
   }
   if (vMin > vMax) return null   // nothing but gaps
+  if (computed && isRounding(vMax - vMin, Math.max(Math.abs(vMin), Math.abs(vMax)))) vMin = vMax
   // A single message or a constant sits in the middle, not on an edge.
   const x = tMax > tMin ? (sec: number) => ((sec - tMin) / (tMax - tMin)) * 1000 : () => 500
   const y = vMax > vMin ? (value: number) => 10 + (1 - (value - vMin) / (vMax - vMin)) * 180 : () => 100
@@ -61,6 +63,8 @@ export interface Dot { t: number; v: number; color: string }
 
 interface Props {
   lines: ChartLine[]
+  // A formula's results: ones that differ by rounding only are drawn flat.
+  computed?: boolean
   // Seconds; the dashed line and its readout. Outside the axis it's not drawn.
   cursor?: number | null
   // The messages at the cursor.
@@ -71,13 +75,13 @@ interface Props {
   onSelect?: (window: TimeWindow | null) => void
 }
 
-export default function LineChart({ lines, cursor, dots, onCursor, selection, onSelect }: Props) {
+export default function LineChart({ lines, computed, cursor, dots, onCursor, selection, onSelect }: Props) {
   // Where the drag started, and the band while it lasts.
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const [dragging, setDragging] = useState<TimeWindow | null>(null)
 
   // Recomputed when the data changes, not on hover.
-  const scale = useMemo(() => chartScale(lines), [lines])
+  const scale = useMemo(() => chartScale(lines, computed), [lines, computed])
   const drawn = useMemo(
     () => (scale ? lines.map(line => ({ line, parts: segments(line, scale) })) : []),
     [lines, scale],

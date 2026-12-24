@@ -19,7 +19,7 @@ import {
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
 import { count, fmtValue } from '../lib/format'
-import { resultLine, VALUE_AXIS } from '../lib/plotSeries'
+import { flatRange, resultLine, VALUE_AXIS } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
 import { useDialog } from '../lib/useDialog'
 import { enterNumber, OP_PARAM, typedNumber } from '../notebook/types'
@@ -312,7 +312,7 @@ export default function TransformEditor({
                   gridcolor: '#21262d', color: '#8b949e',
                   title: { text: "seconds from the bag's start", font: { size: 10 } },
                 },
-                yaxis: { gridcolor: '#21262d', color: '#8b949e', ...VALUE_AXIS },
+                yaxis: { gridcolor: '#21262d', color: '#8b949e', range: flatRange(line), ...VALUE_AXIS },
                 showlegend: false,
               }}
               style={{ width: '100%' }}

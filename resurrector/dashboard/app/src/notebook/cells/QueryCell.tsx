@@ -155,7 +155,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
             <span className="nb-plot-meta">{drawnLine(resp.total, resp.downsampled, lines)}</span>
           </div>
           {hasValues
-            ? <LineChart lines={lines} />
+            ? <LineChart lines={lines} computed />
             : <div className="nb-cell-loading">The result holds no values: every message is missing one, or gives NaN.</div>}
           {head.length > 0 && (
             <>

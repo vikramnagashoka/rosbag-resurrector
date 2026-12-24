@@ -17,7 +17,7 @@ import { api, Bag, bagLabel, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { fmtValue } from '../lib/format'
-import { defaultColumn, hasLonePoint, hoverValues, isClockName, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -263,7 +263,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   // The difference's axis always shows 0. Rounding in the subtraction (1e-15)
   // isn't a difference: zoomed in on, two equal runs looked wildly different.
   const size = largest(lines.flatMap(l => l.v))
-  const equal = !!diffLine && size > 0 && largest(diffLine.v) < 1e-9 * size
+  const equal = !!diffLine && isRounding(largest(diffLine.v), size)
   const traces = lines.map(({ t, v }, i) => ({
     type: 'scattergl' as const,
     mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,

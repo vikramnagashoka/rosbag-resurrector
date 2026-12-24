@@ -77,8 +77,7 @@ export function defaultColumn(lines: Line[]): string | undefined {
 // fmtValue's numbers on a Plotly axis: 0.0002 and 12,000, not 200μ and 12k.
 export const VALUE_AXIS = { exponentformat: 'e', minexponent: 6, separatethousands: true } as const
 
-// How far apart the lines' lowest and highest values are.
-export function spreadOf(...lines: SeriesLine[]): number {
+function extent(lines: SeriesLine[]): [number, number] {
   let low = Infinity, high = -Infinity
   for (const { v } of lines) {
     for (const value of v) {
@@ -86,7 +85,28 @@ export function spreadOf(...lines: SeriesLine[]): number {
       low = Math.min(low, value); high = Math.max(high, value)
     }
   }
+  return [low, high]
+}
+
+// How far apart the lines' lowest and highest values are.
+export function spreadOf(...lines: SeriesLine[]): number {
+  const [low, high] = extent(lines)
   return Math.max(0, high - low)
+}
+
+// Whether values of `size` that are `spread` apart differ by the arithmetic's
+// rounding alone (1e-13 on a derivative of 0.3). Zoomed in on, that looks like
+// a wild signal. Only for what was computed: a recorded latitude that moves
+// 5 mm did move.
+export function isRounding(spread: number, size: number): boolean {
+  return spread < 1e-9 * size
+}
+
+// The Plotly range that draws a computed line flat when it's only rounding.
+export function flatRange(line: SeriesLine): [number, number] | undefined {
+  const [low, high] = extent([line])
+  const size = Math.max(Math.abs(low), Math.abs(high))
+  return high >= low && isRounding(high - low, size) ? [low - size / 100, high + size / 100] : undefined
 }
 
 // A trace's values as its hover box writes them, with %{customdata}. The

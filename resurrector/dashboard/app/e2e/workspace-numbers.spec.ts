@@ -41,3 +41,24 @@ test('values that differ are written apart', async ({ page, request }) => {
     await expect(scalar.locator('.nb-query-scalar')).toContainText('47.39777')
   })
 })
+
+test('the derivative of a steady slope is a flat line', async ({ page, request }) => {
+  // Would catch: rounding in the thirteenth digit drawn as noise over the
+  // whole height, between two ends that both read 0.3000.
+  await withBag(request, root, 'hard_numbers', 'slope', async ({ id }) => {
+    await page.goto(`/n/nb-bag-${id}`)
+    const cell = await run(page, 'bf["/steady"].derivative("data")')
+    await expect(cell.locator('.nb-chart-y')).toHaveText(['0.3000'])
+    const heights = await cell.locator('.nb-chart polyline').evaluateAll(
+      lines => [...new Set(lines.flatMap(l => l.getAttribute('points')!.split(' ').map(p => p.split(',')[1])))])
+    expect(heights).toEqual(['100.00'])
+
+    // The Explorer's preview, and the row it adds.
+    await page.goto(`/classic/bag/${id}?topic=/steady`)
+    const axis = (plot: Locator, name: string) => plot.evaluate((el: any, axis) => el._fullLayout[axis].range, name)
+    await page.getByRole('button', { name: /Transform/ }).first().click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.locator('.js-plotly-plot')).toBeVisible()
+    for (const end of await axis(dialog.locator('.js-plotly-plot'), 'yaxis')) expect(Math.abs(end - 0.3)).toBeCloseTo(0.003, 5)
+  })
+})

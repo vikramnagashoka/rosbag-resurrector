@@ -31,7 +31,7 @@ import Plot from 'react-plotly.js'
 import Plotly from 'plotly.js-cartesian-dist-min'
 import { api, Annotation } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { flatRange, hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useDialog } from '../lib/useDialog'
 
 interface Props {
@@ -161,6 +161,7 @@ export default function TopicPlot({
         zerolinecolor: '#30363d',
         color: '#a371f7',
         automargin: true,
+        range: flatRange(s),
         ...VALUE_AXIS,
       }
     })
