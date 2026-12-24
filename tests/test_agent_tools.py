@@ -231,6 +231,17 @@ class TestEvents:
                 "bad_expression")
         assert "chunk" in e["message"]
 
+    @pytest.mark.parametrize("where, says", [
+        ('__import__("os").system("true")', "__import__() isn't something"),
+        ("abs(linear_acceleration.x) > 1", "abs() isn't something"),
+        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements() isn't one of the methods"),
+    ])
+    def test_a_refused_call_gets_a_reason_that_fits(self, ctx, demo_bag, where, says):
+        """Would have caught: "it looks across rows" for os.system, "'Expr' object is not callable" for abs()."""
+        e = err(tools.call("find_events", {"bag": str(demo_bag), "topic": "/imu/data", "where": where}, ctx),
+                "bad_expression")
+        assert says in e["message"] and "across rows" not in e["message"]
+
     def test_row_wise_when_then_and_cast_are_allowed(self, ctx, demo_bag):
         where = ('pl.when(pl.col("linear_acceleration.x").cast(pl.Float64).abs() > 0.05)'
                  '.then(pl.lit(True)).otherwise(pl.lit(False))')

@@ -383,6 +383,9 @@ report = bf.health_report()
 print(f"Health score: {report.score}/100")
 for issue in report.issues:
     print(issue.topic, issue.message)
+# On the demo bag:
+# Health score: 100/100
+# On a recording that lost lidar scans:
 # Health score: 95/100
 # /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
 # /lidar/scan Gap of 500.0ms detected (~4 missing messages)

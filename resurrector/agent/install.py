@@ -1702,8 +1702,9 @@ def plan_install(o: InstallOptions) -> Plan:
                           "skills; with both, Claude Code shows two resurrector servers. Keep one: "
                           "`resurrector agent uninstall --for claude`, or disable the plugin.")
     if o.tool_timeout and {"cursor", "vscode"} & set(o.hosts):
-        names = " and ".join(HOST_NAMES[h] for h in ("cursor", "vscode") if h in o.hosts)
-        plan.notes.append(f"{names} document no MCP tool timeout setting, so --tool-timeout there only sets the "
+        names = [HOST_NAMES[h] for h in ("cursor", "vscode") if h in o.hosts]
+        plan.notes.append(f"{' and '.join(names)} document{'s' if len(names) == 1 else ''} no MCP tool timeout "
+                          "setting, so --tool-timeout there only sets the "
                           f"point where the server refuses long calls ({TOOL_TIMEOUT_ENV}).")
     plan.notes.append(f"Server: {invocation.shell_line([*launch, 'mcp'])} ({DIST} {__version__}).")
     return plan

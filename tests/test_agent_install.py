@@ -174,6 +174,11 @@ class TestInstallProject:
         cursor = entry(env["ws"] / ".cursor" / "mcp.json")
         assert "timeout" not in cursor and cursor["env"]["RESURRECTOR_TOOL_TIMEOUT"] == "1800"
 
+    @pytest.mark.parametrize("hosts, says", [
+        (["cursor"], "Cursor documents no MCP"), (["cursor", "vscode"], " document no MCP")])
+    def test_the_timeout_note_reads_right_for_one_host_and_two(self, env, hosts, says):
+        assert any(says in n for n in install(env, hosts, tool_timeout=1200).notes)
+
     def test_no_timeout_written_for_claude_by_default(self, env):
         install(env, ["claude", "cursor"])
         for path in (env["ws"] / ".mcp.json", env["ws"] / ".cursor" / "mcp.json"):

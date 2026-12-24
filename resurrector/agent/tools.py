@@ -2211,6 +2211,9 @@ def _plain_fields(where: str):
             # In `speed.abs()` the field is speed: abs is the method.
             if isinstance(node.func, ast.Attribute):
                 node.func.value = self.visit(node.func.value)
+            elif isinstance(node.func, ast.Name):
+                raise ToolError("bad_expression", f"{node.func.id}() isn't something `where` can call.",
+                                hint=f"Math is a method of the field: speed.abs() > 2, not abs(speed) > 2. {_WHERE_HINT}")
             else:
                 node.func = self.visit(node.func)
             node.args = [self.visit(x) for x in node.args]
@@ -2320,9 +2323,9 @@ def _compile_row_wise(where: str, nan: _NoNaN):
             elif node.attr not in _ROW_WISE_METHODS:
                 raise ToolError(
                     "bad_expression",
-                    f".{node.attr}() isn't allowed in find_events: it looks across rows, and the "
-                    f"expression runs one chunk at a time, so its answer would be wrong at chunk edges.",
-                    hint="Use row-wise comparisons and math, or export the topic and compute it there.",
+                    f".{node.attr}() isn't one of the methods find_events runs. It reads the topic in chunks, "
+                    f"so only comparisons and math on one message at a time give the right answer.",
+                    hint="Use those, or export the topic and compute it there.",
                 )
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "col"
                 and isinstance(node.func.value, ast.Name)):
