@@ -245,7 +245,21 @@ class TestNoFalseAlarms:
         r = report({**REF, "/rosout": t})
         (note,) = r.topic_scores["/rosout"].issues
         assert note.severity is Severity.INFO and "steady rate" in note.message
+        assert "All messages" not in note.message
         assert r.topic_scores["/rosout"].score == 100 and r.recommendations == []
+
+    def test_an_irregular_topic_says_when_its_messages_are(self):
+        """Would catch: times counted from 1970 instead of the bag's start."""
+        t = T0 + (np.sort(np.random.default_rng(3).uniform(10, 20, 80)) * SEC).astype(np.int64)
+        (note,) = report({**REF, "/rosout": t}).topic_scores["/rosout"].issues
+        first, last = ((x - T0) / SEC for x in (t[0], t[-1]))
+        assert note.message.endswith(f" All messages are between {first:.1f}s and {last:.1f}s.")
+
+    @pytest.mark.parametrize("n,noted", [(4, False), (6, True)])
+    def test_a_few_messages_at_the_start_are_no_warning(self, n, noted):
+        """Would catch: four messages of a node with little to say reported as a topic that ended early."""
+        th = report({**REF, "/seldom": every(1, n)}).topic_scores["/seldom"]
+        assert (th.score, [i.severity for i in th.issues]) == (100, [Severity.INFO] * noted)
 
     @pytest.mark.parametrize("topic", ["/tf_static", "/map", "/robot_description", "/robot1/tf_static"])
     @pytest.mark.parametrize("n", [1, 3, 12])

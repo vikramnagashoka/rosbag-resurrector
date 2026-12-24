@@ -8,6 +8,7 @@ again under the same name kept the frame times of the old one.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import signal
@@ -230,6 +231,17 @@ def test_tags_follow_two_bags_that_trade_names(runs, db):
     assert tags(db) == {"a.mcap": "b's", "a (replaced 1).mcap": "a's", "c.mcap": ""}
     assert scan(runs, "--db", db).exit_code == 0
     assert tags(db) == {"a.mcap": "b's", "b.mcap": "a's", "c.mcap": ""}
+
+
+def test_a_copy_doesnt_take_over_the_entry_of_the_bag_it_was_made_from(folder, db):
+    """Would catch: a copy scanned again after the first one was deleted, and the two entries changing places."""
+    first, copy = folder / "a.mcap", folder / "copy.mcap"
+    copy.write_bytes(first.read_bytes())
+    with contextlib.closing(BagIndex(db)) as index:
+        ids = [index_bag(index, next(iter(scan_path(p))))[0] for p in (first, copy)]
+        first.unlink()
+        assert index_bag(index, next(iter(scan_path(copy))))[0] == ids[1]
+        assert index.bag_paths() == {ids[0]: str(first), ids[1]: str(copy)}
 
 
 def test_a_bag_that_grew_keeps_its_tags(folder, db):

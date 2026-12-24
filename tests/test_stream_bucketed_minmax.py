@@ -174,6 +174,15 @@ class TestTrueTimes:
             assert (v.min(), v.max()) == (df[col].min(), df[col].max())
         assert (np.diff(got["b"][1]) < 0).all()  # a falling line falls
 
+    def test_a_message_alone_in_its_bucket_is_drawn(self):
+        """Would catch: a lone spike between two busy stretches left out of the plot."""
+        df = pl.DataFrame({"timestamp_ns": [*range(1000), 5000, *range(9000, 10_000)],
+                           "x": [0.0] * 1000 + [7.0] + [0.0] * 1000})
+        t, v = stream_series(_chunks(df, 300), max_points=100, message_count=df.height, time_range=(0, 9999))["x"]
+        assert (t[v == 7.0].tolist(), len(t) <= 100) == ([5000], True)
+        table = stream_bucketed_minmax(_chunks(df, 300), num_buckets=50, time_range=(0, 9999))
+        assert table.filter(pl.col("x") == 7.0)["timestamp_ns"].to_list() == [5000]
+
     def test_table_keeps_each_columns_order(self):
         # Would catch: every bucket's lows on one row and highs on the next,
         # which draws a falling column as a sawtooth.
@@ -194,6 +203,8 @@ class TestTrueTimes:
         assert got["late"][1][-2:].tolist() == [1.0, 0.0]
         few = stream_series(chunks, max_points=4, time_range=(0, 5), message_count=6)
         assert few["late"][0].tolist()[-1] == 5 and few["x"][1][~np.isnan(few["x"][1])].max() == 5.0
+        asked = stream_bucketed_minmax(chunks, num_buckets=6, time_range=(0, 5), value_cols=["late"])
+        assert asked["late"].drop_nans().to_list() == [1.0, 0.0]
 
 
 class TestSilences:

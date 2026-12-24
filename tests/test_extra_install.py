@@ -736,5 +736,5 @@ class TestLibraryMessages:
             parse_bag(bag)
         msg = str(ei.value)
         assert "rosbag-resurrector[ros1]" in msg and "https://mcap.dev/guides/cli" in msg
-        with pytest.raises(NotImplementedError, match="auto_convert=True"):
+        with pytest.raises(NotImplementedError, match="^ROS 1 .bag recordings are read by .*auto_convert=True"):
             parse_bag(bag, auto_convert=False)

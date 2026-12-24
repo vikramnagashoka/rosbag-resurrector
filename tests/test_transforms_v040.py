@@ -60,6 +60,13 @@ class TestCommonOps:
         # First sample at the step should be far from 10.0 due to filtering.
         assert out[5] < 5.0
 
+    def test_smoothing_worked_out_by_hand(self):
+        """Would catch: a wrong sign, or a window off by one, which the two tests above let through."""
+        df = pl.DataFrame({"timestamp_ns": [0, 1, 2, 3], "x": [0.0, 8.0, 4.0, 4.0]})
+        assert apply_transform(df, "x", "low_pass", alpha=0.25).to_list() == [0.0, 2.0, 2.5, 2.875]
+        assert apply_transform(df, "x", "moving_average", window=2).to_list() == [None, 4.0, 6.0, 4.0]
+        assert apply_transform(df, "x", "moving_average", window=9).to_list() == [None] * 4
+
     def test_low_pass_rejects_bad_alpha(self):
         df = pl.DataFrame({"timestamp_ns": [0, 1], "x": [0.0, 1.0]})
         with pytest.raises(ValueError, match="alpha"):
