@@ -8,11 +8,14 @@ found``; a file that isn't an MCAP ended in ``InvalidMagic`` or
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.scanner import is_compressed_bag
 from tests.fixtures.cli_logging import restored_logging
 
 # Each command with the arguments it needs besides the bag path.
@@ -141,6 +144,12 @@ def test_a_compressed_recording_says_how_to_decompress_it(tmp_path, good_bag):
     (folder / "good.mcap").write_bytes(good_bag.read_bytes())
     result = _run("scan", folder, "--db", tmp_path / "index.db")
     assert "Indexed 1 of 2" in result.stdout and f"zstd -d {shard}" in result.stderr
+
+
+@pytest.mark.parametrize("name,is_one", [("a.mcap.zstd", True), ("A.DB3.ZSTD", True), ("notes.txt.zstd", False),
+                                         ("a.mcap.old", False)])
+def test_which_names_are_a_compressed_bags(name, is_one):
+    assert is_compressed_bag(Path(name)) == is_one
 
 
 def test_a_split_recording_and_an_empty_folder_say_what_they_are(tmp_path, good_bag):

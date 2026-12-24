@@ -657,14 +657,16 @@ class BridgeServer:
     async def _client_command(self, client: _Client, cmd: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a command in the bridge's own protocol. Returns a message
         for the client when something about it is wrong."""
-        kind = cmd.get("type")
-        topics = [t for t in cmd.get("topics") or [] if isinstance(t, str)]
+        kind, topics, filters = cmd.get("type"), cmd.get("topics") or [], cmd.get("filters") or {}
+        if not isinstance(topics, list) or not isinstance(filters, dict):
+            return {"type": "error", "kind": "invalid_command", "details": [
+                {"reason": 'topics is a list of names and filters an object of {"/topic": "expression"}'}]}
+        topics = [t for t in topics if isinstance(t, str)]
         if kind == "subscribe":
             # Optional per-topic filter expressions.
             # Validate each filter at subscribe time; reject
             # the whole subscribe with an error message rather
             # than silently ignoring bad expressions.
-            filters = cmd.get("filters") or {}
             invalid = _invalid_filters(filters)
             if invalid:
                 return {"type": "error", "kind": "subscribe_invalid_filter",

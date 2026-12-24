@@ -21,9 +21,11 @@ from resurrector.core.contract import (
     check_contract,
     infer_contract,
     load_contract,
+    most_have_a_typical_rate,
     save_contract,
 )
 from resurrector.demo.sample_bag import generate_bag, BagConfig
+from resurrector.ingest.parser import TopicInfo
 
 
 @pytest.fixture
@@ -361,6 +363,23 @@ class TestRatesInAContract:
             assert _cli("init", bag, "-o", contract, "--rate-tolerance", 0).exit_code == 0
             r = _cli("check", bag, "-c", contract, "--fail-on-violation")
             assert r.exit_code == 0, r.output
+
+    def test_the_file_rounds_outwards_and_by_a_hundredth_at_most(self):
+        rate = TopicContract(min_rate_hz=33.337, max_rate_hz=33.333).to_dict()["rate_hz"]
+        assert rate == {"min": 33.33, "max": 33.34}
+
+    def test_a_topic_with_a_rate_in_only_one_bag_gets_no_limit(self, tmp_dir):
+        # Would catch: a crash, or a limit from one bag that the other good one fails.
+        def bag(name, sec):  # 60 messages have a rate, 3 don't
+            return generate_bag(tmp_dir / name, BagConfig(duration_sec=sec, imu_hz=30, joint_hz=0))
+        contract = infer_contract([bag("long.mcap", 2.0), bag("short.mcap", 0.1)])
+        assert (contract.topics["/imu/data"].min_rate_hz, contract.topics["/imu/data"].max_rate_hz) == (None, None)
+
+    def test_more_than_half_of_the_bags_decide_whether_rates_are_compared(self):
+        def topic(count):
+            return TopicInfo("/imu", "sensor_msgs/msg/Imu", count, 30.0)
+        assert most_have_a_typical_rate([topic(60), topic(60), topic(3)])
+        assert not most_have_a_typical_rate([topic(60), topic(3)])
 
     @pytest.mark.parametrize("tolerance", ["-0.1", "1", "20", "nan"])
     def test_a_tolerance_that_allows_anything_is_refused(self, tmp_dir, good_bags, tolerance):

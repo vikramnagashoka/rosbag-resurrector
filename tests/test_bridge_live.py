@@ -189,6 +189,16 @@ def test_live_mode_subscribes_and_relays(ros, recorded):
         assert abs(message["timestamp"] - time.time()) < 10
         assert client.get("/api/status").json()["mode"] == "live"
         assert client.post("/api/playback/play").status_code == 400
+        with client.websocket_connect("/ws") as ws:
+            # Would catch: a client cut off by a message that isn't JSON, by
+            # a playback button, which does nothing here, or by a wrong type.
+            ws.send_text("not JSON")
+            ws.send_json({"type": "playback_control", "action": "play"})
+            ros.publish("/joint_states", recorded["/joint_states"][1])
+            _receive(ws, "/joint_states/position/28")
+            for odd in ({"topics": 5}, {"topics": "/joint_states"}, {"filters": ["x > 1"]}):
+                ws.send_json({"type": "subscribe", **odd})
+                assert _receive(ws, "kind")["kind"] == "invalid_command"
     assert not ros.subscriptions, "gone when the bridge stops"
 
 
