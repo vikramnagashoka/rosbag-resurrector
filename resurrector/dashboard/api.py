@@ -1130,6 +1130,7 @@ def get_topic_stats(
 
 @app.get("/api/bags/{bag_id}/sync")
 def get_synced_data(
+    request: Request,
     bag_id: int,
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
@@ -1152,6 +1153,10 @@ def get_synced_data(
     text. ``notes`` says where a topic's first or last value fills rows
     outside the time it was recorded. An unknown method or negative
     tolerance is a 400, an unknown topic a 404.
+
+    The first request for a table syncs the topics, and stops if the page
+    closes the connection. Later ones, for other rows of the same table, read
+    them from the file it left.
     """
     bag = _indexed_bag(bag_id)
 
@@ -1159,8 +1164,32 @@ def get_synced_data(
     if not topic_list:
         raise HTTPException(400, "Name at least one topic, separated by commas.")
 
-    from resurrector.core.bag_frame import BagFrame
-    bf = BagFrame(bag["path"])
+    from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
+
+    bf = WatchedBag(bag["path"], request)
+
+    def page(table: SyncedTable) -> dict[str, Any]:
+        first_row = 0
+        if around_sec is not None:
+            into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
+            row = table.row_at(bf.metadata.start_time_ns + round(into_bag * 1e9))
+            first_row = max(0, min(row - limit // 2, table.total - limit))
+        rows = table.rows(first_row, limit)
+        return {
+            "topics": topic_list,
+            "method": method,
+            "total": table.total,
+            "first_row": first_row,
+            "columns": rows.columns,
+            "data": rows.to_dicts(),
+            "t_sec": bag_seconds(rows["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
+            "exact": exact_integers(rows),
+            "notes": table.notes,
+        }
+
+    key = table_key(bag["path"], topic_list, method, tolerance_ms)
+    if (kept := synced_tables.get(key)) is not None:
+        return page(kept)
     try:
         df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
     except (UndecodableTopicError, UnreadableBagError):
@@ -1172,26 +1201,11 @@ def get_synced_data(
     except ResurrectorError as e:  # a full buffer, a type change mid-topic
         raise HTTPException(422, str(e))
 
-    total = df.height
     notes = held_value_notes(df, bf, topic_list, tolerance_ms)
-    first_row = 0
-    if around_sec is not None:
-        into_bag = min(max(around_sec, 0.0), bf.metadata.duration_sec)
-        row = df["timestamp_ns"].search_sorted(bf.metadata.start_time_ns + round(into_bag * 1e9))
-        first_row = max(0, min(row - limit // 2, total - limit))
-    df = df.slice(first_row, limit)
-
-    return {
-        "topics": topic_list,
-        "method": method,
-        "total": total,
-        "first_row": first_row,
-        "columns": df.columns,
-        "data": df.to_dicts(),
-        "t_sec": bag_seconds(df["timestamp_ns"], bf.metadata.start_time_ns).tolist(),
-        "exact": exact_integers(df),
-        "notes": notes,
-    }
+    table = SyncedTable(df, notes)
+    if table.stored:
+        synced_tables.set(key, table)
+    return page(table)
 
 
 # The capability (GET /api/system/capabilities) behind each extra an export

@@ -42,12 +42,12 @@ export default function SyncCell({
 
   useEffect(() => {
     if (bagId == null || !enough) return
-    let cancelled = false
+    const request = new AbortController(), { signal } = request
     const t0 = performance.now()
-    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around)
-      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
-      .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
-    return () => { cancelled = true }
+    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around, signal)
+      .then(r => { if (!signal.aborted) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
+      .catch(e => { if (!signal.aborted) setError(String(e?.message ?? e)) })
+    return () => request.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bagId, topicKey, method, toleranceMs, around])
 

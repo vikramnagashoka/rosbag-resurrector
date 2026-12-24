@@ -23,21 +23,21 @@ from pathlib import Path
 from typing import Any
 
 
-class _LruCache:
-    """The ``size`` responses used last."""
+class LruCache:
+    """The ``size`` answers used last."""
 
     def __init__(self, size: int):
         self._size = size
-        self._items: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+        self._items: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
 
-    def get(self, key: tuple) -> dict[str, Any] | None:
+    def get(self, key: tuple) -> Any | None:
         with self._lock:
             if key in self._items:
                 self._items.move_to_end(key)
             return self._items.get(key)
 
-    def set(self, key: tuple, value: dict[str, Any]) -> None:
+    def set(self, key: tuple, value: Any) -> None:
         with self._lock:
             self._items[key] = value
             self._items.move_to_end(key)
@@ -49,8 +49,8 @@ class _LruCache:
             self._items.clear()
 
 
-_topic_cache = _LruCache(64)
-density_cache = _LruCache(32)
+_topic_cache = LruCache(64)
+density_cache = LruCache(32)
 
 get_topic_cache = _topic_cache.get
 set_topic_cache = _topic_cache.set

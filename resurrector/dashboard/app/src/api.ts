@@ -589,9 +589,11 @@ export const api = {
   // aroundSec: the rows around that time, instead of the first ones.
   getSyncedData: (
     bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000, aroundSec?: number,
+    signal?: AbortSignal,
   ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
       query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec },
+      signal,
     }),
   exportBag: (
     bagId: number,
