@@ -315,7 +315,7 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 ### Common gotchas
 
 - **`mcap` module not found** — run `pip install -e ".[dev]"` if you cloned from source, or `pip install rosbag-resurrector` from PyPI
-- **Dashboard scan returns 403** — by default the dashboard reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself
+- **Dashboard scan returns 403** — by default the dashboard scans, reads and writes only under your home folder, the temp folder, the folder you started it from, and `RESURRECTOR_HOME`. Set `RESURRECTOR_ALLOWED_ROOTS` (`os.pathsep`-separated) to choose the folders yourself. A scan skips a link that leads out of them and says so. Bags you indexed from the command line can be read in the dashboard wherever they are
 - **Semantic search returns nothing** — `resurrector scan` alone doesn't make frames searchable. Run `resurrector index-frames <bag-or-folder>` after it, once per bag
 - **A `.bag` or `.db3` recording won't open** — it has to be converted to MCAP first, and the converter isn't there: the `[ros1]` extra or the `mcap` command-line tool for `.bag`, a sourced ROS 2 for `.db3` (or [`rosbags-convert`](#ros-2-db3-without-ros), which needs no ROS). The error and `resurrector doctor` print the command for your machine
 - **"its data from 2.640 s to 5.301 s is damaged"** — see [Damaged bags](#damaged-bags)

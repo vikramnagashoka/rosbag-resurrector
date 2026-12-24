@@ -237,8 +237,8 @@ def _walk(path: Path, on_error: OnError) -> tuple[list[Path], set[Path]]:
     return sorted(entries), unlisted
 
 
-def scan_path(path: str | Path, full_hash: bool = False,
-              on_error: OnError | None = None) -> list[ScannedFile]:
+def scan_path(path: str | Path, full_hash: bool = False, on_error: OnError | None = None,
+              keep: Callable[[Path], bool] | None = None) -> list[ScannedFile]:
     """Scan a file or directory for bag files.
 
     Args:
@@ -250,6 +250,8 @@ def scan_path(path: str | Path, full_hash: bool = False,
         on_error: Called with ``(path, error)`` for each bag or folder
             that can't be read (e.g. permission denied); the scan skips
             it and goes on. Default: log a warning.
+        keep: Called with each bag found, by the path it was found at,
+            before it's read. False leaves the bag out.
 
     Returns:
         List of ScannedFile objects for each discovered bag file. A ROS 2
@@ -269,6 +271,8 @@ def scan_path(path: str | Path, full_hash: bool = False,
 
     def add(entry: Path, scan_one: Callable[..., ScannedFile]) -> None:
         try:
+            if keep is not None and not keep(entry):
+                return
             results.append(scan_one(entry, full_hash=full_hash))
         except OSError as e:
             report(entry, e)
@@ -336,8 +340,8 @@ def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
             if not entry.is_file():
                 continue
             # Skip any file that lives inside a ROS 2 bag directory we
-            # already indexed.
-            if any(root in entry.resolve().parents for root in seen_ros2_roots):
+            # already indexed, a link to a shard kept elsewhere included.
+            if any(root in (entry.parent.resolve() / entry.name).parents for root in seen_ros2_roots):
                 continue
             if is_converted_copy(entry):
                 continue

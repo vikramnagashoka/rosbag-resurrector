@@ -72,6 +72,35 @@ def test_every_failed_file_has_a_reason(client, folder):
         assert all(says[name] in reason for name, reason in reasons.items()), reasons
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+def test_a_link_out_of_the_allowed_folders_is_skipped_and_named(client, folder, tmp_path, monkeypatch):
+    # Would catch: RESURRECTOR_ALLOWED_ROOTS set to one folder, and a link in it getting the
+    # bag it leads to into the index, its data included.
+    outside = generate_bag(tmp_path / "outside" / "s.mcap", BagConfig(duration_sec=0.5))
+    trip = tmp_path / "outside" / "trip"
+    shard = folder / "linked_shard" / "trip_0.db3"
+    for bag in (trip, shard.parent):
+        bag.mkdir()
+        (bag / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
+    (trip / "trip_0.db3").write_bytes(b"SQLite format 3\0")
+    links = {folder / "link.mcap": outside, folder / "trip": trip, shard: trip / "trip_0.db3"}
+    for link, target in links.items():
+        link.symlink_to(target)
+    (folder / "same.mcap").symlink_to(folder / "run_0.mcap")  # leads nowhere new
+    from resurrector.ingest.indexer import index_bag
+    from resurrector.ingest.scanner import scan_path
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(folder))
+    result = client.post("/api/scan", params={"path": str(folder)}).json()
+    assert {e["file"] for e in result["errors"]} == {str(folder / n) for n in ("link.mcap", "trip", "linked_shard")}
+    for e in result["errors"]:
+        assert "outside the folders the dashboard may read" in e["error"] and str(tmp_path / "outside") in e["error"]
+    assert {b["path"] for b in client.get("/api/bags").json()} == {str(folder / f"run_{i}.mcap") for i in range(4)}
+    # What the user indexed in a terminal stays readable.
+    bag_id, _ = index_bag(api._get_index, scan_path(outside)[0])
+    assert client.get(f"/api/bags/{bag_id}/topics/imu/data").status_code == 200
+
+
 def test_cancelling_a_scan_stops_it_after_the_bag_it_is_on(client, folder, monkeypatch):
     # Would catch: "cancelled" as the answer while the job went on to index all of them.
     on_second, go = threading.Event(), threading.Event()

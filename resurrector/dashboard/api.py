@@ -1564,7 +1564,29 @@ def _scan_files(scan_path_obj: Path) -> tuple[list[Any], list[dict[str, Any]]]:
         else:
             logger.warning("Scan skipped %s, can't read it: %s", path, exc.strerror or exc)
 
-    return scan_path(scan_path_obj, on_error=on_error), skipped
+    def keep(bag: Path) -> bool:
+        if outside := _leads_outside(bag):
+            skipped.append(_classify_scan_error(bag, OSError(outside)))
+        return not outside
+
+    return scan_path(scan_path_obj, on_error=on_error, keep=keep), skipped
+
+
+def _leads_outside(bag: Path) -> str | None:
+    """Why a found bag can't be scanned when its data is outside the allowed
+    folders, or None. A link in a folder the scan may read can lead anywhere."""
+    from resurrector.ingest.convert import converted_copy, needs_conversion
+    from resurrector.ingest.scanner import ros2_shards
+
+    roots, files = resolve_allowed_roots(), [bag]
+    if needs_conversion(bag):
+        files += [*(ros2_shards(bag) if bag.is_dir() else ()), *filter(None, [converted_copy(bag)])]
+    for file in files:
+        if not any(is_within(file, root) for root in roots):
+            what = "it's a link" if file == bag else f"{file.name} is a link"
+            return (f"{what} to {file.resolve()}, outside the folders the dashboard may read. Scan that folder "
+                    "in a terminal, or add it to RESURRECTOR_ALLOWED_ROOTS and start the dashboard again.")
+    return None
 
 
 def _scan_events(root: Path) -> Iterator[dict[str, Any]]:

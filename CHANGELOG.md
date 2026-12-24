@@ -82,6 +82,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   machine, or from their own address once you open them with `--host`. Any
   other web site gets a 403. PlotJuggler, curl and Python clients connect
   as before.
+- **Dashboard scans** skip a link that leads out of the folders the dashboard
+  may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
+  command line can be read wherever they are.
 - **Sync**: a tolerance you pass limits every method, `hold` and
   `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
