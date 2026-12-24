@@ -326,7 +326,7 @@ test.describe('notebook: around the cells', () => {
       'Not scored yet: a Health report shows its score', 'Empty: this bag has no messages to score']
     const dots = (scope: string) => page.locator(`${scope} .nb-dot`).evaluateAll(all =>
       all.map(el => ({ title: (el as HTMLElement).title, color: getComputedStyle(el).backgroundColor })))
-    const good = 'rgb(47, 143, 95)', bad = 'rgb(199, 92, 75)', none = 'rgb(107, 100, 87)'
+    const good = 'rgb(39, 119, 79)', bad = 'rgb(176, 74, 58)', none = 'rgb(107, 100, 87)'
     const expected = [good, bad, none, none].map((color, i) => ({ title: titles[i], color }))
 
     await page.goto('/n/nb-bag-9003')
