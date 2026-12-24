@@ -229,6 +229,7 @@ export interface FieldStats {
   mean: number | null
   max: number | null
   std: number | null
+  exact?: { min?: string; max?: string }   // integers too long for a JS number
 }
 
 export interface TopicStatsResponse {

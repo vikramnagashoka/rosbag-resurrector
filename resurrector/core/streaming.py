@@ -315,7 +315,7 @@ class FieldStats:
     base: int = 0        # what the mean counts from: 2**62 + 1 isn't a float64
     offset: float = 0.0
     m2: float = 0.0
-    min: float = math.inf
+    min: float = math.inf  # an int for a column of 64-bit integers
     max: float = -math.inf
 
     @property
@@ -334,24 +334,26 @@ class FieldStats:
             low = int(values.min())
             # Wraps around twice and lands right, even over the full range.
             steps = values.to_numpy().astype(np.uint64) - np.uint64(low % 2**64)
-            self.add(steps.astype(np.float64), base=low)
+            self._add(steps.astype(np.float64), low, (low, int(values.max())))
 
-    def add(self, values: np.ndarray, base: int = 0) -> None:
-        """Fold in float64 ``values``, counted from ``base``; NaN is a missing value."""
+    def add(self, values: np.ndarray) -> None:
+        """Fold in float64 ``values``; NaN is a missing value."""
         self.infinite += int(np.isinf(values).sum())
         values = values[np.isfinite(values)]
-        n = len(values)
-        if not n:
-            return
+        if len(values):
+            self._add(values, 0, (float(values.min()), float(values.max())))
+
+    def _add(self, values: np.ndarray, base: int, ends: tuple[float, float]) -> None:
+        """Fold in finite ``values``, counted from ``base``, with their lowest and highest."""
         if not self.count:
             self.base = base
-        mean = float(values.mean())
+        n, mean = len(values), float(values.mean())
         total, delta = self.count + n, (base - self.base) + (mean - self.offset)
         self.m2 += float(((values - mean) ** 2).sum()) + delta * delta * self.count * n / total
         self.offset += delta * n / total
         self.count = total
-        self.min = min(self.min, base + float(values.min()))
-        self.max = max(self.max, base + float(values.max()))
+        self.min = min(self.min, ends[0])
+        self.max = max(self.max, ends[1])
 
 
 def stream_field_stats(

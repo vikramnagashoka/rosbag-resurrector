@@ -43,7 +43,7 @@ test.describe('A bag that can’t be opened', () => {
     try {
       await page.goto('/classic')
       const row = page.getByRole('link', { name: /gone\.mcap/ })
-      await expect(row).toContainText('File missing: it isn\'t at')
+      await expect(row).toContainText('File missing. If you moved it, scan the folder it\'s in now.')
       await row.click()
       await expect(page.getByRole('alert')).toContainText('gone.mcap: file missing')
       await expect(page.getByRole('alert')).toContainText(gone.path)

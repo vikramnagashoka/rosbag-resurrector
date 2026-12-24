@@ -67,9 +67,9 @@ export default function StatsCell({
               <tr key={f.name}>
                 <td>{f.name}</td>
                 <td>{f.count.toLocaleString('en-US')}</td>
-                <td>{fmtValue(f.min, spread(f))}</td>
+                <td>{f.exact?.min ?? fmtValue(f.min, spread(f))}</td>
                 <td>{fmtValue(f.mean, spread(f))}</td>
-                <td>{fmtValue(f.max, spread(f))}</td>
+                <td>{f.exact?.max ?? fmtValue(f.max, spread(f))}</td>
                 <td>{fmtValue(f.std, f.std ?? 0)}</td>
                 {infinite && <td>{f.infinite.toLocaleString('en-US')}</td>}
                 {missing && <td>{f.missing.toLocaleString('en-US')}</td>}

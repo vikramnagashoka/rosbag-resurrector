@@ -95,7 +95,7 @@ const BagRow = memo(function BagRow({ bag, height, onRemove }: BagRowProps) {
           >
             {bag.missing ? (
               <span style={{ color: 'var(--color-warning)', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
-                File missing: it isn't at {bag.path} any more
+                File missing. If you moved it, scan the folder it's in now. It was at {bag.path}
               </span>
             ) : (
               <>

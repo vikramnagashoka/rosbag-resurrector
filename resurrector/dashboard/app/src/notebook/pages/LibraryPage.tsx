@@ -115,7 +115,7 @@ export default function LibraryPage() {
                     <span className="nb-lib-name">{bagLabel(b)}</span>
                     <span className="nb-lib-badge none">File missing</span>
                   </div>
-                  <div className="nb-lib-meta">It isn’t at {b.path} any more.</div>
+                  <div className="nb-lib-meta">It isn’t at {b.path} any more. If you moved it, scan the folder it’s in now.</div>
                   <button
                     className="nb-btn nb-btn-sm" aria-label={`Remove ${bagLabel(b)} from the library`}
                     onClick={() => removeBag(b)}

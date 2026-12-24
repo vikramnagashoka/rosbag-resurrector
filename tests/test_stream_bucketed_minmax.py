@@ -273,12 +273,12 @@ class TestFieldStats:
         v = stats["v"]
         assert v.std == pytest.approx(statistics.pstdev(steps), rel=1e-9)
         assert v.mean == pytest.approx(base + statistics.fmean(steps), rel=1e-15)
-        assert (v.min, v.max) == (float(base + min(steps)), float(base + max(steps)))
+        assert (str(v.min), str(v.max)) == (str(base + min(steps)), str(base + max(steps)))  # ints, not floats
 
     def test_the_whole_integer_range(self):
         df = pl.DataFrame({"timestamp_ns": [0, 1, 2], "v": [-(2**63), None, 2**63 - 1]})
         v = stream_field_stats([df])[1]["v"]
-        assert (v.count, v.std, v.min, v.max) == (2, 2.0**63, -(2.0**63), 2.0**63)
+        assert (v.count, v.std, v.min, v.max) == (2, 2.0**63, -(2**63), 2**63 - 1)
 
     def test_missing_and_infinite_values_are_left_out(self):
         df = pl.DataFrame({"timestamp_ns": range(5), "v": [1.0, None, float("nan"), float("inf"), 3.0]})

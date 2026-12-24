@@ -182,3 +182,11 @@ def test_an_id_no_index_can_hold_is_not_there(client, tmp_path):
         assert index.get_bag(HUGE) is None and index.get_bag(1) is not None
     finally:
         index.close()
+
+
+def test_statistics_give_huge_integers_as_recorded(client):
+    """Would catch: 4611686018427388000 as the lowest of a field that starts at ...387904."""
+    [big] = client.get("/api/bags/1/stats?topic=/big").json()["fields"]
+    assert big["exact"] == {"min": str(2**62), "max": str(2**62 + 99)}
+    [ramp] = client.get("/api/bags/1/stats?topic=/ramp").json()["fields"]
+    assert (ramp["exact"], ramp["min"], ramp["max"]) == ({}, 0, 99)

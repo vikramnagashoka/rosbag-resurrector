@@ -58,7 +58,7 @@ from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
-    bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
+    JS_SAFE_INTEGER, bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
 )
 
 app = FastAPI(
@@ -1119,7 +1119,8 @@ def get_topic_stats(
     points. Per field: ``count`` finite values, ``missing`` messages without
     one (absent or NaN), ``infinite`` values, which the statistics leave
     out, and ``min`` / ``mean`` / ``max`` / ``std`` (population sigma),
-    ``null`` when nothing was counted. Cached until the bag file changes.
+    ``null`` when nothing was counted. ``exact`` has a ``min`` or ``max``
+    too long for a JavaScript number, as text. Cached until the bag file changes.
 
     Not ``async``: a pass over a long topic runs in a worker thread, so
     other requests don't wait for it.
@@ -1154,6 +1155,9 @@ def get_topic_stats(
                 "mean": s.mean if s.count else None,
                 "max": s.max if s.count else None,
                 "std": s.std if s.count else None,
+                # What JSON.parse would round, as text.
+                "exact": {end: str(v) for end, v in (("min", s.min), ("max", s.max))
+                          if isinstance(v, int) and abs(v) > JS_SAFE_INTEGER},
             }
             for name, s in stats.items()
         ],
