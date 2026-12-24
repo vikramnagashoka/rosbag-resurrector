@@ -127,6 +127,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 - **Time windows**: the start is included and the end isn't, except that a
   window ending where the bag ends keeps the last message. The dashboard
   shows seconds from the bag's start everywhere.
+- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.2.1 and
+  typer 0.18. pip updates them with the upgrade; a project that pins an older
+  one has to move the pin. PyYAML is installed too.
 - **Extras**: `[watch]` and `[vision-openai]` still install, but aren't
   needed. `watch` works out of the box, and image search runs on your
   machine with `[vision]`.
