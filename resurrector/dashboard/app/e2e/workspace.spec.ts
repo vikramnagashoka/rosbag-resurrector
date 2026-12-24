@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
+import { axeFindings } from './axe'
 import { knownBag } from './knownBag'
 
 // What the notebook and the classic Explorer show, checked against a bag
@@ -656,8 +657,8 @@ test.describe('classic Explorer', () => {
     await plot(page, '/ramp')
     const box = (await plotArea(page).boundingBox())!
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
-    const dialog = page.getByRole('dialog', { name: 'Add annotation' })
-    const [t] = numbersIn(await dialog.innerText())
+    const dialog = page.getByRole('dialog', { name: 'Add bookmark' })
+    const t = Number(await dialog.getByLabel('Time (sec)').inputValue())
     expect(Math.abs(t - 10)).toBeLessThan(0.1)
     await dialog.getByLabel('Note').fill('halfway')
     await dialog.getByRole('button', { name: 'Save' }).click()
@@ -678,6 +679,65 @@ test.describe('classic Explorer', () => {
     expect(from).toBeLessThan(t)
     expect(to).toBeGreaterThan(t)
     await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
+  })
+
+  test('a bookmark by key at the pointer, and by button at a typed time', async ({ page }) => {
+    // Would catch: a chart click as the only way to add one, which a keyboard
+    // can't do, or the B typed in the search box opening the dialog.
+    await plot(page, '/ramp')
+    const dialog = page.getByRole('dialog', { name: 'Add bookmark' })
+    const bookmark = (name: string) => page.getByRole('button', { name: `Delete bookmark ${name}`, exact: true })
+    const box = (await plotArea(page).boundingBox())!
+    await expect(async () => {
+      await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2)
+      await page.mouse.move(box.x + box.width * 0.25 + 1, box.y + box.height / 2)
+      await expect(page.locator('.hoverlayer .hovertext, .hoverlayer .legend').first()).toBeVisible({ timeout: 500 })
+    }).toPass()
+    await page.keyboard.press('b')
+    const at = Number(await dialog.getByLabel('Time (sec)').inputValue())
+    expect(Math.abs(at - 5)).toBeLessThan(0.2)
+    await expect(dialog.getByLabel('Note')).toHaveValue('')
+    await expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled()
+    await page.keyboard.type('bumped the table')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    await expect(bookmark('bumped the table')).toBeVisible()
+
+    await page.getByLabel('Search bookmarks').press('b')
+    await expect(dialog).toHaveCount(0)
+    await page.getByLabel('Search bookmarks').fill('')
+    await page.getByRole('button', { name: 'Add bookmark' }).press('Enter')
+    await dialog.getByLabel('Time (sec)').fill('99')
+    await expect(dialog.getByRole('alert')).toHaveText('Type a time from 0 to 20.000 s.')
+    await dialog.getByLabel('Time (sec)').fill('12.5')
+    await dialog.getByLabel('Note').fill('typed')
+    await dialog.getByRole('button', { name: 'Save' }).press('Enter')
+    await expect(page.locator('.explorer-bookmarks')).toContainText('t=12.500s')
+    for (const name of ['bumped the table', 'typed']) {
+      await bookmark(name).click()
+      await expect(bookmark(name)).toHaveCount(0)
+    }
+  })
+
+  test('axe finds no accessibility violations in the Explorer and its dialogs', async ({ page }) => {
+    // Would catch: Preset and Format without a name, or a bookmark that is
+    // one button inside another.
+    await page.setViewportSize({ width: 1280, height: 2000 })
+    await plot(page, '/ramp')
+    await page.getByRole('button', { name: 'Add bookmark' }).click()
+    expect(await axeFindings(page), 'Add bookmark').toEqual([])
+    await page.getByLabel('Note').fill('for axe')
+    await page.getByRole('button', { name: 'Save' }).click()
+    const remove = page.getByRole('button', { name: 'Delete bookmark for axe', exact: true })
+    await expect(remove).toBeVisible()
+    for (const name of ['Export', 'Trim manually…', 'Transform…']) {
+      await page.getByRole('button', { name, exact: true }).click()
+      await expect(page.getByRole('dialog')).toBeVisible()
+      if (name === 'Export') await page.getByLabel('Format', { exact: true }).selectOption('csv')
+      expect(await axeFindings(page), name).toEqual([])
+      await page.keyboard.press('Escape')
+    }
+    await remove.click()
+    await expect(remove).toHaveCount(0)
   })
 
   test('the address has the topic and the zoom, so a reload shows the same', async ({ page }) => {

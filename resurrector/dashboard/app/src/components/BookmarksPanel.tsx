@@ -4,8 +4,8 @@
 // click-to-jump sidebar. Click on a bookmark and the parent Explorer opens
 // its topic, zoomed to around its time.
 //
-// Persistence is via the existing annotations API (built in v0.3.0); this
-// component is purely a view + delete affordance.
+// Persistence is via the existing annotations API (built in v0.3.0). Adding
+// one is the parent's: the same dialog opens from a click on the chart.
 
 import React, { useMemo, useState } from 'react'
 import { api, Annotation } from '../api'
@@ -21,7 +21,8 @@ interface Props {
   // independent fetches that diverge after a create/delete.
   annotations: Annotation[]
   loading?: boolean
-  onAnnotationsChanged: (next: Annotation[]) => void
+  onAnnotationsChanged: (change: (now: Annotation[]) => Annotation[]) => void
+  onAdd: () => void
 }
 
 export default function BookmarksPanel({
@@ -30,6 +31,7 @@ export default function BookmarksPanel({
   annotations,
   loading = false,
   onAnnotationsChanged,
+  onAdd,
 }: Props) {
   const toast = useErrorToast()
   const [search, setSearch] = useState('')
@@ -44,11 +46,10 @@ export default function BookmarksPanel({
     )
   }, [annotations, search])
 
-  async function handleDelete(id: number, e: React.MouseEvent) {
-    e.stopPropagation()
+  async function handleDelete(id: number) {
     const r = await runWithToast(toast, () => api.deleteAnnotation(id))
     if (r) {
-      onAnnotationsChanged(annotations.filter(a => a.id !== id))
+      onAnnotationsChanged(now => now.filter(a => a.id !== id))
       toast.push('info', 'Bookmark deleted')
     }
   }
@@ -72,13 +73,31 @@ export default function BookmarksPanel({
           marginBottom: 8,
         }}
       >
-        <h3 style={{ fontSize: 13, fontWeight: 600, color: '#8b949e', margin: 0 }}>
+        <h2 style={{ fontSize: 13, fontWeight: 600, color: '#8b949e', margin: 0 }}>
           Bookmarks
-        </h3>
+        </h2>
         <span style={{ fontSize: 11, color: '#8b949e' }}>
           {annotations.length}
         </span>
       </div>
+
+      <button
+        onClick={onAdd}
+        title="At the time last pointed at on the chart, or one you type (key: B)"
+        style={{
+          width: '100%',
+          background: '#21262d',
+          border: '1px solid #30363d',
+          borderRadius: 6,
+          padding: '6px 8px',
+          color: '#e1e4e8',
+          cursor: 'pointer',
+          fontSize: 12,
+          marginBottom: 8,
+        }}
+      >
+        Add bookmark
+      </button>
 
       <input
         type="text"
@@ -111,7 +130,7 @@ export default function BookmarksPanel({
           }}
         >
           {annotations.length === 0
-            ? 'No bookmarks yet. Click on the chart to add one.'
+            ? 'No bookmarks yet. To add one, click the chart, or press B while pointing at it.'
             : 'No bookmarks match your search.'}
         </div>
       ) : (
@@ -119,55 +138,59 @@ export default function BookmarksPanel({
           {filtered.map(a => (
             <div
               key={a.id}
-              role="button"
-              tabIndex={0}
-              onClick={() => onJump?.(a)}
-              onKeyDown={e => {
-                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault()
-                  onJump?.(a)
-                }
-              }}
               style={{
-                padding: '6px 8px',
                 borderLeft: '3px solid #f85149',
                 background: '#0d1117',
                 borderRadius: 4,
                 marginBottom: 4,
-                cursor: 'pointer',
                 position: 'relative',
               }}
               onMouseEnter={e => (e.currentTarget.style.background = '#1c2128')}
               onMouseLeave={e => (e.currentTarget.style.background = '#0d1117')}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
+              <button
+                onClick={() => onJump?.(a)}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  background: 'none',
+                  border: 'none',
+                  padding: '6px 8px',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                <div style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
                   t={a.t_sec.toFixed(3)}s
-                </span>
-                <button
-                  onClick={e => handleDelete(a.id, e)}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: '#8b949e',
-                    cursor: 'pointer',
-                    fontSize: 12,
-                    padding: 0,
-                  }}
-                  title="Delete bookmark"
-                  aria-label={`Delete bookmark ${a.text}`}
-                >
-                  ✕
-                </button>
-              </div>
-              <div style={{ fontSize: 12, color: '#e1e4e8', marginTop: 2 }}>
-                {a.text}
-              </div>
-              {a.topic && (
-                <div style={{ fontSize: 10, color: '#58a6ff', marginTop: 2 }}>
-                  {a.topic}
                 </div>
-              )}
+                <div style={{ fontSize: 12, color: '#e1e4e8', marginTop: 2 }}>
+                  {a.text}
+                </div>
+                {a.topic && (
+                  <div style={{ fontSize: 10, color: '#58a6ff', marginTop: 2 }}>
+                    {a.topic}
+                  </div>
+                )}
+              </button>
+              <button
+                onClick={() => handleDelete(a.id)}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  right: 0,
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#8b949e',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  padding: '6px 8px',
+                }}
+                title="Delete bookmark"
+                aria-label={`Delete bookmark ${a.text}`}
+              >
+                ✕
+              </button>
             </div>
           ))}
         </div>

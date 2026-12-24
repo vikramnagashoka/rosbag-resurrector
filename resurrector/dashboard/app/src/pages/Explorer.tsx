@@ -10,6 +10,7 @@ import SyncView from '../components/SyncView'
 import ImageViewer from '../components/ImageViewer'
 import SceneViewer from '../components/SceneViewer'
 import ErrorBoundary from '../components/ErrorBoundary'
+import BookmarkDialog from '../components/BookmarkDialog'
 import BookmarksPanel from '../components/BookmarksPanel'
 import DensityRibbon from '../components/DensityRibbon'
 import TransformEditor from '../components/TransformEditor'
@@ -204,6 +205,34 @@ function BagExplorer({ bag }: { bag: Bag }) {
     if (mark.topic && bag.topics.some(t => t.name === mark.topic)) selectTopic(mark.topic)
     handleJumpToTimestamp(mark.t_sec, mark.topic)
   }
+
+  // A new bookmark's time: the click on the chart, or for the button and the
+  // key the time last pointed at there, if that's in view.
+  const pointedAt = useRef<number | null>(null)
+  const [marking, setMarking] = useState<number | null>(null)
+  function startBookmark() {
+    const at = pointedAt.current, from = xRangeSec?.start ?? 0
+    setMarking(at !== null && at >= from && at <= (xRangeSec?.end ?? Infinity) ? at : from)
+  }
+  async function saveBookmark(sec: number, text: string) {
+    const made = await runWithToast(toast, () =>
+      api.createAnnotation(bagId, { t_sec: sec, text, topic: selectedTopic ?? undefined }))
+    if (!made) return   // the dialog stays, with the note in it
+    setAnnotations(now => [...now, made].sort((a, b) => a.timestamp_ns - b.timestamp_ns))
+    setMarking(null)
+  }
+  const onKey = useRef<(e: KeyboardEvent) => void>()
+  onKey.current = e => {
+    if (e.key.toLowerCase() !== 'b' || e.metaKey || e.ctrlKey || e.altKey) return
+    if ((e.target as HTMLElement).closest('input, textarea, select') || document.querySelector('[role="dialog"]')) return
+    e.preventDefault()   // or the note starts with a b
+    startBookmark()
+  }
+  useEffect(() => {
+    const listen = (e: KeyboardEvent) => onKey.current?.(e)
+    document.addEventListener('keydown', listen)
+    return () => document.removeEventListener('keydown', listen)
+  }, [])
 
   function handleJumpToTimestamp(relativeSec: number, topic: string | null = null) {
     // Set a small window centered on the bookmark / ribbon click so the
@@ -486,8 +515,6 @@ function BagExplorer({ bag }: { bag: Bag }) {
                         <PlotMessage>Every line is hidden. Click a name above to show it.</PlotMessage>
                       ) : (
                         <TopicPlot
-                          bagId={bagId}
-                          topicName={selectedTopic}
                           series={series}
                           derivedSeries={derivedSeries}
                           range={xRangeSec}
@@ -502,7 +529,8 @@ function BagExplorer({ bag }: { bag: Bag }) {
                           }}
                           selectMode={selectMode}
                           annotations={annotations}
-                          onAnnotationsChanged={setAnnotations}
+                          onPoint={sec => { pointedAt.current = sec }}
+                          onMark={setMarking}
                         />
                       )}
                       {lines.length > 0 && (
@@ -607,8 +635,19 @@ function BagExplorer({ bag }: { bag: Bag }) {
           annotations={annotations}
           loading={annotationsLoading}
           onAnnotationsChanged={setAnnotations}
+          onAdd={startBookmark}
         />
       </div>
+
+      {marking !== null && (
+        <BookmarkDialog
+          at={marking}
+          lastSec={bag.duration_sec ?? 0}
+          topic={selectedTopic}
+          onSave={saveBookmark}
+          onClose={() => setMarking(null)}
+        />
+      )}
 
       {showExport && (
         <ExportDialog
@@ -806,7 +845,7 @@ function TopicList({ topics, undecodable, selected, onSelect }: {
         flexDirection: 'column',
       }}
     >
-      <h3
+      <h2
         style={{
           fontSize: '14px',
           fontWeight: 600,
@@ -815,7 +854,7 @@ function TopicList({ topics, undecodable, selected, onSelect }: {
         }}
       >
         Topics
-      </h3>
+      </h2>
       {topics.length > FILTER_FROM && (
         <input
           type="search"

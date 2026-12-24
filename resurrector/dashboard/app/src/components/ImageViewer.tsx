@@ -42,9 +42,9 @@ export default function ImageViewer({ bagId, topic, totalFrames, initialFrame = 
         padding: 16,
       }}
     >
-      <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+      <h2 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
         Image Viewer — {topic}
-      </h3>
+      </h2>
 
       <div
         style={{

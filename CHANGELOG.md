@@ -145,8 +145,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type.
 - Small print in the notebook has a contrast of 4.5:1 or better.
-- Explorer has Reset zoom, a topic filter and keyboard selection. Sync
-  tables show every column, exact timestamps and where a value is held.
+- Explorer has Reset zoom, a topic filter and keyboard selection, and adds
+  a bookmark at the pointer (press B) or at a time you type. Sync tables
+  show every column, exact timestamps and where a value is held.
 - An export, a trim and a dataset export say which topics had no messages,
   which fields a table can't hold and what to use for them, whether they
   replaced an earlier export or went beside one, and what was rounded.

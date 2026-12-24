@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import AxeBuilder from '@axe-core/playwright'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Locator, type Page, type Route } from '@playwright/test'
 import {
@@ -18,6 +17,7 @@ import {
   type ExportEnv,
 } from '../src/exportPresetFixtures'
 import { quoteArg, type CliShell } from '../src/lib/cliCommand'
+import { axeFindings } from './axe'
 import { CAMERA, mockFrameSearch } from './frameSearchMock'
 
 // Behavioural tests for interactions that screenshot diffs can't
@@ -36,12 +36,6 @@ async function withCameras(page: Page) {
     for (const bag of bags) bag.topics.push({ name: '/camera/front', message_type: 'sensor_msgs/msg/Image', message_count: 28 })
     await route.fulfill({ response: r, json: bags })
   })
-}
-
-// What axe holds against the page as it stands, one line per element.
-async function axeFindings(page: Page): Promise<string[]> {
-  const results = await new AxeBuilder({ page }).analyze()
-  return results.violations.flatMap(v => v.nodes.map(n => `${v.id}: ${n.target.join(' ')}`))
 }
 
 test.describe('Notebook workspace (v0.8 overhaul)', () => {
@@ -386,7 +380,6 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
   test('axe finds no accessibility violations in the notebook, cells open', async ({ page }) => {
     // Would catch: run times, message counts, table headers and file names in
     // a grey no one can read (1.8:1), or a page without its main landmark.
-    // Tall, because axe skips the contrast of text scrolled out of view.
     await page.setViewportSize({ width: 1280, height: 4000 })
     await page.goto('/n')
     await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
@@ -2142,9 +2135,6 @@ test.describe('Help: use with your coding agent', () => {
     // Would catch: tabs without roles or names, a copy button with no
     // accessible name, a scrolling command keyboard users can't reach, or a
     // contrast failure anywhere on the page.
-    //
-    // Tall enough that nothing sits below the fold: axe skips the contrast
-    // of text scrolled out of view, which hid the muted lines at 800 px.
     await page.setViewportSize({ width: 1280, height: 3600 })
     await page.goto('/n/help')
     await expect(card(page)).toBeVisible()

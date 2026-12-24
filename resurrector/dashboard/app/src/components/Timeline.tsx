@@ -35,9 +35,9 @@ export default function Timeline({ topics, selectedTopic, onSelectTopic }: Props
       borderRadius: '8px',
       padding: '16px',
     }}>
-      <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#8b949e', marginBottom: '12px' }}>
+      <h2 style={{ fontSize: '14px', fontWeight: 600, color: '#8b949e', marginBottom: '12px' }}>
         Messages per topic ({count(topics.length, 'topic')})
-      </h3>
+      </h2>
       {/* A box of its own height, so a bag with hundreds of topics doesn't
           push the chart off the screen. */}
       <div style={{ maxHeight: 170, overflowY: 'auto' }} tabIndex={0} role="region" aria-label="Messages per topic">
