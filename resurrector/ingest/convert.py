@@ -21,10 +21,13 @@ import importlib.util
 import json
 import logging
 import os
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
+from contextlib import closing
 from pathlib import Path
 
 from resurrector.core.exceptions import BagNotFoundError, ConversionError
@@ -202,8 +205,9 @@ def _run(path: Path, argv: list[str], size: int) -> subprocess.CompletedProcess:
 def _failure(argv: list[str], result: subprocess.CompletedProcess) -> str:
     """``mcap convert failed: <the last thing it said>``."""
     said = [line.strip() for line in (result.stderr or result.stdout or "").splitlines() if line.strip()]
-    said = [line for line in said if line != "closing."]  # rosbag2's, after its errors
-    reason = said[-1][:300] if said else f"exit code {result.returncode}"
+    # rosbag2's, after its errors, and all it said before it crashed.
+    said = [line for line in said if line != "closing." and not line.startswith("[INFO]")]
+    reason = said[-1][:300].rstrip(".") if said else f"exit code {result.returncode}"
     command = " ".join(argv[:3 if argv[0] == "ros2" else 2])
     return f"{command} failed: {reason.removeprefix('Error: ')}"
 
@@ -294,6 +298,37 @@ def _no_ros2(path: Path) -> ConversionError:
     ), missing="ros2")
 
 
+def _damaged_db3(path: Path) -> str | None:
+    """What's wrong with the first of a recording's ``.db3`` files that SQLite
+    can't read, or None. Reads the files whole, so ask only after a failure:
+    all ros2 says then is that no storage could be initialized."""
+    for file in ros2_shards(path) if path.is_dir() else [path]:
+        if file.suffix.lower() != ".db3":
+            continue
+        name, size = "it" if file == path else file.name, file.stat().st_size
+        with open(file, "rb") as f:
+            head = f.read(100)
+        if not size:
+            return f"{name} is empty (0 bytes)."
+        if not head.startswith(b"SQLite format 3\0"):
+            return f"{name} isn't an SQLite database, as a .db3 recording is, or its start is damaged."
+        # The header holds the page size (1 stands for 64 KiB) and how many pages there are.
+        page = int.from_bytes(head[16:18], "big")
+        whole = (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big")
+        try:
+            with closing(sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
+                [(found,)] = db.execute("PRAGMA quick_check(1)").fetchall()
+        except sqlite3.Error as e:
+            found = str(e)
+        if found == "ok":
+            continue
+        what = (f"is cut off: {size:,} of its {whole:,} bytes are there" if len(head) == 100 and size < whole
+                else f"is damaged ({' '.join(found.split())[:200]})")
+        return (f"{name} {what}. Copy it again from where it was recorded if you can. "
+                f"If not, sqlite3 {shlex.quote(str(file))} .recover | sqlite3 fixed.db3 may get part of it back.")
+    return None
+
+
 def _convert_ros2(path: Path, scratch: Path) -> Path:
     if shutil.which("ros2") is None:
         raise _no_ros2(path)
@@ -319,7 +354,7 @@ def _convert_ros2(path: Path, scratch: Path) -> Path:
         ), missing="ros2-mcap-plugin")
     files = sorted(uri.glob("*.mcap"))
     if result.returncode != 0 or len(files) != 1:
-        raise ConversionError(path, f"{_failure(argv, result)}.")
+        raise ConversionError(path, _damaged_db3(path) or f"{_failure(argv, result)}.")
     unknown = sorted({line.partition("missing for ")[2].partition(":")[0]
                       for line in result.stderr.splitlines() if "definition file(s) missing for " in line})
     if unknown:
