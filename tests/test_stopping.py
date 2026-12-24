@@ -16,6 +16,15 @@ from resurrector.core.stopping import HeldSignals
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 
 
+@pytest.fixture(autouse=True)
+def ctrl_c():
+    """Python's own handler, which it leaves out when Ctrl-C is ignored: a
+    shell starts a script's `&` jobs that way."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
+
+
 class _StopsWhenFreed:
     """Ctrl-C at a moment when it can't be raised."""
 
