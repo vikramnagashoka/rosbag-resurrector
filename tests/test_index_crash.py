@@ -8,16 +8,19 @@ terminal closing, left an index every later command died on.
 
 from __future__ import annotations
 
+import shutil
 import signal
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
+import duckdb
 import pytest
 
 from resurrector.core.dataset import DatasetManager
 from resurrector.demo.sample_bag import BagConfig, generate_bag
-from resurrector.ingest.indexer import BagIndex, index_bag
+from resurrector.ingest.indexer import BagIndex, index_bag, index_problem
 from resurrector.ingest.scanner import scan_path
 
 WRITE_THEN_DIE = textwrap.dedent("""
@@ -85,3 +88,101 @@ def test_an_index_whose_writer_was_killed_takes_new_bags(tmp_path, before):
     datasets.create("after")
     assert {d["name"] for d in datasets.list_datasets()} == {"before", "after", *(f"old{n}" for n in range(before))}
     datasets.close()
+
+
+UPGRADE_THEN_DIE = textwrap.dedent("""
+    import os, signal, sys
+    import duckdb
+    from resurrector.ingest import indexer
+
+    last, seen, real = int(sys.argv[2]), 0, indexer.connect_index
+
+    class Dies:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            got = getattr(self.conn, name)
+            if name not in ("execute", "commit"):
+                return got
+
+            def call(*args):
+                global seen
+                out = got(*args)
+                if name == "commit" or args[0].lstrip().startswith((
+                        "CREATE TABLE bag_scores", "CREATE TABLE index_identity", "UPDATE _meta", "CHECKPOINT")):
+                    seen += 1
+                    if seen == last:
+                        os.kill(os.getpid(), signal.SIGKILL)
+                return out
+            return call
+
+    indexer.connect_index = lambda *a, **kw: Dies(real(*a, **kw))
+    indexer.BagIndex(sys.argv[1]).close()
+""")
+
+
+def _index_of_0_9_0(path) -> None:
+    """One tagged bag, in the tables as 0.9.0 left them (schema version 1)."""
+    index = BagIndex(path)
+    index.conn.execute("INSERT INTO bags (id, path, fingerprint) VALUES (1, '/bags/a.mcap', 'f')")
+    index.add_tag(1, "task", "pick")
+    for sql in ("DROP TABLE bag_scores", "DROP TABLE index_identity", "UPDATE _meta SET schema_version = 1",
+                "CHECKPOINT"):
+        index.conn.execute(sql)
+    index.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL")
+def test_an_upgrade_killed_halfway_leaves_the_index_as_it_was(tmp_path):
+    # Would catch: DuckDB 1.5 failing to replay a WAL that adds a column, so that a first command after
+    # an upgrade, killed within a few ms, left an index with all its tags that nothing could open.
+    old = tmp_path / "old.db"
+    _index_of_0_9_0(old)
+    for last in range(1, 7):  # after each statement of the upgrade, after its commit, and after the checkpoint
+        db = tmp_path / f"{last}.db"
+        shutil.copy(old, db)
+        proc = subprocess.run([sys.executable, "-c", UPGRADE_THEN_DIE, str(db), str(last)],
+                              capture_output=True, text=True, timeout=120)
+        assert proc.returncode == -signal.SIGKILL, (last, proc.stderr)
+        assert Path(f"{db}.wal").exists() == (last == 5), last  # the one that has to be replayed
+        with duckdb.connect(str(db)) as conn:
+            assert conn.execute("SELECT schema_version FROM _meta").fetchall() == [(3 if last > 4 else 1,)], last
+        index = BagIndex(db)
+        try:
+            assert index.get_bag(1)["tags"] == [{"key": "task", "value": "pick"}], last
+            index.update_health_score(1, None, "its end is damaged")
+            assert index.get_bag(1)["damage"] == "its end is damaged", last
+        finally:
+            index.close()
+
+
+def test_an_index_of_0_9_0_is_read_without_changing_it(tmp_path):
+    # Would catch: a search or an agent tool failing on an index that no command has upgraded yet.
+    db = tmp_path / "old.db"
+    _index_of_0_9_0(db)
+    before = db.read_bytes()
+    index = BagIndex(db, read_only=True)
+    try:
+        for bag in (index.get_bag(1), index.get_bag_by_path("/bags/a.mcap"), *index.list_bags(), *index.search("a.mcap")):
+            assert bag["path"] == "/bags/a.mcap" and bag["damage"] is None and bag["tags"]
+    finally:
+        index.close()
+    assert db.read_bytes() == before
+
+
+def test_an_index_with_a_damaged_wal_is_told_to_keep_the_rest(tmp_path, monkeypatch):
+    # Would catch: "Build it again, without its tags, notes and datasets", though only what was written
+    # last, still beside the file, was damaged.
+    db = tmp_path / "my index.db"
+    _index_of_0_9_0(db)
+    error = duckdb.InternalException("INTERNAL Error: Failure while replaying WAL file")
+    wal = Path(f"{db}.wal")
+    wal.write_bytes(b"x")
+    why, fix = index_problem(db, error, " --db X")
+    assert why == "it's damaged" and "Build it again" not in fix and "tags" not in fix
+    command = fix[fix.index("mv "):]
+    subprocess.run(command, shell=True, check=True)
+    assert not wal.exists()
+    BagIndex(db).close()
+    assert "Build it again, without its tags" in index_problem(db, error, " --db X")[1]

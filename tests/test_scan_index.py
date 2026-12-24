@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.core.dataset import BagRef, DatasetManager
+from resurrector import BagFrame
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest import indexer
 from resurrector.ingest.indexer import BagIndex, index_bag
@@ -117,7 +118,7 @@ def test_only_new_and_changed_bags_are_read_again(folder, db, monkeypatch):
     generate_bag(folder / "b.mcap", BagConfig(duration_sec=1.0))
     assert scanned() == ("Indexed 2 of 4 bag(s), 2 unchanged. The index holds 4.", ["b.mcap", "d.mcap"])
     index = BagIndex(db)
-    index.conn.execute("UPDATE bags SET scored_by = '0.1' WHERE path LIKE '%a.mcap'")  # rules may have changed
+    index.conn.execute("UPDATE bag_scores SET scored_by = '0.1' WHERE bag_id = (SELECT id FROM bags WHERE path LIKE '%a.mcap')")  # rules may have changed
     index.conn.execute("DELETE FROM frame_offsets WHERE bag_id = (SELECT id FROM bags WHERE path LIKE '%c.mcap')")
     index.close()
     assert scanned("--skip-frame-index") == ("Indexed 1 of 4 bag(s), 3 unchanged. The index holds 4.", ["a.mcap"])
@@ -144,6 +145,35 @@ def test_a_score_another_version_wrote_is_worked_out_again(folder, db):
     assert scores() == ours
 
 
+def test_what_was_damaged_in_one_file_is_not_said_of_another(folder, db):
+    """Would catch: a recording made again, one 0.9 has scored since, or a new bag
+    under the ID of one 0.9 removed, still listed as damaged."""
+    index = BagIndex(db)
+    first, second, _ = scan_path(folder)
+    bag_id, _ = index_bag(index, first)
+
+    def damage(bag_id=bag_id):
+        return index.get_bag(bag_id)["damage"]
+
+    index.update_health_score(bag_id, None, "its end is damaged")
+    assert damage() == "its end is damaged" and index.up_to_date(first)
+    index.conn.execute("UPDATE bags SET health_score = 90 WHERE id = ?", [bag_id])  # as 0.9 writes one
+    assert damage() is None and not index.up_to_date(first)
+
+    index.update_health_score(bag_id, None, "its end is damaged")
+    generate_bag(folder / "a.mcap", BagConfig(duration_sec=1.0))
+    [changed, *_] = scan_path(folder)
+    index.upsert_bag(changed, BagFrame(changed.path).metadata)
+    assert damage() is None
+
+    index.conn.execute("INSERT INTO bag_scores VALUES (?, '0.10.0:damaged', 'gone')", [bag_id + 1])
+    assert index.upsert_bag(second, BagFrame(second.path).metadata) == bag_id + 1 and damage(bag_id + 1) is None
+    index.update_health_score(bag_id + 1, None, "x")
+    index.remove_bag(bag_id + 1)
+    assert index.conn.execute("SELECT 1 FROM bag_scores WHERE bag_id = ?", [bag_id + 1]).fetchall() == []
+    index.close()
+
+
 def test_a_bag_whose_scan_was_killed_before_its_score_is_read_again(folder, db):
     """Would have caught: the old score standing for a bag that was recorded again."""
     index = BagIndex(db)
@@ -152,8 +182,6 @@ def test_a_bag_whose_scan_was_killed_before_its_score_is_read_again(folder, db):
     assert index.up_to_date(first)
     generate_bag(folder / "a.mcap", BagConfig(duration_sec=1.0))
     [changed, *_] = scan_path(folder)
-    from resurrector import BagFrame
-
     index.upsert_bag(changed, BagFrame(changed.path).metadata)
     assert not index.up_to_date(changed) and index.get_bag_by_path(changed.path)["health_score"] is None
     index.close()

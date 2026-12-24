@@ -32,7 +32,7 @@ from resurrector.core.exceptions import DamagedBagError
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
-from resurrector.ingest.migrations import apply_pending
+from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
 from resurrector.ingest.scanner import ScannedFile, recording_mtime_ns, recording_size
 
@@ -86,11 +86,14 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
     if not (isinstance(error, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
             or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)):
         return None
-    files = [path, *(p for p in (Path(f"{path}.wal"),) if p.exists())]
-    rebuild = " && ".join([*(f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in files),
-                           f"{command_prefix()} scan FOLDER{db_flag}"])
+    aside = {p: f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in (path, Path(f"{path}.wal"))
+             if p.exists() or p == path}
+    rebuild = " && ".join([*aside.values(), f"{command_prefix()} scan FOLDER{db_flag}"])
     if "not a valid DuckDB" in text:
         return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
+    if len(aside) == 2:  # what the .wal adds may be all that is damaged
+        return "it's damaged", ("Put the changes made last aside, which may be all that is damaged, and try again: "
+                                f"{aside[Path(f'{path}.wal')]}")
     return "it's damaged", f"Build it again, without its tags, notes and datasets: {rebuild}"
 
 
@@ -200,6 +203,12 @@ def _write_bag(
     return bag_id
 
 
+# The bags as get_bag, list_bags and search give them. A bag with a score reads
+# whole: 0.9 gave it one after the file was replaced, and left our word on it.
+_BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END AS damage "
+         "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
+
+
 class BagIndex:
     """Persistent DuckDB index of bag files and their topics.
 
@@ -226,19 +235,48 @@ class BagIndex:
         """
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self._lock = threading.Lock()
+        self._bags = _BAGS
         if read_only:
             self.conn = connect_index(self.db_path, read_only=True, wait_sec=wait_sec)
+            if current_version(self.conn) < 2:
+                self._bags = "(SELECT *, NULL AS damage FROM bags)"
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = connect_index(self.db_path, wait_sec=wait_sec)
         with index_lock:
             is_new = self.conn.execute("SELECT 1 FROM duckdb_tables() LIMIT 1").fetchone() is None
             try:
-                self._init_schema()
+                self._set_up()
             except BaseException:
                 self.conn.close()
                 if is_new:  # as in connect_index
                     _remove_index(self.db_path)
+                raise
+
+    def _set_up(self) -> None:
+        """Make or upgrade the tables, all of it or nothing, and write them
+        into the file. DuckDB 1.5 can't replay a WAL that creates the tables
+        and then writes rows, so a first `scan` or `watch` killed before
+        close() (Ctrl+C on watch, a closed terminal) left an index no command
+        could open. Not on every open: a CHECKPOINT fails while another
+        connection of this process is writing, so the Library failed to load
+        during a scan. A DatasetManager can be that connection here: then
+        closing the index writes the tables."""
+        if current_version(self.conn) >= SCHEMA_VERSION:
+            self._init_schema()
+            return
+        self.conn.begin()
+        try:
+            self._init_schema()
+            self.conn.commit()
+        except BaseException:
+            with contextlib.suppress(duckdb.Error):  # a commit that failed has already rolled back
+                self.conn.rollback()
+            raise
+        try:
+            self.conn.execute("CHECKPOINT")
+        except duckdb.TransactionException as e:
+            if "other write transactions" not in str(e):
                 raise
 
     def _init_schema(self):
@@ -346,19 +384,7 @@ class BagIndex:
 
         # Apply any schema migrations (e.g. sha256 -> fingerprint rename
         # for users upgrading from v0.3.x).
-        if apply_pending(self.conn):
-            # Write the new schema into the file now. DuckDB 1.5 can't replay a
-            # WAL that creates the tables and then writes rows, so a first `scan`
-            # or `watch` killed before close() (Ctrl+C on watch, a closed
-            # terminal) left an index no command could open. Not on every open:
-            # it fails while another connection of this process is writing, so
-            # the Library failed to load during a scan. A DatasetManager can be
-            # that connection here: then closing the index writes the schema.
-            try:
-                self.conn.execute("CHECKPOINT")
-            except duckdb.TransactionException as e:
-                if "other write transactions" not in str(e):
-                    raise
+        apply_pending(self.conn)
 
     def up_to_date(self, scanned: ScannedFile, frame_offsets: bool = False) -> bool:
         """Whether the index holds this bag as it is on disk, scored by this
@@ -369,8 +395,9 @@ class BagIndex:
 
         with self._lock:
             row = self.conn.execute(
-                "SELECT id FROM bags WHERE path = ? AND fingerprint = ? AND mtime = ? "
-                "AND scored_by = ? || ':' || coalesce(health_score::VARCHAR, 'damaged')",
+                "SELECT b.id FROM bags b JOIN bag_scores s ON s.bag_id = b.id "
+                "WHERE b.path = ? AND b.fingerprint = ? AND b.mtime = ? "
+                "AND s.scored_by = ? || ':' || coalesce(b.health_score::VARCHAR, 'damaged')",
                 [str(scanned.path), scanned.fingerprint, scanned.mtime, __version__]).fetchone()
             if row is None:
                 return False
@@ -467,6 +494,12 @@ class BagIndex:
                                   [json.dumps(config), version_id])
 
     def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
+        # What was found in another file under this ID, or in a bag 0.9 removed
+        # (it knows no bag_scores), says nothing about this one.
+        self.conn.execute(
+            "UPDATE bag_scores SET scored_by = NULL, damage = NULL WHERE bag_id = ? AND NOT EXISTS "
+            "(SELECT 1 FROM bags WHERE id = ? AND fingerprint = ? AND mtime = ?)",
+            [bag_id, bag_id, scanned.fingerprint, scanned.mtime])
         if is_new:
             self.conn.execute("""
                 INSERT INTO bags (id, path, format, fingerprint, sha256_full,
@@ -483,15 +516,13 @@ class BagIndex:
             self.conn.execute("""
                 UPDATE bags SET
                     health_score = CASE WHEN fingerprint = ? AND mtime = ? THEN health_score END,
-                    damage = CASE WHEN fingerprint = ? AND mtime = ? THEN damage END,
                     sha256_full = coalesce(?, CASE WHEN fingerprint = ? THEN sha256_full END),
                     path = ?, format = ?, fingerprint = ?, size_bytes = ?,
                     duration_sec = ?, start_time_ns = ?, end_time_ns = ?,
                     message_count = ?, mtime = ?, indexed_at = current_timestamp
                 WHERE id = ?
             """, [
-                scanned.fingerprint, scanned.mtime, scanned.fingerprint, scanned.mtime,
-                scanned.sha256_full, scanned.fingerprint,
+                scanned.fingerprint, scanned.mtime, scanned.sha256_full, scanned.fingerprint,
                 str(scanned.path), metadata.format, scanned.fingerprint, scanned.size_bytes,
                 metadata.duration_sec, metadata.start_time_ns, metadata.end_time_ns,
                 metadata.message_count, scanned.mtime, bag_id,
@@ -521,8 +552,11 @@ class BagIndex:
         pass for ours.
         """
         with self._lock:
-            self.conn.execute("UPDATE bags SET health_score = ?, damage = ?, scored_by = ? WHERE id = ?",
-                              [score, damage, f"{__version__}:{'damaged' if damage else score}", bag_id])
+            self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
+            self.conn.execute(
+                "INSERT INTO bag_scores VALUES (?, ?, ?) "
+                "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
+                [bag_id, f"{__version__}:{'damaged' if damage else score}", damage])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""
@@ -562,7 +596,7 @@ class BagIndex:
             return None  # more than an ID column holds
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM bags WHERE id = ?", [bag_id]
+                f"SELECT * FROM {self._bags} b WHERE id = ?", [bag_id]
             ).fetchone()
             if row is None:
                 return None
@@ -576,7 +610,7 @@ class BagIndex:
         """Get a bag by file path."""
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM bags WHERE path = ?", [str(user_path(path))]
+                f"SELECT * FROM {self._bags} b WHERE path = ?", [str(user_path(path))]
             ).fetchone()
             if row is None:
                 return None
@@ -684,7 +718,7 @@ class BagIndex:
         first, each with its topics and tags."""
         with self._lock:
             rows = self.conn.execute(f"""
-                SELECT * FROM bags b
+                SELECT * FROM {self._bags} b
                 WHERE {where}
                 ORDER BY b.start_time_ns DESC, b.id
                 LIMIT ? OFFSET ?
@@ -810,6 +844,7 @@ class BagIndex:
             self.conn.execute("DELETE FROM frame_embeddings WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM topics WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM tags WHERE bag_id = ?", [bag_id])
+            self.conn.execute("DELETE FROM bag_scores WHERE bag_id = ?", [bag_id])
             self.conn.execute("DELETE FROM bags WHERE id = ?", [bag_id])
 
     # --- Frame embedding methods ---
