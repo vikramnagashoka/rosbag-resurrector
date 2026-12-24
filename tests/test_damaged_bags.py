@@ -10,8 +10,10 @@ bug in Resurrector.
 
 from __future__ import annotations
 
+import json
 import re
 import struct
+import time
 import zlib
 from types import SimpleNamespace
 
@@ -30,6 +32,8 @@ from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, Un
 from resurrector.core.qc import run_qc
 from resurrector.ingest import fast_mcap
 from tests.fixtures.cli_logging import restored_logging
+from tests.fixtures.ros2_definitions import DEFINITIONS
+from tests.test_images import raw_msg
 
 START = 1_700_000_000 * 10**9
 POINT = "float64 x\nfloat64 y\nfloat64 z\n"
@@ -366,9 +370,82 @@ def test_a_folder_goes_on_past_a_damaged_bag(bag):
     damage(bag)
     result = cli("health", bag.parent)
     assert result.exit_code == 1 and "Health Report — z_good.mcap" in result.stdout and str(bag) in result.stderr
+    bag.with_name("cut.mcap").write_bytes(bag.read_bytes()[:4000])
     result = cli("scan", bag.parent)
-    assert result.exit_code == 0 and "Indexed 1 of 2" in result.stdout
-    assert "Error indexing run.mcap: its data from" in result.stderr
+    assert result.exit_code == 0 and "Indexed 2 of 3" in result.stdout
+    assert "Error indexing cut.mcap: it was cut off" in result.stderr
+
+
+def test_a_bag_that_reads_in_part_is_indexed_and_marked(bag, client):
+    """Would have caught: a recording with one bad chunk that couldn't be opened
+    in the dashboard, or found with list, at all."""
+    write_bag(bag.with_name("z_good.mcap"))
+    start, end = damage(bag)
+    result = cli("scan", bag.parent)
+    assert result.exit_code == 0 and "Indexed 2 of 2" in result.stdout
+    said = f"its data from {start:.3f} s to"
+    assert f"run.mcap: {said}" in result.stderr and "indexed, without a health score" in result.stderr
+    assert "damaged" in next(line for line in cli("list").stdout.splitlines() if "run.mcap" in line)
+    by_name = {b["path"].rsplit("/")[-1]: b for b in json.loads(cli("list", "--json", "-").stdout)["bags"]}
+    assert by_name["run.mcap"]["health_score"] is None and by_name["run.mcap"]["damage"].startswith(said)
+    assert by_name["z_good.mcap"]["health_score"] == 100 and by_name["z_good.mcap"]["damage"] is None
+
+    # It isn't read again, isn't clean, and what reads of it is drawn.
+    assert "Indexed 0 of 2 bag(s), 2 unchanged" in cli("scan", bag.parent).stdout
+    clean = client.get("/api/bags", params={"min_health": 1}).json()
+    assert [b["path"] for b in clean] == [str(bag.with_name("z_good.mcap"))]
+    [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(bag)]
+    assert listed["damage"].startswith(said) and all(t["health_score"] is None for t in listed["topics"])
+    plot = client.get(f"/api/bags/{listed['id']}/topics/a", params={"layout": "series"}).json()
+    assert [round(d["start_sec"], 2) for d in plot["damaged"]] == [round(start, 2)] and plot["total"] > 400
+
+    # A good copy in its place is scored, and the mark goes.
+    write_bag(bag)
+    assert "Indexed 1 of 2 bag(s), 1 unchanged" in cli("scan", bag.parent).stdout
+    [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(bag)]
+    assert listed["health_score"] == 100 and listed["damage"] is None
+
+
+def test_watch_indexes_a_bag_that_reads_in_part(bag, monkeypatch):
+    def stop(seconds):
+        raise KeyboardInterrupt
+
+    damage(bag)
+    monkeypatch.setattr(time, "sleep", stop)
+    result = cli("watch", bag.parent)
+    assert "Indexed without a health score: its data from" in result.stdout, result.output
+    result = cli("list")
+    assert "1 bag." in result.stdout and "run.mcap is damaged in part: its data from" in result.stdout
+
+
+def test_a_bag_damaged_all_through_is_not_indexed(tmp_path):
+    path = write_bag(tmp_path / "bags.mcap", chunk_size=10**6)
+    damage(path, chunk=0)
+    result = cli("scan", path)
+    assert result.exit_code == 1 and "all of its data is damaged" in result.stderr
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_camera_frames_after_the_damage_are_found(tmp_path, client, compression):
+    """Would have caught: no frame at all from a camera topic with one bad chunk."""
+    path = tmp_path / "cam.mcap"
+    kind = "sensor_msgs/msg/Image"
+    with open(path, "wb") as f:
+        w = Writer(f, compression=compression, chunk_size=20_000)
+        w.start(profile="ros2", library="test")
+        cam = w.register_channel("/cam", "cdr", w.register_schema(kind, "ros2msg", DEFINITIONS[kind].encode()))
+        for i in range(100):
+            t = START + i * 10**8
+            w.add_message(cam, log_time=t, publish_time=t, data=raw_msg("rgb8", bytes([i]) * 1200, 60, h=20, w=20))
+        w.finish()
+    start, end = damage(path, span=40)
+    body = client.post("/api/scan", params={"path": str(path)}).json()
+    assert body["indexed"] == 1 and body["errors"] == [] and body["damaged"][0]["file"] == str(path)
+    bag_id = client.get("/api/bags").json()[0]["id"]
+    good = [i for i in range(100) if not start <= i / 10 <= end]
+    last = client.get(f"/api/bags/{bag_id}/scene/camera-frame-at", params={"topic": "/cam", "t_sec": 9.9}).json()
+    assert last["t_sec"] == 9.9 and len(good) - 1 <= last["frame_index"] <= 99
+    assert client.get(f"/api/bags/{bag_id}/topics/cam/frame/{last['frame_index']}").status_code == 200
 
 
 def test_qc_and_contract_say_what_is_wrong_without_the_exceptions_name(bag):

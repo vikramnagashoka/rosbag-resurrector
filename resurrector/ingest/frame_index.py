@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
+from resurrector.core.exceptions import DamagedBagError
 from resurrector.ingest.indexer import BagIndex
 
 logger = logging.getLogger("resurrector.ingest.frame_index")
@@ -77,7 +78,7 @@ def build_frame_offsets(
     )
 
     frame_times: dict[str, list[int]] = {t: [] for t in to_build}
-    for topic, timestamp_ns, _size in parse_bag(bag_path).iter_sizes(topics=to_build):
+    for topic, timestamp_ns in _frame_times(bag_path, to_build):
         frame_times[topic].append(timestamp_ns)
 
     for topic, times in frame_times.items():
@@ -86,6 +87,24 @@ def build_frame_offsets(
 
     # Merge results: already-cached topics report 0, newly built report their count.
     return {t: len(frame_times.get(t, ())) for t in target_topics}
+
+
+def _frame_times(bag_path: str | Path, topics: list[str]) -> Iterator[tuple[str, int]]:
+    """Each frame's topic and time, without those in damaged parts of the bag."""
+    from resurrector.ingest.parser import parse_bag
+
+    parser, start_ns = parse_bag(bag_path), None
+    first_ns = parser.get_metadata().start_time_ns
+    while True:
+        try:
+            for topic, timestamp_ns, _size in parser.iter_sizes(topics=topics, start_time_ns=start_ns):
+                yield topic, timestamp_ns
+            return
+        except DamagedBagError as e:
+            after_ns = first_ns + round(e.end_sec * 1e9)
+            if start_ns is not None and after_ns <= start_ns:
+                raise
+            start_ns = after_ns
 
 
 def get_frame_timestamp(

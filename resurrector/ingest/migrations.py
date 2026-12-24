@@ -15,7 +15,8 @@ Migration 1 was the v0.3.x → v0.4.0 SHA fingerprint rename — it renames
 column for users who opt into real full-file hashing via `scan --full-hash`.
 
 Migration 2 added `bags.scored_by`, so that a scan can leave out the bags that
-haven't changed and still score those again that an older version scored.
+haven't changed and still score those again that an older version scored, and
+`bags.damage`, what is wrong with a bag of which only a part reads.
 """
 
 from __future__ import annotations
@@ -42,8 +43,12 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(
         version=2,
-        description="Add bags.scored_by, the resurrector version that scored the bag and the score it gave",
-        sql="ALTER TABLE bags ADD COLUMN scored_by VARCHAR",
+        description="Add bags.scored_by, the resurrector version that scored the bag and the score it gave; "
+                    "add bags.damage, the part of it that can't be read",
+        sql="""
+            ALTER TABLE bags ADD COLUMN scored_by VARCHAR;
+            ALTER TABLE bags ADD COLUMN damage VARCHAR;
+        """,
     ),
 ]
 

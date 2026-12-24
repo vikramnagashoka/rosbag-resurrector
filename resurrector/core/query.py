@@ -45,7 +45,9 @@ def search(
 
     Returns:
         List of bag dicts (each has ``id``, ``path``, ``health_score``,
-        ``duration_sec``, ``start_time_ns``, ``topics``, etc.), newest first.
+        ``damage``, ``duration_sec``, ``start_time_ns``, ``topics``, etc.),
+        newest first. ``damage`` says which part of a bag can't be read; such
+        a bag has no score.
         Empty list if no matches.
 
     Raises:

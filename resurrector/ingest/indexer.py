@@ -28,6 +28,7 @@ import numpy as np
 import pyarrow as pa
 
 from resurrector import __version__
+from resurrector.core.exceptions import DamagedBagError
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
@@ -145,23 +146,30 @@ def _remove_index(path: Path) -> None:
 
 def index_bag(
     index: "BagIndex | Callable[[], BagIndex]", scanned: ScannedFile, frame_offsets: bool = False,
-) -> tuple[int, BagHealthReport]:
+) -> tuple[int, BagHealthReport | DamagedBagError]:
     """Read a scanned bag, health check included, and write it to ``index``.
 
-    The bag is read to its end before anything is written, so one that turns
-    out to be damaged raises and leaves the index as it was. Its image topics'
-    frame offsets are cached too with ``frame_offsets``.
+    The bag is read to its end before anything is written, so one that can't
+    be read raises and leaves the index as it was. One with a damaged part is
+    indexed without a score, for the rest of it. Its image topics' frame
+    offsets are cached too with ``frame_offsets``.
 
     ``index`` may be a function that opens it: it's called once the bag is
     read, and the index closed right after the write. Another process can't
     use an index that's open, and reading a big bag takes minutes.
 
-    Returns the bag's ID and its health report.
+    Returns the bag's ID and its health report, or for a bag with a damaged
+    part the error that says which.
     """
     from resurrector.core.bag_frame import BagFrame
 
     bf = BagFrame(scanned.path)
-    report = bf.health_report()
+    try:
+        report = bf.health_report()
+    except DamagedBagError as e:
+        if not (e.before or e.after):
+            raise  # nothing in it reads
+        report = e
     if isinstance(index, BagIndex):
         return _write_bag(index, scanned, bf, report, frame_offsets), report
     opened = index()
@@ -171,13 +179,21 @@ def index_bag(
         opened.close()
 
 
-def _write_bag(index: "BagIndex", scanned: ScannedFile, bf, report: BagHealthReport, frame_offsets: bool) -> int:
+def _write_bag(
+    index: "BagIndex", scanned: ScannedFile, bf, report: BagHealthReport | DamagedBagError, frame_offsets: bool,
+) -> int:
     from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
 
     bag_id = index.upsert_bag(scanned, bf.metadata)
-    for topic, health in report.topic_scores.items():
-        index.update_topic_health(bag_id, topic, None if health.empty else health.score)
-    index.update_health_score(bag_id, report.score)  # last: a bag with a score isn't read again
+    # The bag's own score last: one with a score, or known to be damaged, isn't read again.
+    if isinstance(report, DamagedBagError):
+        for topic in bf.topics:
+            index.update_topic_health(bag_id, topic.name, None)
+        index.update_health_score(bag_id, None, report.what)
+    else:
+        for topic, health in report.topic_scores.items():
+            index.update_topic_health(bag_id, topic, None if health.empty else health.score)
+        index.update_health_score(bag_id, report.score)
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
@@ -354,7 +370,7 @@ class BagIndex:
         with self._lock:
             row = self.conn.execute(
                 "SELECT id FROM bags WHERE path = ? AND fingerprint = ? AND mtime = ? "
-                "AND scored_by = ? || ':' || health_score",
+                "AND scored_by = ? || ':' || coalesce(health_score::VARCHAR, 'damaged')",
                 [str(scanned.path), scanned.fingerprint, scanned.mtime, __version__]).fetchone()
             if row is None:
                 return False
@@ -467,13 +483,15 @@ class BagIndex:
             self.conn.execute("""
                 UPDATE bags SET
                     health_score = CASE WHEN fingerprint = ? AND mtime = ? THEN health_score END,
+                    damage = CASE WHEN fingerprint = ? AND mtime = ? THEN damage END,
                     sha256_full = coalesce(?, CASE WHEN fingerprint = ? THEN sha256_full END),
                     path = ?, format = ?, fingerprint = ?, size_bytes = ?,
                     duration_sec = ?, start_time_ns = ?, end_time_ns = ?,
                     message_count = ?, mtime = ?, indexed_at = current_timestamp
                 WHERE id = ?
             """, [
-                scanned.fingerprint, scanned.mtime, scanned.sha256_full, scanned.fingerprint,
+                scanned.fingerprint, scanned.mtime, scanned.fingerprint, scanned.mtime,
+                scanned.sha256_full, scanned.fingerprint,
                 str(scanned.path), metadata.format, scanned.fingerprint, scanned.size_bytes,
                 metadata.duration_sec, metadata.start_time_ns, metadata.end_time_ns,
                 metadata.message_count, scanned.mtime, bag_id,
@@ -494,16 +512,17 @@ class BagIndex:
         for tid in held.values():
             self.conn.execute("DELETE FROM topics WHERE id = ?", [tid])
 
-    def update_health_score(self, bag_id: int, score: int):
-        """Update the health score for a bag.
+    def update_health_score(self, bag_id: int, score: int | None, damage: str | None = None):
+        """Update the health score for a bag: None for one with a damaged
+        part, and ``damage`` says which.
 
         ``scored_by`` holds the score too: 0.9 writes a new score and leaves
         ``scored_by`` as it is, so with the version alone its score would
         pass for ours.
         """
         with self._lock:
-            self.conn.execute("UPDATE bags SET health_score = ?, scored_by = ? WHERE id = ?",
-                              [score, f"{__version__}:{score}", bag_id])
+            self.conn.execute("UPDATE bags SET health_score = ?, damage = ?, scored_by = ? WHERE id = ?",
+                              [score, damage, f"{__version__}:{'damaged' if damage else score}", bag_id])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""
@@ -639,7 +658,7 @@ class BagIndex:
             conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
             params.append(has_topic)
         if min_health is not None:
-            conditions.append("(b.health_score IS NULL OR b.health_score >= ?)")
+            conditions.append("b.health_score >= ?")
             params.append(min_health)
         if tag_filter:
             key, _, value = tag_filter.partition(":")

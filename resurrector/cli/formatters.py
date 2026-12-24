@@ -193,7 +193,8 @@ def print_bag_list(bags: list[dict[str, Any]]):
     names = short_names(b["path"] for b in bags) if console.to_terminal else {}
     for bag in bags:
         score = bag.get("health_score")
-        health = _score_text(score) if score is not None and score >= 0 else "[dim]?[/dim]"
+        health = _score_text(score) if score is not None and score >= 0 else (
+            "[red]damaged[/red]" if bag.get("damage") else "[dim]?[/dim]")
         table.add_row(
             str(bag["id"]),
             escape(names.get(bag["path"], bag["path"])),

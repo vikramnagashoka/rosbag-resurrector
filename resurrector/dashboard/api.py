@@ -522,7 +522,8 @@ def list_bags(
     how many there are.
 
     Returns a list of bag records; each has ``id``, ``path``,
-    ``health_score``, ``duration_sec``, ``recorded_at``, topic count,
+    ``health_score``, ``damage`` (the part that can't be read, for a bag
+    without a score), ``duration_sec``, ``recorded_at``, topic count,
     and tags, plus ``label`` (the file's name, with its folder when another
     bag has the same one) and ``missing`` (the file was moved or deleted).
     400 when a filter can't be read.
@@ -1592,7 +1593,8 @@ def _leads_outside(bag: Path) -> str | None:
 def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     """Index every bag under ``root``, one by one, telling what happens:
     ``start``, ``reading`` before and ``indexed`` or ``error`` after each bag,
-    ``complete`` with the counts and every error. A bag that hasn't changed
+    ``complete`` with the counts, every error and the bags indexed for the
+    part of them that isn't ``damaged``. A bag that hasn't changed
     since its last scan isn't read again, only counted as ``unchanged``. Stop
     asking and it stops after the bag it's on.
 
@@ -1610,6 +1612,7 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
         index.close()
     unchanged = len(files) - len(new)
     indexed = 0
+    damaged: list[dict[str, str]] = []
     yield {"event": "start", "total": total, "unchanged": unchanged}
     for i, err in enumerate(list(errors), start=unchanged + 1):
         yield {"event": "error", **err, "progress": i, "total": total}
@@ -1623,14 +1626,17 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
             yield {"event": "error", **errors[-1], "progress": i, "total": total}
         else:
             indexed += 1
-            yield {"event": "indexed", "health": report.score, **at}
-    yield {"event": "complete", "scanned": total, "indexed": indexed, "unchanged": unchanged, "errors": errors}
+            hurt = isinstance(report, DamagedBagError)
+            if hurt:
+                damaged.append({"file": str(scanned.path), "damage": report.what})
+            yield {"event": "indexed", "health": None if hurt else report.score, "damage": report.what if hurt else None, **at}
+    yield {"event": "complete", "scanned": total, "indexed": indexed, "unchanged": unchanged, "damaged": damaged, "errors": errors}
 
 
 def _scan_blocking(root: Path) -> dict[str, Any]:
     """The whole scan: its counts and errors."""
     *_, done = _scan_events(root)
-    return {k: done[k] for k in ("scanned", "indexed", "unchanged", "errors")}
+    return {k: done[k] for k in ("scanned", "indexed", "unchanged", "damaged", "errors")}
 
 
 def _scan_stream(root: Path) -> Iterator[str]:
@@ -1741,13 +1747,13 @@ def _scan_job_worker(root: Path):
     def worker(progress) -> dict[str, Any]:
         progress(0.0, "Looking for bags…")
         # ``scanned`` is how many it got to, of ``total`` in the folder.
-        done = {"scanned": 0, "indexed": 0, "unchanged": 0, "errors": [], "total": 0}
+        done = {"scanned": 0, "indexed": 0, "unchanged": 0, "damaged": [], "errors": [], "total": 0}
         for event in _scan_events(root):
             kind = event["event"]
             if kind == "start":
                 done.update(total=event["total"], unchanged=event["unchanged"], scanned=event["unchanged"])
             if kind == "complete":
-                return {**{k: event[k] for k in ("scanned", "indexed", "unchanged", "errors")}, "total": done["total"]}
+                return {**{k: event[k] for k in ("scanned", "indexed", "unchanged", "damaged", "errors")}, "total": done["total"]}
             if kind == "reading":
                 i, total = event["progress"], event["total"]
                 if not progress((i - 1) / total, f"Reading {i} of {total}: {Path(event['file']).name}"):
@@ -1756,6 +1762,8 @@ def _scan_job_worker(root: Path):
                 done["scanned"] = event["progress"]
                 if kind == "indexed":
                     done["indexed"] += 1
+                    if event["damage"]:
+                        done["damaged"].append({"file": event["file"], "damage": event["damage"]})
                 else:
                     done["errors"].append({k: event[k] for k in ("file", "error", "kind")})
         return done

@@ -220,7 +220,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   add.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
-- A damaged bag is reported with the seconds it affects. Exports and syncs
+- A damaged bag is reported with the seconds it affects. `scan` indexes one
+  that reads in part, and `list` and the dashboard mark it. Exports and syncs
   of all topics check an uncompressed bag's checksums too. A missing message
   or a changed time is found in bags without checksums as well, and a cut or
   damaged `.db3` says so.

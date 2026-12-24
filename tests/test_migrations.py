@@ -87,15 +87,15 @@ def test_v0_3_x_database_is_migrated(tmp_db):
     assert "fingerprint" in cols_after
     assert "sha256_full" in cols_after
     assert "sha256" not in cols_after
-    assert "scored_by" in cols_after
+    assert {"scored_by", "damage"} <= cols_after
 
     # The pre-existing row survived the rename.
     row = index.conn.execute(
-        "SELECT path, fingerprint, sha256_full, scored_by FROM bags WHERE id = 1"
+        "SELECT path, fingerprint, sha256_full, scored_by, damage FROM bags WHERE id = 1"
     ).fetchone()
     assert row[0] == "/tmp/old.mcap"
     assert row[1] == "abc123"  # the value moved with the column
-    assert row[2] is None and row[3] is None  # newly added nullable columns
+    assert row[2:] == (None, None, None)  # newly added nullable columns
     index.close()
 
 

@@ -339,9 +339,10 @@ def scan(
 ):
     """Scan a directory for bag files and index them.
 
-    Every bag is read to its end for its health score, so a damaged one is
-    named here and stays out of the index. Ctrl+C stops the scan and keeps
-    the bags indexed so far.
+    Every bag is read to its end for its health score. One with a damaged
+    part is named here and indexed without a score; one that can't be read
+    at all is named and stays out of the index. Ctrl+C stops the scan and
+    keeps the bags indexed so far.
 
     Exits 0 when at least one bag was indexed or the folder holds none, and
     1 when every bag failed. `resurrector health` exits 1 when it can't
@@ -360,7 +361,7 @@ def scan(
     _setup_logging(verbose, log_file)
     import duckdb
 
-    from resurrector.core.exceptions import bag_problem
+    from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_bag
     from resurrector.ingest.scanner import BAG_EXTENSIONS
     from resurrector.cli.formatters import create_progress
@@ -401,9 +402,15 @@ def scan(
             task = progress.add_task("Indexing bags...", total=len(new))
             for scanned_file in new:
                 try:
-                    index_bag(lambda: BagIndex(db, wait_sec=_INDEX_WRITE_WAIT_SEC), scanned_file,
-                              frame_offsets=not skip_frame_index)
+                    _, health = index_bag(lambda: BagIndex(db, wait_sec=_INDEX_WRITE_WAIT_SEC), scanned_file,
+                                          frame_offsets=not skip_frame_index)
                     indexed += 1
+                    if isinstance(health, DamagedBagError):
+                        note = (f"{health.what} The rest of it is indexed, without a health score. "
+                                "Copy the bag again from where it was recorded if you can.")
+                        err_console.print(f"[yellow]{rich_escape(scanned_file.path.name)}: {rich_escape(note)}[/yellow]",
+                                          soft_wrap=True)
+                        _log_to_file(logging.WARNING, f"{scanned_file.path}: {note}")
                 except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
                     raise KeyboardInterrupt from None
                 except Exception as e:
@@ -952,6 +959,9 @@ def list_bags(
         console.print(f"{total} of {indexed} bags match.", highlight=False)
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
+    for b in [b for b in bags if b.get("damage")][:LIST_DAMAGED]:
+        console.print(f"[yellow]{rich_escape(Path(b['path']).name)} is damaged in part: {rich_escape(b['damage'])} "
+                      "The rest of it reads.[/yellow]", highlight=False, soft_wrap=True)
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
@@ -962,6 +972,7 @@ def list_bags(
 
 
 LIST_LIMIT = 100  # rows `resurrector list` shows without --limit
+LIST_DAMAGED = 5  # of them, how many it says the damaged part of
 
 
 def _list_payload(bags: list[dict], total: int) -> dict:
@@ -986,6 +997,7 @@ def _list_payload(bags: list[dict], total: int) -> dict:
         "message_count": b.get("message_count"),
         "topic_count": len(b.get("topics", [])),
         "health_score": b.get("health_score"),
+        "damage": b.get("damage"),
         "tags": [f"{t['key']}:{t['value']}" for t in b.get("tags", [])],
     } for b in bags]
     payload: dict = {"bags": entries, "count": len(entries), "total": total}
@@ -2360,7 +2372,7 @@ def watch(
 
     import duckdb
 
-    from resurrector.core.exceptions import bag_problem
+    from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_holder
     from resurrector.ingest.indexer import index_bag as write_bag
     from resurrector.ingest.scanner import scan_path
@@ -2392,6 +2404,10 @@ def watch(
     def index_bag(scanned) -> None:
         try:
             _, report = write_bag(open_index, scanned)
+            if isinstance(report, DamagedBagError):
+                console.print(f"  Indexed without a health score: [yellow]{rich_escape(report.what)}[/yellow]",
+                              soft_wrap=True)
+                return
             console.print(f"  Indexed: {len(report.topic_scores)} topics, health: ", end="")
             console.print(health_badge(report.score))
         except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
