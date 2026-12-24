@@ -44,9 +44,10 @@ def _play_through(client, topics):
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "subscribe", "topics": topics})
         ws.send_json({"type": "playback_control", "action": "play"})
-        while client.get("/api/status").json()["state"] == "stopped":
-            time.sleep(0.01)
-        while client.get("/api/status").json()["state"] == "playing":
+        # Not "playing, then stopped": a short bag can be over before the first look.
+        give_up = time.monotonic() + 60
+        while (status := client.get("/api/status").json())["state"] != "stopped" or status["progress"] < 1:
+            assert time.monotonic() < give_up, status
             time.sleep(0.02)
         time.sleep(0.2)
         ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})  # answers an error
