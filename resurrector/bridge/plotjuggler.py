@@ -73,7 +73,7 @@ def subscribe_reply(
     schemas, failures = {}, []
     for entry in command.get("topics") or []:
         name = entry.get("name") if isinstance(entry, dict) else entry
-        topic = known.get(name)
+        topic = known.get(name) if isinstance(name, str) else None
         why = "this bridge doesn't have it" if topic is None else problem(topic)
         if why is None:
             # The definition's encoding, not the messages' ("cdr"): it picks

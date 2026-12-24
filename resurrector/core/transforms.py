@@ -518,14 +518,20 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
         True if the message passes the filter, False otherwise.
         Filters that error (missing column, type mismatch) return False
         — fail-closed so a malformed expression doesn't accidentally
-        forward everything.
+        forward everything. :func:`filter_message` says why.
 
     Raises:
         ValueError: For sandbox violations or invalid syntax (caller
             should catch and turn into a 400 / WS error message).
     """
+    return filter_message(msg_data, expr_str)[0]
+
+
+def filter_message(msg_data: dict, expr_str: str) -> tuple[bool, str | None]:
+    """:func:`evaluate_message_filter`, and why the filter can't be applied to
+    this message (None when it can)."""
     if not expr_str or not expr_str.strip():
-        return True  # Empty filter = pass everything
+        return True, None  # Empty filter = pass everything
 
     # Validate AST first — sandbox violations (forbidden names, bad
     # imports, syntax errors) raise ValueError regardless of message
@@ -537,24 +543,22 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
 
     flat: dict = {}
     _flatten_for_filter(msg_data, flat)
-    if not flat:
-        return False  # No fields to filter on; fail closed
+    if not flat:  # fail closed
+        return False, "its messages have no single values to filter by."
 
     safe_globals = {"__builtins__": {}, "pl": pl}
+    df = pl.DataFrame()
     try:
         df = pl.DataFrame([flat])
         expr = eval(compile(tree, "<filter>", "eval"), safe_globals, {})
         result_df = df.select(expr)
-    except Exception:
+    except Exception as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS
         # message. Don't reject the filter — another message on the
         # same topic might have the referenced column.
-        return False
+        return False, _expression_problem(e, df)
 
     if result_df.height == 0 or result_df.width == 0:
-        return False
-    val = result_df.to_series(0)[0]
-    if val is None:
-        return False
-    return bool(val)
+        return False, None
+    return bool(result_df.to_series(0)[0]), None

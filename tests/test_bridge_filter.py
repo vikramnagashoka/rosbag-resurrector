@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from resurrector.core.transforms import evaluate_message_filter
+from resurrector.core.transforms import evaluate_message_filter, filter_message
 
 
 class TestEvaluateMessageFilter:
@@ -91,3 +91,14 @@ class TestBridgeWSFilterIntegration:
         """A malicious or malformed filter raises ValueError; bridge should NACK."""
         with pytest.raises(ValueError):
             evaluate_message_filter({}, "__import__('os').system('whoami')")
+
+
+@pytest.mark.parametrize("msg, expr, says", [
+    ({"data": 1.0}, "pl.col('nope') > 1", "there's no column 'nope' here. It has data."),
+    ({"data": 1.0}, "pl.col('data') > 'a'", "string"),
+    ({"points": [1, 2]}, "pl.col('points') > 1", "no single values"),
+])
+def test_why_a_filter_does_not_fit(msg, expr, says):
+    passes, why = filter_message(msg, expr)
+    assert not passes and says in why
+    assert filter_message({"data": 1.0}, "pl.col('data') > 5") == (False, None), "a no isn't a problem"

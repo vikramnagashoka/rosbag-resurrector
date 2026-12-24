@@ -116,6 +116,54 @@ class TestWhatAClientGets:
                     pass
         assert message["kind"] == "unknown_topic" and message["details"][0]["topic"] == "/nope"
 
+    @pytest.mark.parametrize("odd, says", [
+        ('{"command": "subscribe", "topics": 5}', "topics is a list"),
+        ('{"command": "unsubscribe", "topics": 5}', "topics is a list"),
+        ('{"command": "subscribe", "topics": [{"name": ["x"]}]}', "doesn't have it"),
+        (b"\x00\xff", "a command is a JSON object"),
+        ("not JSON", "a command is a JSON object"),
+        ("[" * 100_000, "a command is a JSON object"),
+        ('{"type": "playback_control", "action": "seek", "timestamp": ' + "9" * 400 + "}", "too large"),
+    ])
+    def test_an_odd_command_is_answered_and_the_next_one_works(self, test_bag, odd, says):
+        # Would catch: the connection closed with 1011 and no reason given.
+        with TestClient(create_bridge_app(bag_path=test_bag)) as client:
+            with client.websocket_connect("/ws") as ws:
+                (ws.send_bytes if isinstance(odd, bytes) else ws.send_text)(odd)
+                while says not in (answer := ws.receive_text()):
+                    assert '"topics"' in answer, answer
+                ws.send_text('{"command": "heartbeat", "id": "after"}')
+                while '"after"' not in ws.receive_text():
+                    pass
+
+    def test_a_command_in_a_binary_frame_is_a_command(self, test_bag):
+        # Would catch: json.dumps(...).encode(), or orjson, cut off with 1011.
+        with TestClient(create_bridge_app(bag_path=test_bag)) as client:
+            with client.websocket_connect("/ws") as ws:
+                ws.send_bytes(b'{"type": "subscribe", "topics": ["/nope"]}')
+                while (message := ws.receive_json()).get("type") != "error":
+                    pass
+        assert message["kind"] == "unknown_topic"
+
+    def test_a_filter_that_does_not_fit_the_messages_is_named_once(self, test_bag):
+        # Would catch: a misspelled field accepted, then silence.
+        topic, bad = "/imu/data", "pl.col('linear_acceleration.w') > 1"
+        with TestClient(create_bridge_app(bag_path=test_bag, speed=20)) as client:
+            messages, notes, errors = [], [], []
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json({"type": "subscribe", "topics": [topic], "filters": {topic: bad}})
+                ws.send_json({"type": "playback_control", "action": "play"})
+                while client.get("/api/status").json()["progress"] < 1:
+                    time.sleep(0.02)
+                time.sleep(0.2)
+                ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})
+                while (message := ws.receive_json()).get("kind") != "playback_control":
+                    (errors if message.get("type") == "error" else notes if "type" in message else messages).append(message)
+        assert messages == []
+        [error] = errors
+        assert error["kind"] == "filter_failed" and error["details"][0]["topic"] == topic
+        assert "no column 'linear_acceleration.w' here. Did you mean linear_acceleration." in error["details"][0]["reason"]
+
     def test_autoplay(self, test_bag):
         with TestClient(create_bridge_app(bag_path=test_bag, autoplay=True)) as client:
             assert client.get("/api/status").json()["state"] == "playing"

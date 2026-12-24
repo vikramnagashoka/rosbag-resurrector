@@ -135,6 +135,10 @@ class _Client:
         self.excluded: set[str] = set()
         # Per-topic Polars filter expressions, validated at subscribe time.
         self.filters: dict[str, str] = {}
+        # Those that turned out not to fit a topic's messages, and what to
+        # tell the client about it, once.
+        self.unfit: set[tuple[str, str]] = set()
+        self.problems: list[dict[str, str]] = []
         self.plotjuggler = False
         self.plotjuggler_time = plotjuggler.ForwardClock()
         self.paused = False
@@ -149,11 +153,14 @@ class _Client:
             return False
         expr = self.filters.get(msg.topic)
         if expr:
-            from resurrector.core.transforms import evaluate_message_filter
-            try:
-                if not evaluate_message_filter(msg.data, expr):
-                    return False
-            except ValueError:  # already refused at subscribe time
+            from resurrector.core.transforms import filter_message
+
+            passes, problem = filter_message(msg.data, expr)
+            if problem and (msg.topic, expr) not in self.unfit:
+                self.unfit.add((msg.topic, expr))
+                self.problems.append({"topic": msg.topic, "reason": f"The filter {expr!r} can't be applied, so "
+                                      f"messages are held back: {problem}"})
+            if not passes:
                 return False
         return self.rate_cap.allows(msg.topic, now)
 
@@ -581,6 +588,9 @@ class BridgeServer:
                 else:
                     for m in batch:
                         await ws.send_text(m.payload)
+                if client.problems:
+                    problems, client.problems = client.problems, []
+                    await ws.send_text(json.dumps({"type": "error", "kind": "filter_failed", "details": problems}))
                 if client.topics_seen != self._topics_version and not client.plotjuggler:
                     client.topics_seen = self._topics_version
                     await ws.send_text(json.dumps(encode_topics_message(self.available_topics())))
@@ -611,13 +621,16 @@ class BridgeServer:
 
         async def receive_loop():
             while True:
-                try:
-                    command = json.loads(await ws.receive_text())
-                except json.JSONDecodeError:
-                    continue
+                message = await ws.receive()
+                if message["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+                try:  # as text or as bytes, which some JSON libraries write
+                    command = json.loads(message.get("text") or message.get("bytes") or "")
+                except (ValueError, RecursionError):
+                    command = None
                 if not isinstance(command, dict):
-                    continue
-                if "command" in command:
+                    reply = _invalid_command('a command is a JSON object, such as {"type": "subscribe", "topics": []}')
+                elif "command" in command:
                     reply = self._plotjuggler_command(client, command)
                 else:
                     reply = await self._client_command(client, command)
@@ -659,8 +672,7 @@ class BridgeServer:
         for the client when something about it is wrong."""
         kind, topics, filters = cmd.get("type"), cmd.get("topics") or [], cmd.get("filters") or {}
         if not isinstance(topics, list) or not isinstance(filters, dict):
-            return {"type": "error", "kind": "invalid_command", "details": [
-                {"reason": 'topics is a list of names and filters an object of {"/topic": "expression"}'}]}
+            return _invalid_command('topics is a list of names and filters an object of {"/topic": "expression"}')
         topics = [t for t in topics if isinstance(t, str)]
         if kind == "subscribe":
             # Optional per-topic filter expressions.
@@ -674,6 +686,7 @@ class BridgeServer:
             client.topics = set(topics) or None
             client.excluded.clear()
             client.filters.update(filters)
+            client.unfit.clear()  # asked again, told again
             logger.info("Client %s subscribed to %s (filters: %d)",
                         client.id, topics or "all", len(client.filters))
             if self._playback:  # in live mode a topic can still appear
@@ -702,7 +715,7 @@ class BridgeServer:
                     await self.seek(float(cmd.get("timestamp", 0)))
                 elif action == "speed":
                     await self.set_speed(float(cmd.get("value", 1.0)))
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, OverflowError) as e:
                 return {"type": "error", "kind": "playback_control",
                         "details": [{"action": action, "reason": str(e)}]}
         return None
@@ -720,6 +733,8 @@ class BridgeServer:
                 if why := plotjuggler.problem(topic):
                     logger.warning("%s isn't offered to PlotJuggler: %s.", topic.name, why)
         name = cmd.get("command")
+        if not isinstance(cmd.get("topics") or [], list):
+            return plotjuggler.reply(cmd, "error", message="topics is a list of names.")
         if name == "get_topics":
             return plotjuggler.topics_reply(cmd, self.topic_infos())
         if name == "subscribe":
@@ -734,6 +749,10 @@ class BridgeServer:
         elif name != "heartbeat":
             return plotjuggler.reply(cmd, "error", message=f"This bridge has no command {name!r}.")
         return plotjuggler.reply(cmd)
+
+
+def _invalid_command(reason: str) -> dict[str, Any]:
+    return {"type": "error", "kind": "invalid_command", "details": [{"reason": reason}]}
 
 
 def _invalid_filters(filters: dict[str, Any]) -> list[tuple[str, str]]:
