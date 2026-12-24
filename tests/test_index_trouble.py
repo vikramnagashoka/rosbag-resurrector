@@ -248,3 +248,31 @@ def test_the_command_that_upgrades_duckdb_fits_the_install(kind, command, monkey
     assert got is None if command is None else got.split()[-len(command):] == command, got
     _, fix = indexer.index_problem(tmp_path / "index.db", duckdb.IOException(NEWER))
     assert ("pass another index with --db" in fix) == (command is None), fix
+
+
+def test_threads_that_open_a_new_index_together(tmp_path):
+    # Would catch: a new dashboard's first page, whose requests each opened the new index: "Catalog
+    # write-write conflict", "Unique file handle conflict", then 'no column "sha256"' for a while.
+    from resurrector.core.dataset import DatasetManager
+
+    path, failed = tmp_path / "new.db", []
+
+    def use():
+        for _ in range(15):
+            try:
+                index = BagIndex(path)
+                index.list_bags()
+                index.close()
+                datasets = DatasetManager(path)
+                datasets.list_datasets()
+                datasets.close()
+            except Exception as e:
+                failed.append(repr(e)[:120])
+
+    threads = [threading.Thread(target=use) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not failed, failed[:3]
+    index = BagIndex(path)
+    assert index.conn.execute("SELECT count(*) FROM _meta").fetchone() == (1,)
+    index.close()

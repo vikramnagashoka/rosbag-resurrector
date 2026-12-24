@@ -303,13 +303,16 @@ _index_no_wait_until = 0.0
 
 def _open_index_db(cls):
     """``cls`` (BagIndex, DatasetManager) on this dashboard's index."""
+    from resurrector.ingest.indexer import index_holder
+
     global _index_no_wait_until
     db_path = os.environ.get("RESURRECTOR_DB_PATH")
     wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
     try:
         return cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
-    except duckdb.Error:
-        _index_no_wait_until = time.monotonic() + 5.0
+    except duckdb.Error as e:
+        if index_holder(e):
+            _index_no_wait_until = time.monotonic() + 5.0
         raise
 
 

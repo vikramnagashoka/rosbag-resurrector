@@ -86,6 +86,12 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
     return "it's damaged", f"Build it again, without its tags, notes and datasets: {rebuild}"
 
 
+# Held to open, set up or close an index. The threads of a process share DuckDB's
+# open file: one that opens it while another closes it gets "Unique file handle
+# conflict", and two that make the tables at once leave them half made.
+index_lock = threading.Lock()
+
+
 def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
     """``duckdb.connect``, trying again for ``wait_sec`` while another process
     has the file open. DuckDB lets one process at a time open it for writing,
@@ -95,7 +101,8 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
     is_new = not path.exists()
     while True:
         try:
-            return duckdb.connect(str(path), read_only=read_only)
+            with index_lock:
+                return duckdb.connect(str(path), read_only=read_only)
         except duckdb.IOException as e:
             holder, waited = index_holder(e), time.monotonic() - start
             if holder is None and is_new:
@@ -111,7 +118,8 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
 
 def _remove_index(path: Path) -> None:
     for p in (path, Path(f"{path}.wal")):
-        p.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            p.unlink()
 
 
 def index_bag(
@@ -186,14 +194,15 @@ class BagIndex:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = connect_index(self.db_path, wait_sec=wait_sec)
-        is_new = self.conn.execute("SELECT 1 FROM duckdb_tables() LIMIT 1").fetchone() is None
-        try:
-            self._init_schema()
-        except BaseException:
-            self.conn.close()
-            if is_new:  # as in connect_index
-                _remove_index(self.db_path)
-            raise
+        with index_lock:
+            is_new = self.conn.execute("SELECT 1 FROM duckdb_tables() LIMIT 1").fetchone() is None
+            try:
+                self._init_schema()
+            except BaseException:
+                self.conn.close()
+                if is_new:  # as in connect_index
+                    _remove_index(self.db_path)
+                raise
 
     def _init_schema(self):
         """Create tables if they don't exist, then apply any pending migrations.
@@ -993,7 +1002,7 @@ class BagIndex:
 
     def close(self):
         """Close the database connection."""
-        with self._lock:
+        with self._lock, index_lock:
             self.conn.close()
 
 
