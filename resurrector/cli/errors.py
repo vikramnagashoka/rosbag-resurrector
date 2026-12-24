@@ -15,6 +15,7 @@ import errno
 import os
 import shlex
 import struct
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,12 @@ _ONLY_WHEN_WRITING = (errno.EROFS, errno.ENOSPC, errno.EDQUOT, errno.EEXIST)
 
 def debug() -> bool:
     return os.environ.get(DEBUG_ENV, "").strip().lower() not in ("", "0", "false", "no")
+
+
+def show_traceback(e: BaseException) -> None:
+    """Where ``e`` came from, on stderr, when RESURRECTOR_DEBUG asks for it."""
+    if debug():
+        traceback.print_exception(type(e), e, e.__traceback__)
 
 
 def os_reason(e: OSError) -> str:

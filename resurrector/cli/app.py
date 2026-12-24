@@ -73,12 +73,15 @@ class App(typer.Typer):
         def decorate(fn: Callable) -> Callable:
             @functools.wraps(fn)  # Typer reads the options from fn's signature
             def run(*a: Any, **kw: Any) -> Any:
-                from resurrector.cli.errors import debug
+                from resurrector.cli.errors import debug, show_traceback
 
                 kw = {name: _expanded(value) for name, value in kw.items()}
                 try:
                     return fn(*a, **kw)
-                except _ON_PURPOSE:
+                except _ON_PURPOSE as e:
+                    # An error the command said in a line itself. Not Ctrl+C (130) or a usage error.
+                    if isinstance(e, typer.Exit) and 0 < e.exit_code < 128:
+                        show_traceback(e)
                     raise
                 except Exception as e:
                     if debug() or (isinstance(e, OSError) and e.errno == errno.EPIPE):

@@ -74,9 +74,12 @@ def cant_write(output: Path, e: OSError, option: str = "-o") -> str:
     """Why ``output`` couldn't be written, and what to do."""
     if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
         return f"Can't write to {output}: the disk is full. Free some space, or choose another place with {option}."
-    # The folder that refused, not the hidden one inside it.
+    # The folder that refused, not the hidden one inside it. A single file is
+    # written beside the output first, as .run.mcap.partial or .run.partial.mp4.
     named = Path(os.fsdecode(e.filename)) if isinstance(e.filename, (str, bytes)) else output
-    where = output if ".resurrector-partial-" in str(named) else named
+    hidden = ".resurrector-partial-" in str(named) or (
+        named.parent == output.parent and named.name.startswith(f".{output.stem}."))
+    where = output if hidden else named
     return f"Can't write to {where}: {os_reason(e)}. Choose another place with {option}."
 
 

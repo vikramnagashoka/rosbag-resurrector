@@ -70,12 +70,12 @@ def panel(content: Any, title: str) -> Panel:
     return Panel(content, title=title, border_style="blue", expand=console.to_terminal)
 
 
-def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: int):
-    """Print a formatted bag info summary."""
+def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: int, name: str | None = None):
+    """Print a formatted bag info summary, under ``name`` when it isn't the file's own."""
     # Header
     console.print()
     console.print(panel(
-        f"[bold]{escape(metadata.path.name)}[/bold]\n"
+        f"[bold]{escape(name or metadata.path.name)}[/bold]\n"
         f"Health: {_score_text(health.score)} | "
         f"Duration: [cyan]{metadata.duration_sec:.1f}s[/cyan] | "
         f"Size: [cyan]{format_size(file_size)}[/cyan] | "

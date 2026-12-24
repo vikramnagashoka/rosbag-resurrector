@@ -14,7 +14,7 @@ from rich.markup import escape as rich_escape
 
 from resurrector.cli.app import App
 from resurrector.cli.console import Console
-from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason
+from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import file_to_write, writing
@@ -91,13 +91,23 @@ def _try_bag(path: Path, use=None):
         bf.metadata  # reads the MCAP summary, where an unreadable file fails
         return (use(bf) if use else bf), ""
     except (FileNotFoundError, ResurrectorError) as e:  # these name the bag themselves
+        show_traceback(e)
         return None, str(e)
     except (NotImplementedError, ValueError) as e:
         # Already says what's wrong (an unsupported extension, a folder).
+        show_traceback(e)
         return None, f"Can't read {path}: {e}"
     except OSError as e:
         # Permission denied: name the file, which may be inside a bag folder.
+        show_traceback(e)
         return None, f"Can't read {e.filename or path}: {_os_reason(e)}"
+
+
+def _title(path: Path, bf) -> str:
+    """The name of the bag asked for: ``run.bag``, not its MCAP copy ``run.bag.mcap``."""
+    from resurrector.ingest.convert import needs_conversion
+
+    return path.resolve().name if needs_conversion(path) else bf.metadata.path.name
 
 
 def _say_skipped(p: Path, e: OSError) -> None:
@@ -377,6 +387,7 @@ def scan(
                                           "run it again for the rest.[/yellow]")
                         raise typer.Exit(1)
                     failed += 1
+                    show_traceback(e)
                     err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
                                       f"{rich_escape(bag_problem(e))}[/red]")
                     _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
@@ -435,7 +446,7 @@ def info(
         emit_json(_info_payload(path, whole=not is_stdout(json_output))[0], json_output, "Bag info")
         return
     health = bf.health_report()
-    print_bag_info(bf.metadata, health, recording_size(bf.path))
+    print_bag_info(bf.metadata, health, recording_size(bf.path), _title(path, bf))
     info_note(bf.undecodable_topics())
 
 
@@ -2121,7 +2132,7 @@ def quicklook(
     badge = health_badge(health.score)
     console.print()
     header = Text()
-    header.append(f"  {meta.path.name}\n", style="bold")
+    header.append(f"  {_title(path, bf)}\n", style="bold")
     header.append(f"  Health: ", style="dim")
     header.append_text(badge)
     header.append(
@@ -2304,6 +2315,7 @@ def watch(
             if about_the_index(e):  # damaged, or on a full disk: reading the bags again won't help
                 raise _stop(f"Stopped watching. Can't write to the index: {index_trouble(db, e)} "
                             "Then start this again: it picks up what it missed.")
+            show_traceback(e)
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]")
 
     def up_to_date(scanned) -> bool:
@@ -2749,6 +2761,10 @@ def dataset_list(
     mgr.close()
 
 
+# What --video writes; "" is a folder.
+VIDEO_ENDINGS = ("", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".mpg", ".mpeg")
+
+
 @app.command(name="export-frames")
 def export_frames_cmd(
     path: Annotated[Path, typer.Argument(
@@ -2829,6 +2845,10 @@ def export_frames_cmd(
     if fps is not None and not video:
         err_console.print("[red]--fps sets a video's speed; add --video, or use --every-n to thin the frames.[/red]")
         raise typer.Exit(1)
+
+    # OpenCV answers another ending with its own assertion failure on stderr.
+    if video and output.suffix.lower() not in VIDEO_ENDINGS:
+        raise _stop(f"Can't write a video as {output.suffix}: {output}. Give the file an .mp4 name.")
 
     exporter = Exporter()
     try:
@@ -2989,6 +3009,7 @@ def index_frames_cmd(
                 raise typer.Exit(1)
             except Exception as e:
                 failed += 1
+                show_traceback(e)
                 why = index_trouble(db, e) if isinstance(e, duckdb.Error) else str(e)
                 err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
                 continue

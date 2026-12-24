@@ -256,6 +256,23 @@ class TestErrors:
         monkeypatch.setenv("RESURRECTOR_DEBUG", "1")
         assert isinstance(fail(KeyError("name")).exception, KeyError)
 
+    @pytest.mark.parametrize("args,cause", [
+        (("info", "{junk}"), "parser.py"), (("scan", "{junk}", "--db", "{tmp}/i.db"), "parser.py"),
+        (("export", "{bag}", "-t", "/nope", "-o", "{tmp}/out"), "in export\n"),
+        (("list", "--db", "{tmp}/nope.db"), "in _open_db\n"),
+    ])
+    def test_debug_shows_it_for_errors_a_command_words_itself(self, tmp_path, monkeypatch, args, cause):
+        # Would catch: RESURRECTOR_DEBUG=1 changing nothing for most errors, the ones said in one line.
+        junk = tmp_path / "junk.mcap"
+        junk.write_text("junk")
+        args = [a.format(junk=junk, bag=_bag(tmp_path / "a.mcap"), tmp=tmp_path) for a in args]
+        plain = _run(*args)
+        assert plain.exit_code == 1 and "Traceback" not in plain.output
+        monkeypatch.setenv("RESURRECTOR_DEBUG", "1")
+        r = _run(*args)
+        assert r.exit_code == 1 and "Traceback" in r.stderr and cause in r.stderr
+        assert plain.stderr.splitlines()[-1] in r.stderr and "Traceback" not in r.stdout
+
     def test_ctrl_c_and_exit_codes_pass_through(self, fail):
         # Control: these aren't errors to explain.
         import typer
@@ -274,6 +291,49 @@ class TestErrors:
         r = _run(*[a.format(bag=bag) for a in command], "--db", db)
         assert r.exit_code == 1 and str(db) in r.stderr and "resurrector scan FOLDER" in r.stderr
         assert len(r.stderr.strip().splitlines()) == 1 and "Traceback" not in r.output
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write to")
+@pytest.mark.parametrize("args", [
+    ("demo", "-o", "{out}/d.mcap"), ("report", "{bag}", "-o", "{out}/r.html"),
+    ("export-frames", "{bag}", "-t", "/camera/rgb", "--video", "-o", "{out}/v.mp4"),
+    ("scan", "{bag}", "--db", "{out}/i.db"),
+], ids=lambda a: a[0])
+def test_a_folder_that_cant_be_written_to(tmp_path, args):
+    # Would catch: a hidden temporary name (.d.mcap.21d4aad5.tmp) that nobody asked for, "Give the
+    # file an .mp4 name" for v.mp4, and DuckDB's own text.
+    if "--video" in args:
+        pytest.importorskip("cv2")
+    bag, out = generate_bag(tmp_path / "run.mcap", BagConfig(duration_sec=0.3)), tmp_path / "ro"
+    out.mkdir()
+    out.chmod(0o555)
+    try:
+        r = _run(*[a.format(bag=bag, out=out) for a in args])
+    finally:
+        out.chmod(0o755)
+    assert r.exit_code == 1 and f"{args[-1].format(out=out)}: permission denied. " in r.stderr, r.output
+    assert "/." not in r.stderr.replace("/..", "") and list(out.iterdir()) == []
+
+
+def test_a_video_name_opencv_doesnt_know(tmp_path):
+    # Would catch: OpenCV's "Assertion failed" on the terminal before our line. It writes to the
+    # process's own stderr, hence the subprocess.
+    pytest.importorskip("cv2")
+    bag = generate_bag(tmp_path / "run.mcap", BagConfig(duration_sec=0.3))
+    r = subprocess.run([sys.executable, "-m", "resurrector", "export-frames", str(bag), "-t", "/camera/rgb",
+                        "--video", "-o", "e.xyz"], capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 1 and r.stderr == "Can't write a video as .xyz: e.xyz. Give the file an .mp4 name.\n"
+
+
+@pytest.mark.parametrize("command", ["info", "quicklook"])
+def test_a_converted_recording_goes_by_its_own_name(tmp_path, command):
+    # Would catch: `info run.bag` titled run.bag.mcap, a file the user never made.
+    copy = _bag(tmp_path / "run.bag.mcap")
+    (tmp_path / "run.bag").write_bytes(b"#ROSBAG V2.0\n")
+    times = os.stat(copy)
+    os.utime(tmp_path / "run.bag", ns=(times.st_atime_ns, times.st_mtime_ns))  # the copy is up to date
+    r = _run(command, tmp_path / "run.bag")
+    assert r.exit_code == 0 and "run.bag " in r.stdout and "run.bag.mcap" not in r.stdout, r.output
 
 
 def test_dashboard_on_a_busy_port(monkeypatch):

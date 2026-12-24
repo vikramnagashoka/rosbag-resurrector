@@ -63,6 +63,8 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
                 "Try again when it's done, or pass another index with --db.")
     if re.search(r"(?i)no space left|not enough space on the disk|quota exceeded", text):
         return "the disk is full", "Free some space, or pass an index on another disk with --db."
+    if refused := re.search(r"(?i)permission denied|read-only file system", text):
+        return refused[0].lower(), "Pass an index in a folder you can write to with --db."
     if path.is_dir():
         return "it's a folder", f"Pass an index file with --db, e.g. --db {shlex.quote(str(path / 'index.db'))}."
     if "version number" in text:
