@@ -235,11 +235,10 @@ corrupts the dashboard's index.
 
 ## What I'd do differently
 
-- **Most long operations are still request-bound.** The API can scan in a
-  background job (`POST /api/jobs/scan`), but the dashboard's own scans and
-  exports run inside HTTP requests. Moving them to jobs is the next
-  structural change.
-- **`dashboard/api.py` is a ~3,300-line monolith.** Splitting it is cosmetic
+- **Exports are still request-bound.** The dashboard scans in a background
+  job (`POST /api/jobs/scan`) with progress and a stop button, but its exports
+  run inside HTTP requests. Moving them to jobs is the next structural change.
+- **`dashboard/api.py` is a 3,600-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
 - **The query sandbox is per-topic.** Free-form Polars expressions operate on

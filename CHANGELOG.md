@@ -131,17 +131,20 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - Statistics cover every message, small topics are drawn exactly as
   recorded, and a missing value is a gap in the line.
-- Notebooks, cells and folders are kept in the browser. The Share link
-  holds the notebook, and the command bar runs what you type.
+- Notebooks, cells and folders are kept in the browser, and can be renamed
+  and filtered. The Share link holds the notebook, and the command bar runs
+  what you type.
 - Explorer has Reset zoom, a topic filter and keyboard selection. Sync
   tables show every column, exact timestamps and where a value is held.
 - An export, a trim and a dataset export say which topics had no messages,
   which fields a table can't hold and what to use for them, whether they
-  replaced an earlier export, and what was rounded.
+  replaced an earlier export or went beside one, and what was rounded.
 - Datasets are made, filled and exported on the page: pick bags and topics
   for a new version, and see what each version holds.
+- A topic of text shows its messages, in the notebook and the Explorer.
 - Plot lines break where a topic was silent, and so does a line around a
-  damaged part of a bag; the rest is drawn.
+  damaged part of a bag; the rest is drawn. A health finding's time opens a
+  plot of that moment.
 - Derived series follow the zoom and can be removed. The Explorer's address
   keeps the topic and the zoom, and a drag on the message ribbon zooms.
 - The notebook's sync cell has method, tolerance and anchor controls, and
@@ -170,7 +173,12 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 
 - RLDS exports hold one episode per bag and keep each field's type.
 - `export --start` and `--end` export part of a bag. `--task` and
-  `--action-topic` set the LeRobot and RLDS fields.
+  `--action-topic` set the LeRobot and RLDS fields; at least one other topic
+  has to be the observation.
+- A LeRobot dataset skips a bag with no messages and names it, and names the
+  fields with NaN or infinity in them.
+- A dataset version exports from any folder, also when its bags were added
+  with relative paths or have moved since the last scan.
 - `dataset delete`, `dataset export --overwrite` and
   `--skip-undecodable`. Topics and bags are checked when you add a version.
   A bag whose size or first megabyte changed since is refused, and one that
@@ -190,7 +198,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   Publishing again removes the files an earlier publish put there that the
   dataset no longer has, and nothing else.
 - A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
-  partial files.
+  partial files. If a file can't be moved into place, the earlier export
+  comes back. A video is read back before it counts as written.
 
 ### Bag files
 
@@ -298,7 +307,7 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   the number of `unchanged` bags. An index that can't be used is a 503.
 - Exports and trims answer 409 with `kind: output_in_use` when they would
   replace another file; `overwrite` goes ahead. They return
-  `skipped_topics`, `fields_left_out`, `replaced` and `notes`.
+  `skipped_topics`, `fields_left_out`, `replaced`, `beside` and `notes`.
 - Health issues have `start_sec` and `end_sec` from the bag's start.
 - `/api/system/paths` adds `cli_command` and `cli_shell`; capabilities add
   `install_note` and `restart_applies`; export presets add `install_fixes`.
