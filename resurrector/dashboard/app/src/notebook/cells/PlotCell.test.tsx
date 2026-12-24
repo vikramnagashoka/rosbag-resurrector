@@ -76,18 +76,19 @@ it('says why the value can’t be read', async () => {
   expect(shown()).toBe('—')
 })
 
-it('draws a bag that was replaced again, and says so', async () => {
+it('draws a bag that was replaced again, and tells the page', async () => {
   // Would catch: 1002 in the legend of a line that ends at 0.9, from the
   // recording that took the file's place.
   const get = series({})
   vi.spyOn(api, 'getValueAt').mockResolvedValue({ topic: '/sine', t_sec: 1.4, values: { data: 1002 }, file: '2' })
-  render(<PlotCell bagId={1} topic="/sine" cursor={1.4} />)
+  const onOtherFile = vi.fn()
+  render(<PlotCell bagId={1} topic="/sine" cursor={1.4} onOtherFile={onOtherFile} />)
   await wait(20)
-  expect(document.body.textContent).not.toContain('replaced')
+  expect(onOtherFile).not.toHaveBeenCalled()
   series({ file: '2', series: { data: { t: [0, 1, 2, 3, 600], v: [1000, 1001, 1003, 1002, 1009] } } })
   for (let i = 0; i < 4; i++) await wait(100)   // the answer, the plot, its answer
   expect(get).toHaveBeenCalledTimes(2)
   expect(document.querySelector('.nb-chart-y')!.textContent).toBe('1,009')
   expect(shown()).toBe('1,002')
-  expect(screen.getByRole('status').textContent).toContain('The bag file was replaced while this page was open')
+  expect(onOtherFile).toHaveBeenCalledTimes(1)
 })

@@ -524,15 +524,16 @@ def _search_or_400(index, query: str) -> list[dict[str, Any]]:
 
 def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bag records with what a list of them shows besides: ``label``, a name no
-    other indexed bag has, ``missing``, whether the file is gone, and ``changed``, whether
-    it isn't the one that was scanned."""
+    other indexed bag has, ``missing``, whether the file is gone, ``changed``, whether
+    it isn't the one that was scanned, and ``file``, its version now."""
     from resurrector.core.cross_bag import unique_labels
+    from resurrector.dashboard.cache import file_version
     from resurrector.ingest.indexer import has_changed, is_missing
 
     paths = index.bag_paths()
     labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
     return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"]),
-             "changed": has_changed(bag)} for bag in bags]
+             "changed": has_changed(bag), "file": file_version(bag["path"])} for bag in bags]
 
 
 @app.get("/api/bags")
@@ -873,7 +874,7 @@ def get_topic_data(
     )
 
     bag = _indexed_bag(bag_id)
-    file = str(file_version(bag["path"]))  # before the read: a file replaced during it counts as another
+    file = file_version(bag["path"])  # before the read: a file replaced during it counts as another
 
     from resurrector.core.bag_frame import BagFrame
     topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
@@ -1098,7 +1099,7 @@ def get_value_at(
         parts = []
     ts = nearest(t for t in parts if t is not None)
     if ts is None:
-        return {"topic": topic, "t_sec": None, "values": {}, "file": str(file_version(bag["path"]))}
+        return {"topic": topic, "t_sec": None, "values": {}, "file": file_version(bag["path"])}
     message = TopicView(bf.path, topic, view._topic_info, ts, ts + 1)  # noqa: SLF001
     try:
         lines = stream_series(message.iter_chunks(), max_points=1, time_range=(ts, ts), message_count=1)
@@ -1108,7 +1109,7 @@ def get_value_at(
         "topic": topic,
         "t_sec": bag_seconds(ts, start_ns),
         "values": {col: json_floats(v[-1:])[0] for col, (_, v) in lines.items()},
-        "file": str(file_version(bag["path"])),
+        "file": file_version(bag["path"]),
     }
 
 
@@ -2000,6 +2001,7 @@ def get_frame_image(
     from resurrector.ingest.frame_index import (
         get_frame_timestamp, read_single_frame,
     )
+    from resurrector.ingest.indexer import has_changed
 
     index = _get_index()
     try:
@@ -2034,9 +2036,12 @@ def get_frame_image(
                 topic_name, frame_index, index.count_frames(bag_id, topic_name), topic_info["message_count"]))
 
         try:
-            arr, _ = read_single_frame(bag["path"], topic_name, ts)
+            arr, at = read_single_frame(bag["path"], topic_name, ts)
         except UnsupportedImageEncodingError as e:
             raise HTTPException(422, str(e)) from e
+        if at != ts and has_changed(bag):
+            raise HTTPException(409, f"This file changed since its last scan, and frame {frame_index} of the old one isn't "
+                                     f"in it. Scan it again.")
         if arr is None:
             raise HTTPException(
                 422, f"Frame {frame_index} on '{topic_name}' is damaged and doesn't decode. The frames next to it may.",

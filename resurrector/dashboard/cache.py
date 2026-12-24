@@ -57,12 +57,15 @@ set_topic_cache = _topic_cache.set
 clear_topic_cache = _topic_cache.clear
 
 
-def file_version(bag_path: str | Path) -> int:
-    """Changes whenever the bag file does; -1 when there is none."""
+def file_version(bag_path: str | Path) -> str:
+    """Another one whenever the bag file, or one of a rosbag2 folder's, is
+    written; "" when there is none."""
+    from resurrector.ingest.scanner import recording_mtime_ns, recording_size
+
     try:
-        return Path(bag_path).stat().st_mtime_ns
-    except OSError:
-        return -1
+        return f"{recording_mtime_ns(Path(bag_path))}-{recording_size(Path(bag_path))}"
+    except (OSError, ValueError):  # ValueError: a recording folder without its files
+        return ""
 
 
 def topic_cache_key(

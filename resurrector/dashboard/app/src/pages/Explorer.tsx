@@ -12,6 +12,7 @@ import SceneViewer from '../components/SceneViewer'
 import ErrorBoundary from '../components/ErrorBoundary'
 import BookmarkDialog from '../components/BookmarkDialog'
 import BookmarksPanel from '../components/BookmarksPanel'
+import ChangedBag from '../components/ChangedBag'
 import DensityRibbon from '../components/DensityRibbon'
 import TransformEditor from '../components/TransformEditor'
 import TrimExportPopover from '../components/TrimExportPopover'
@@ -20,6 +21,7 @@ import ExplainPanel from '../components/ExplainPanel'
 import PageProblem from '../components/PageProblem'
 import { api, Annotation, Bag, bagLabel, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useBagNow } from '../lib/useBagNow'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
@@ -57,6 +59,7 @@ export default function Explorer() {
   const { id } = useParams<{ id: string }>()
   const { data: bag, problem, retry } = useLoad(() => api.getBagAt(id), [id])
   useTitle(bag && bagLabel(bag))
+  useBagNow(bag, retry)
 
   if (problem) return <PageProblem title="Can't open this bag" message={problem} onRetry={retry} />
   if (!bag) return <p style={{ color: '#8b949e' }}>Loading...</p>
@@ -69,10 +72,10 @@ export default function Explorer() {
       />
     )
   }
-  return <BagExplorer key={bag.id} bag={bag} />
+  return <BagExplorer key={bag.id} bag={bag} onScanned={retry} />
 }
 
-function BagExplorer({ bag }: { bag: Bag }) {
+function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   const bagId = bag.id
   const toast = useErrorToast()
   // What the address opens: a topic, a window of it (start, end), or one
@@ -264,6 +267,9 @@ function BagExplorer({ bag }: { bag: Bag }) {
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
             {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
+          {bag.changed && (
+            <ChangedBag bag={bag} onScanned={onScanned} style={{ color: '#d29922', fontSize: '14px', marginTop: '4px' }} />
+          )}
           {bag.damage && (
             <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>
               Damaged in part: {bag.damage} The rest of it reads.

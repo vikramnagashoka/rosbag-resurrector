@@ -17,6 +17,7 @@ from resurrector.dashboard.api import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
+from tests.fixtures.odd_bags import write_odd_bags
 from tests.fixtures.run_bags import T0, write_run
 
 
@@ -250,3 +251,64 @@ def test_health_issues_are_timed_from_the_start_of_the_bag(client, tmp_path):
     assert gap["start_sec"] == pytest.approx(4.9, abs=0.01)
     assert gap["start_time"] == pytest.approx(T0 / 1e9 + 4.9, abs=0.01)
     assert gap["end_sec"] is None or gap["end_sec"] == pytest.approx(8.0, abs=0.01)
+
+
+@pytest.fixture
+def takes(tmp_path):
+    """The same file twice, as recorded first and as recorded again."""
+    write_odd_bags(tmp_path)
+    bag = (tmp_path / "first_take.fixture").rename(tmp_path / "take.mcap")
+    return bag, (tmp_path / "second_take.fixture").read_bytes()
+
+
+def test_a_camera_of_another_recording_is_out_of_date_not_damaged(client, takes):
+    # Would catch: "Frame 0 is damaged and doesn't decode" for a file that is
+    # whole, but isn't the one that was scanned.
+    path, second = takes
+    [bag] = _index(path)
+    frame = f"/api/bags/{bag}/topics/cam/frame/0"
+    red = client.get(frame)
+    assert red.status_code == 200
+    before = client.get(f"/api/bags/{bag}").json()
+    assert before["file"] and client.get(f"/api/bags/{bag}").json()["file"] == before["file"]
+
+    path.write_bytes(second)
+    refused = client.get(frame)
+    assert refused.status_code == 409
+    assert "changed since its last scan" in refused.json()["detail"] and "damaged" not in refused.json()["detail"]
+    after = client.get(f"/api/bags/{bag}").json()
+    assert after["changed"] is True and after["file"] != before["file"]
+
+    assert _index(path) == [bag]
+    assert client.get(f"/api/bags/{bag}").json()["changed"] is False
+    blue = client.get(frame)
+    assert blue.status_code == 200 and blue.content != red.content
+
+
+def test_a_touched_file_still_shows_its_camera(client, takes):
+    # Would catch: every frame refused after a copy or a sync tool gave the
+    # same recording another time.
+    path, _ = takes
+    [bag] = _index(path)
+    os.utime(path, (1, 1))
+    assert client.get(f"/api/bags/{bag}").json()["changed"] is True
+    assert client.get(f"/api/bags/{bag}/topics/cam/frame/3").status_code == 200
+
+
+def test_a_recording_folder_has_a_version_too(tmp_path):
+    # Would catch: a new part of a ros2 bag folder unseen, since the folder's
+    # own time stays when a file in it is written again.
+    from resurrector.dashboard.cache import file_version
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    (folder / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
+    shard = folder / "run_0.db3"
+    shard.write_bytes(b"recorded")
+    before = file_version(folder)
+    stat = folder.stat()
+    with open(shard, "ab") as f:
+        f.write(b" more")
+    os.utime(folder, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert before and file_version(folder) != before
+    assert file_version(tmp_path / "none.mcap") == ""

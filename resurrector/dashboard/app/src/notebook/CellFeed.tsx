@@ -38,6 +38,7 @@ interface Props {
   onToggleLink: (cell: Cell) => void
   onOpenFrame: (bagId: number, topic: string, frameIndex: number) => void
   onPlot: (topic: string, window: [number, number]) => void
+  onOtherFile: () => void   // a cell found that the bag's file was replaced
 }
 
 // The clock pill in a time-based cell's header: Shared time ⇄ Own time.
@@ -76,7 +77,7 @@ export default function CellFeed(props: Props) {
   const {
     cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, messageCountFor,
     sceneTimeNs, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
-    onCursor, onToggleLink, onOpenFrame, onPlot,
+    onCursor, onToggleLink, onOpenFrame, onPlot, onOtherFile,
   } = props
 
   return (
@@ -101,6 +102,7 @@ export default function CellFeed(props: Props) {
                 shown={cell.shown} onShown={shown => patch({ shown })}
                 window={cell.window} onWindow={window => patch({ window })}
                 cursor={cursorFor(cell)} onCursor={sec => onCursor(cell, sec)}
+                onOtherFile={onOtherFile}
               />
             )
             headerExtras = (

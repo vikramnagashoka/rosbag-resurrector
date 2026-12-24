@@ -36,6 +36,7 @@ export default function BookmarksPanel({
   const toast = useErrorToast()
   const [search, setSearch] = useState('')
   const panel = useRef<HTMLDivElement>(null)
+  const deleting = useRef(new Set<number>())   // a key held down asks many times
 
   const filtered = useMemo(() => {
     if (!search.trim()) return annotations
@@ -48,17 +49,24 @@ export default function BookmarksPanel({
   }, [annotations, search])
 
   async function handleDelete(id: number) {
+    if (deleting.current.has(id)) return
+    deleting.current.add(id)
     // One that's gone already, deleted in another tab or by a script, is deleted.
     const r = await runWithToast(toast, () => api.deleteAnnotation(id).catch(e => {
       if (e instanceof ApiError && e.status === 404) return { deleted: id }
       throw e
     }))
+    deleting.current.delete(id)
     if (r) {
-      // Its button goes with it, so the keyboard moves on to the next one.
-      const at = filtered.findIndex(a => a.id === id)
-      const next = filtered[at + 1] ?? filtered[at - 1]
-      const button = panel.current?.querySelector<HTMLElement>(next ? `[data-deletes="${next.id}"]` : 'button')
-      button?.focus()
+      // Its button goes with it, so the keyboard moves on to the next
+      // bookmark: to the entry, not to a button that the same key would press.
+      if (document.activeElement?.getAttribute('data-deletes') === String(id)) {
+        const at = filtered.findIndex(a => a.id === id)
+        const next = filtered[at + 1] ?? filtered[at - 1]
+        const entry = next && panel.current?.querySelector<HTMLElement>(`[data-bookmark="${next.id}"]`)
+        const place = entry || panel.current
+        place?.focus()
+      }
       onAnnotationsChanged(now => now.filter(a => a.id !== id))
       toast.push('info', 'Bookmark deleted')
     }
@@ -67,6 +75,7 @@ export default function BookmarksPanel({
   return (
     <div
       ref={panel}
+      tabIndex={-1}
       className="explorer-side explorer-bookmarks"
       style={{
         background: '#161b22',
@@ -149,6 +158,8 @@ export default function BookmarksPanel({
           {filtered.map(a => (
             <div
               key={a.id}
+              data-bookmark={a.id}
+              tabIndex={-1}
               style={{
                 borderLeft: '3px solid #f85149',
                 background: '#0d1117',

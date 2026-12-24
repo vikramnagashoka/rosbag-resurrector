@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type Locator, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
 import { knownBag, removeCopies, withBag } from './knownBag'
 
@@ -151,6 +151,13 @@ test.describe('Explorer', () => {
         expect(await page.evaluate(() => document.documentElement.scrollWidth), `at ${width}`).toBeLessThanOrEqual(width)
       }
     })
+    // Would catch: a topic of 64 letters in the list of issues, wider than a phone.
+    await withBag(request, bag.root, 'first_take', 'issues', async ({ id }) => {
+      await page.setViewportSize({ width: 375, height: 900 })
+      await page.goto(`/classic/bag/${id}/health`)
+      await expect(page.getByRole('cell', { name: /^\/a_level_x+$/ }).first()).toBeVisible()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+    })
   })
 
   test('a bag replaced while its plot is open is drawn again', async ({ page, request }) => {
@@ -163,7 +170,7 @@ test.describe('Explorer', () => {
       const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
       await page.mouse.move(box.x + box.width * 0.3, box.y + 60)
       await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
-      const said = cell.getByText('The bag file was replaced while this page was open')
+      const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
       await expect(said).toHaveCount(0)
       const drawn = page.waitForRequest(r => r.url().includes('/topics/spiky?'))
       utimesSync(path, new Date(), new Date(Date.now() + 5000))
@@ -171,6 +178,64 @@ test.describe('Explorer', () => {
       await drawn
       await expect(said).toBeVisible()
       await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
+      await said.getByRole('button', { name: 'Scan it again' }).click()
+      await expect(said).toHaveCount(0)
+    })
+  })
+
+  test('every cell of a bag that was replaced shows the new recording', async ({ page, request }) => {
+    // Would catch: a short topic's plot, its statistics and its camera frame
+    // staying the old recording's until a reload, or, once scanned, the old
+    // frame under the new one's number.
+    const take = (name: string) => readFileSync(join(bag.root, `${name}_take.fixture`))
+    const inFront = () => page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const color = (img: Locator) => img.evaluate((el: HTMLImageElement) => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 1, height: 1 })
+      const pen = canvas.getContext('2d')!
+      pen.drawImage(el, 0, 0, 1, 1)
+      const [red, , blue] = pen.getImageData(0, 0, 1, 1).data
+      return red > 200 ? 'red' : blue > 200 ? 'blue' : 'none'
+    })
+    const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
+    await withBag(request, bag.root, 'first_take', 'take', async ({ id, path }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      const cells = []
+      for (const command of ['bf["/level"].plot()', 'bf["/level"].stats()', 'bf["/cam"].frame(0)']) {
+        await page.locator('.nb-cmd-input').fill(command)
+        await page.locator('.nb-cmd-input').press('Enter')
+        cells.push(page.locator('.nb-cell').nth(cells.length))
+      }
+      const [plot, stats, camera] = cells
+      const mean = stats.getByRole('row').nth(1)
+      const picture = camera.getByRole('img', { name: /frame 0$/i })
+      await expect(plot.locator('.nb-legend-val')).toHaveText('1')
+      await expect(mean).toHaveText('data511110')
+      await expect.poll(() => color(picture)).toBe('red')
+      await inFront()
+      await expect(said).toHaveCount(0)
+
+      writeFileSync(path, take('second'))
+      await inFront()
+      await expect(said).toBeVisible()
+      await expect(plot.locator('.nb-legend-val')).toHaveText('2')
+      await expect(mean).toHaveText('data512220')
+      await expect(camera.getByText('Scan it again')).toBeVisible()
+      await expect(page.getByText(/is damaged/)).toHaveCount(0)
+
+      await said.getByRole('button', { name: 'Scan it again' }).click()
+      await expect(said).toHaveCount(0)
+      await expect.poll(() => color(picture)).toBe('blue')
+      await expect(plot.getByLabel('Cell topic').locator('option', { hasText: '/extra' })).toBeAttached()
+
+      await page.goto(`/classic/bag/${id}?topic=/cam`)
+      const shown = page.getByRole('img', { name: /frame 0$/i })
+      await expect.poll(() => color(shown)).toBe('blue')
+      writeFileSync(path, take('first'))
+      await inFront()
+      await said.getByRole('button', { name: 'Scan it again' }).click()
+      await expect(said).toHaveCount(0)
+      await expect.poll(() => color(shown)).toBe('red')
+      await expect(topicRow(page, '/extra')).toHaveCount(0)
     })
   })
 

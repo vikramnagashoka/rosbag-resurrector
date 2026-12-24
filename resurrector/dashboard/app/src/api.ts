@@ -138,6 +138,7 @@ export interface Bag {
   label?: string
   missing?: boolean   // the file was moved or deleted
   changed?: boolean   // the file isn't the one that was scanned
+  file?: string       // its version: another one once it is written again
   fingerprint?: string   // of its content: the same wherever the file is
   duration_sec: number
   size_bytes: number
@@ -148,6 +149,21 @@ export interface Bag {
   damage?: string | null   // the part that can't be read, of a bag that reads in part: it has no score
   topics: { name: string; message_type: string; message_count: number }[]
   tags: { key: string; value: string }[]
+}
+
+// A bag as the page last had it. Another one: what was read is out of date.
+export function bagState(bag: Bag | null | undefined): string {
+  return bag ? [bag.path, bag.file, bag.fingerprint, bag.missing, bag.changed].join(' ') : ''
+}
+
+// By bag, for the addresses of its pictures: the browser shows the one it has
+// for an address, also when the file behind it is another by now.
+const states = new Map<number, string>()
+function noted<T extends Bag | Bag[]>(got: T): T {
+  for (const bag of Array.isArray(got) ? got : [got]) {
+    if (bag.file) states.set(bag.id, bag.file + (bag.changed ? '-changed' : ''))
+  }
+  return got
 }
 
 export function bagLabel(bag: Pick<Bag, 'path' | 'label'>): string {
@@ -568,8 +584,8 @@ export type CapabilityMap = Record<CapabilityName, Capability>
 export const api = {
   // Bags
   listBags: (query?: { search?: string; after?: string; before?: string; has_topic?: string; min_health?: number }) =>
-    request<Bag[]>('GET', '/api/bags', { query }),
-  getBag: (id: number) => request<Bag>('GET', `/api/bags/${id}`),
+    request<Bag[]>('GET', '/api/bags', { query }).then(noted),
+  getBag: (id: number) => request<Bag>('GET', `/api/bags/${id}`).then(noted),
   // The bag an address names (/classic/bag/12), which may be anything.
   getBagAt: async (id: string | undefined): Promise<Bag> => {
     if (!/^\d+$/.test(id ?? '')) throw new ApiError(404, `“${id}” isn't a bag. Open one from the Library.`, '')
@@ -701,7 +717,7 @@ export const api = {
     ),
   frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
     const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width })
+    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width, file: states.get(bagId) })
   },
   reportUrl: (bagId: number, startSec: number, endSec: number) =>
     addressOf(`/api/bags/${bagId}/report`, { start_sec: startSec, end_sec: endSec, fmt: 'html' }),

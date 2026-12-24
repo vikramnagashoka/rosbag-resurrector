@@ -10,6 +10,11 @@
   ``/dropouts``, 1.5 with every tenth value infinite and every other tenth
   missing; and three topics without a message, ``/quiet``, ``/quiet_too``
   and the camera ``/dark``.
+- ``first_take`` and ``second_take``: one file, recorded twice. 5 s at 10 Hz
+  of ``/level``, 1 in the first and 2 in the second, with a silence that the
+  health check finds on ``/a_level_...``, a name of 64 letters; and ``/cam``
+  at 1 Hz, all red and then all blue. The second is from 1000 s later and
+  has ``/extra`` too.
 - ``many_fields``: 10 s at 10 Hz of ``/many``, 14 fields, each its number;
   and ``/encoder``, a counter from 2**53 on that moves by 100.
 
@@ -23,6 +28,7 @@ folder leaves it out.
 
 from __future__ import annotations
 
+import io
 import math
 import sys
 from pathlib import Path
@@ -31,7 +37,32 @@ from mcap_ros2.writer import Writer
 
 T0 = 1_600_000_100_000_000_000
 _FIX = "float64 latitude\nfloat64 longitude\nfloat64 altitude"
+_SEP = "=" * 80
+_IMAGE = ("std_msgs/Header header\nstring format\nuint8[] data"
+          f"\n{_SEP}\nMSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id"
+          f"\n{_SEP}\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec")
 STATES = ("measured_joint_states", "desired_joint_states", "external_wrench", "robot_state")
+
+
+def _picture(color: str) -> dict:
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new("RGB", (64, 48), color).save(out, "JPEG")
+    return {"header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "cam"}, "format": "jpeg", "data": out.getvalue()}
+
+
+LONG_NAME = "/" + "a_level_".ljust(63, "x")
+
+
+def _take(number: int) -> list[tuple]:
+    start = (number - 1) * 1000 * 10**9
+    camera = _picture(("red", "blue")[number - 1])
+    rows = [(start + i * 100_000_000, "/level", "f64", float(number)) for i in range(51)]
+    rows += [(start + i * 100_000_000, LONG_NAME, "f64", 0.0) for i in range(51) if not 20 < i < 40]
+    rows += [(start + i * 1_000_000_000, "/cam", "image", camera) for i in range(6)]
+    if number == 2:
+        rows.append((start, "/extra", "f64", 0.0))
+    return sorted(rows, key=lambda row: row[0])
 
 
 def write_odd_bags(folder: Path) -> None:
@@ -41,6 +72,8 @@ def write_odd_bags(folder: Path) -> None:
     bags = {
         "robot_names": sorted(messages, key=lambda m: m[0]),
         "empty": [],
+        "first_take": _take(1),
+        "second_take": _take(2),
         "one_message": [(0, "/only", "f64", 4.0)],
         "hard_numbers": [row for i in range(101) for row in (
             (i * 100_000_000, "/fix", "fix",
@@ -62,7 +95,7 @@ def write_odd_bags(folder: Path) -> None:
                 "many": w.register_msgdef("acme_msgs/msg/Many", "\n".join(f"float64 q{n:02}" for n in range(14))),
                 "text": w.register_msgdef("std_msgs/msg/String", "string data"),
                 "fix": w.register_msgdef("acme_msgs/msg/Fix", _FIX),
-                "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", "string format\nuint8[] data"),
+                "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", _IMAGE),
             }
             for t, topic, schema, data in rows:
                 message = data if isinstance(data, dict) else {"data": data}

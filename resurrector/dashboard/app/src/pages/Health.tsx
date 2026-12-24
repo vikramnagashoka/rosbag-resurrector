@@ -50,7 +50,7 @@ export default function Health() {
           marginBottom: '24px',
         }}>
           <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '8px', color: '#d29922' }}>Recommendations</h3>
-          <ul style={{ paddingLeft: '20px', color: '#e1e4e8', fontSize: '14px' }}>
+          <ul style={{ paddingLeft: '20px', color: '#e1e4e8', fontSize: '14px', overflowWrap: 'anywhere' }}>
             {report.recommendations.map((rec, i) => (
               <li key={i} style={{ marginBottom: '4px' }}>{rec}</li>
             ))}
@@ -111,7 +111,7 @@ export default function Health() {
                       {issue.severity}
                     </span>
                   </td>
-                  <td style={{ padding: '8px 12px', color: '#58a6ff', fontSize: '13px' }}>{issue.topic || '-'}</td>
+                  <td style={{ padding: '8px 12px', color: '#58a6ff', fontSize: '13px', minWidth: '110px', overflowWrap: 'anywhere' }}>{issue.topic || '-'}</td>
                   <td style={{ padding: '8px 12px', color: '#8b949e', fontSize: '13px' }}>{issue.check}</td>
                   <td style={{ padding: '8px 12px', fontSize: '13px' }}>{issue.message}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', color: '#8b949e', fontSize: '13px' }}>

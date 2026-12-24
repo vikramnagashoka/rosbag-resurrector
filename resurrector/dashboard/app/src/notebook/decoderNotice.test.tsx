@@ -169,7 +169,7 @@ it("a cell's topic list shows the cell's topic, though the bag can't offer it", 
       cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} plottableTopics={['/widget']}
       imageTopics={[]} pointcloudTopics={[]} messageCountFor={() => 0} sceneTimeNs={0} runtime={{}} cursorFor={() => null}
       onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}} onCursor={() => {}} onToggleLink={() => {}}
-      onOpenFrame={() => {}} onPlot={() => {}}
+      onOpenFrame={() => {}} onPlot={() => {}} onOtherFile={() => {}}
     />,
   )
   expect(screen.getByLabelText<HTMLSelectElement>('Cell topic').value).toBe('/gizmo')

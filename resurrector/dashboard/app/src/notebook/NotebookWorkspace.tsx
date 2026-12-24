@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, bagLabel, UndecodableTopicInfo } from '../api'
+import { api, CapabilityMap, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
   plottableTopics, imageTopics, pointcloudTopics, nothingFor, topicMessageCount,
@@ -17,6 +17,8 @@ import { isMac } from './CopyCommand'
 import { copyText } from '../lib/copyText'
 import { count, matchesWords } from '../lib/format'
 import { SHOW_ALL } from '../components/BagPicker'
+import ChangedBag from '../components/ChangedBag'
+import { useBagNow } from '../lib/useBagNow'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
@@ -397,6 +399,17 @@ export default function NotebookWorkspace() {
     setStartId(id => id ?? (loaded.length ? `nb-bag-${loaded[0].id}` : null))
     return loaded
   }
+
+  const checkBag = useBagNow(activeBag, () => { refreshBags().catch(() => {}) }, cursor)
+  // Another file can have other topics without a decoder.
+  const lastBag = useRef(activeBag)
+  useEffect(() => {
+    if (activeBag && lastBag.current?.id === activeBag.id && !activeBag.missing) {
+      refreshUndecodable(activeBag.id).catch(() => { /* no notice on failure */ })
+    }
+    lastBag.current = activeBag
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bagState(activeBag)])
 
   // Rail "Scan folder": bulk-import every bag under a server-side directory.
   const { scan, stop: stopScan, job: scanJob, stopping, scanning, line: scanLine, errors: scanErrors, damaged } = useScan(refreshBags)
@@ -879,6 +892,9 @@ export default function NotebookWorkspace() {
                 them, <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
               </div>
             )}
+            {activeBag?.changed && (
+              <ChangedBag key={`changed-${activeBag.id}`} bag={activeBag} onScanned={refreshBags} className="nb-rail-note" buttonClass="nb-decoder-link" />
+            )}
             {activeBagId != null && activeBag && !activeBag.missing && (
               <DecoderNotice
                 key={activeBagId}
@@ -1015,8 +1031,8 @@ export default function NotebookWorkspace() {
               </div>
             ) : (
               <CellFeed
-                // Scanned again after it moved, changed or came back: the cells ask again.
-                key={`${activeBag?.path} ${activeBag?.fingerprint} ${activeBag?.missing}`}
+                // The bag was replaced, moved, scanned again or came back: the cells ask again.
+                key={bagState(activeBag)}
                 cells={active.cells}
                 bagId={active.bagId}
                 allBags={bags}
@@ -1034,6 +1050,7 @@ export default function NotebookWorkspace() {
                 onToggleLink={toggleLink}
                 onOpenFrame={openFrame}
                 onPlot={(topic, window) => appendCell({ id: nextCellId(), type: 'plot', topic, window })}
+                onOtherFile={checkBag}
               />
             )}
           </div>
