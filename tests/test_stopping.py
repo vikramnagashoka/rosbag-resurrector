@@ -5,7 +5,10 @@ h5py frees an object of its own on almost every call: about one Ctrl-C in
 five was printed as "Exception ignored in ..." and the export ran to its end.
 """
 
+import os
 import signal
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -86,7 +89,7 @@ def test_reading_the_next_item_stops_at_once():
 
 def test_the_callers_own_handlers_run_and_come_back():
     """The CLI turns SIGTERM into an exception, an app may only set a flag.
-    One the system handles (ends the process) or ignores isn't touched."""
+    One that is ignored isn't touched."""
     got = []
     before = signal.signal(signal.SIGTERM, lambda *a: got.append(a[0]))
     ours = signal.getsignal(signal.SIGTERM)
@@ -103,6 +106,47 @@ def test_the_callers_own_handlers_run_and_come_back():
             assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
     finally:
         signal.signal(signal.SIGTERM, before)
+
+
+def test_a_script_that_kill_ends_is_ended_by_it_later():
+    """`kill` with no handler for it: a plain Python script. It ended in the
+    middle of the moves, with half of the files under their names."""
+    code = (
+        "import signal\n"
+        "from resurrector.core.stopping import HeldSignals\n"
+        "with HeldSignals():\n"
+        "    signal.raise_signal(signal.SIGTERM)\n"
+        "    print('held', flush=True)\n"
+        "print('not reached', flush=True)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.stdout == "held\n", r.stderr
+    if os.name != "nt":
+        assert r.returncode == -signal.SIGTERM
+
+
+def test_a_second_ctrl_c_does_not_stop_the_first():
+    """The first one's cleaning up is as much worth waiting for."""
+    done = []
+    with pytest.raises(KeyboardInterrupt) as e:
+        with HeldSignals() as signals:
+            try:
+                with signals.passing():
+                    signal.raise_signal(signal.SIGINT)
+            except KeyboardInterrupt as first:
+                first.finished = "the first one"
+                signal.raise_signal(signal.SIGINT)
+                done.append("cleaned up")
+                raise
+    assert done == ["cleaned up"] and e.value.finished == "the first one"
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_ctrl_c_after_another_error_is_kept():
+    with pytest.raises(KeyboardInterrupt):
+        with HeldSignals():
+            signal.raise_signal(signal.SIGINT)
+            raise ValueError
 
 
 def test_outside_the_main_thread_it_does_nothing():
