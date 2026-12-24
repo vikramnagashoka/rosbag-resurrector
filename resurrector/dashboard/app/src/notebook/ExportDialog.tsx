@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, Capability, ExportPreset } from '../api'
 import { useCapabilities } from '../components/InstallBanner'
+import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
 import { useDialog } from '../lib/useDialog'
@@ -119,40 +120,6 @@ export default function ExportDialog({
       <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
 
-        {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
-          <div className="nb-bridge-banner">
-            <div className="nb-bridge-banner-title">
-              {lerobotGap.fixable.length > 0
-                ? 'The LeRobot preset needs the LeRobot extra.'
-                : 'The LeRobot preset is unavailable on this interpreter.'}
-            </div>
-            <div className="nb-bridge-banner-body">
-              {lerobotGap.stuck.length > 0
-                ? lerobotCap.description
-                : 'Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot. Needs Python 3.12+.'}
-            </div>
-            {lerobotGap.fixable.length > 0 && <InstallCommand capability={lerobotCap} />}
-          </div>
-        )}
-        {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
-          <div className="nb-bridge-banner">
-            <div className="nb-bridge-banner-title">
-              {nAllExportsStuck === 0
-                ? `${nAllExports} preset(s) need the Zarr / RLDS extras.`
-                : nAllExports === 0
-                  ? `${nAllExportsStuck} preset(s) unavailable on this interpreter.`
-                  : `${nAllExports} preset(s) need the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
-            </div>
-            <div className="nb-bridge-banner-body">
-              {nAllExportsStuck > 0
-                // The backend's explanation of what the extra can't install here.
-                ? allExportsCap.description
-                : 'Parquet, HDF5, and CSV work without them. Install for Zarr or RLDS output.'}
-            </div>
-            {nAllExports > 0 && <InstallCommand capability={allExportsCap} />}
-          </div>
-        )}
-
         {presets.length > 0 && (
           // A div, not a wrapping <label>: the notes below must not become
           // part of the select's name.
@@ -177,17 +144,53 @@ export default function ExportDialog({
               ))}
             </select>
             {presetMeta && <div className="nb-export-hint">{presetMeta.description}</div>}
-            {stuckPresets.length > 0 && (
-              <div id={stuckNoteId}>
-                {stuckPresets.map(p => (
-                  <div key={p.name} className="nb-export-hint">
-                    <strong>{p.name}</strong>: {p.unavailable_reason}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
+
+        <ExportExtras presets={presets} format={format}>
+          {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
+            <div className="nb-bridge-banner">
+              <div className="nb-bridge-banner-title">
+                {lerobotGap.fixable.length > 0
+                  ? 'The LeRobot preset needs the LeRobot extra.'
+                  : 'The LeRobot preset is unavailable on this interpreter.'}
+              </div>
+              <div className="nb-bridge-banner-body">
+                {lerobotGap.stuck.length > 0
+                  ? lerobotCap.description
+                  : 'Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot. Needs Python 3.12+.'}
+              </div>
+              {lerobotGap.fixable.length > 0 && <InstallCommand capability={lerobotCap} />}
+            </div>
+          )}
+          {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
+            <div className="nb-bridge-banner">
+              <div className="nb-bridge-banner-title">
+                {nAllExportsStuck === 0
+                  ? `${nAllExports} preset(s) need the Zarr / RLDS extras.`
+                  : nAllExports === 0
+                    ? `${nAllExportsStuck} preset(s) unavailable on this interpreter.`
+                    : `${nAllExports} preset(s) need the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
+              </div>
+              <div className="nb-bridge-banner-body">
+                {nAllExportsStuck > 0
+                  // The backend's explanation of what the extra can't install here.
+                  ? allExportsCap.description
+                  : 'Parquet, HDF5, and CSV work without them. Install for Zarr or RLDS output.'}
+              </div>
+              {nAllExports > 0 && <InstallCommand capability={allExportsCap} />}
+            </div>
+          )}
+          {stuckPresets.length > 0 && (
+            <div id={stuckNoteId}>
+              {stuckPresets.map(p => (
+                <div key={p.name} className="nb-export-hint">
+                  <strong>{p.name}</strong>: {p.unavailable_reason}
+                </div>
+              ))}
+            </div>
+          )}
+        </ExportExtras>
 
         <div className="nb-export-row">
           <label className="nb-modal-field" style={{ flex: 1 }}>

@@ -152,7 +152,7 @@ export default function TopicPlot({
       const domainBottom = 1 - (slot + 1) * subplotHeight + verticalGap
       axes[`yaxis${slot + 1}`] = {
         domain: [domainBottom, domainTop],
-        title: { text: s.label, font: { size: titleFontSize, color: '#a371f7' } },
+        title: { text: s.label.length > 28 ? `${s.label.slice(0, 27)}…` : s.label, font: { size: titleFontSize, color: '#a371f7' } },
         tickfont: { size: tickFontSize },
         gridcolor: '#30363d',
         zerolinecolor: '#30363d',

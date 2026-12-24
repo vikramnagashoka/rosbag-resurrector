@@ -102,8 +102,11 @@ export default function TrimExportPopover({
   const digits = timeDigits(end - start)
   const what = oneFile && format !== 'mcap' && topics.length === 1
     ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : 'trim'
+  // A folder is named after its format: the same window as Parquet and then
+  // as CSV are two exports, not one that replaces the other.
   const suggested = fitPath(
-    `${(savedDir ?? folder).replace(/[/\\]$/, '')}/${what}_${start.toFixed(digits)}-${end.toFixed(digits)}s`, ending)
+    `${(savedDir ?? folder).replace(/[/\\]$/, '')}/${what}_${start.toFixed(digits)}-${end.toFixed(digits)}s${oneFile ? '' : `_${format}`}`,
+    ending)
   // Null until the path is edited: the suggestion follows the form.
   const [typedPath, setTypedPath] = useState<string | null>(null)
   const outputPath = typedPath ?? suggested

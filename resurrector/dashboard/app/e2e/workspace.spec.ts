@@ -415,7 +415,7 @@ test.describe('notebook: scanning a folder', () => {
     await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toContainText(/^cut_off\.mcap: /)
     await path.fill(empty)
     await page.getByRole('button', { name: 'Scan folder' }).click()
-    await expect(page.getByRole('status')).toContainText(`No bags in ${empty}.`)
+    await expect(page.getByRole('status').first()).toContainText(`No bags in ${empty}.`)
     await expect(page.locator('.nb-lib-scan').getByRole('listitem')).toHaveCount(0)
 
     // The classic Library said "Indexed 0 of 1 bag(s)." in a toast, and
@@ -624,7 +624,8 @@ test.describe('classic Explorer', () => {
 
   test('a bookmark keeps its time through zoom, another topic and a reload', async ({ page }) => {
     // Would catch: one bookmark reading 10.000, 5.016, 2.000 and
-    // 1700000010.000 s, and a click on it jumping to the wrong place.
+    // 1700000010.000 s, a click on it jumping to the wrong place or staying
+    // on another topic, and a reload that forgets the topic on screen.
     await plot(page, '/ramp')
     const box = (await plotArea(page).boundingBox())!
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
@@ -643,11 +644,82 @@ test.describe('classic Explorer', () => {
     await expect(mark).toContainText(label)
     await page.reload()
     await expect(mark).toContainText(label)
+    await expect(topicRow(page, '/late_ramp')).toHaveAttribute('aria-pressed', 'true')
     await mark.press('Enter')
+    await expect(topicRow(page, '/ramp')).toHaveAttribute('aria-pressed', 'true')
     const [from, to] = numbersIn((await zoomed(page).innerText()).split('zoomed to')[1])
     expect(from).toBeLessThan(t)
     expect(to).toBeGreaterThan(t)
     await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
+  })
+
+  test('the address has the topic and the zoom, so a reload shows the same', async ({ page }) => {
+    // Would catch: a copied address that opens an empty Explorer.
+    await plot(page, '/ramp')
+    await dragOver(page, plotArea(page), 0.5, 0.6)
+    const line = (await zoomed(page).innerText()).split('zoomed to')[1]
+    const [from, to] = numbersIn(line)
+    await expect(page).toHaveURL(new RegExp(`topic=%2Framp&start=${from}&end=${to}$`))
+    await page.reload()
+    await expect(zoomed(page)).toContainText(line, { timeout: 15_000 })
+    await page.goBack()
+    await expect(page).not.toHaveURL(/classic\/bag/)   // one step, however often it was zoomed
+    await page.goto(`/classic/bag/${bag.id}?topic=/nope&start=5&end=2`)
+    await expect(page.getByText('Select a topic to view its data')).toBeVisible()
+  })
+
+  test('a drag along the message ribbon zooms the chart, not the ribbon', async ({ page }) => {
+    // Would catch: the ribbon zooming into itself, with no way back, and the
+    // chart under it staying where it was.
+    await plot(page, '/ramp')
+    const ribbon = page.getByRole('region', { name: 'Messages over time, per topic' })
+    await expect(ribbon.locator('.nsewdrag')).toBeVisible({ timeout: 15_000 })
+    const box = (await ribbon.locator('.nsewdrag').boundingBox())!
+    const y = (await ribbon.boundingBox())!.y + 40
+    await page.mouse.move(box.x + box.width * 0.25, y)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * 0.5, y, { steps: 8 })
+    await page.mouse.up()
+    const [from, to] = numbersIn((await zoomed(page).innerText()).split('zoomed to')[1])
+    expect(Math.abs(from - 5)).toBeLessThan(0.2)
+    expect(Math.abs(to - 10)).toBeLessThan(0.2)
+    const span = await ribbon.locator('.js-plotly-plot').evaluate((el: any) => el._fullLayout.xaxis.range as number[])
+    expect(span[0]).toBe(0)
+    expect(span[1]).toBeCloseTo(20, 1)
+  })
+
+  test('derived series: as exact as the topic when zoomed, named by what was typed, and removable', async ({ page }) => {
+    // Would catch: the whole topic's 800 highs and lows drawn over a zoomed
+    // window, every expression called "result", and no way to take one off.
+    await plot(page, '/spiky')
+    for (const factor of ['3', '5']) {
+      await page.getByRole('button', { name: 'Transform…' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Transform editor' })
+      await dialog.getByRole('button', { name: 'Expression' }).click()
+      await dialog.getByLabel('Polars expression').fill(`pl.col("data") * ${factor}`)
+      const add = dialog.getByRole('button', { name: 'Add to plot' })
+      await expect(add).toBeEnabled({ timeout: 10_000 })
+      await add.click()
+    }
+    const derived = page.getByRole('group', { name: 'Derived series' })
+    await expect(derived).toContainText('pl.col("data") * 3')
+    await expect(derived).toContainText('pl.col("data") * 5')
+
+    await dragOver(page, plotArea(page), 0.5, 0.55)
+    await expect(zoomed(page)).toBeVisible()
+    const traces = () => page.locator('div:not([role=region]) > .js-plotly-plot').evaluate((el: any) =>
+      el.data.map((d: any) => ({ name: d.name, x: [...d.x], y: [...d.y] })) as { name: string; x: number[]; y: number[] }[])
+    await expect.poll(async () => (await traces()).map(t => t.x.length === (t.x.at(-1)! - t.x[0]) * 500 + 1 || t.x.length > 400), { timeout: 10_000 })
+      .toEqual([true, true, true])
+    const [topic, times3, times5] = await traces()
+    expect(times3.x).toEqual(topic.x)
+    expect(times3.y).toEqual(topic.y.map(v => v * 3))
+    expect(times5.y).toEqual(topic.y.map(v => v * 5))
+
+    await derived.getByRole('button', { name: 'Remove pl.col("data") * 3' }).click()
+    await expect.poll(async () => (await traces()).map(t => t.name)).toEqual(['data', 'pl.col("data") * 5'])
+    await derived.getByRole('button', { name: /^Remove/ }).click()
+    await expect(derived).toHaveCount(0)
   })
 
   test('the transform preview is on the same axis', async ({ page }) => {

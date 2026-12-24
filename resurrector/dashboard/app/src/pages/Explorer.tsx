@@ -18,6 +18,7 @@ import ExplainPanel from '../components/ExplainPanel'
 import PageProblem from '../components/PageProblem'
 import { api, Annotation, Bag, bagLabel, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
 import { fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
@@ -70,12 +71,13 @@ export default function Explorer() {
 function BagExplorer({ bag }: { bag: Bag }) {
   const bagId = bag.id
   const toast = useErrorToast()
-  // ?topic=/camera&frame=12 opens that frame (a search result's link).
-  const [params] = useSearchParams()
-  const linkedTopic = params.get('topic')
-  const linkedFrame = Number(params.get('frame') ?? 0)
+  // What the address opens: a topic, a window of it (start, end), or one
+  // frame (a search result's link). The page keeps the first three up to
+  // date, so a reload or a copied address shows the same view.
+  const [params, setParams] = useSearchParams()
+  const [linked] = useState(() => fromAddress(params, bag))
 
-  const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(linked.topic)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   // The lines picked for this topic; undefined = the default (signals only).
   const [shown, setShown] = useState<string[] | undefined>(undefined)
@@ -83,12 +85,14 @@ function BagExplorer({ bag }: { bag: Bag }) {
   const [showExport, setShowExport] = useState(false)
   const [activeTab, setActiveTab] = useState<Tab>('plot')
   // The zoomed window, in seconds from the bag's start. Null = all of it.
-  const [xRangeSec, setXRangeSec] = useState<{ start: number; end: number } | null>(null)
+  const [xRangeSec, setXRangeSec] = useState<{ start: number; end: number } | null>(linked.range)
   const [showExplain, setShowExplain] = useState(false)
 
   // v0.3.1 state
   const [showTransformEditor, setShowTransformEditor] = useState(false)
-  const [derivedSeries, setDerivedSeries] = useState<Line[]>([])
+  const [derived, setDerived] = useState<Derived[]>([])
+  const nextDerivedId = useRef(0)
+  const { lines: derivedSeries, problems: derivedProblems } = useDerived(derived, xRangeSec)
   const [trimRange, setTrimRange] = useState<{ start: number; end: number } | null>(null)
   // When true, the chart's drag-mode switches to box-select so the
   // user's next drag opens the trim popover. Auto-disengages after a
@@ -103,9 +107,15 @@ function BagExplorer({ bag }: { bag: Bag }) {
   const [annotationsLoading, setAnnotationsLoading] = useState(true)
 
   useEffect(() => {
-    if (linkedTopic && bag.topics.some(t => t.name === linkedTopic)) selectTopic(linkedTopic)
+    const next = new URLSearchParams(params)
+    for (const [name, value] of [['topic', selectedTopic], ['start', xRangeSec?.start], ['end', xRangeSec?.end]] as const) {
+      if (value == null) next.delete(name)
+      else next.set(name, String(value))
+    }
+    if (selectedTopic !== linked.topic) next.delete('frame')
+    if (next.toString() !== params.toString()) setParams(next, { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bag, linkedTopic])
+  }, [selectedTopic, xRangeSec])
 
   useEffect(() => {
     let cancelled = false
@@ -172,7 +182,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
     if (name !== selectedTopic) {
       setSelectedTopic(name)
       setShown(undefined)
-      setDerivedSeries([])
+      setDerived([])
     }
     // With many topics the row clicked can be far from the chart it changes.
     requestAnimationFrame(() => centerRef.current?.scrollIntoView({ block: 'nearest' }))
@@ -185,12 +195,19 @@ function BagExplorer({ bag }: { bag: Bag }) {
     setXRangeSec(b > a ? { start: a, end: b } : null)
   }
 
-  function handleJumpToTimestamp(relativeSec: number) {
+  // Notes made in Python or on another topic can be about a topic that isn't
+  // here, or none: those keep the plot that's open.
+  function openBookmark(mark: Annotation) {
+    if (mark.topic && bag.topics.some(t => t.name === mark.topic)) selectTopic(mark.topic)
+    handleJumpToTimestamp(mark.t_sec, mark.topic)
+  }
+
+  function handleJumpToTimestamp(relativeSec: number, topic: string | null = null) {
     // Set a small window centered on the bookmark / ribbon click so the
     // user sees what's around the point. ~1 second window by default.
     const half = 0.5
     zoomTo(relativeSec - half, relativeSec + half)
-    if (!selectedTopic && bag.topics.length) {
+    if (!selectedTopic && !bag.topics.some(t => t.name === topic)) {
       // Need a topic selected to render anything; pick the first
       // numeric-looking topic.
       const first = bag.topics.find(t => !IMAGE_TYPES.has(t.message_type) && !undecodable.includes(t.name))
@@ -319,8 +336,8 @@ function BagExplorer({ bag }: { bag: Bag }) {
                 color: '#8b949e',
               }}
             >
-              Select a topic to view its data. A bookmark opens the first topic
-              around its time.
+              Select a topic to view its data, or a bookmark to see what was
+              recorded around it.
             </div>
           ) : (
             <>
@@ -359,6 +376,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
                     highlightTopic={selectedTopic}
                     zoomRangeSec={xRangeSec}
                     onJumpToTimestampSec={handleJumpToTimestamp}
+                    onZoom={zoomTo}
                   />
 
                   {!plot ? (
@@ -388,8 +406,6 @@ function BagExplorer({ bag }: { bag: Bag }) {
                         <span>
                           {drawnLine(topicData.total, topicData.downsampled, lines)}
                           {xRangeSec && ` · zoomed to ${fmtWindow([xRangeSec.start, xRangeSec.end])}`}
-                          {derivedSeries.length > 0 &&
-                            ` · ${derivedSeries.length} derived series`}
                         </span>
                         <span style={{ flex: 1 }} />
                         {xRangeSec && (
@@ -432,6 +448,12 @@ function BagExplorer({ bag }: { bag: Bag }) {
                         </button>
                       </div>
                       <SeriesPicker lines={lines} on={on} shown={shown} onShown={setShown} />
+                      {derived.length > 0 && (
+                        <DerivedList derived={derived} onRemove={id => setDerived(prev => prev.filter(d => d.id !== id))} />
+                      )}
+                      {derivedProblems.map(problem => (
+                        <div key={problem} role="alert" style={{ fontSize: 12, color: '#f85149', marginBottom: 8 }}>{problem}</div>
+                      ))}
                       {leftOutLine(topicData.left_out) && (
                         <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 8 }}>
                           {leftOutLine(topicData.left_out)}
@@ -481,11 +503,11 @@ function BagExplorer({ bag }: { bag: Bag }) {
 
               {activeTab === 'images' && isImageTopic && (
                 <ImageViewer
-                  key={`${selectedTopic} ${linkedFrame}`}
+                  key={selectedTopic}
                   bagId={bagId}
                   topic={selectedTopic}
                   totalFrames={selectedTopicInfo!.message_count}
-                  initialFrame={selectedTopic === linkedTopic ? linkedFrame : 0}
+                  initialFrame={selectedTopic === linked.topic ? linked.frame : 0}
                 />
               )}
 
@@ -561,7 +583,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
         {/* Right rail: bookmarks */}
         <BookmarksPanel
           bagId={bagId}
-          onJumpToTimestampSec={handleJumpToTimestamp}
+          onJump={openBookmark}
           annotations={annotations}
           loading={annotationsLoading}
           onAnnotationsChanged={setAnnotations}
@@ -593,7 +615,7 @@ function BagExplorer({ bag }: { bag: Bag }) {
           topic={selectedTopic}
           numericColumns={numericColumns}
           initialColumn={defaultColumn(lines)}
-          onSave={line => setDerivedSeries(prev => [...prev, line])}
+          onSave={added => setDerived(prev => [...prev, { ...added, id: nextDerivedId.current++ }])}
           onClose={() => setShowTransformEditor(false)}
         />
       )}
@@ -611,6 +633,17 @@ function BagExplorer({ bag }: { bag: Bag }) {
       )}
     </div>
   )
+}
+
+function fromAddress(params: URLSearchParams, bag: Bag) {
+  const name = params.get('topic')
+  const topic = bag.topics.some(t => t.name === name) ? name : null
+  const [start, end] = [Number(params.get('start') ?? NaN), Number(params.get('end') ?? NaN)]
+  return {
+    topic,
+    range: topic && start >= 0 && end > start && end !== Infinity ? { start, end } : null,
+    frame: Number(params.get('frame')) || 0,
+  }
 }
 
 const toolButtonStyle: React.CSSProperties = {
@@ -639,6 +672,33 @@ function PlotMessage({ alert = false, children }: { alert?: boolean; children: R
       }}
     >
       {children}
+    </div>
+  )
+}
+
+// The series added in the Transform editor, each with a way out.
+function DerivedList({ derived, onRemove }: { derived: Derived[]; onRemove: (id: number) => void }) {
+  return (
+    <div
+      role="group" aria-label="Derived series"
+      style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 8, fontSize: 11, color: '#8b949e' }}
+    >
+      Derived:
+      {derived.map(({ id, label }) => (
+        <span
+          key={id}
+          style={{
+            display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 4px 2px 10px', maxWidth: '100%',
+            border: '1px solid #a371f7', borderRadius: 12, color: '#e1e4e8', overflowWrap: 'anywhere',
+          }}
+        >
+          {label}
+          <button
+            aria-label={`Remove ${label}`} title={`Remove ${label}`} onClick={() => onRemove(id)}
+            style={{ background: 'none', border: 'none', color: '#8b949e', cursor: 'pointer', padding: '0 6px', fontSize: 13 }}
+          >×</button>
+        </span>
+      ))}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, ExportPreset } from '../api'
 import { InstallBanner, useCapabilities } from './InstallBanner'
+import ExportExtras from './ExportExtras'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 import { useDialog } from '../lib/useDialog'
@@ -152,31 +153,6 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       <div {...dialog} aria-label="Export data" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>Export Data</h2>
 
-        {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
-          <InstallBanner
-            capability={lerobotCap}
-            installable={lerobotGap.fixable.length > 0}
-            title={lerobotGap.fixable.length > 0
-              ? 'LeRobot preset unavailable — LeRobot extra not installed (Python 3.12+).'
-              : 'LeRobot preset unavailable on this interpreter.'}
-            helperText={lerobotGap.stuck.length > 0
-              ? lerobotCap.description
-              : <>Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot.</>}
-          />
-        )}
-        {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
-          <InstallBanner
-            capability={allExportsCap}
-            installable={allExportsGap.fixable.length > 0}
-            title={allExportsTitle(allExportsGap.fixable.length, allExportsGap.stuck.length)}
-            helperText={allExportsGap.stuck.length > 0
-              // The backend's explanation of what the extra can't install here.
-              ? allExportsCap.description
-              : <>Parquet, HDF5, and CSV exports work without this. Install if you need
-                  Zarr or RLDS dataset output.</>}
-          />
-        )}
-
         {/* Preset dropdown — appears only if presets loaded successfully */}
         {presets.length > 0 && (
           <div style={{ marginBottom: 16 }}>
@@ -204,17 +180,44 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
                 {selectedPresetMeta.description}
               </div>
             )}
-            {stuckPresets.length > 0 && (
-              <div id={stuckNoteId}>
-                {stuckPresets.map(p => (
-                  <div key={p.name} style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
-                    <strong>{p.name}</strong>: {p.unavailable_reason}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
+
+        <ExportExtras presets={presets} format={format} style={{ color: '#8b949e', marginBottom: 16 }}>
+          {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
+            <InstallBanner
+              capability={lerobotCap}
+              installable={lerobotGap.fixable.length > 0}
+              title={lerobotGap.fixable.length > 0
+                ? 'LeRobot preset unavailable — LeRobot extra not installed (Python 3.12+).'
+                : 'LeRobot preset unavailable on this interpreter.'}
+              helperText={lerobotGap.stuck.length > 0
+                ? lerobotCap.description
+                : <>Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot.</>}
+            />
+          )}
+          {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
+            <InstallBanner
+              capability={allExportsCap}
+              installable={allExportsGap.fixable.length > 0}
+              title={allExportsTitle(allExportsGap.fixable.length, allExportsGap.stuck.length)}
+              helperText={allExportsGap.stuck.length > 0
+                // The backend's explanation of what the extra can't install here.
+                ? allExportsCap.description
+                : <>Parquet, HDF5, and CSV exports work without this. Install if you need
+                    Zarr or RLDS dataset output.</>}
+            />
+          )}
+          {stuckPresets.length > 0 && (
+            <div id={stuckNoteId}>
+              {stuckPresets.map(p => (
+                <div key={p.name} style={{ fontSize: 12, color: '#8b949e', marginTop: 6 }}>
+                  <strong>{p.name}</strong>: {p.unavailable_reason}
+                </div>
+              ))}
+            </div>
+          )}
+        </ExportExtras>
 
         <div style={{ marginBottom: 16 }}>
           <label style={labelStyle}>Format</label>

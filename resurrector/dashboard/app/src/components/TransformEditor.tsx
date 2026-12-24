@@ -18,7 +18,8 @@ import {
   TransformPreviewResponse,
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
-import { Line, resultLine } from '../lib/plotSeries'
+import { resultLine } from '../lib/plotSeries'
+import type { Derived } from '../lib/useDerived'
 import { useDialog } from '../lib/useDialog'
 import { OP_PARAM } from '../notebook/types'
 
@@ -29,7 +30,7 @@ interface Props {
   // and the one to start on.
   numericColumns: string[]
   initialColumn?: string
-  onSave: (line: Line) => void
+  onSave: (derived: Omit<Derived, 'id'>) => void
   onClose: () => void
 }
 
@@ -74,22 +75,15 @@ export default function TransformEditor({
     initialColumn ? `pl.col("${initialColumn}") * 2` : 'pl.col("timestamp_ns")',
   )
 
+  // The answer, and what it answers.
   const [preview, setPreview] = useState<TransformPreviewResponse | null>(null)
+  const [previewed, setPreviewed] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const buildBody = useMemo(
-    () => () => {
-      if (tab === 'common') {
-        return {
-          bag_id: bagId, topic, op, column,
-          params: param ? { [param.name]: paramValue } : {}, max_points: 800,
-        }
-      }
-      return { bag_id: bagId, topic, expression, max_points: 800 }
-    },
-    [tab, op, column, param, paramValue, expression, bagId, topic],
-  )
+  const request = tab === 'common'
+    ? { bag_id: bagId, topic, op, column, params: param ? { [param.name]: paramValue } : {} }
+    : { bag_id: bagId, topic, expression }
 
   const latest = useRef(0)   // a slow answer to older inputs must not win
   async function runPreview() {
@@ -97,8 +91,8 @@ export default function TransformEditor({
     setLoading(true)
     setError(null)
     try {
-      const r = await api.previewTransform(buildBody())
-      if (run === latest.current) setPreview(r)
+      const r = await api.previewTransform({ ...request, max_points: 800 })
+      if (run === latest.current) { setPreview(r); setPreviewed(JSON.stringify(request)) }
     } catch (e: any) {
       if (run !== latest.current) return
       setError(e?.message ?? String(e))
@@ -118,12 +112,15 @@ export default function TransformEditor({
   // One value for the whole topic (a mean, a count) is not a line.
   const scalar = preview?.scalar !== undefined
   const line = useMemo(() => (preview && !scalar ? resultLine(preview) : null), [preview, scalar])
-  const canSave = !!line && !error && line.v.some(v => v !== null)
+  const canSave = !!line && !error && previewed === JSON.stringify(request) && line.v.some(v => v !== null)
 
   function handleSave() {
     if (!line || !canSave) return
-    onSave(line)
-    toast.push('info', `Added "${line.label}" to the plot`)
+    // Every expression's result is called "result"; on the plot it goes by
+    // what was typed.
+    const label = tab === 'common' ? line.label : expression.trim().replace(/\s+/g, ' ')
+    onSave({ label, request })
+    toast.push('info', `Added "${label}" to the plot`)
     onClose()
   }
 

@@ -794,6 +794,9 @@ export interface TransformPreviewRequest {
   bag_id: number
   topic: string
   max_points?: number
+  // Only this part of the result, in seconds from the bag's start.
+  start_sec?: number
+  end_sec?: number
   // Menu mode:
   op?: TransformOp
   column?: string

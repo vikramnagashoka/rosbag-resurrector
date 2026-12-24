@@ -38,6 +38,9 @@ describe.each([
   const open = () => render(
     <MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
 
+  // The notebook's Library has a second one: how many bags are listed.
+  const scanLine = () => screen.getAllByRole('status')[0]
+
   async function scan(path: string) {
     await screen.findByText('run_1.mcap')
     if (name === 'classic') fireEvent.click(screen.getByRole('button', { name: '+ Scan folder' }))
@@ -63,7 +66,7 @@ describe.each([
     expect(await screen.findByText('Reading 2 of 4: run_2.mcap')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(await screen.findByText('Stopping after this bag 2 of 4: run_2.mcap')).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByRole('status'))
+    await waitFor(() => expect(scanLine())
       .toHaveTextContent('Stopped. Indexed 1 of 4 bags. One couldn’t be read:'))
     expect(screen.getByRole('listitem')).toHaveTextContent('bad.mcap: the file is empty')
     expect(cancel).toHaveBeenCalledWith('j1')
@@ -83,7 +86,7 @@ describe.each([
     vi.spyOn(api, 'startScan').mockRejectedValue(new ApiError(400, { detail: "There's no file or folder at /nope." }, ''))
     open()
     await scan('/nope')
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("There's no file or folder at /nope."))
+    await waitFor(() => expect(scanLine()).toHaveTextContent("There's no file or folder at /nope."))
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
   })
 

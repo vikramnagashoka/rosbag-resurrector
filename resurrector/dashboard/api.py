@@ -2905,8 +2905,11 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
 
     ``data`` has the result as rows and ``t_sec`` each row's time in seconds
     from the bag's start; past ``max_points`` messages they are the lowest
-    and highest values of each time bucket. ``head`` is the first 8 messages'
-    results. An aggregate returns ``scalar`` and no rows. Whatever is wrong
+    and highest values of each time bucket. ``start_sec`` and ``end_sec``
+    (seconds from the bag's start, either can be left out) return that part
+    of the result; it is still computed from the topic's first message on, so
+    an integral or a filter has the value it has on the whole. ``head`` is
+    the first 8 messages' results. An aggregate returns ``scalar`` and no rows. Whatever is wrong
     with the expression comes back as a 400 that says what to change.
     """
     from resurrector.core.bag_frame import BagFrame
@@ -2928,6 +2931,11 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     bag = _indexed_bag(int(bag_id))
     bf = BagFrame(bag["path"])
     view = _topic_view(bf, str(topic))
+    start_sec, end_sec = payload.get("start_sec"), payload.get("end_sec")
+    try:
+        window = None if start_sec is None and end_sec is None else bf.time_slice(start_sec, end_sec)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     # Stateful transforms (derivative, integral, rolling) and free
     # expressions need the whole column, so this can't stream; big topics
     # are refused with what to do instead.
@@ -2981,15 +2989,20 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             f"Compare or convert it, for example .is_not_null() or .str.len_chars().",
         )
     table = pl.DataFrame({"timestamp_ns": df["timestamp_ns"], label: result.cast(pl.Float64)})
+    if window is not None:
+        after = pl.lit(True) if window._start_ns is None else pl.col("timestamp_ns") >= window._start_ns
+        before = pl.lit(True) if window._end_ns is None else pl.col("timestamp_ns") < window._end_ns
+        table = table.filter(after & before)
+        response["total"] = table.height
     t, v = stream_series(
-        [table], max_points=max_points, message_count=df.height,
+        [table], max_points=max_points, message_count=table.height,
         time_range=(table["timestamp_ns"].min() or 0, table["timestamp_ns"].max() or 0),
     ).get(label, (np.array([], dtype=np.int64), np.array([])))
     line = series_json({label: (t, v)}, start_ns)[label]
     head = table.head(8)
     return {
         **response,
-        "downsampled": df.height > max_points,
+        "downsampled": table.height > max_points,
         "t_sec": line["t"],
         # The first messages as they are, for a table under the chart.
         "head": [

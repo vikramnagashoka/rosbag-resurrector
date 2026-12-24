@@ -1,8 +1,8 @@
 // BookmarksPanel — right-rail list of all annotations on the current bag.
 //
 // Surfaces the existing /api/bags/{id}/annotations data as a searchable,
-// click-to-jump sidebar. Click on a bookmark and the parent Explorer
-// jumps to that timestamp by setting xRangeSec around it.
+// click-to-jump sidebar. Click on a bookmark and the parent Explorer opens
+// its topic, zoomed to around its time.
 //
 // Persistence is via the existing annotations API (built in v0.3.0); this
 // component is purely a view + delete affordance.
@@ -15,7 +15,7 @@ interface Props {
   bagId: number
   // Callback when a user clicks a bookmark to jump to its location.
   // The parent decides how wide a window to render around the click.
-  onJumpToTimestampSec?: (relativeSec: number) => void
+  onJump?: (bookmark: Annotation) => void
   // Lifted state — the parent (Explorer) owns the annotations list
   // so this panel and TopicPlot show the same data without
   // independent fetches that diverge after a create/delete.
@@ -26,7 +26,7 @@ interface Props {
 
 export default function BookmarksPanel({
   bagId,
-  onJumpToTimestampSec,
+  onJump,
   annotations,
   loading = false,
   onAnnotationsChanged,
@@ -51,10 +51,6 @@ export default function BookmarksPanel({
       onAnnotationsChanged(annotations.filter(a => a.id !== id))
       toast.push('info', 'Bookmark deleted')
     }
-  }
-
-  function handleJump(a: Annotation) {
-    onJumpToTimestampSec?.(a.t_sec)
   }
 
   return (
@@ -125,11 +121,11 @@ export default function BookmarksPanel({
               key={a.id}
               role="button"
               tabIndex={0}
-              onClick={() => handleJump(a)}
+              onClick={() => onJump?.(a)}
               onKeyDown={e => {
                 if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault()
-                  handleJump(a)
+                  onJump?.(a)
                 }
               }}
               style={{

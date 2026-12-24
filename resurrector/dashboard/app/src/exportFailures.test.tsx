@@ -118,7 +118,11 @@ describe('trim popover', () => {
     expect([label(), path().value]).toEqual(['Output file', './export/tue_run_7/imu_data_0.00-1.00s.csv'])
     fireEvent.click(box.getByRole('checkbox', { name: '/joint_states' }))
     expect([label(), path().value]).toEqual(
-      ['Output folder (one file per topic)', './export/tue_run_7/trim_0.00-1.00s'])
+      ['Output folder (one file per topic)', './export/tue_run_7/trim_0.00-1.00s_csv'])
+    // The same window in another format is another folder, not a refusal.
+    format('parquet')
+    expect(path().value).toBe('./export/tue_run_7/trim_0.00-1.00s_parquet')
+    format('csv')
 
     // A path of the user's own keeps its name, and gets the right ending.
     fireEvent.change(path(), { target: { value: './run_1.5' } })

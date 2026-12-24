@@ -25,6 +25,9 @@ interface Props {
   // Click-to-jump callback. Receives a relative-seconds value derived
   // from where the user clicked on the ribbon.
   onJumpToTimestampSec?: (relativeSec: number) => void
+  // A drag along the ribbon zooms the chart to that window. The ribbon
+  // itself always shows the whole bag.
+  onZoom?: (startSec: number, endSec: number) => void
 }
 
 const RIBBON_BINS = 200
@@ -35,7 +38,9 @@ export default function DensityRibbon({
   highlightTopic,
   zoomRangeSec,
   onJumpToTimestampSec,
+  onZoom,
 }: Props) {
+  const [, setDrags] = useState(0)
   const toast = useErrorToast()
   const [data, setData] = useState<DensityResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -183,12 +188,14 @@ export default function DensityRibbon({
             zeroline: false,
             range: [0, durationSec],
           },
+          dragmode: 'zoom',
           yaxis: {
             autorange: 'reversed',   // the first topic is the top row
             dtick: 1,
             color: '#8b949e',
             tickfont: { size: 10 },
             automargin: true,
+            fixedrange: true,        // a drag picks a time, never topics
           },
           shapes,
         }}
@@ -198,6 +205,13 @@ export default function DensityRibbon({
           displaylogo: false,
           responsive: true,
           displayModeBar: false,
+          doubleClick: false,
+        }}
+        onRelayout={(event: any) => {
+          const [from, to] = [Number(event['xaxis.range[0]']), Number(event['xaxis.range[1]'])]
+          if (!isFinite(from) || !isFinite(to)) return
+          setDrags(n => n + 1)   // a fresh layout: the whole bag again
+          onZoom?.(Math.min(from, to), Math.max(from, to))
         }}
         onClick={(event: any) => {
           if (!event?.points?.length || !onJumpToTimestampSec) return

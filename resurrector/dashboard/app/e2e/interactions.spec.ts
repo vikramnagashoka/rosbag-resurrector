@@ -187,6 +187,7 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await expect(lerobotOption).toBeAttached()
 
     if (!caps.lerobot.available) {
+      await unfoldExtras(modal)
       const banner = modal.locator('.nb-bridge-banner', { hasText: 'LeRobot extra' })
       await expect(banner).toBeVisible()
       await expect(banner.locator('code')).toContainText("rosbag-resurrector[lerobot]")
@@ -1027,6 +1028,7 @@ test.describe('Install banner', () => {
       all_exports: { ...caps.all_exports, install_command: command, install_note: UV_TOOL_UPGRADE_NOTE },
     } }))
     const modal = await openNotebookExportDialog(page)
+    await unfoldExtras(modal)
     const shown = modal.getByText(command, { exact: true })
     const note = modal.getByText(UV_TOOL_UPGRADE_NOTE, { exact: true })
     await expect(shown).toBeVisible()
@@ -1326,6 +1328,11 @@ async function openNotebookExportDialog(page: Page): Promise<Locator> {
   return modal
 }
 
+// What the presets that can't run here need is folded away under the picker.
+async function unfoldExtras(modal: Locator) {
+  await modal.locator('summary', { hasText: 'can’t run yet' }).click()
+}
+
 async function openClassicExportDialog(page: Page): Promise<Locator> {
   await page.goto('/classic')
   await page.getByText(/scene_demo\.mcap/).first().click()
@@ -1373,6 +1380,7 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
   const rlds = modal.locator('select:has(option[value="training-tabular"]) option[value="rlds"]')
   // Banner text comes from the capabilities response; once it is up, both
   // payloads have rendered and the absence checks below mean something.
+  await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_NO_WHEEL_DESCRIPTION)).toBeVisible()
   await expect(modal.getByText(RLDS_NO_WHEEL_REASON)).toBeVisible()
   await expect(rlds).toHaveAttribute('disabled', '')
@@ -1390,6 +1398,7 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
 // banner and its pip command are the whole fix, as before.
 async function expectPipOfferedForRlds(modal: Locator) {
   const rlds = modal.locator('select:has(option[value="training-tabular"]) option[value="rlds"]')
+  await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toBeVisible()
   await expect(modal.getByText(
     /^1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\.$/,
@@ -1430,6 +1439,26 @@ test.describe('Export dialog when pip cannot install tensorflow', () => {
     await expectPipOfferedForRlds(await openClassicExportDialog(page))
   })
 })
+
+for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', openClassicExportDialog]] as const) {
+  test(`${name} export dialog: the form comes first, install steps with the format that needs them`, async ({ page }) => {
+    // Would catch: a dialog that opens on boxes of install commands, with
+    // the format and the output folder below the fold.
+    await page.setViewportSize({ width: 1280, height: 720 })
+    await mockExportEnv(page, 'tensorflow-missing')
+    const modal = await open(page)
+    const format = modal.locator('select:has(option[value="hdf5"])')
+    await expect(modal.locator('summary')).toHaveText(/^1 of \d+ presets can’t run yet: what it needs$/)
+    await expect(format).toBeInViewport({ ratio: 1 })
+    await expect(modal.getByLabel('Output directory')).toBeInViewport({ ratio: 1 })
+    const command = modal.getByText(ALL_EXPORTS_CMD, { exact: true })
+    await expect(command).toBeHidden()
+    await format.selectOption('rlds')
+    await expect(command).toBeVisible()
+    await format.selectOption('csv')
+    await expect(command).toBeHidden()
+  })
+}
 
 test.describe('Export dialog success message', () => {
   test('notebook dialog shows the path a real export wrote', async ({ page, request }) => {

@@ -1162,6 +1162,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-bridge-banner code {
   font-size: 11.5px; background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
   border-radius: 5px; padding: 3px 7px; display: inline-block; color: var(--nb-text-2);
+  max-width: 100%; overflow-wrap: anywhere;
 }
 .nb-bridge-banner-note { font-size: 11.5px; color: var(--nb-text-faint); margin-top: 6px; }
 

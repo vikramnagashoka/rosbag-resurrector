@@ -9,7 +9,7 @@
 // virtualization adds DOM-recycling overhead that's only worth it on
 // large lists.
 
-import { CSSProperties, memo } from 'react'
+import { CSSProperties, memo, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { List, type RowComponentProps } from 'react-window'
 
@@ -17,7 +17,19 @@ import { Bag, bagLabel } from '../api'
 import HealthBadge from './HealthBadge'
 
 const VIRTUALIZE_AT = 100  // < 100 bags: render flat. >= 100: virtualize.
-const ROW_HEIGHT = 92      // matches the bag-card height in the inline path
+const ROW_HEIGHT = 92      // the bag card and the space under it
+const NARROW = 560         // px: on a phone the numbers take two lines
+const NARROW_ROW_HEIGHT = 114
+
+function useRowHeight(): number {
+  const [narrow, setNarrow] = useState(window.innerWidth < NARROW)
+  useEffect(() => {
+    const onResize = () => setNarrow(window.innerWidth < NARROW)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  return narrow ? NARROW_ROW_HEIGHT : ROW_HEIGHT
+}
 
 function formatSize(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -31,6 +43,7 @@ function formatSize(bytes: number): string {
 
 interface BagRowProps {
   bag: Bag
+  height: number
   onRemove?: (bag: Bag) => void
 }
 
@@ -46,7 +59,7 @@ const nameStyle: CSSProperties = {
 
 /** A single bag's clickable card. Memoized so virtualized re-renders
  *  during scroll don't repaint every visible row. */
-const BagRow = memo(function BagRow({ bag, onRemove }: BagRowProps) {
+const BagRow = memo(function BagRow({ bag, height, onRemove }: BagRowProps) {
   return (
     <div
       style={{
@@ -57,7 +70,7 @@ const BagRow = memo(function BagRow({ bag, onRemove }: BagRowProps) {
         display: 'flex',
         alignItems: 'center',
         transition: 'border-color var(--duration-fast) var(--easing)',
-        height: ROW_HEIGHT - 12,
+        height: height - 12,
         boxSizing: 'border-box',
       }}
       onMouseEnter={e => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
@@ -68,19 +81,19 @@ const BagRow = memo(function BagRow({ bag, onRemove }: BagRowProps) {
         title={bag.path}
         style={{
           textDecoration: 'none', color: 'inherit', flex: 1, minWidth: 0, padding: 'var(--space-4)',
-          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)',
         }}
       >
         <div style={{ flex: 1, overflow: 'hidden' }}>
           <div style={nameStyle}>{bagLabel(bag)}</div>
           <div
             style={{
-              display: 'flex', gap: 'var(--space-4)', overflow: 'hidden', whiteSpace: 'nowrap',
+              display: 'flex', flexWrap: 'wrap', gap: '0 var(--space-4)', whiteSpace: 'nowrap',
               color: 'var(--color-text-secondary)', fontSize: 'var(--text-base)',
             }}
           >
             {bag.missing ? (
-              <span style={{ color: 'var(--color-warning)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <span style={{ color: 'var(--color-warning)', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
                 File missing: it isn't at {bag.path} any more
               </span>
             ) : (
@@ -124,24 +137,25 @@ interface Props {
 // react-window v2 types `rowComponent` props as: caller-supplied
 // rowProps merged with the runtime `index` + `style` props the
 // list provides per row.
-type Row = RowComponentProps<{ bags: Bag[]; onRemove?: (bag: Bag) => void }>
+type Row = RowComponentProps<{ bags: Bag[]; height: number; onRemove?: (bag: Bag) => void }>
 
-function VirtualizedRow({ index, style, bags, onRemove }: Row) {
+function VirtualizedRow({ index, style, bags, height, onRemove }: Row) {
   return (
     <div style={style as CSSProperties}>
-      <BagRow bag={bags[index]} onRemove={onRemove} />
+      <BagRow bag={bags[index]} height={height} onRemove={onRemove} />
     </div>
   )
 }
 
 export default function VirtualizedBagList({ bags, onRemove, height = 600 }: Props) {
+  const rowHeight = useRowHeight()
   // Below the threshold, flat-map (lighter, no DOM recycling) — react-window
   // adds overhead that's not worth it for short lists.
   if (bags.length < VIRTUALIZE_AT) {
     return (
       <div>
         {bags.map(b => (
-          <BagRow key={b.id} bag={b} onRemove={onRemove} />
+          <BagRow key={b.id} bag={b} height={rowHeight} onRemove={onRemove} />
         ))}
       </div>
     )
@@ -151,8 +165,8 @@ export default function VirtualizedBagList({ bags, onRemove, height = 600 }: Pro
     <List
       rowComponent={VirtualizedRow}
       rowCount={bags.length}
-      rowHeight={ROW_HEIGHT}
-      rowProps={{ bags, onRemove }}
+      rowHeight={rowHeight}
+      rowProps={{ bags, height: rowHeight, onRemove }}
       defaultHeight={height}
       overscanCount={5}
       // Its own scroll box: as tall as its content, it would render every row.

@@ -487,6 +487,22 @@ test('no page scrolls sideways, at 1280 px or on a phone', async ({ page }) => {
     await page.waitForLoadState('networkidle')
     expect(await width(page), path).toBeLessThanOrEqual(390)
   }
+  // Nothing is under the health badge, or cut off beside it.
+  await page.goto('/classic')
+  for (const card of await page.getByRole('link', { name: /\.mcap/ }).all()) {
+    const badge = (await card.getByText(/\/100$/).boundingBox())!
+    const count = (await card.getByText(/ msgs$/).boundingBox())!
+    expect(count.x + count.width).toBeLessThan(badge.x)
+    expect(count.y + count.height).toBeLessThan((await card.boundingBox())!.y + (await card.boundingBox())!.height)
+  }
+  // An install command wraps inside the export dialog.
+  await page.goto(`/n/nb-bag-${bag.id}`)
+  await page.getByRole('button', { name: 'Export', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Export data' })
+  await expect(dialog.locator('select').first()).toBeVisible()
+  for (const more of await dialog.locator('summary').all()) await more.click()
+  expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+  await page.keyboard.press('Escape')
   // The notebook isn't squeezed beside its list of bags.
   await page.goto(`/n/nb-bag-${bag.id}`)
   expect((await page.locator('.nb-feed').boundingBox())!.width).toBeGreaterThan(350)

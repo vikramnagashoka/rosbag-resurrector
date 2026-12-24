@@ -262,6 +262,23 @@ class TestTransformPreview:
             "bag_id": known[1], "topic": "/ramp", "column": "data", "op": "moving_average", "params": {"window": 0}})
         assert (r.status_code, r.json()["detail"]) == (400, "A moving average needs a window of 1 message or more.")
 
+    async def test_a_part_is_the_whole_result_cut(self, client, known):
+        # Would catch: a zoomed plot drawing the whole topic's 100 points, or
+        # an integral that starts over at the window's edge.
+        body = {"bag_id": known[1], "topic": "/ramp", "op": "integral", "column": "data", "max_points": 5000}
+        whole = (await client.post("/api/transforms/preview", json=body)).json()
+        part = (await client.post("/api/transforms/preview", json={**body, "start_sec": 5, "end_sec": 6})).json()
+        assert part["total"] == 100 and part["t_sec"][0] == 5.0 and part["t_sec"][-1] == 5.99
+        assert part["data"] == [row for row, t in zip(whole["data"], whole["t_sec"]) if 5 <= t < 6]
+        assert part["data"][0][part["label"]] == pytest.approx(12.5)   # the area under t up to 5 s
+        coarse = (await client.post("/api/transforms/preview", json={
+            **body, "max_points": 100, "start_sec": 5, "end_sec": 5.5})).json()
+        assert len(coarse["data"]) == 50 and not coarse["downsampled"]
+        none = await client.post("/api/transforms/preview", json={**body, "topic": "/late_ramp", "start_sec": 1, "end_sec": 2})
+        assert none.status_code == 200 and none.json()["data"] == [] and none.json()["total"] == 0
+        r = await client.post("/api/transforms/preview", json={**body, "start_sec": 6, "end_sec": 5})
+        assert r.status_code == 400 and "ends before it starts" in r.json()["detail"]
+
     async def test_missing_values_stay_missing(self, client, known):
         # Would catch: a column with one NaN previewed as nothing at all.
         r = await self._preview(client, known[1], 'pl.col("data") + 1', "/with_nan", max_points=100)
