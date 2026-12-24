@@ -79,10 +79,34 @@ test.describe('notebook: the bag’s time axis', () => {
     // The readout under the cursor is the value itself: it equals its time.
     const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
     await page.mouse.move(box.x + box.width * 0.25, box.y + 40)
+    await expect(cell.locator('.nb-legend-val')).toHaveText(/\d/)
     const [value] = numbersIn(await cell.locator('.nb-legend-val').innerText())
     const [cursor] = numbersIn(await cell.locator('.nb-cursor-readout').innerText())
     expect(Math.abs(value - cursor)).toBeLessThan(0.02)
     expect(Math.abs(cursor - 11)).toBeLessThan(0.05)
+  })
+
+  test('the value at the cursor is the one recorded there, not a drawn low or high', async ({ page }) => {
+    // Would catch: the nearest drawn point's value under the cursor, up to
+    // half a bucket away: 0.37 for a sine that was at -0.19.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/ramp"].plot()')
+    await expect(cell.locator('.nb-plot-meta')).toContainText('lows and highs', { timeout: 10_000 })
+    const value = cell.locator('.nb-legend-val')
+    const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
+    const asked: string[] = []
+    page.on('request', r => { if (r.url().includes('/value?')) asked.push(r.url()) })
+    for (const at of [0.1005, 0.2, 0.3333, 0.413, 0.613, 0.7785, 0.9]) {
+      await page.mouse.move(box.x + box.width * at, box.y + 40)
+      await expect(value).toHaveText(/\d/)
+      const [cursor] = numbersIn(await cell.locator('.nb-cursor-readout').innerText())
+      // A message every 10 ms, and both numbers rounded.
+      expect(Math.abs(numbersIn(await value.innerText())[0] - cursor)).toBeLessThan(0.011)
+    }
+    // One request for each place it rested, none for the way there.
+    await page.mouse.move(box.x + box.width * 0.1, box.y + 40, { steps: 40 })
+    await expect(value).toHaveText(/\d/)
+    expect(asked.length).toBeLessThan(12)
   })
 
   test('an AI summary that failed says why, and one that worked says what was sent', async ({ page }) => {

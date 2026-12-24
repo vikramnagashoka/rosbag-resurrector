@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react'
 import type { SeriesLine } from '../../api'
 import { axisLabels, fmtSec, fmtValue, snapWindow } from '../../lib/format'
-import { nearestIndex } from '../../lib/plotSeries'
 
 // The notebook's line chart (inline SVG): plot, transform, query and compare
 // cells draw with it, so they agree on the time axis, the value scale and
@@ -57,17 +56,22 @@ export function segments({ t, v }: SeriesLine, scale: ChartScale): string[] {
   return out
 }
 
+// A message on one of the lines, at the time it was recorded.
+export interface Dot { t: number; v: number; color: string }
+
 interface Props {
   lines: ChartLine[]
   // Seconds; the dashed line and its readout. Outside the axis it's not drawn.
   cursor?: number | null
+  // The messages at the cursor.
+  dots?: Dot[]
   onCursor?: (sec: number | null) => void
   // A brushed window. With onSelect, dragging makes one.
   selection?: TimeWindow | null
   onSelect?: (window: TimeWindow | null) => void
 }
 
-export default function LineChart({ lines, cursor, onCursor, selection, onSelect }: Props) {
+export default function LineChart({ lines, cursor, dots, onCursor, selection, onSelect }: Props) {
   // Where the drag started, and the band while it lasts.
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const [dragging, setDragging] = useState<TimeWindow | null>(null)
@@ -86,7 +90,7 @@ export default function LineChart({ lines, cursor, onCursor, selection, onSelect
 
   function secAt(e: React.MouseEvent): number {
     const rect = e.currentTarget.getBoundingClientRect()
-    return tMin + Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * span
+    return Math.min(tMax, tMin + Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * span)
   }
   function move(e: React.MouseEvent) {
     const sec = secAt(e)
@@ -138,13 +142,10 @@ export default function LineChart({ lines, cursor, onCursor, selection, onSelect
               x1={scale.x(cursor)} x2={scale.x(cursor)} y1="0" y2="200"
               stroke="#2563c9" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke"
             />
-            {lines.map(line => {
-              const value = line.t.length ? line.v[nearestIndex(line.t, cursor)] : null
-              return value === null ? null : (
-                <circle key={line.label} cx={scale.x(cursor)} cy={scale.y(value)} r="3.5"
-                  fill={line.color} stroke="#fffdf9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-              )
-            })}
+            {dots?.map(dot => (
+              <circle key={dot.color} cx={scale.x(dot.t)} cy={scale.y(dot.v)} r="3.5"
+                fill={dot.color} stroke="#fffdf9" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+            ))}
           </>
         )}
       </svg>

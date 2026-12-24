@@ -26,6 +26,7 @@ test('read a topic that starts late, check its numbers, and find the notebook ag
   const box = (await chart.boundingBox())!
   await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2, { steps: 4 })
   const time = parseFloat(await plot.locator('.nb-cursor-readout').innerText())
+  await expect(plot.locator('.nb-legend-val')).toHaveText(/\d/)   // read from the bag once the cursor rests
   const value = parseFloat(await plot.locator('.nb-legend-val').innerText())
   expect(time).toBeCloseTo(11, 1)
   expect(Math.abs(value - time)).toBeLessThan(0.02)

@@ -18,7 +18,7 @@ beforeEach(() => {
   preview.mockClear()
   vi.spyOn(api, 'previewTransform').mockImplementation(preview as any)
   vi.spyOn(api, 'getTopicSeries').mockResolvedValue({
-    topic: '/ramp', total: 2, downsampled: false, max_points: 200, first_sec: 0, last_sec: 1, left_out: {}, text: [], damaged: [],
+    topic: '/ramp', total: 2, downsampled: false, max_points: 200, first_sec: 0, last_sec: 1, reach_sec: 1, left_out: {}, text: [], damaged: [],
     series: { data: { t: [0, 1], v: [1, 2] } },
   })
 })

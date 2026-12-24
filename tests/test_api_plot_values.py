@@ -10,8 +10,10 @@ import math
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from mcap_ros2.writer import Writer
 
 from resurrector.dashboard.cache import clear_topic_cache
+from resurrector.ingest import fast_mcap
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.scanner import scan_path
 from resurrector.ingest.parser import parse_bag
@@ -135,6 +137,70 @@ class TestSeriesLayout:
         assert (await client.get(url, params={"layout": "pie"})).status_code == 422
         r = await client.get(url, params={"layout": "series", "start_sec": 5, "end_sec": 2})
         assert r.status_code == 400 and "ends before it starts" in r.json()["detail"]
+
+
+@pytest.fixture(scope="module")
+def outage(tmp_path_factory):
+    """A bag of small chunks: ``/sine`` (100 Hz) holds the sine of its time and
+    is silent from 4 to 6 s; ``/slow`` (0.5 Hz) holds its time."""
+    path = tmp_path_factory.mktemp("outage") / "outage.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f, chunk_size=4096)
+        schema = w.register_msgdef("std_msgs/msg/Float64", "float64 data")
+        for i in range(2001):
+            t = i / 100
+            for topic, there, value in (("/sine", not 4 < t < 6, math.sin(t)), ("/slow", i % 200 == 0, t)):
+                if there:
+                    w.write_message(topic, schema, {"data": value}, log_time=T0 + i * 10**7, publish_time=T0 + i * 10**7)
+        w.finish()
+    return path
+
+
+@pytest.mark.asyncio
+class TestValueAtACursor:
+    """GET /value: a plot of lows and highs doesn't hold the value at a time in between."""
+
+    @pytest.fixture
+    async def value(self, client, outage):
+        with open(outage, "rb") as f:
+            bag = (await client.post("/api/bags/upload", params={"filename": "outage.mcap"}, content=f.read())).json()
+
+        async def ask(topic, t_sec):
+            r = await client.get(f"/api/bags/{bag['id']}/value", params={"topic": topic, "t_sec": t_sec})
+            assert r.status_code == 200, r.text
+            return r.json()["t_sec"], r.json()["values"].get("data")
+        return ask
+
+    async def test_it_is_the_message_recorded_there(self, value):
+        # Would catch: the nearest drawn point, a second away on a long bag.
+        for t in (0.0, 1.23, 3.999, 12.3449, 20.0):
+            at, v = await value("/sine", t)
+            assert at == round(t, 2) and v == pytest.approx(math.sin(at))
+        assert await value("/sine", 7.005) == (7.01, pytest.approx(math.sin(7.01)))  # a tie: the later one
+
+    async def test_nothing_where_the_topic_was_silent(self, value):
+        # Would catch: the last value before an outage passed off as what was
+        # measured in the middle of it. A slow topic isn't silent.
+        assert [await value("/sine", t) for t in (4.2, 5, 5.8, 21, -3, 1e300)] == [(None, None)] * 6
+        assert (await value("/sine", 4.03))[0] == 4.0 and (await value("/sine", 5.97))[0] == 6.0
+        assert await value("/slow", 5.3) == (6.0, 6.0)
+
+    async def test_it_reads_a_small_part_of_the_bag(self, value, monkeypatch):
+        # Would catch: a pass over the topic for every rest of the mouse.
+        await value("/sine", 1)
+        read, real = [], fast_mcap._read_chunk
+        monkeypatch.setattr(fast_mcap, "_read_chunk", lambda fd, ci, *a, **k: read.append(ci) or real(fd, ci, *a, **k))
+        await value("/sine", 12)
+        assert 1 <= len(read) <= 6
+
+    async def test_missing_values_and_other_topics(self, client, known):
+        url = f"/api/bags/{known[1]}/value"
+        nan = (await client.get(url, params={"topic": "/with_nan", "t_sec": 1})).json()
+        assert (nan["t_sec"], nan["values"]) == (1.0, {"data": None})
+        joints = (await client.get(url, params={"topic": "/joints_grow", "t_sec": 6})).json()["values"]
+        assert joints["position.2"] == pytest.approx(8.0)
+        assert (await client.get(url, params={"topic": "/nope", "t_sec": 1})).status_code == 404
+        assert (await client.get(url, params={"topic": "/ramp", "t_sec": "nan"})).status_code == 422
 
 
 @pytest.mark.asyncio

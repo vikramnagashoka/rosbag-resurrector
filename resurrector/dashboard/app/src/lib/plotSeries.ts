@@ -96,6 +96,14 @@ export function nearestIndex(t: number[], sec: number): number {
   return lo > 0 && sec - t[lo - 1] < t[lo] - sec ? lo - 1 : lo
 }
 
+// The message a line draws nearest `sec`, or null where it has none: before
+// its first, after its last, in a gap, or further than `reach` from any.
+export function pointAt({ t, v }: SeriesLine, sec: number, reach = Infinity): { t: number; v: number } | null {
+  if (!t.length || sec < t[0] || sec > t[t.length - 1]) return null
+  const i = nearestIndex(t, sec), value = v[i]
+  return value === null || Math.abs(t[i] - sec) > reach ? null : { t: t[i], v: value }
+}
+
 // "Not plotted: ranges (360 numbers), names (6 texts)." for the fields that
 // have no column, or null when every field does.
 export function leftOutLine(leftOut: Record<string, string> | undefined, what = 'Not plotted'): string | null {

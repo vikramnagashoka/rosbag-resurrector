@@ -838,7 +838,8 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   font-size: 10.5px; color: var(--nb-accent); text-decoration: underline; text-underline-offset: 2px;
 }
 .nb-legend-swatch { width: 9px; height: 9px; border-radius: 2px; }
-.nb-legend-val { color: var(--nb-text-muted); }
+/* Wide enough that the names beside it stand still while the cursor moves. */
+.nb-legend-val { color: var(--nb-text-muted); display: inline-block; min-width: 7ch; text-align: left; }
 .nb-plot-meta {
   margin-left: auto; font-size: 10.5px; font-family: var(--nb-font-mono);
   color: var(--nb-text-faintest);

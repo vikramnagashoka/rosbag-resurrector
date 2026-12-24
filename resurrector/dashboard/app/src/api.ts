@@ -68,7 +68,12 @@ async function send(url: string, init: RequestInit): Promise<Response> {
 async function request<T>(
   method: string,
   path: string,
-  opts?: { body?: unknown; query?: Record<string, string | number | boolean | undefined | null>; expectBlob?: boolean },
+  opts?: {
+    body?: unknown
+    query?: Record<string, string | number | boolean | undefined | null>
+    expectBlob?: boolean
+    signal?: AbortSignal
+  },
 ): Promise<T> {
   const q = opts?.query
     ? '?' +
@@ -77,7 +82,7 @@ async function request<T>(
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
         .join('&')
     : ''
-  const init: RequestInit = { method, headers: {} }
+  const init: RequestInit = { method, headers: {}, signal: opts?.signal }
   if (opts?.body !== undefined) {
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
@@ -174,10 +179,19 @@ export interface TopicSeriesResponse {
   max_points: number
   first_sec: number | null    // when the topic runs, in the whole bag
   last_sec: number | null
+  reach_sec: number           // how far from a message its value still holds; past it, the topic was silent
   left_out: Record<string, string>  // message fields with no column, and what they hold
   text: string[]              // the fields that hold text; frame names aside
   damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   series: Record<string, SeriesLine>
+}
+
+// GET /api/bags/{id}/value: the message recorded nearest to a time, or nulls
+// where the topic was silent.
+export interface RecordedValue {
+  topic: string
+  t_sec: number | null   // the message's own time
+  values: Record<string, number | null>
 }
 
 export interface FieldStats {
@@ -568,6 +582,8 @@ export const api = {
       },
     })
   },
+  getValueAt: (bagId: number, topic: string, tSec: number, signal?: AbortSignal) =>
+    request<RecordedValue>('GET', `/api/bags/${bagId}/value`, { query: { topic, t_sec: tSec }, signal }),
   getTopicStats: (bagId: number, topic: string) =>
     request<TopicStatsResponse>('GET', `/api/bags/${bagId}/stats`, { query: { topic } }),
   // aroundSec: the rows around that time, instead of the first ones.

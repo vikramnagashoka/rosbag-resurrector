@@ -137,7 +137,8 @@ bag (100K and 800K IMU messages), MacBook Air M5:
 ### Dashboard
 
 - Statistics cover every message, small topics are drawn exactly as
-  recorded, and a missing value is a gap in the line.
+  recorded, and a missing value is a gap in the line. The value at the
+  cursor is the one the bag recorded there, on a topic of any length.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type.

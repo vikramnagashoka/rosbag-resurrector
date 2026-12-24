@@ -28,7 +28,7 @@ it('reads a text topic page by page, with each message at its time', async () =>
 })
 
 const series = (over: object) => vi.spyOn(api, 'getTopicSeries').mockResolvedValue({
-  topic: '/rosout', total: 2, downsampled: false, max_points: 800, first_sec: 0, last_sec: 1,
+  topic: '/rosout', total: 2, downsampled: false, max_points: 800, first_sec: 0, last_sec: 1, reach_sec: 1,
   left_out: {}, text: ['msg'], damaged: [], series: {}, ...over,
 })
 
