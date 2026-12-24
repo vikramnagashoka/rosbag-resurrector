@@ -921,6 +921,40 @@ def _fail_at(monkeypatch, n: int, error: BaseException) -> None:
     monkeypatch.setattr(os, "rename", rename)
 
 
+def test_from_its_start_is_all_of_it(bag, tmp_path):
+    """`--start 0` was "another part" of the recording."""
+    out = tmp_path / "out"
+    for args in ([], ["--start", "0"], ["--start", "0s", "--end", "99999"]):
+        r = CliRunner().invoke(cli, ["export", str(bag), "-t", IMU, "-o", str(out), *args], env={"COLUMNS": "300"})
+        assert r.exit_code == 0, r.output
+    part = BagFrame(bag).time_slice("0.2s", "0.8s")
+    part.export(topics=[IMU], output=tmp_path / "part")
+    part.time_slice(0).export(topics=[IMU], output=tmp_path / "part")
+    with pytest.raises(EarlierExportError, match="an export of another part of run1.mcap"):
+        part.export(topics=[IMU], output=out)
+
+
+def test_a_file_that_is_there_is_refused_before_the_work(tmp_path):
+    """A video takes minutes. It was refused when it was done."""
+    (tmp_path / "v.mp4").write_text("mine")
+    with pytest.raises(EarlierExportError), output_file(tmp_path / "v.mp4", overwrite=False):
+        pytest.fail("made it first")
+
+
+def test_a_card_waits_for_an_export_that_moves_in(tmp_path):
+    """It added its line to the listing that the export was replacing."""
+    _put(tmp_path, {"a.csv": "1"})
+    (tmp_path / "README.md").write_text("card")
+    noting = threading.Thread(target=of.note_written, args=(tmp_path / "README.md",))
+    with settled(tmp_path):
+        noting.start()
+        noting.join(0.3)
+        assert noting.is_alive() or os.name == "nt"
+        listing = read_listing(tmp_path)
+    noting.join(30)
+    assert "README.md" not in listing["files"] and "README.md" in read_listing(tmp_path)["files"]
+
+
 class TestTheMoves:
     """The old files leave and the new ones arrive one by one. Whatever stops
     that, the folder holds one whole export: a store without half its chunks

@@ -1378,21 +1378,24 @@ def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dic
     format, path, files with the topic each holds, files_total, bytes), plus
     the preset, the split, the topics left out (undecodable, or no messages
     to write), the fields the format can't hold and the messages that failed
-    to decode. ``files`` and ``bytes`` count what this run wrote."""
+    to decode. ``files`` and ``bytes`` count what this run wrote. It
+    ``replaced`` an earlier export there, or left files of one ``beside`` it."""
     from resurrector.agent import budget
     from resurrector.agent.tools import EXPORT_FILE_CAP, TOPIC_CAP, _note_failures as note_failures
     from resurrector.core.export import listed_files, listed_prefixes
-    from resurrector.core.output_folder import read_listing
+    from resurrector.core.output_folder import files_beside, read_listing
 
     listing = read_listing(result)
     files = listed_files(listing)
+    whole = "The folder at path holds them all."
     fields = [{"topic": t, "fields": list(names)} for t, names in listing["fields_left_out"].items()]
     skipped = [{"topic": t.topic, "message_type": t.message_type, "reason": t.reason} for t in left_out]
     skipped += [{"topic": s["topic"], "message_type": bf[s["topic"]].message_type, **s}
                 for s in listing.get("skipped_topics", [])]
     out = {"bag": str(bf.path.resolve()), "format": listing["format"], "preset": preset, "path": str(result.resolve())}
-    budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
-    out |= {"bytes": sum(f["bytes"] for f in files), "split": split}
+    budget.put_list(out, "files", files, EXPORT_FILE_CAP, whole)
+    out |= {"bytes": sum(f["bytes"] for f in files), "split": split, "replaced": listing.get("replaced", False)}
+    budget.put_list(out, "beside", files_beside(listing), EXPORT_FILE_CAP, whole)
     if prefixes := listed_prefixes(listing):
         out["column_prefixes"] = prefixes
     fewer = "Export fewer topics at a time to see the rest."
@@ -1458,7 +1461,13 @@ def publish(
           resurrector publish ./datasets/pick-place/1.0 --repo-id me/pick-place
     """
     from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
-    from resurrector.core.publish import check_dataset_dir, check_repo_id, publish_dataset, read_dataset_config
+    from resurrector.core.publish import (
+        check_dataset_dir,
+        check_repo_id,
+        publish_dataset,
+        put_right,
+        read_dataset_config,
+    )
 
     if not dataset_dir.is_dir():
         raise _stop(f"Not a directory: {dataset_dir}")
@@ -1468,7 +1477,12 @@ def publish(
         err_console.print(f"[red]{rich_escape(str(e))}[/red]")
         raise typer.Exit(2)
     try:
+        put_right(dataset_dir)
         check_dataset_dir(dataset_dir)
+    except OSError as e:
+        err_console.print(f"[red]An export into {rich_escape(str(dataset_dir))} was cut off, and "
+                          f"{rich_escape(str(e.filename))} can't be put back: {rich_escape(_os_reason(e))}.[/red]")
+        raise typer.Exit(1)
     except NotADatasetError as e:
         err_console.print(f"[red]{rich_escape(str(e))}[/red]", soft_wrap=True)
         raise typer.Exit(1)

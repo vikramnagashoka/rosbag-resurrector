@@ -198,6 +198,7 @@ def note_written(path: Path) -> None:
     """Add a file written later beside an export's (the dataset card) to its
     listing, so the next export replaces it instead of stopping for it. The
     listing is in the file's folder, or one up for one split of an export."""
+    path = path.parent.resolve() / path.name  # `publish .` in a split's folder
     for folder in (path.parent, path.parent.parent):
         with settled(folder):
             listing = read_listing(folder)

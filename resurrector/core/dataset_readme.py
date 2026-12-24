@@ -83,6 +83,8 @@ def loading_code(export_format: str, folder: str, imports: tuple[str, ...] = ())
 
 # Hidden where the file is shown as a page.
 _CHECKSUM = re.compile(r"\n<!-- checksum ([0-9a-f]{16})\b.*-->\n?")
+# What only a file from 0.9.0 or earlier says. Those have no checksum.
+_BEFORE_CHECKSUMS = re.compile(r"^\*Card auto-generated\. Edit freely|^## Quick Start\n\n```python$", re.MULTILINE)
 
 
 def _checksum(text: str) -> str:
@@ -97,9 +99,12 @@ def with_checksum(text: str) -> str:
 
 
 def was_edited(text: str) -> bool:
-    """False for a file without the checksum (from 0.9.0 and earlier)."""
+    """Whether someone changed a file of ours. One without the checksum was,
+    unless it is from 0.9.0 or earlier."""
     line = _CHECKSUM.search(text)
-    return line is not None and _checksum(text[:line.start()] + text[line.end():]) != line[1]
+    if line is None:
+        return not _BEFORE_CHECKSUMS.search(text)
+    return _checksum(text[:line.start()] + text[line.end():]) != line[1]
 
 
 def generate_dataset_readme(

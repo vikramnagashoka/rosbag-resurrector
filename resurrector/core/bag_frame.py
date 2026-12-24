@@ -954,7 +954,7 @@ class BagFrame:
             end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         elif lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
             logger.warning("%s holds no messages. %s.", what, bag)
-        return TimeslicedBagFrame(self, start_sec, end_sec)
+        return TimeslicedBagFrame(self, None if lo <= 0 else start_sec, end_sec)
 
     def health_report(
         self, config: HealthConfig | None = None, *, progress: Callable[[int], None] | None = None,

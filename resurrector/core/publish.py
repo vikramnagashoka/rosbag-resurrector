@@ -277,6 +277,16 @@ def check_dataset_dir(dataset_dir: str | Path) -> None:
         raise NotADatasetError(dataset_dir, lerobot, lerobot=True)
 
 
+def put_right(dataset_dir: str | Path) -> None:
+    """Undo an export that was cut off while its files moved in: half of
+    them would be missing here. For one split of an export, the folder above
+    is the export's."""
+    folder = user_path(dataset_dir).resolve()
+    for d in (folder.parent, folder):
+        with settled(d):
+            pass
+
+
 def _check_readme(readme: Path) -> None:
     """Raise :class:`PublishError` if ``readme`` is there and isn't ours, or
     isn't any more: someone edited it."""
@@ -671,9 +681,9 @@ def publish_dataset(
     dataset_dir = user_path(dataset_dir)
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
-    with settled(dataset_dir):  # an export that was cut off while its files moved in left half of them
-        check_dataset_dir(dataset_dir)
-        _check_readme(dataset_dir / "README.md")
+    put_right(dataset_dir)
+    check_dataset_dir(dataset_dir)
+    _check_readme(dataset_dir / "README.md")
 
     card = build_dataset_card(
         dataset_dir, repo_id, qc_summary=qc_summary, license=license,

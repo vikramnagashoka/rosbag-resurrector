@@ -67,6 +67,17 @@ class TestTopicsWithoutMessages:
         assert payload["files"] == [{"file": "imu_data.parquet", "topic": "/imu/data",
                                      "bytes": (tmp_path / "o" / "imu_data.parquet").stat().st_size}]
 
+    def test_cli_json_of_what_was_there(self, bag, tmp_path):
+        """The text output said it, and so did the dashboard's answer."""
+        def export(*args):
+            return json.loads(_cli("export", bag, "-o", tmp_path / "o", "--json", "-", *args).stdout)
+
+        first, beside = export("-t", "/imu/data"), export("-t", "/joint_states")
+        assert (first["replaced"], first["beside"]) == (False, [])
+        assert (beside["replaced"], beside["beside"], beside["beside_total"]) == (False, ["imu_data.parquet"], 1)
+        again = export("-t", "/imu/data")
+        assert (again["replaced"], again["beside"]) == (True, ["joint_states.parquet"])
+
     def test_agent(self, bag, tmp_path):
         got = tools.call("export", {"bag": str(bag), "topics": ["/imu/data", "/tf"]},
                          tools.make_context(tmp_path / "out"))

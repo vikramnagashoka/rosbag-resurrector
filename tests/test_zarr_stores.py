@@ -155,6 +155,20 @@ def test_a_newer_store_with_your_array_in_it(bags, tmp_path):
     assert sorted(store.rglob("*")) == before
 
 
+def test_labels_for_the_rows_of_other_topics(bags, tmp_path):
+    """Which topic's times a synced table has can change with its topics."""
+    def export(*topics):
+        bags[0].export(topics=list(topics), format="zarr", output=tmp_path, sync=True)
+
+    export(IMU, JOINTS)
+    [store] = tmp_path.glob("*.zarr")
+    _label(store, 3)
+    export(JOINTS, IMU)
+    with pytest.raises(EarlierExportError, match=r"/label, which no export wrote.*\(other export settings\)"):
+        export(IMU, JOINTS, "/lidar/scan")
+    assert _arrays(store)["label"] == 3
+
+
 def test_labels_for_the_rows_of_another_recording(bags, tmp_path, caplog):
     store = _export(bags[0], tmp_path)
     _label(store, bags[0][IMU].message_count)
