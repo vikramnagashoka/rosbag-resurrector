@@ -21,7 +21,8 @@ file that names one of those bags by its path.
 
 The card is the folder's ``README.md``. One that neither publish nor a
 dataset export wrote, or that someone changed since, is their own and is
-never replaced.
+never replaced. In one from 0.9.0 or earlier nothing tells whether someone
+did, so it is kept under another name.
 
 One repo is one dataset. A folder that only holds datasets in folders of
 their own is refused, and so is one with no data in it.
@@ -55,6 +56,7 @@ from __future__ import annotations
 import fnmatch
 import glob
 import json
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -62,11 +64,13 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from resurrector.core.dataset_readme import loading_code, was_edited, with_checksum
+from resurrector.core.dataset_readme import has_checksum, loading_code, was_edited, with_checksum
 from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
 from resurrector.core.output_folder import exports_in, note_written, read_listing, settled, some
 from resurrector.core.paths import user_path
 from resurrector.core.zarr_stores import store_of
+
+logger = logging.getLogger("resurrector.core.publish")
 
 _CONFIG_FILE = "dataset_config.json"
 _LEROBOT_INFO = "meta/info.json"
@@ -301,6 +305,19 @@ def _check_readme(readme: Path) -> None:
         return
     raise PublishError(f"{readme} {problem}, and the dataset card would replace it. Rename it, for "
                        f"example to NOTES.md (it is uploaded too), and run this again.")
+
+
+def _keep_older_readme(readme: Path) -> None:
+    """Rename a README.md from 0.9.0 or earlier, which has no checksum."""
+    if not readme.exists() or has_checksum(readme.read_text(encoding="utf-8", errors="replace")):
+        return
+    n, kept = 1, readme.with_name(".resurrector-README-before-0.10.0.md")
+    while kept.exists():
+        n += 1
+        kept = readme.with_name(f".resurrector-README-before-0.10.0-{n}.md")
+    readme.rename(kept)
+    logger.warning("%s is from 0.9.0 or earlier, which left no way to tell whether you edited it. The new card takes its "
+                   "place, and it is kept as %s, which isn't uploaded.", readme, kept.name)
 
 
 def _all_exports(dataset_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, str]]:
@@ -692,6 +709,7 @@ def publish_dataset(
     card_path = dataset_dir / "README.md"
     # The card carries user-written descriptions; the locale default
     # (cp1252 on Windows) can't encode most non-Latin text.
+    _keep_older_readme(card_path)
     card_path.write_text(with_checksum(card), encoding="utf-8")
     note_written(card_path)
 

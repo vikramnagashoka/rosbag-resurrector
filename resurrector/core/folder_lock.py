@@ -91,6 +91,16 @@ class InUse:
         finally:
             os.close(fd)
 
+    def is_at(self, folder: Path) -> bool:
+        """Whether the folder is the one at the path ``folder`` still, and not
+        a copy of it. True where there is no telling."""
+        if self._fd is None:
+            return True
+        try:
+            return os.path.samestat(os.fstat(self._fd), os.stat(folder))
+        except OSError:
+            return False
+
     def where(self) -> Path | None:
         """The folder's path now: it, or one above it, may have been renamed."""
         with contextlib.suppress(OSError, TypeError):  # TypeError: it was never open

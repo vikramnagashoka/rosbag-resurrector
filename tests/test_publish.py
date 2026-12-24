@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from resurrector.core import hidden_folder
 from resurrector.core.exceptions import NotADatasetError, PublishError
 from resurrector.core.publish import (
     PublishResult,
@@ -762,9 +763,10 @@ class TestTheReadme:
         assert "day two" in (out / "NOTES.md").read_text(encoding="utf-8")
 
     @pytest.mark.parametrize("made_by", ["publish", "dataset export"])
-    def test_a_card_without_its_last_line(self, someones_bag, tmp_path, made_by):
+    def test_a_card_without_its_last_line(self, someones_bag, tmp_path, made_by, caplog):
         """The odd comment at the end, taken out by whoever added the notes.
-        They went with the next card. One from 0.9.0 never had it."""
+        They went with the next card. One from 0.9.0 never had it, so nothing
+        tells whether there are notes in it: it is kept beside the new one."""
         if made_by == "publish":
             out = self._export(someones_bag, tmp_path / "out")
             publish_dataset(out, "me/x", dry_run=True)
@@ -776,8 +778,14 @@ class TestTheReadme:
         (out / "README.md").write_text(card[:card.index("<!-- checksum")] + "Day two.\n", encoding="utf-8")
         with pytest.raises(PublishError, match="was edited since"):
             publish_dataset(out, "me/x", dry_run=True)
-        (out / "README.md").write_text(of_090, encoding="utf-8")
-        publish_dataset(out, "me/x", dry_run=True)
+        for n, name in enumerate((".resurrector-README-before-0.10.0.md", ".resurrector-README-before-0.10.0-2.md"), 1):
+            (out / "README.md").write_text(f"{of_090}\nNote {n}.\n", encoding="utf-8")
+            for _ in range(2):
+                files = publish_dataset(out, "me/x", dry_run=True).files
+            assert (out / name).read_text(encoding="utf-8") == f"{of_090}\nNote {n}.\n" and name not in files
+            assert "Note" not in (out / "README.md").read_text(encoding="utf-8")
+            assert len(caplog.messages) == n and f"it is kept as {name}, which isn't uploaded." in caplog.messages[-1]
+        self._export(someones_bag, out) if made_by == "publish" else None  # and doesn't stop an export
 
     def test_an_edited_card_in_a_copy_without_the_listing(self, someones_bag, tmp_path):
         """`cp -r out/* there` leaves hidden files behind."""
@@ -847,19 +855,17 @@ class TestTheReadme:
     def test_an_export_that_was_cut_off_is_put_right_first(self, someones_bag, tmp_path):
         """Half of the files were in the hidden folder, and not uploaded."""
         out = self._export(someones_bag, tmp_path / "out")
-        hidden = out / ".resurrector-partial-abc"
-        (hidden / "old").mkdir(parents=True)
-        (hidden / "moves.json").write_text(json.dumps([["imu_data.parquet", f"{hidden.name}/old/imu_data.parquet"]]))
-        (out / "imu_data.parquet").rename(hidden / "old" / "imu_data.parquet")
+        hidden = self._cut_off(out, "imu_data.parquet")
         assert sorted(publish_dataset(out, "me/x", dry_run=True).files) == ["README.md", "imu_data.parquet"]
         assert not hidden.exists()
 
     @staticmethod
     def _cut_off(folder: Path, *names: str) -> Path:
         """An export into ``folder`` that `kill -9` ended when these had left."""
-        hidden = folder / ".resurrector-partial-abc"
+        hidden = folder / f"{hidden_folder._HERE}abc"
         (hidden / "old").mkdir(parents=True)
-        (hidden / "moves.json").write_text(json.dumps([[n, f"{hidden.name}/old/{n}"] for n in names]))
+        (hidden / "moves.json").write_text(json.dumps(
+            {"moves": [[n, f"{hidden.name}/old/{n}"] for n in names], "wrote": {}}))
         for n in names:
             (hidden / "old" / n).parent.mkdir(exist_ok=True)
             (folder / n).rename(hidden / "old" / n)

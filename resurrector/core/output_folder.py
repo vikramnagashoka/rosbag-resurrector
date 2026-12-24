@@ -139,8 +139,7 @@ def output_folder(
         with hidden.signals.passing():
             files = {name: stamp_of(hidden.new / name) for name in files_in(hidden.new)}
         with settled(output, hidden.signals.check):
-            if not hidden.is_there():
-                raise hidden.lost()
+            hidden.check()
             plan = _check(output, writes, about, earlier, overwrite, alone, hidden.new, files)
             if not replacing and ((plan.ours | plan.changed) - plan.stay or _there(output, list(files))):
                 return False
@@ -181,9 +180,13 @@ def output_file(output: Path, overwrite: bool, *, suffix: bool = False) -> Itera
             with hidden.signals.passing():
                 yield partial
             with settled(folder, hidden.signals.check):
+                hidden.check()
                 refuse_to_replace_file(output, overwrite)  # another export may have finished there in between
                 if partial.is_dir() and output.is_dir():  # a store takes a store's place in two moves
-                    hidden.move([(output.name, hidden.old_name(output.name)), (hidden.new_name(partial.name), output.name)])
+                    wrote = {f"{partial.name}/{f}": [(st := os.lstat(partial / f)).st_size, st.st_mtime_ns, ""]
+                             for f in files_in(partial)}
+                    hidden.move([(output.name, hidden.old_name(output.name)), (hidden.new_name(partial.name), output.name)],
+                                wrote)
                 else:
                     os.replace(partial, output)
                 hidden.placed = True
@@ -474,7 +477,7 @@ def _place(hidden: Hidden, output: Path, new: dict[str, list], plan: _Plan, abou
         *((name, hidden.old_name(name)) for name in leaving),
         *((hidden.new_name(name), name) for name in units),
         (f"{hidden.path.name}/{LISTING}", LISTING),
-    ])
+    ], new)
     hidden.placed = True
     for store in consolidated:
         zarr_stores.consolidate(output / store)

@@ -110,7 +110,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   `.resurrector-export.json` that lists what was written.
 - **`publish`** stops when the folder has a `README.md` you wrote, or a card
   you edited, where the dataset card goes. Rename it, and it is uploaded
-  beside the card.
+  beside the card. A `README.md` that 0.9.0 wrote is kept as
+  `.resurrector-README-before-0.10.0.md`, and not uploaded.
 - **Dataset and version names** that differ only in upper and lower case are
   refused: they are one folder on macOS and Windows.
 - **LeRobot rate**: a whole number of frames per second.

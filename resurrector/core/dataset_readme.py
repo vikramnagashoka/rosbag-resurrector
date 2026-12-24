@@ -98,9 +98,13 @@ def with_checksum(text: str) -> str:
             f"file once you have edited it -->\n")
 
 
+def has_checksum(text: str) -> bool:
+    return _CHECKSUM.search(text) is not None
+
+
 def was_edited(text: str) -> bool:
     """Whether someone changed a file of ours. One without the checksum was,
-    unless it is from 0.9.0 or earlier."""
+    unless it is from 0.9.0 or earlier: no telling then."""
     line = _CHECKSUM.search(text)
     if line is None:
         return not _BEFORE_CHECKSUMS.search(text)

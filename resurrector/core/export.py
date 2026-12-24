@@ -1640,6 +1640,8 @@ def remove_empty_dirs(path: Path, top: Path | None) -> None:
     if top is None:
         return
     d = Path(path).resolve()
+    if d != top and top not in d.parents:  # someone put a link there since
+        return
     while True:
         try:
             d.rmdir()  # fails unless d is empty
