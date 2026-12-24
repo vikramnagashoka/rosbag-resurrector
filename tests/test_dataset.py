@@ -44,7 +44,8 @@ def _edit_config(mgr, change) -> None:
 def _forget_fingerprints(mgr) -> None:
     def forget(config):
         for ref in config["bag_refs"]:
-            ref.pop("size"), ref.pop("fingerprint")
+            for key in ("size", "fingerprint", "mtime_ns"):
+                ref.pop(key)
     _edit_config(mgr, forget)
 
 
@@ -798,6 +799,50 @@ class TestChangedBag:
         _forget_fingerprints(mgr)  # a version from before 0.10.0 has none
         mgr.export_version("ds", "1.0", tmp_dir / "out")
 
+    def test_a_change_past_the_first_megabyte_is_not_silent(self, mgr, tmp_dir, caplog):
+        """Would catch: other values under the same version, "Exported to" and
+        nothing else, when the bag that took the place of the recorded one has
+        its size and its first megabyte."""
+        import os
+
+        bag = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=20.0))
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(bag), topics=["/imu/data"])])
+        mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert "was modified" not in caplog.text
+        data = bytearray(bag.read_bytes())
+        assert len(data) > 2**20 + 2**16
+        data[2**20 + 5000] ^= 0xFF
+        bag.write_bytes(data)
+        os.utime(bag, (1e9, 1e9))
+        try:
+            mgr.export_version("ds", "1.0", tmp_dir / "out")
+        except Exception:
+            pass  # the byte can be one the reader trips on; the warning comes first
+        assert "b.mcap was modified after version 1.0 of ds was made" in caplog.text
+
+
+class TestNegativeTime:
+    @pytest.mark.parametrize("ref", [{"start_time": "-1s"}, {"start_time": -2, "end_time": -1}])
+    def test_is_refused(self, mgr, healthy_bag, ref):
+        """Would catch: the whole bag for someone who meant its last second."""
+        mgr.create("ds")
+        with pytest.raises(ValueError, match="can't be negative. This bag runs from 0 to"):
+            mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag), **ref)])
+        assert mgr.get_dataset("ds")["versions"] == []
+
+
+class TestRelativePath:
+    def test_exports_from_another_folder(self, mgr, healthy_bag, tmp_dir, monkeypatch):
+        """Would catch: "Bag file not found: healthy.mcap" for a version made
+        with the README's own BagRef(path="session_001.mcap")."""
+        monkeypatch.chdir(healthy_bag.parent)
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=healthy_bag.name, topics=["/imu/data"])])
+        (tmp_dir / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_dir / "elsewhere")
+        assert (mgr.export_version("ds", "1.0", tmp_dir / "out") / "imu_data.parquet").exists()
+
 
 class TestDescription:
     def test_the_datasets_own_reaches_the_readme_and_the_card(self, mgr, healthy_bag, tmp_dir):
@@ -902,6 +947,61 @@ class TestDelete:
         assert "3.0" not in self._versions(db)["ds"]
 
 
+@pytest.fixture
+def index_when_a_bag_opens(monkeypatch):
+    """Whether another process could use the index, each time a bag was opened."""
+    import subprocess
+    import sys
+
+    from resurrector.core.bag_frame import BagFrame
+
+    class Seen(list):
+        db = ""
+
+    seen = Seen()
+    real = BagFrame.__init__
+
+    def opening(self, *args, **kwargs):
+        done = subprocess.run([sys.executable, "-c", "import sys, duckdb; duckdb.connect(sys.argv[1]).close()",
+                               seen.db], capture_output=True, text=True)
+        seen.append("free" if done.returncode == 0 else done.stderr[-200:])
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(BagFrame, "__init__", opening)
+    return seen
+
+
+def test_index_is_free_while_a_version_is_made(mgr, healthy_bag, index_when_a_bag_opens):
+    """Would catch: "the index is in use" from every other command while
+    add-version opens a hundred bags on a slow disk."""
+    index_when_a_bag_opens.db = str(mgr.db_path)
+    mgr.create("ds")
+    mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))] * 2, topics=["/imu/data"])
+    assert index_when_a_bag_opens == ["free", "free"]
+    assert [v["version"] for v in mgr.get_dataset("ds")["versions"]] == ["1.0"]
+
+
+def test_a_version_made_meanwhile_by_another_process_is_kept(mgr, healthy_bag, monkeypatch):
+    from resurrector.core import dataset
+    from resurrector.core.exceptions import DatasetExistsError
+
+    mgr.create("ds")
+    real = dataset._check_version_topics
+
+    def slow(config):
+        real(config)
+        monkeypatch.setattr(dataset, "_check_version_topics", real)
+        other = DatasetManager(mgr.db_path)
+        other.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/joint_states"])
+        other.close()
+
+    monkeypatch.setattr(dataset, "_check_version_topics", slow)
+    with pytest.raises(DatasetExistsError):
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
+    [(config,)] = mgr.conn.execute("SELECT config_json FROM dataset_versions").fetchall()
+    assert json.loads(config)["topics"] == ["/joint_states"]
+
+
 def test_index_is_free_during_an_export(mgr, tmp_dir):
     """Would catch: "the index is in use" from every other command for the
     hours a LeRobot export can take. Another process opens the index for
@@ -935,7 +1035,7 @@ def test_export_is_whole_when_the_index_is_busy_at_the_end(mgr, healthy_bag, tmp
 
     from resurrector.core import dataset
 
-    monkeypatch.setattr(dataset, "_MANIFEST_WAIT_SEC", 0.2)
+    monkeypatch.setattr(dataset, "_REOPEN_WAIT_SEC", 0.2)
     mgr.create("ds")
     mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
     code = "import sys, duckdb; c = duckdb.connect(sys.argv[1]); print('open', flush=True); sys.stdin.read()"
@@ -988,6 +1088,14 @@ class TestDatasetExportRoute:
         # The topic that has no messages is in the answer.
         assert r.json()["skipped_topics"] == [{"topic": "/tf", "reason": "no messages"}]
         assert [f["topic"] for f in r.json()["fields_left_out"]] == ["/imu/data"]  # the covariances
+
+    def test_index_is_free_whenever_it_reads_a_bag(self, client, tmp_dir, index_when_a_bag_opens):
+        """Would catch: `resurrector scan` told the index is in use by the
+        dashboard, which is looking for the fields an export left out."""
+        index_when_a_bag_opens.db = str(tmp_dir / "index.db")
+        r = client.post("/api/datasets/ds/versions/1.0/export", json={"output_dir": str(client.root / "o")})
+        assert r.status_code == 200, r.text
+        assert len(index_when_a_bag_opens) == 2 and set(index_when_a_bag_opens) == {"free"}
 
     def test_pixels_no_table_holds(self, client):
         """Would catch: a version with a camera exported as Parquet, with a

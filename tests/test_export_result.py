@@ -256,6 +256,13 @@ class TestCliTimeRange:
         assert r.exit_code == 2 and "Traceback" not in r.output, r.output
         assert not (tmp_path / "o").exists()
 
+    @pytest.mark.parametrize("args", [["--start", "-1"], ["--start=-500ms", "--end", "1"], ["--end", "-1"]])
+    def test_a_negative_one(self, bag, tmp_path, args):
+        """Would catch: `--start -1`, meant as the last second, exporting the whole bag without a word."""
+        r = _cli("export", bag, "-t", "/imu/data", "-o", tmp_path / "o", *args)
+        assert r.exit_code == 2 and "can't be negative. This bag runs from 0 to" in r.output, r.output
+        assert not (tmp_path / "o").exists()
+
 
 def _bag(path, topics, field="float64", fmt="<d"):
     """``topics``: name -> (rate in Hz, values of its field ``x``)."""

@@ -1181,7 +1181,10 @@ def export(
 
     bf = _open_bag(path)
     if start is not None or end is not None:
+        from resurrector.core.export import check_times
+
         try:
+            check_times(start, end, bf.duration_sec)
             bf = bf.time_slice(start, end)
         except ValueError as e:
             err_console.print(f"[red]--start/--end: {rich_escape(str(e))}[/red]")
@@ -2482,7 +2485,8 @@ def dataset_add_version(
 
     The dataset itself is just metadata; this command attaches concrete
     bags. Re-export the same version later and you get the same data: a bag
-    that changed since is refused.
+    whose size or first megabyte changed since is refused, and one that was
+    only modified since gets a warning.
 
     Example:
       resurrector dataset add-version pick-place-experiments 1.0 \\

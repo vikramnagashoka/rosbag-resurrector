@@ -2338,10 +2338,10 @@ def export_dataset_version_api(
         except Exception as e:
             logger.exception("Export of dataset %s %s failed", name, version)
             raise HTTPException(500, f"Export failed: {e}. Nothing was written to {output_dir / name / version}.")
-        return {"name": name, "version": version, "output": str(path),
-                **_export_leftovers(path, _version_topics(path))}
     finally:
         mgr.close()
+    # The index is closed: this looks into the bags again.
+    return {"name": name, "version": version, "output": str(path), **_export_leftovers(path, _version_topics(path))}
 
 
 # ============================================================================

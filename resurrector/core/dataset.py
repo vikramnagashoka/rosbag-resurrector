@@ -185,6 +185,13 @@ class DatasetManager:
             self._conn = connect_index(self.db_path, wait_sec=self._wait_sec)
         return self._conn
 
+    def _reopen(self) -> None:
+        """Open the index again after a :meth:`_release`, waiting a little
+        longer for another process that has it open just now: the work done
+        in between is worth it."""
+        if self._conn is None:
+            self._conn = connect_index(self.db_path, wait_sec=max(self._wait_sec, _REOPEN_WAIT_SEC))
+
     def _release(self) -> None:
         """Let other processes use the index until ``conn`` is next needed:
         an open DuckDB file refuses every other one."""
@@ -273,10 +280,11 @@ class DatasetManager:
 
         The dataset must already exist (call :meth:`create` first). The
         version captures everything needed to re-materialize the same
-        data later: bag paths (with each bag's size and fingerprint, so an
-        export of a bag that changed is refused), topic filter, time
+        data later: bag paths (with each bag's size, time and fingerprint,
+        so an export of a bag that changed is refused), topic filter, time
         slices, sync method, export format, downsampling. No data is
-        written to disk yet — call :meth:`export_version` for that.
+        written to disk yet — call :meth:`export_version` for that. The
+        index is closed while the bags are looked at.
 
         Args:
             dataset_name: The dataset's name (must exist).
@@ -321,8 +329,10 @@ class DatasetManager:
             UnreadableBagError: A bag isn't an MCAP file, or was cut off
                 mid-write (also a ``ValueError``).
             ValueError: A negative ``sync_config.tolerance_ms``, a rate that
-                isn't above 0, a time that isn't one, or bags of a LeRobot
-                version that take different topics.
+                isn't above 0 (for LeRobot, a whole number), a time that
+                isn't one or is negative, bags of a LeRobot version that take
+                different topics, or episodes with an action and no
+                observation (see :func:`~resurrector.core.export.with_action_topics`).
 
         Nothing is stored when any of these is raised.
 
@@ -346,11 +356,7 @@ class DatasetManager:
         from resurrector.core.transforms import check_rate
 
         check_name("version", version)
-        ds = self._get_dataset_by_name(dataset_name)
-        if ds is None:
-            raise DatasetNotFoundError(dataset_name)
-        if self._get_version(ds["id"], version) is not None:
-            raise DatasetExistsError(dataset_name, version)
+        self._check_new_version(dataset_name, version)
         # Each of these would otherwise be stored and fail only at export.
         missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
@@ -376,10 +382,12 @@ class DatasetManager:
             logger.warning("A LeRobot version aligns its topics to its own frame grid, so the sync "
                            "settings do nothing here.")
 
+        self._release()  # opening the bags can take a while
         config = {
             "bag_refs": [
                 {
-                    "path": str(user_path(br.path)),
+                    # Absolute, so the version exports from any folder.
+                    "path": str(user_path(br.path).absolute()),
                     "topics": br.topics,
                     "start_time": br.start_time,
                     "end_time": br.end_time,
@@ -399,6 +407,8 @@ class DatasetManager:
             "downsample_hz": downsample_hz,
         }
         _check_version_topics(config)
+        self._reopen()
+        dataset_id = self._check_new_version(dataset_name, version)  # as it is now
 
         meta_dict = {}
         if metadata:
@@ -416,15 +426,24 @@ class DatasetManager:
         self.conn.execute("""
             INSERT INTO dataset_versions (id, dataset_id, version, config_json, metadata_json, export_format)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, [vid, ds["id"], version, json.dumps(config), json.dumps(meta_dict), export_format])
+        """, [vid, dataset_id, version, json.dumps(config), json.dumps(meta_dict), export_format])
 
         self.conn.execute(
             "UPDATE datasets SET updated_at = current_timestamp WHERE id = ?",
-            [ds["id"]],
+            [dataset_id],
         )
 
         logger.info("Created version '%s' for dataset '%s'", version, dataset_name)
         return vid
+
+    def _check_new_version(self, dataset_name: str, version: str) -> int:
+        """The dataset's id, or an error if it doesn't exist or has ``version``."""
+        ds = self._get_dataset_by_name(dataset_name)
+        if ds is None:
+            raise DatasetNotFoundError(dataset_name)
+        if self._get_version(ds["id"], version) is not None:
+            raise DatasetExistsError(dataset_name, version)
+        return ds["id"]
 
     def export_version(
         self,
@@ -489,7 +508,9 @@ class DatasetManager:
             DatasetNotFoundError: The dataset or version doesn't exist
                 (also a ``KeyError``).
             BagChangedError: A bag isn't the file it was when the version
-                was made (also a ``ValueError``).
+                was made: its size or first megabyte differs (also a
+                ``ValueError``). If only its modification time does, a
+                warning says so and the export goes ahead.
             EarlierExportError: The folder holds files that were changed
                 since the earlier export or that no export wrote, or an
                 export with files this one doesn't write (also a
@@ -551,9 +572,7 @@ class DatasetManager:
 
         require_export_dependencies(export_format)
         for ref in config["bag_refs"]:
-            path = Path(ref["path"])
-            if "fingerprint" in ref and path.exists() and bag_stamp(path)["fingerprint"] != ref["fingerprint"]:
-                raise BagChangedError(ref["path"], dataset_name, version)
+            _check_unchanged(ref, dataset_name, version)
         episodes = _open_episodes(config, skip_undecodable)
 
         synced = config.get("sync_config") is not None
@@ -693,9 +712,8 @@ class DatasetManager:
         """Keep the manifest in the index too. Another process may have the
         index open just now; the export is whole without this."""
         try:
-            if self._conn is None:
-                self._conn = connect_index(self.db_path, wait_sec=max(self._wait_sec, _MANIFEST_WAIT_SEC))
-            self._conn.execute(
+            self._reopen()
+            self.conn.execute(
                 "UPDATE dataset_versions SET manifest_json = ? WHERE id = ?", [json.dumps(manifest), version_id],
             )
         except duckdb.IOException:
@@ -810,16 +828,16 @@ class DatasetManager:
             self._conn.close()
 
 
-_MANIFEST_WAIT_SEC = 5.0
+_REOPEN_WAIT_SEC = 5.0
 
 # What an export writes beside a version's data.
 _RECORD_FILES = ("manifest.json", "dataset_config.json", "README.md")
 
 
 def bag_stamp(path: Path) -> dict[str, Any]:
-    """A bag's size and change-detection fingerprint, as the index computes
-    them (:mod:`resurrector.ingest.scanner`): enough to tell that another
-    recording took its place."""
+    """A bag's size, modification time and change-detection fingerprint, as
+    the index computes them (:mod:`resurrector.ingest.scanner`): enough to
+    tell that another recording took its place."""
     from resurrector.ingest.scanner import ROS2_BAG_MARKER, _fingerprint_fast
 
     if path.is_dir():
@@ -829,8 +847,29 @@ def bag_stamp(path: Path) -> dict[str, Any]:
         marker = path / ROS2_BAG_MARKER
         size = sum(p.stat().st_size for p in parts)
         named = marker if marker.is_file() else parts[0] if parts else None
-        return {"size": size, "fingerprint": f"{size}-{_fingerprint_fast(named) if named else ''}"}
-    return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path)}
+        return {"size": size, "fingerprint": f"{size}-{_fingerprint_fast(named) if named else ''}",
+                "mtime_ns": max((p.stat().st_mtime_ns for p in parts), default=0)}
+    return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path), "mtime_ns": path.stat().st_mtime_ns}
+
+
+def _check_unchanged(ref: dict[str, Any], dataset: str, version: str) -> None:
+    """Raise if a version's bag isn't the file it was when the version was
+    made. The fingerprint covers its size and first megabyte: hashing all of
+    it costs 2 to 3 s per GB, for each bag, both when the version is made and
+    when it is exported. So a bag that only has a new time, by a copy or by
+    an edit further in, gets a warning."""
+    path = Path(ref["path"])
+    if "fingerprint" not in ref or not path.exists():
+        return
+    now = bag_stamp(path)
+    if now["fingerprint"] != ref["fingerprint"]:
+        raise BagChangedError(ref["path"], dataset, version)
+    if ref.get("mtime_ns", now["mtime_ns"]) != now["mtime_ns"]:
+        logger.warning(
+            "%s was modified after version %s of %s was made. Its size and first megabyte are the same, and the "
+            "rest wasn't compared, so unless it is a copy of the same recording, this export can differ from "
+            "earlier ones.", ref["path"], version, dataset,
+        )
 
 
 def _ref_topics(config: dict[str, Any], ref: dict[str, Any], bf) -> list[str]:
@@ -870,12 +909,14 @@ def _check_version_topics(config: dict[str, Any]) -> None:
     """Raise if one of a new version's bags can't be read, has no such
     time range, or lacks a topic, or if its episodes would have no observation
     beside the action."""
-    from resurrector.core.export import with_action_topics
+    from resurrector.core.export import check_times, with_action_topics
 
     _check_lerobot_topics(config)
     unknown = []
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
+        # Its own times and length: a slice's are shorter.
+        check_times(ref["start_time"] or None, ref["end_time"] or None, bf._recorded.duration_sec)
         known = set(bf.topic_names)
         chosen = _ref_topics(config, ref, bf)
         missing = [t for t in dict.fromkeys([*chosen, *config["action_topics"]]) if t not in known]
