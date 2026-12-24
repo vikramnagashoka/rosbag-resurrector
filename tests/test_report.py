@@ -11,7 +11,9 @@ Covers:
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -155,6 +157,52 @@ class TestCauseInWords:
         data = {**data, "probable_cause": "unknown", "probable_cause_text": None}
         for text in (render_html(data), render_markdown(data)):
             assert "none found" in text and "certainty: unknown" in text.lower()
+
+
+class TestWhatIsListedFirst:
+    def test_the_error_comes_before_the_warnings_that_came_first(self, tmp_dir):
+        """The summary listed five camera warnings, not the error given as the cause, and no "and 8 more"."""
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        cam = [i * 33_000_000 + (150_000_000 * (i // 20)) for i in range(150)]  # a short gap every 20 frames
+        joints = [i * 10_000_000 for i in range(600) if not 200 < i < 450]
+        bag = write_typed_bag(tmp_dir / "f.mcap", {"/cam": FLOAT, "/joints": FLOAT},
+                              [(t, "/cam", {"data": 1.0}) for t in cam] + [(t, "/joints", {"data": 1.0}) for t in joints])
+        data = build_incident_report(bag, 0.0, 9.0, include_thumbnail=False)
+        found = [i["severity"] for i in data["health_issues"]]
+        assert found.count("error") == 1 and found[0] == "error" and len(found) > 6
+        lines = data["narrative"].splitlines()
+        first = next(i for i, line in enumerate(lines) if "health finding(s)" in line)
+        assert "ERROR time_gaps [/joints]" in lines[first + 1]
+        assert lines[-1] == f"  - and {len(found) - 5} more"
+
+    def test_a_long_list_of_topics_says_how_many_more(self):
+        from resurrector.core.copilot import summarize_rule_based
+
+        slow = [{"topic": f"/t{k}", "count_in_window": 1, "rate_in_window_hz": 1.0, "overall_rate_hz": 9.0} for k in range(5)]
+        text = summarize_rule_based({
+            "window": {"start_sec": 0, "end_sec": 1, "duration_sec": 1, "bag_duration_sec": 9}, "topics": slow,
+            "totals": {"messages_in_window": 5, "active_topics": 5, "silent_topics": [f"/s{k}" for k in range(7)]},
+            "health_issues": []})
+        assert "2 more ran at under half" in text and "/s4 and 2 more." in text
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write")
+def test_a_folder_that_refuses_names_the_report_asked_for(clean_bag, tmp_dir):
+    """It named a hidden ".r.html.partial" nobody had asked for."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    folder = tmp_dir / "ro"
+    folder.mkdir()
+    folder.chmod(0o555)
+    try:
+        result = CliRunner().invoke(app, ["report", str(clean_bag), "-o", str(folder / "r.html")], env={"COLUMNS": "300"})
+    finally:
+        folder.chmod(0o755)
+    text = " ".join(result.output.split())
+    assert result.exit_code == 1 and "ro/r.html: permission denied" in text and ".partial" not in text
 
 
 class TestDiffNames:
