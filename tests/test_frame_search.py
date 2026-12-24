@@ -523,4 +523,10 @@ class TestDashboard:
         for path in ("/api/bags?search=health:abc", "/api/search?q=health:abc"):
             r = get(path)
             assert r.status_code == 400 and "health:abc" in r.json()["detail"]
+            # Would catch: a mistyped filter answered with "No bags match".
+            r = get(path.replace("health:abc", "heath:>80"))
+            assert r.status_code == 400
+            assert r.json()["detail"] == "Unknown filter 'heath' in 'heath:>80'. Use topic, health, after, before or tag."
+        for path_text in ("C:\\bags", "/bags/12:30.mcap", "run_12:30.mcap", "2026-01-01T12:30"):
+            assert get("/api/bags", params={"search": path_text}).json() == []
         assert get("/api/bags", params={"search": "health:>=80"}).status_code == 200
