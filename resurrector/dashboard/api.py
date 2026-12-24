@@ -799,7 +799,8 @@ def get_topic_data(
       3. ``layout=series``: what the dashboard's plots draw. ``series`` has,
          per numeric column, ``t`` (seconds from the bag's start) and ``v``
          (``null`` where there's no value). Every point is a recorded value
-         at the time it was recorded. ``downsampled`` says whether points
+         at the time it was recorded, except for one ``null`` in the middle
+         of each silence, where a line should break. ``downsampled`` says whether points
          were left out, ``first_sec`` and ``last_sec`` when the topic runs,
          and ``left_out`` which message fields have no column (a laser
          scan's ranges). ``max_points`` defaults to 1000.
@@ -2914,7 +2915,7 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     """
     from resurrector.core.bag_frame import BagFrame
     from resurrector.core.exceptions import LargeTopicError
-    from resurrector.core.streaming import stream_series
+    from resurrector.core.streaming import silence_ns, stream_series
     from resurrector.core.transforms import (
         apply_polars_expression,
         apply_transform,
@@ -2997,6 +2998,7 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     t, v = stream_series(
         [table], max_points=max_points, message_count=table.height,
         time_range=(table["timestamp_ns"].min() or 0, table["timestamp_ns"].max() or 0),
+        gap_ns=silence_ns(view),
     ).get(label, (np.array([], dtype=np.int64), np.array([])))
     line = series_json({label: (t, v)}, start_ns)[label]
     head = table.head(8)

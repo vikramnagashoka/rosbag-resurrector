@@ -195,6 +195,53 @@ class TestTrueTimes:
         assert few["late"][0].tolist()[-1] == 5 and few["x"][1][~np.isnan(few["x"][1])].max() == 5.0
 
 
+class TestSilences:
+    """A plot drew a straight line across 1.5 s without messages."""
+
+    @staticmethod
+    def _df(n=2_000, hole=(800, 1_100)):
+        keep = [i for i in range(n) if not hole[0] <= i < hole[1]]
+        return pl.DataFrame({"timestamp_ns": [i * 5_000_000 for i in keep], "x": [float(i) for i in keep]})
+
+    @pytest.mark.parametrize("max_points", [5_000, 200, 20])
+    def test_the_line_breaks_once_in_the_middle(self, max_points):
+        df = self._df()
+        ts = df["timestamp_ns"]
+        got = {gap: stream_series(_chunks(df, 300), max_points=max_points, message_count=df.height,
+                                  time_range=(ts[0], ts[-1]), gap_ns=gap) for gap in (None, 1e8, 2e9)}
+        t, v = got[1e8]["x"]
+        assert (np.diff(t) > 0).all() and np.flatnonzero(np.isnan(v)).size == 1
+        at = int(np.flatnonzero(np.isnan(v))[0])
+        assert t[at] == (799 + 1_100) * 5_000_000 // 2
+        whole_t, whole_v = got[None]["x"]
+        assert np.delete(t, at).tolist() == whole_t.tolist() and np.delete(v, at).tolist() == whole_v.tolist()
+        assert got[2e9]["x"][0].tolist() == whole_t.tolist()  # 1.5 s is under 2 s
+
+    def test_the_rate_is_the_whole_topics(self, tmp_path):
+        # Would catch: a window that is mostly outage calling it the usual interval.
+        from resurrector.core.bag_frame import BagFrame
+        from resurrector.core.cross_bag import difference_of_bags
+        from resurrector.core.streaming import series_of_view
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        def bag(name, ats):
+            return write_typed_bag(tmp_path / name, {"/x": FLOAT}, [(t, "/x", {"data": 1.0}) for t in ats])
+
+        every = range(0, 10_000_000_000, 5_000_000)
+        gap = bag("gap.mcap", [t for t in every if not 4_000_000_000 <= t < 5_500_000_000])
+        bf = BagFrame(gap)
+        ends = {"bag_start_ns": bf.metadata.start_time_ns, "bag_end_ns": bf.metadata.end_time_ns}
+        for view in (bf["/x"], bf.time_slice(3.99, 5.51)["/x"]):
+            assert np.isnan(series_of_view(view, max_points=1_000, **ends)["data"][1]).sum() == 1
+        whole = bag("whole.mcap", every)
+        for pair in ((gap, whole), (whole, gap)):
+            t, v = difference_of_bags(*pair, "/x", "data", max_points=400)
+            assert np.isnan(v).any() and not ((t > 4.01) & (t < 5.49) & np.isfinite(v)).any()
+        # Both silent at once: nothing to subtract, and no line across.
+        t, v = difference_of_bags(gap, gap, "/x", "data", max_points=400)
+        assert np.isnan(v[(t > 4.01) & (t < 5.49)]).all() and np.isnan(v).sum() == 1
+
+
 class TestFieldStats:
     @pytest.mark.parametrize("rows", [1, 13, 4_000])
     def test_matches_polars(self, rows):

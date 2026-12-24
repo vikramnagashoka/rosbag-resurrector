@@ -36,6 +36,33 @@ import numpy as np
 import polars as pl
 
 
+# How many of its usual intervals a topic may go without a message before a
+# line stops: drawn across, the silence looks like a slow, steady change.
+GAP_INTERVALS = 5
+_SHORTEST_GAP_NS = 100_000_000
+
+
+def silence_ns(view) -> float | None:
+    """How long a TopicView's topic may be silent before its line breaks.
+    From the topic's rate over the whole bag, or a window around an outage
+    would call the outage normal. None when it has no rate."""
+    rate = view._topic_info.frequency_hz  # noqa: SLF001
+    return max(_SHORTEST_GAP_NS, GAP_INTERVALS * 1e9 / rate) if rate else None
+
+
+def _broken(
+    t: np.ndarray, v: np.ndarray, before: np.ndarray, after: np.ndarray, gap_ns: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The line with a NaN point in every silence longer than ``gap_ns``.
+    ``before`` and ``after`` are the times of messages that follow each other."""
+    silent = np.flatnonzero(after - before > gap_ns) if gap_ns else ()
+    if not len(silent):
+        return t, v
+    middle = before[silent] + (after[silent] - before[silent]) // 2
+    at = np.searchsorted(t, middle)
+    return np.insert(t, at, middle), np.insert(v, at, np.nan)
+
+
 def _plottable(dtype: pl.DataType) -> bool:
     return dtype.is_numeric() or dtype == pl.Boolean
 
@@ -138,10 +165,13 @@ class _Buckets:
         a_t[none] = b_t[none] = self.first[used][none]
         return used, a_t, a, b_t, b
 
-    def series(self, col: str, ends: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    def series(
+        self, col: str, ends: bool = True, gap_ns: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """One column's points at the times they were recorded; NaN is a gap.
-        ``ends`` adds the first and last value, which the line starts and ends on."""
-        _, a_t, a, b_t, b = self._ordered(col)
+        ``ends`` adds the first and last value, which the line starts and ends
+        on. ``gap_ns`` as in :func:`stream_series`."""
+        used, a_t, a, b_t, b = self._ordered(col)
         t = np.column_stack((a_t, b_t)).ravel()
         v = np.column_stack((a, b)).ravel()
         for i, (at, value) in enumerate(self.ends.get(col, ()) if ends else ()):
@@ -156,7 +186,8 @@ class _Buckets:
             gap = np.isnan(v[1:]) & np.isnan(v[:-1])
             fresh = np.concatenate(([True], ~(same | gap)))
             t, v = t[fresh], v[fresh]
-        return t, v
+        # A silence within one bucket is narrower than a pixel or two.
+        return _broken(t, v, self.last[used[:-1]], self.first[used[1:]], gap_ns)
 
     def frame(self) -> pl.DataFrame:
         """All columns in one table, at most two rows per bucket."""
@@ -186,6 +217,7 @@ def stream_series(
     time_range: tuple[int, int],
     message_count: int,
     time_col: str = "timestamp_ns",
+    gap_ns: float | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Every numeric column as a line to draw: ``{column: (times_ns, values)}``.
 
@@ -204,6 +236,8 @@ def stream_series(
             are wasted.
         message_count: Messages the chunks hold.
         time_col: Name of the timestamp column.
+        gap_ns: The longest silence a line is drawn across. In a longer one
+            every column gets one more point, a NaN. None: draw across all.
     """
     if message_count <= max_points:
         rows = [c for c in chunks if c.height]
@@ -215,12 +249,12 @@ def stream_series(
         for col in df.columns:
             if col != time_col and _plottable(df.schema[col]):
                 v = _values(df, col)
-                out[col] = (t, np.where(np.isfinite(v), v, np.nan))
+                out[col] = _broken(t, np.where(np.isfinite(v), v, np.nan), t[:-1], t[1:], gap_ns)
         return out
     buckets = _Buckets(time_range, max(1, (max_points - 2) // 2), time_col)
     for chunk in chunks:
         buckets.add(chunk)
-    return {col: buckets.series(col) for col in buckets.cols}
+    return {col: buckets.series(col, gap_ns=gap_ns) for col in buckets.cols}
 
 
 @dataclass
@@ -338,10 +372,12 @@ def stream_bucketed_minmax(
 def series_of_view(
     view, *, max_points: int, bag_start_ns: int, bag_end_ns: int, chunk_size: int = 50_000,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """:func:`stream_series` of a TopicView, over the time it has messages for."""
+    """:func:`stream_series` of a TopicView, over the time it has messages
+    for, with a break where the topic was silent (:func:`silence_ns`)."""
     return stream_series(
         view.iter_chunks(chunk_size=chunk_size), max_points=max_points,
         time_range=_view_range(view, bag_start_ns, bag_end_ns), message_count=view.message_count,
+        gap_ns=silence_ns(view),
     )
 
 

@@ -33,7 +33,7 @@ import polars as pl
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
-from resurrector.core.streaming import series_of_view, stream_bucketed_minmax_from_view, stream_series
+from resurrector.core.streaming import series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
 
@@ -116,12 +116,6 @@ def series_of_bags(
     return out
 
 
-# How many of its usual intervals a topic may go without a message before a
-# difference leaves the stretch out: interpolating across it would compare
-# the other bag with values nobody recorded.
-_GAP_INTERVALS = 10
-
-
 def difference_of_bags(
     bag_a: str | Path,
     bag_b: str | Path,
@@ -165,9 +159,8 @@ def difference_of_bags(
                 v = chunk[column].cast(pl.Float64, strict=False).to_numpy()
                 yield chunk["timestamp_ns"].to_numpy() - zero, np.where(np.isfinite(v), v, np.nan)
 
-    info = other._info  # noqa: SLF001
-    span = (info.last_time_ns or 0) - (info.first_time_ns or 0)
-    gap = _GAP_INTERVALS * span / max(other.message_count - 1, 1) if span else np.inf
+    # Interpolating across a silence would compare the other bag with values nobody recorded.
+    gap = silence_ns(other) or np.inf
 
     def frames() -> Iterator[pl.DataFrame]:
         for t, v, at in _interpolated(chunks(*sides[0]), chunks(*sides[1]), gap):
@@ -176,7 +169,7 @@ def difference_of_bags(
     first, last = base._info.first_time_ns, base._info.last_time_ns  # noqa: SLF001
     t, v = stream_series(
         frames(), max_points=max(4, max_points), message_count=base.message_count,
-        time_range=((first or 0) - base_zero, (last or 0) - base_zero),
+        time_range=((first or 0) - base_zero, (last or 0) - base_zero), gap_ns=silence_ns(base),
     ).get(column, (np.array([], dtype=np.int64), np.array([])))
     for _, _, name in sides:
         if name not in has_column:
