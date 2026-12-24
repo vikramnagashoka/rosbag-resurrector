@@ -15,15 +15,15 @@ it('a long list says how much more there is', () => {
   expect(screen.getAllByRole('listitem')).toHaveLength(23)
 })
 
-it('names the bags that read in part, and says that the rest of them reads', () => {
+it('names the bags that read in part, and says that they are in the library', () => {
   // Would catch: a damaged bag indexed without a word, or listed as one that couldn't be read.
   const what = 'its data from 14.000 s to 20.001 s is damaged (it doesn’t decompress).'
   const { rerender } = render(<ScanErrors errors={[]} damaged={[{ file: '/data/run.mcap', damage: what }]} />)
-  expect(screen.getByText('1 bag has a damaged part. The rest of it reads:')).toBeTruthy()
+  expect(screen.getByText('1 bag is indexed, but part of it is damaged:')).toBeTruthy()
   expect(screen.getByRole('list', { name: 'Bags with a damaged part' }).textContent).toBe(`run.mcap: ${what}`)
   expect(screen.queryByRole('list', { name: 'Bags that couldn’t be read' })).toBeNull()
   rerender(<ScanErrors errors={[]} damaged={[{ file: '/a.mcap', damage: what }, { file: '/b.mcap', damage: what }]} />)
-  expect(screen.getByText('2 bags have a damaged part. The rest of each reads:')).toBeTruthy()
+  expect(screen.getByText('2 bags are indexed, but part of each is damaged:')).toBeTruthy()
 })
 
 it('shows what the scan is doing in its own words', () => {

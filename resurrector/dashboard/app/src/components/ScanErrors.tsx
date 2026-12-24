@@ -34,7 +34,7 @@ export default function ScanErrors({ errors, damaged = [], ...look }: Look & {
       <BagList bags={errors.map(e => ({ file: e.file, why: e.error }))} label="Bags that couldn’t be read" {...look} />
       {damaged.length > 0 && (
         <div className={look.className} style={look.style}>
-          {count(damaged.length, 'bag')} {damaged.length === 1 ? 'has a damaged part. The rest of it reads' : 'have a damaged part. The rest of each reads'}:
+          {count(damaged.length, 'bag')} {damaged.length === 1 ? 'is indexed, but part of it is damaged' : 'are indexed, but part of each is damaged'}:
         </div>
       )}
       <BagList bags={damaged.map(d => ({ file: d.file, why: d.damage }))} label="Bags with a damaged part" {...look} />
