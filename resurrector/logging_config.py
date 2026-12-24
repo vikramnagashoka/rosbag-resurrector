@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from pathlib import Path
 
 from resurrector.core.paths import user_path
 
@@ -24,7 +25,7 @@ class _StderrHandler(logging.StreamHandler):
 
 def setup_logging(
     level: str = "WARNING",
-    log_file: str | None = None,
+    log_file: str | Path | None = None,
     verbose: bool = False,
 ) -> None:
     """Configure logging for the resurrector package.

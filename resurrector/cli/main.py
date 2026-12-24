@@ -17,7 +17,7 @@ from resurrector.cli.console import Console
 from resurrector.cli.errors import damaged_index, os_reason as _os_reason
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import writing
+from resurrector.cli.writing import file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 
 app = App(
@@ -265,7 +265,7 @@ def _root_callback(
     pass
 
 
-def _setup_logging(verbose: bool = False, log_file: str | None = None):
+def _setup_logging(verbose: bool = False, log_file: Path | None = None):
     """Initialize logging based on CLI flags. A --log-file that can't be
     opened is a one-line error on stderr and exit 1."""
     from resurrector.logging_config import setup_logging
@@ -304,7 +304,7 @@ def scan(
     verbose: Annotated[bool, typer.Option("--verbose", "-v",
         help="Enable verbose logging. e.g. -v",
     )] = False,
-    log_file: Annotated[Optional[str], typer.Option("--log-file",
+    log_file: Annotated[Optional[Path], typer.Option("--log-file", callback=file_to_write,
         help="Also write a log to a file: every bag that couldn't be read or "
              "indexed, and the final count. -v adds more. e.g. --log-file ./scan.log",
     )] = None,
@@ -532,7 +532,7 @@ def health(
         help="rich (default): tables for reading. json: the same report for "
              "a program. e.g. -f json",
     )] = "rich",
-    output: Annotated[Optional[Path], typer.Option("--output", "-o",
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
         help="Write the report as JSON to this .json file instead of "
              "printing it. Another file name needs --format json. "
              "e.g. -o report.json",
@@ -1438,7 +1438,7 @@ def benchmark(
              "default); tolerance is a fraction (default 0.1 = 10%). "
              "e.g. --metrics metrics.json",
     )],
-    baseline: Annotated[Optional[Path], typer.Option("--baseline",
+    baseline: Annotated[Optional[Path], typer.Option("--baseline", callback=file_to_write,
         help="JSON baseline file mapping metric name -> value. Regressions "
              "are measured against this. If it doesn't exist it is written "
              "from this bag, except with --fail-on-regression, which needs "
@@ -1743,7 +1743,7 @@ def report(
     end: Annotated[Optional[float], typer.Option("--end", "-e",
         help="Window end, seconds; a message at exactly this time isn't in it. "
              "Defaults to bag end, last message included. e.g. --end 18.0")] = None,
-    output: Annotated[Optional[Path], typer.Option("--output", "-o",
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write,
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
     fmt: Annotated[Optional[str], typer.Option("--format",
@@ -1839,7 +1839,7 @@ def contract_init(
         help="One or more known-good bags (or directories). The contract is "
              "inferred from these. e.g. resurrector contract init good_*.mcap",
     )],
-    output: Annotated[Path, typer.Option("--output", "-o",
+    output: Annotated[Path, typer.Option("--output", "-o", callback=file_to_write,
         help="Where to write the contract: a .yaml or .json file. "
              "e.g. -o contract.yaml")] = Path("contract.yaml"),
     tolerance: Annotated[float, typer.Option("--rate-tolerance", min=0,

@@ -156,6 +156,29 @@ def is_compressed_bag(path: Path) -> bool:
     return path.suffix.lower() == ".zstd" and Path(path.stem).suffix.lower() in BAG_EXTENSIONS
 
 
+# The first bytes of an MCAP file, a ROS 1 bag and a .db3.
+_FIRST_BYTES = (b"\x89MCAP0\r\n", b"#ROSBAG V", b"SQLite format 3\0")
+
+
+def is_recording(path: Path) -> bool:
+    """Whether ``path`` is a bag, one of a rosbag2 folder's files, or has a
+    bag's name with nothing there yet. For a file about to be written: a bag
+    is known by its first bytes too, so a link to one under another name
+    counts."""
+    real = Path(os.path.realpath(path))
+    if any(p.suffix.lower() in BAG_EXTENSIONS or is_compressed_bag(p) for p in (path, real)):
+        return True
+    if is_ros2_bag_directory(real) or real.name == ROS2_BAG_MARKER and is_ros2_bag_directory(real.parent):
+        return True
+    try:
+        if not real.is_file():  # not a pipe, which reading would drain
+            return False
+        with open(real, "rb") as f:
+            return f.read(16).startswith(_FIRST_BYTES)
+    except OSError:
+        return False
+
+
 def recording_mtime_ns(path: Path) -> int:
     """When a bag last changed: the file, or the newest of a rosbag2
     directory's files."""

@@ -8,8 +8,8 @@ to stderr before any of it is printed, so an agent can parse stdout. The
 JSON is the same bytes either way: indent 2, as the files always were, or
 compact when a result with an agent budget fits it only that way.
 
-A leaf module: it imports nothing from ``resurrector.cli``, so every CLI
-module (``main``, ``agent``) can declare its ``--json`` with it.
+A leaf module: it imports no command, so every CLI module (``main``,
+``agent``) can declare its ``--json`` with it.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 import typer
 from resurrector.cli.console import Console
+from resurrector.cli.writing import file_to_write
 from rich.markup import escape
 
 _console = Console()
@@ -72,11 +73,11 @@ def route_stdout_to_stderr(ctx: typer.Context) -> None:
     ctx.find_root().with_resource(_StdoutToStderr())
 
 
-def _json_dest(ctx: typer.Context, value: Optional[Path]) -> Optional[Path]:
+def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
     if is_stdout(value):
         route_stdout_to_stderr(ctx)
-    return value
+    return file_to_write(param, value)
 
 
 def json_option(help: str):
