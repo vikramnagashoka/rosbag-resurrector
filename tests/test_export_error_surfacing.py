@@ -364,6 +364,7 @@ class TestCli:
     def test_dataset_export_unknown_dataset(self, tmp_dir):
         """Would catch: an unknown dataset ending in a KeyError traceback,
         or its message printed with KeyError's extra quotes."""
+        DatasetManager(tmp_dir / "index.db").close()
         result = CliRunner().invoke(
             cli_app,
             ["dataset", "export", "nosuch", "1.0", "-o", str(tmp_dir / "ds"),
@@ -512,6 +513,7 @@ class TestCliProcess:
     def test_dataset_export_unknown_dataset_real_cli(self, tmp_dir):
         """Would catch: the CLI tracing back on an unknown dataset, or
         printing the error to stdout."""
+        DatasetManager(tmp_dir / "index.db").close()
         proc = _run_cli(
             ["dataset", "export", "nosuch", "1.0",
              "-o", str(tmp_dir / "ds"), "--db", str(tmp_dir / "index.db")],

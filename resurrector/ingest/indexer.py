@@ -124,12 +124,14 @@ def catch_up_ids(conn: duckdb.DuckDBPyConnection, tables: dict[str, str]) -> Non
     """Move each ID counter past the IDs its table holds, given as
     ``{counter: table}``. DuckDB loses the counters of a writer killed before
     it closed the index, and the next bag then got an ID that was taken."""
+    # fetchall: after fetchone the read stays open, and DuckDB then refuses the
+    # CHECKPOINT of the next BagIndex this process makes on a new index.
     for counter, table in tables.items():
-        [behind] = conn.execute(
+        [[behind]] = conn.execute(
             f"SELECT coalesce(max(id), 0) - (SELECT coalesce(max(last_value), 0) FROM duckdb_sequences() "
-            f"WHERE sequence_name = '{counter}') FROM {table}").fetchone()
+            f"WHERE sequence_name = '{counter}') FROM {table}").fetchall()
         if behind > 0:
-            conn.execute(f"SELECT max(nextval('{counter}')) FROM range({behind})").fetchone()
+            conn.execute(f"SELECT max(nextval('{counter}')) FROM range({behind})").fetchall()
 
 
 def _remove_index(path: Path) -> None:
@@ -331,8 +333,13 @@ class BagIndex:
             # or `watch` killed before close() (Ctrl+C on watch, a closed
             # terminal) left an index no command could open. Not on every open:
             # it fails while another connection of this process is writing, so
-            # the Library failed to load during a scan.
-            self.conn.execute("CHECKPOINT")
+            # the Library failed to load during a scan. A DatasetManager can be
+            # that connection here: then closing the index writes the schema.
+            try:
+                self.conn.execute("CHECKPOINT")
+            except duckdb.TransactionException as e:
+                if "other write transactions" not in str(e):
+                    raise
         catch_up_ids(self.conn, {
             "bag_id_seq": "bags", "topic_id_seq": "topics", "tag_id_seq": "tags",
             "annotation_id_seq": "annotations", "frame_embedding_id_seq": "frame_embeddings"})

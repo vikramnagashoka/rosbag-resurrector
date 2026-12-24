@@ -7,6 +7,7 @@ hands ``--json`` the first bag of the folder, which qc replaced with a
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 
@@ -34,12 +35,17 @@ def _commands(group=None, prefix=()):
             yield (*prefix, name), cmd
 
 
+def _is_path(cmd, param):
+    # From the function: typer 0.29 dropped the option's own `type`.
+    return "Path" in str(inspect.signature(cmd.callback).parameters[param.name].annotation)
+
+
 def _path_options():
     """(command, option) for every option in the CLI that takes a path to write."""
     for name, cmd in _commands():
         for param in cmd.params:
             option = param.opts[0]
-            if (option.startswith("--") and "path" in type(param.type).__name__.lower()
+            if (option.startswith("--") and _is_path(cmd, param)
                     and not {option, f"{' '.join(name)} {option}"} & NOT_A_REPORT):
                 yield name, cmd, option
 
@@ -63,7 +69,7 @@ def _required(cmd, option, bag):
     args = []
     for param in cmd.params:
         if param.required and param.opts[0] != option:
-            value = bag if "path" in type(param.type).__name__.lower() else "x"
+            value = bag if _is_path(cmd, param) else "x"
             args += [param.opts[0], value] if param.opts[0].startswith("--") else [value]
     return args
 
