@@ -40,7 +40,7 @@ export default function BagPicker({ bags, chosen, onToggle, label, classic = fal
   const more = matches.length - FIRST
 
   return (
-    <div role="group" aria-label={label} className="nb-cmp-bags" style={classic ? { gap: 8, marginBottom: 0 } : undefined}>
+    <div role="group" aria-label={label} className={classic ? undefined : 'nb-cmp-bags'} style={classic ? { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } : undefined}>
       {!classic && <span className="nb-cmp-lbl">Bags</span>}
       {long && (
         <input

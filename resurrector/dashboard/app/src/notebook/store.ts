@@ -22,6 +22,7 @@ export interface SavedNotebook {
   folderId?: string | null
   bagPath?: string
   fingerprint?: string
+  bagId?: number
   cells: Cell[]
 }
 
@@ -34,15 +35,16 @@ export function storageKey(nb: Pick<Notebook, 'id' | 'bagPath'>): string {
 }
 
 function toSaved(nb: Notebook): SavedNotebook {
-  return { id: nb.id, title: nb.title, folderId: nb.folderId ?? null, bagPath: nb.bagPath, fingerprint: nb.fingerprint, cells: nb.cells }
+  return { id: nb.id, title: nb.title, folderId: nb.folderId ?? null, bagPath: nb.bagPath, fingerprint: nb.fingerprint, bagId: nb.bagId, cells: nb.cells }
 }
 
 // The bag a notebook is about: the one at its path, else the same recording
 // at another, which is where it was moved to (or, for a share link, where the
-// reader has it).
-function bagOf(nb: Pick<SavedNotebook, 'bagPath' | 'fingerprint'>, bags: Bag[]): Bag | undefined {
+// reader has it). A moved bag keeps its id, which tells it from a copy.
+function bagOf(nb: Pick<SavedNotebook, 'bagPath' | 'fingerprint' | 'bagId'>, bags: Bag[]): Bag | undefined {
   if (!nb.bagPath) return undefined
-  return bags.find(b => b.path === nb.bagPath) ?? bags.find(b => !!b.fingerprint && b.fingerprint === nb.fingerprint)
+  const same = bags.filter(b => !!b.fingerprint && b.fingerprint === nb.fingerprint)
+  return bags.find(b => b.path === nb.bagPath) ?? same.find(b => b.id === nb.bagId) ?? same[0]
 }
 
 const CELL_TYPES = new Set<CellType>([
@@ -83,6 +85,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
       folderId: isText(raw.folderId) ? raw.folderId : null,
       bagPath: isText(raw.bagPath) ? raw.bagPath : undefined,
       fingerprint: isText(raw.fingerprint) ? raw.fingerprint : undefined,
+      bagId: isNumber(raw.bagId) ? raw.bagId : undefined,
       cells: raw.cells.slice(0, 500).map(readCell).filter((c): c is Cell => c !== null),
     }
   } catch {

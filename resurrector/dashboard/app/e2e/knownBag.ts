@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { expect, type APIRequestContext } from '@playwright/test'
 
@@ -21,4 +21,28 @@ export async function knownBag(request: APIRequestContext): Promise<{ id: number
   })
   expect(uploaded.ok(), await uploaded.text()).toBe(true)
   return { id: (await uploaded.json()).id, root }
+}
+
+export interface Indexed { id: number; path: string; label: string; missing: boolean; changed: boolean }
+export const listBags = async (request: APIRequestContext): Promise<Indexed[]> => (await request.get('/api/bags')).json()
+
+/** Copies of the known bag, indexed, under a folder of their own in `root`. A
+ * test that adds bags takes them out again: other specs count the list. */
+export async function addCopies(request: APIRequestContext, root: string, folder: string, files: string[]): Promise<Indexed[]> {
+  for (const file of files) {
+    const path = join(root, folder, file)
+    mkdirSync(dirname(path), { recursive: true })
+    copyFileSync(join(root, 'known_values.fixture'), path)
+  }
+  const scan = await request.post('/api/scan', { params: { path: join(root, folder) } })
+  expect(scan.ok(), await scan.text()).toBe(true)
+  const bags = await listBags(request)
+  return files.map(file => bags.find(b => b.path.endsWith(`/${folder}/${file}`))!)
+}
+
+export async function removeCopies(request: APIRequestContext, root: string, folder: string) {
+  for (const b of await listBags(request)) {
+    if (b.path.includes(`/${folder}/`)) await request.delete(`/api/bags/${b.id}`)
+  }
+  rmSync(join(root, folder), { recursive: true, force: true })
 }

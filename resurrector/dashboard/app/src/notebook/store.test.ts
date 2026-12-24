@@ -89,12 +89,14 @@ describe('a reload', () => {
     const [own] = loadNotebooks([here]).notebooks
     const worked = { ...own, cells: [plot()] }
     saveNotebook(worked)
-    saveNotebook(blank('nb-5', { title: 'Drop test', cells: [plot()], bagPath: A.path, fingerprint: 'f1' }))
-    // Scanned while the page is open, and on the next visit.
-    expect(mergeBags([worked], [there]).map(n => [n.id, n.title, n.bagPath, n.cells.length])).toEqual([
+    saveNotebook(blank('nb-5', { title: 'Drop test', cells: [plot()], bagPath: A.path, fingerprint: 'f1', bagId: 1 }))
+    // Scanned while the page is open, and on the next visit. A copy comes
+    // first in the list and isn't it.
+    const bags = [{ ...B, fingerprint: 'f1' }, there]
+    expect(mergeBags([worked], bags).filter(n => n.bagId === 1).map(n => [n.id, n.title, n.bagPath, n.cells.length])).toEqual([
       ['nb-bag-1', 'run 7', there.path, 1]])
-    expect(loadNotebooks([there]).notebooks.map(n => [n.id, n.bagId, n.bagPath, n.cells.length])).toEqual([
-      ['nb-bag-1', 1, there.path, 1], ['nb-5', 1, there.path, 1]])
+    expect(loadNotebooks(bags).notebooks.map(n => [n.id, n.bagId, n.bagPath, n.cells.length])).toEqual([
+      ['nb-bag-2', 2, B.path, 0], ['nb-bag-1', 1, there.path, 1], ['nb-5', 1, there.path, 1]])
     expect(storage.getItem(`rr.notebook.bag:${A.path}`)).toBeNull()
   })
 

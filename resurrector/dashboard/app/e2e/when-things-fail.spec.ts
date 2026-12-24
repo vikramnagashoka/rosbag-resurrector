@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
-import { knownBag } from './knownBag'
+import { addCopies, knownBag, listBags, removeCopies } from './knownBag'
 
 // What the dashboard says when something is wrong (a bag that isn't there, an
 // old address, a stopped dashboard, no internet, a file in the way), and the
@@ -11,29 +11,8 @@ import { knownBag } from './knownBag'
 let bag: { id: number; root: string }
 test.beforeAll(async ({ request }) => { bag = await knownBag(request) })
 
-interface Indexed { id: number; path: string; label: string; missing: boolean }
-const listBags = async (request: APIRequestContext): Promise<Indexed[]> => (await request.get('/api/bags')).json()
-
-// Copies of the known bag, indexed, under a folder of their own. A test that
-// adds bags takes them out again: other specs count the list.
-async function addBags(request: APIRequestContext, folder: string, files: string[]): Promise<Indexed[]> {
-  for (const file of files) {
-    const path = join(bag.root, folder, file)
-    mkdirSync(join(path, '..'), { recursive: true })
-    copyFileSync(join(bag.root, 'known_values.fixture'), path)
-  }
-  const scan = await request.post('/api/scan', { params: { path: join(bag.root, folder) } })
-  expect(scan.ok(), await scan.text()).toBe(true)
-  const bags = await listBags(request)
-  return files.map(file => bags.find(b => b.path.endsWith(`/${folder}/${file}`))!)
-}
-
-async function removeBags(request: APIRequestContext, folder: string) {
-  for (const b of await listBags(request)) {
-    if (b.path.includes(`/${folder}/`)) await request.delete(`/api/bags/${b.id}`)
-  }
-  rmSync(join(bag.root, folder), { recursive: true, force: true })
-}
+const addBags = (request: APIRequestContext, folder: string, files: string[]) => addCopies(request, bag.root, folder, files)
+const removeBags = (request: APIRequestContext, folder: string) => removeCopies(request, bag.root, folder)
 
 const width = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth)
 

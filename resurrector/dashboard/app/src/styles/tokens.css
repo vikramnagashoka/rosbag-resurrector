@@ -76,6 +76,12 @@
   border-radius: var(--radius-sm);
 }
 
+/* The classic pages style their buttons inline, which has no :disabled. */
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed !important;
+}
+
 /* Subtle global polish — body background + base typography */
 body {
   background: var(--color-bg);
