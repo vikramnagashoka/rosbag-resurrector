@@ -284,7 +284,9 @@ bag (100K and 800K IMU messages), MacBook Air M5:
   when a gap happened.
 - Paths and commands to copy print on one line.
 - `info` and `quicklook` take `--decoders`. `diff` lists the topics that
-  changed.
+  changed. `demo -o` takes a folder too.
+- `demo -o`, `bridge --record` and MCAP trims ask for a name that ends in
+  `.mcap`, so what they write opens again.
 - `RESURRECTOR_HOME` moves everything Resurrector stores.
 
 ### Python

@@ -282,3 +282,23 @@ class TestReadableWithoutResurrector:
             m.setattr(sample_bag, "CDR_LAYOUT", "2")
             old = generate_bag(tmp_path / "d.mcap", BagConfig(duration_sec=0.5))
         assert "earlier version" in stale_sample_reason(old)
+
+
+class TestWhereTheSampleGoes:
+    """Would have caught: ``demo -o bags`` writing a file no command opens,
+    and stopping on a folder as if it were someone's recording."""
+
+    def _demo(self, *args):
+        return CliRunner().invoke(app, ["demo", *map(str, args)])
+
+    def test_a_folder_gets_the_sample_in_it(self, tmp_path):
+        assert self._demo("-o", tmp_path).exit_code == 0
+        assert [p.name for p in tmp_path.iterdir()] == ["demo_sample.mcap"]
+
+    @pytest.mark.parametrize("download", [[], ["--download"]])
+    @pytest.mark.parametrize("name,better", [("bags", "bags.mcap"), ("run_1.5s", "run_1.5s.mcap"), ("a.db3", "a.mcap")])
+    def test_another_ending_is_refused_before_anything_is_written(self, tmp_path, monkeypatch, name, better, download):
+        monkeypatch.setattr("resurrector.demo.download.download_sample", lambda **_: pytest.fail("downloaded"))
+        result = self._demo("-o", tmp_path / name, *download)
+        assert result.exit_code == 1 and not list(tmp_path.iterdir())
+        assert f"Use {tmp_path / better}." in result.stderr

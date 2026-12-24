@@ -414,6 +414,11 @@ class TestBagsAContractCantRead:
         assert _cli("init", good_bags[0], "-o", contract, "--overwrite").exit_code == 0
         assert "topics:" in contract.read_text()
 
+    def test_init_into_a_folder_asks_for_a_file(self, tmp_dir, good_bags):
+        # Would catch: an offer to replace the folder with --overwrite.
+        r = _cli("init", good_bags[0], "-o", tmp_dir)
+        assert r.exit_code == 1 and f"is a folder. Give a file name, e.g. -o {tmp_dir / 'contract.yaml'}" in r.stderr
+
     def test_init_with_no_bag_writes_nothing(self, tmp_dir):
         (tmp_dir / "empty").mkdir()
         r = _cli("init", tmp_dir / "empty", "-o", tmp_dir / "c.yaml")

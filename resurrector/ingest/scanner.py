@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from resurrector.core.exceptions import BagEndingError
 from resurrector.core.paths import user_path
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,14 @@ def is_compressed_bag(path: Path) -> bool:
     """``run.mcap.zstd`` or ``run.db3.zstd``: a recording that ``ros2 bag
     record --compression-mode file`` compressed as a whole file."""
     return path.suffix.lower() == ".zstd" and Path(path.stem).suffix.lower() in BAG_EXTENSIONS
+
+
+def check_mcap_name(path: Path) -> None:
+    """Raise :class:`BagEndingError` unless a bag written to ``path`` opens
+    again. A bag's format is told from its name."""
+    if path.suffix.lower() != ".mcap":
+        stem = path.with_suffix("") if path.suffix.lower() in BAG_EXTENSIONS else path
+        raise BagEndingError(path, stem.with_name(stem.name + ".mcap"))
 
 
 # The first bytes of an MCAP file, a ROS 1 bag and a .db3.

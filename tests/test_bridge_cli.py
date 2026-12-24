@@ -92,6 +92,10 @@ class TestPlayback:
         result, _ = run("playback", bag, "--record", tmp_path)
         assert "is a folder" in _refusal(result)
 
+    def test_record_to_a_name_no_command_opens_is_refused(self, run, bag, tmp_path):
+        result, _ = run("playback", bag, "--record", tmp_path / "drive_1")
+        assert f"Use {tmp_path / 'drive_1.mcap'}." in _refusal(result)
+
     def test_all_interfaces_gives_addresses_that_work(self, run, bag, free_port, monkeypatch):
         # Would catch: "Viewer: http://0.0.0.0:9090/", which isn't an address
         # to connect to (BRG-12), and no word about who can connect.

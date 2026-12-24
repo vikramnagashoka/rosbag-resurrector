@@ -222,6 +222,15 @@ class BagNotFoundError(ResurrectorError, FileNotFoundError):
         super().__init__(f"{what} not found: {os.fspath(path)}")
 
 
+class BagEndingError(ResurrectorError, ValueError):
+    """A bag was to be written under a name that nothing would open it by."""
+
+    def __init__(self, path: str | os.PathLike, better: str | os.PathLike):
+        self.path = path
+        super().__init__(f"Can't write a bag as {os.fspath(path)}: only a name that ends in .mcap opens again. "
+                         f"Use {os.fspath(better)}.")
+
+
 class InvalidNameError(ResurrectorError, ValueError):
     """A dataset, version or split name that can't be a folder name.
 

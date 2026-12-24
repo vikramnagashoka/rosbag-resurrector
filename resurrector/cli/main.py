@@ -2007,6 +2007,8 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
+    if output.is_dir():
+        raise _stop(f"{output} is a folder. Give a file name, e.g. -o {output / 'contract.yaml'}.")
     if output.exists() and not overwrite:
         raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
     resolved: list[Path] = []
@@ -3352,8 +3354,15 @@ def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
             _stop_with(str(e))
     if record is None:
         return
+    from resurrector.core.exceptions import BagEndingError
+    from resurrector.ingest.scanner import check_mcap_name
+
     if record.is_dir():
         _stop_with(f"--record {record} is a folder. Give a file name, e.g. {record / 'session.mcap'}.")
+    try:
+        check_mcap_name(record)
+    except BagEndingError as e:
+        _stop_with(str(e))
     if source is not None and record.exists() and record.samefile(source):
         _stop_with(f"--record {record} is the bag being played, so recording would erase it. Give another file name.")
     try:
@@ -3700,9 +3709,10 @@ def doctor():
 def demo(
     output: Annotated[Optional[Path], typer.Option(
         "--output", "-o",
-        help="Where to write the sample bag. Defaults to demo_sample.mcap "
-             "(synth) or samples/hku2.mcap (--download) in ~/.resurrector, "
-             "or in RESURRECTOR_HOME if you set it. e.g. -o /tmp/demo.mcap",
+        help="Where to write the sample bag: an .mcap file, or a folder to "
+             "put it in. Defaults to demo_sample.mcap (synth) or "
+             "samples/hku2.mcap (--download) in ~/.resurrector, or in "
+             "RESURRECTOR_HOME if you set it. e.g. -o /tmp/demo.mcap",
     )] = None,
     run_full: Annotated[bool, typer.Option(
         "--full",
@@ -3749,6 +3759,19 @@ def demo(
     """
     if download_url and not download:
         raise typer.BadParameter("it needs --download.", param_hint="--download-url")
+    from resurrector.core.exceptions import BagEndingError
+    from resurrector.core.paths import resurrector_home, user_path
+    from resurrector.demo.download import DEFAULT_SAMPLE_URL, sample_filename
+    from resurrector.ingest.scanner import check_mcap_name
+
+    if output is not None:
+        output = user_path(output)
+        if output.is_dir():
+            output /= sample_filename(download_url or DEFAULT_SAMPLE_URL) if download else "demo_sample.mcap"
+        try:
+            check_mcap_name(output)
+        except BagEndingError as e:
+            raise _stop(str(e))
     if download:
         _demo_download(output=output, run_full=run_full, url=download_url, force=force)
         return
@@ -3757,8 +3780,6 @@ def demo(
     from resurrector.demo.sample_bag import (
         demo_config, generate_bag, stale_sample_reason, written_by_generator,
     )
-
-    from resurrector.core.paths import resurrector_home
 
     output = output or resurrector_home() / "demo_sample.mcap"
 

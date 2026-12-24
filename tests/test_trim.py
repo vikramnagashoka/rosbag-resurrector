@@ -12,7 +12,7 @@ from mcap.reader import make_reader
 from mcap.writer import Writer
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError
+from resurrector.core.exceptions import BagEndingError, DamagedBagError, EmptyExportError, TopicNotFoundError
 from resurrector.core.trim import trim_to_format, trim_to_mcap
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -29,6 +29,13 @@ def sample_bag(tmp_dir):
 
 
 class TestTrimToMcap:
+    @pytest.mark.parametrize("name,better", [("clip", "clip.mcap"), ("run_1.5s", "run_1.5s.mcap"), ("clip.bag", "clip.mcap")])
+    def test_a_name_no_command_opens_is_refused(self, sample_bag, tmp_dir, name, better):
+        # Would catch: a trim that worked and a file nothing could open.
+        with pytest.raises(BagEndingError) as e:
+            trim_to_format(sample_bag, tmp_dir / name, 1.0, 2.0, ["/imu/data"], "mcap")
+        assert str(e.value).endswith(f"Use {tmp_dir / better}.") and not (tmp_dir / name).exists()
+
     def test_creates_output_file(self, sample_bag, tmp_dir):
         out = tmp_dir / "trimmed.mcap"
         trim_to_mcap(sample_bag, out, start_sec=1.0, end_sec=2.0)

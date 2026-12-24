@@ -33,6 +33,7 @@ from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
+from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
 
@@ -133,8 +134,8 @@ def trim_to_mcap(
     Raises:
         EarlierExportError: ``output_path`` is there already (a
             ``FileExistsError``).
-        ValueError: The output is the source bag itself, or the range is
-            empty.
+        ValueError: The output is the source bag itself or doesn't end in
+            .mcap (``BagEndingError``), or the range is empty.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
         EmptyExportError: No message in the range, so no file is written.
             (A latched topic on its own still gets its message from before.)
@@ -148,6 +149,7 @@ def trim_to_mcap(
 
     source = user_path(source_path)
     output = user_path(output_path)
+    check_mcap_name(output)
 
     # Resolve via parse_bag so legacy formats are auto-converted to MCAP.
     parser = parse_bag(source)
