@@ -1146,6 +1146,8 @@ class TestLeRobotRoundTrip:
         """))
         proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=600)
         assert proc.returncode == 0, proc.stderr[-2000:]
+        # Hugging Face's bar and the video encoder's lines aren't ours to show.
+        assert "Map:" not in proc.stderr and "Svt[info]" not in proc.stderr, proc.stderr[-2000:]
         ds = _load(out)
         cams = [k for k in ds.meta.features if k.startswith("observation.images.")]
         assert len(cams) >= 2, f"test needs a multi-camera bag to exercise the pool, got {cams}"

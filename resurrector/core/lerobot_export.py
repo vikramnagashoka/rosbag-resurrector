@@ -47,6 +47,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -722,17 +723,30 @@ def _some(names: Sequence[str], n: int = 5) -> str:
 
 
 @contextlib.contextmanager
-def _quiet_encoder() -> Iterator[None]:
-    """Keep SVT-AV1's own information lines, about 20 per camera and
-    episode, off the terminal. Its errors still show."""
+def _quiet_writer() -> Iterator[None]:
+    """Keep what the libraries under LeRobot print off the terminal: SVT-AV1's
+    information lines, about 20 per camera and episode, and Hugging Face's
+    ``Map:`` progress bar for each episode. Their errors still show, and
+    ``SVT_LOG`` or ``HF_DATASETS_DISABLE_PROGRESS_BARS=0`` in the environment
+    brings them back."""
     before = os.environ.get("SVT_LOG")
     if before is None:
         os.environ["SVT_LOG"] = "1"
+    hf = sys.modules.get("datasets")  # LeRobot has imported it
+    bars_on = (
+        hf is not None
+        and "HF_DATASETS_DISABLE_PROGRESS_BARS" not in os.environ
+        and not hf.are_progress_bars_disabled()
+    )
+    if bars_on:
+        hf.disable_progress_bars()
     try:
         yield
     finally:
         if before is None:
             os.environ.pop("SVT_LOG", None)
+        if bars_on:
+            hf.enable_progress_bars()
 
 
 def _sort_stats(root: Path) -> None:
@@ -920,7 +934,7 @@ def write_lerobot(
             )
 
         try:
-            with _quiet_encoder(), _log_lines_kept():
+            with _quiet_writer(), _log_lines_kept():
                 dataset = LeRobotDataset.create(
                     repo_id=repo_id, fps=fps, features=features, root=root,
                     robot_type=robot_type, use_videos=use_videos,
@@ -951,7 +965,7 @@ def write_lerobot(
                     dataset.finalize()
             shutil.rmtree(root, ignore_errors=True)
             raise
-        with _log_lines_kept():
+        with _quiet_writer(), _log_lines_kept():
             dataset.finalize()
     _remove_empty_image_dirs(root)
     _sort_stats(root)
