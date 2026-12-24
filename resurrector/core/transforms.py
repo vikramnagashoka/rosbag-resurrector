@@ -320,8 +320,9 @@ def apply_transform(
     ``timestamp_ns`` must exist in ``df`` for time-derivative/integral.
     Operators:
 
-    - ``derivative`` — d(col)/dt with respect to timestamp_ns (returned in
-      units of col / second)
+    - ``derivative`` — d(col)/dt with respect to timestamp_ns, from the
+      message before (in units of col / second). The first message has none,
+      nor has one with the same time as the message before
     - ``integral`` — cumulative trapezoidal integral wrt timestamp_ns
     - ``moving_average`` — rolling mean; param ``window=N`` (samples)
     - ``low_pass`` — single-pole IIR low-pass; param ``alpha=0..1``
@@ -372,21 +373,24 @@ def apply_transform(
             raise ValueError(
                 f"{op} requires a 'timestamp_ns' column for time reference"
             )
-        t_sec = (df.get_column("timestamp_ns").cast(pl.Float64) / 1e9).to_numpy()
+        # Differences are taken in whole nanoseconds: a clock time as a float
+        # of seconds is only good to 0.2 microseconds.
+        t_ns = df.get_column("timestamp_ns").cast(pl.Int64).to_numpy()
         x = s.to_numpy().astype(float)
         if op == "derivative":
-            dt = np.diff(t_sec, prepend=t_sec[0] if len(t_sec) else 0.0)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                dx = np.diff(x, prepend=x[0] if len(x) else 0.0)
-                deriv = np.where(dt > 0, dx / dt, 0.0)
+            deriv = np.full_like(x, np.nan)
+            dt = np.diff(t_ns)
+            later = np.flatnonzero(dt > 0)
+            with np.errstate(invalid="ignore"):  # inf - inf
+                deriv[later + 1] = np.diff(x)[later] / (dt[later] / 1e9)
             return pl.Series(f"d({column})/dt", deriv)
         # integral: cumulative trapezoid over the values there are, so one NaN
         # doesn't make the rest of the sum NaN.
         cum = np.full_like(x, np.nan)
         seen = np.flatnonzero(np.isfinite(x))
         if len(seen):
-            x, t_sec = x[seen], t_sec[seen]
-            cum[seen] = np.concatenate([[0.0], np.cumsum((x[1:] + x[:-1]) * 0.5 * np.diff(t_sec))])
+            x = x[seen]
+            cum[seen] = np.concatenate([[0.0], np.cumsum((x[1:] + x[:-1]) * 0.5 * (np.diff(t_ns[seen]) / 1e9))])
         return pl.Series(f"int({column})dt", cum)
     raise AssertionError(f"unreachable: {op}")  # pragma: no cover
 

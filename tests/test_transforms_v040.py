@@ -68,12 +68,25 @@ class TestCommonOps:
             apply_transform(df, "x", "low_pass", alpha=0.0)
 
     def test_derivative_of_linear_is_constant(self):
-        # x = 2 * t  =>  dx/dt = 2 everywhere except the prepended first point
+        # x = 2 * t  =>  dx/dt = 2 from the second message on. Would catch: a
+        # plot that opens with a spike from 0, which the data never was at.
         df = linear_ramp_df(n=50, slope=2.0, dt_sec=0.01)
         out = apply_transform(df, "x", "derivative").to_numpy()
-        # First sample is 0 (we prepend) — check only the steady state.
-        assert out[0] == pytest.approx(0.0)
+        assert np.isnan(out[0])
         np.testing.assert_allclose(out[1:], 2.0, atol=1e-6)
+
+    def test_derivative_at_a_repeated_time_has_no_value(self):
+        # Would catch: 0 for two messages with one timestamp, whose slope isn't known.
+        df = pl.DataFrame({"timestamp_ns": [0, 10**9, 10**9, 2 * 10**9], "x": [0.0, 1.0, 5.0, 6.0]})
+        assert apply_transform(df, "x", "derivative").fill_nan(None).to_list() == [None, 1.0, None, 1.0]
+
+    def test_derivative_and_integral_are_exact_at_clock_times(self):
+        # Would catch: times as float seconds, good to 0.2 us at today's clock:
+        # 1 ms steps come out up to 0.02% long or short.
+        t = [1_700_000_000_000_000_000 + i * 1_000_000 for i in range(1000)]
+        df = pl.DataFrame({"timestamp_ns": t, "x": [i * 0.001 for i in range(1000)], "one": [1.0] * 1000})
+        assert apply_transform(df, "x", "derivative")[1:].to_list() == pytest.approx([1.0] * 999, rel=1e-9)
+        assert apply_transform(df, "one", "integral").to_list() == pytest.approx([i * 0.001 for i in range(1000)], rel=1e-9)
 
     def test_integral_of_constant_is_linear(self):
         # x = 5 everywhere, dt = 0.01s => integral at t = 5*t
