@@ -4,7 +4,7 @@ import '../styles/notebook.css'
 import { api, CapabilityMap, Bag, ApiError, bagLabel, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
-  plottableTopics, imageTopics, pointcloudTopics, topicMessageCount,
+  plottableTopics, imageTopics, pointcloudTopics, nothingFor, topicMessageCount,
 } from './types'
 import { attachBagToNotebook } from './build'
 import {
@@ -52,9 +52,8 @@ const RAIL_LINKS: { to: string; label: string; glyph: string; title?: string }[]
   },
 ]
 
-// Suggestion chips. `type` is the cell they add (null = not wired yet —
-// those land in their respective PRs alongside the command palette).
-const SUGGESTIONS: { label: string; type: CellType | null }[] = [
+// Suggestion chips. `type` is the cell they add.
+const SUGGESTIONS: { label: string; type: CellType }[] = [
   { label: 'Plot signal', type: 'plot' },
   { label: 'Transform', type: 'transform' },
   { label: 'Statistics', type: 'stats' },
@@ -103,11 +102,9 @@ export default function NotebookWorkspace() {
   const [linkProblem, setLinkProblem] = useState<string | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
   // Per bag id: topics with no decoder (fetched when a bag's notebook opens),
-  // whether the user chose "Health only" for them, and the line shown once
-  // a loaded folder made them decodable.
+  // and what's shown once a loaded folder made them decodable.
   const [undecodable, setUndecodable] = useState<Record<number, UndecodableTopicInfo[]>>({})
-  const [healthOnly, setHealthOnly] = useState<Record<number, boolean>>({})
-  const [decodedNote, setDecodedNote] = useState<Record<number, string>>({})
+  const [decodedNote, setDecodedNote] = useState<Record<number, { text: string; path: string }>>({})
   // Per-cell UI state, keyed by cell id.
   const [runtime, setRuntime] = useState<Record<string, number>>({})
   // Linked time cursor, in seconds from the bag's start. Cells on "Own time"
@@ -266,12 +263,9 @@ export default function NotebookWorkspace() {
     setUndecodable({})
     const remaining = await refreshUndecodable(bagId)
     if (remaining.length === 0) {
-      const count = types.length
-      setDecodedNote(prev => ({
-        ...prev,
-        [bagId]: `Loaded ${count} message type${count === 1 ? '' : 's'} from ${path}. ` +
-          `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`,
-      }))
+      const text = `Loaded ${count(types.length, 'message type')} from ${path}. ` +
+        `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`
+      setDecodedNote(prev => ({ ...prev, [bagId]: { text, path } }))
     }
   }
 
@@ -783,8 +777,10 @@ export default function NotebookWorkspace() {
             >{copied ? 'Copied ✓' : 'Share'}</button>
             <button
               className="nb-btn nb-btn-accent"
-              disabled={!active?.bagId}
-              title={active?.bagId ? 'Export this bag to Parquet / HDF5 / CSV / LeRobot / RLDS…' : 'Attach a bag first'}
+              disabled={!active?.bagId || !active.messageCount}
+              title={!active?.bagId ? 'Attach a bag first'
+                : active.messageCount ? 'Export this bag to Parquet / HDF5 / CSV / LeRobot / RLDS…'
+                : 'This bag has no messages to export'}
               onClick={() => setExportOpen(true)}
             >Export</button>
           </div>
@@ -813,14 +809,12 @@ export default function NotebookWorkspace() {
                 or <button className="nb-decoder-link" onClick={() => removeBag(activeBag)}>remove it from the library</button>.
               </div>
             )}
-            {activeBagId != null && !activeBag?.missing && (
+            {activeBagId != null && activeBag && !activeBag.missing && (
               <DecoderNotice
                 key={activeBagId}
                 topics={undecodable[activeBagId] ?? []}
-                healthOnly={!!healthOnly[activeBagId]}
+                bagPath={activeBag.path}
                 success={decodedNote[activeBagId] ?? null}
-                onHealthOnly={() => setHealthOnly(prev => ({ ...prev, [activeBagId]: true }))}
-                onReopen={() => setHealthOnly(prev => ({ ...prev, [activeBagId]: false }))}
                 onDismissSuccess={() => setDecodedNote(prev => {
                   const next = { ...prev }
                   delete next[activeBagId]
@@ -867,7 +861,7 @@ export default function NotebookWorkspace() {
                     </span>
                   </span>
                 </button>
-                {uploadErr && <div className="nb-bagpick-uploaderr">{uploadErr}</div>}
+                {uploadErr && <div className="nb-bagpick-uploaderr" role="alert">{uploadErr}</div>}
 
                 <div className="nb-bagpick-or">
                   <span>{bags.length > 0 ? `or pick from your library (${bags.length})` : 'your library is empty'}</span>
@@ -918,6 +912,11 @@ export default function NotebookWorkspace() {
                 </div>
                 <button className="nb-btn nb-btn-accent" onClick={() => setScanOpen(true)}>Scan a folder</button>{' '}
                 <AddBag onAdded={refreshBags} />
+              </div>
+            ) : active?.bagId && !active.cells.length && !active.messageCount ? (
+              <div className="nb-empty">
+                <div className="nb-empty-title">This bag is empty</div>
+                <div className="nb-empty-sub">It has no messages, so there is nothing to plot or export.</div>
               </div>
             ) : !active || active.cells.length === 0 ? (
               <div className="nb-empty">
@@ -980,18 +979,20 @@ export default function NotebookWorkspace() {
               </span>
             </div>
             <div className="nb-chips">
-              {SUGGESTIONS.map(s => (
-                <button
-                  key={s.label}
-                  className="nb-chip"
-                  disabled={!s.type || !active?.bagId}
-                  title={!active?.bagId ? 'Attach a bag first' : s.type ? `Add a ${s.type} cell` : 'Lands in a later slice'}
-                  style={!s.type ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
-                  onClick={() => s.type && addCell(s.type)}
-                >
-                  <span className="nb-chip-plus">+</span> {s.label}
-                </button>
-              ))}
+              {SUGGESTIONS.map(s => {
+                const why = active?.bagId ? nothingFor(s.type, active) : 'Attach a bag first'
+                return (
+                  <button
+                    key={s.label}
+                    className="nb-chip"
+                    disabled={why !== null}
+                    title={why ?? `Add a ${s.type} cell`}
+                    onClick={() => addCell(s.type)}
+                  >
+                    <span className="nb-chip-plus">+</span> {s.label}
+                  </button>
+                )
+              })}
             </div>
           </div>
         </div>

@@ -55,7 +55,7 @@ export default function HealthCell({
   }, [bagId])
 
   if (bagId == null) return <div className="nb-cell-loading">No bag bound to this notebook.</div>
-  if (error) return <div className="nb-cell-loading">{error}</div>
+  if (error) return <div className="nb-cell-loading" role="alert">{error}</div>
   if (!report) return <div className="nb-cell-loading">Running health report…</div>
 
   // A bag without messages has nothing to score, so its 0 isn't a bad mark.

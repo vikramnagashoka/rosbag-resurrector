@@ -90,6 +90,16 @@ export function imageTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
 export function pointcloudTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
   return nb.bagTopics.filter(t => POINTCLOUD_TYPES.has(t.messageType)).map(t => t.name)
 }
+// Why this bag has nothing for a cell of this type, or null.
+export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>): string | null {
+  if (type === 'health') return null
+  if (!nb.bagTopics.length) return 'This bag has no topics'
+  if (type === 'image' || type === 'search') return imageTopics(nb).length ? null : 'This bag has no camera topics'
+  if (type === 'scene') return pointcloudTopics(nb).length ? null : 'This bag has no point clouds'
+  const readable = plottableTopics(nb).length
+  if (!readable) return 'This bag has no topics with fields to read'
+  return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
+}
 export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number {
   return nb.bagTopics.find(t => t.name === topic)?.messageCount ?? 0
 }
@@ -136,9 +146,9 @@ export function cellCommand(cell: Cell): string {
     case 'health': return 'bf.health().report()'
     case 'plot': return cell.window
       // A brushed plot shows its window.
-      ? `bf["${cell.topic ?? '/topic'}"].select(${roundSec(cell.window[0])}, ${roundSec(cell.window[1])})`
-      : `bf["${cell.topic ?? '/topic'}"].plot()`
-    case 'stats': return `bf["${cell.topic ?? '/topic'}"].stats()`
+      ? `bf["${cell.topic ?? '…'}"].select(${roundSec(cell.window[0])}, ${roundSec(cell.window[1])})`
+      : `bf["${cell.topic ?? '…'}"].plot()`
+    case 'stats': return `bf["${cell.topic ?? '…'}"].stats()`
     case 'sync': {
       const options = [
         cell.method ? `, method="${cell.method}"` : '',
@@ -146,11 +156,11 @@ export function cellCommand(cell: Cell): string {
       ].join('')
       return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`
     }
-    case 'image': return `bf["${cell.topic ?? '/camera/rgb'}"].frame(${cell.frame ?? 0})`
+    case 'image': return `bf["${cell.topic ?? '…'}"].frame(${cell.frame ?? 0})`
     case 'search': return `search("${cell.query ?? ''}")`
-    case 'scene': return `bf["${cell.topic ?? '/lidar/points'}"].scene()`
+    case 'scene': return `bf["${cell.topic ?? '…'}"].scene()`
     case 'transform': {
-      const t = cell.topic ?? '/topic'
+      const t = cell.topic ?? '…'
       if (cell.expression) return `bf["${t}"].transform(${JSON.stringify(cell.expression)})`
       const op = cell.op ?? 'derivative'
       const param = OP_PARAM[op]
@@ -162,11 +172,11 @@ export function cellCommand(cell: Cell): string {
     }
     case 'compare': {
       const n = cell.bagPaths?.length ?? 0
-      return `compare(bf["${cell.topic ?? '/topic'}"], ${n} bag${n === 1 ? '' : 's'})`
+      return `compare(bf["${cell.topic ?? '…'}"], ${n} bag${n === 1 ? '' : 's'})`
     }
     case 'query': {
       const e = (cell.expression ?? '').trim().replace(/\s+/g, ' ')
-      return `bf["${cell.topic ?? '/topic'}"].query(${e || '…'})`
+      return `bf["${cell.topic ?? '…'}"].query(${e || '…'})`
     }
   }
 }

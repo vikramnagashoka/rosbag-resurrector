@@ -65,6 +65,8 @@ function topicSelect(
       onChange={e => onChange(e.target.value)}
       aria-label="Cell topic"
     >
+      {/* The cell's own topic, though the bag can't offer it (no decoder, another bag's). */}
+      {!options.includes(value ?? '') && <option value={value ?? ''}>{value ?? 'Pick a topic'}</option>}
       {options.map(t => <option key={t} value={t}>{t}</option>)}
     </select>
   )

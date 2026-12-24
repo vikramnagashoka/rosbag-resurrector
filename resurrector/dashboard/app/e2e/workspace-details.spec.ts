@@ -137,4 +137,52 @@ test.describe('Notebook', () => {
       await expect(page.getByRole('row', { name: '1.000s step 10: pick up the red cube' })).toBeVisible()
     })
   })
+
+  test('a long topic name leaves its cell a command to read, at any width', async ({ page, request }) => {
+    // Would catch: "[1] b… 309ms" next to a topic list that took the header.
+    await withBag(request, 'robot_names', 'robot', async ({ id }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      const text = 'bf["/garmi/left/franka_robot_state_broadcaster/measured_joint_states"].plot()'
+      await page.locator('.nb-cmd-input').fill(text)
+      await page.locator('.nb-cmd-input').press('Enter')
+      const command = page.locator('.nb-cell-cmd')
+      await expect(command).toHaveText(text)
+      for (const width of [1280, 375]) {
+        await page.setViewportSize({ width, height: 900 })
+        expect(await command.evaluate(el => el.scrollHeight - el.clientHeight), `at ${width} px`).toBeLessThan(2)
+        const side = await page.locator('.nb-cell').evaluate(el => {
+          const edge = el.getBoundingClientRect().right
+          return Math.max(...[...el.querySelectorAll('.nb-cell-header *')].map(c => c.getBoundingClientRect().right)) - edge
+        })
+        expect(side, `at ${width} px`).toBeLessThanOrEqual(0)
+      }
+    })
+  })
+
+  test('suggestions a bag has nothing for are off and say why', async ({ page, request }) => {
+    // Would catch: + 3D scene adding bf["/lidar/points"].scene() to a bag
+    // without that topic, and an empty bag inviting a first plot.
+    await page.goto(`/n/nb-bag-${bag.id}`)
+    const scene = page.getByRole('button', { name: '3D scene' })
+    await expect(scene).toBeDisabled()
+    await expect(scene).toHaveAttribute('title', 'This bag has no point clouds')
+    await withBag(request, 'empty', 'nothing', async ({ id }) => {
+      await page.goto(`/n/nb-bag-${id}`)
+      await expect(page.getByText('This bag is empty')).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Plot signal' })).toBeDisabled()
+      await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeDisabled()
+    })
+  })
+
+  test('a failed cell looks like a failure', async ({ page }) => {
+    // Would catch: the reason in the pale grey of a caption, so a page of
+    // failed cells looked empty.
+    await page.goto(`/n/nb-bag-${bag.id}`)
+    await page.route('**/health*', r => r.fulfill({ status: 422, json: { detail: 'its data from 14 s to 20 s is damaged' } }))
+    await page.locator('.nb-cmd-input').fill('bf.health().report()')
+    await page.locator('.nb-cmd-input').press('Enter')
+    const why = page.locator('.nb-cell').getByRole('alert')
+    await expect(why).toHaveText('its data from 14 s to 20 s is damaged')
+    await expect(why).toHaveCSS('border-top-color', 'rgb(199, 92, 75)')
+  })
 })

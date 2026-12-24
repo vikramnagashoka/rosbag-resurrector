@@ -2,11 +2,14 @@
 // out of. api.loadDecoders is stubbed at the module boundary; the rest is
 // the real component.
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { api, ApiError } from '../api'
 import DecoderNotice from './DecoderNotice'
-import { plottableTopics } from './types'
+import { resetCliPrefixForTests } from '../lib/cliCommand'
+import { memoryStorage } from '../test-setup'
+import { cellCommand, nothingFor, plottableTopics } from './types'
+import CellFeed from './CellFeed'
 
 // GET /api/bags/{id}/decoders `undecodable`, as resurrector/dashboard/api.py
 // bag_decoders returns it.
@@ -19,10 +22,8 @@ const GIZMO = {
 function renderNotice(over: Partial<React.ComponentProps<typeof DecoderNotice>> = {}) {
   const props = {
     topics: [GIZMO],
-    healthOnly: false,
+    bagPath: '/bags/gizmo.mcap',
     success: null,
-    onHealthOnly: vi.fn(),
-    onReopen: vi.fn(),
     onDismissSuccess: vi.fn(),
     onLoaded: vi.fn(async () => {}),
     ...over,
@@ -31,9 +32,12 @@ function renderNotice(over: Partial<React.ComponentProps<typeof DecoderNotice>> 
   return props
 }
 
+beforeEach(() => { vi.stubGlobal('localStorage', memoryStorage()) })
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  resetCliPrefixForTests()
 })
 
 describe('DecoderNotice', () => {
@@ -45,18 +49,42 @@ describe('DecoderNotice', () => {
     expect(screen.getByText(GIZMO.reason)).toBeTruthy()
   })
 
-  it('Health only hands the choice to the parent', () => {
-    const p = renderNotice()
+  it('folds to one line after Health only, for this bag, until it is reopened', () => {
+    // Would catch: the full notice back above the cells on every reload.
+    renderNotice()
     fireEvent.click(screen.getByRole('button', { name: 'Health only' }))
-    expect(p.onHealthOnly).toHaveBeenCalledOnce()
-  })
-
-  it('folds to one line after Health only and reopens', () => {
-    const p = renderNotice({ healthOnly: true })
+    cleanup()
+    renderNotice()
     expect(screen.getByText(/health only, no decoder/)).toBeTruthy()
     expect(screen.queryByLabelText('Folder of .msg files')).toBeNull()
+    cleanup()
+    renderNotice({ bagPath: '/bags/other.mcap' })
+    expect(screen.getByLabelText('Folder of .msg files')).toBeTruthy()
+    cleanup()
+    renderNotice()
     fireEvent.click(screen.getByRole('button', { name: 'Load definitions…' }))
-    expect(p.onReopen).toHaveBeenCalledOnce()
+    cleanup()
+    renderNotice()
+    expect(screen.getByLabelText('Folder of .msg files')).toBeTruthy()
+  })
+
+  it('offers the folder that loaded last time, and how to keep it', async () => {
+    // Would catch: definitions gone after a restart, with an empty field and
+    // no word about it.
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ cli_command: '/opt/resurrector', cli_shell: 'posix' } as any)
+    vi.spyOn(api, 'loadDecoders').mockResolvedValue({
+      path: '/home/me/my ws', message_types: ['acme_msgs/msg/Gizmo'], loaded_paths: ['/home/me/my ws'],
+    })
+    const p = renderNotice()
+    expect(screen.queryByText(/To keep them/)).toBeNull()
+    fireEvent.change(screen.getByLabelText('Folder of .msg files'), { target: { value: '~/my ws' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Load definitions' }))
+    await waitFor(() => expect(p.onLoaded).toHaveBeenCalled())
+    cleanup()
+    renderNotice()   // after the restart
+    expect(screen.getByLabelText<HTMLInputElement>('Folder of .msg files').value).toBe('/home/me/my ws')
+    expect(screen.getByText(/last until the dashboard stops/)).toBeTruthy()
+    expect(await screen.findByText("/opt/resurrector dashboard --decoders '/home/me/my ws'")).toBeTruthy()
   })
 
   it('asks for a path before calling the server', async () => {
@@ -91,12 +119,12 @@ describe('DecoderNotice', () => {
   })
 
   it('renders the success line once nothing is left, and nothing without one', () => {
-    renderNotice({ topics: [], success: 'Loaded 1 message type from /ws. /gizmo decodes now.' })
+    renderNotice({ topics: [], success: { text: 'Loaded 1 message type from /ws. /gizmo decodes now.', path: '/ws' } })
     expect(screen.getByText(/gizmo decodes now/)).toBeTruthy()
+    expect(screen.getByText('resurrector dashboard --decoders /ws')).toBeTruthy()
     cleanup()
     const { container } = render(
-      <DecoderNotice topics={[]} healthOnly={false} success={null} onHealthOnly={() => {}}
-        onReopen={() => {}} onDismissSuccess={() => {}} onLoaded={async () => {}} />,
+      <DecoderNotice topics={[]} bagPath="/b.mcap" success={null} onDismissSuccess={() => {}} onLoaded={async () => {}} />,
     )
     expect(container.innerHTML).toBe('')
   })
@@ -114,4 +142,36 @@ describe('plottableTopics', () => {
     expect(plottableTopics(nb)).toEqual(['/gizmo', '/widget'])
     expect(plottableTopics({ ...nb, undecodableTopics: ['/gizmo'] })).toEqual(['/widget'])
   })
+})
+
+it('says why a bag has nothing for a cell, and makes no topic up', () => {
+  // Would catch: + 3D scene adding bf["/lidar/points"].scene() to a bag
+  // without point clouds.
+  const topic = (name: string, messageType: string) => ({ name, messageType, messageCount: 5 })
+  const one = { bagTopics: [topic('/imu', 'sensor_msgs/msg/Imu')] }
+  expect(nothingFor('scene', one)).toBe('This bag has no point clouds')
+  expect(nothingFor('image', one)).toBe('This bag has no camera topics')
+  expect(nothingFor('search', one)).toBe('This bag has no camera topics')
+  expect(nothingFor('sync', one)).toMatch(/needs two topics/)
+  expect(nothingFor('plot', one)).toBeNull()
+  expect(nothingFor('plot', { ...one, undecodableTopics: ['/imu'] })).toBe('This bag has no topics with fields to read')
+  expect(nothingFor('plot', { bagTopics: [] })).toBe('This bag has no topics')
+  expect(nothingFor('health', { bagTopics: [] })).toBeNull()
+  expect(cellCommand({ id: 'c', type: 'scene' })).toBe('bf["…"].scene()')
+})
+
+it("a cell's topic list shows the cell's topic, though the bag can't offer it", async () => {
+  // Would catch: /widget in the list over a command that says /gizmo, after
+  // the definitions were gone.
+  vi.spyOn(api, 'getTopicSeries').mockRejectedValue(new Error('no decoder for /gizmo'))
+  render(
+    <CellFeed
+      cells={[{ id: 'a', type: 'plot', topic: '/gizmo' }]} bagId={1} allBags={[]} plottableTopics={['/widget']}
+      imageTopics={[]} pointcloudTopics={[]} frameCountFor={() => 0} sceneTimeNs={0} runtime={{}} cursorFor={() => null}
+      onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}} onCursor={() => {}} onToggleLink={() => {}}
+      onOpenFrame={() => {}} onPlot={() => {}}
+    />,
+  )
+  expect(screen.getByLabelText<HTMLSelectElement>('Cell topic').value).toBe('/gizmo')
+  expect((await screen.findByRole('alert')).textContent).toBe('no decoder for /gizmo')
 })

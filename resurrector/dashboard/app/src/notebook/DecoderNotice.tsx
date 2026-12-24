@@ -1,5 +1,8 @@
 import React, { useId, useState } from 'react'
 import { api, UndecodableTopicInfo } from '../api'
+import { useCliCommand } from '../lib/cliCommand'
+import { count, noun } from '../lib/format'
+import CopyCommand from './CopyCommand'
 
 // Shown above a notebook's cells when its bag has topics whose message
 // type has no decoder (GET /api/bags/{id}/decoders). Their fields can't be
@@ -8,13 +11,37 @@ import { api, UndecodableTopicInfo } from '../api'
 // timestamps and sizes). "Health only" folds the notice to one line that
 // can be reopened. Python decoder files aren't offered here: the backend
 // refuses them, since loading one runs it.
+//
+// This browser keeps the choice of health only, per bag, and the last folder
+// that loaded: the server forgets its definitions when it stops.
+
+const FOLDER_KEY = 'rr.decoders-folder'
+const healthOnlyKey = (bagPath: string) => `rr.health-only.${bagPath}`
+
+function read(key: string): string | null {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+function write(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, value)
+  } catch { /* lasts until the page is left */ }
+}
+
+function KeepLoaded({ path }: { path: string }) {
+  const cli = useCliCommand()
+  return (
+    <div className="nb-decoder-keep">
+      Loaded definitions last until the dashboard stops. To keep them, start it with:
+      <CopyCommand cmd={cli('dashboard', '--decoders', path)} />
+    </div>
+  )
+}
 
 interface Props {
   topics: UndecodableTopicInfo[]
-  healthOnly: boolean
-  success: string | null
-  onHealthOnly: () => void
-  onReopen: () => void
+  bagPath: string
+  success: { text: string; path: string } | null   // what a loaded folder did, once every topic decodes
   onDismissSuccess: () => void
   // Called with the load response's types once a folder loads; the parent
   // re-checks the bag and decides what the notice shows next.
@@ -22,9 +49,11 @@ interface Props {
 }
 
 export default function DecoderNotice({
-  topics, healthOnly, success, onHealthOnly, onReopen, onDismissSuccess, onLoaded,
+  topics, bagPath, success, onDismissSuccess, onLoaded,
 }: Props) {
-  const [path, setPath] = useState('')
+  const [healthOnly, setHealthOnly] = useState(() => read(healthOnlyKey(bagPath)) !== null)
+  const [before] = useState(() => read(FOLDER_KEY))
+  const [path, setPath] = useState(before ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // Shown when a folder loaded but topics still can't be decoded (a type
@@ -33,14 +62,19 @@ export default function DecoderNotice({
   const inputId = useId()
   const errorId = useId()
   const n = topics.length
+  function chooseHealthOnly(on: boolean) {
+    write(healthOnlyKey(bagPath), on ? '1' : null)
+    setHealthOnly(on)
+  }
   const it = n === 1 ? 'it' : 'them'
 
   if (n === 0) {
     if (!success) return null
     return (
       <div className="nb-decoder-notice nb-decoder-ok" role="status">
-        <span>{success}</span>
+        <span>{success.text}</span>
         <button className="nb-decoder-link" onClick={onDismissSuccess} aria-label="Dismiss">Dismiss</button>
+        <KeepLoaded path={success.path} />
       </div>
     )
   }
@@ -52,7 +86,7 @@ export default function DecoderNotice({
           <span className="nb-decoder-mono">{topics.map(t => t.topic).join(', ')}</span>
           {': health only, no decoder.'}
         </span>
-        <button className="nb-decoder-link" onClick={onReopen}>Load definitions…</button>
+        <button className="nb-decoder-link" onClick={() => chooseHealthOnly(false)}>Load definitions…</button>
       </div>
     )
   }
@@ -69,9 +103,9 @@ export default function DecoderNotice({
     setNote(null)
     try {
       const r = await api.loadDecoders(p)
-      const count = r.message_types.length
+      write(FOLDER_KEY, r.path)
       setNote(
-        `Loaded ${count} message type${count === 1 ? '' : 's'} from ${r.path}, but the ` +
+        `Loaded ${count(r.message_types.length, 'message type')} from ${r.path}, but the ` +
         'topics above still can\'t be decoded. Their reasons say what is missing.',
       )
       await onLoaded(r.path, r.message_types)
@@ -85,7 +119,7 @@ export default function DecoderNotice({
   return (
     <section className="nb-decoder-notice" aria-label="Topics that can't be decoded">
       <div className="nb-decoder-title">
-        {n} topic{n === 1 ? '' : 's'} can't be decoded
+        {count(n, 'topic')} can't be decoded
       </div>
       <ul className="nb-decoder-list">
         {topics.map(t => (
@@ -117,11 +151,12 @@ export default function DecoderNotice({
         <button type="submit" className="nb-btn nb-btn-accent" disabled={busy}>
           {busy ? 'Loading…' : 'Load definitions'}
         </button>
-        <button type="button" className="nb-btn" onClick={onHealthOnly} disabled={busy}>
+        <button type="button" className="nb-btn" onClick={() => chooseHealthOnly(true)} disabled={busy}>
           Health only
         </button>
       </form>
       {error && <div id={errorId} className="nb-decoder-error">{error}</div>}
+      {before && path === before && !note && !error && <KeepLoaded path={before} />}
       {note && !error && <div className="nb-decoder-note">{note}</div>}
     </section>
   )
