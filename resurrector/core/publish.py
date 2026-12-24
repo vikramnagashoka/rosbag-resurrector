@@ -20,7 +20,8 @@ is uploaded with bag names in place of their paths, and so is any other text
 file that names one of those bags by its path.
 
 The card is the folder's ``README.md``. One that neither publish nor a
-dataset export wrote is someone's own, and is never replaced.
+dataset export wrote, or that someone changed since, is their own and is
+never replaced.
 
 One repo is one dataset. A folder that only holds datasets in folders of
 their own is refused, and so is one with no data in it.
@@ -61,9 +62,11 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from resurrector.core.dataset_readme import loading_code, was_edited, with_checksum
 from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
-from resurrector.core.output_folder import note_written, read_listing, some
+from resurrector.core.output_folder import exports_in, note_written, read_listing, settled, some
 from resurrector.core.paths import user_path
+from resurrector.core.zarr_stores import store_of
 
 _CONFIG_FILE = "dataset_config.json"
 _LEROBOT_INFO = "meta/info.json"
@@ -275,27 +278,44 @@ def check_dataset_dir(dataset_dir: str | Path) -> None:
 
 
 def _check_readme(readme: Path) -> None:
-    """Raise :class:`PublishError` if ``readme`` is there and isn't ours."""
-    if readme.exists() and not _OUR_README.search(readme.read_text(encoding="utf-8", errors="replace")):
-        raise PublishError(f"{readme} is there already, and the dataset card would replace it. Rename it, for "
-                           f"example to NOTES.md (it is uploaded too), and run this again.")
+    """Raise :class:`PublishError` if ``readme`` is there and isn't ours, or
+    isn't any more: someone edited it."""
+    if not readme.exists():
+        return
+    text = readme.read_text(encoding="utf-8", errors="replace")
+    if not _OUR_README.search(text):
+        problem = "is there already"
+    elif was_edited(text):
+        problem = "was edited since it was made"
+    else:
+        return
+    raise PublishError(f"{readme} {problem}, and the dataset card would replace it. Rename it, for "
+                       f"example to NOTES.md (it is uploaded too), and run this again.")
 
 
-def _all_exports(listing: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """The listing of a plain export with what earlier exports of the same
-    recording left beside it counted in, and the formats of all."""
-    parts = [listing, *listing.get("beside", [])]
-    topics = [t for part in parts for t in part.get("topics", [])]
-    tables = {name: t for part in parts for name, t in part.get("tables", {}).items() if name in _names_in(part)}
-    formats = [part["format"] for part in parts if part.get("format")]
-    if len(parts) > 1:
-        listing = {**listing, "topics": list(dict.fromkeys(topics)), "tables": tables}
-    return listing, list(dict.fromkeys(formats))
+def _all_exports(dataset_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, str]]:
+    """What the plain exports in a folder recorded, as one listing; the
+    tables of each format; and where each topic is, for the card."""
+    from resurrector.core.export import EXPORT_SUFFIXES, listed_prefixes
 
-
-def _names_in(part: dict[str, Any]) -> set[str]:
-    """The files of a listing and the folders they are in."""
-    return {"/".join(f.split("/")[:n]) for f in part["files"] for n in range(1, f.count("/") + 2)}
+    parts = exports_in(dataset_dir)
+    formats: dict[str, list[str]] = {}
+    files_of: dict[str, list[str]] = {}
+    columns: dict[str, str] = {}
+    for part in parts:
+        tables = part.get("tables") or {}
+        names = tables or [n for n in dict.fromkeys(store_of(f) or f for f in part["files"])
+                           if PurePosixPath(n).suffix in EXPORT_SUFFIXES and part.get("format") != "lerobot"]
+        if part.get("format") and part["files"]:
+            formats.setdefault(part["format"], []).extend(names)
+        for name in names:  # one of several topics is in no `tables`
+            for topic in [tables[name]] if tables else part.get("topics", []):
+                files_of.setdefault(topic, []).append(name)
+        columns |= listed_prefixes(part)
+    topics = list(dict.fromkeys(t for part in parts for t in part.get("topics", [])))
+    where = {t: ", ".join([*([some([f"`{f}`" for f in files_of[t]], 3)] if t in files_of else []),
+                           *([f"columns `{columns[t]}…`"] if t in columns else [])]) for t in topics}
+    return {**parts[0], "topics": topics} if parts else {}, formats, where
 
 
 def _format_of(files: Iterable[str]) -> str | None:
@@ -401,9 +421,6 @@ def build_dataset_card(
     Returns:
         The full card markdown (YAML frontmatter + body).
     """
-    from resurrector.core.dataset_readme import loading_code
-    from resurrector.core.export import listed_prefixes
-
     dataset_dir = user_path(dataset_dir)
     manifest = _load_json(dataset_dir / "manifest.json")
     config, metadata = read_dataset_config(dataset_dir)
@@ -416,12 +433,12 @@ def build_dataset_card(
     license = license or metadata.get("license") or config.get("license") or ""
 
     data_files = _data_files(dataset_dir, manifest)
-    listing, formats = _all_exports(read_listing(dataset_dir))  # what plain exports recorded
+    listing, formats, where = _all_exports(dataset_dir)
     # `resurrector export --preset lerobot` writes no dataset_config.json;
     # the LeRobot layout identifies itself. Of several formats, the one
     # load_dataset reads: it takes one per repo.
     export_format = config.get("export_format") or next((f for f in ("parquet", "csv") if f in formats), None) or (
-        formats[0] if formats else None) or (
+        next(iter(formats), None)) or (
         "lerobot" if _lerobot_codebase_version(dataset_dir) else _format_of(_uploaded_files(dataset_dir))
     ) or "unknown"
     if config:
@@ -539,15 +556,7 @@ def build_dataset_card(
     if topics:
         body += ["## Topics", ""]
         # Which file is which topic's: a_b_2.parquet can be /a_b.
-        files_of: dict[str, list[str]] = {}
-        for table, t in (listing.get("tables") or {}).items():
-            if (dataset_dir / table).exists():
-                files_of.setdefault(t, []).append(table)
-        prefixes = listed_prefixes(listing)
-        for t in topics[:50]:
-            files = files_of.get(t, [])
-            where = some([f"`{f}`" for f in files], 3)
-            body.append(f"- `{t}`" + (f": {where}" if where else f": columns `{prefixes[t]}…`" if t in prefixes else ""))
+        body += [f"- `{t}`" + (f": {where[t]}" if where.get(t) else "") for t in topics[:50]]
         if len(topics) > 50:
             body.append(f"- … and {len(topics) - 50} more")
         if n_unfiltered:
@@ -580,6 +589,8 @@ def build_dataset_card(
     # Load snippet. A LeRobot v3 dataset (episode metadata, MP4 cameras)
     # isn't a plain HF table; LeRobot's own loader is the way in.
     download = f'folder = Path(snapshot_download("{repo_id}", repo_type="dataset"))'
+    imports = ("from pathlib import Path", "from huggingface_hub import snapshot_download")
+    fetch = [*imports, download]
     if export_format == "lerobot":
         load = [
             "from lerobot.datasets.lerobot_dataset import LeRobotDataset",
@@ -595,20 +606,15 @@ def build_dataset_card(
             shown = ", ".join(others[:20]) + (f" and {len(others) - 20} more" if len(others) > 20 else "")
             load.append(f"# also: {shown}")
     else:
-        load = loading_code(export_format, download, (
-            "from pathlib import Path", "from huggingface_hub import snapshot_download",
-        )) or ["from pathlib import Path", "from huggingface_hub import snapshot_download", download]
-    body += [
-        "## Loading",
-        "",
-        "```python",
-        *load,
-        "```",
-        "",
-        "---",
-        "",
-        "*Card auto-generated. Edit freely — re-publishing overwrites it.*",
-    ]
+        load = loading_code(export_format, download, imports) or fetch
+    body += ["## Loading", "", "```python", *load, "```", ""]
+    for other, names in {} if config else formats.items():
+        if other != export_format:
+            body += [f"That reads the `{export_format}` files only. For the `{other}` ones "
+                     f"({some([f'`{n}`' for n in names])}):", "",
+                     "```python", *(loading_code(other, download, imports) or fetch), "```", ""]
+    body += ["---", "", "*`resurrector publish` writes this card again each time. Keep notes of your own in "
+                        "another file.*"]
 
     return "\n".join(fm + body)
 
@@ -654,8 +660,9 @@ def publish_dataset(
         InvalidRepoIdError: ``repo_id`` isn't ``owner/name`` (a ``ValueError``).
         NotADatasetError: The folder has no data in it, or holds datasets in
             folders of their own (a ``ValueError``). Nothing is written.
-        PublishError: The folder has a README.md of its own, which the card
-            would replace (raised before anything is written), or the Hub
+        PublishError: The folder has a README.md of its own, or a card that
+            was edited, which the new one would replace (raised before
+            anything is written), or the Hub
             refused the upload (no token, no write access) or can't be
             reached.
         ImportError: huggingface_hub not installed (only when not dry_run).
@@ -664,8 +671,9 @@ def publish_dataset(
     dataset_dir = user_path(dataset_dir)
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
-    check_dataset_dir(dataset_dir)
-    _check_readme(dataset_dir / "README.md")
+    with settled(dataset_dir):  # an export that was cut off while its files moved in left half of them
+        check_dataset_dir(dataset_dir)
+        _check_readme(dataset_dir / "README.md")
 
     card = build_dataset_card(
         dataset_dir, repo_id, qc_summary=qc_summary, license=license,
@@ -674,7 +682,7 @@ def publish_dataset(
     card_path = dataset_dir / "README.md"
     # The card carries user-written descriptions; the locale default
     # (cp1252 on Windows) can't encode most non-Latin text.
-    card_path.write_text(card, encoding="utf-8")
+    card_path.write_text(with_checksum(card), encoding="utf-8")
     note_written(card_path)
 
     config, metadata = read_dataset_config(dataset_dir)

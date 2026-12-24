@@ -24,6 +24,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import types
@@ -32,7 +33,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from resurrector.core.exceptions import NotADatasetError
+from resurrector.core.exceptions import NotADatasetError, PublishError
 from resurrector.core.publish import (
     PublishResult,
     build_dataset_card,
@@ -744,6 +745,48 @@ class TestTheReadme:
         self._export(someones_bag, out)
         assert "Two weeks" in (out / "README.md").read_text()
 
+    def test_a_card_you_edited_is_yours(self, someones_bag, tmp_path):
+        """It said "Edit freely", and the next publish took the edits away."""
+        out = self._export(someones_bag, tmp_path / "out")
+        publish_dataset(out, "me/x", dry_run=True)
+        card = (out / "README.md").read_text(encoding="utf-8")
+        assert "Edit freely" not in card and "Keep notes of your own in another file" in card
+        (out / "README.md").write_text(card + "\nThe gripper was changed on day two.\n", encoding="utf-8")
+        for _ in range(2):  # an export in between leaves it alone
+            with pytest.raises(PublishError, match="README.md was edited since it was made.*NOTES.md"):
+                publish_dataset(out, "me/x", dry_run=True)
+            assert "day two" in (out / "README.md").read_text(encoding="utf-8")
+            self._export(someones_bag, out)
+        (out / "README.md").rename(out / "NOTES.md")
+        publish_dataset(out, "me/x", dry_run=True)
+        assert "day two" in (out / "NOTES.md").read_text(encoding="utf-8")
+
+    def test_an_edited_card_in_a_copy_without_the_listing(self, someones_bag, tmp_path):
+        """`cp -r out/* there` leaves hidden files behind."""
+        out = _export_version(tmp_path, someones_bag)  # its README is a card too
+        (out / ".resurrector-export.json").unlink()
+        for _ in range(2):
+            card = (out / "README.md").read_text(encoding="utf-8")
+            for edited in (card.replace("\n## ", "\n## My ", 1), card + "mine\n"):
+                (out / "README.md").write_text(edited, encoding="utf-8")
+                with pytest.raises(PublishError, match="was edited since"):
+                    publish_dataset(out, "me/x", dry_run=True)
+            (out / "README.md").write_text(card, encoding="utf-8")
+            publish_dataset(out, "me/x", dry_run=True)
+
+    def test_a_card_in_one_split_goes_with_it(self, someones_bag, tmp_path):
+        """`publish out/train`: its card stopped the next export into out."""
+        split = lambda train: self._export(someones_bag, tmp_path / "out", split={"train": train, "val": 1 - train},
+                                           overwrite=train != 0.5)
+        train = split(0.5) / "train"
+        publish_dataset(train, "me/x", dry_run=True)
+        split(0.5)
+        assert os.listdir(train) == ["imu_data.parquet"]
+        publish_dataset(train, "me/x", dry_run=True)
+        (train / "README.md").write_text("mine", encoding="utf-8")
+        split(0.8)
+        assert sorted(os.listdir(train)) == ["README.md", "imu_data.parquet"]
+
     def test_a_card_and_a_dataset_exports_readme_are_replaced(self, someones_bag, tmp_path):
         plain = self._export(someones_bag, tmp_path / "plain")
         for folder in (plain, _export_version(tmp_path, someones_bag)):
@@ -762,6 +805,36 @@ class TestTheReadme:
         assert '- config_name: "imu_data"' in card and '- config_name: "joint_states"' in card
         assert "- `/joint_states`: `joint_states.h5`, `joint_states.parquet`" in card
         assert 'load_dataset("me/x", "imu_data")' in card
+        assert "That reads the `parquet` files only. For the `hdf5` ones (`joint_states.h5`):" in card
+        assert "h5py.File" in card
+
+    def test_a_synced_table_beside_another_format(self, someones_bag, tmp_path):
+        """Two of the topics were listed with no file, and nothing said that
+        the loading code reads the other table only."""
+        from resurrector.core.bag_frame import BagFrame
+
+        out = self._export(someones_bag, tmp_path / "out")
+        BagFrame(someones_bag).export(topics=["/imu/data", "/joint_states"], format="csv", output=str(out), sync=True)
+        card = build_dataset_card(out, "me/x")
+        assert "- `/imu/data`: `synced.csv`, `imu_data.parquet`\n- `/joint_states`: `synced.csv`\n" in card
+        assert "For the `csv` ones (`synced.csv`):" in card and "read_csv" in card
+
+    def test_only_what_is_still_there_counts(self, someones_bag, tmp_path):
+        out = self._export(someones_bag, tmp_path / "out")
+        self._export(someones_bag, out, "/joint_states", "hdf5")
+        (out / "imu_data.parquet").unlink()
+        card = build_dataset_card(out, "me/x")
+        assert "| Format | `hdf5` |" in card and "| Topics | 1 |" in card and "imu_data" not in card
+
+    def test_an_export_that_was_cut_off_is_put_right_first(self, someones_bag, tmp_path):
+        """Half of the files were in the hidden folder, and not uploaded."""
+        out = self._export(someones_bag, tmp_path / "out")
+        hidden = out / ".resurrector-partial-abc"
+        (hidden / "old").mkdir(parents=True)
+        (hidden / "moves.json").write_text(json.dumps([["imu_data.parquet", f"{hidden.name}/old/imu_data.parquet"]]))
+        (out / "imu_data.parquet").rename(hidden / "old" / "imu_data.parquet")
+        assert sorted(publish_dataset(out, "me/x", dry_run=True).files) == ["README.md", "imu_data.parquet"]
+        assert not hidden.exists()
 
 
 def test_the_quality_warnings_are_named(tmp_path):
