@@ -8,6 +8,9 @@ What every command needs is done here, so a new command can't forget it:
   would then look for (or create) a folder named ``~``.
 - An exception the command lets out: one or two sentences on stderr and
   exit 1, from :mod:`resurrector.cli.errors`.
+- An option typed without its value (``--sync -f parquet``). Click takes the
+  next option for the value, and then blames the word after it, or writes to
+  a folder named ``--overwrite``.
 - The examples in ``--help``: one command per line. Markdown, which Typer
   reads docstrings as, runs them together into one paragraph.
 - Output a stream can't encode (:func:`~resurrector.cli.console.tolerant_streams`).
@@ -25,6 +28,7 @@ from typing import Any, Callable
 
 import typer
 from rich.markup import escape
+from typer.core import TyperCommand
 
 from resurrector.cli.console import Console, tolerant_streams
 from resurrector.core.paths import user_path
@@ -62,6 +66,22 @@ def _fail(e: Exception, values: dict[str, Any]) -> None:
     raise typer.Exit(1)
 
 
+class _Command(TyperCommand):
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        options = {name: p for p in self.get_params(ctx) for name in (*p.opts, *p.secondary_opts)
+                   if name.startswith("-")}
+        words = iter(args)
+        for word in words:
+            if word == "--":
+                break
+            if (option := options.get(word)) is None or option.is_flag or option.count:
+                continue
+            value = next(words, "")
+            if value.split("=")[0] in options:
+                raise typer.BadParameter(f"it needs a value, and {value} is another option.", ctx=ctx, param_hint=word)
+        return super().parse_args(ctx, args)
+
+
 class App(typer.Typer):
     """``typer.Typer`` with this project's paths, errors and help text (see the module)."""
 
@@ -88,7 +108,7 @@ class App(typer.Typer):
                         raise  # EPIPE: `| head` closed the pipe, which Click ends quietly
                     _fail(e, kw)
 
-            super(App, self).command(*args, **{"help": _help(fn.__doc__), **kwargs})(run)
+            super(App, self).command(*args, **{"help": _help(fn.__doc__), "cls": _Command, **kwargs})(run)
             return fn
 
         return decorate

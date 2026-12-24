@@ -924,3 +924,23 @@ def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):
     result = CliRunner().invoke(app, ["health", str(bag), "--format", "json"], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
     assert list(json.loads(result.stdout)) == [str(bag)]
+
+
+@pytest.mark.parametrize("typed, option, other", [
+    (["--sync", "-f", "csv"], "--sync", "-f"),  # was "unexpected extra argument (csv)"
+    (["-o", "--overwrite"], "-o", "--overwrite"),  # was an export to a folder named --overwrite
+    (["-o", "--format=csv"], "-o", "--format=csv"),
+])
+def test_an_option_typed_without_its_value(typed, option, other, good_bag, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = _run("export", good_bag, "-t", "/imu/data", *typed)
+    assert r.exit_code == 2 and f"{option}: it needs a value, and {other} is another option" in r.output
+    assert [p.name for p in tmp_path.iterdir()] == []
+
+
+def test_a_value_can_look_like_an_option(good_bag, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert _run("export", good_bag, "-t", "/imu/data", "-o", "-out").exit_code == 0
+    assert _run("export", good_bag, "-t", "/imu/data", "--output=--overwrite").exit_code == 0
+    assert {"-out", "--overwrite"} <= {p.name for p in tmp_path.iterdir()}
+    assert "can't be negative" in _run("report", good_bag, "--start", "-1", "--end", "2", "-o", "x.html").output
