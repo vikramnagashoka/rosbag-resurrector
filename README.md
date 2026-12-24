@@ -394,7 +394,7 @@ for issue in report.issues:
 
 "Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
 
-Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. `resurrector qc --fail-on-error` fails on errors only. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one.
+Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. A log time that can't be right is an error too: 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, or the same for every message. `resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
@@ -959,7 +959,7 @@ The converted copy stays beside the recording under its whole name (`run.bag.mca
 
 ### Damaged bags
 
-Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. Two cases can't be checked: a bag recorded without checksums, as `ros2 bag record` does by default (`health` says so), and reading some topics of an uncompressed chunk skips the bytes the checksum covers.
+Every read of a compressed chunk, and every read of a whole bag (`scan`, `health`, an export or sync of all its topics), compares the data with the checksum the recorder stored. A mismatch is an error that names the bag and the damaged seconds; the rest still reads with a time range that leaves them out (`bf.time_slice(start, end)`). In a folder, the other bags go on. Two cases can't be checked: a bag recorded without checksums, as `ros2 bag record` does by default (`health` says so), and reading only some topics of an uncompressed bag, where the check would mean reading the other topics as well. Run `resurrector health` on such a bag before you use its values.
 
 A recording that was cut off has no index. `mcap recover run.mcap -o fixed.mcap`, from the [`mcap` command-line tool](https://mcap.dev/guides/cli), rebuilds it.
 

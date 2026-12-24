@@ -29,7 +29,7 @@ from typing import Iterator
 
 import polars as pl
 
-from resurrector.core.bag_frame import BagFrame
+from resurrector.core.bag_frame import BagFrame, share_warnings
 from resurrector.core.paths import user_path
 from resurrector.ingest.parser import Message, TopicInfo
 
@@ -82,9 +82,10 @@ class ConcatenatedTopicView:
         don't span bag boundaries. If you want a single contiguous
         DataFrame, call ``to_polars()`` (which collects + concats).
         """
-        for view in self._views:
-            for chunk in view.iter_chunks(chunk_size=chunk_size):
-                yield chunk
+        for i, view in enumerate(self._views):
+            yield from view.iter_chunks(chunk_size=chunk_size)
+            # The next bags leave out the same fields: one warning for all.
+            share_warnings(view, self._views[i + 1:])
 
     def to_polars(self) -> pl.DataFrame:
         """Concatenate all bags' messages into one DataFrame.

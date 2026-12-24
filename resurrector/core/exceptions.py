@@ -609,14 +609,19 @@ class UnsupportedImageEncodingError(ResurrectorError, ValueError):
     """An image topic's frames are in an encoding Resurrector can't turn into pixels.
 
     Raised on the first such frame, so a camera that can't be read never
-    looks like one that recorded nothing.
+    looks like one that recorded nothing. ``video``: ``encoding`` is a video
+    codec, whose frames need the ones before them.
     """
 
-    def __init__(self, topic: str | None, encoding: str, readable: str):
+    def __init__(self, topic: str | None, encoding: str, readable: str, video: bool = False):
         self.topic = topic
         self.encoding = encoding
+        frames = f"Frames on {topic}" if topic else "These frames"
         super().__init__(
-            f"{f'Frames on {topic}' if topic else 'These frames'} are encoded {encoding!r}, which Resurrector "
+            f"{frames} are encoded {encoding!r}, a video codec, which Resurrector can't decode. It reads {readable}. "
+            f"Decode the video with ffmpeg or its image_transport plugin and record it as one of those."
+            if video else
+            f"{frames} are encoded {encoding!r}, which Resurrector "
             f"can't turn into pixels. It reads {readable}. iter_messages() still gives the raw bytes."
         )
 
@@ -916,7 +921,7 @@ class DamagedBagError(UnreadableBagError):
         super().__init__(path, reason, (
             f"its data from {start_sec:.3f} s to {end_sec:.3f} s is damaged ({reason}). "
             f"Copy the bag again from where it was recorded if you can. The rest of it still reads, "
-            f"with a time range that leaves that part out (time_slice(start, end) in Python)."
+            f"with a time range that leaves that part out (--start and --end, or time_slice(start, end) in Python)."
         ))
 
 
@@ -940,7 +945,7 @@ class ImpossibleTimeError(UnreadableBagError):
             "No message comes before it, so the times have to be fixed where the bag was written."
             if before_sec is None else
             f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
-            f"(time_slice(0, {before_sec:.3f}) in Python)."
+            f"(--end {before_sec:.3f}, or time_slice(0, {before_sec:.3f}) in Python)."
         )
         super().__init__(path, ValueError(f"log time {log_time_ns}"), (
             f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "

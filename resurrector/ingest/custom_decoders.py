@@ -35,7 +35,7 @@ from typing import Callable
 
 from resurrector.core.paths import user_path
 from resurrector.ingest.ros2msg import (
-    UnsupportedSchema, normalize_type_name, referenced_types, split_definitions,
+    UnsupportedSchema, has_fields, normalize_type_name, referenced_types, split_definitions,
 )
 
 logger = logging.getLogger("resurrector.ingest.custom_decoders")
@@ -174,7 +174,7 @@ def definition_for(msg_type: str, bag_bodies: Callable[[], dict[str, str]]) -> s
         if name in texts:
             continue
         body = bodies.get(name)
-        if body is None and name in files:
+        if name in files and (body is None or not has_fields(name, body)):
             body = _read_msg(files[name])
             from_files = from_files or body is not None
         if body is None:
@@ -197,7 +197,7 @@ def bodies_from_schemas(schemas) -> dict[str, str]:
     """``{"pkg/Type": fields}`` for every type in a bag's ``ros2msg`` schemas."""
     out: dict[str, str] = {}
     for schema in schemas:
-        if schema.encoding != "ros2msg" or not schema.data:
+        if schema.encoding != "ros2msg":
             continue
         try:
             blocks = split_definitions(schema.name, schema.data.decode("utf-8", "replace"))

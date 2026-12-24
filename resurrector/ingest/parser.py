@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import numpy as np
 
@@ -36,7 +36,7 @@ from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
-    CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
+    CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
     parse_definitions, row_list_max,
 )
 
@@ -264,7 +264,8 @@ class MCAPParser:
     def undecodable_topics(self, topics: list[str] | None = None) -> list[UndecodableTopic]:
         """Topics (of ``topics``, default all) whose message type has no
         decoder: no registered one, no usable embedded definition, and
-        nothing loaded with :func:`load_decoders`. Reads only the summary."""
+        nothing loaded with :func:`load_decoders`. Reads only the summary,
+        and one message's size where a definition lists no fields."""
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
         if summary is None:
@@ -278,11 +279,21 @@ class MCAPParser:
                 continue
             schema = summary.schemas.get(channel.schema_id) if channel.schema_id else None
             msg_type = schema.name if schema else "unknown"
-            _, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies, channel)
+            decoder, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies, channel)
+            if not getattr(decoder, "has_fields", True):
+                _, _, reason = _choose_decoder(
+                    msg_type, schema, self._bag_bodies, channel, self._first_size(channel.topic))
             if reason is not None:
                 found[channel.topic] = UndecodableTopic(
                     channel.topic, msg_type, reason, loadable=_not_cdr(channel, schema) is None)
         return [found[t] for t in sorted(found)]
+
+    def _first_size(self, topic: str) -> int | None:
+        """The payload size of the topic's first message, if there is one."""
+        try:
+            return next((size for _, _, size in self.iter_sizes([topic])), None)
+        except UnreadableBagError:
+            return None  # reading the messages will say what's wrong
 
     def get_metadata(self) -> BagMetadata:
         """Read bag metadata without loading messages."""
@@ -376,6 +387,7 @@ class MCAPParser:
         start_time_ns: int | None,
         end_time_ns: int | None,
         prefix_for: Callable[[Any, Any], int | None] | None = None,
+        together: Iterable[str] = (),
     ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int]]:
         """``(channel, schema, log_time, sequence, data, size, data_offset)``
         per message, in log-time order: the fast indexed reader when the
@@ -386,6 +398,9 @@ class MCAPParser:
         channel's caller needs; the fast reader then may cut ``data`` to
         that (``size`` stays the full length, ``data_offset`` is where the
         payload starts in the file, -1 if it can't be re-read from there).
+
+        ``together`` names the topics a caller reads one after another, this
+        one among them; see :func:`fast_mcap.iter_raw`.
         """
         if isinstance(topics, str):
             topics = [topics]
@@ -405,7 +420,7 @@ class MCAPParser:
                 try:
                     for m in fast_mcap.iter_raw(
                         f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                        prefix or None,
+                        prefix or None, _channel_ids(summary, together),
                     ):
                         channel, schema = info[m.channel_id]
                         yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
@@ -448,7 +463,8 @@ class MCAPParser:
                 entry = decoders.get(channel.id)
                 if entry is None:
                     msg_type = schema.name if schema else "unknown"
-                    decoder, _, reason = _choose_decoder(msg_type, schema, self._bag_bodies, channel)
+                    decoder, _, reason = _choose_decoder(
+                        msg_type, schema, self._bag_bodies, channel, len(data))
                     entry = decoders[channel.id] = (msg_type, decoder, reason, _to_cdr(channel))
                 msg_type, decoder, reason, to_cdr = entry
                 if to_cdr is not None:
@@ -562,6 +578,8 @@ class MCAPParser:
         topics: list[str] | None = None,
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
+        left: "LeftOut | None" = None,
+        together: Iterable[str] = (),
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield ``(topic, row)``: the flat row ``iter_chunks`` builds a frame from.
 
@@ -570,25 +588,31 @@ class MCAPParser:
         embedded definition the row is generated directly, without the
         dict, which is most of what makes ``iter_chunks`` fast.
 
+        ``left`` collects what the rows leave out of the messages, for a read
+        of one topic. ``together`` as in :meth:`_raw`.
+
         A message that doesn't decode is its timestamp alone. Raises
         :class:`~resurrector.core.exceptions.DecodeFailedError` at the end
         when that was every message of a topic.
         """
         warned: set[str] = set()
         failures = _FailureLog()
-        makers: dict[int, Callable[[bytes, int], dict]] = {}
+        left = LeftOut() if left is None else left
+        longest, known = left.longest, 0
+        makers: dict[int, tuple[Callable[[bytes, int], dict], Callable[[bytes], None]]] = {}
         none_yet: dict[int, tuple[str, str]] = {}  # channels with no decoded message so far
         fd = -1
         try:
             for channel, schema, log_time, _seq, data, size, offset in self._raw(
-                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix,
+                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix, together=together,
             ):
-                make = makers.get(channel.id)
-                if make is None:
-                    make = makers[channel.id] = _row_maker(
-                        channel.topic, schema, warned, failures, self._bag_bodies, channel,
+                maker = makers.get(channel.id)
+                if maker is None:
+                    maker = makers[channel.id] = _row_maker(
+                        channel.topic, schema, warned, failures, left, self._bag_bodies, channel, size,
                     )
                     none_yet[channel.id] = (channel.topic, schema.name if schema else "unknown")
+                make, describe = maker
                 failed = failures.total
                 row = make(data, log_time)
                 if len(row) == 1 and size > len(data) and offset >= 0:
@@ -596,9 +620,12 @@ class MCAPParser:
                     if fd < 0:
                         fd = os.open(self.path, os.O_RDONLY)
                     failed = failures.total
-                    row = make(os.pread(fd, size, offset), log_time)
-                if none_yet and failures.total == failed:
-                    none_yet.pop(channel.id, None)
+                    data = os.pread(fd, size, offset)
+                    row = make(data, log_time)
+                first = none_yet and failures.total == failed and none_yet.pop(channel.id, None)
+                if first or len(longest) != known:
+                    known = len(longest)
+                    describe(data)
                 yield channel.topic, row
             for topic, msg_type in none_yet.values():
                 raise DecodeFailedError(topic, msg_type, failures.errors[msg_type])
@@ -755,7 +782,7 @@ def _parse_cdr_message(msg_type: str, data: bytes) -> dict[str, Any]:
     return _decode_with(_DECODER_REGISTRY.get(msg_type), msg_type, data)
 
 
-def _channel_ids(summary, topics: list[str] | None) -> list[int] | None:
+def _channel_ids(summary, topics: Iterable[str] | None) -> list[int] | None:
     """Channel ids carrying ``topics`` (None means every channel)."""
     if topics is None:
         return None
@@ -791,6 +818,7 @@ def _not_cdr(channel, schema) -> str | None:
 
 def _choose_decoder(
     msg_type: str, schema, bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
+    size: int | None = None,
 ) -> tuple[DecoderFn | None, str | bytes | None, str | None]:
     """``(decoder, definition, reason)`` for one channel.
 
@@ -804,6 +832,10 @@ def _choose_decoder(
     All of these read CDR, so ``channel`` rules them out when its payloads
     are something else. Only a decoder the user registered still applies:
     they know what their bytes are.
+
+    A type without fields (``std_msgs/Empty``) has a definition with no text,
+    and so has a type whose writer just left its definition out. ``size``, a
+    message's length, tells them apart: the second kind's messages hold data.
     """
     decoder = _DECODER_REGISTRY.get(msg_type)
     not_cdr = _not_cdr(channel, schema)
@@ -813,9 +845,16 @@ def _choose_decoder(
     if decoder is not None:
         return _layout_adapter(msg_type, decoder, schema) or decoder, None, None
     embedded_error = None
-    if schema is not None and schema.encoding == "ros2msg" and schema.data:
+    text = schema.data if schema is not None and schema.encoding == "ros2msg" else None
+    if text is None and msg_type == "std_msgs/msg/Empty":
+        text = b""
+    if text is not None:
         try:
-            return compile_decoder(msg_type, schema.data), schema.data, None
+            decoder = compile_decoder(msg_type, text)
+            if decoder.has_fields or size is None or size <= FIELD_LESS_MAX:
+                return decoder, text, None
+            if text:
+                embedded_error = f"definition of {msg_type} has no fields"
         except UnsupportedSchema as exc:
             embedded_error = exc
     loaded = custom_decoders.definition_for(msg_type, bag_bodies)
@@ -1013,10 +1052,12 @@ def _row_prefix(channel, schema) -> int | None:
 
 
 def _row_maker(
-    topic: str, schema, warned: set[str], failures: _FailureLog,
-    bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None,
-) -> Callable[[bytes, int], dict]:
-    """``make(data, ts) -> row`` for one channel, as :meth:`MCAPParser.iter_rows` uses it.
+    topic: str, schema, warned: set[str], failures: _FailureLog, left: "LeftOut",
+    bag_bodies: Callable[[], dict[str, str]] = _no_bodies, channel=None, size: int | None = None,
+) -> tuple[Callable[[bytes, int], dict], Callable[[bytes], None]]:
+    """``make(data, ts) -> row`` for one channel, and ``describe(data)``, which
+    adds what that message's row leaves out to ``left``, as
+    :meth:`MCAPParser.iter_rows` uses them.
 
     A registered decoder's dict is flattened. A type decoded from a
     definition (embedded, or loaded with :func:`load_decoders`) gets the
@@ -1027,7 +1068,7 @@ def _row_maker(
     msg_type = schema.name if schema else "unknown"
     to_cdr = _to_cdr(channel)
     if to_cdr is not None:
-        make_cdr = _row_maker(topic, schema, warned, failures, bag_bodies)
+        make_cdr, describe_cdr = _row_maker(topic, schema, warned, failures, left, bag_bodies)
 
         def make_ros1(data: bytes, ts: int) -> dict:
             try:
@@ -1036,26 +1077,32 @@ def _row_maker(
                 _decode_failure(msg_type, data, exc, failures)
                 return {"timestamp_ns": ts}
             return make_cdr(data, ts)
-        return make_ros1
+        return make_ros1, lambda data: describe_cdr(to_cdr(data))
 
     # The same choice read_messages makes.
-    decoder, definition, reason = _choose_decoder(msg_type, schema, bag_bodies, channel)
+    decoder, definition, reason = _choose_decoder(msg_type, schema, bag_bodies, channel, size)
+    full = decoder
     if decoder is _decode_imu:
         decoder = _decode_imu_row
     row_fn = None
     if decoder is not None and definition is not None:
         row_fn = compile_row_decoder(msg_type, definition)
+    seen = left.longest
+
+    def describe(data: bytes) -> None:
+        with peeking():
+            left.add(_decode_with(full, msg_type, data, _FailureLog()), getattr(row_fn, "grows", None))
 
     if row_fn is not None:
         def make(data: bytes, ts: int) -> dict:
             if len(data) < 4:
                 return {"timestamp_ns": ts}
             try:
-                return row_fn(data, ts)
+                return row_fn(data, ts, seen)
             except Exception as exc:
                 _decode_failure(msg_type, data, exc, failures)
                 return {"timestamp_ns": ts}
-        return make
+        return make, describe
 
     flat: list = [None]  # compiled flattener, made from the first decoded message
 
@@ -1068,16 +1115,18 @@ def _row_maker(
         fn = flat[0]
         if fn is None and parsed and "_parse_error" not in parsed and "_unparsed" not in parsed:
             fn = flat[0] = _compile_flattener(parsed)
-        if fn is None or not fn(parsed, row):
+        if fn is None or not fn(parsed, row, seen):
             row = {"timestamp_ns": ts}
             flatten_into(parsed, row)
+            left.add(parsed)
         return row
-    return make
+    return make, describe
 
 
-def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
+def _compile_flattener(sample: dict) -> Callable[[dict, dict, dict], bool]:
     """A function filling ``row`` exactly as :func:`flatten_into` would, for
-    dicts shaped like ``sample`` (same keys, nested the same way).
+    dicts shaped like ``sample`` (same keys, nested the same way). It keeps
+    the longest length of each field it leaves out in its last argument.
 
     A decoder returns the same shape for every valid message of a type, so
     the dict walk, the type checks and the key strings can be fixed once.
@@ -1085,8 +1134,8 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
     first difference (an error placeholder, a list that became something
     else), and the caller falls back to ``flatten_into``.
     """
-    lines = ["def flat(d, row):"]
-    env: dict[str, Any] = {"_num": (int, float)}
+    lines = ["def flat(d, row, seen):"]
+    env: dict[str, Any] = {"_num": (int, float), "_size": _size}
     counter = [0]
 
     def emit(node: dict, var: str, prefix: str, depth: int) -> None:
@@ -1106,18 +1155,23 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict], bool]:
                 emit(value, v, full, depth + 1)
             elif cls is list:
                 keys = f"K{counter[0]}"
+                note = f"seen[{full!r}] = max(len({v}), seen.get({full!r}, 0))"
                 longest = row_list_max(key)
                 env[keys] = tuple(f"{full}.{i}" for i in range(longest))
                 lines.extend([
                     f"{pad}if type({v}) is not list: return False",
                     f"{pad}if len({v}) <= {longest}:",
                     f"{pad}    for e in {v}:",
-                    f"{pad}        if not isinstance(e, _num): break",
+                    f"{pad}        if not isinstance(e, _num):",
+                    f"{pad}            {note}",
+                    f"{pad}            break",
                     f"{pad}    else:",
                     f"{pad}        for i, e in enumerate({v}): row[{keys}[i]] = e",
+                    f"{pad}else: {note}",
                 ])
             elif isinstance(value, (np.ndarray, bytes, bytearray, memoryview)):
                 lines.append(f"{pad}if not isinstance({v}, _skip): return False")
+                lines.append(f"{pad}if _size({v}) > seen.get({full!r}, 0): seen[{full!r}] = _size({v})")
                 env["_skip"] = (np.ndarray, bytes, bytearray, memoryview)
             else:
                 lines.append(f"{pad}if type({v}) in _special: return False")
@@ -1160,6 +1214,10 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
             out[_column(full_key)] = value
 
 
+def _size(value) -> int:
+    return value.size if isinstance(value, np.ndarray) else len(value)
+
+
 def _is_columns(key: str, value: list) -> bool:
     return len(value) <= row_list_max(key) and all(isinstance(v, (int, float)) for v in value)
 
@@ -1186,6 +1244,8 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
             if value.size:
                 found[name] = ("numbers", f"{value.size:,} numbers")
         elif isinstance(value, list) and value and not _is_columns(key, value):
+            if not any(v != {} for v in value):
+                continue  # messages without fields
             n = len(value)
             if all(isinstance(v, str) for v in value):
                 shown = ", ".join(value[:64])
@@ -1196,6 +1256,61 @@ def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:
             else:
                 inside = f" with {', '.join(list(value[0])[:12])}" if isinstance(value[0], dict) else ""
                 found[name] = ("items", f"{n:,} item{'s'[:n > 1]}{inside}")
+    return found
+
+
+class LeftOut:
+    """What the rows of one read leave out of a topic's messages.
+
+    The row functions keep each left-out field's longest length in
+    ``longest``, for every message. A field's first one is then decoded
+    whole and described by :func:`left_out`.
+    """
+
+    def __init__(self) -> None:
+        self.longest: dict[str, int] = {}
+        self.columns: set[str] = set()   # the reader's: the first column of each list in the table
+        self.last_ns: int | None = None  # the reader's: how far it got
+        self.complete = False            # the reader's: whether that was the end
+        self._found: dict[str, tuple[str, str, int]] = {}  # field: (kind, what it holds, how long then)
+        self._grows: set[str] = set()
+
+    def add(self, data: dict, grows: "tuple[str, ...] | None" = None) -> None:
+        """Take note of one message. ``grows`` names its fields of variable
+        length (default: every list and blob in it)."""
+        for name, (kind, what) in left_out(data).items():
+            self._found.setdefault(name, (kind, what, self.longest.get(name, 0)))
+        self._grows.update(_lists(data) if grows is None else grows)
+
+    def may_change(self) -> bool:
+        """Whether a later message could change :meth:`fields`: leave out a
+        field no message did so far, or have a list of another length."""
+        return any(name not in self._found or self._found[name][0] == "numbers" for name in self._grows)
+
+    def fields(self) -> dict[str, tuple[str, str]]:
+        """The same as :func:`left_out`, for all the messages."""
+        out = {}
+        for name, (kind, what, then) in self._found.items():
+            longest = self.longest.get(name, 0)
+            if kind == "numbers" and f"{name}.0" in self.columns:
+                what = f"in the rows where it has more than {row_list_max(name)} numbers; up to {longest:,}"
+            elif kind == "numbers" and longest > then:
+                what = f"up to {longest:,} numbers"
+            out[name] = (kind, what)
+        return out
+
+
+def _lists(d: dict, prefix: str = "") -> set[str]:
+    """The names of the lists and blobs in a decoded message, as :func:`left_out` names them."""
+    found: set[str] = set()
+    for key, value in d.items():
+        if key.startswith("_"):
+            continue
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            found |= _lists(value, name)
+        elif isinstance(value, (list, bytes, bytearray, memoryview)):
+            found.add(name)
     return found
 
 

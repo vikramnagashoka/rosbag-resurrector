@@ -1139,10 +1139,10 @@ def _declared_types(info, columns: list[str]) -> dict[str, str]:
     return found
 
 
-def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int) -> dict[str, str]:
-    """What this topic's tables leave out, and what each field holds, from its first messages in
-    the window (elsewhere the bag may be damaged)."""
-    return _view(bf, topic, s_ns, stop_ns).left_out_fields()
+def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int, scan: bool = True) -> dict[str, str]:
+    """What this topic's tables leave out, and what each field holds, in the window (elsewhere the
+    bag may be damaged). Without ``scan``, from its first messages there."""
+    return _view(bf, topic, s_ns, stop_ns).left_out_fields(scan=scan)
 
 
 def _note_left_out(out: dict[str, Any], left: dict[str, Any]) -> None:
@@ -1163,7 +1163,7 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
     no table holds. ``chunk`` is some of the topic's rows."""
     columns = [c for c in chunk.columns if c != "timestamp_ns"]
     declared = _declared_types(info, columns)
-    left = _left_out(bf, info.name, s_ns, stop_ns)
+    left = _left_out(bf, info.name, s_ns, stop_ns, scan=False)
     data: dict[str, Any] = {}
     budget.put_list(data, "fields", [{"field": c, "type": declared.get(c) or _kind(chunk.schema[c])} for c in columns],
                     FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")
@@ -1234,9 +1234,14 @@ def _typical_interval_ns(bf: BagFrame, info) -> float | None:
     if 2 <= info.message_count and exact:
         import statistics
 
+        def median(end_ns: int | None = None) -> float:
+            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name], end_time_ns=end_ns))
+            return float(statistics.median([b - a for a, b in zip(times, times[1:])] or [0]))
+
         try:
-            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name]))
-            middle = float(statistics.median(b - a for a, b in zip(times, times[1:])))
+            middle = median()
+        except ImpossibleTimeError as e:  # the caller's window may end before it
+            middle = median(bf.metadata.start_time_ns + int((e.before_sec or 0) * 1e9))
         except DamagedBagError:  # perhaps outside the caller's window, which then still reads
             exact = False
     if not exact:

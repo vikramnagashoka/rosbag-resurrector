@@ -48,6 +48,8 @@ READABLE_ENCODINGS = (
     "included), bayer_*8, bayer_*16, yuv422 and yuv422_yuy2"
 )
 _PNG_MAGIC = b"\x89PNG"
+# As a format names it, or its encoder (ffmpeg_image_transport): h264, H.265, hevc_nvenc, libx264, libsvtav1.
+_VIDEO = re.compile(r"[hx]\.?26[1-6]|hevc|\bavc|av1|vp[89]|mpeg-?[124]", re.IGNORECASE)
 
 
 def readable_encoding(encoding: str) -> bool:
@@ -92,7 +94,10 @@ def decode_raw(
 
 
 def decode_compressed(data: bytes, fmt: str, topic: str | None = None) -> np.ndarray | None:
-    """A CompressedImage's bytes (JPEG, PNG, compressedDepth) as an array; None when damaged."""
+    """A CompressedImage's bytes (JPEG, PNG, compressedDepth) as an array; None when damaged.
+
+    Raises UnsupportedImageEncodingError for a video codec, whose frames
+    aren't pictures of their own."""
     from PIL import Image
 
     scale = None
@@ -111,6 +116,9 @@ def decode_compressed(data: bytes, fmt: str, topic: str | None = None) -> np.nda
             img = img.convert("RGB")  # palette, CMYK, YCbCr: the numbers alone aren't colours
         arr = np.array(img)
     except Exception:
+        if _VIDEO.search(fmt):
+            raise UnsupportedImageEncodingError(
+                topic, fmt, "JPEG and PNG pictures, compressedDepth and raw images", video=True) from None
         return None
     if arr.dtype == np.int32 and arr.min(initial=0) >= 0 and arr.max(initial=0) <= 65535:
         arr = arr.astype(np.uint16)  # some Pillow versions open a 16-bit PNG as 32-bit

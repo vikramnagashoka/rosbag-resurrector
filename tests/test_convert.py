@@ -7,8 +7,11 @@ The converters here are small scripts that stand in for ``mcap`` and
 from __future__ import annotations
 
 import os
+import re
+import sqlite3
 import sys
 import textwrap
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -146,6 +149,13 @@ def db3_folder(root: Path, *files: str) -> Path:
     return bag
 
 
+def _empty_db(path: Path) -> Path:
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE messages(id INTEGER)")
+        db.commit()
+    return path
+
+
 def contents(folder: Path) -> dict:
     return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
@@ -245,6 +255,40 @@ class TestRos2:
         setup.touch()
         with pytest.raises(ConversionError, match=f"Run source {setup}, then try again"):
             BagFrame(bag).metadata
+
+    @pytest.mark.parametrize("harm, told", [
+        (lambda d: d[:20_000], r"is cut off: 20,000 of its [\d,]+ bytes are there\. Copy it again"),
+        (lambda d: d[:len(d) // 2] + bytes(8192) + d[len(d) // 2 + 8192:], r"is damaged \(.+\)\. Copy it again"),
+        (lambda d: b"not a database at all " * 9, "isn't an SQLite database"),
+        (lambda d: b"", r"is empty \(0 bytes\)\."),
+    ], ids=["cut", "hole", "other", "empty"])
+    def test_a_damaged_db3_says_so(self, folder, converter, harm, told):
+        """Would have caught: "ros2 bag convert failed: No storage could be initialized from the inputs.."."""
+        converter.install("ros2", "", exit_code=1,
+                          says="No storage could be initialized from the inputs.\nclosing.")
+        bag = db3_folder(folder, "trip_0.db3", "trip_1.db3")
+        good, bad = bag / "trip_0.db3", bag / "trip_1.db3"
+        good.unlink()
+        with closing(sqlite3.connect(good)) as db:
+            db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY, data BLOB)")
+            db.executemany("INSERT INTO messages(data) VALUES (?)", [(bytes(500),)] * 500)
+            db.commit()
+        # Nothing wrong with the file: then what ros2 said, with one period.
+        with pytest.raises(ConversionError, match=r"failed: No storage could be initialized from the inputs\.$"):
+            BagFrame(good).metadata
+        bad.write_bytes(harm(good.read_bytes()))
+        before = contents(bag)
+        with pytest.raises(ConversionError, match=f"{re.escape(str(bad))}: it {told}"):
+            BagFrame(bad).metadata
+        with pytest.raises(ConversionError, match=f"trip: trip_1.db3 {told}"):
+            BagFrame(bag).metadata
+        assert contents(bag) == before
+
+    def test_a_ros2_that_crashes(self, folder, converter):
+        """Would have caught: "failed: [INFO] Opened database", all it said before the crash."""
+        converter.install("ros2", "", exit_code=139, says="[INFO] [1.2] [rosbag2_storage]: Opened database")
+        with pytest.raises(ConversionError, match=r"ros2 bag convert failed: exit code 139\.$"):
+            convert_to_mcap(_empty_db(folder / "a.db3"))
 
     def test_a_ros2_that_cant_write_mcap_names_the_package(self, folder, converter, monkeypatch):
         monkeypatch.setenv("ROS_DISTRO", "humble")

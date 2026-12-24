@@ -42,8 +42,10 @@ def problem(topic: TopicInfo) -> str | None:
     parser needs CDR messages and a .msg definition."""
     if topic.message_encoding != "cdr":
         return f"its messages are {topic.message_encoding or 'unlabelled'}, not CDR"
-    if topic.schema_encoding != "ros2msg" or not topic.schema_data:
+    if topic.schema_encoding != "ros2msg":
         return "the bag has no .msg definition of its type"
+    if not topic.schema_data:
+        return "its messages have no fields, so there is nothing to plot"
     if re.search(r"^\s*wstring\b", topic.schema_data, re.MULTILINE):
         return "it has a wstring field, which makes PlotJuggler crash"  # 3.17.2
     return None

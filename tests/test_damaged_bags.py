@@ -10,7 +10,10 @@ bug in Resurrector.
 
 from __future__ import annotations
 
+import re
 import struct
+import zlib
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +27,7 @@ from resurrector.cli.main import app
 from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
 from resurrector.core.qc import run_qc
+from resurrector.ingest import fast_mcap
 from tests.fixtures.cli_logging import restored_logging
 
 START = 1_700_000_000 * 10**9
@@ -105,6 +109,43 @@ def test_a_damaged_chunk_is_an_error_that_says_where(tmp_path, compression):
         assert str(path) in str(e.value) and f"{e.value.start_sec:.3f} s to {e.value.end_sec:.3f} s" in str(e.value)
 
 
+@pytest.mark.parametrize("how", [
+    "csv", "parquet", "hdf5", "numpy", "split", "synced csv", "sync eager", "sync streaming",
+])
+def test_reading_every_topic_checks_uncompressed_chunks_too(tmp_path, how):
+    """Would have caught: an export of a whole bag with a flipped bit that wrote
+    the wrong value and said it worked, because each topic was read on its own."""
+    def read(path):
+        bf = BagFrame(path)
+        out = str(tmp_path / f"out-{path.stem}")
+        if how.startswith("sync "):
+            return bf.sync(["/a", "/b"], engine=how.split()[1])
+        if how == "split":
+            return bf.export(format="csv", output=out, split={"train": 0.5, "test": 0.5}, split_strategy="random")
+        return bf.export(format=how.split()[-1], output=out, sync=how.startswith("synced"))
+
+    read(write_bag(tmp_path / "good.mcap", compression=CompressionType.NONE))
+    path = write_bag(tmp_path / "bad.mcap", compression=CompressionType.NONE)
+    first, last = damage(path)
+    with pytest.raises(DamagedBagError) as e:
+        read(path)
+    assert first - 0.001 <= e.value.start_sec <= first and last <= e.value.end_sec <= last + 0.001
+
+
+def test_an_export_checks_each_chunk_once(tmp_path, monkeypatch):
+    """Two topics, one checksum pass: a camera's megabytes aren't read again for every other topic."""
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
+    passes = []
+    monkeypatch.setattr(fast_mcap, "zlib", SimpleNamespace(
+        crc32=lambda data: passes.append(1) or zlib.crc32(data)))
+    bf = BagFrame(path)
+    bf.export(format="csv", output=str(tmp_path / "all"))
+    assert len(passes) == len(summary(path).chunk_indexes) > 3
+    passes.clear()
+    BagFrame(path).export(["/b"], format="csv", output=str(tmp_path / "one"))
+    assert not passes  # the documented limit: it would mean reading /a too
+
+
 @pytest.mark.parametrize("compression", CODECS)
 def test_the_rest_of_the_bag_still_reads(tmp_path, compression):
     """The error says a time range that leaves the damage out works, so it has to."""
@@ -179,6 +220,22 @@ def test_a_time_no_table_can_hold_is_named(tmp_path, last_time):
     assert bf["/b"].to_polars().height == 80
 
 
+@pytest.mark.parametrize("seconds", [8.0, 40.0])  # judged by every message, or by a sample of the index
+def test_the_agents_statistics_work_before_an_impossible_time(tmp_path, seconds):
+    """Would have caught: topic_stats refusing the very window its own hint named,
+    because the topic's usual interval was taken from the whole bag."""
+    path = write_bag(tmp_path / "run.mcap", seconds=seconds, last_time=2**63)
+    ctx = tools.make_context(tmp_path / "out")
+    error = tools.call("topic_stats", {"bag": str(path), "topic": "/a"}, ctx)["error"]
+    end = float(re.search(r"end=(\d+\.\d+)", error["hint"])[1])
+    n = int(seconds * 100) - 1  # all but the last: x is 0, 1, 2 ... at 100 Hz
+    stats = tools.call("topic_stats", {"bag": str(path), "topic": "/a", "end": end}, ctx)
+    assert (stats["count"], stats["rate_hz"], stats["gaps"]) == (
+        n, 100.0, {"count": 0, "threshold_sec": 0.02, "largest": []})
+    assert (stats["fields"]["x"]["min"], stats["fields"]["x"]["max"]) == (0, n - 1)
+    assert stats["fields"]["x"]["mean"] == pytest.approx((n - 1) / 2, rel=1e-12)
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -194,6 +251,7 @@ def test_commands_answer_with_one_line(bag, tmp_path, args):
     assert result.exit_code == 1 and "Traceback" not in result.output
     assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
     assert str(bag) in text and "is damaged" in text and "time range" in text
+    assert "--start and --end, or time_slice(start, end) in Python" in text  # both ways to give one
 
 
 def test_a_folder_goes_on_past_a_damaged_bag(bag):

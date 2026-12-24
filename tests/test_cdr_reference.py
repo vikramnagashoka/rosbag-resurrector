@@ -322,9 +322,10 @@ class TestSchemaCompiler:
         b = compile_decoder("my_pkg/msg/Custom", CUSTOM)(raw)
         assert a["items"] == b["items"] and a["pair"] == b["pair"]
 
-    def test_fieldless_definition_is_unsupported(self):
-        with pytest.raises(UnsupportedSchema):
-            compile_decoder("my_pkg/msg/Placeholder", "# nothing here\n")
+    def test_a_service_definition_is_unsupported(self):
+        # Request and response as one message would read the bytes wrong.
+        with pytest.raises(UnsupportedSchema, match="service"):
+            compile_decoder("my_pkg/srv/Go_Event", "bool a\n---\nbool b\n")
 
     def test_big_endian_is_rejected(self):
         raw = bytearray(_cdr("geometry_msgs/msg/PoseStamped", {"header": _header("m")}))

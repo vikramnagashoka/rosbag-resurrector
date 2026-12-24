@@ -13,6 +13,7 @@ string         length, bytes                 length + 1, bytes, NUL
 time           secs, nsecs (uint32)          ``builtin_interfaces/Time``
 duration       secs, nsecs (int32)           ``builtin_interfaces/Duration``
 Header         seq, stamp, frame_id          stamp, frame_id
+no fields      no bytes                      one byte
 ============== ============================= ================================
 
 So a message is converted by copying its bytes and adding the padding, no
@@ -42,6 +43,7 @@ _RENAMED_FIELDS = {"sensor_msgs/CameraInfo": {"D": "d", "K": "k", "R": "r", "P":
 
 _HEADER = "std_msgs/Header"
 _PAD = tuple(b"\0" * n for n in range(8))
+_MAX_FIELD_LESS = 65_536  # elements of a field-less type, which take no bytes that could bound them
 _U32 = struct.Struct("<I")
 
 Transcoder = Callable[[bytes], bytes]
@@ -154,7 +156,7 @@ class _Copier:
         parts = []
         for kind, n in self.run:
             if kind == "pad":
-                parts.append(f"PAD[{n}]")
+                parts.append(repr(bytes(n)))
                 continue
             if kind == "copy":
                 parts.append(f"b[o + {at}:o + {at + n}]")
@@ -195,6 +197,9 @@ class _Copier:
         if name not in self.defs:
             raise UnsupportedSchema(f"definition of {name} is missing")
         fields = self.defs[name]
+        if not fields:
+            self._queue("pad", 1)
+            self.res = (self.res + 1) % self.mod
         if _is_ros1_header(name, fields):
             self._queue("drop", 4)
             fields = fields[1:]
@@ -258,11 +263,12 @@ class _Copier:
 
     def _loop(self, base: str, count: str) -> None:
         """An array whose elements are copied one by one."""
-        if base != "string" and not self.defs.get(base):
-            # An element without fields takes no bytes, so a corrupt count
-            # could spin the loop without running out of message.
-            raise UnsupportedSchema(f"array of field-less type {base}")
         self.flush()
+        if base != "string" and self.defs.get(base) == []:
+            self.lines += [f"if {count} > {_MAX_FIELD_LESS}: raise E('array length %d' % {count})",
+                           f"w += bytes({count})"]
+            self.unknown()
+            return
         self.lines += [f"for _ in range({count}):", f"    o = {self._element(base)}(b, o, L, w)"]
         self.unknown()
 

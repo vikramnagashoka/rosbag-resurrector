@@ -40,19 +40,12 @@ def health_badge(score: int) -> Text:
         return Text(f" {score}/100 ", style="bold white on red")
 
 
-def topic_health_icon(th: TopicHealth | None) -> str:
-    """Return a health status icon for a topic."""
+def topic_health_icon(th: TopicHealth | None, short: bool = False) -> str:
+    """A topic's health for a table cell. ``short``: a bad score without its word."""
     if th is None:
         return "?"
-    if th.empty:
-        return "[dim]EMPTY[/dim]"
-    score = th.score
-    if score >= 90:
-        return "[green]OK[/green]"
-    elif score >= 70:
-        return f"[yellow]WARN({score})[/yellow]"
-    else:
-        return f"[red]BAD({score})[/red]"
+    color = {"EMPTY": "dim", "OK": "green", "WARN": "yellow"}.get(th.state.partition("(")[0], "red")
+    return f"[{color}]{th.score if short and '(' in th.state else th.state}[/{color}]"
 
 
 def severity_style(severity: Severity) -> str:
