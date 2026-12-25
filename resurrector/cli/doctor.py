@@ -10,12 +10,14 @@ import importlib
 import importlib.util
 import os
 import platform
+import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from rich.console import Console
+from resurrector.cli.console import Console
 from rich.markup import escape
 from rich.table import Table
 
@@ -27,7 +29,7 @@ class CheckResult:
     detail: str
     fix_hint: str = ""
     # "core"     — required for the basic install to work; warn/fail counts toward summary
-    # "optional" — extras (vision, bridge, watch, …); not installed by default and not a problem
+    # "optional" — extras (vision, bridge, …); not installed by default and not a problem
     # "setup"    — the user's shell (is `resurrector` on PATH); shown with its fix, not counted
     tier: str = "core"
     # Shown once under the fixes, e.g. that uvx runs a temporary copy.
@@ -108,6 +110,25 @@ def _unwritable_index(db: Path) -> CheckResult | None:
     return CheckResult("Index location", "fail", detail, fix)
 
 
+def _index_damage(db: Path) -> tuple[str, str] | None:
+    """What's wrong with the index and what to do, or None when every row of
+    it reads (or another process has it open, so it was fine for that one)."""
+    import duckdb
+
+    from resurrector.ingest.indexer import index_holder, index_problem
+
+    try:
+        with duckdb.connect(str(db), read_only=True) as conn:
+            for (table,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall():
+                # Reads every column without holding the rows. Not the image
+                # embeddings: they can be gigabytes.
+                if table != "frame_embeddings":
+                    conn.execute(f'SELECT bit_xor(hash(t)) FROM "{table}" t').fetchone()
+    except duckdb.Error as e:
+        return None if index_holder(e) else index_problem(db, e)
+    return None
+
+
 def _check_index_path() -> CheckResult:
     """The index the CLI and dashboard use: RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db."""
     from resurrector.core.paths import default_index_path
@@ -115,15 +136,21 @@ def _check_index_path() -> CheckResult:
     db = default_index_path()
     index_dir = db.parent
     if not index_dir.exists():
-        return CheckResult(
-            "Index location", "warn", f"{index_dir} does not exist yet",
-            "Will be created on first scan — no action needed",
-        )
+        above = next(p for p in index_dir.absolute().parents if p.exists())
+        if not os.access(above, os.W_OK | os.X_OK):
+            return CheckResult(
+                "Index location", "fail", f"{index_dir} can't be created: {above} is not writable by you",
+                "Set RESURRECTOR_HOME to a folder you can write to",
+            )
+        return CheckResult("Index location", "pass", f"{index_dir} (the first scan creates it)")
     unwritable = _unwritable_index(db)
     if unwritable is not None:
         return unwritable
     try:
         if db.exists():
+            if damage := _index_damage(db):
+                what, fix = damage
+                return CheckResult("Index location", "fail", f"{db}: {what}", fix)
             size_mb = db.stat().st_size / (1024 * 1024)
             return CheckResult(
                 "Index location", "pass", f"{db} ({size_mb:.1f} MB)",
@@ -241,7 +268,7 @@ def _env_fix(kind: str) -> tuple[str, str] | None:
     import shlex
 
     if kind == "conda":
-        return f"conda activate {_conda_env()}", "in each new terminal"
+        return f"conda activate {_conda_env()}", "run it in each new terminal"
     if kind == "pixi":
         project = Path(sys.prefix).parents[2]  # <project>/.pixi/envs/<env>
         return f"cd {shlex.quote(str(project))} && pixi shell", "pixi puts the environment on PATH inside `pixi shell`"
@@ -311,7 +338,11 @@ def _shadow_fix(exe: Path, found: str) -> tuple[str, str]:
     The tool fixes (update-shell, ensurepath, a /usr/local/bin link) only add
     a folder that's already there, so they can't change the order.
     """
+    from resurrector.core.invocation import TEMPORARY_KINDS
+
     kind = _install_kind()
+    if kind in TEMPORARY_KINDS:  # its folder is gone tomorrow
+        return _path_fix(exe)
     env_fix = _env_fix(kind)
     if env_fix:
         return env_fix
@@ -384,7 +415,7 @@ def _check_on_path() -> CheckResult:
     resurrector.core.invocation), so this matters for typing the command by
     hand and for MCP host configs written with a bare name.
     """
-    from resurrector.core.invocation import shell_line, this_executable
+    from resurrector.core.invocation import TEMPORARY_KINDS, shell_line, this_executable
 
     name = "resurrector on PATH"
     me = this_executable()
@@ -399,24 +430,78 @@ def _check_on_path() -> CheckResult:
                            shell_line([sys.executable, "-m", "resurrector", "--help"]), tier="setup")
     if found:
         fix, note = _shadow_fix(me, found)
-        detail = f"{found} comes first on PATH, not this install ({me}); uninstall that copy"
-        if not _in_system_bin(me):
+        this = "temporary copy" if _install_kind() in TEMPORARY_KINDS else "install"
+        detail = f"{found} comes first on PATH, not this {this} ({me}); uninstall that copy"
+        if this == "temporary copy":
+            detail += " if you install this one"
+        elif not _in_system_bin(me):
             detail += ", or put this one first"
     else:
         fix, note = _path_fix(me)
         detail = f"not on PATH; this install is {me}"
-    return CheckResult(name, "warn", detail + (f"; {note}" if note else ""), fix, tier="setup")
+    return CheckResult(name, "warn", detail, fix, tier="setup", note=note)
 
 
-def _check_converter(name: str, feature: str) -> CheckResult:
-    path = shutil.which(name)
-    if path:
-        return CheckResult(feature, "pass", f"{name} at {path}", tier="optional")
+def _check_ros1_converter() -> CheckResult:
+    from resurrector.core.capabilities import ros1_convert_install
+
+    feature = "ROS 1 .bag files"
+    if path := shutil.which("mcap"):
+        return CheckResult(feature, "pass", f"mcap at {path}", tier="optional")
+    if importlib.util.find_spec("rosbags") is not None:
+        return CheckResult(feature, "pass", "rosbags available", tier="optional")
+    how = ros1_convert_install()
+    # The table would cut the address, so it goes below the command.
+    tool = ("The mcap command-line tool works too: https://mcap.dev/guides/cli "
+            "(a separate program, not the mcap Python package).")
     return CheckResult(
-        feature, "warn", f"{name} not on PATH",
-        f"Install {name} only if you need to convert legacy bags",
-        tier="optional",
+        feature, "warn", "needs the [ros1] extra or the mcap command-line tool",
+        how["install_command"], tier="optional",
+        note="\n".join(filter(None, [how.get("install_note", ""), tool])),
     )
+
+
+def _ros2_writes_mcap(ros2: str) -> bool:
+    """Whether this ROS 2 has its MCAP plugin, which Humble's own packages leave out."""
+    # Where a sourced ROS 2 looks for its plugins.
+    prefixes = [Path(p) for p in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep) if p]
+    if prefixes:
+        return any((p / "share" / "rosbag2_storage_mcap").exists() for p in prefixes)
+    # Not sourced here, so `ros2` is a script that does it, or starts a container: ask it.
+    try:
+        said = subprocess.run([ros2, "bag", "record", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=20).stdout
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return True  # converting a bag then says what's wrong
+    storages = re.search(r"\{([^{}]*\bsqlite3\b[^{}]*)\}", said)
+    return storages is None or "mcap" in re.split(r"[,\s]+", storages[1])
+
+
+def _check_ros2_converter() -> CheckResult:
+    from resurrector.core.invocation import shell_line
+    from resurrector.ingest.convert import UV_INSTALL, ros2_mcap_plugin, ros2_setup, rosbags_convert
+
+    feature = "ROS 2 .db3 bags"
+    path = shutil.which("ros2")
+    if not path:
+        detail = "needs ROS 2, and ros2 isn't on PATH"
+        if setup := ros2_setup():
+            return CheckResult(feature, "warn", detail, f"source {setup}", tier="optional")
+        install, argv = rosbags_convert()
+        convert = f"{shell_line(argv)} --src RECORDING --dst NEW_FOLDER --dst-storage mcap"
+        note = [f"Then, to convert a .db3 recording without ROS 2: {convert}" if install else
+                "rosbags-convert needs no ROS 2. Open the new folder afterwards.",
+                "A .db3 from before ROS 2 Iron holds no message definitions: add --src-typestore ros2_humble (the ROS 2 "
+                "that recorded it). Only ROS's own message types convert."]
+        if argv[0] == "uvx" and not shutil.which("uvx"):
+            note.append(f"uvx comes with uv: {UV_INSTALL}")
+        note.append("With ROS 2 installed and sourced, .db3 recordings open directly: "
+                    "https://docs.ros.org/en/jazzy/Installation.html")
+        return CheckResult(feature, "warn", detail, install or convert, tier="optional", note="\n".join(note))
+    if not _ros2_writes_mcap(path):
+        return CheckResult(feature, "warn", f"ros2 at {path} can't write MCAP yet",
+                           f"sudo apt install {ros2_mcap_plugin()}", tier="optional")
+    return CheckResult(feature, "pass", f"ros2 at {path}", tier="optional")
 
 
 def _check_spec(name: str, feature: str, fix: str, missing_detail: str = "", note: str = "") -> CheckResult:
@@ -478,7 +563,7 @@ def _check_rlds() -> CheckResult:
 
 def run_all_checks() -> list[CheckResult]:
     """Run every check and return results."""
-    from resurrector.core.capabilities import ROS2_INSTALL
+    from resurrector.core.capabilities import ros2_fix
 
     return [
         # --- core ---
@@ -498,16 +583,13 @@ def run_all_checks() -> list[CheckResult]:
         # Each fix is the command that adds the extra to this install
         # (shell-quoted, so zsh doesn't glob the [extras] brackets).
         _check_extra("cv2", "Video export", "vision-lite"),
-        _check_extra("sentence_transformers", "CLIP semantic search (local)", "vision"),
-        _check_extra("openai", "CLIP semantic search (OpenAI)", "vision-openai"),
-        # Not the [bridge-live] extra: pip can't install a working rclpy.
-        _check_module("rclpy", "Live ROS 2 bridge", ROS2_INSTALL, tier="optional"),
-        _check_extra("watchdog", "Watch mode (auto-index new bags)", "watch"),
+        _check_extra("sentence_transformers", "CLIP semantic search", "vision"),
+        _check_module("rclpy", "Live ROS 2 bridge", ros2_fix()["install_command"], tier="optional"),
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
-        _check_converter("mcap", "mcap CLI (.bag -> .mcap conversion)"),
-        _check_converter("ros2", "ros2 CLI (.db3 -> .mcap conversion)"),
+        _check_ros1_converter(),
+        _check_ros2_converter(),
     ]
 
 
@@ -526,15 +608,17 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
     core_table = Table(title="Core install", show_header=True, header_style="bold")
     core_table.add_column("Check", style="cyan", no_wrap=True)
     core_table.add_column("Status", width=6)
-    core_table.add_column("Detail", style="white")
-    core_table.add_column("Fix hint", style="dim")
+    core_table.add_column("Detail", style="white", overflow="fold")
+    core_table.add_column("Fix hint", style="dim", overflow="fold")
 
     passed = warned = failed = 0
     for r in core:
         # Escape detail/fix_hint so pip-extras like "[vision]" aren't
         # eaten by Rich's markup parser. _style() output is already markup
-        # and must NOT be escaped.
-        core_table.add_row(r.name, _style(r.status), escape(r.detail), escape(r.fix_hint))
+        # and must NOT be escaped. A failure's fix goes under the table,
+        # where a command stays whole.
+        core_table.add_row(r.name, _style(r.status), escape(r.detail),
+                           "see below" if r.status == "fail" and r.fix_hint else escape(r.fix_hint))
         if r.status == "pass":
             passed += 1
         elif r.status == "warn":
@@ -542,6 +626,10 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         else:
             failed += 1
     console.print(core_table)
+    for r in core:
+        if r.status == "fail" and r.fix_hint:
+            console.print(f"To fix {r.name}:", markup=False, highlight=False)
+            console.print("  " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
 
     if setup:
         # The shell, not the install: shown with the fix, not counted in the
@@ -555,6 +643,8 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
             if r.fix_hint:
                 console.print("  To fix, run:", markup=False, highlight=False)
                 console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
+                if r.note:
+                    console.print(f"  {r.note[0].upper()}{r.note[1:]}.", markup=False, highlight=False, soft_wrap=True)
 
     if optional:
         opt_table = Table(
@@ -563,7 +653,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         )
         opt_table.add_column("Feature", style="cyan", no_wrap=True)
         opt_table.add_column("Status", width=14)
-        opt_table.add_column("Detail", style="dim")
+        opt_table.add_column("Detail", style="dim", overflow="fold")
         for r in optional:
             opt_table.add_row(r.name, _optional_style(r.status), escape(r.detail))
             if r.status == "pass":
@@ -579,7 +669,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
             for r in todo:
                 console.print("  " + r.name, markup=False, highlight=False)
                 console.print("    " + r.fix_hint, markup=False, highlight=False, soft_wrap=True)
-            for note in dict.fromkeys(r.note for r in todo if r.note):
+            for note in dict.fromkeys(n for r in todo for n in r.note.splitlines()):
                 console.print(note, markup=False, highlight=False, soft_wrap=True)
 
     console.print()

@@ -66,11 +66,12 @@ import {
   api,
   ApiError,
   SceneMarker,
-  SceneMarkers,
-  ScenePointCloud,
-  SceneTfTree,
   SceneTopics,
 } from '../api'
+import { count } from '../lib/format'
+import { useFrameError } from '../lib/useFrameError'
+import { useBagFile } from '../lib/bagFile'
+import { useLatest } from '../lib/useLatest'
 import { resolveFramePoses, posesCentroid } from './sceneMath'
 
 interface Props {
@@ -279,12 +280,13 @@ function MarkerMesh({ marker }: { marker: SceneMarker }) {
 // primitives (box / cylinder / sphere) render natively. Mesh-file
 // references (`<mesh filename="package://…">`) require a working
 // resolver — for v0.6.0 we punt on external meshes and only render
-// primitive-shape URDFs cleanly. Non-resolvable meshes simply don't
-// appear (no crash).
+// primitive-shape URDFs cleanly. `onNote` hears how many meshes aren't
+// drawn, or that the text isn't a URDF.
 function UrdfModel({
-  urdfXml, jointStates,
+  urdfXml, onNote, jointStates,
 }: {
   urdfXml: string
+  onNote: (note: string | null) => void
   jointStates?: Record<string, number>
 }) {
   const groupRef = useRef<THREE.Group>(null)
@@ -293,13 +295,15 @@ function UrdfModel({
   useEffect(() => {
     if (!groupRef.current || !urdfXml) return
     const loader = new URDFLoader()
-    // Disable mesh loading for primitive-only URDFs; if the URDF
-    // references external meshes we silently skip them in v0.6.0.
+    let meshes = 0
     loader.loadMeshCb = (_path, _manager, done) => {
+      meshes++
       // Returning an empty Object3D = "no mesh available, render nothing"
       done(new THREE.Object3D())
     }
     try {
+      const root = new DOMParser().parseFromString(urdfXml, 'text/xml').documentElement
+      if (root.nodeName !== 'robot') throw new Error('it isn\'t XML with a <robot> element.')
       const robot = loader.parse(urdfXml)
       robotRef.current = robot
       // Clear any previously-loaded robot
@@ -307,13 +311,11 @@ function UrdfModel({
         groupRef.current.remove(groupRef.current.children[0])
       }
       groupRef.current.add(robot)
+      onNote(meshes ? `${meshes} mesh${meshes === 1 ? " isn't" : "es aren't"} drawn: only boxes, cylinders and spheres are.` : null)
     } catch (e) {
-      // URDF parse errors are silent in the renderer — the parent
-      // SceneViewer surfaces them via the error state. We log here
-      // so console diagnostics aren't lost.
-      console.error('URDF parse failed:', e)
+      onNote(`This URDF can't be drawn: ${e instanceof Error ? e.message : e}`)
     }
-  }, [urdfXml])
+  }, [urdfXml, onNote])
 
   // Apply joint states whenever they change
   useEffect(() => {
@@ -348,124 +350,98 @@ function CameraAutoFit({ poses }: { poses: Map<string, THREE.Matrix4> }) {
 
 export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props) {
   const [topics, setTopics] = useState<SceneTopics | null>(null)
-  const [tree, setTree] = useState<SceneTfTree | null>(null)
-  const [pointCloud, setPointCloud] = useState<ScenePointCloud | null>(null)
   const [selectedPointCloudTopic, setSelectedPointCloudTopic] = useState<string | null>(null)
-  const [timeOffsetSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
+  const [askedSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
+  const timeOffsetSec = Math.min(askedSec, bagDurationSec)   // the file can be a shorter one by now
   const [maxPoints, setMaxPoints] = useState<number>(5000)
   const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
   const [urdfXml, setUrdfXml] = useState<string | null>(null)
   const [urdfStatus, setUrdfStatus] = useState<string | null>(null)
-  const [markers, setMarkers] = useState<SceneMarkers | null>(null)
+  const [urdfNote, setUrdfNote] = useState<string | null>(null)
   const [selectedMarkerTopic, setSelectedMarkerTopic] = useState<string | null>(null)
   const [selectedCameraTopic, setSelectedCameraTopic] = useState<string | null>(null)
-  const [cameraFrameUrl, setCameraFrameUrl] = useState<string | null>(null)
-  const [cameraFrameDt, setCameraFrameDt] = useState<number>(0)
-  const inflightRef = useRef<number>(0)
 
   const timeNs = useMemo(
     () => bagStartNs + Math.max(0, timeOffsetSec) * 1e9,
     [bagStartNs, timeOffsetSec],
   )
 
+  // The first of each kind. After another scan of the bag, what was picked
+  // stays, hidden parts too, unless it isn't there any more.
+  const file = useBagFile()
   useEffect(() => {
+    let live = true
+    const again = topics !== null
     api.listSceneTopics(bagId).then(t => {
+      if (!live) return
+      const pick = (names: string[]) => (now: string | null) =>
+        (again && (now === null || names.includes(now)) ? now : names[0] ?? null)
       setTopics(t)
-      if (t.pointclouds.length > 0) {
-        setSelectedPointCloudTopic(t.pointclouds[0])
-      }
-      if (t.markers.length > 0) {
-        setSelectedMarkerTopic(t.markers[0])
-      }
-      if (t.images.length > 0) {
-        setSelectedCameraTopic(t.images[0])
-      }
+      setError(null)
+      setSelectedPointCloudTopic(pick(t.pointclouds))
+      setSelectedMarkerTopic(pick(t.markers))
+      setSelectedCameraTopic(pick(t.images))
     }).catch(e => {
-      setError(e instanceof ApiError ? e.message : String(e))
+      if (live) setError(e instanceof ApiError ? e.message : String(e))
     })
-  }, [bagId])
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bagId, file])
 
-  useEffect(() => {
-    setLoading(true)
-    const reqId = ++inflightRef.current
-    api.getSceneTfTree(bagId, Math.round(timeNs)).then(t => {
-      if (reqId !== inflightRef.current) return
-      setTree(t)
-      setLoading(false)
-    }).catch(e => {
-      if (reqId !== inflightRef.current) return
-      setError(e instanceof ApiError ? e.message : String(e))
-      setLoading(false)
-    })
-  }, [bagId, timeNs])
-
-  useEffect(() => {
-    if (!selectedPointCloudTopic) {
-      setPointCloud(null)
-      return
-    }
-    api.getScenePointCloud(bagId, selectedPointCloudTopic, {
-      timeNs: Math.round(timeNs),
-      maxPoints,
-    }).then(setPointCloud).catch(e => {
-      setError(e instanceof ApiError ? e.message : String(e))
-    })
-  }, [bagId, selectedPointCloudTopic, timeNs, maxPoints])
-
-  useEffect(() => {
-    if (!selectedMarkerTopic) {
-      setMarkers(null)
-      return
-    }
-    api.getSceneMarkers(bagId, selectedMarkerTopic, {
-      timeNs: Math.round(timeNs),
-    }).then(setMarkers).catch(() => {
-      // Markers can be sparse; failure to find one at a specific time
-      // is not an error worth surfacing — just skip rendering.
-      setMarkers(null)
-    })
-  }, [bagId, selectedMarkerTopic, timeNs])
-
-  // Camera-overlay: pick the frame index nearest to the scrubbed time
-  // and build the JPEG URL (cached at the existing endpoint).
-  useEffect(() => {
-    if (!selectedCameraTopic) {
-      setCameraFrameUrl(null)
-      return
-    }
-    api.getCameraFrameAt(bagId, selectedCameraTopic, Math.round(timeNs))
-      .then(r => {
-        setCameraFrameUrl(api.frameUrl(bagId, selectedCameraTopic, r.frame_index, 320))
-        setCameraFrameDt(r.dt_ns)
-      })
-      .catch(() => {
-        // Frame indexing can take a moment for unindexed bags; soft-fail
-        setCameraFrameUrl(null)
-      })
-  }, [bagId, selectedCameraTopic, timeNs])
+  // Each part loads by itself, so a topic that can't be shown says why and
+  // the rest of the scene stays.
+  const at = Math.round(timeNs)
+  const tf = useLatest(() => api.getSceneTfTree(bagId, at), [bagId, at, file])
+  const cloud = useLatest(selectedPointCloudTopic
+    ? () => api.getScenePointCloud(bagId, selectedPointCloudTopic, { timeNs: at, maxPoints })
+    : null, [bagId, selectedPointCloudTopic, at, maxPoints, file])
+  const marked = useLatest(selectedMarkerTopic
+    ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { timeNs: at })
+    : null, [bagId, selectedMarkerTopic, at, file])
+  const frame = useLatest(selectedCameraTopic
+    ? () => api.getCameraFrameAt(bagId, selectedCameraTopic, at)
+        .then(r => ({ url: api.frameUrl(bagId, selectedCameraTopic, r.frame_index, 320), dtNs: r.dt_ns }))
+    : null, [bagId, selectedCameraTopic, at, file])
+  const tree = tf.data
+  const pointCloud = cloud.data
+  const markers = marked.data
+  const picture = useFrameError(frame.data?.url ?? '')
+  const problems = [
+    ['Transforms', tf.problem],
+    [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning],
+    [selectedMarkerTopic, marked.problem],
+    [selectedCameraTopic, frame.problem ?? picture.error],
+  ].filter(([, why]) => why)
 
   // Try once per bag to auto-load a URDF from /robot_description.
   // Soft-fail — most bags don't have one and that's fine.
+  // What the user did about it stays: another one loaded, or none.
+  const ownUrdf = useRef(false)
   useEffect(() => {
-    setUrdfXml(null)
-    setUrdfStatus(null)
-    api.getUrdfFromBag(bagId).then(r => {
-      setUrdfXml(r.urdf)
-      setUrdfStatus(`auto-loaded from ${r.topic}`)
-    }).catch(() => {
-      // Silent — no /robot_description in this bag
+    let live = true
+    api.getUrdfFromBag(bagId).then(r => [r.urdf, `auto-loaded from ${r.topic}`], e => (
+      // 404: no /robot_description in this bag, which is most of them.
+      [null, e instanceof ApiError && e.status === 404 ? null : `error: ${e?.message ?? e}`]
+    )).then(([urdf, status]) => {
+      if (!live || ownUrdf.current) return
+      setUrdfXml(urdf)
+      setUrdfStatus(status)
+      setUrdfNote(null)
     })
-  }, [bagId])
+    return () => { live = false }
+  }, [bagId, file])
 
   // User-supplied URDF path (manual load)
   const loadUrdfByPath = async (path: string) => {
+    ownUrdf.current = true
     setUrdfStatus('loading…')
+    setUrdfNote(null)
     try {
       const r = await api.getUrdfByPath(path)
       setUrdfXml(r.urdf)
       setUrdfStatus(`loaded from ${r.path}`)
     } catch (e) {
+      ownUrdf.current = false
       setUrdfStatus(`error: ${e instanceof ApiError ? e.message : String(e)}`)
       setUrdfXml(null)
     }
@@ -664,10 +640,10 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
         </label>
         {tree && (
           <span style={{ color: '#8b949e' }}>
-            {tree.frames.length} frames · {tree.dynamic_count} dynamic + {tree.static_count} static
+            {count(tree.frames.length, 'frame')} · {tree.dynamic_count} dynamic + {tree.static_count} static
           </span>
         )}
-        {loading && <span style={{ color: '#8b949e' }}>(loading…)</span>}
+        {tf.loading && <span style={{ color: '#8b949e' }}>(loading…)</span>}
       </div>
 
       <div
@@ -694,7 +670,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
         />
         {urdfXml && (
           <button
-            onClick={() => { setUrdfXml(null); setUrdfStatus(null) }}
+            onClick={() => { ownUrdf.current = true; setUrdfXml(null); setUrdfStatus(null); setUrdfNote(null) }}
             style={{
               padding: '4px 10px', background: '#21262d', color: '#e1e4e8',
               border: '1px solid #30363d', borderRadius: 4, cursor: 'pointer',
@@ -707,14 +683,20 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
             {urdfStatus}
           </span>
         )}
+        {urdfNote && <span role="alert" style={{ color: '#d29922', fontSize: 11 }}>{urdfNote}</span>}
       </div>
+      {problems.map(([what, why]) => (
+        <div key={what} role="alert" style={{ color: '#d29922', fontSize: 12, overflowWrap: 'anywhere' }}>
+          {what}: {why}
+        </div>
+      ))}
       <div
         style={{
           width: '100%', height: 600, background: '#0d1117',
           borderRadius: 6, position: 'relative',
         }}
       >
-        {cameraFrameUrl && (
+        {frame.data && !picture.error && (
           <div
             style={{
               position: 'absolute', bottom: 12, right: 12, zIndex: 5,
@@ -724,7 +706,8 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
             }}
           >
             <img
-              src={cameraFrameUrl}
+              src={frame.data.url}
+              onError={picture.onError}
               alt="camera frame"
               style={{
                 display: 'block', maxWidth: 320, maxHeight: 240,
@@ -735,7 +718,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
               fontSize: 10, color: '#8b949e', fontFamily: 'monospace',
               marginTop: 2, textAlign: 'right',
             }}>
-              {selectedCameraTopic} · Δt = {(cameraFrameDt / 1e6).toFixed(1)} ms
+              {selectedCameraTopic} · Δt = {(frame.data.dtNs / 1e6).toFixed(1)} ms
             </div>
           </div>
         )}
@@ -760,7 +743,7 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
           {pointCloud && pointCloud.points.length > 0 && (
             <PointCloud points={pointCloud.points} />
           )}
-          {urdfXml && <UrdfModel urdfXml={urdfXml} />}
+          {urdfXml && <UrdfModel urdfXml={urdfXml} onNote={setUrdfNote} />}
           {markers && markers.markers.map((m, i) => (
             <MarkerMesh key={`${m.ns}-${m.id}-${i}`} marker={m} />
           ))}

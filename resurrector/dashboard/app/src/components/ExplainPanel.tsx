@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { api, ExplainResult } from '../api'
+import { useBagFile } from '../lib/bagFile'
+import { count, fmtSec, fmtWindow, issueText } from '../lib/format'
+import { useDialog } from '../lib/useDialog'
+import { ExplainNote } from './ExplainNote'
 
 interface Props {
   bagId: number
@@ -16,17 +20,20 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
   const [result, setResult] = useState<ExplainResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const dialog = useDialog(onClose)
+  const file = useBagFile()
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
     setError(null)
+    setResult(null)
     api.explainTimeRange(bagId, startSec, endSec)
       .then(r => { if (!cancelled) setResult(r) })
       .catch(e => { if (!cancelled) setError(String(e?.message ?? e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [bagId, startSec, endSec])
+  }, [bagId, startSec, endSec, file])
 
   return (
     <div
@@ -37,7 +44,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
       onClick={onClose}
     >
       <div
-        role="dialog"
+        {...dialog}
         aria-label="Explain time range"
         onClick={e => e.stopPropagation()}
         style={{
@@ -48,7 +55,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>
-            Explain {startSec.toFixed(2)}s – {endSec.toFixed(2)}s
+            Explain {fmtWindow([startSec, endSec])}
           </h2>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
@@ -56,8 +63,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                 // Download the self-contained incident report. Open in a new
                 // tab so the browser's download handling kicks in via the
                 // attachment Content-Disposition the endpoint sets.
-                const url = `/api/bags/${bagId}/report?start_sec=${startSec}&end_sec=${endSec}&fmt=html`
-                window.open(url, '_blank')
+                window.open(api.reportUrl(bagId, startSec, endSec), '_blank')
               }}
               disabled={!result}
               title="Download a shareable incident report (HTML)"
@@ -96,6 +102,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
               }}>
                 {result.source === 'llm' ? 'AI narrative' : 'rule-based summary'}
               </span>
+              <ExplainNote result={result} style={{ color: '#8b949e', fontSize: 12, marginTop: 6 }} />
             </div>
 
             <div style={{
@@ -107,8 +114,8 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
             </div>
 
             <h3 style={{ fontSize: 13, color: '#8b949e', margin: '0 0 8px' }}>
-              Evidence ({result.evidence.totals.messages_in_window.toLocaleString()} msgs,{' '}
-              {result.evidence.totals.active_topics} active topics)
+              Evidence ({count(result.evidence.totals.messages_in_window, 'msg')},{' '}
+              {count(result.evidence.totals.active_topics, 'active topic')})
             </h3>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
               <thead>
@@ -124,7 +131,11 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                   <tr key={t.topic} style={{ borderTop: '1px solid #21262d' }}>
                     <td style={{ padding: '4px 8px', color: '#58a6ff', fontFamily: 'monospace' }}>{t.topic}</td>
                     <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.count_in_window.toLocaleString()}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{t.rate_in_window_hz.toFixed(1)} Hz</td>
+                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>
+                      {t.rate_in_window_hz != null ? `${t.rate_in_window_hz.toFixed(1)} Hz` : '—'}
+                      {t.starts_sec != null && `, from ${fmtSec(t.starts_sec)}`}
+                      {t.ends_sec != null && `, until ${fmtSec(t.ends_sec)}`}
+                    </td>
                     <td style={{ padding: '4px 8px', textAlign: 'right', color: '#8b949e' }}>
                       {t.overall_rate_hz != null ? `${t.overall_rate_hz.toFixed(1)} Hz` : '—'}
                     </td>
@@ -141,7 +152,7 @@ export default function ExplainPanel({ bagId, startSec, endSec, onClose }: Props
                 {result.evidence.health_issues.map((h, i) => (
                   <div key={i} style={{ fontSize: 12, color: '#d29922', marginBottom: 4 }}>
                     {h.severity.toUpperCase()} {h.check}
-                    {h.topic ? ` [${h.topic}]` : ''}: {h.message}
+                    {h.topic ? ` [${h.topic}]` : ''}: {issueText(h)}
                   </div>
                 ))}
               </>

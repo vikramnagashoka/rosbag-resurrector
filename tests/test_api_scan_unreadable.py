@@ -45,7 +45,7 @@ def client(tmp_path, monkeypatch):
 
 def _locked_error(errors, folder):
     [error] = [e for e in errors if e["file"] == str(folder / "locked.mcap")]
-    assert "Permission denied" in error["error"]
+    assert error["error"] == "permission denied"  # the CLI's words
     return error
 
 
@@ -60,7 +60,7 @@ def test_blocking_scan_lists_the_bag_it_skipped(client, folder):
 def test_streamed_scan_sends_an_error_event_for_it(client, folder):
     r = client.post("/api/scan", params={"path": str(folder), "stream": "true"})
     events = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
-    assert events[0] == {"event": "start", "total": 2}
+    assert events[0] == {"event": "start", "total": 2, "unchanged": 0}
     assert [e["file"] for e in events if e["event"] == "error"] == ["locked.mcap"]
     assert [e["progress"] for e in events if e["event"] in ("error", "indexed")] == [1, 2]
     done = events[-1]

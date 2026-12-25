@@ -16,6 +16,7 @@ illustrative.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -109,7 +110,9 @@ def bag(tmp_dir):
 def failing_writer(monkeypatch):
     """``failing_writer(fmt)`` makes that format's writer fail its
     FAILURES columns the way a real writer does: it writes the file, then
-    raises ExportError. Returns the list the paths it wrote go into."""
+    raises ExportError. Returns the list the final paths go into: the
+    writer's own is in the hidden folder the export moves out of, which no
+    message may name."""
     paths: list[Path] = []
 
     def install(fmt: str) -> list[Path]:
@@ -118,7 +121,7 @@ def failing_writer(monkeypatch):
                 pass
             filepath = output_path / f"{name}.{EXT[fmt]}"
             filepath.touch()
-            paths.append(filepath)
+            paths.append(Path(re.sub(r"/\.resurrector-partial-\w+/new/", "/", filepath.as_posix())))
             raise ExportError(list(FAILURES[fmt]), filepath)
 
         monkeypatch.setattr(export_mod, f"_stream_{fmt}", failing)
@@ -249,7 +252,9 @@ class TestCli:
         assert isinstance(result.exception, SystemExit), repr(result.exception)
         assert written == [out / failed_file]
         assert result.stdout == ""
-        assert _flat(result.stderr).startswith("Export failed: ")
+        # Warnings logged on the way there (a field with no column) may come first.
+        assert any(line.startswith("Export failed: ") for line in result.stderr.splitlines()), result.stderr
+        assert "Traceback" not in result.stderr and "Logging error" not in result.stderr
         _assert_explains(result.stderr, written[0], CSV_FAILURES)
 
     @pytest.mark.parametrize(("extra_args", "writer_error", "exit_code", "expected"), [
@@ -258,9 +263,9 @@ class TestCli:
         (["--split", "train"], None, 2,
          "Invalid --split entry 'train'; expected NAME=RATIO (e.g. train=0.8)"),
         (["--split", "train=most"], None, 2,
-         "--split 'train=most': ratio must be numeric"),
+         "--split 'train=most': the ratio must be a number"),
         (["--split", "train=1.0", "--split-strategy", "stratified"], None, 1,
-         "stratified split is not yet supported"),
+         "Export failed: The stratified split isn't implemented. Use 'time' or 'random'."),
         ([], FileExistsError("/data/out/imu_data.csv already exists"), 1,
          "Export failed: /data/out/imu_data.csv already exists"),
         ([], ImportError("CSV export needs csvkit: pip install csvkit"), 1,
@@ -360,6 +365,7 @@ class TestCli:
     def test_dataset_export_unknown_dataset(self, tmp_dir):
         """Would catch: an unknown dataset ending in a KeyError traceback,
         or its message printed with KeyError's extra quotes."""
+        DatasetManager(tmp_dir / "index.db").close()
         result = CliRunner().invoke(
             cli_app,
             ["dataset", "export", "nosuch", "1.0", "-o", str(tmp_dir / "ds"),
@@ -508,6 +514,7 @@ class TestCliProcess:
     def test_dataset_export_unknown_dataset_real_cli(self, tmp_dir):
         """Would catch: the CLI tracing back on an unknown dataset, or
         printing the error to stdout."""
+        DatasetManager(tmp_dir / "index.db").close()
         proc = _run_cli(
             ["dataset", "export", "nosuch", "1.0",
              "-o", str(tmp_dir / "ds"), "--db", str(tmp_dir / "index.db")],
@@ -816,7 +823,7 @@ class TestApi:
 
     def test_successful_export_response_unchanged(self, api, tmp_dir):
         """Control: with the real writer the same request still succeeds
-        with export_bag's usual body."""
+        with export_bag's usual body, which says what isn't in the files."""
         out = tmp_dir / "ok"
         client, bag_id = api
         r = client.post(
@@ -824,5 +831,9 @@ class TestApi:
             params={"topics": "/imu/data", "format": "csv", "output_dir": str(out)},
         )
         assert r.status_code == 200, r.text
-        assert r.json() == {"status": "completed", "output_path": str(out)}
+        body = r.json()
+        [left] = body.pop("fields_left_out")
+        assert body == {
+            "status": "completed", "output_path": str(out), "skipped_topics": [], "replaced": False, "beside": [], "notes": []}
+        assert left["topic"] == "/imu/data" and all(f.endswith("_covariance") for f in left["fields"])
         assert (out / "imu_data.csv").is_file()

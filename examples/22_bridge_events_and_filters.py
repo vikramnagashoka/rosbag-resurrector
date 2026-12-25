@@ -69,7 +69,7 @@ async def consumer(label: str, filters: dict[str, str], counts: Counter, events:
             payload = json.loads(raw)
             if payload.get("type") == "event":
                 events.append((label, payload))
-            else:
+            elif "type" not in payload:  # a message; the bridge's own notes have a type
                 counts[label] += 1
 
 

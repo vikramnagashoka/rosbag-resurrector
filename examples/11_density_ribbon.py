@@ -3,7 +3,7 @@
 Demonstrates: ``resurrector/ingest/density.py`` :func:`compute_density`.
 
 Run:
-    python examples/01_density_ribbon.py
+    python examples/11_density_ribbon.py
 
 What you'll see: one sparkline per topic showing how messages
 distribute across the bag's duration. Gaps and bursts are visible at a
@@ -18,7 +18,7 @@ from resurrector.ingest.density import compute_density
 
 
 def main() -> None:
-    header("01 — Per-topic message-density histogram")
+    header("11 — Per-topic message-density histogram")
     bag_path = ensure_sample_bag()
 
     print(f"  Computing density across 50 bins for every topic...\n")

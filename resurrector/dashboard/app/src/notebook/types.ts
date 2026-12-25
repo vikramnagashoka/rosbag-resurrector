@@ -3,6 +3,10 @@
 // The notebook model is the design DNA: every analysis capability is one
 // more cell type, so the surface scales by adding cell renderers, not pages.
 
+import type { Bag } from '../api'
+import { roundSec } from '../lib/format'
+import { IMAGE_TYPES } from '../lib/imageTypes'
+
 export type CellType = 'plot' | 'stats' | 'sync' | 'health' | 'image' | 'search' | 'scene' | 'transform' | 'compare' | 'query'
 
 export interface Cell {
@@ -16,27 +20,48 @@ export interface Cell {
   op?: string
   column?: string
   expression?: string
-  // compare cell: overlay one topic across these bag ids
-  bagIds?: number[]
+  // ... and the op's numbers (factor, window, alpha, periods)
+  params?: Record<string, number>
+  // compare cell: overlay one topic across these bags. Paths, since ids are
+  // given out again when an index is rebuilt.
+  bagPaths?: string[]
+  // sync cell; unset = the defaults of bf.sync
+  method?: string
+  toleranceMs?: number
+  // plot cell: the lines shown, by field name (unset = signals only), and
+  // the brushed time window, in seconds from the bag's start
+  shown?: string[]
+  window?: [number, number]
+  // any cell: folded away; on its own time instead of the shared cursor's
+  collapsed?: boolean
+  ownTime?: boolean
 }
 
-export type HealthTier = 'good' | 'warn' | 'bad'
+// none: there is no score to show, which is not the same as a bad one.
+export type HealthTier = 'good' | 'warn' | 'bad' | 'none'
 
-// A rail folder for organizing notebooks. In-memory only — the notebook
-// model itself isn't persisted server-side, so neither is its grouping.
+// A bag's health as the rail, the header, the bag pickers and the Library
+// show it: a color, a short label and a sentence for the tooltip.
+export interface BagHealth { tier: HealthTier; label: string; title: string }
+
+// A rail folder for organizing notebooks. Kept in this browser, with the
+// notebooks (store.ts).
 export interface Folder {
   id: string
   name: string
+  collapsed?: boolean
 }
 
 export interface Notebook {
   id: string
   title: string
   folderId?: string | null  // null / undefined = top level (ungrouped)
-  bag: string          // bag filename shown in the rail + header chip
-  bagId?: number       // backend bag id (wired in later PRs)
-  health: number       // 0–100 score
-  tier: HealthTier
+  bag: string          // the bag's label, shown in the rail + header chip
+  bagPath?: string     // full path: what a saved notebook finds its bag by
+  fingerprint?: string // the bag's: what finds it once it was moved
+  bagId?: number       // backend bag id
+  missing?: boolean    // the bag's file was moved or deleted
+  health: BagHealth
   durationLabel: string // e.g. "42.8s"
   durationSec: number
   startNs: number       // bag start timestamp (for scene time queries)
@@ -49,9 +74,6 @@ export interface Notebook {
   cells: Cell[]
 }
 
-const IMAGE_TYPES = new Set([
-  'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
-])
 const POINTCLOUD_TYPES = new Set(['sensor_msgs/msg/PointCloud2'])
 
 // Image topics aren't line-plottable, and undecodable ones have no fields;
@@ -69,8 +91,18 @@ export function imageTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
 export function pointcloudTopics(nb: Pick<Notebook, 'bagTopics'>): string[] {
   return nb.bagTopics.filter(t => POINTCLOUD_TYPES.has(t.messageType)).map(t => t.name)
 }
-export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number {
-  return nb.bagTopics.find(t => t.name === topic)?.messageCount ?? 0
+// Why this bag has nothing for a cell of this type, or null.
+export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>): string | null {
+  if (type === 'health') return null
+  if (!nb.bagTopics.length) return 'This bag has no topics'
+  if (type === 'image' || type === 'search') return imageTopics(nb).length ? null : 'This bag has no camera topics'
+  if (type === 'scene') return pointcloudTopics(nb).length ? null : 'This bag has no point clouds'
+  const readable = plottableTopics(nb).length
+  if (!readable) return 'This bag has no topics with fields to read'
+  return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
+}
+export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number | undefined {
+  return nb.bagTopics.find(t => t.name === topic)?.messageCount
 }
 
 export function tierForScore(score: number): HealthTier {
@@ -79,31 +111,75 @@ export function tierForScore(score: number): HealthTier {
   return 'bad'
 }
 
+export const NO_BAG_HEALTH: BagHealth = { tier: 'none', label: '—', title: 'No bag attached' }
+
+export function bagHealth(
+  { health_score: score, damage, message_count, missing, changed }: Pick<Bag, 'health_score' | 'damage' | 'message_count' | 'missing' | 'changed'>,
+): BagHealth {
+  // The server stores 0 for a bag without messages, and -1 for a lost file.
+  if (missing || (score != null && score < 0)) return { tier: 'none', label: 'NO FILE', title: 'The file isn’t where it was indexed any more' }
+  if (changed) return { tier: 'none', label: 'CHANGED', title: 'The file changed since its last scan. Scan its folder again to score it.' }
+  if (damage) return { tier: 'bad', label: 'DAMAGED', title: `Not scored: ${damage} The rest of it reads.` }
+  if (message_count === 0) return { tier: 'none', label: 'EMPTY', title: 'Empty: this bag has no messages to score' }
+  if (score == null) return { tier: 'none', label: 'NOT SCORED', title: 'Not scored yet: a Health report shows its score' }
+  return { tier: tierForScore(score), label: String(score), title: `Health score ${score} of 100` }
+}
+
+// The ops with a number to set, and what it starts at.
+export interface OpParam { name: string; label: string; initial: number; step: number; min?: number; max?: number }
+export const OP_PARAM: Record<string, OpParam | undefined> = {
+  scale: { name: 'factor', label: 'Factor', initial: 1, step: 0.1 },
+  moving_average: { name: 'window', label: 'Window', initial: 5, step: 1, min: 1 },
+  low_pass: { name: 'alpha', label: 'Alpha', initial: 0.1, step: 0.05, min: 0.01, max: 1 },
+  shift: { name: 'periods', label: 'Periods', initial: 1, step: 1 },
+}
+
+// What's typed for an op's number, or null: an empty field isn't a 0.
+export function typedNumber(typed: string): number | null {
+  const n = Number(typed)
+  return typed.trim() && Number.isFinite(n) ? n : null
+}
+export const enterNumber = (param: OpParam) => `Enter a number for ${param.label}.`
+
 // The mono command string shown in each cell header. Mirrors the
-// pandas-like API the cell represents.
+// pandas-like API the cell represents; the command bar reads it back
+// (parseCommand in commands.ts).
 export function cellCommand(cell: Cell): string {
   switch (cell.type) {
     case 'health': return 'bf.health().report()'
-    case 'plot': return `bf["${cell.topic ?? '/topic'}"].plot()`
-    case 'stats': return `bf["${cell.topic ?? '/topic'}"].stats()`
-    case 'sync': return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]).head()`
-    case 'image': return `bf["${cell.topic ?? '/camera/rgb'}"].frame(${cell.frame ?? 0})`
+    case 'plot': return cell.window
+      // A brushed plot shows its window.
+      ? `bf["${cell.topic ?? '…'}"].select(${roundSec(cell.window[0])}, ${roundSec(cell.window[1])})`
+      : `bf["${cell.topic ?? '…'}"].plot()`
+    case 'stats': return `bf["${cell.topic ?? '…'}"].stats()`
+    case 'sync': {
+      const options = [
+        cell.method ? `, method="${cell.method}"` : '',
+        cell.toleranceMs != null ? `, tolerance_ms=${cell.toleranceMs}` : '',
+      ].join('')
+      return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`
+    }
+    case 'image': return `bf["${cell.topic ?? '…'}"].frame(${cell.frame ?? 0})`
     case 'search': return `search("${cell.query ?? ''}")`
-    case 'scene': return `bf["${cell.topic ?? '/lidar/points'}"].scene()`
+    case 'scene': return `bf["${cell.topic ?? '…'}"].scene()`
     case 'transform': {
-      const t = cell.topic ?? '/topic'
+      const t = cell.topic ?? '…'
       if (cell.expression) return `bf["${t}"].transform(${JSON.stringify(cell.expression)})`
-      const col = cell.column ? `"${cell.column}"` : ''
-      return `bf["${t}"].${cell.op ?? 'derivative'}(${col})`
+      const op = cell.op ?? 'derivative'
+      const param = OP_PARAM[op]
+      const args = [
+        ...(cell.column ? [`"${cell.column}"`] : []),
+        ...(cell.column && param ? [`${param.name}=${cell.params?.[param.name] ?? param.initial}`] : []),
+      ]
+      return `bf["${t}"].${op}(${args.join(', ')})`
     }
     case 'compare': {
-      const n = cell.bagIds?.length ?? 0
-      return `compare(bf["${cell.topic ?? '/topic'}"], ${n} bag${n === 1 ? '' : 's'})`
+      const n = cell.bagPaths?.length ?? 0
+      return `compare(bf["${cell.topic ?? '…'}"], ${n} bag${n === 1 ? '' : 's'})`
     }
     case 'query': {
-      const e = (cell.expression ?? '').trim()
-      const shown = e.length > 42 ? `${e.slice(0, 42)}…` : e || '…'
-      return `bf["${cell.topic ?? '/topic'}"].query(${shown})`
+      const e = (cell.expression ?? '').trim().replace(/\s+/g, ' ')
+      return `bf["${cell.topic ?? '…'}"].query(${e || '…'})`
     }
   }
 }

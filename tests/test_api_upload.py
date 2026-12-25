@@ -74,7 +74,7 @@ async def test_upload_rejects_non_bag_extension(app_client):
             content=b"hello",
         )
         assert resp.status_code == 400
-        assert "Unsupported file type" in resp.text
+        assert resp.json()["detail"].startswith("notes.txt isn't a bag. Pick a file that ends in .bag, ")
 
 
 @pytest.mark.asyncio
@@ -86,17 +86,23 @@ async def test_upload_rejects_empty_body(app_client):
             content=b"",
         )
         assert resp.status_code == 400
-        assert "Empty upload" in resp.text
+        assert resp.json()["detail"] == "empty.mcap is empty (0 bytes)."
 
 
 @pytest.mark.asyncio
-async def test_upload_rejects_garbage_bytes_as_unreadable(app_client):
+async def test_upload_refusal_names_the_users_own_file(app_client, tmp_dir):
+    # Would catch: "it isn't an MCAP file" with no word of which file, and
+    # `mcap recover` on the server's copy, which the refusal deleted.
+    good = generate_bag(tmp_dir / "good.mcap", BagConfig(duration_sec=1.0)).read_bytes()
     async with app_client as client:
-        resp = await client.post(
-            "/api/bags/upload",
-            params={"filename": "corrupt.mcap"},
-            content=b"not a real mcap file" * 10,
-        )
-        # Written + scanned, but parse fails -> 422 (or 400 if scanner
-        # rejects it outright). Either way, not a 500 and not a 200.
-        assert resp.status_code in (400, 422), resp.text
+        async def refused(name, content):
+            resp = await client.post("/api/bags/upload", params={"filename": name}, content=content)
+            assert resp.status_code == 422, resp.text
+            assert "uploads" not in resp.text
+            return resp.json()["detail"]
+
+        assert await refused("text.mcap", b"not a real mcap file" * 10) == "text.mcap isn't an MCAP file."
+        cut = await refused("up cut.mcap", good[: len(good) // 2])
+        assert cut.startswith("up cut.mcap was cut off or damaged, ")
+        assert cut.endswith("mcap recover 'up cut.mcap' -o fixed.mcap")
+    assert not list((tmp_dir / "uploads").iterdir())

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -44,6 +44,28 @@ jobs:
         # cleanly here; they run for real in that job.
         run: pytest tests/ -q
 
+  oldest-dependencies:
+    # The minimums in pyproject.toml, installed exactly. The other jobs get the
+    # newest releases, and a minimum that doesn't work goes unseen there: pip
+    # keeps an older release a user already has if it satisfies the minimum.
+    name: pytest (oldest dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install the oldest dependencies pyproject.toml accepts
+        run: |
+          python -m pip install --upgrade pip uv
+          uv pip install --system --resolution lowest-direct -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest tests/ -q
+
   extras-test:
     # One job per optional extras bundle declared in pyproject.toml.
     # Each installs the extra and runs the full suite — pytest's
@@ -54,9 +76,9 @@ jobs:
     # always skipped because [vision] wasn't in CI.
     #
     # Skipped extras (intentional):
-    #   - bridge-live: needs rclpy, only available with a full ROS 2
-    #     system install; not pip-installable on a vanilla runner
-    #   - vision-openai: needs an OpenAI API key for live tests
+    #   - bridge-live: installs nothing, kept so older install commands work;
+    #     live mode uses the rclpy of a sourced ROS 2, which pip can't install
+    #   - vision-openai: the same packages as vision, under its old name
     #   - packaging: build tooling (pyinstaller, pyarmor), not feature
     #     code with tests of its own
     name: Extras (${{ matrix.extra }})
@@ -68,7 +90,7 @@ jobs:
           - vision-lite     # PIL + opencv-python-headless
           - vision          # vision-lite + sentence-transformers (downloads CLIP model)
           - all-exports     # zarr + tensorflow (heavy: TF wheel ~600 MB)
-          - watch           # watchdog (tiny)
+          - watch           # empty: kept so old install commands work
           - ros1            # rosbags (for legacy .bag reading)
           - publish         # huggingface_hub (v0.7 dataset publishing)
           - copilot         # anthropic SDK (v0.7 "Ask your bag"; no API key needed for tests)
@@ -122,11 +144,14 @@ jobs:
       - name: Assert RLDS tests actually ran
         # Same guard for RLDS: before [all-exports] carried tensorflow, every
         # tensorflow-gated test in these files skipped here and read as coverage.
+        # tensorflow-datasets isn't in the extra: the export writes its format
+        # without it, and the test opens the result with it.
         if: matrix.extra == 'all-exports'
         run: |
           set -o pipefail
-          python -c "import tensorflow, zarr"
-          pytest tests/test_export_ml.py tests/test_export_v040.py tests/test_rlds_capability.py -q -rs | tee rlds.log
+          pip install tensorflow-datasets
+          python -c "import tensorflow, tensorflow_datasets, zarr"
+          pytest tests/test_rlds_export.py tests/test_export_ml.py tests/test_rlds_capability.py -q -rs | tee rlds.log
           ! grep -q "SKIPPED" rlds.log
 
       - name: Assert Zarr string tests actually ran

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot a hermetic dashboard for Playwright. Creates a temp data dir
 # with a synthetic bag (the scene demo) pre-indexed, then runs the
-# dashboard on port 8967, separate from the dev instance on 8080.
+# dashboard on port 8967 (or RR_E2E_PORT), separate from the dev instance on
+# 8080.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
@@ -134,15 +135,35 @@ export RESURRECTOR_BRIDGE_LOG_DIR="${E2E_ROOT}/logs"
 "${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/undecodable_bag.py" \
   "${E2E_ROOT}/undecodable_demo.mcap" "${E2E_ROOT}/ws/src"
 
+# The bag whose values say when they were recorded, for the specs that check
+# what a plot, a readout or a table shows (e2e/knownBag.ts). Not indexed
+# here, and not named like a bag, so a scan of this folder leaves the visual
+# baselines' bag list alone; the specs upload it. It starts in 2020, before
+# the others, so the scene demo stays the first bag.
+"${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/known_values_bag.py" \
+  "${E2E_ROOT}/known_values.fixture" 1600000000000000000
+
+# An empty bag, one of a single message, and a robot's long topic names; also
+# for the specs to upload.
+"${PYTHON_CMD}" "${REPO_ROOT}/tests/fixtures/odd_bags.py" "${E2E_ROOT}"
+
 # Pre-index so the Library page shows the bag immediately.
 "${RESURRECTOR_CMD}" scan "${E2E_ROOT}" --db "${E2E_ROOT}/index.db" >/dev/null 2>&1 || true
+
+# A robot bag with numbers to plot, for the bridge specs. Made after the scan,
+# so the Library and its snapshots stay as they are; the specs find it next to
+# the indexed bags.
+"${PYTHON_CMD}" -c 'import sys
+from resurrector.demo.sample_bag import BagConfig, generate_bag
+generate_bag(sys.argv[1], BagConfig(duration_sec=20.0, num_joints=29))' \
+  "${E2E_ROOT}/robot_demo.mcap"
 
 # A child, not exec: exec would replace this shell and its cleanup trap, and
 # every run would leave the folder in TMPDIR. Playwright stops the server
 # with SIGTERM (webServer.gracefulShutdown in playwright.config.ts); bash
 # runs a trap only once the command it waits on returns, and `wait` returns
 # on the signal.
-"${RESURRECTOR_CMD}" dashboard --port 8967 --db "${E2E_ROOT}/index.db" &
+"${RESURRECTOR_CMD}" dashboard --port "${RR_E2E_PORT:-8967}" --db "${E2E_ROOT}/index.db" &
 DASHBOARD_PID=$!
 status=0
 wait "${DASHBOARD_PID}" || status=$?

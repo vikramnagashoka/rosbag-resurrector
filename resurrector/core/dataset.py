@@ -22,18 +22,26 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
+from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
+from resurrector.ingest.indexer import connect_index, index_lock, next_id
 from resurrector.core.exceptions import (  # noqa: F401
+    BagChangedError,
     DatasetExistsError,
     DatasetNotFoundError,
     InvalidDatasetVersionError,
+    InvalidNameError,
+    UndecodableTopicError,
     UnreadableBagError,
 )
+
+if TYPE_CHECKING:
+    from resurrector.core.bag_frame import BagFrame
 
 logger = logging.getLogger("resurrector.core.dataset")
 
@@ -46,7 +54,7 @@ class BagRef:
         path: Filesystem path to the source bag.
         topics: Topics to include from this bag, or ``None`` for all topics.
         start_time: Time-slice start, e.g. ``"10s"`` or ``5.0``. ``None`` = bag start.
-        end_time: Time-slice end, same format.
+        end_time: Time-slice end, same format. ``None`` = bag end.
 
     Example::
 
@@ -65,15 +73,18 @@ class SyncConfig:
 
     Attributes:
         method: ``"nearest"`` / ``"interpolate"`` / ``"sample_and_hold"``.
-        tolerance_ms: Maximum time delta for a match, in milliseconds.
-        anchor: Anchor topic name. ``None`` picks the highest-frequency topic.
+        tolerance_ms: Largest time difference that counts as a match, in
+            milliseconds. ``None`` is 50 for ``nearest``, no limit for the
+            other two.
+        anchor: Anchor topic name. ``None`` picks the topic with the most
+            messages.
 
     Example::
 
         SyncConfig(method="nearest", tolerance_ms=50.0, anchor="/joint_states")
     """
     method: str = "nearest"
-    tolerance_ms: float = 50.0
+    tolerance_ms: float | None = None
     anchor: str | None = None
 
 
@@ -86,12 +97,14 @@ class DatasetMetadata:
 
     Attributes:
         description: Free-text description of the dataset.
-        license: SPDX-style license id (default ``"MIT"``).
+        license: SPDX-style license id. Empty (the default) means none was
+            given, and the published card says so.
         citation: BibTeX or plain-text citation block.
         tags: Free-form tags for filtering / search.
         robot_type: e.g. ``"digit"``, ``"spot"``, ``"ur5"``.
         environment: e.g. ``"warehouse"``, ``"home"``, ``"lab"``.
-        task: e.g. ``"pick_and_place"``, ``"navigation"``.
+        task: What the robot was told to do, e.g. ``"pick up the cube"``.
+            LeRobot and RLDS versions store it on every frame.
 
     Example::
 
@@ -100,11 +113,11 @@ class DatasetMetadata:
             license="CC-BY-4.0",
             tags=["manipulation", "real-world"],
             robot_type="digit",
-            task="pick_and_place",
+            task="pick up the cube",
         )
     """
     description: str = ""
-    license: str = "MIT"
+    license: str = ""
     citation: str = ""
     tags: list[str] = field(default_factory=list)
     robot_type: str = ""
@@ -136,6 +149,7 @@ class DatasetManager:
     Args:
         db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
             ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
+        wait_sec: How long to keep trying while another process has the index open.
 
     Example::
 
@@ -154,14 +168,38 @@ class DatasetManager:
         mgr.close()
     """
 
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, wait_sec: float = 0.0):
         # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
         # so datasets and scanned bags share one index.
-        from resurrector.core.paths import default_index_path
-        self.db_path = Path(db_path) if db_path else default_index_path()
+        self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = duckdb.connect(str(self.db_path))
-        self._init_schema()
+        self._conn: duckdb.DuckDBPyConnection | None = connect_index(self.db_path, wait_sec=wait_sec)
+        self._wait_sec = wait_sec
+        with index_lock:
+            self._init_schema()
+
+    @property
+    def conn(self) -> duckdb.DuckDBPyConnection:
+        """The connection to the index, opened when next needed after
+        :meth:`export_version` let go of it."""
+        if self._conn is None:
+            self._conn = connect_index(self.db_path, wait_sec=self._wait_sec)
+        return self._conn
+
+    def _reopen(self) -> None:
+        """Open the index again after a :meth:`_release`, waiting a little
+        longer for another process that has it open just now: the work done
+        in between is worth it."""
+        if self._conn is None:
+            self._conn = connect_index(self.db_path, wait_sec=max(self._wait_sec, _REOPEN_WAIT_SEC))
+
+    def _release(self) -> None:
+        """Let other processes use the index until ``conn`` is next needed:
+        an open DuckDB file refuses every other one."""
+        if self._conn is not None:
+            with index_lock:
+                self._conn.close()
+            self._conn = None
 
     def _init_schema(self):
         """Create dataset tables if they don't exist."""
@@ -206,18 +244,20 @@ class DatasetManager:
             The new dataset's integer id.
 
         Raises:
-            DatasetExistsError: A dataset with this name exists (also a
-                ``ValueError``).
+            DatasetExistsError: A dataset with this name exists, or one that
+                differs only in upper and lower case (also a ``ValueError``).
+            InvalidNameError: ``name`` can't be a folder name, such as
+                ``a/b`` (also a ``ValueError``).
 
         Example::
 
             mgr.create("pick-place", "Pick-and-place runs April 2026")
         """
+        check_name("dataset", name)
         # Checked before the INSERT, whose unique-constraint failure is a
         # duckdb.ConstraintException that names neither the fix nor the dataset.
-        if self._get_dataset_by_name(name) is not None:
-            raise DatasetExistsError(name)
-        did = self.conn.execute("SELECT nextval('dataset_id_seq')").fetchone()[0]
+        self._refuse_taken(name, None, "SELECT name FROM datasets")
+        did = next_id(self.conn, "dataset_id_seq", "datasets")
         self.conn.execute(
             "INSERT INTO datasets (id, name, description) VALUES (?, ?, ?)",
             [did, name, description],
@@ -235,18 +275,22 @@ class DatasetManager:
         export_format: str = "parquet",
         downsample_hz: float | None = None,
         metadata: DatasetMetadata | None = None,
+        action_topics: list[str] | None = None,
     ) -> int:
         """Pin a set of bags + sync / export settings to a named version.
 
         The dataset must already exist (call :meth:`create` first). The
         version captures everything needed to re-materialize the same
-        data later: bag paths, topic filter, time slices, sync method,
-        export format, downsampling. No data is written to disk yet —
-        call :meth:`export_version` for that.
+        data later: bag paths (with each bag's size, time and fingerprint,
+        so an export of a bag that changed is refused), topic filter, time
+        slices, sync method, export format, downsampling. No data is
+        written to disk yet — call :meth:`export_version` for that. The
+        index is closed while the bags are looked at.
 
         Args:
             dataset_name: The dataset's name (must exist).
-            version: Version label. Free-form (``"1.0"``, ``"2026-04-28"``).
+            version: Version label (``"1.0"``, ``"2026-04-28"``). It names
+                the export's folder, so not ``a/b``.
             bag_refs: List of :class:`BagRef` — bags to include, with optional
                 per-bag topic filter and time slice.
             topics: Default topic filter applied if a ``BagRef`` doesn't
@@ -258,12 +302,17 @@ class DatasetManager:
                 ``lerobot``, ``rlds``, etc.
             downsample_hz: Resample rate applied at export time.
             metadata: Optional :class:`DatasetMetadata` published with
-                the dataset (auto-README, citation, license, etc.).
+                the dataset (auto-README, citation, license, etc.). Its
+                ``task`` is the instruction on every LeRobot frame and RLDS
+                step.
+            action_topics: ``lerobot`` and ``rlds``: topics whose fields are
+                the ``action`` instead of the observation.
 
-        For ``export_format="lerobot"`` the version exports as ONE LeRobot
-        dataset with one episode per bag: ``topics`` applies to every
-        episode (per-bag topic filters and ``sync_config`` are ignored), and
-        ``downsample_hz`` is the integer fps (default 30).
+        For ``export_format="lerobot"`` and ``"rlds"`` the version exports as
+        one dataset with one episode per bag. LeRobot episodes all have the
+        same features, so its bags can't take different topics; it does its
+        own time alignment (no ``sync_config``), and ``downsample_hz`` is
+        the integer fps (default 30).
 
         Returns:
             The new version's integer id.
@@ -271,11 +320,23 @@ class DatasetManager:
         Raises:
             DatasetNotFoundError: ``dataset_name`` does not exist (also a
                 ``KeyError``).
-            DatasetExistsError: The dataset already has this version (also
-                a ``ValueError``).
-            InvalidDatasetVersionError: A bag path doesn't exist, or
-                ``export_format`` or ``sync_config.method`` is unknown (also
-                a ``ValueError``). Nothing is stored.
+            DatasetExistsError: The dataset already has this version, or one
+                that differs only in upper and lower case (also a
+                ``ValueError``).
+            InvalidDatasetVersionError: A bag path doesn't exist, a bag
+                doesn't have a topic, or ``export_format`` or
+                ``sync_config.method`` is unknown (also a ``ValueError``).
+            InvalidNameError: ``version`` can't be a folder name (also a
+                ``ValueError``).
+            UnreadableBagError: A bag isn't an MCAP file, or was cut off
+                mid-write (also a ``ValueError``).
+            ValueError: A negative ``sync_config.tolerance_ms``, a rate that
+                isn't above 0 (for LeRobot, a whole number), a time that
+                isn't one or is negative, bags of a LeRobot version that take
+                different topics, or episodes with an action and no
+                observation (see :func:`~resurrector.core.export.with_action_topics`).
+
+        Nothing is stored when any of these is raised.
 
         Example::
 
@@ -292,16 +353,14 @@ class DatasetManager:
                 downsample_hz=50,
             )
         """
-        from resurrector.core.export import EXPORT_FORMATS
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.export import EXPORT_FORMATS, check_fps
+        from resurrector.core.sync import SYNC_METHODS, effective_tolerance_ms
+        from resurrector.core.transforms import check_rate
 
-        ds = self._get_dataset_by_name(dataset_name)
-        if ds is None:
-            raise DatasetNotFoundError(dataset_name)
-        if self._get_version(ds["id"], version) is not None:
-            raise DatasetExistsError(dataset_name, version)
+        check_name("version", version)
+        self._check_new_version(dataset_name, version)
         # Each of these would otherwise be stored and fail only at export.
-        missing = [br.path for br in bag_refs if not Path(br.path).exists()]
+        missing = [br.path for br in bag_refs if not user_path(br.path).exists()]
         format_ok = export_format in EXPORT_FORMATS
         sync_ok = sync_config is None or sync_config.method in SYNC_METHODS
         if missing or not format_ok or not sync_ok:
@@ -312,18 +371,35 @@ class DatasetManager:
                 None if format_ok else str(export_format),
                 None if sync_ok else str(sync_config.method),
             )
+        if sync_config is not None:
+            effective_tolerance_ms(sync_config.method, sync_config.tolerance_ms)  # raises if negative
+        if downsample_hz is not None:
+            check_rate(downsample_hz, "The downsample rate")
+            if export_format == "lerobot":
+                check_fps(downsample_hz, "--downsample (downsample_hz)")
+        if export_format not in ("lerobot", "rlds") and action_topics:
+            logger.warning("Action topics only apply to lerobot and rlds versions, so %s does nothing here.",
+                           ", ".join(action_topics))
+        if export_format == "lerobot" and sync_config:
+            logger.warning("A LeRobot version aligns its topics to its own frame grid, so the sync "
+                           "settings do nothing here.")
 
+        self._release()  # opening the bags can take a while
         config = {
             "bag_refs": [
                 {
-                    "path": br.path,
+                    # Absolute, so the version exports from any folder.
+                    "path": str(user_path(br.path).absolute()),
                     "topics": br.topics,
                     "start_time": br.start_time,
                     "end_time": br.end_time,
+                    **bag_stamp(user_path(br.path)),
                 }
                 for br in bag_refs
             ],
             "topics": topics,
+            # Also says that 0.10 or later made this version: see _settings_used.
+            "action_topics": list(action_topics or []),
             "sync_config": {
                 "method": sync_config.method,
                 "tolerance_ms": sync_config.tolerance_ms,
@@ -332,6 +408,9 @@ class DatasetManager:
             "export_format": export_format,
             "downsample_hz": downsample_hz,
         }
+        _check_version_topics(config)
+        self._reopen()
+        dataset_id = self._check_new_version(dataset_name, version)  # as it is now
 
         meta_dict = {}
         if metadata:
@@ -345,39 +424,70 @@ class DatasetManager:
                 "task": metadata.task,
             }
 
-        vid = self.conn.execute("SELECT nextval('dataset_version_id_seq')").fetchone()[0]
+        vid = next_id(self.conn, "dataset_version_id_seq", "dataset_versions")
         self.conn.execute("""
             INSERT INTO dataset_versions (id, dataset_id, version, config_json, metadata_json, export_format)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, [vid, ds["id"], version, json.dumps(config), json.dumps(meta_dict), export_format])
+        """, [vid, dataset_id, version, json.dumps(config), json.dumps(meta_dict), export_format])
 
         self.conn.execute(
             "UPDATE datasets SET updated_at = current_timestamp WHERE id = ?",
-            [ds["id"]],
+            [dataset_id],
         )
 
         logger.info("Created version '%s' for dataset '%s'", version, dataset_name)
         return vid
+
+    def _check_new_version(self, dataset_name: str, version: str) -> int:
+        """The dataset's id, or an error if it doesn't exist or has ``version``."""
+        ds = self._get_dataset_by_name(dataset_name)
+        if ds is None:
+            raise DatasetNotFoundError(dataset_name)
+        self._refuse_taken(
+            dataset_name, version, "SELECT version FROM dataset_versions WHERE dataset_id = ?", [ds["id"]])
+        return ds["id"]
+
+    def _refuse_taken(self, name: str, version: str | None, known: str, params: list = []) -> None:
+        """Raise if the query ``known`` finds the new name, or one that is
+        the same folder on a disk that doesn't tell upper from lower case."""
+        new = name if version is None else version
+        same = [n for (n,) in self.conn.execute(known, params).fetchall() if n.casefold() == new.casefold()]
+        if same:
+            raise DatasetExistsError(name, version, taken=new if new in same else same[0])
 
     def export_version(
         self,
         dataset_name: str,
         version: str,
         output_dir: str = "./datasets",
+        *,
+        overwrite: bool = False,
+        skip_undecodable: bool = False,
+        on_bag: Callable[[int, int, str], None] | None = None,
     ) -> Path:
         """Materialize a dataset version to disk with manifest, README, and config.
 
         Reads each bag listed in the version (applying per-bag time slice
         if any), runs the recorded sync / downsample / format settings,
         and writes the result to ``<output_dir>/<dataset_name>/<version>/``.
-        A version with several bags (other than ``lerobot``, which writes
-        one episode per bag) gets one subdirectory per bag, named by
-        :func:`bag_folder_names`, each holding what a single-bag export
-        writes. A bag with no messages in its selected topics and range is
-        skipped with a warning.
+        ``lerobot`` and ``rlds`` versions write one dataset with an episode
+        per bag. Any other version with several bags gets one subdirectory
+        per bag, named by :func:`bag_folder_names`, each holding what a
+        single-bag export writes. A bag with no messages in its selected
+        topics and range is skipped with a warning, in every format.
 
-        On failure, directories this call created and left empty are
-        removed; an existing version directory is never removed.
+        The index is only open while the version is read and while the
+        manifest is stored, so other commands and the dashboard keep working
+        during a long export.
+
+        A version made before 0.10.0 exports the rows and values it did
+        then, so a setting it recorded and 0.9.0 didn't apply (a sync
+        tolerance or anchor, a time range with one end) still isn't
+        applied; a warning names it.
+
+        The files appear in the version's folder once all are written, and
+        replace those its earlier export wrote; if the export fails or is
+        stopped, the folder is as it was.
 
         Side effects:
           - Writes data files in the requested format
@@ -390,30 +500,63 @@ class DatasetManager:
             dataset_name: Existing dataset's name.
             version: Existing version label.
             output_dir: Parent directory for the export.
+            overwrite: Replace files there that were changed since the
+                earlier export or that no export wrote, and remove those of
+                an earlier export that this one doesn't write, instead of
+                raising.
+            skip_undecodable: Leave out topics whose message type can't be
+                decoded, with a warning, instead of raising.
+            on_bag: Called before each bag is written, with its number (from
+                1), how many there are, and its file name.
 
         Returns:
-            ``Path`` to the version's output directory.
+            ``Path`` to the version's output directory. Its
+            ``.resurrector-export.json`` lists the files written and, as
+            ``skipped_topics``, the topics a bag has no messages on.
 
         Raises:
             DatasetNotFoundError: The dataset or version doesn't exist
                 (also a ``KeyError``).
+            BagChangedError: A bag isn't the file it was when the version
+                was made: its size or first megabyte differs (also a
+                ``ValueError``). If only its modification time does, a
+                warning says so and the export goes ahead.
+            EarlierExportError: The folder holds files that were changed
+                since the earlier export or that no export wrote, or an
+                export with files this one doesn't write (also a
+                ``FileExistsError``).
             ImportError: The export format's optional dependency is
-                missing (raised before anything is written).
+                missing.
+            InvalidNameError: The dataset or version was made before names
+                were checked, and has one that can't be a folder.
             TopicNotFoundError: A bag lacks one of the version's topics.
+            UndecodableTopicError: A topic's message type can't be decoded
+                and ``skip_undecodable`` is False.
             UnreadableBagError: A bag isn't an MCAP file, or was cut off
                 mid-write (also a ``ValueError``).
             EmptyExportError: No bag has any messages to export.
+            EpisodeMismatchError: ``lerobot``: the bags don't have the same
+                fields and image sizes (also a ``ValueError``).
+            ValueError: The version's sync anchor isn't one of the topics
+                taken from a bag.
+
+        Nothing is written when any of these is raised.
 
         Example::
 
             out = mgr.export_version("pick-place", "1.0", "./datasets")
             print(out)            # ./datasets/pick-place/1.0
         """
+        from resurrector.core.dataset_readme import generate_dataset_readme
         from resurrector.core.export import (
-            first_missing_dir,
+            export_about,
+            export_names,
+            export_tables,
+            left_out_of,
             require_export_dependencies,
-            restore_output_dir,
         )
+        from resurrector.core.output_folder import output_folder
+        from resurrector.core.topic_names import each_clash_once
 
         ds = self._get_dataset_by_name(dataset_name)
         if ds is None:
@@ -422,75 +565,74 @@ class DatasetManager:
         ver = self._get_version(ds["id"], version)
         if ver is None:
             raise DatasetNotFoundError(dataset_name, version)
+        for kind, name in (("dataset", dataset_name), ("version", version)):
+            if not is_folder_name(name):
+                raise InvalidNameError(kind, name)
 
-        config = json.loads(ver["config_json"])
+        recorded = json.loads(ver["config_json"])
+        config, notes = _settings_used(recorded)
         metadata = json.loads(ver["metadata_json"]) if ver["metadata_json"] else {}
-
-        require_export_dependencies(config.get("export_format", "parquet"))
-        output_path = Path(output_dir) / dataset_name / version
-        created = first_missing_dir(output_path)
-        output_path.mkdir(parents=True, exist_ok=True)
-        try:
-            self._write_version_data(config, metadata, dataset_name, output_path)
-        except BaseException:
-            restore_output_dir(output_path, created)
-            raise
-
-        # Build manifest (hash the data files). In a multi-bag version only
-        # the per-bag folders hold this export's data: a file beside them
-        # is left from an earlier export (0.8.6 wrote every bag flat, so
-        # such a file holds only the last bag) and stays out of the manifest.
-        folders = None if config.get("export_format") == "lerobot" else bag_folder_names(config["bag_refs"])
-        manifest: dict[str, str] = {}
-        stale: list[str] = []
-        for f in sorted(output_path.rglob("*")):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(output_path)
-            if str(rel) in ("manifest.json", "README.md", "dataset_config.json"):
-                continue
-            if folders and rel.parts[0] not in folders:
-                stale.append(str(rel))
-                continue
-            manifest[str(rel)] = _file_sha256(f)
-        if stale:
+        if not metadata.get("description") and ds["description"]:
+            metadata["description"] = ds["description"]
+        export_format = config.get("export_format", "parquet")
+        self._release()
+        if "action_topics" not in recorded:
             logger.warning(
-                "%s holds %d file(s) outside its per-bag folders, left from an "
-                "earlier export; they are not in manifest.json: %s",
-                output_path, len(stale), ", ".join(stale[:5]) + (" ..." if len(stale) > 5 else ""),
+                "Version %s of %s was made before 0.10.0, so it exports with 0.9.0's rules, and any "
+                "fields and topics 0.9.0 left out.%s", version, dataset_name, "".join(f" {n}" for n in notes))
+
+        require_export_dependencies(export_format)
+        for ref in config["bag_refs"]:
+            _check_unchanged(ref, dataset_name, version)
+        episodes = _open_episodes(config, skip_undecodable)
+
+        synced = config.get("sync_config") is not None
+        folders = None if export_format in ("lerobot", "rlds") else bag_folder_names(config["bag_refs"])
+        topics = list(dict.fromkeys(t for _, chosen in episodes for t in chosen))
+        if folders:
+            writes = [f"{folder}/{name}" for folder, (_, chosen) in zip(folders, episodes)
+                      for name in export_names(chosen, export_format, synced)]
+        else:
+            writes = export_names(topics, export_format, synced)
+        output_path = user_path(output_dir) / dataset_name / version
+        about = {**export_about(export_format, topics, [bf for bf, _ in episodes]),
+                 "dataset": dataset_name, "version": version}
+        with each_clash_once(), output_folder(
+            output_path, [*writes, *_RECORD_FILES], overwrite=overwrite, alone=export_format == "lerobot",
+            earlier=_files_of_an_older_export(output_path, recorded), about=about,
+        ) as folder:
+            about["skipped_topics"], no_data = self._write_version_data(
+                config, metadata, dataset_name, version, episodes, folders, folder, on_bag,
+            )
+            about["tables"] = {
+                f: t for name, (_, chosen) in zip(folders, episodes)
+                for f, t in export_tables(chosen, export_format, synced, name).items()
+            } if folders else export_tables(topics, export_format, synced)
+            about["fields_left_out"] = left_out_of(episodes, export_format)
+            manifest = {
+                f.relative_to(folder).as_posix(): _file_sha256(f)
+                for f in sorted(folder.rglob("*")) if f.is_file()
+            }
+            (folder / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            (folder / "dataset_config.json").write_text(json.dumps({
+                "name": dataset_name,
+                "version": version,
+                "config": recorded,
+                "metadata": metadata,
+                "created_at": ver["created_at"],
+            }, indent=2, default=str), encoding="utf-8")
+            generate_dataset_readme(
+                output_path=folder,
+                dataset_name=dataset_name,
+                version=version,
+                config=config,
+                metadata=metadata,
+                manifest=manifest,
+                listing=about,
+                no_data=no_data,
             )
 
-        # Save manifest
-        manifest_path = output_path / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2))
-
-        # Update manifest in DB
-        self.conn.execute(
-            "UPDATE dataset_versions SET manifest_json = ? WHERE id = ?",
-            [json.dumps(manifest), ver["id"]],
-        )
-
-        # Save dataset config for reproducibility
-        config_path = output_path / "dataset_config.json"
-        config_path.write_text(json.dumps({
-            "name": dataset_name,
-            "version": version,
-            "config": config,
-            "metadata": metadata,
-            "created_at": ver["created_at"],
-        }, indent=2, default=str))
-
-        # Generate README
-        from resurrector.core.dataset_readme import generate_dataset_readme
-        generate_dataset_readme(
-            output_path=output_path,
-            dataset_name=dataset_name,
-            version=version,
-            config=config,
-            metadata=metadata,
-            manifest=manifest,
-        )
-
+        self._store_manifest(ver["id"], manifest)
         logger.info("Exported dataset '%s' v%s to %s", dataset_name, version, output_path)
         return output_path
 
@@ -499,84 +641,104 @@ class DatasetManager:
         config: dict[str, Any],
         metadata: dict[str, Any],
         dataset_name: str,
+        version: str,
+        episodes: list[tuple["BagFrame", list[str]]],
+        folders: list[str] | None,
         output_path: Path,
-    ) -> None:
-        """Write a version's data files into ``output_path`` (see
-        :meth:`export_version` for the layout)."""
-        import struct
-
-        from mcap.exceptions import McapError
-
-        from resurrector.core.bag_frame import BagFrame
+        on_bag: Callable[[int, int, str], None] | None,
+    ) -> tuple[list[dict[str, str]], list[int]]:
+        """Write a version's data files into the empty folder ``output_path``
+        (see :meth:`export_version` for the layout). Returns the topics with
+        no messages, bag by bag, and the numbers of the bags skipped because
+        they have none on any topic."""
+        from resurrector.core.cross_bag import unique_labels
         from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import Exporter, check_topics
+        from resurrector.core.export import Exporter, skipped_topics, topics_without_messages
 
-        bag_refs = config["bag_refs"]
-        is_lerobot = config.get("export_format") == "lerobot"
-        bags = []
-        for ref_dict in bag_refs:
-            bf = BagFrame(ref_dict["path"])
-            try:
-                bf.metadata  # reads the MCAP summary, where a file that isn't one fails
-            except (McapError, struct.error) as e:
-                # Otherwise a bare "unpack requires a buffer of 8 bytes"
-                # that doesn't say which of the version's bags it was.
-                raise UnreadableBagError(ref_dict["path"], e) from e
-            if ref_dict.get("start_time") and ref_dict.get("end_time"):
-                bf = bf.time_slice(ref_dict["start_time"], ref_dict["end_time"])
-            bags.append(bf)
+        names = unique_labels([bf.path for bf, _ in episodes], extension=True)  # run_a/run.mcap, run_b/run.mcap
 
-        def ref_topics(ref_dict: dict[str, Any], bf) -> list[str]:
-            if is_lerobot:  # LeRobot applies the version's topics to every bag
-                return list(config.get("topics") or bf.topic_names)
-            return list(ref_dict.get("topics") or config.get("topics") or bf.topic_names)
+        def skipped(i: int, empty: list[str]) -> list[dict[str, str]]:
+            return skipped_topics(empty, **({"bag": names[i]} if len(episodes) > 1 else {}))
 
-        # Every bag's topics are checked before any bag is written, so a
-        # topic missing from the last bag doesn't leave the first ones on disk.
-        for ref_dict, bf in zip(bag_refs, bags):
-            check_topics(bf, ref_topics(ref_dict, bf))
+        def without_messages() -> list[dict[str, str]]:
+            return [s for i, (bf, topics) in enumerate(episodes)
+                    for s in skipped(i, topics_without_messages(bf, topics))]
 
-        if is_lerobot:
-            # One LeRobot dataset, one episode per bag ref; per-bag
-            # directories would make N separate datasets.
-            from resurrector.core.lerobot_export import DEFAULT_FPS, export_lerobot
+        export_format = config.get("export_format", "parquet")
+        action_topics = config.get("action_topics") or []
+        task = metadata.get("task") or ""
+        sync_cfg = config.get("sync_config")
+        settings = {
+            "sync_method": sync_cfg["method"] if sync_cfg else "nearest",
+            "sync_tolerance_ms": sync_cfg.get("tolerance_ms") if sync_cfg else None,
+            "sync_anchor": sync_cfg.get("anchor") if sync_cfg else None,
+            "downsample_hz": config.get("downsample_hz"),
+        }
+        synced = sync_cfg is not None
 
-            export_lerobot(
-                bags,
-                config.get("topics"),
-                output_path,
-                fps=int(round(config.get("downsample_hz") or DEFAULT_FPS)),
-                task=metadata.get("description") or dataset_name,
+        # One dataset, one episode per bag; per-bag directories would make
+        # N separate datasets.
+        if export_format == "lerobot":
+            from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
+
+            written = write_lerobot(
+                episodes, output_path,
+                name=dataset_name,
+                fps=int(config.get("downsample_hz") or DEFAULT_FPS),
+                task=task or metadata.get("description") or dataset_name,
+                action_topics=action_topics,
+                robot_type=metadata.get("robot_type") or None,
+                on_bag=on_bag,
             )
-            output_path.mkdir(parents=True, exist_ok=True)
-            return
+            return without_messages(), written.skipped
+        if export_format == "rlds":
+            from resurrector.core.rlds_export import export_rlds
+
+            no_data = export_rlds(
+                episodes, output_path, sync=synced, task=task, action_topics=action_topics,
+                on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
+            return without_messages(), no_data
 
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
-        folders = bag_folder_names(bag_refs)
-        sync_cfg = config.get("sync_config")
-        exporter = Exporter()
-        empty: list[EmptyExportError] = []
-        for i, (ref_dict, bf) in enumerate(zip(bag_refs, bags)):
-            topics = ref_topics(ref_dict, bf)
+        empty: dict[int, EmptyExportError] = {}
+        left_out = []
+        for i, (bf, topics) in enumerate(episodes):
+            if on_bag:
+                on_bag(i + 1, len(episodes), bf.path.name)
+            folder = output_path / folders[i] if folders else output_path
+            folder.mkdir(exist_ok=True)
             try:
-                exporter.export(
-                    bag_frame=bf,
-                    topics=topics,
-                    format=config.get("export_format", "parquet"),
-                    output_dir=str(output_path / folders[i] if folders else output_path),
-                    sync=sync_cfg is not None and len(topics) > 1,
-                    sync_method=sync_cfg["method"] if sync_cfg else "nearest",
-                    downsample_hz=config.get("downsample_hz"),
-                )
+                left_out += skipped(
+                    i, Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
+                                         sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings))
             except EmptyExportError as e:
-                if len(bag_refs) == 1:
+                if len(episodes) == 1:
                     raise
+                folder.rmdir()
                 logger.warning("%s Skipping that bag.", e)
-                empty.append(e)
-        if empty and len(empty) == len(bag_refs):
-            topics = sorted({t for e in empty for t in e.topics})
-            raise EmptyExportError(topics, f"any of the {len(bag_refs)} bags")
+                empty[i] = e
+                left_out += skipped(i, topics)
+        if empty and len(empty) == len(episodes):
+            topics = sorted({t for e in empty.values() for t in e.topics})
+            raise EmptyExportError(topics, f"any of the {len(episodes)} bags")
+        return left_out, list(empty)
+
+    def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:
+        """Keep the manifest in the index too. The index may be open in
+        another process just now, or its disk full; the export is whole
+        without this."""
+        from resurrector.ingest.indexer import index_problem
+
+        try:
+            self._reopen()
+            self.conn.execute(
+                "UPDATE dataset_versions SET manifest_json = ? WHERE id = ?", [json.dumps(manifest), version_id],
+            )
+        except duckdb.Error as e:
+            why = (index_problem(self.db_path, e) or [str(e).partition("\n")[0]])[0]
+            logger.warning("The export is complete, but the index doesn't hold its manifest: %s. The export's "
+                           "manifest.json does.", why)
 
     def list_datasets(self) -> list[dict[str, Any]]:
         """Return every dataset in the index, with versions pre-populated.
@@ -671,18 +833,261 @@ class DatasetManager:
 
     def _list_versions(self, dataset_id: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT version, created_at, export_format FROM dataset_versions WHERE dataset_id = ? ORDER BY created_at DESC",
+            "SELECT version, created_at, export_format, config_json FROM dataset_versions "
+            "WHERE dataset_id = ? ORDER BY created_at DESC",
             [dataset_id],
         ).fetchall()
-        cols = [desc[0] for desc in self.conn.description]
-        return [dict(zip(cols, row)) for row in rows]
+        return [
+            {"version": version, "created_at": created_at, "export_format": export_format,
+             **_contents(json.loads(config))}
+            for version, created_at, export_format, config in rows
+        ]
 
     def close(self):
         """Close the underlying DuckDB connection.
 
         Safe to call multiple times. Recommended at the end of a script.
         """
-        self.conn.close()
+        if self._conn is not None:
+            with index_lock:
+                self._conn.close()
+
+
+def _contents(config: dict[str, Any]) -> dict[str, Any]:
+    """What a version holds, for lists of versions. ``topics`` is every topic
+    it names, for all bags or for one; None when a bag gives all it has."""
+    refs = config["bag_refs"]
+    per_bag = [ref.get("topics") or config.get("topics") for ref in refs]
+    return {
+        "bags": [ref["path"] for ref in refs],
+        "topics": sorted(set().union(*per_bag)) if all(per_bag) else None,
+        "sync": config.get("sync_config"),
+        "downsample_hz": config.get("downsample_hz"),
+    }
+
+
+_REOPEN_WAIT_SEC = 5.0
+
+# What an export writes beside a version's data.
+_RECORD_FILES = ("manifest.json", "dataset_config.json", "README.md")
+
+
+def bag_stamp(path: Path) -> dict[str, Any]:
+    """A bag's size, modification time and change-detection fingerprint, as
+    the index computes them (:mod:`resurrector.ingest.scanner`): enough to
+    tell that another recording took its place."""
+    from resurrector.ingest.scanner import ROS2_BAG_MARKER, _fingerprint_fast
+
+    if path.is_dir():
+        # A rosbag2 folder: metadata.yaml changes with every recording. The
+        # .mcap a .db3 was converted to may appear later, so it isn't counted.
+        parts = sorted(path.rglob("*.db3")) or sorted(path.rglob("*.mcap"))
+        marker = path / ROS2_BAG_MARKER
+        size = sum(p.stat().st_size for p in parts)
+        named = marker if marker.is_file() else parts[0] if parts else None
+        return {"size": size, "fingerprint": f"{size}-{_fingerprint_fast(named) if named else ''}",
+                "mtime_ns": max((p.stat().st_mtime_ns for p in parts), default=0)}
+    return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path), "mtime_ns": path.stat().st_mtime_ns}
+
+
+def _check_unchanged(ref: dict[str, Any], dataset: str, version: str) -> None:
+    """Raise if a version's bag isn't the file it was when the version was
+    made. The fingerprint covers its size and first megabyte: hashing all of
+    it costs 2 to 3 s per GB, for each bag, both when the version is made and
+    when it is exported. So a bag that only has a new time, by a copy or by
+    an edit further in, gets a warning."""
+    path = Path(ref["path"])
+    if "fingerprint" not in ref or not path.exists():
+        return
+    now = bag_stamp(path)
+    if now["fingerprint"] != ref["fingerprint"]:
+        raise BagChangedError(ref["path"], dataset, version)
+    if ref.get("mtime_ns", now["mtime_ns"]) != now["mtime_ns"]:
+        logger.warning(
+            "%s was modified after version %s of %s was made. Its size and first megabyte are the same, and the "
+            "rest wasn't compared, so unless it is a copy of the same recording, this export can differ from "
+            "earlier ones.", ref["path"], version, dataset,
+        )
+
+
+def _ref_topics(config: dict[str, Any], ref: dict[str, Any], bf) -> list[str]:
+    return list(ref.get("topics") or config.get("topics") or bf.topic_names)
+
+
+def _open_bag(ref: dict[str, Any]) -> "BagFrame":
+    """The bag of a version, cut to its time range."""
+    from resurrector.core.bag_frame import BagFrame, TimeslicedBagFrame, _parse_time
+
+    bf = BagFrame(ref["path"])
+    try:
+        bf.metadata  # reads the MCAP summary, where a file that isn't one fails
+    except UnreadableBagError as e:  # name it as the version does
+        raise UnreadableBagError(ref["path"], e.reason, e.why) from e
+    # Either end may be open; 0 is a time, an empty text isn't one.
+    start, end = (None if ref.get(k) == "" else ref.get(k) for k in ("start_time", "end_time"))
+    if ref.get("end_excluded"):
+        return TimeslicedBagFrame(bf, _parse_time(start), _parse_time(end))
+    return bf.time_slice(start, end) if start is not None or end is not None else bf
+
+
+def _check_lerobot_topics(config: dict[str, Any]) -> None:
+    """Raise ValueError if a LeRobot version's bags take different topics."""
+    if config.get("export_format") != "lerobot":
+        return
+    chosen = {ref["path"]: ref.get("topics") or config.get("topics") for ref in config["bag_refs"]}
+    if len({tuple(sorted(t)) if t else None for t in chosen.values()}) > 1:
+        shown = "; ".join(f"{Path(p).name}: {', '.join(t) if t else 'all'}" for p, t in chosen.items())
+        raise ValueError(
+            f"Every episode of a LeRobot dataset has the same features, so its bags can't take different "
+            f"topics ({shown}). Give one list for the whole version: topics=[...] (--topic)."
+        )
+
+
+def _check_version_topics(config: dict[str, Any]) -> None:
+    """Raise if one of a new version's bags can't be read, has no such
+    time range, or lacks a topic, or if its episodes would have no observation
+    beside the action."""
+    from resurrector.core.export import check_times, with_action_topics
+
+    _check_lerobot_topics(config)
+    unknown = []
+    for ref in config["bag_refs"]:
+        bf = _open_bag(ref)
+        # Its own times and length: a slice's are shorter.
+        check_times(ref["start_time"] or None, ref["end_time"] or None, bf._recorded.duration_sec)
+        known = set(bf.topic_names)
+        chosen = _ref_topics(config, ref, bf)
+        missing = [t for t in dict.fromkeys([*chosen, *config["action_topics"]]) if t not in known]
+        if missing:
+            unknown.append((ref["path"], missing, bf.topic_names))
+        else:
+            with_action_topics(chosen, config["action_topics"], config["export_format"],
+                               config["sync_config"] is not None)
+    if unknown:
+        raise InvalidDatasetVersionError(unknown_topics=unknown)
+
+
+def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple["BagFrame", list[str]]]:
+    """Each bag of a version with the topics to export from it.
+
+    Every bag is checked here, before any is written, so a topic missing
+    from the last one doesn't fail an export that is nearly done.
+    """
+    from resurrector.core.export import check_export, check_topics, with_action_topics
+
+    _check_lerobot_topics(config)
+    export_format = config.get("export_format", "parquet")
+    sync_cfg = config.get("sync_config")
+    anchor = sync_cfg.get("anchor") if sync_cfg else None
+    episodes = []
+    for ref in config["bag_refs"]:
+        bf = _open_bag(ref)
+        topics = _ref_topics(config, ref, bf)
+        actions = list(config.get("action_topics") or []) if export_format in ("lerobot", "rlds") else []
+        if skip_undecodable and (undecodable := bf.undecodable_topics([*topics, *actions])):
+            left_out = {t.topic for t in undecodable}
+            topics = [t for t in topics if t not in left_out]
+            actions = [t for t in actions if t not in left_out]
+            if not topics:
+                raise UndecodableTopicError(undecodable)
+            logger.warning("Left out %s of %s: the message type can't be decoded.",
+                           ", ".join(sorted(left_out)), Path(ref["path"]).name)
+        topics = check_export(bf, topics, export_format, config.get("downsample_hz"))
+        check_topics(bf, actions)
+        topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
+        if anchor and export_format != "lerobot" and len(topics) > 1 and anchor not in topics:
+            raise ValueError(
+                f"The version syncs to {anchor}, which isn't one of the topics it takes from "
+                f"{ref['path']} ({', '.join(topics)}), so nothing was exported. Create a "
+                f"version with that topic in it, or another anchor."
+            )
+        episodes.append((bf, topics))
+    return episodes
+
+
+def _files_of_an_older_export(folder: Path, config: dict[str, Any]) -> list[str]:
+    """What an export of this version from before 0.10.0, which kept no
+    listing, wrote into its folder: the files that still have the hash its
+    ``manifest.json`` gives, and the three it wrote after them unless
+    someone changed those later."""
+    from resurrector.core.output_folder import read_listing
+
+    if read_listing(folder):
+        return []
+    try:
+        bags = json.loads((folder / "dataset_config.json").read_text(encoding="utf-8"))["config"]["bag_refs"]
+        if [b["path"] for b in bags] != [b["path"] for b in config["bag_refs"]]:
+            return []  # a dataset of this name with other bags
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        ours = [
+            name for name, sha in manifest.items()
+            if (folder / name).is_file() and _file_sha256(folder / name) == sha
+        ]
+        written = (folder / "manifest.json").stat().st_mtime
+        return ours + [n for n in _RECORD_FILES
+                       if (folder / n).is_file() and abs((folder / n).stat().st_mtime - written) < 60]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return []
+
+
+def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """The settings a version's export uses, from those it was made with, and
+    what to tell the user about them.
+
+    They are the same, but for a version made before 0.10.0. That one exports
+    what 0.9.0 exported from it, which
+
+    - matched ``nearest`` within 50 ms and to the topic with the most
+      messages, whatever tolerance and anchor were recorded,
+    - gave ``interpolate`` the first or last value outside a topic's time,
+      except in a topic of over a million messages (:func:`_boundary`),
+    - used a time range only if it had both ends and didn't start at 0, and
+      left out a message at its very end,
+    - gave every bag of a LeRobot version the version's topics, and rounded
+      its rate to a whole number.
+    """
+    if "action_topics" in recorded:  # 0.10.0 or later made it
+        return recorded, []
+    config = json.loads(json.dumps(recorded))
+    lerobot = config.get("export_format") == "lerobot"
+    ignored, notes = [], []
+    if (sync := config.get("sync_config")) and not lerobot:
+        if sync.get("tolerance_ms") not in (None, 50):
+            ignored.append(f"the sync tolerance of {sync['tolerance_ms']:g} ms")
+        if sync.get("anchor"):
+            ignored.append(f"the anchor {sync['anchor']}")
+        sync.update(tolerance_ms=None, anchor=None)
+        sync["boundary"] = "hold"
+    for ref in config["bag_refs"]:
+        name = Path(ref["path"]).name
+        if ref.get("start_time") and ref.get("end_time"):
+            ref["end_excluded"] = True
+        elif any(ref.get(k) not in (None, "") for k in ("start_time", "end_time")):
+            ignored.append(f"the time range of {name}")
+            ref.update(start_time=None, end_time=None)
+        if lerobot and ref.get("topics") and ref["topics"] != config.get("topics"):
+            ignored.append(f"the topics given for {name}")
+            ref["topics"] = None
+    if ignored:
+        notes.append(f"0.9.0 didn't apply {', '.join(ignored)}, so this export doesn't either: make a new version "
+                     f"for that.")
+    if config.get("downsample_hz") and lerobot:
+        config["downsample_hz"] = round(config["downsample_hz"]) or config["downsample_hz"]
+    elif config.get("downsample_hz"):
+        notes.append("Downsampling now keeps each topic's last message, so there can be a row more.")
+    return config, notes
+
+
+def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", list[str]]]) -> str:
+    """What ``interpolate`` does outside a topic's time (see :func:`_settings_used`)."""
+    from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD
+
+    if not sync_cfg or sync_cfg["method"] != "interpolate" or "boundary" not in sync_cfg:
+        return "null"
+    # 0.9.0 held the edges in its eager engine only.
+    large = any(t.message_count > LARGE_TOPIC_THRESHOLD and t.name in topics
+                for bf, topics in episodes for t in bf._recorded.topics)
+    return "null" if large else sync_cfg["boundary"]
 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:

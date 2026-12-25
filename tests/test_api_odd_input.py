@@ -1,0 +1,192 @@
+"""Whatever a request holds, the answer names what's wrong with it.
+
+Before: a time of 1e300 s, a null character in a path, a bag ID of "abc" or a
+page 10**20 bags in were each a 500, "Something went wrong in the dashboard",
+and one frame request with a big width filled the computer's memory.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import struct
+
+import pytest
+from fastapi.testclient import TestClient
+from mcap.writer import Writer
+from PIL import Image
+
+from resurrector.dashboard.api import app
+from resurrector.ingest import indexer
+from tests.fixtures.ros2_definitions import DEFINITIONS
+from tests.test_images import raw_msg
+
+START = 1_700_000_000 * 10**9
+HUGE = 10**30
+
+
+@pytest.fixture(scope="module")
+def folder(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("odd")
+    image = "sensor_msgs/msg/Image"
+    with open(folder / "run.mcap", "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="test")
+        number = w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data\n")
+        whole = w.register_schema("std_msgs/msg/Int64", "ros2msg", b"int64 data\n")
+        ramp, _, big = (w.register_channel(t, "cdr", s) for t, s in (
+            ("/ramp", number), ("/none", number), ("/big", whole)))
+        cam = w.register_channel("/cam", "cdr", w.register_schema(image, "ros2msg", DEFINITIONS[image].encode()))
+        for i in range(100):
+            t = START + i * 10**8
+            w.add_message(ramp, t, b"\0\1\0\0" + struct.pack("<d", i), t)
+            w.add_message(big, t, b"\0\1\0\0" + struct.pack("<q", 2**62 + i), t)
+        w.add_message(cam, START, raw_msg("rgb8", bytes(3 * 2 * 1000), 6, h=1000, w=2), START)
+        w.finish()
+    return folder
+
+
+@pytest.fixture
+def client(folder, tmp_path, monkeypatch):
+    monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", f"{folder}:{tmp_path}")
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.post("/api/scan", params={"path": str(folder)}).json()["indexed"] == 1
+    return client
+
+
+def send(client, method, url, body=None):
+    # As text: json= refuses the NaN and infinity a script can send.
+    kw = {} if body is None else {"content": json.dumps(body), "headers": {"content-type": "application/json"}}
+    r = client.request(method, url, **kw)
+    return r.status_code, r.text
+
+
+@pytest.mark.parametrize("url, status", [
+    ("/api/bags?limit=99999999999999999999", 422),
+    ("/api/bags?offset=99999999999999999999", 422),
+    (f"/api/bags/{HUGE**2}", 404),
+    ("/api/bags/1/topics/ramp?limit=-5", 422),
+    ("/api/bags/1/topics/ramp?start_sec=nan", 400),
+    ("/api/bags/1/topics/ramp?start_sec=-1&end_sec=-1e300", 400),
+    ("/api/bags/1/sync?topics=/ramp,/big&tolerance_ms=nan", 400),
+    ("/api/bags/1/density?topic=/nope", 404),
+    ("/api/bags/1/scene/pointcloud?topic=/ramp", 400),
+    ("/api/bags/1/topics/cam/frame/0?width=0", 422),
+    ("/api/bags/1/topics/cam/frame/0?width=-5", 422),
+    ("/api/bags/1/topics/cam/frame/0?width=1000000", 422),
+    ("/api/scene/urdf?path=a%00b", 400),
+])
+def test_a_value_that_makes_no_sense_is_refused(client, url, status):
+    got, text = send(client, "GET", url)
+    assert (got, "Something went wrong" in text) == (status, False), text
+
+
+@pytest.mark.parametrize("url, rows", [
+    ("/api/bags/1/topics/ramp?end_sec=1e300", 100),
+    ("/api/bags/1/topics/ramp?start_sec=-1e300", 100),
+    ("/api/bags/1/topics/ramp?start_sec=1e300", 0),
+    ("/api/bags/1/sync?topics=/ramp,/big&tolerance_ms=1e300", 100),
+    ("/api/bags/1/sync?topics=/ramp,/big&tolerance_ms=inf", 100),
+])
+def test_a_time_far_past_the_bag_is_its_end(client, url, rows):
+    r = client.get(url)
+    assert (r.status_code, r.json()["total"], len(r.json()["data"])) == (200, rows, rows)
+
+
+@pytest.mark.parametrize("url, good, odd", [
+    ("/api/transforms/preview", {"bag_id": 1, "topic": "/ramp", "column": "data", "op": "derivative"}, [
+        {"bag_id": "abc"}, {"bag_id": [1]}, {"bag_id": True}, {"max_points": "abc"}, {"max_points": 2},
+        {"max_points": 1.5}, {"params": [1]}, {"op": "moving_average", "params": {"window": "abc"}},
+        {"op": "moving_average", "params": {"window": 0}}, {"op": "shift", "params": {"periods": None}},
+        {"op": "scale", "params": {"factor": [1]}}, {"topic": "/none"}]),
+    ("/api/compare/topics", {"bag_ids": [1, 1], "topic": "/ramp"}, [
+        {"bag_ids": ["abc", 1]}, {"bag_ids": [[1], 1]}, {"offsets_sec": 5}, {"offsets_sec": [1]},
+        {"offsets_sec": [None, 1]}, {"offsets_sec": [1e300, 1]}, {"labels": 5}, {"labels": ["a"]},
+        {"labels": [1, 2]}, {"max_points_per_bag": "abc"}, {"max_points_per_bag": 0}]),
+    ("/api/bags/1/annotations", {"text": "x", "t_sec": 1}, [
+        {"t_sec": 1e30}, {"t_sec": -1e10}, {"t_sec": "abc"}, {"timestamp_ns": 2**63}, {"timestamp_ns": -1}]),
+    ("/api/system/generate-demo-bag", {"name": "d", "duration_sec": 0.5}, [
+        {"duration_sec": "abc"}, {"duration_sec": None}, {"duration_sec": float("nan")}, {"duration_sec": [1]},
+        {"name": "x" * 3000}, {"name": "a\0b"}]),
+    ("/api/bags/1/trim", {"start_sec": 0, "end_sec": 1, "topics": ["/ramp"], "format": "csv"}, [
+        {"output_path": "a\0b"}]),
+    ("/api/jobs/scan", {}, [{"path": "a\0b"}]),
+    ("/api/decoders", {}, [{"path": "a\0b"}]),
+])
+def test_an_odd_field_in_a_body_is_a_400(client, url, good, odd):
+    for change in odd:
+        status, text = send(client, "POST", url, {**good, **change})
+        assert (status, "Something went wrong" in text) == (400, False), (change, status, text)
+
+
+def test_what_is_wrong_is_named(client):
+    def detail(url, body):
+        return client.post(url, json=body).json()["detail"]
+
+    preview = {"bag_id": 1, "topic": "/ramp", "column": "data", "op": "moving_average"}
+    assert detail("/api/transforms/preview", {**preview, "max_points": 1}) == (
+        "'max_points' must be a whole number from 3 to 1,000,000.")
+    assert detail("/api/transforms/preview", {**preview, "params": {"window": "abc"}}) == (
+        "window must be a whole number, got 'abc'.")
+    assert detail("/api/transforms/preview", {**preview, "topic": "/none"}) == "/none has no messages in this bag."
+    assert detail("/api/compare/topics", {"bag_ids": [1], "topic": "/ramp", "offsets_sec": [1, 2]}) == (
+        "'offsets_sec' must be a list with a number of seconds for each bag")
+
+
+@pytest.mark.parametrize("params", [
+    {"op": "moving_average", "params": {"window": HUGE}}, {"op": "shift", "params": {"periods": HUGE}},
+    {"op": "shift", "params": {"periods": -HUGE}},
+])
+def test_a_transform_over_more_than_the_topic_has_no_values(client, params):
+    r = client.post("/api/transforms/preview", json={"bag_id": 1, "topic": "/ramp", "column": "data", **params})
+    assert r.status_code == 200 and not any(v for row in r.json()["head"] for k, v in row.items() if k != "t_sec")
+
+
+@pytest.mark.parametrize("name", ["a\0.mcap", "x" * 400 + ".mcap"])
+def test_an_upload_needs_a_name_a_file_can_have(client, tmp_path, name):
+    r = client.post("/api/bags/upload", params={"filename": name}, content=b"junk")
+    assert r.status_code == 400 and "The file's name" in r.json()["detail"]
+    assert not (tmp_path / "home" / "uploads").exists()
+
+
+def test_an_export_faster_than_the_recording_keeps_every_message(client, tmp_path):
+    for hz in ("1e9", "1e300"):
+        r = client.post("/api/bags/1/export", params={
+            "topics": "/ramp", "format": "csv", "output_dir": str(tmp_path / hz), "downsample_hz": hz})
+        assert r.status_code == 200, r.text
+        assert len(next((tmp_path / hz).glob("*.csv")).read_text().splitlines()) == 101
+
+
+def test_a_frame_never_grows_past_the_largest_side(client):
+    # 2 x 1000 pixels at a width of 4096 would be 2 million rows: 25 GB.
+    r = client.get("/api/bags/1/topics/cam/frame/0?width=4096")
+    assert r.status_code == 200 and Image.open(io.BytesIO(r.content)).size == (8, 4096)
+
+
+def test_a_synced_table_says_what_it_rounds_and_leaves_out(client):
+    """Would have caught: no "notes" where an export of the same table has them."""
+    rounded = client.get("/api/bags/1/sync", params={"topics": "/ramp,/big"}).json()  # /ramp is the anchor
+    assert any(n.startswith("/big has integers") and "rounds them" in n for n in rounded["notes"]), rounded["notes"]
+    left_out = client.get("/api/bags/1/sync", params={"topics": "/ramp,/none"}).json()
+    assert left_out["total"] == 100 and any(n.startswith("/none has no messages") for n in left_out["notes"])
+    nothing = client.get("/api/bags/1/sync", params={"topics": "/none"}).json()
+    assert (nothing["total"], nothing["data"], nothing["columns"]) == (0, [], ["timestamp_ns"])
+    assert nothing["notes"] == ["None of the topics (/none) has a message in this range, so the synced table is empty."]
+
+
+def test_an_id_no_index_can_hold_is_not_there(client, tmp_path):
+    index = indexer.BagIndex(tmp_path / "home" / "index.db")
+    try:
+        assert index.get_bag(HUGE) is None and index.get_bag(1) is not None
+    finally:
+        index.close()
+
+
+def test_statistics_give_huge_integers_as_recorded(client):
+    """Would catch: 4611686018427388000 as the lowest of a field that starts at ...387904."""
+    [big] = client.get("/api/bags/1/stats?topic=/big").json()["fields"]
+    assert big["exact"] == {"min": str(2**62), "max": str(2**62 + 99)}
+    [ramp] = client.get("/api/bags/1/stats?topic=/ramp").json()["fields"]
+    assert (ramp["exact"], ramp["min"], ramp["max"]) == ({}, 0, 99)

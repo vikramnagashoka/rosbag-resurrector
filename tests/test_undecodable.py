@@ -12,8 +12,10 @@ import logging
 import struct
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
+from mcap.reader import make_reader
 from mcap.writer import Writer
 
 import resurrector
@@ -22,6 +24,7 @@ from resurrector.core.exceptions import EmptyExportError
 from resurrector.core.export import Exporter
 from resurrector.ingest import custom_decoders
 from resurrector.ingest.parser import flatten_into, parse_bag, unregister_decoder
+from resurrector.ingest.standard_msgs import STANDARD_TYPES
 from tests.fixtures.undecodable_bag import (
     FRAME_ID, GIZMO_TYPE, gizmo_values, write_msg_folder, write_undecodable_bag,
 )
@@ -125,9 +128,12 @@ class TestExport:
         assert "skip_undecodable=True" in str(exc.value)
         assert not out.exists()
 
-    def test_skip_exports_the_rest(self, bag, tmp_path):
-        out = BagFrame(bag).export(output=str(tmp_path / "out"), skip_undecodable=True)
-        assert sorted(p.name for p in Path(out).iterdir()) == ["widget.parquet"]
+    def test_skip_exports_the_rest(self, bag, tmp_path, caplog):
+        # Would have caught: the warning the docstring promises logged at INFO, where nobody sees it.
+        with caplog.at_level(logging.WARNING, "resurrector"):
+            out = BagFrame(bag).export(output=str(tmp_path / "out"), skip_undecodable=True)
+        assert [p.name for p in Path(out).glob("[!.]*")] == ["widget.parquet"]
+        assert "Left out /gizmo: the message type can't be decoded" in caplog.text
 
     def test_skip_with_nothing_left_raises(self, bag, tmp_path):
         with pytest.raises(UndecodableTopicError):
@@ -176,7 +182,8 @@ class TestLoadMsgFolder:
         (d / "Gizmo.msg").write_text("acme_msgs/Part part\nfloat64 x\nint32 n\n")
         load_decoders(tmp_path / "ws2")
         (t,) = BagFrame(bag).undecodable_topics()
-        assert "definition of acme_msgs/Part is missing" in t.reason
+        assert t.reason == ("the definition of acme_msgs/Part is missing, a type it uses: "
+                            "load the folder of the acme_msgs package")
 
     def test_completes_an_embedded_definition_missing_a_type(self, tmp_path):
         # The bag's own definition names acme_msgs/Part but leaves it out.
@@ -203,6 +210,94 @@ class TestLoadMsgFolder:
         with pytest.raises(error):
             load_decoders(make(tmp_path))
         assert custom_decoders.loaded_paths() == []
+
+
+class TestStandardTypes:
+    """Would have caught: "definition of std_msgs/Header is missing" for a workspace's own .msg
+    files, on a machine without the ROS install that has it."""
+
+    @staticmethod
+    def rig():
+        """A type with one field of every standard type, its bytes as rosbags writes them with
+        its own definitions, and the values in field order."""
+        typesys = pytest.importorskip("rosbags.typesys")
+        store = typesys.get_typestore(typesys.Stores.ROS2_HUMBLE)
+        fields = [name.replace("/", "/msg/") for name in STANDARD_TYPES]
+        text = "".join(f"{t} f{i}\n" for i, t in enumerate(fields))
+        store.register(typesys.get_types_from_msg(text, "acme_msgs/msg/Rig"))
+        values = []
+
+        def make(node):
+            kind, arg = int(node[0]), node[1]
+            if kind == 1 and arg[0] == "string":
+                values.append(f"frame{len(values)}")
+                return values[-1]
+            if kind == 1:
+                values.append(len(values) + (0.5 if arg[0].startswith("float") else 0))
+                return values[-1]
+            if kind == 2:
+                return build(arg)
+            n = arg[1] or 2  # a sequence gets two
+            items = [make(arg[0]) for _ in range(n)]
+            return np.array(items, dtype=arg[0][1][0]) if int(arg[0][0]) == 1 else items
+
+        def build(name):
+            return store.types[name](**{field: make(node) for field, node in store.fielddefs[name][1]})
+
+        message = build("acme_msgs/msg/Rig")
+        return text, bytes(store.serialize_cdr(message, "acme_msgs/msg/Rig")), values
+
+    def test_every_value_is_the_one_written(self, tmp_path):
+        text, payload, values = self.rig()
+        d = tmp_path / "ws" / "acme_msgs" / "msg"
+        d.mkdir(parents=True)
+        (d / "Rig.msg").write_text(text)
+        load_decoders(tmp_path / "ws")
+        bag = _bag_with(tmp_path, "acme_msgs/msg/Rig", "ros2idl", b"module acme_msgs {};", payload)
+
+        def leaves(v):
+            if isinstance(v, dict):
+                return [x for item in v.values() for x in leaves(item)]
+            return [x for item in v for x in leaves(item)] if isinstance(v, (list, tuple)) else [v]
+
+        (first, *_) = parse_bag(bag).read_messages()
+        assert len(values) > 300 and leaves(first.data) == values
+
+    def test_they_are_the_same_in_every_ros2_release(self):
+        typesys = pytest.importorskip("rosbags.typesys")
+        for store in (typesys.get_typestore(s) for s in typesys.Stores if s.value.startswith("ros2_")):
+            for name, text in STANDARD_TYPES.items():
+                ours = typesys.get_types_from_msg(text, name)
+                for full, (_, fields) in ours.items():
+                    assert fields == store.fielddefs[full][1], (store, full)
+
+    def test_a_bag_with_only_that_topic(self, tmp_path, msg_dir):
+        bag = write_undecodable_bag(tmp_path / "both.mcap", n=20)
+        alone = tmp_path / "alone.mcap"
+        with open(bag, "rb") as src, open(alone, "wb") as out:
+            w = Writer(out)
+            w.start(profile="ros2")
+            channel = w.register_channel("/gizmo", "cdr", w.register_schema(GIZMO_TYPE, "ros2idl", b"module {};"))
+            for _, ch, m in make_reader(src).iter_messages(topics=["/gizmo"]):
+                w.add_message(channel, log_time=m.log_time, publish_time=m.publish_time, data=m.data)
+            w.finish()
+        load_decoders(msg_dir)
+        df = BagFrame(alone)["/gizmo"].to_polars()
+        assert [(x, n) for x, n in zip(df["x"], df["n"])] == [gizmo_values(i) for i in range(20)]
+        assert set(df["header.frame_id"]) == {FRAME_ID}
+
+    def test_the_bags_and_the_users_own_come_first(self, tmp_path):
+        holder = {"acme_msgs/Holder": "geometry_msgs/Point p\n"}
+        built = custom_decoders.definition_for("acme_msgs/msg/Holder", lambda: holder)
+        assert STANDARD_TYPES["geometry_msgs/Point"] in built
+        d = tmp_path / "ws" / "geometry_msgs" / "msg"
+        d.mkdir(parents=True)
+        (d / "Point.msg").write_text("float32 across\n")
+        load_decoders(tmp_path / "ws")
+        built = custom_decoders.definition_for("acme_msgs/msg/Holder", lambda: holder)
+        assert "float32 across" in built and "float64 x" not in built
+        holder["geometry_msgs/Point"] = "float32 recorded\n"
+        assert custom_decoders.definition_for("acme_msgs/msg/Holder", lambda: holder) is None  # nothing to add
 
 
 class TestLoadPythonFile:

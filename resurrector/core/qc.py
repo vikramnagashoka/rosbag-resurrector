@@ -25,12 +25,18 @@ a console table OR serialized as JSON for CI use.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Sequence
 
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.bag_text import rates_apart, short_names
+from resurrector.core.contract import most_have_a_typical_rate
+from resurrector.core.exceptions import bag_problem
+from resurrector.core.paths import user_path
+from resurrector.ingest.health_check import HealthConfig, HealthIssue
 from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.scanner import _log_unreadable, bags_at, is_bag_path
 
 
 Severity = Literal["info", "warning", "error"]
@@ -64,6 +70,12 @@ class BagQCResult:
     message_count: int
     n_topics: int
     issues: list[QCIssue] = field(default_factory=list)
+    # The same with one line per topic and check, for the console: a topic
+    # with 80 gaps has 80 issues.
+    lines: list[QCIssue] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.lines = self.lines or list(self.issues)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +93,7 @@ class QCReport:
     """Full QC report — per-bag + cross-bag findings."""
     bags: list[BagQCResult] = field(default_factory=list)
     fleet_issues: list[QCIssue] = field(default_factory=list)
+    ignored_topics: list[str] = field(default_factory=list)  # those of run_qc's ignore_topics that a bag has
     # Populated only when run_qc(..., detect_anomalies=True). Holds the
     # ranked "most suspicious bag" list from the relative outlier pass.
     anomaly_ranking: list[dict[str, Any]] = field(default_factory=list)
@@ -115,6 +128,7 @@ class QCReport:
                 "n_errors": self.n_errors,
                 "n_warnings": self.n_warnings,
             },
+            **({"ignored_topics": self.ignored_topics} if self.ignored_topics else {}),
         }
 
     def to_json(self, indent: int | None = 2) -> str:
@@ -126,9 +140,15 @@ class QCReport:
 # ---------------------------------------------------------------------------
 
 
-def qc_single_bag(bag_path: str | Path) -> BagQCResult:
-    """Run QC on one bag. Wraps health_report + adds bag-level checks."""
-    bag_path = Path(bag_path)
+def qc_single_bag(
+    bag_path: str | Path, health: Callable[[BagFrame], Any] | None = None,
+    ignore_topics: Sequence[str] = (),
+) -> BagQCResult:
+    """Run QC on one bag. Wraps health_report + adds bag-level checks.
+
+    ``health``, ``ignore_topics``: see :func:`run_qc`.
+    """
+    bag_path = user_path(bag_path)
     if not bag_path.exists():
         # Encode the missing-file as an issue rather than raising — fleet
         # QC continues with the other bags.
@@ -147,11 +167,9 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
             )],
         )
 
-    issues: list[QCIssue] = []
-
     try:
         bf = BagFrame(bag_path)
-        report = bf.health_report()
+        report = bf.health_report(HealthConfig(ignore_topics=ignore_topics)) if health is None else health(bf)
         meta = bf.metadata
     except Exception as e:
         return BagQCResult(
@@ -165,7 +183,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
                 code="bag_unreadable",
                 bag=str(bag_path),
                 topic=None,
-                message=f"Could not open bag: {type(e).__name__}: {e}",
+                message=f"Could not read the bag: {bag_problem(e)}",
             )],
         )
 
@@ -173,7 +191,7 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
     # health report exposes a flat issues list at the top level plus
     # per-topic TopicHealth entries — we convert the flat list since
     # it dedupes already.
-    for issue in report.issues:
+    def converted(issue: HealthIssue) -> QCIssue:
         # HealthIssue.severity is a Severity enum with values "info",
         # "warning", "error" — the strings already match our typing.
         sev_value = (
@@ -184,13 +202,15 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
         sev: Severity = sev_value if sev_value in (
             "info", "warning", "error",
         ) else "warning"
-        issues.append(QCIssue(
+        return QCIssue(
             severity=sev,
             code=issue.check_name,
             bag=str(bag_path),
             topic=issue.topic,
             message=issue.message,
-        ))
+        )
+
+    issues: list[QCIssue] = []  # what the health report doesn't check
 
     # Empty bag check
     if meta.message_count == 0:
@@ -218,7 +238,10 @@ def qc_single_bag(bag_path: str | Path) -> BagQCResult:
         duration_sec=meta.duration_sec,
         message_count=meta.message_count,
         n_topics=len(meta.topics),
-        issues=issues,
+        # An empty bag has just the one issue from above.
+        issues=[converted(i) for i in report.issues if meta.message_count] + issues,
+        # A caller's own health result has no such lines; it reads the issues.
+        lines=[] if health else [converted(i) for i in report.issues_by_check() if meta.message_count] + issues,
     )
 
 
@@ -298,18 +321,18 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     """Find topics whose recording rate differs >50% from the cross-bag median."""
     if len(bag_metas) < 2:
         return []
-    # topic_name -> list of (bag_path, frequency_hz)
-    rates: dict[str, list[tuple[str, float]]] = {}
+    # topic_name -> list of (bag_path, the topic there)
+    rates: dict[str, list[tuple[str, Any]]] = {}
     for path, meta in bag_metas:
         for ti in meta.topics:
             if ti.frequency_hz is not None and ti.frequency_hz > 0:
-                rates.setdefault(ti.name, []).append((path, ti.frequency_hz))
+                rates.setdefault(ti.name, []).append((path, ti))
 
     issues: list[QCIssue] = []
     for topic, observations in rates.items():
-        if len(observations) < 2:
+        if len(observations) < 2 or not most_have_a_typical_rate([ti for _, ti in observations]):
             continue
-        sorted_rates = sorted(r for _, r in observations)
+        sorted_rates = sorted(ti.frequency_hz for _, ti in observations)
         n = len(sorted_rates)
         median = (
             sorted_rates[n // 2]
@@ -317,16 +340,18 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
         )
         if median <= 0:
             continue
-        for path, hz in observations:
+        for path, ti in observations:
+            hz = ti.frequency_hz
             deviation = abs(hz - median) / median
             if deviation > _RATE_DRIFT_THRESHOLD:
+                rate, usual = rates_apart(hz, median)
                 issues.append(QCIssue(
                     severity="warning",
                     code="rate_anomaly",
                     bag=path, topic=topic,
                     message=(
-                        f"Frequency {hz:.1f} Hz deviates {deviation * 100:.0f}% "
-                        f"from cross-bag median {median:.1f} Hz "
+                        f"Frequency {rate} Hz deviates {deviation * 100:.0f}% "
+                        f"from cross-bag median {usual} Hz "
                         f"(across {n} bags)"
                     ),
                 ))
@@ -334,52 +359,93 @@ def _check_rate_anomaly(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
 
 
 def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
-    """Detect time gaps + overlaps between sequential bags (sorted by start time)."""
-    if len(bag_metas) < 2:
-        return []
-    sorted_meta = sorted(bag_metas, key=lambda pm: pm[1].start_time_ns)
+    """The times no bag covers, and the bags that cover the same time.
+
+    Goes through the bags by start time. A gap is what lies between the
+    latest end so far and the next start, whichever bag that end belongs to.
+    A bag that overlaps several earlier ones is one issue, about the longest
+    overlap: 100 bags of one simulated clock are 99 issues, not 4,950.
+    """
+    # A bag without messages covers no time; its start and end say 1970.
+    bags = sorted(((m.start_time_ns, m.end_time_ns, p) for p, m in bag_metas if m.message_count))
+    names = short_names(p for _, _, p in bags)  # robots reuse file names
     issues: list[QCIssue] = []
-    for prev, curr in zip(sorted_meta, sorted_meta[1:]):
-        prev_end_ns = prev[1].end_time_ns
-        curr_start_ns = curr[1].start_time_ns
-        gap_sec = (curr_start_ns - prev_end_ns) / 1e9
+    running: list[tuple[int, str]] = []  # (end, path) of the earlier bags that go on past this one's start
+    latest: tuple[int, str] | None = None
+    for start, end, path in bags:
+        gap_sec = (start - latest[0]) / 1e9 if latest else 0
         if gap_sec > 0:
-            sev: Severity = "info" if gap_sec < 60 else "warning"
             issues.append(QCIssue(
-                severity=sev,
+                severity="info" if gap_sec < 60 else "warning",
                 code="coverage_gap",
                 bag=None, topic=None,
-                message=(
-                    f"Gap of {gap_sec:.1f}s between {Path(prev[0]).name} and "
-                    f"{Path(curr[0]).name}"
-                ),
+                message=f"Gap of {gap_sec:.1f}s between {names[latest[1]]} and {names[path]}",
             ))
-        elif gap_sec < 0:
+        running = [(e, p) for e, p in running if e > start]
+        if running and end > start:
+            length, other = max(((min(end, e) - start, p) for e, p in running), key=lambda o: o[0])
+            more = f". {names[path]} overlaps {len(running)} earlier bags" if len(running) > 1 else ""
             issues.append(QCIssue(
                 severity="warning",
                 code="coverage_overlap",
                 bag=None, topic=None,
                 message=(
-                    f"Overlap of {-gap_sec:.1f}s between {Path(prev[0]).name} and "
-                    f"{Path(curr[0]).name} — bags share a wall-clock window"
+                    f"Overlap of {length / 1e9:.1f}s between {names[other]} and "
+                    f"{names[path]} — bags share a wall-clock window{more}"
                 ),
             ))
+        running.append((end, path))
+        latest = max(latest or running[-1], running[-1], key=lambda e: e[0])
     return issues
+
+
+def bag_files(bags: list[str | Path]) -> list[Path]:
+    """The bags :func:`run_qc` checks: ``bags``, with every bag under a folder
+    in the folder's place, as ``resurrector scan`` finds them."""
+    files: list[Path] = []
+    for b in bags:
+        p = user_path(b)
+        if not p.is_dir():
+            files.append(p)
+            continue
+        unread: list[Path] = []  # listed too: the check says what's wrong with each
+
+        def skipped(path: Path, error: OSError) -> None:
+            if is_bag_path(path):
+                unread.append(path)
+            else:
+                _log_unreadable(path, error)
+
+        found = bags_at(p, skipped)
+        files.extend(sorted({*found, *unread}))
+    return files
 
 
 def run_qc(
     bags: list[str | Path],
     detect_anomalies: bool = False,
+    progress: Callable[[Path, int], None] | None = None,
+    health: Callable[[BagFrame], Any] | None = None,
+    ignore_topics: Sequence[str] = (),
 ) -> QCReport:
     """Run bag-side QC across N bags.
 
     Args:
         bags: List of bag paths (or directory paths — directories are
-            recursed for .mcap files).
+            recursed for bags in every format).
         detect_anomalies: When True, additionally run the relative
             cross-bag outlier pass (``resurrector.core.anomaly``) and
             attach its issues + ranked "most suspicious bag" list. No-op
             for fewer than 3 bags.
+        progress: Called with each bag's path and position before it is
+            checked. An exception it raises stops the run.
+        health: Called instead of ``BagFrame.health_report()``, for a
+            caller with a cached report or progress of its own. Returns
+            an object with ``score`` and ``issues``. An exception it raises
+            counts as a bag that can't be read.
+        ignore_topics: Topics to leave out of every check, such as one that
+            publishes only on events. A caller's own ``health`` has to leave
+            them out itself.
 
     Returns:
         :class:`QCReport` with per-bag results + fleet-level findings.
@@ -388,27 +454,29 @@ def run_qc(
     `bag_missing`/`bag_unreadable` issues so a partial fleet still yields
     a useful report.
     """
-    # Resolve directories to lists of bag paths
-    resolved: list[Path] = []
-    for b in bags:
-        p = Path(b)
-        if p.is_dir():
-            resolved.extend(sorted(p.rglob("*.mcap")))
-        else:
-            resolved.append(p)
+    HealthConfig(ignore_topics=ignore_topics)  # refuses one string, before every bag does
+    resolved = bag_files(bags)
 
     # Per-bag QC
-    bag_results = [qc_single_bag(p) for p in resolved]
+    bag_results = []
+    for i, p in enumerate(resolved):
+        if progress is not None:
+            progress(p, i)
+        bag_results.append(qc_single_bag(p, health, ignore_topics))
 
     # Cross-bag QC — only on bags that opened cleanly
     bag_metas: list[tuple[str, Any]] = []
-    for p in resolved:
+    ignored: set[str] = set()
+    for p, result in zip(resolved, bag_results):
+        if any(i.code in ("bag_missing", "bag_unreadable") for i in result.issues):
+            continue
         try:
             parser = parse_bag(p)
             meta = parser.get_metadata()
-            bag_metas.append((str(p), meta))
         except Exception:
             continue
+        ignored |= {ti.name for ti in meta.topics if ti.name in ignore_topics}
+        bag_metas.append((str(p), replace(meta, topics=[ti for ti in meta.topics if ti.name not in ignored])))
 
     fleet_issues: list[QCIssue] = []
     fleet_issues.extend(_check_schema_drift(bag_metas))
@@ -416,7 +484,7 @@ def run_qc(
     fleet_issues.extend(_check_rate_anomaly(bag_metas))
     fleet_issues.extend(_check_coverage_gaps(bag_metas))
 
-    report = QCReport(bags=bag_results, fleet_issues=fleet_issues)
+    report = QCReport(bags=bag_results, fleet_issues=fleet_issues, ignored_topics=sorted(ignored))
 
     if detect_anomalies:
         # Imported lazily so the QC fast path doesn't pull the anomaly

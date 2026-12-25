@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 
+from resurrector.core.paths import user_path
+
 
 _TF_SCHEMA = """\
 geometry_msgs/TransformStamped[] transforms
@@ -152,7 +154,7 @@ def generate_scene_bag(output_path: str | Path) -> Path:
 
     from resurrector.demo.sample_bag import _atomic_output
 
-    output_path = Path(output_path)
+    output_path = user_path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     base_ns = 1_700_000_000_000_000_000
 

@@ -21,7 +21,10 @@ Covers:
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import types
@@ -30,6 +33,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from resurrector.core import hidden_folder
+from resurrector.core.exceptions import FolderInUseError, NotADatasetError, PublishError
 from resurrector.core.publish import (
     PublishResult,
     build_dataset_card,
@@ -84,7 +89,6 @@ class TestBuildDatasetCard:
         assert card.startswith("---\n")
         # frontmatter closes before the body
         assert card.count("---") >= 2
-        assert "license: apache-2.0" in card
         assert "task_categories:" in card
 
     def test_includes_repo_name_and_overview(self, dataset_dir):
@@ -332,12 +336,17 @@ class TestTopicsNone:
 
 
 class _FakeHub:
-    """Stand-in ``huggingface_hub`` module that records HfApi calls."""
+    """Stand-in ``huggingface_hub`` module that records HfApi calls and keeps
+    the repo's files (``repo``: path -> bytes) as the Hub would."""
 
     def __init__(self, existing_tags=()):
         self.calls: list[tuple[str, dict]] = []
         self.existing_tags = list(existing_tags)
+        self.repo: dict[str, bytes] = {".gitattributes": b"*.parquet filter=lfs"}
         hub = self
+
+        def matches(name, patterns):
+            return any(fnmatch.fnmatch(name, p) for p in patterns or ())
 
         class HfApi:
             def __init__(self, token=None):
@@ -348,6 +357,25 @@ class _FakeHub:
 
             def upload_folder(self, **kw):
                 hub.calls.append(("upload_folder", kw))
+                root = Path(kw["folder_path"])
+                files = {f.relative_to(root).as_posix(): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+                files = {n: b for n, b in files.items() if not matches(n, kw["ignore_patterns"])}
+                hub.repo = {n: b for n, b in hub.repo.items() if not matches(n, kw.get("delete_patterns"))} | files
+
+            def upload_file(self, **kw):
+                hub.calls.append(("upload_file", kw))
+                hub.repo[kw["path_in_repo"]] = kw["path_or_fileobj"]
+
+            def list_repo_tree(self, repo_id, **kw):
+                assert kw == {"recursive": True, "repo_type": "dataset"}
+                yield types.SimpleNamespace(path="a-folder", tree_id="0")
+                for name, data in hub.repo.items():
+                    yield types.SimpleNamespace(path=name, blob_id=hashlib.sha1(data).hexdigest(), size=len(data))
+
+            def hf_hub_download(self, repo_id, filename, **kw):
+                at = Path(hub.downloads.name) / filename
+                at.write_bytes(hub.repo[filename])
+                return str(at)
 
             def list_repo_refs(self, repo_id, **kw):
                 hub.calls.append(("list_repo_refs", {"repo_id": repo_id, **kw}))
@@ -361,6 +389,7 @@ class _FakeHub:
             def create_tag(self, repo_id, **kw):
                 hub.calls.append(("create_tag", {"repo_id": repo_id, **kw}))
 
+        self.downloads = tempfile.TemporaryDirectory()
         self.module = types.ModuleType("huggingface_hub")
         self.module.HfApi = HfApi
 
@@ -399,6 +428,7 @@ class TestLeRobotVersionTag:
             (p / "dataset_config.json").write_text(json.dumps({
                 "config": {"export_format": "parquet"}, "metadata": {},
             }))
+            (p / "imu.parquet").write_bytes(b"x")
             publish_dataset(p, "me/tabular", dry_run=False)
         assert "upload_folder" in hub.names()
         assert "create_tag" not in hub.names()
@@ -551,12 +581,529 @@ class TestCardTopicsFollowExport:
                           "bag_refs": [_ref("/data/a.mcap")]})
         assert "| Topics | all topics |" in card
 
-    def test_lerobot_ignores_bag_filters(self):
-        """export_lerobot applies the version's topics to every episode."""
+    def test_lerobot_bag_filters_count_too(self):
+        """Would catch: a LeRobot card that says "all topics" for a version
+        whose bags name theirs, which the export follows."""
         card = _card_for({"export_format": "lerobot", "topics": None,
                           "bag_refs": [_ref("/data/a.mcap", ["/imu/data"])]})
-        assert "| Topics | all topics |" in card
-        assert "/imu/data" not in card
+        assert "| Topics | 1 |" in card and "- `/imu/data`" in card
+
+
+def _config_dir(path: Path, metadata: dict, **config) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "dataset_config.json").write_text(json.dumps(
+        {"name": "x", "version": "1", "config": {"export_format": "parquet", **config}, "metadata": metadata}))
+    (path / "imu.parquet").write_bytes(b"x")
+    return path
+
+
+class TestLicense:
+    """Would catch: apache-2.0 put on a dataset whose own license is
+    CC-BY-NC-4.0, or on one nobody licensed."""
+
+    def test_the_datasets_own_license(self, tmp_path):
+        d = _config_dir(tmp_path, {"license": "CC-BY-NC-4.0"})
+        card = build_dataset_card(d, "me/x")
+        assert "\nlicense: cc-by-nc-4.0\n" in card and "| License | CC-BY-NC-4.0 |" in card
+        assert "apache" not in card
+        assert publish_dataset(d, "me/x", dry_run=True).license == "CC-BY-NC-4.0"
+
+    def test_no_license_is_said_not_invented(self, tmp_path):
+        card = build_dataset_card(_config_dir(tmp_path, {}), "me/x")
+        assert "license:" not in card.split("---")[1]
+        assert "| License | none given: ask the author before you use this data |" in card
+
+    def test_the_option_wins(self, tmp_path):
+        card = build_dataset_card(_config_dir(tmp_path, {"license": "mit"}), "me/x", license="cc-by-4.0")
+        assert "\nlicense: cc-by-4.0\n" in card and "mit" not in card.split("---")[1]
+
+    def test_a_license_the_hub_does_not_know(self, tmp_path):
+        """The Hub refuses a card with an id it doesn't know."""
+        front = build_dataset_card(_config_dir(tmp_path, {"license": "Acme Lab: internal"}), "me/x").split("---")[1]
+        assert "license: other\nlicense_name: acme-lab-internal\n" in front
+
+    def test_cli_default(self, tmp_path):
+        from resurrector.cli.main import app
+
+        d = _config_dir(tmp_path / "ds", {"license": "CC-BY-NC-4.0"})
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "200"})
+        assert r.exit_code == 0, r.output
+        assert "license: cc-by-nc-4.0" in (d / "README.md").read_text(encoding="utf-8")
+
+
+def test_metadata_reaches_the_card(tmp_path):
+    """Would catch: a card that drops the citation, tags, robot and task the
+    dataset README had."""
+    card = build_dataset_card(_config_dir(tmp_path, {
+        "citation": "@misc{x}", "tags": ["kitchen", "a: b"], "robot_type": "armz", "task": "pick",
+    }), "me/x")
+    front = card.split("---")[1]
+    assert "- kitchen\n" in front and '- "a: b"\n' in front
+    assert "| Robot | armz |" in card and "| Task | pick |" in card
+    assert "## Citation\n\n```\n@misc{x}\n```" in card
+
+
+class TestRepoId:
+    @pytest.mark.parametrize("bad", ["bad id/x/y", "x", "me/", "/x", "me/a b", "me/a--b", "me/..", "me/x.git", "me/" + "a" * 97])
+    def test_dry_run_refuses_an_invalid_id(self, tmp_path, bad):
+        """Would catch: "would upload to .../bad id/x/y", exit 0."""
+        from resurrector.core.exceptions import InvalidRepoIdError
+
+        d = _config_dir(tmp_path, {})
+        with pytest.raises(InvalidRepoIdError, match="owner/name"):
+            publish_dataset(d, bad, dry_run=True)
+        assert not (d / "README.md").exists()
+
+    def test_cli(self, tmp_path):
+        from resurrector.cli.main import app
+
+        d = _config_dir(tmp_path, {})
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "bad id/x/y", "--dry-run"], env={"COLUMNS": "200"})
+        assert r.exit_code == 2 and "owner/name" in r.output, r.output
+
+    def test_same_rule_as_huggingface_hub(self):
+        hub = pytest.importorskip("huggingface_hub.utils")
+        from resurrector.core.exceptions import InvalidRepoIdError
+        from resurrector.core.publish import check_repo_id
+
+        for repo_id in ("me/x", "me/x.y_z-1", "A1/b", "me/_x", "me/x_", "-me/x", "me/x-", "me/.x", "me/x.", "me/a--b",
+                        "me/a..b", "me/x.git", "me/" + "a" * 93, "me/" + "a" * 96, "me/" + "a" * 97):
+            try:
+                hub.validate_repo_id(repo_id)
+                accepted = True
+            except hub.HFValidationError:
+                accepted = False
+            if accepted:
+                check_repo_id(repo_id)
+            else:
+                with pytest.raises(InvalidRepoIdError):
+                    check_repo_id(repo_id)
+
+
+@pytest.fixture
+def someones_bag(tmp_path):
+    home = tmp_path / "home-of-someone"
+    home.mkdir()
+    return generate_bag(home / "run1.mcap", BagConfig(duration_sec=0.5))
+
+
+def _export_version(folder: Path, *bags: Path, fmt: str = "parquet", name: str = "ds") -> Path:
+    from resurrector.core.dataset import BagRef, DatasetManager
+
+    mgr = DatasetManager(folder / f"{name}.db")
+    try:
+        mgr.create(name)
+        mgr.create_version(name, "1", [BagRef(path=str(b)) for b in bags], topics=["/imu/data"], export_format=fmt)
+        return mgr.export_version(name, "1", folder / "out")
+    finally:
+        mgr.close()
+
+
+def _with_a_path(hub: _FakeHub, tmp_path: Path) -> list[str]:
+    return [n for n, data in hub.repo.items() if b"home-of-someone" in data or str(tmp_path).encode() in data]
+
+
+@pytest.mark.parametrize("bags", [1, 2])
+@pytest.mark.parametrize("fmt", ["parquet", "csv", "hdf5", "numpy"])
+def test_nothing_uploaded_names_a_local_path(someones_bag, tmp_path, monkeypatch, fmt, bags):
+    """Would catch: dataset_config.json or the README taking the full path of
+    every bag, home folder included, to a public page."""
+    bag = someones_bag
+    out = _export_version(tmp_path, *[bag] * bags, fmt=fmt)
+
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    result = publish_dataset(out, "me/x")
+    sent = hub.repo
+    assert sorted(sent) == sorted([*result.files, ".gitattributes", ".resurrector-publish.json"])
+    assert not _with_a_path(hub, tmp_path)
+    assert json.loads(sent["dataset_config.json"])["config"]["bag_refs"][0]["path"] == "run1.mcap"
+    # The local copy keeps the path: QC and a second export need it.
+    assert str(bag) in (out / "dataset_config.json").read_text(encoding="utf-8")
+
+
+class TestTheReadme:
+    """publish, and a dry run, wrote the card over a README.md someone had
+    written, and the next export deleted it."""
+
+    def _export(self, bag, out, topic="/imu/data", fmt="parquet", **kw):
+        from resurrector.core.bag_frame import BagFrame
+
+        return BagFrame(bag).export(topics=[topic], format=fmt, output=str(out), **kw)
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_your_own_is_kept(self, someones_bag, tmp_path, monkeypatch, dry_run):
+        from resurrector.cli.main import app
+
+        out = self._export(someones_bag, tmp_path / "out")
+        (out / "README.md").write_text("# My dataset\nTwo weeks of notes.\n")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=lambda token=None: hub))
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", *["--dry-run"] * dry_run],
+                               env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and "README.md is there already" in r.output and "NOTES.md" in r.output, r.output
+        assert (out / "README.md").read_text() == "# My dataset\nTwo weeks of notes.\n" and list(hub.repo) == [".gitattributes"]
+        self._export(someones_bag, out)
+        assert "Two weeks" in (out / "README.md").read_text()
+
+    def test_a_card_you_edited_is_yours(self, someones_bag, tmp_path):
+        """It said "Edit freely", and the next publish took the edits away."""
+        out = self._export(someones_bag, tmp_path / "out")
+        publish_dataset(out, "me/x", dry_run=True)
+        card = (out / "README.md").read_text(encoding="utf-8")
+        assert "Edit freely" not in card and "Keep notes of your own in another file" in card
+        (out / "README.md").write_text(card + "\nThe gripper was changed on day two.\n", encoding="utf-8")
+        for _ in range(2):  # an export in between leaves it alone
+            with pytest.raises(PublishError, match="README.md was edited since it was made.*NOTES.md"):
+                publish_dataset(out, "me/x", dry_run=True)
+            assert "day two" in (out / "README.md").read_text(encoding="utf-8")
+            self._export(someones_bag, out)
+        (out / "README.md").rename(out / "NOTES.md")
+        publish_dataset(out, "me/x", dry_run=True)
+        assert "day two" in (out / "NOTES.md").read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("made_by", ["publish", "dataset export"])
+    def test_a_card_without_its_last_line(self, someones_bag, tmp_path, made_by, caplog):
+        """The odd comment at the end, taken out by whoever added the notes.
+        They went with the next card. One from 0.9.0 never had it, so nothing
+        tells whether there are notes in it: it is kept beside the new one."""
+        if made_by == "publish":
+            out = self._export(someones_bag, tmp_path / "out")
+            publish_dataset(out, "me/x", dry_run=True)
+            of_090 = "> Published with [RosBag Resurrector](x)\n\n---\n*Card auto-generated. Edit freely — re-publishing overwrites it.*"
+        else:
+            out = _export_version(tmp_path, someones_bag)
+            of_090 = "# ds (v1)\n\n> Generated by [RosBag Resurrector](x)\n\n## Quick Start\n\n```python\nimport h5py\n```\n"
+        card = (out / "README.md").read_text(encoding="utf-8")
+        (out / "README.md").write_text(card[:card.index("<!-- checksum")] + "Day two.\n", encoding="utf-8")
+        with pytest.raises(PublishError, match="was edited since"):
+            publish_dataset(out, "me/x", dry_run=True)
+        for n, name in enumerate((".resurrector-README-before-0.10.0.md", ".resurrector-README-before-0.10.0-2.md"), 1):
+            (out / "README.md").write_text(f"{of_090}\nNote {n}.\n", encoding="utf-8")
+            for _ in range(2):
+                files = publish_dataset(out, "me/x", dry_run=True).files
+            assert (out / name).read_text(encoding="utf-8") == f"{of_090}\nNote {n}.\n" and name not in files
+            assert "Note" not in (out / "README.md").read_text(encoding="utf-8")
+            assert len(caplog.messages) == n and f"it is kept as {name}, which isn't uploaded." in caplog.messages[-1]
+        self._export(someones_bag, out) if made_by == "publish" else None  # and doesn't stop an export
+
+    def test_an_edited_card_in_a_copy_without_the_listing(self, someones_bag, tmp_path):
+        """`cp -r out/* there` leaves hidden files behind."""
+        out = _export_version(tmp_path, someones_bag)  # its README is a card too
+        (out / ".resurrector-export.json").unlink()
+        for _ in range(2):
+            card = (out / "README.md").read_text(encoding="utf-8")
+            for edited in (card.replace("\n## ", "\n## My ", 1), card + "mine\n"):
+                (out / "README.md").write_text(edited, encoding="utf-8")
+                with pytest.raises(PublishError, match="was edited since"):
+                    publish_dataset(out, "me/x", dry_run=True)
+            (out / "README.md").write_text(card, encoding="utf-8")
+            publish_dataset(out, "me/x", dry_run=True)
+
+    def test_a_card_in_one_split_goes_with_it(self, someones_bag, tmp_path):
+        """`publish out/train`: its card stopped the next export into out."""
+        split = lambda train: self._export(someones_bag, tmp_path / "out", split={"train": train, "val": 1 - train},
+                                           overwrite=train != 0.5)
+        train = split(0.5) / "train"
+        publish_dataset(train, "me/x", dry_run=True)
+        split(0.5)
+        assert os.listdir(train) == ["imu_data.parquet"]
+        publish_dataset(train, "me/x", dry_run=True)
+        (train / "README.md").write_text("mine", encoding="utf-8")
+        split(0.8)
+        assert sorted(os.listdir(train)) == ["README.md", "imu_data.parquet"]
+
+    def test_a_card_and_a_dataset_exports_readme_are_replaced(self, someones_bag, tmp_path):
+        plain = self._export(someones_bag, tmp_path / "plain")
+        for folder in (plain, _export_version(tmp_path, someones_bag)):
+            for repo in ("me/first", "me/second"):
+                publish_dataset(folder, repo, dry_run=True)
+            assert "# second" in (folder / "README.md").read_text(encoding="utf-8")
+
+    def test_the_card_counts_every_export_in_the_folder(self, someones_bag, tmp_path):
+        """Topic by topic, and Parquet beside HDF5: the card had the last one's."""
+        out = tmp_path / "out"
+        self._export(someones_bag, out)
+        self._export(someones_bag, out, "/joint_states")
+        self._export(someones_bag, out, "/joint_states", "hdf5")
+        card = build_dataset_card(out, "me/x")
+        assert "| Format | `hdf5`, `parquet` |" in card and "| Topics | 2 |" in card and "| Data files | 3 |" in card
+        assert '- config_name: "imu_data"' in card and '- config_name: "joint_states"' in card
+        assert "- `/joint_states`: `joint_states.h5`, `joint_states.parquet`" in card
+        assert 'load_dataset("me/x", "imu_data")' in card
+        assert "That reads the `parquet` files only. For the `hdf5` ones (`joint_states.h5`):" in card
+        assert "h5py.File" in card
+
+    def test_a_synced_table_beside_another_format(self, someones_bag, tmp_path):
+        """Two of the topics were listed with no file, and nothing said that
+        the loading code reads the other table only."""
+        from resurrector.core.bag_frame import BagFrame
+
+        out = self._export(someones_bag, tmp_path / "out")
+        BagFrame(someones_bag).export(topics=["/imu/data", "/joint_states"], format="csv", output=str(out), sync=True)
+        card = build_dataset_card(out, "me/x")
+        assert "- `/imu/data`: `synced.csv`, `imu_data.parquet`\n- `/joint_states`: `synced.csv`\n" in card
+        assert "For the `csv` ones (`synced.csv`):" in card and "read_csv" in card
+
+    def test_only_what_is_still_there_counts(self, someones_bag, tmp_path):
+        out = self._export(someones_bag, tmp_path / "out")
+        self._export(someones_bag, out, "/joint_states", "hdf5")
+        (out / "imu_data.parquet").unlink()
+        card = build_dataset_card(out, "me/x")
+        assert "| Format | `hdf5` |" in card and "| Topics | 1 |" in card and "imu_data" not in card
+
+    def test_an_export_that_was_cut_off_is_put_right_first(self, someones_bag, tmp_path):
+        """Half of the files were in the hidden folder, and not uploaded."""
+        out = self._export(someones_bag, tmp_path / "out")
+        hidden = self._cut_off(out, "imu_data.parquet")
+        assert sorted(publish_dataset(out, "me/x", dry_run=True).files) == ["README.md", "imu_data.parquet"]
+        assert not hidden.exists()
+
+    @staticmethod
+    def _cut_off(folder: Path, *names: str) -> Path:
+        """An export into ``folder`` that `kill -9` ended when these had left."""
+        hidden = folder / f"{hidden_folder._HERE}abc"
+        (hidden / "old").mkdir(parents=True)
+        (hidden / "moves.json").write_text(json.dumps(
+            {"moves": [[n, f"{hidden.name}/old/{n}"] for n in names], "wrote": {}}))
+        for n in names:
+            (hidden / "old" / n).parent.mkdir(exist_ok=True)
+            (folder / n).rename(hidden / "old" / n)
+        return hidden
+
+    def test_the_command_puts_it_right_before_it_looks(self, someones_bag, tmp_path):
+        """"There is no data in out", or a card without the quality of the
+        bags: the config was in the hidden folder too."""
+        from resurrector.cli.main import app
+
+        out = _export_version(tmp_path, someones_bag)
+        names = [p.name for p in out.iterdir()]
+        hidden = self._cut_off(out, *names)
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+        assert r.exit_code == 0 and "QC: 0 error(s)" in r.output, r.output
+        assert not hidden.exists() and set(names) <= {p.name for p in out.iterdir()}
+
+    def test_a_folder_that_files_may_be_moving_into_is_not_published(self, someones_bag, tmp_path, monkeypatch):
+        """In a container, over the folder of another one that was killed: "3
+        file(s) would upload", exit 0, and the fourth in the hidden folder."""
+        from resurrector.cli.main import app
+
+        out = self._export(someones_bag, tmp_path / "out")
+        self._cut_off(out, "imu_data.parquet").rename(out / ".resurrector-partial-otherabc")
+        before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        monkeypatch.setattr(hidden_folder, "_MOVES_TAKE_SECONDS", 0)
+        with pytest.raises(FolderInUseError):
+            publish_dataset(out, "me/x", dry_run=True)
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and r.output.strip() == (
+            f"Can't publish {out} yet: another export was moving its files in, and nothing here tells whether it was "
+            f"cut off (10 min from now it counts as that).")
+        r = CliRunner().invoke(app, ["export", str(someones_bag), "-t", "/imu/data", "-o", str(out)], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and r.output.strip().endswith(
+            f"Can't write to {out}: another export was moving its files in, and nothing here tells whether it was cut "
+            f"off (10 min from now it counts as that). Run it again then, or choose another place with -o."), r.output
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+    def test_the_command_when_that_cannot_be_done(self, someones_bag, tmp_path, monkeypatch):
+        from resurrector.cli.main import app
+
+        out = self._export(someones_bag, tmp_path / "out")
+        self._cut_off(out, "imu_data.parquet")
+
+        def rename(a, b):
+            raise PermissionError(13, "Permission denied", str(a))
+
+        monkeypatch.setattr(os, "rename", rename)
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+        assert r.exit_code == 1 and f"{out / 'imu_data.parquet'} can't be put back: permission denied." in r.output, r.output
+        assert not (out / "README.md").exists()
+
+    def test_one_split_of_an_export_that_was_cut_off(self, someones_bag, tmp_path, monkeypatch):
+        """The hidden folder is one up. The card was of the half that was
+        left, and all of it was uploaded. From inside the folder too."""
+        out = self._export(someones_bag, tmp_path / "out", split={"train": 0.8, "val": 0.2})
+        self._cut_off(out, "train/imu_data.parquet", "val/imu_data.parquet")
+        monkeypatch.chdir(out / "train")
+        assert sorted(publish_dataset(".", "me/x", dry_run=True).files) == ["README.md", "imu_data.parquet"]
+        assert "imu_data" in (out / "train" / "README.md").read_text(encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        self._export(someones_bag, out, split={"train": 0.8, "val": 0.2})  # and that takes the card for its own
+        assert os.listdir(out / "train") == ["imu_data.parquet"]
+
+
+def test_the_quality_warnings_are_named(tmp_path):
+    """The command said "1 warning(s)" and not which."""
+    from resurrector.cli.main import app
+
+    bag = generate_bag(tmp_path / "gap.mcap", BagConfig(duration_sec=5, time_gap=True, gap_topic="/imu/data",
+                                                        gap_start_sec=2, gap_duration_sec=1.5))
+    out = _export_version(tmp_path, bag)
+    r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"], env={"COLUMNS": "300"})
+    assert r.exit_code == 0 and "QC: 1 error(s), 0 warning(s)" in r.output, r.output
+    assert "  error: gap.mcap /imu/data: Gap of 1505.0ms detected" in r.output, r.output
+
+
+class TestWhichFolder:
+    def test_a_folder_of_datasets_is_refused(self, someones_bag, tmp_path, monkeypatch):
+        """Would catch: `publish out` accepted for out/ds/1, whose dataset_config.json then
+        went up with the bags' local paths."""
+        from resurrector.cli.main import app
+
+        out = _export_version(tmp_path, someones_bag)
+        _export_version(tmp_path, someones_bag, name="other")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        for folder, inside in ((tmp_path / "out", ["ds/1", "other/1"]), (out.parent, ["1"])):
+            with pytest.raises(NotADatasetError) as ei:
+                publish_dataset(folder, "me/x")
+            assert ei.value.inside == inside and not (folder / "README.md").exists()
+            assert (str(out) if len(inside) == 1 else "ds/1, other/1") in str(ei.value)
+        assert hub.calls == []
+        r = CliRunner().invoke(app, ["publish", str(tmp_path / "out"), "--repo-id", "me/x", "--dry-run"])
+        assert r.exit_code == 1 and "ds/1, other/1" in r.output and "Traceback" not in r.output
+
+    def test_a_dataset_inside_a_dataset_keeps_no_path_either(self, someones_bag, tmp_path, monkeypatch):
+        """Would catch: only the top dataset_config.json cleaned. 0.9.0's READMEs had full paths too."""
+        from resurrector.core.bag_frame import BagFrame
+
+        out = _export_version(tmp_path, someones_bag)
+        top = tmp_path / "out"
+        BagFrame(someones_bag).export(topics=["/imu/data"], format="csv", output=str(top))
+        (out / "README.md").write_text(f"From {someones_bag}", encoding="utf-8")
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        result = publish_dataset(top, "me/x")
+        assert not _with_a_path(hub, tmp_path)
+        assert hub.repo["ds/1/README.md"] == b"From run1.mcap"
+        assert result.without_paths == ["ds/1/README.md", "ds/1/dataset_config.json"]
+
+    def test_a_windows_path(self, tmp_path, monkeypatch):
+        """Would catch: a path left in a file because JSON doubles its backslashes."""
+        d = _config_dir(tmp_path, {"description": r"from C:\Users\someone\a.mcap"},
+                        bag_refs=[_ref(r"C:\Users\someone\a.mcap")])
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        publish_dataset(d, "me/x")
+        assert not [n for n, data in hub.repo.items() if b"someone" in data]
+        assert json.loads(hub.repo["dataset_config.json"])["metadata"]["description"] == "from a.mcap"
+
+    def test_no_data(self, tmp_path):
+        """Would catch: an empty folder "would upload 1 file", the card it had just been given."""
+        for made in ({}, {"README.md": "# x", "manifest.json": "{}", ".DS_Store": "x"}):
+            for name, text in made.items():
+                (tmp_path / name).write_text(text)
+            with pytest.raises(NotADatasetError, match="There is no data in"):
+                publish_dataset(tmp_path, "me/x", dry_run=True)
+            assert sorted(p.name for p in tmp_path.iterdir()) == sorted(made)
+
+    def test_lerobot_splits_go_to_a_repo_each(self, tmp_path):
+        """Would catch: a repo with train/ and val/ in it, which LeRobotDataset can't load."""
+        for split in ("train", "val"):
+            (tmp_path / split / "meta").mkdir(parents=True)
+            (tmp_path / split / "meta" / "info.json").write_text(json.dumps({"codebase_version": "v3.0"}))
+            (tmp_path / split / "data.parquet").write_bytes(b"x")
+        (tmp_path / "split_manifest.json").write_text("{}")
+        (tmp_path / ".resurrector-export.json").write_text(json.dumps({"format": "lerobot", "files": {}}))
+        with pytest.raises(NotADatasetError, match="each to a repo of its own") as ei:
+            publish_dataset(tmp_path, "me/x", dry_run=True)
+        assert ei.value.inside == ["train", "val"]
+        assert publish_dataset(tmp_path / "train", "me/x-train", dry_run=True).n_files == 3
+
+
+class TestPublishingAgain:
+    """Would catch: the earlier upload's files still in the repo, so that both versions load as one dataset."""
+
+    @pytest.fixture
+    def hub(self, monkeypatch):
+        hub = _FakeHub()
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        return hub
+
+    def _folder(self, path: Path, **files: str) -> Path:
+        path.mkdir()
+        for name, text in files.items():
+            (path / f"{name}.csv").write_text(text)
+        return path
+
+    def test_only_our_own_files_that_are_gone_are_removed(self, hub, tmp_path):
+        first = publish_dataset(self._folder(tmp_path / "v1", imu="1", odom="1", edited="1"), "me/x")
+        assert first.removed == first.left == []
+        hub.repo |= {"edited.csv": b"by hand", "extra.csv": b"by hand", "notes.md": b"by hand", "i[mu].csv": b"by hand"}
+        second = publish_dataset(self._folder(tmp_path / "v2", imu="2"), "me/x")
+        assert second.removed == ["odom.csv"] and second.left == ["edited.csv", "extra.csv", "i[mu].csv"]
+        assert sorted(hub.repo) == [".gitattributes", ".resurrector-publish.json", "README.md", "edited.csv",
+                                    "extra.csv", "i[mu].csv", "imu.csv", "notes.md"]
+        assert hub.repo["imu.csv"] == b"2" and hub.repo["edited.csv"] == b"by hand"
+        # The third knows the second's files, not only the first's.
+        third = publish_dataset(self._folder(tmp_path / "v3", other="3"), "me/x")
+        assert third.removed == ["imu.csv"]
+
+    def test_a_name_with_wildcards_removes_only_itself(self, hub, tmp_path):
+        publish_dataset(self._folder(tmp_path / "v1", **{"[ab]": "1", "*": "1"}), "me/x")
+        hub.repo |= {"a.csv": b"by hand"}
+        assert publish_dataset(self._folder(tmp_path / "v2", imu="2"), "me/x").removed == ["*.csv", "[ab].csv"]
+        assert "a.csv" in hub.repo and "*.csv" not in hub.repo
+
+    def test_a_repo_from_before_this_record(self, hub, tmp_path):
+        """Nothing says whose its files are, so they stay and the command says so."""
+        from resurrector.cli.main import app
+
+        hub.repo["old.csv"] = b"1"
+        d = self._folder(tmp_path / "v1", imu="1")
+        r = CliRunner().invoke(app, ["publish", str(d), "--repo-id", "me/x"], env={"COLUMNS": "300"})
+        assert r.exit_code == 0 and "old.csv" in hub.repo
+        assert "also holds 1 data file(s) this dataset doesn't have: old.csv" in r.output
+
+
+def test_the_card_does_not_stop_the_next_export(someones_bag, tmp_path):
+    """Would catch: the same version refused after a publish because its README.md "changed"."""
+    out = _export_version(tmp_path, someones_bag)
+    publish_dataset(out, "me/x", dry_run=True)
+    from resurrector.core.dataset import DatasetManager
+
+    mgr = DatasetManager(tmp_path / "ds.db")
+    try:
+        mgr.export_version("ds", "1", tmp_path / "out")
+        assert "Quick Start" in (out / "README.md").read_text(encoding="utf-8")
+        (out / "README.md").write_text("mine", encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            mgr.export_version("ds", "1", tmp_path / "out")
+    finally:
+        mgr.close()
+
+
+def test_plain_export_card_says_what_it_holds(tmp_path):
+    """Would catch: "Format unknown, 0 source bags, 0 topics" for a folder
+    `resurrector export` made, and load_dataset over topics that don't share
+    columns."""
+    from resurrector.core.bag_frame import BagFrame
+
+    bag = generate_bag(tmp_path / "run1.mcap", BagConfig(duration_sec=0.5))
+    out = BagFrame(bag).export(topics=["/imu/data", "/joint_states"], format="parquet", output=str(tmp_path / "out"))
+    card = build_dataset_card(out, "me/x")
+    assert "| Format | `parquet` |" in card and "| Source bags | 1 |" in card and "| Topics | 2 |" in card
+    assert '- config_name: "imu_data"' in card and '- config_name: "joint_states"' in card
+    assert 'load_dataset("me/x", "imu_data")' in card
+
+
+def test_no_token_and_no_access_say_what_to_do(dataset_dir, monkeypatch):
+    """Would catch: a traceback from huggingface_hub, or a wrong-repo message
+    for a missing token."""
+    from resurrector.core.exceptions import PublishError
+
+    for status, token, says in ((401, None, "There is no Hugging Face token"), (401, "hf_x", "didn't accept your token"),
+                                (403, "hf_x", "can't write to me/x")):
+        hub = _FakeHub()
+
+        def refuse(self, status=status, **kw):
+            e = RuntimeError("raw text from the Hub")
+            e.response = types.SimpleNamespace(status_code=status)
+            raise e
+
+        hub.module.HfApi.create_repo = refuse
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+        with pytest.raises(PublishError, match=says):
+            publish_dataset(dataset_dir, "me/x", token=token)
 
 
 # Outside cp1252 (Windows' usual locale encoding) and ASCII.
@@ -606,6 +1153,7 @@ class TestCardEncoding:
     non-cp1252 character crashed publishing on Windows."""
 
     def test_card_with_non_ascii_description_writes_utf8(self, tmp_path):
+        (tmp_path / "imu.csv").write_text("timestamp_ns")
         _run_in_ascii_locale(
             "from resurrector.core.publish import publish_dataset\n"
             "publish_dataset(sys.argv[1], 'me/x', dry_run=True, extra_description=TEXT)\n",
@@ -621,6 +1169,7 @@ class TestCardEncoding:
                        "bag_refs": [_ref("/data/a.mcap")]},
             "metadata": {"description": _NON_ASCII},
         }, ensure_ascii=False), encoding="utf-8")
+        (tmp_path / "imu.parquet").write_bytes(b"x")
         _run_in_ascii_locale(
             "from resurrector.core.publish import publish_dataset\n"
             "publish_dataset(sys.argv[1], 'me/x', dry_run=True)\n",

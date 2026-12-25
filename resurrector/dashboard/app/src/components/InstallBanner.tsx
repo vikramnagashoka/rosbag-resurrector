@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { api, Capability, CapabilityName, CapabilityMap } from '../api'
+import { copyText } from '../lib/copyText'
 
 interface InstallBannerProps {
   capability: Capability
@@ -8,6 +9,12 @@ interface InstallBannerProps {
   // False when running capability.install_command can't fix the gap on this
   // interpreter: the banner then explains without offering the command.
   installable?: boolean
+}
+
+// Some capabilities have no command to run, only a place to go ("Install
+// ROS 2 ... See https://..."). Pasting that into a shell helps nobody.
+export function isRunnable(installCommand: string): boolean {
+  return !/^[A-Z][a-z]+ .*https?:\/\//s.test(installCommand)
 }
 
 // Reusable warning banner for optional capabilities. Each surface that
@@ -35,7 +42,9 @@ export function InstallBanner({ capability, title, helperText, installable = tru
       {installable && (
         <>
           <div style={{ marginTop: 12 }}>
-            <CopyBlock text={capability.install_command} />
+            {isRunnable(capability.install_command)
+              ? <CopyBlock text={capability.install_command} />
+              : <Prose text={capability.install_command} />}
           </div>
           {installFollowUp(capability).map(line => (
             <div key={line} style={{ marginTop: 8, fontSize: 12, color: '#8b949e' }}>
@@ -62,15 +71,21 @@ export function installFollowUp(
   return lines
 }
 
-// Tiny hook for pages that need the full capability map.
+// Tiny hook for pages that need the full capability map. Asks again when the
+// window gets the focus: an extra was perhaps installed in the terminal, and
+// the dashboard restarted.
 export function useCapabilities(): CapabilityMap | null {
   const [caps, setCaps] = useState<CapabilityMap | null>(null)
   useEffect(() => {
     let cancelled = false
-    api.getCapabilities()
-      .then(c => { if (!cancelled) setCaps(c) })
-      .catch(() => { /* failure is fine; assume caps unknown */ })
-    return () => { cancelled = true }
+    const ask = () => {
+      api.getCapabilities()
+        .then(c => { if (!cancelled) setCaps(c) })
+        .catch(() => { /* failure is fine; what was known stays */ })
+    }
+    ask()
+    window.addEventListener('focus', ask)
+    return () => { cancelled = true; window.removeEventListener('focus', ask) }
   }, [])
   return caps
 }
@@ -81,31 +96,48 @@ export function useCapability(name: CapabilityName): Capability | null {
   return caps ? caps[name] : null
 }
 
-function CopyBlock({ text }: { text: string }) {
-  const isMultiline = text.includes('\n')
+// Directions, with the address in them as a link.
+function Prose({ text }: { text: string }) {
   return (
-    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-      <pre style={{
-        flex: 1, background: '#0d1117', border: '1px solid #30363d',
-        borderRadius: 4, padding: '8px 10px', fontSize: 12, color: '#e1e4e8',
-        fontFamily: 'monospace', margin: 0, whiteSpace: 'pre-wrap',
-        wordBreak: 'break-word',
-      }}>{text}</pre>
-      <CopyButton text={text} multiline={isMultiline} />
+    <div style={{ fontSize: 13, color: '#e1e4e8' }}>
+      {text.split(/(https?:\/\/\S+)/).map((part, i) => (i % 2
+        ? <a key={i} href={part} target="_blank" rel="noreferrer" style={{ color: '#58a6ff' }}>{part}</a>
+        : part))}
     </div>
   )
 }
 
-function CopyButton({ text, multiline }: { text: string; multiline?: boolean }) {
-  const [copied, setCopied] = useState(false)
+function CopyBlock({ text }: { text: string }) {
+  const isMultiline = text.includes('\n')
+  const textRef = useRef<HTMLPreElement>(null)
+  return (
+    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+      <pre ref={textRef} style={{
+        flex: 1, minWidth: 0, background: '#0d1117', border: '1px solid #30363d',
+        borderRadius: 4, padding: '8px 10px', fontSize: 12, color: '#e1e4e8',
+        fontFamily: 'monospace', margin: 0, whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+      }}>{text}</pre>
+      <CopyButton text={text} multiline={isMultiline} shownIn={textRef} />
+    </div>
+  )
+}
+
+function CopyButton({ text, multiline, shownIn }: {
+  text: string; multiline?: boolean; shownIn: React.RefObject<HTMLElement>
+}) {
+  const [label, setLabel] = useState('Copy')
+  async function copy() {
+    const copied = await copyText(text)
+    // Couldn't: select the command where it stands, and say how to take it.
+    if (!copied && shownIn.current) window.getSelection()?.selectAllChildren(shownIn.current)
+    setLabel(copied ? 'Copied' : `Press ${/mac|iphone|ipad/i.test(navigator.platform) ? '⌘C' : 'Ctrl+C'}`)
+    setTimeout(() => setLabel('Copy'), copied ? 1500 : 4000)
+  }
   return (
     <button
       type="button"
-      onClick={() => {
-        navigator.clipboard.writeText(text)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
-      }}
+      onClick={copy}
       style={{
         background: '#21262d', color: '#e1e4e8', border: '1px solid #30363d',
         borderRadius: 4, padding: '6px 10px', fontSize: 11, cursor: 'pointer',
@@ -113,7 +145,7 @@ function CopyButton({ text, multiline }: { text: string; multiline?: boolean }) 
         alignSelf: multiline ? 'flex-start' : 'center',
       }}
     >
-      {copied ? 'Copied' : 'Copy'}
+      {label}
     </button>
   )
 }

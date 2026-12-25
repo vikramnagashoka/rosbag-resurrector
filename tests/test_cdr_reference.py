@@ -23,10 +23,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from mcap.reader import make_reader
-from mcap.writer import CompressionType
+from mcap.writer import CompressionType, IndexType, Writer
 from mcap_ros2.writer import Writer as Ros2Writer
 
 from resurrector.core.bag_frame import BagFrame, _rows_to_frame
+from resurrector.core.exceptions import DamagedBagError, UnreadableBagError
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import (
     _DECODER_REGISTRY, flatten_into, get_image_array, parse_bag,
@@ -190,7 +191,7 @@ byte[4] fixed_bytes
 string[] tags
 my_pkg/Item[] items
 my_pkg/Item[2] pair
-float64[100] long_fixed
+float64[140] long_fixed
 int32[] long_seq
 int32 CONSTANT=7
 string NAME="x"
@@ -219,7 +220,7 @@ def _custom_message(**over) -> dict:
         "blob": b"\x01\x02\x03", "fixed_bytes": b"abcd", "tags": ["x", "yz", ""],
         "items": [{"label": "a", "value": 1.0, "kind": 1}, {"label": "bcd", "value": -2.0, "kind": 2}],
         "pair": [{"label": "p", "value": 3.0, "kind": 3}, {"label": "", "value": 4.0, "kind": 4}],
-        "long_fixed": [float(i) for i in range(100)], "long_seq": list(range(70)),
+        "long_fixed": [float(i) for i in range(140)], "long_seq": list(range(130)),
     }
     msg.update(over)
     return msg
@@ -284,7 +285,7 @@ class TestSchemaCompiler:
     @pytest.mark.parametrize("over", [
         {},
         {"seq_f64": [], "bounded_i16": [], "blob": b"", "tags": [], "items": [], "long_seq": []},
-        {"seq_f64": [float(i) for i in range(21)], "tags": ["a" * 9, "b"], "long_seq": [1]},
+        {"seq_f64": [float(i) for i in range(129)], "tags": ["a" * 9, "b"], "long_seq": [1]},
         {"items": [{"label": "x" * 5, "value": 9.0, "kind": 9}] * 30, "blob": b"z" * 1001},
     ])
     def test_custom_rows_match_flattened_dicts(self, over):
@@ -321,9 +322,10 @@ class TestSchemaCompiler:
         b = compile_decoder("my_pkg/msg/Custom", CUSTOM)(raw)
         assert a["items"] == b["items"] and a["pair"] == b["pair"]
 
-    def test_fieldless_definition_is_unsupported(self):
-        with pytest.raises(UnsupportedSchema):
-            compile_decoder("my_pkg/msg/Placeholder", "# nothing here\n")
+    def test_a_service_definition_is_unsupported(self):
+        # Request and response as one message would read the bytes wrong.
+        with pytest.raises(UnsupportedSchema, match="service"):
+            compile_decoder("my_pkg/srv/Go_Event", "bool a\n---\nbool b\n")
 
     def test_big_endian_is_rejected(self):
         raw = bytearray(_cdr("geometry_msgs/msg/PoseStamped", {"header": _header("m")}))
@@ -338,11 +340,17 @@ class TestSchemaCompiler:
 # ---------------------------------------------------------------------------
 
 def _write_bag(path: Path, messages, *, compression=CompressionType.NONE, chunk_size=1 << 20,
-               log_times=None):
+               log_times=None, **options):
     """Write ``(topic, type, message)`` tuples with mcap_ros2. ``log_times``
-    overrides the default 1 ms spacing (for out-of-order recordings)."""
+    overrides the default 1 ms spacing (for out-of-order recordings), and
+    ``options`` go to the MCAP writer."""
     with open(path, "wb") as f:
         w = Ros2Writer(f, compression=compression, chunk_size=chunk_size)
+        if options:
+            f.seek(0)
+            f.truncate()
+            w._writer = Writer(f, compression=compression, chunk_size=chunk_size, **options)
+            w._writer.start(profile="ros2", library="test")
         schemas = {}
         for i, (topic, type_name, msg) in enumerate(messages):
             if type_name not in schemas:
@@ -452,24 +460,98 @@ class TestFastReader:
             assert next(bf[t].iter_chunks(chunk_size=10_000)).equals(fast[t]), t
         assert bf.health_report().score == fast_health.score
 
-    def test_unindexed_file_falls_back_to_the_mcap_reader(self, tmp_path):
-        path = tmp_path / "flat.mcap"
+    @pytest.mark.parametrize("log_times", ["in_order", "shuffled"])
+    @pytest.mark.parametrize("options", [
+        dict(use_chunking=False),                              # rosbag2's fastwrite preset
+        dict(use_chunking=False, use_statistics=False),
+        dict(index_types=IndexType.MESSAGE),                   # chunks nothing points at
+        dict(index_types=IndexType.NONE, compression=CompressionType.ZSTD),
+    ], ids=["no_chunks", "no_chunks_or_counts", "no_chunk_index", "no_index_zstd"])
+    def test_file_without_a_chunk_index(self, tmp_path, monkeypatch, options, log_times):
+        # Would catch: every message of a topic held in memory to sort them,
+        # on the bags `ros2 bag record --storage-preset-profile fastwrite` writes.
+        monkeypatch.setattr(fast_mcap, "_SPAN_BYTES", 2048)
+        n = 400
+        times = None
+        if log_times == "shuffled":
+            times = (np.random.default_rng(7).integers(0, n // 2, size=n) * 1_000_000).tolist()
+        path = _write_bag(tmp_path / "b.mcap", _mixed_messages(n), chunk_size=2048,
+                          log_times=times, **options)
+        with open(path, "rb") as f:
+            summary = make_reader(f).get_summary()
+            assert not summary.chunk_indexes
+            assert len(fast_mcap._chunks(f, summary)) > 10
+        mid = T0 + (n // 4) * 1_000_000
+        for case in [
+            dict(), dict(topics=["/imu"]), dict(topics=["/joints", "/odom"]),
+            dict(start=mid), dict(end=mid), dict(topics=["/pose"], start=mid - 5_000_000, end=mid),
+            dict(topics=[]),
+        ]:
+            assert _fast(path, **case) == _reference(path, **case), case
+        with open(path, "rb") as f:
+            written = [(m.log_time, m.sequence) for _, _, m in
+                       make_reader(f).iter_messages(log_time_order=False)]
+            assert [(e[0], e[3]) for e in fast_mcap.iter_file_order(f, summary)] == written
+        sizes = [(t, ns, len(data)) for t, ns, _, data in _reference(path)]
+        assert list(parse_bag(path).iter_sizes()) == sizes
+
+    def test_file_without_chunks_reads_only_what_is_asked_for(self, tmp_path, monkeypatch):
+        # Would catch: reading every camera frame's pixels to plot an IMU, or
+        # to check the frames' timing.
+        path = tmp_path / "b.mcap"
         with open(path, "wb") as f:
-            from mcap.writer import Writer
             w = Writer(f, use_chunking=False)
             w.start(profile="ros2", library="test")
-            sid = w.register_schema("sensor_msgs/msg/Imu", "ros2msg",
-                                    DEFINITIONS["sensor_msgs/msg/Imu"].encode())
-            cid = w.register_channel("/imu", "cdr", sid)
-            data = _cdr("sensor_msgs/msg/Imu", {"header": _header("imu"),
-                                                "linear_acceleration": {"z": 9.8}})
-            for i in range(3):
-                w.add_message(cid, log_time=T0 + i, publish_time=T0 + i, data=data)
+            imu = w.register_channel("/imu", "cdr", w.register_schema(
+                "sensor_msgs/msg/Imu", "ros2msg", DEFINITIONS["sensor_msgs/msg/Imu"].encode()))
+            cam = w.register_channel("/cam", "cdr", 0)
+            data = _cdr("sensor_msgs/msg/Imu", {"header": _header("imu")})
+            for i in range(20):
+                w.add_message(cam, T0 + i * 10, bytes(1_000_000), T0)
+                w.add_message(imu, T0 + i * 10 + 1, data, T0)
             w.finish()
+        read = []
+        pread = os.pread
+        monkeypatch.setattr(os, "pread", lambda fd, n, at: read.append(n) or pread(fd, n, at))
+        parser = parse_bag(path)
+        assert len(list(parser.iter_raw(["/imu"]))) == 20
+        assert [s for t, _, s in parser.iter_sizes() if t == "/cam"] == [1_000_000] * 20
+        assert sum(read) < 3_000_000  # of 20 MB
+
+    @pytest.mark.parametrize("at, damage", [
+        (200, b"\x05" + b"\xff" * 8),             # a length past the end of the file
+        (200, bytes(9)),                          # no record starts with a zero
+        (0, None),                                # a message fewer than the index counts
+    ], ids=["length", "zeros", "missing"])
+    def test_damage_in_a_file_without_chunks(self, tmp_path, monkeypatch, at, damage):
+        # Would catch: the messages after the damage left out without a word.
+        monkeypatch.setattr(fast_mcap, "_SPAN_BYTES", 2048)
+        path = _write_bag(tmp_path / "b.mcap", _mixed_messages(400), use_chunking=False)
+        raw = bytearray(path.read_bytes())
         with open(path, "rb") as f:
-            assert not fast_mcap.can_read(make_reader(f).get_summary())
-        msgs = list(parse_bag(path).read_messages())
-        assert [m.data["linear_acceleration"]["z"] for m in msgs] == [9.8] * 3
+            entries = list(fast_mcap.iter_file_order(f, make_reader(f).get_summary()))
+        record = entries[at][7] - fast_mcap._MESSAGE_HEAD
+        if damage:
+            raw[record:record + len(damage)] = damage
+        else:
+            raw[record] = 0x80  # a private record, which readers skip
+        path.write_bytes(raw)
+        bf = BagFrame(path)
+        with pytest.raises(DamagedBagError) as e:
+            bf["/imu"].to_polars()
+        if damage:
+            assert e.value.start_sec == pytest.approx(0.199, abs=0.002)
+            assert bf.time_slice(0, e.value.start_sec)["/imu"].to_polars().height >= 49
+        else:
+            assert "399 messages where its index counts 400" in str(e.value)
+            assert e.value.start_sec == 0
+
+    def test_index_without_its_topics(self, tmp_path):
+        # Would catch: a bag with 400 messages described as one with no topics.
+        path = _write_bag(tmp_path / "b.mcap", _mixed_messages(400), repeat_channels=False,
+                          repeat_schemas=False)
+        with pytest.raises(UnreadableBagError, match="leaves out its topics.*mcap recover"):
+            BagFrame(path).metadata
 
 
 class TestFramesAndHealth:

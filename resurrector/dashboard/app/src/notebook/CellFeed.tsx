@@ -25,24 +25,20 @@ interface Props {
   plottableTopics: string[]
   imageTopics: string[]
   pointcloudTopics: string[]
-  frameCountFor: (topic: string) => number
+  messageCountFor: (topic: string) => number | undefined   // undefined: another bag's
   sceneTimeNs: number
-  collapsed: Record<string, boolean>
   runtime: Record<string, number>
-  cursorForCell: (id: string) => number | null
-  isUnlinked: (id: string) => boolean
-  selForCell: (id: string) => { a: number; b: number } | null
-  durationSec: number
-  onToggleCollapse: (id: string) => void
+  // The time a cell shows, in seconds from the bag's start: the shared
+  // cursor, or its own.
+  cursorFor: (cell: Cell) => number | null
   onDelete: (id: string) => void
   onRuntime: (id: string, ms: number) => void
-  onSetTopic: (id: string, topic: string) => void
-  onSetFrame: (id: string, frame: number) => void
   onPatchCell: (id: string, patch: Partial<Cell>) => void
-  onCursor: (id: string, frac: number | null) => void
-  onToggleLink: (id: string) => void
-  onSelect: (id: string, sel: { a: number; b: number } | null) => void
+  onCursor: (cell: Cell, sec: number | null) => void
+  onToggleLink: (cell: Cell) => void
   onOpenFrame: (bagId: number, topic: string, frameIndex: number) => void
+  onPlot: (topic: string, window: [number, number]) => void
+  onOtherFile: () => void   // a cell found that the bag's file was replaced
 }
 
 // The clock pill in a time-based cell's header: Shared time ⇄ Own time.
@@ -70,6 +66,8 @@ function topicSelect(
       onChange={e => onChange(e.target.value)}
       aria-label="Cell topic"
     >
+      {/* The cell's own topic, though the bag can't offer it (no decoder, another bag's). */}
+      {!options.includes(value ?? '') && <option value={value ?? ''}>{value ?? 'Pick a topic'}</option>}
       {options.map(t => <option key={t} value={t}>{t}</option>)}
     </select>
   )
@@ -77,10 +75,9 @@ function topicSelect(
 
 export default function CellFeed(props: Props) {
   const {
-    cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, frameCountFor,
-    sceneTimeNs, collapsed, runtime, cursorForCell, isUnlinked, selForCell, durationSec,
-    onToggleCollapse, onDelete, onRuntime, onSetTopic, onSetFrame, onPatchCell,
-    onCursor, onToggleLink, onSelect, onOpenFrame,
+    cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, messageCountFor,
+    sceneTimeNs, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
+    onCursor, onToggleLink, onOpenFrame, onPlot, onOtherFile,
   } = props
 
   return (
@@ -89,57 +86,73 @@ export default function CellFeed(props: Props) {
         let body: React.ReactNode
         let headerExtras: React.ReactNode = null
         const rt = (ms: number) => onRuntime(cell.id, ms)
+        const patch = (p: Partial<Cell>) => onPatchCell(cell.id, p)
+        // The lines, column and window picked on one topic aren't the next one's.
+        const setTopic = (topic: string) => patch({ topic, shown: undefined, column: undefined, window: undefined })
+        const linkToggle = timeToggle(!!cell.ownTime, () => onToggleLink(cell))
 
         switch (cell.type) {
           case 'health':
-            body = <HealthCell bagId={bagId} onRuntime={rt} />
+            body = <HealthCell bagId={bagId} plottable={plottableTopics} onRuntime={rt} onPlot={onPlot} />
             break
           case 'plot':
             body = (
               <PlotCell
                 bagId={bagId} topic={cell.topic} onRuntime={rt}
-                cursor={cursorForCell(cell.id)}
-                onCursor={f => onCursor(cell.id, f)}
-                onSelect={s => onSelect(cell.id, s)}
+                shown={cell.shown} onShown={shown => patch({ shown })}
+                window={cell.window} onWindow={window => patch({ window })}
+                cursor={cursorFor(cell)} onCursor={sec => onCursor(cell, sec)}
+                onOtherFile={onOtherFile}
               />
             )
             headerExtras = (
               <>
-                {topicSelect(cell.topic, plottableTopics, t => onSetTopic(cell.id, t))}
-                {timeToggle(isUnlinked(cell.id), () => onToggleLink(cell.id))}
+                {topicSelect(cell.topic, plottableTopics, setTopic)}
+                {linkToggle}
               </>
             )
             break
           case 'stats':
             body = <StatsCell bagId={bagId} topic={cell.topic} onRuntime={rt} />
-            headerExtras = topicSelect(cell.topic, plottableTopics, t => onSetTopic(cell.id, t))
+            headerExtras = topicSelect(cell.topic, plottableTopics, setTopic)
             break
           case 'sync':
-            body = <SyncCell bagId={bagId} topics={cell.topics} onRuntime={rt} cursor={cursorForCell(cell.id)} />
-            headerExtras = timeToggle(isUnlinked(cell.id), () => onToggleLink(cell.id))
+            body = (
+              <SyncCell
+                bagId={bagId} topics={cell.topics} choices={plottableTopics} messageCountFor={messageCountFor}
+                method={cell.method} toleranceMs={cell.toleranceMs}
+                onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
+              />
+            )
+            headerExtras = linkToggle
             break
           case 'image':
             body = (
               <ImageCell
                 bagId={bagId} topic={cell.topic}
-                frameCount={cell.topic ? frameCountFor(cell.topic) : 0}
+                frameCount={cell.topic ? messageCountFor(cell.topic) ?? 0 : 0}
                 frame={cell.frame ?? 0}
-                onSetFrame={n => onSetFrame(cell.id, n)}
-                cursor={cursorForCell(cell.id)}
-                following={!isUnlinked(cell.id)}
+                onSetFrame={frame => patch({ frame })}
+                cursor={cursorFor(cell)}
+                following={!cell.ownTime}
               />
             )
             headerExtras = (
               <>
-                {imageTopics.length > 1 ? topicSelect(cell.topic, imageTopics, t => onSetTopic(cell.id, t)) : null}
-                {timeToggle(isUnlinked(cell.id), () => onToggleLink(cell.id))}
+                {imageTopics.length > 1 ? topicSelect(cell.topic, imageTopics, setTopic) : null}
+                {linkToggle}
               </>
             )
             break
           case 'scene':
-            body = <SceneCell bagId={bagId} topic={cell.topic} timeNs={sceneTimeNs} onRuntime={rt} />
+            body = (
+              <SceneCell
+                bagId={bagId} topic={cell.topic} empty={!!cell.topic && messageCountFor(cell.topic) === 0}
+                timeNs={sceneTimeNs} onRuntime={rt}
+              />
+            )
             headerExtras = pointcloudTopics.length > 1
-              ? topicSelect(cell.topic, pointcloudTopics, t => onSetTopic(cell.id, t))
+              ? topicSelect(cell.topic, pointcloudTopics, setTopic)
               : null
             break
           case 'search':
@@ -147,7 +160,7 @@ export default function CellFeed(props: Props) {
               <SearchCell
                 bagId={bagId}
                 bagPath={allBags.find(b => b.id === bagId)?.path}
-                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt}
+                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
               />
             )
             break
@@ -155,20 +168,20 @@ export default function CellFeed(props: Props) {
             body = (
               <TransformCell
                 bagId={bagId} topic={cell.topic}
-                op={cell.op} column={cell.column} expression={cell.expression}
+                op={cell.op} column={cell.column} expression={cell.expression} params={cell.params}
                 onRuntime={rt}
-                onPatch={patch => onPatchCell(cell.id, patch)}
+                onPatch={patch}
               />
             )
-            headerExtras = topicSelect(cell.topic, plottableTopics, t => onSetTopic(cell.id, t))
+            headerExtras = topicSelect(cell.topic, plottableTopics, setTopic)
             break
           case 'compare':
             body = (
               <CompareCell
-                topic={cell.topic} column={cell.column} bagIds={cell.bagIds}
+                topic={cell.topic} column={cell.column} bagPaths={cell.bagPaths}
                 allBags={allBags} defaultBagId={bagId}
                 onRuntime={rt}
-                onPatch={patch => onPatchCell(cell.id, patch)}
+                onPatch={patch}
               />
             )
             break
@@ -177,32 +190,23 @@ export default function CellFeed(props: Props) {
               <QueryCell
                 bagId={bagId} topic={cell.topic} expression={cell.expression}
                 onRuntime={rt}
-                onPatch={patch => onPatchCell(cell.id, patch)}
+                onPatch={patch}
               />
             )
-            headerExtras = topicSelect(cell.topic, plottableTopics, t => onSetTopic(cell.id, t))
+            headerExtras = topicSelect(cell.topic, plottableTopics, setTopic)
             break
           default:
             body = <div className="nb-cell-loading">{cell.type} cell — coming in a later slice.</div>
-        }
-
-        // A brushed plot shows .select(t0, t1) in its header command.
-        let command = cellCommand(cell)
-        if (cell.type === 'plot') {
-          const s = selForCell(cell.id)
-          if (s) {
-            command = `bf["${cell.topic ?? '/topic'}"].select(${(s.a * durationSec).toFixed(1)}, ${(s.b * durationSec).toFixed(1)})`
-          }
         }
 
         return (
           <NotebookCell
             key={cell.id}
             index={i + 1}
-            command={command}
+            command={cellCommand(cell)}
             runtimeMs={runtime[cell.id] ?? null}
-            collapsed={!!collapsed[cell.id]}
-            onToggleCollapse={() => onToggleCollapse(cell.id)}
+            collapsed={!!cell.collapsed}
+            onToggleCollapse={() => patch({ collapsed: !cell.collapsed })}
             onDelete={() => onDelete(cell.id)}
             headerExtras={headerExtras}
             guide={CELL_GUIDES[cell.type]}

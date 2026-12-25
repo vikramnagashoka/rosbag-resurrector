@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { resetCliPrefixForTests } from '../lib/cliCommand'
 import CopyCommand, { MANUAL_MS } from './CopyCommand'
+import { memoryStorage } from '../test-setup'
 import AgentCard, { AGENT_HOST_KEY, FETCH_FAILED_LINE } from './pages/AgentCard'
 
 const APP_BIN = "'/Applications/RosBag Resurrector.app/Contents/MacOS/resurrector'"
@@ -17,20 +18,6 @@ function servePaths(body: unknown, ok = true) {
 
 function stubClipboard(value: unknown) {
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value })
-}
-
-// A Map-backed localStorage: Node 22+ has its own global one that shadows
-// jsdom's and is undefined without --localstorage-file.
-function memoryStorage(): Storage {
-  const m = new Map<string, string>()
-  return {
-    get length() { return m.size },
-    clear: () => m.clear(),
-    getItem: k => m.get(k) ?? null,
-    key: i => [...m.keys()][i] ?? null,
-    removeItem: k => { m.delete(k) },
-    setItem: (k, v) => { m.set(k, String(v)) },
-  }
 }
 
 beforeEach(() => {

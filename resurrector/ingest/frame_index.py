@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
+from resurrector.core.exceptions import DamagedBagError
 from resurrector.ingest.indexer import BagIndex
 
 logger = logging.getLogger("resurrector.ingest.frame_index")
@@ -76,22 +77,34 @@ def build_frame_offsets(
         bag_id, bag_path, to_build,
     )
 
-    parser = parse_bag(bag_path)
-    per_topic_counter: dict[str, int] = {t: 0 for t in to_build}
-    per_topic_offsets: dict[str, list[tuple[int, int]]] = {t: [] for t in to_build}
+    frame_times: dict[str, list[int]] = {t: [] for t in to_build}
+    for topic, timestamp_ns in _frame_times(bag_path, to_build):
+        frame_times[topic].append(timestamp_ns)
 
-    for msg in parser.read_messages(topics=to_build):
-        counter = per_topic_counter[msg.topic]
-        per_topic_offsets[msg.topic].append((counter, msg.timestamp_ns))
-        per_topic_counter[msg.topic] = counter + 1
-
-    # Single transaction per topic.
-    for topic, offsets in per_topic_offsets.items():
-        index.insert_frame_offsets(bag_id, topic, offsets)
-        logger.info("Cached %d frames for %s on bag %d", len(offsets), topic, bag_id)
+    for topic, times in frame_times.items():
+        index.insert_frame_offsets(bag_id, topic, list(enumerate(times)))
+        logger.info("Cached %d frames for %s on bag %d", len(times), topic, bag_id)
 
     # Merge results: already-cached topics report 0, newly built report their count.
-    return {t: per_topic_counter.get(t, 0) for t in target_topics}
+    return {t: len(frame_times.get(t, ())) for t in target_topics}
+
+
+def _frame_times(bag_path: str | Path, topics: list[str]) -> Iterator[tuple[str, int]]:
+    """Each frame's topic and time, without those in damaged parts of the bag."""
+    from resurrector.ingest.parser import parse_bag
+
+    parser, start_ns = parse_bag(bag_path), None
+    first_ns = parser.get_metadata().start_time_ns
+    while True:
+        try:
+            for topic, timestamp_ns, _size in parser.iter_sizes(topics=topics, start_time_ns=start_ns):
+                yield topic, timestamp_ns
+            return
+        except DamagedBagError as e:
+            after_ns = first_ns + round(e.end_sec * 1e9)
+            if start_ns is not None and after_ns <= start_ns:
+                raise
+            start_ns = after_ns
 
 
 def get_frame_timestamp(
@@ -153,14 +166,18 @@ def read_nearest_frame(
 ):
     """Read the image nearest to ``timestamp_ns`` within ``±window_ns``.
 
+    Raises :class:`~resurrector.core.exceptions.UnsupportedImageEncodingError`
+    when the frame's encoding can't be read.
+
     Unlike :func:`read_single_frame` (forward-only, used by the dashboard),
     this looks both ways, so a time inside a camera gap still finds the
     frame just before it. Reads the MCAP time range ``[t - w, t + w]`` and
     never touches the index. Memory holds one candidate message at a time.
 
     Returns:
-        ``(array, frame_timestamp_ns)``, or ``(None, None)`` when no image
-        message falls in the window.
+        ``(array, frame_timestamp_ns)``; ``(None, None)`` when no image
+        message falls in the window, ``(None, timestamp)`` when the nearest
+        one is damaged.
     """
     from resurrector.ingest.parser import (
         parse_bag, get_image_array, get_compressed_image_array,

@@ -11,12 +11,16 @@ Covers:
 
 from __future__ import annotations
 
+import os
+import re
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from resurrector.core.report import (
+    _activity_svg,
     build_incident_report,
     generate_incident_report,
     render_html,
@@ -90,6 +94,16 @@ class TestRenderHtml:
         assert 'src="http' not in html
         assert "<script" not in html.lower()  # no JS
 
+    @pytest.mark.parametrize("count, rate", [(242, 100.0), (12_345_678, 10_000.0), (3, None)])
+    def test_the_longest_bars_label_fits(self, count, rate):
+        """Catches '242 (100' : the count after the longest bar ran off the chart."""
+        svg = _activity_svg([
+            {"topic": "/imu/data", "count_in_window": count, "rate_in_window_hz": rate},
+            {"topic": "/odom", "count_in_window": 1, "rate_in_window_hz": 1.0},
+        ], width=520)
+        for x, label in re.findall(r"<text x='(\d+)'[^>]*>([^<]*)</text>", svg):
+            assert int(x) + 6.6 * len(label) <= 520, label  # 11 px monospace: 6.6 px a character
+
     def test_attribution_footer(self, clean_bag):
         data = build_incident_report(clean_bag, 0.0, 3.0, include_thumbnail=False)
         html = render_html(data)
@@ -129,3 +143,109 @@ class TestGenerate:
         # Asking past the bag end shouldn't blow up — gather_evidence clamps.
         res = generate_incident_report(clean_bag, 0.0, 9999.0, fmt="md")
         assert res.content
+
+
+class TestCauseInWords:
+    def test_says_the_cause_and_how_sure_it_is(self, gappy_bag, clean_bag):
+        """It said "PROBABLE CAUSE KNOWN" and never which."""
+        data = build_incident_report(gappy_bag, 0.5, 2.5, include_thumbnail=False)
+        assert data["probable_cause"] == "known"
+        assert data["probable_cause_text"].startswith("/imu/data: ") and "ap of " in data["probable_cause_text"]
+        for text in (render_html(data), render_markdown(data)):
+            assert data["probable_cause_text"].split(",")[0].split("(")[0].strip() in text
+            assert "certainty: known" in text.lower() and "PROBABLE CAUSE KNOWN" not in text
+        data = {**data, "probable_cause": "unknown", "probable_cause_text": None}
+        for text in (render_html(data), render_markdown(data)):
+            assert "none found" in text and "certainty: unknown" in text.lower()
+
+
+class TestWhatIsListedFirst:
+    def test_the_error_comes_before_the_warnings_that_came_first(self, tmp_dir):
+        """The summary listed five camera warnings, not the error given as the cause, and no "and 8 more"."""
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        cam = [i * 33_000_000 + (150_000_000 * (i // 20)) for i in range(150)]  # a short gap every 20 frames
+        joints = [i * 10_000_000 for i in range(600) if not 200 < i < 450]
+        bag = write_typed_bag(tmp_dir / "f.mcap", {"/cam": FLOAT, "/joints": FLOAT},
+                              [(t, "/cam", {"data": 1.0}) for t in cam] + [(t, "/joints", {"data": 1.0}) for t in joints])
+        data = build_incident_report(bag, 0.0, 9.0, include_thumbnail=False)
+        found = [i["severity"] for i in data["health_issues"]]
+        assert found.count("error") == 1 and found[0] == "error" and len(found) > 6
+        lines = data["narrative"].splitlines()
+        first = next(i for i, line in enumerate(lines) if "health finding" in line)
+        assert "ERROR time_gaps [/joints]" in lines[first + 1]
+        assert lines[-1] == f"  - and {len(found) - 5} more"
+
+    def test_a_long_list_of_topics_says_how_many_more(self):
+        from resurrector.core.copilot import summarize_rule_based
+
+        slow = [{"topic": f"/t{k}", "count_in_window": 1, "rate_in_window_hz": 1.0, "overall_rate_hz": 9.0} for k in range(5)]
+        text = summarize_rule_based({
+            "window": {"start_sec": 0, "end_sec": 1, "duration_sec": 1, "bag_duration_sec": 9}, "topics": slow,
+            "totals": {"messages_in_window": 5, "active_topics": 5, "silent_topics": [f"/s{k}" for k in range(7)]},
+            "health_issues": []})
+        assert "2 more ran at under half" in text and "/s4 and 2 more." in text
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write")
+def test_a_folder_that_refuses_names_the_report_asked_for(clean_bag, tmp_dir):
+    """It named a hidden ".r.html.partial" nobody had asked for."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    folder = tmp_dir / "ro"
+    folder.mkdir()
+    folder.chmod(0o555)
+    try:
+        result = CliRunner().invoke(app, ["report", str(clean_bag), "-o", str(folder / "r.html")], env={"COLUMNS": "300"})
+    finally:
+        folder.chmod(0o755)
+    text = " ".join(result.output.split())
+    assert result.exit_code == 1 and "ro/r.html: permission denied" in text and ".partial" not in text
+
+
+class TestDiffNames:
+    @staticmethod
+    def bags(folder: Path, added: int) -> tuple[Path, Path]:
+        from tests.fixtures.typed_bag import BOOL, FLOAT, write_typed_bag
+
+        steps = [i * 10_000_000 for i in range(50)]
+        now = {"/kept": FLOAT, "/mode": BOOL, **{f"/new/{k:02d}<b>": FLOAT for k in range(added)}}
+        then = {"/kept": FLOAT, "/mode": FLOAT, "/gone": FLOAT}
+        kept = [(t, "/kept", {"data": 1.0}) for t in steps]
+        run = write_typed_bag(folder / "run.mcap", now, kept + [(k, t, {"data": 1}) for k, t in enumerate(now)])
+        base = write_typed_bag(folder / "base.mcap", then, kept + [(k, t, {"data": 1.0}) for k, t in enumerate(then)])
+        return run, base
+
+    def test_names_the_topics_that_were_counted(self, tmp_dir):
+        """GAP-08: "Topics: 1 added, 1 removed, 1 changed", and nowhere which."""
+        run, base = self.bags(tmp_dir, 1)
+        data = build_incident_report(run, 0.0, 0.4, baseline_bag=base, include_thumbnail=False)
+        md, html = render_markdown(data), render_html(data)
+        assert "- **Added** /new/00<b>" in md and "- **Removed** /gone" in md
+        assert "- **Changed** /mode: " in md and "std_msgs/msg/Bool" in md
+        assert "<strong>Added</strong> /new/00&lt;b&gt;</li>" in html and "<b>" not in html
+        assert "<strong>Removed</strong> /gone</li>" in html and "<strong>Changed</strong> /mode: " in html
+
+    def test_a_long_list_ends_with_how_many_more(self, tmp_dir):
+        from resurrector.core.report import DIFF_CAP
+
+        run, base = self.bags(tmp_dir, DIFF_CAP + 7)
+        data = build_incident_report(run, 0.0, 0.4, baseline_bag=base, include_thumbnail=False)
+        for text in (render_markdown(data), render_html(data)):
+            diff = text.split("Diff vs baseline")[1].split("Generated by")[0]
+            assert diff.count("/new/") == DIFF_CAP and ", and 7 more" in diff
+
+    def test_changed_topics_are_capped_too(self, tmp_dir):
+        from resurrector.core.report import DIFF_CAP
+        from tests.fixtures.typed_bag import BOOL, FLOAT, write_typed_bag
+
+        names = [f"/t/{k:02d}" for k in range(DIFF_CAP + 4)]
+        made = [write_typed_bag(tmp_dir / f"{k}.mcap", {t: kind for t in names},
+                                [(i * 10_000_000, t, {"data": 1}) for i in range(5) for t in names])
+                for k, kind in (("run", BOOL), ("base", FLOAT))]
+        data = build_incident_report(made[0], 0.0, 0.04, baseline_bag=made[1], include_thumbnail=False)
+        for text in (render_markdown(data), render_html(data)):
+            diff = text.split("Diff vs baseline")[1].split("Generated by")[0]
+            assert diff.count("/t/") == DIFF_CAP and "and 4 more (" in diff

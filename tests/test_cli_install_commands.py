@@ -66,6 +66,7 @@ def test_publish_missing_extra_prints_the_command_unbroken(tmp_path, monkeypatch
 
     monkeypatch.setattr(publish, "publish_dataset", missing)
     (tmp_path / "ds").mkdir()
+    (tmp_path / "ds" / "x.csv").write_text("a\n1\n")  # an empty folder is refused first
     result = CliRunner().invoke(app, ["publish", str(tmp_path / "ds"), "--repo-id", "me/x", "--no-qc"])
     assert result.exit_code == 1, result.output
     assert _has_whole(result.stdout, extra_install_command("publish")), result.stdout

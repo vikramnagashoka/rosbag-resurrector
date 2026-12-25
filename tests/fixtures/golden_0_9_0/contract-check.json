@@ -6,13 +6,13 @@
     {
       "code": "rate_low",
       "topic": "/camera/rgb",
-      "message": "/camera/rgb: 21.1 Hz below contract min 24.1 Hz",
+      "message": "/camera/rgb: 20.9 Hz below contract min 24.0 Hz",
       "severity": "error"
     },
     {
       "code": "rate_low",
       "topic": "/lidar/scan",
-      "message": "/lidar/scan: 6.0 Hz below contract min 8.0 Hz",
+      "message": "/lidar/scan: 5.8 Hz below contract min 8.0 Hz",
       "severity": "error"
     }
   ]

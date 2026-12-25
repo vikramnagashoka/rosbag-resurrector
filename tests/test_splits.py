@@ -61,6 +61,16 @@ class TestValidateSplitRatios:
         ratios = {f"s{i}": 0.1 for i in range(10)}
         validate_split_ratios(ratios)  # should not raise
 
+    def test_names_that_are_one_folder_on_macos(self):
+        """Would catch: "part of that path is a file" half-way through, or test data in the train folder."""
+        with pytest.raises(ValueError, match="'Train' and 'train' would be one folder"):
+            validate_split_ratios({"Train": 0.8, "train": 0.2})
+
+    def test_nan(self):
+        """Would catch: NaN passing every check here, then an error about times."""
+        with pytest.raises(ValueError, match="out of range"):
+            validate_split_ratios({"train": float("nan")})
+
     def test_empty_dict_raises(self):
         with pytest.raises(ValueError, match="non-empty"):
             validate_split_ratios({})
@@ -82,7 +92,7 @@ class TestValidateSplitRatios:
             validate_split_ratios({"train": 0.0, "val": 1.0})
 
     def test_non_string_key_raises(self):
-        with pytest.raises(ValueError, match="non-empty strings"):
+        with pytest.raises(ValueError, match="None can't be a split name"):
             validate_split_ratios({None: 1.0})  # type: ignore
 
     def test_non_numeric_value_raises(self):
@@ -402,7 +412,8 @@ class TestTimeSplitEmptyWindow:
         split_export(bag_frame=bf, topics=["/camera/compressed"], output=out,
                      split={"head": 0.4, "gap": tiny, "rest": 0.6 - tiny},
                      strategy="time", format="parquet")
-        assert sorted(p.name for p in out.iterdir()) == ["head", "rest", "split_manifest.json"]
+        assert sorted(p.name for p in out.iterdir()) == [
+            ".resurrector-export.json", "head", "rest", "split_manifest.json"]
         assert "Split 'gap'" in caplog.text
 
     def test_every_split_empty_raises(self, synth_bag, tmp_dir):
@@ -497,6 +508,12 @@ class TestBagFrameExportSplit:
 # ---------------------------------------------------------------------------
 
 class TestCLISplit:
+    def test_a_split_given_twice(self, synth_bag, tmp_dir):
+        """Would catch: train=0.8 and train=0.2 "don't sum to 1"."""
+        r = CliRunner().invoke(app, ["export", str(synth_bag), "--split", "train=0.8", "--split", "train=0.2",
+                                     "-o", str(tmp_dir / "o")])
+        assert r.exit_code == 2 and "--split train is given twice" in r.output
+
     def test_cli_split_runs(self, synth_bag, tmp_dir):
         runner = CliRunner()
         result = runner.invoke(app, [

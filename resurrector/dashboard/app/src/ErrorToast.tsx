@@ -107,7 +107,7 @@ import { ApiError } from './api'
 export async function runWithToast<T>(
   toast: Ctx,
   fn: () => Promise<T>,
-  opts?: { successMessage?: string; errorPrefix?: string; onError?: (message: string) => void },
+  opts?: { successMessage?: string; errorPrefix?: string; onError?: (message: string, error: unknown) => void },
 ): Promise<T | null> {
   try {
     const result = await fn()
@@ -117,7 +117,7 @@ export async function runWithToast<T>(
     const message = e instanceof ApiError ? e.message : String(e)
     const prefix = opts?.errorPrefix ? `${opts.errorPrefix}: ` : ''
     toast.push('error', `${prefix}${message}`)
-    opts?.onError?.(message)
+    opts?.onError?.(message, e)
     return null
   }
 }

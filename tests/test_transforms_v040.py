@@ -6,6 +6,9 @@ helpers. This file covers the new apply_transform + apply_polars_expression.
 
 from __future__ import annotations
 
+import math
+
+
 import numpy as np
 import polars as pl
 import pytest
@@ -57,6 +60,13 @@ class TestCommonOps:
         # First sample at the step should be far from 10.0 due to filtering.
         assert out[5] < 5.0
 
+    def test_smoothing_worked_out_by_hand(self):
+        """Would catch: a wrong sign, or a window off by one, which the two tests above let through."""
+        df = pl.DataFrame({"timestamp_ns": [0, 1, 2, 3], "x": [0.0, 8.0, 4.0, 4.0]})
+        assert apply_transform(df, "x", "low_pass", alpha=0.25).to_list() == [0.0, 2.0, 2.5, 2.875]
+        assert apply_transform(df, "x", "moving_average", window=2).to_list() == [None, 4.0, 6.0, 4.0]
+        assert apply_transform(df, "x", "moving_average", window=9).to_list() == [None] * 4
+
     def test_low_pass_rejects_bad_alpha(self):
         df = pl.DataFrame({"timestamp_ns": [0, 1], "x": [0.0, 1.0]})
         with pytest.raises(ValueError, match="alpha"):
@@ -65,12 +75,25 @@ class TestCommonOps:
             apply_transform(df, "x", "low_pass", alpha=0.0)
 
     def test_derivative_of_linear_is_constant(self):
-        # x = 2 * t  =>  dx/dt = 2 everywhere except the prepended first point
+        # x = 2 * t  =>  dx/dt = 2 from the second message on. Would catch: a
+        # plot that opens with a spike from 0, which the data never was at.
         df = linear_ramp_df(n=50, slope=2.0, dt_sec=0.01)
         out = apply_transform(df, "x", "derivative").to_numpy()
-        # First sample is 0 (we prepend) — check only the steady state.
-        assert out[0] == pytest.approx(0.0)
+        assert np.isnan(out[0])
         np.testing.assert_allclose(out[1:], 2.0, atol=1e-6)
+
+    def test_derivative_at_a_repeated_time_has_no_value(self):
+        # Would catch: 0 for two messages with one timestamp, whose slope isn't known.
+        df = pl.DataFrame({"timestamp_ns": [0, 10**9, 10**9, 2 * 10**9], "x": [0.0, 1.0, 5.0, 6.0]})
+        assert apply_transform(df, "x", "derivative").fill_nan(None).to_list() == [None, 1.0, None, 1.0]
+
+    def test_derivative_and_integral_are_exact_at_clock_times(self):
+        # Would catch: times as float seconds, good to 0.2 us at today's clock:
+        # 1 ms steps come out up to 0.02% long or short.
+        t = [1_700_000_000_000_000_000 + i * 1_000_000 for i in range(1000)]
+        df = pl.DataFrame({"timestamp_ns": t, "x": [i * 0.001 for i in range(1000)], "one": [1.0] * 1000})
+        assert apply_transform(df, "x", "derivative")[1:].to_list() == pytest.approx([1.0] * 999, rel=1e-9)
+        assert apply_transform(df, "one", "integral").to_list() == pytest.approx([i * 0.001 for i in range(1000)], rel=1e-9)
 
     def test_integral_of_constant_is_linear(self):
         # x = 5 everywhere, dt = 0.01s => integral at t = 5*t
@@ -87,6 +110,28 @@ class TestCommonOps:
         df = pl.DataFrame({"x": [1.0, 2.0, 3.0]})
         with pytest.raises(ValueError, match="timestamp_ns"):
             apply_transform(df, "x", "derivative")
+
+    @pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+    @pytest.mark.parametrize("op,params", [
+        ("low_pass", {"alpha": 0.5}), ("integral", {}), ("moving_average", {"window": 3}), ("derivative", {}),
+    ])
+    def test_a_missing_value_leaves_a_gap_and_the_rest_goes_on(self, op, params, missing):
+        # Would catch: every low-pass or integral value after one NaN being NaN.
+        t = [i * 100_000_000 for i in range(20)]
+        x = [float(i) for i in range(20)]
+        x[5] = x[6] = missing
+        got = apply_transform(pl.DataFrame({"timestamp_ns": t, "x": x}), "x", op, **params).to_list()
+        assert all(got[i] is None or not math.isfinite(got[i]) for i in (5, 6))
+        assert all(math.isfinite(v) for v in got[2:5] + got[9:])
+
+    def test_low_pass_and_integral_skip_a_missing_value(self):
+        # Would catch: a gap restarting the filter or the sum, or counting as 0.
+        full = pl.DataFrame({"timestamp_ns": [0, 1, 2, 3, 4], "x": [1.0, 2.0, None, 3.0, 5.0]}).with_columns(
+            pl.col("timestamp_ns") * 1_000_000_000)
+        without = full.filter(pl.col("x").is_not_null())
+        for op, params in (("low_pass", {"alpha": 0.3}), ("integral", {})):
+            got = apply_transform(full, "x", op, **params).fill_nan(None).drop_nulls().to_list()
+            assert got == pytest.approx(apply_transform(without, "x", op, **params).to_list())
 
     def test_unknown_op(self):
         df = pl.DataFrame({"timestamp_ns": [0], "x": [1.0]})

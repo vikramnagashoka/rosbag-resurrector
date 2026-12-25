@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { api, ApiError, type CapabilityMap } from './api'
+import { api, ApiError, type Bag, type CapabilityMap } from './api'
 import { ErrorToastProvider } from './ErrorToast'
 import ClassicExportDialog from './components/ExportDialog'
 import NotebookExportDialog from './notebook/ExportDialog'
@@ -14,6 +14,9 @@ import {
   ALL_EXPORTS_NO_WHEEL_DESCRIPTION,
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
+  LEFT_OUT,
+  NOTHING_LEFT_OUT,
+  PIXELS_NOTE,
   RLDS_NOT_INSTALLED_REASON,
   RLDS_NO_WHEEL_REASON,
   UV_TOOL_UPGRADE_NOTE,
@@ -24,7 +27,7 @@ import {
 
 // POST /api/bags/{id}/export body, as resurrector/dashboard/api.py
 // export_bag returns it.
-const BACKEND_EXPORT_RESPONSE = { status: 'completed', output_path: '/data/exports/run_7' }
+const BACKEND_EXPORT_RESPONSE = { status: 'completed', output_path: '/data/exports/run_7', ...NOTHING_LEFT_OUT }
 
 type Dialog = typeof ClassicExportDialog
 const dialogs: Array<[string, Dialog]> = [
@@ -32,10 +35,10 @@ const dialogs: Array<[string, Dialog]> = [
   ['notebook', NotebookExportDialog],
 ]
 
-function renderDialog(Dialog: Dialog) {
+function renderDialog(Dialog: Dialog, topics = ['/imu/data', '/joint_states'], imageTopics: string[] = []) {
   return render(
     <ErrorToastProvider>
-      <Dialog bagId={7} availableTopics={['/imu/data', '/joint_states']} onClose={() => {}} />
+      <Dialog bagId={7} availableTopics={topics} imageTopics={imageTopics} onClose={() => {}} />
     </ErrorToastProvider>,
   )
 }
@@ -85,6 +88,86 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     const toasts = screen.getAllByRole('alert').map(a => a.textContent)
     expect(toasts).toContain('Exported to /data/exports/run_7')
     expect(toasts.join('\n')).not.toContain('undefined')
+  })
+
+  it('says what the files do not hold', async () => {
+    // Would catch: a topic with no messages, or a camera's pixels, missing
+    // from an export that only says "Exported to ...".
+    exportBag.mockResolvedValueOnce({ ...BACKEND_EXPORT_RESPONSE, ...LEFT_OUT })
+    renderDialog(Dialog)
+    fireEvent.click(exportButton())
+    const left = await within(dialogBox()).findByTestId('export-leftovers')
+    expect(left).toHaveTextContent('No messages, so no data: /tf.')
+    expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
+    expect(screen.getByRole('alert').textContent)
+      .toBe('Exported to /data/exports/run_7. Not in it: 1 topic with no messages; some fields of /front.')
+
+    fireEvent.click(exportButton())
+    await waitFor(() => expect(exportBag).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByTestId('export-result')).toBeInTheDocument())
+    expect(screen.queryByTestId('export-leftovers')).toBeNull()
+  })
+
+  it('a preset picks cameras by message type, not by name', async () => {
+    // Would catch: training-tabular dropping /depth/points (a point cloud)
+    // and keeping /front (a camera), and camera-only the other way round.
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
+    renderDialog(Dialog, ['/imu/data', '/depth/points', '/front'], ['/front'])
+    const presets = (await screen.findByRole('option', { name: /^training-tabular/ })).parentElement!
+    const checked = () => screen.getAllByRole('checkbox', { name: /^\// })
+      .filter(c => (c as HTMLInputElement).checked).map(c => c.parentElement!.textContent)
+    fireEvent.change(presets, { target: { value: 'training-tabular' } })
+    expect(checked()).toEqual(['/imu/data', '/depth/points'])
+    fireEvent.change(presets, { target: { value: 'camera-only' } })
+    expect(checked()).toEqual(['/front'])
+  })
+
+  it('takes all topics or none with one click', () => {
+    // Would catch: 22 clicks to export one topic of 23.
+    renderDialog(Dialog)
+    const checked = () => screen.getAllByRole('checkbox', { name: /^\// }).map(c => (c as HTMLInputElement).checked)
+    fireEvent.click(screen.getByRole('button', { name: 'None' }))
+    expect(checked()).toEqual([false, false])
+    expect(exportButton()).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    expect(checked()).toEqual([true, true])
+  })
+
+  it('says why Export is off when no topic is checked', async () => {
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
+    renderDialog(Dialog)
+    const presets = (await screen.findByRole('option', { name: 'camera-only' })).parentElement!
+    fireEvent.change(presets, { target: { value: 'camera-only' } })
+    expect(exportButton()).toBeDisabled()
+    expect(dialogBox()).toHaveTextContent('This bag has no camera topics, which is all this preset exports.')
+    fireEvent.change(presets, { target: { value: 'training-tabular' } })
+    screen.getAllByRole('checkbox', { name: /^\// }).forEach(c => fireEvent.click(c))
+    expect(dialogBox()).toHaveTextContent('Choose at least one topic.')
+  })
+
+  it('writes to a folder of the bag’s own, and asks before it replaces another export', async () => {
+    // Would catch: two bags exported to ./export, the second replacing the
+    // first's joint_states.parquet; and a 409 with no way on.
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/run_7.mcap' } as Bag)
+    exportBag.mockRejectedValueOnce(new ApiError(
+      409, { detail: { kind: 'output_in_use', message: '/data/export holds an export of run_1.mcap.' } }, ''))
+    renderDialog(Dialog)
+    await waitFor(() => expect(screen.getByLabelText('Output directory')).toHaveValue('./export/run_7'))
+    fireEvent.click(exportButton())
+    // Another choice of topics is another export: it asks again.
+    await screen.findByRole('button', { name: 'Overwrite' })
+    fireEvent.click(screen.getByLabelText('/imu/data'))
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    fireEvent.click(screen.getByLabelText('/imu/data'))
+    exportBag.mockClear()
+    exportBag.mockRejectedValueOnce(new ApiError(
+      409, { detail: { kind: 'output_in_use', message: '/data/export holds an export of run_1.mcap.' } }, ''))
+    fireEvent.click(exportButton())
+    fireEvent.click(await screen.findByRole('button', { name: 'Overwrite' }))
+    expect(await screen.findByTestId('export-result')).toBeInTheDocument()
+    expect(exportBag.mock.calls.map(([, body]) => [body.output_dir, body.overwrite])).toEqual(
+      [['./export/run_7', false], ['./export/run_7', true]])
+    expect(screen.queryByTestId('export-failure')).toBeNull()
   })
 
   it('announces a success once: the toast, not the dialog line too', async () => {
@@ -242,7 +325,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
   })
 
   it('explains an rlds preset pip cannot fix and offers no install command', async () => {
-    // Would catch: "1 preset(s) unavailable — Zarr / RLDS extras not
+    // Would catch: "1 preset unavailable — Zarr / RLDS extras not
     // installed." plus a copy block for the [all-exports] command, and an
     // "rlds (extras not installed)" option, on an interpreter where running
     // that command can't make RLDS work.
@@ -282,7 +365,7 @@ describe.each(dialogs)('%s export dialog preset availability', (_name, Dialog) =
     renderDialog(Dialog)
 
     expect(await screen.findByText(ALL_EXPORTS_CMD)).toBeInTheDocument()
-    expect(document.body).toHaveTextContent(/1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\./)
+    expect(document.body).toHaveTextContent(/1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\./)
     const rlds = await presetOption('rlds')
     expect(rlds.disabled).toBe(true)
     expect(rlds.textContent).toBe('rlds (extras not installed)')

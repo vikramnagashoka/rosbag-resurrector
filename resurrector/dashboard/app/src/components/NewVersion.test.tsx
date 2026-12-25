@@ -1,0 +1,81 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, type Bag } from '../api'
+import NewVersion from './NewVersion'
+import { versionSummary } from './VersionContents'
+
+const bag = (id: number, name: string, topics: string[]) => ({
+  id, path: `/data/${name}`, topics: topics.map(t => ({ name: t, message_type: '', message_count: 1 })),
+}) as unknown as Bag
+
+beforeEach(() => {
+  vi.spyOn(api, 'listBags').mockResolvedValue([
+    bag(1, 'a.mcap', ['/imu', '/joints', '/odd', '/tf']), bag(2, 'b.mcap', ['/imu', '/joints', '/odd', '/gps']),
+  ])
+  vi.spyOn(api, 'getBagDecoders').mockResolvedValue({
+    undecodable: [{ topic: '/odd', message_type: 'my/Odd', reason: '' }], loaded_paths: [] })
+})
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+const add = () => screen.getByRole('button', { name: 'Add version' })
+
+describe.each([true, false])('NewVersion (classic: %s)', classic => {
+  // Would catch: the README's "add bags to them" possible in a terminal only.
+  it('makes a version of the chosen bags and the topics they share', async () => {
+    const onAdd = vi.fn().mockResolvedValueOnce('A bag has changed').mockResolvedValue(null)
+    const onClose = vi.fn()
+    render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={onClose} />)
+    expect(add()).toBeDisabled()
+    fireEvent.click(await screen.findByText('a.mcap'))
+    fireEvent.click(screen.getByText('b.mcap'))
+    const topics = screen.getByRole('group', { name: 'Topics' })
+    await waitFor(() => expect(within(topics).getAllByRole('checkbox')).toHaveLength(2))   // /imu, /joints
+    expect(topics.textContent).toContain('Not in all of these bags, so left out: /gps, /tf')
+    expect(topics.textContent).toContain('Not exportable (no decoder): /odd')
+    fireEvent.click(within(topics).getByLabelText('/joints'))
+    fireEvent.change(screen.getByLabelText('Synchronize topics'), { target: { value: 'nearest' } })
+    fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '25' } })
+    fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '5O' } })
+    expect(add()).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '50' } })
+    fireEvent.click(add())
+    // What the server says stays in the form, and nothing typed is lost.
+    expect((await screen.findByRole('alert')).textContent).toBe('A bag has changed')
+    expect(onClose).not.toHaveBeenCalled()
+    fireEvent.click(add())
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    expect(onAdd).toHaveBeenLastCalledWith({
+      version: '1.0', bag_refs: [{ path: '/data/a.mcap' }, { path: '/data/b.mcap' }], topics: ['/imu'],
+      action_topics: [], sync_config: { method: 'nearest', tolerance_ms: 25 }, export_format: 'parquet',
+      downsample_hz: 50, metadata: {},
+    })
+  })
+
+  it('a LeRobot version has a task and action topics, and no sync of its own', async () => {
+    const onAdd = vi.fn().mockResolvedValue(null)
+    render(<NewVersion classic={classic} dataset="pick" taken={['1.0']} onAdd={onAdd} onClose={() => {}} />)
+    fireEvent.change(screen.getByLabelText('Version'), { target: { value: '1.0' } })
+    expect(screen.getByRole('dialog').textContent).toContain('already has a version 1.0')
+    fireEvent.change(screen.getByLabelText('Version'), { target: { value: '1.1' } })
+    fireEvent.click(await screen.findByText('a.mcap'))
+    fireEvent.change(screen.getByLabelText('Synchronize topics'), { target: { value: 'nearest' } })
+    fireEvent.change(screen.getByLabelText('Format'), { target: { value: 'lerobot' } })
+    expect(screen.queryByLabelText('Synchronize topics')).toBeNull()
+    fireEvent.change(screen.getByLabelText(/^Task/), { target: { value: 'pick up the cube' } })
+    fireEvent.click(within(screen.getByRole('group', { name: 'Action topics' })).getByLabelText('/joints'))
+    fireEvent.change(screen.getByLabelText('Frame rate (fps)'), { target: { value: '29.97' } })
+    fireEvent.click(add())
+    await waitFor(() => expect(onAdd).toHaveBeenCalled())
+    expect(onAdd.mock.calls[0][0]).toMatchObject({
+      action_topics: ['/joints'], sync_config: null, downsample_hz: 30, metadata: { task: 'pick up the cube' },
+    })
+  })
+})
+
+it('a version reads as one line', () => {
+  const v = { version: '1', created_at: '', export_format: 'parquet', bags: ['/a'], topics: null, sync: null, downsample_hz: null }
+  expect(versionSummary(v)).toBe('1 bag, all topics')
+  expect(versionSummary({
+    ...v, bags: ['/a', '/b'], topics: ['/x'], sync: { method: 'sample_and_hold', tolerance_ms: 25 }, downsample_hz: 50,
+  })).toBe('2 bags, 1 topic, sample and hold within 25 ms, 50 Hz')
+})

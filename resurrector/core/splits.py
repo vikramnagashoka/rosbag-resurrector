@@ -9,8 +9,7 @@ from a single bag, applying one of:
 - **random** — each row goes to a split at random (fixed seed, so the
   same bag gives the same splits). Disregards temporal locality; only
   valid when row-level independence is OK (rare in robotics).
-- **stratified** — not implemented in v0.5.0; see the ``NotImplementedError``
-  message for the v0.6+ design sketch.
+- **stratified** — not implemented.
 
 A split spec is a dict ``{"train": 0.8, "val": 0.1, "test": 0.1}``. Names
 are arbitrary — caller could use ``{"a": 0.5, "b": 0.5}`` for a 2-way split.
@@ -19,10 +18,17 @@ Ratios must sum to ~1.0 (1e-6 tolerance).
 
 from __future__ import annotations
 
+import json
 import logging
+import shutil
 import zlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from resurrector.core.paths import check_name, user_path
+from resurrector.core.streaming import quietly
+from resurrector.core.topic_names import each_clash_once, safe_names
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -30,6 +36,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("resurrector.core.splits")
 
 _RATIO_SUM_TOLERANCE = 1e-6
+
+SPLIT_STRATEGIES = ("time", "random")
 
 
 def validate_split_ratios(split: dict[str, float]) -> None:
@@ -39,7 +47,8 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     - Empty dict not allowed
     - Each ratio in (0.0, 1.0]
     - Ratios sum to 1.0 within ``_RATIO_SUM_TOLERANCE``
-    - Names are non-empty strings (avoids accidental ``{None: 1.0}`` etc.)
+    - Names can be folder names (:func:`~resurrector.core.paths.check_name`),
+      no two the same but for case
 
     Args:
         split: The split-ratios dict to validate.
@@ -49,12 +58,15 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     """
     if not split:
         raise ValueError("split must be a non-empty dict like {'train': 0.8, 'val': 0.1, 'test': 0.1}")
+    folders: dict[str, str] = {}
     for name, ratio in split.items():
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"split keys must be non-empty strings; got {name!r}")
+        check_name("split", name)
+        if (other := folders.setdefault(name.casefold(), name)) != name:
+            raise ValueError(f"The splits {other!r} and {name!r} would be one folder on macOS and Windows. "
+                             f"Rename one of them.")
         if not isinstance(ratio, (int, float)):
             raise ValueError(f"split[{name!r}] must be numeric; got {type(ratio).__name__}")
-        if ratio <= 0.0 or ratio > 1.0:
+        if not 0.0 < ratio <= 1.0:  # NaN too
             raise ValueError(
                 f"split[{name!r}]={ratio} out of range (0.0, 1.0]"
             )
@@ -77,6 +89,9 @@ def split_export(
     sync: bool = False,
     sync_method: str = "nearest",
     downsample_hz: float | None = None,
+    task: str | None = None,
+    action_topics: Sequence[str] = (),
+    overwrite: bool = False,
 ) -> Path:
     """Materialize a multi-way split of a bag, one subdirectory per split.
 
@@ -89,78 +104,110 @@ def split_export(
                 ...
             test/
                 ...
-            split_manifest.json   (records the split ratios + strategy + boundaries)
+            split_manifest.json   (records the split ratios + strategy + boundaries,
+                                   for "random" the rows of each table)
 
     Both strategies stream: memory is bounded by the chunk size, not the
-    topic size. A split with no rows gets no subdirectory.
+    topic size. A split with no rows gets no subdirectory. The splits
+    appear in ``output`` together, once all are written. Exports with the
+    same strategy and ratios add up there by topic and by table format.
 
     Args:
         bag_frame: The :class:`BagFrame` to split + export.
         topics: List of topic names to include in each split.
         output: Parent output directory; created if missing.
-        split: Ratios dict (``{"train": 0.8, ...}``). Must already pass
-            :func:`validate_split_ratios`.
-        strategy: ``"time"`` (default), ``"random"``, or ``"stratified"``.
-        format / sync / sync_method / downsample_hz: Applied to each split
-            the way :meth:`Exporter.export` applies them. ``"random"``
-            assigns rows after syncing and downsampling, and can't write
-            ``lerobot`` (an episode is a contiguous run of frames).
+        split: Ratios dict (``{"train": 0.8, ...}``), as
+            :func:`validate_split_ratios` accepts it.
+        strategy: ``"time"`` (default) or ``"random"``.
+        format / sync / sync_method / downsample_hz / task / action_topics:
+            Applied to each split the way :meth:`Exporter.export` applies
+            them. ``"random"`` assigns rows after syncing and downsampling,
+            and can't write ``lerobot`` or ``rlds`` (an episode is a
+            contiguous run of frames).
+        overwrite: Replace what is in the way, and remove an earlier
+            export's files that this one doesn't write (a ``val`` split it
+            no longer has), instead of raising: see
+            :meth:`~resurrector.core.export.Exporter.export`.
 
     Returns:
         ``Path`` to ``output`` (same as the single-export case, except the
         directory now contains per-split subdirectories).
 
     Raises:
-        ValueError: For unknown strategies, or ``"random"`` with
-            ``format="lerobot"``.
+        ValueError: For bad ratios, a split name that can't be a folder,
+            unknown strategies, or ``"random"`` with ``lerobot`` or ``rlds``.
         NotImplementedError: For ``"stratified"``.
         ImportError: The format's optional dependency is missing (raised
-            before ``output`` is created).
+            before anything is written).
         TopicNotFoundError: A topic isn't in the bag (raised before
-            ``output`` is created).
+            anything is written).
+        EarlierExportError: ``output`` holds an export of another
+            recording, a file in the way, or an export that was split
+            differently or not at all (a ``FileExistsError``; raised before
+            anything is written).
         EmptyExportError: No split has any rows.
     """
     from resurrector.core.export import (
-        check_topics,
-        first_missing_dir,
-        remove_empty_dirs,
-        require_export_dependencies,
+        check_export,
+        export_about,
+        export_names,
+        export_tables,
+        left_out_of,
+        table_settings,
+        with_action_topics,
     )
+    from resurrector.core.output_folder import SPLIT_MANIFEST, output_folder
 
-    require_export_dependencies(format)
-    check_topics(bag_frame, topics)
-    if not topics:
-        raise ValueError("No topics selected, so nothing was exported.")
+    validate_split_ratios(split)
+    check_strategy(strategy, format)
+    windows = _time_windows(bag_frame, split) if strategy == "time" else []
+    topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows])
+    topics = with_action_topics(topics, action_topics, format, sync)
+    output = user_path(output)
+    names = export_names(topics, format, sync)
+    writes = [f"{name}/{n}" for name in split for n in names] + [SPLIT_MANIFEST]
+    about = {
+        **export_about(format, topics, [bag_frame]), "splits": list(split),
+        "tables": {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()},
+    }
+    if format not in ("lerobot", "rlds"):
+        about["settings"] = table_settings(topics, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
+                                           split=[strategy, *map(list, split.items())])
+    with each_clash_once(), output_folder(
+        output, writes, overwrite=overwrite, alone=format == "lerobot", about=about, join=_join_manifests,
+    ) as folder:
+        if strategy == "time":
+            manifest, skipped = _split_export_time(
+                bag_frame, topics, folder, split, windows, format=format, name=output.name, sync=sync,
+                sync_method=sync_method, downsample_hz=downsample_hz, task=task, action_topics=action_topics,
+            )
+        else:
+            manifest, skipped = _split_export_random(
+                bag_frame, topics, folder, split,
+                format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
+            )
+        about["skipped_topics"] = skipped
+        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
+        _write_manifest(folder, manifest)
+    logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
+    return output
+
+
+def check_strategy(strategy: str, format: str) -> None:
+    """Raise for a split strategy there isn't, or that can't write ``format``."""
     if strategy == "stratified":
         raise NotImplementedError(
-            "stratified split is not yet supported (v0.6+ candidate). "
-            "It needs a column-to-stratify-by argument and per-stratum "
-            "shuffling. Use 'time' or 'random' for v0.5.0."
+            "The stratified split isn't implemented. Use 'time' or 'random'."
         )
-    if strategy not in ("time", "random"):
+    if strategy not in SPLIT_STRATEGIES:
+        raise ValueError(f"Unknown split strategy {strategy!r}. Use 'time' or 'random'.")
+    if strategy == "random" and format in ("lerobot", "rlds"):
+        label = {"lerobot": "LeRobot", "rlds": "RLDS"}[format]
         raise ValueError(
-            f"Unknown split strategy {strategy!r}. "
-            f"Supported: 'time', 'random'. ('stratified' planned for v0.6.)"
+            f"A random split can't write {label} datasets: each episode is a "
+            f"contiguous run of frames, and a random split scatters them. "
+            f"Use --split-strategy time."
         )
-    if strategy == "random" and format == "lerobot":
-        raise ValueError(
-            "A random split can't write LeRobot datasets: each episode is a "
-            "contiguous run of frames, and a random split scatters them. "
-            "Use --split-strategy time."
-        )
-    output = Path(output)
-    created = first_missing_dir(output)
-    output.mkdir(parents=True, exist_ok=True)
-    run = _split_export_time if strategy == "time" else _split_export_random
-    try:
-        return run(
-            bag_frame, topics, output, split,
-            format=format, sync=sync, sync_method=sync_method,
-            downsample_hz=downsample_hz,
-        )
-    except BaseException:
-        remove_empty_dirs(output, created)
-        raise
 
 
 def _split_export_time(
@@ -168,61 +215,51 @@ def _split_export_time(
     topics: list[str],
     output: Path,
     split: dict[str, float],
+    windows: list[tuple[str, float, float, "BagFrame"]],
     *,
     format: str,
-    sync: bool,
-    sync_method: str,
-    downsample_hz: float | None,
-) -> Path:
-    """Chronological split: each named split gets a contiguous time window."""
+    name: str,
+    **settings,
+) -> tuple[dict, list[dict]]:
+    """Chronological split: each named split gets a contiguous time window.
+    Returns the manifest, and the topics with no messages in a split."""
     from resurrector.core.exceptions import EmptyExportError
-    from resurrector.core.export import Exporter, bag_label
-
-    duration = bag_frame.duration_sec
-    boundaries = _cumulative_time_boundaries(split, duration)
+    from resurrector.core.export import Exporter, bag_label, skipped_topics
 
     manifest = {
         "strategy": "time",
-        "duration_sec": duration,
+        "duration_sec": bag_frame.duration_sec,
         "splits": {},
     }
 
-    cursor_sec = 0.0
+    skipped = []
     written = 0
-    for split_name, end_sec in boundaries:
-        sliced = bag_frame.time_slice(cursor_sec, end_sec)
+    for split_name, start_sec, end_sec, sliced in windows:
+        folder = output / split_name
+        folder.mkdir()
         try:
-            Exporter().export(
-                bag_frame=sliced,
-                topics=topics,
-                format=format,
-                output_dir=str(output / split_name),
-                sync=sync,
-                sync_method=sync_method,
-                downsample_hz=downsample_hz,
+            empty = Exporter()._write(
+                sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, **settings,
             )
             written += 1
         except EmptyExportError:
+            empty = topics
             # A short window can hold no messages; that split is just empty.
+            shutil.rmtree(folder, ignore_errors=True)
             logger.warning(
                 "Split '%s' (%.3fs to %.3fs) has no messages; nothing written for it",
-                split_name, cursor_sec, end_sec,
+                split_name, start_sec, end_sec,
             )
+        skipped += skipped_topics(empty, split=split_name)
         manifest["splits"][split_name] = {
-            "start_sec": cursor_sec,
+            "start_sec": start_sec,
             "end_sec": end_sec,
             "ratio": split[split_name],
         }
-        cursor_sec = end_sec
 
     if not written:
         raise EmptyExportError(topics, bag_label(bag_frame))
-    _write_manifest(output, manifest)
-    logger.info(
-        "Time-split export to %s: %d splits over %.2fs",
-        output, len(split), duration,
-    )
-    return output
+    return manifest, skipped
 
 
 # Every random split draws from this seed, so the same bag and split spec
@@ -240,8 +277,9 @@ def _split_export_random(
     sync: bool,
     sync_method: str,
     downsample_hz: float | None,
-) -> Path:
+) -> tuple[dict, list[dict]]:
     """Random split: each row goes to a split drawn with the split's ratio.
+    Returns the manifest, and the topics with no messages.
 
     Streams in one pass per split instead of materializing a topic: each
     pass re-reads the topic (or the synced table) chunk by chunk, draws a
@@ -254,15 +292,17 @@ def _split_export_random(
     """
     import numpy as np
     import polars as pl
-    from resurrector.core.exceptions import EmptyExportError, LargeTopicError
+    from resurrector.core.exceptions import EmptyExportError
     from resurrector.core.export import (
-        NUMPY_HARD_CAP,
         Exporter,
         bag_label,
         nonempty_chunks,
+        skipped_topics,
         synced_chunks,
         topic_chunks,
+        topics_without_messages,
     )
+    from resurrector.core.sync import views_of
 
     split_names = list(split.keys())
     thresholds = np.cumsum([split[n] for n in split_names])
@@ -271,23 +311,17 @@ def _split_export_random(
         streams = [("synced", lambda: synced_chunks(bag_frame, topics, sync_method, downsample_hz))]
     else:
         streams = []
-        for topic in topics:
-            view = bag_frame[topic]
-            if format == "numpy" and view.message_count > NUMPY_HARD_CAP:
-                raise LargeTopicError(
-                    topic_name=view.name,
-                    message_count=view.message_count,
-                    threshold=NUMPY_HARD_CAP,
-                )
+        names = safe_names(topics, files=True)
+        for topic, view in views_of(bag_frame, topics).items():
             streams.append((
-                topic.lstrip("/").replace("/", "_"),
+                names[topic],
                 lambda view=view: topic_chunks(view, downsample_hz),
             ))
 
     manifest = {
         "strategy": "random",
         "seed": RANDOM_SPLIT_SEED,
-        "splits": {n: {"ratio": split[n], "rows": 0} for n in split_names},
+        "splits": {n: {"ratio": split[n], "rows": 0, "tables": {}} for n in split_names},
     }
     exporter = Exporter()
     for name, make_chunks in streams:
@@ -298,7 +332,8 @@ def _split_export_random(
             def rows_for_split(idx=idx, counter=counter, name=name, make_chunks=make_chunks):
                 # zlib.crc32 is stable across runs (hash() of a str isn't).
                 rng = np.random.default_rng([RANDOM_SPLIT_SEED, zlib.crc32(name.encode())])
-                for chunk in make_chunks():
+                # What doesn't decode was reported in the first split's pass.
+                for chunk in make_chunks() if idx == 0 else quietly(make_chunks()):
                     labels = np.searchsorted(thresholds, rng.random(chunk.height), side="right")
                     picked = chunk.filter(pl.Series(np.minimum(labels, len(split_names) - 1) == idx))
                     counter[0] += picked.height
@@ -311,17 +346,28 @@ def _split_export_random(
             sub_output.mkdir(parents=True, exist_ok=True)
             exporter._stream_dataframe_chunks(chunks, format, sub_output, name)
             manifest["splits"][split_name]["rows"] += counter[0]
+            manifest["splits"][split_name]["tables"][name] = counter[0]
             stream_rows += counter[0]
         if not stream_rows:
             logger.warning("'%s' has no messages in the exported range; no file written for it", name)
 
     if not any(s["rows"] for s in manifest["splits"].values()):
         raise EmptyExportError(topics, bag_label(bag_frame))
-    _write_manifest(output, manifest)
-    logger.info(
-        "Random-split export to %s: %d splits", output, len(split),
-    )
-    return output
+    return manifest, skipped_topics(topics_without_messages(bag_frame, topics))
+
+
+def _time_windows(
+    bag_frame: "BagFrame", split: dict[str, float],
+) -> list[tuple[str, float, float, "BagFrame"]]:
+    """``(split, start_sec, end_sec, its slice of the bag)`` in order."""
+    boundaries = _cumulative_time_boundaries(split, bag_frame.duration_sec)
+    windows, start_sec = [], 0.0
+    for i, (name, end_sec) in enumerate(boundaries):
+        # A slice leaves out the message at its end, so the last split is open.
+        last = i == len(boundaries) - 1
+        windows.append((name, start_sec, end_sec, bag_frame.time_slice(start_sec, None if last else end_sec)))
+        start_sec = end_sec
+    return windows
 
 
 def _cumulative_time_boundaries(
@@ -350,5 +396,23 @@ def _cumulative_time_boundaries(
 
 def _write_manifest(output: Path, manifest: dict) -> None:
     """Write split_manifest.json next to the per-split subdirectories."""
-    import json
-    (output / "split_manifest.json").write_text(json.dumps(manifest, indent=2))
+    from resurrector.core.output_folder import SPLIT_MANIFEST
+
+    (output / SPLIT_MANIFEST).write_text(json.dumps(manifest, indent=2))
+
+
+def _join_manifests(output: Path, new: Path, files: set[str]) -> None:
+    """Count the rows of a random split's tables from earlier exports, whose
+    ``files`` stay in ``output``, in the ``new`` manifest too."""
+    from resurrector.core.output_folder import SPLIT_MANIFEST
+
+    try:
+        before = json.loads((output / SPLIT_MANIFEST).read_text())["splits"]
+        manifest = json.loads((new / SPLIT_MANIFEST).read_text())
+        for name, split in manifest["splits"].items():
+            stay = {Path(f).parts[1].rpartition(".")[0] for f in files if f.startswith(f"{name}/")}
+            split["tables"] = {t: n for t, n in before[name]["tables"].items() if t in stay} | split["tables"]
+            split["rows"] = sum(split["tables"].values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a time split's has windows, not rows
+        return
+    _write_manifest(new, manifest)

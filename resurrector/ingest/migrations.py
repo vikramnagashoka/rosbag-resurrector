@@ -6,13 +6,23 @@ top-level SCHEMA_VERSION constant by one. Never edit a past migration —
 add a new one instead.
 
 The framework is intentionally simple: a single-column `_meta` table
-tracks `schema_version`, every migration runs in its own implicit
-transaction (DuckDB autocommits per statement), and `_init_schema()` in
-indexer.py applies whatever's missing on every connect.
+tracks `schema_version`, and `BagIndex` applies whatever's missing when it
+opens an index, all of it in one transaction (`_set_up()` in indexer.py).
 
 Migration 1 was the v0.3.x → v0.4.0 SHA fingerprint rename — it renames
 `bags.sha256` to `bags.fingerprint` and adds a nullable `bags.sha256_full`
 column for users who opt into real full-file hashing via `scan --full-hash`.
+
+Migration 2 added `bag_scores`: `scored_by`, so that a scan can leave out the
+bags that haven't changed and still score those again that an older version
+scored, and `damage`, what is wrong with a bag of which only a part reads. A
+table of its own, because DuckDB 1.5 can't replay a WAL that adds a column to
+`bags`: an upgrade killed before its checkpoint left an index that didn't open.
+Later migrations: no ALTER TABLE on a table with a default like
+current_timestamp, for the same reason.
+
+Migration 3 gives the index an ID of its own, so that a page opened on one
+that has since been deleted and built again can tell (dashboard/same_index.py).
 """
 
 from __future__ import annotations
@@ -37,10 +47,30 @@ MIGRATIONS: list[Migration] = [
             ALTER TABLE bags ADD COLUMN sha256_full VARCHAR;
         """,
     ),
+    Migration(
+        version=2,
+        description="Add bag_scores: scored_by, the resurrector version that scored the bag and the score it "
+                    "gave, and damage, the part of it that can't be read",
+        sql="CREATE TABLE bag_scores (bag_id INTEGER PRIMARY KEY, scored_by VARCHAR, damage VARCHAR)",
+    ),
+    Migration(
+        version=3,
+        description="Add index_identity, a random ID made with the index",
+        sql="CREATE TABLE index_identity AS SELECT uuid()::VARCHAR AS id",
+    ),
 ]
 
 
 SCHEMA_VERSION = max((m.version for m in MIGRATIONS), default=0)
+
+
+def current_version(conn) -> int:
+    """The version of an open index's tables, 0 for one without any."""
+    # fetchall, or the read stays open and DuckDB refuses a CHECKPOINT.
+    if not conn.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = '_meta'").fetchall():
+        return 0
+    rows = conn.execute("SELECT schema_version FROM _meta").fetchall()
+    return int(rows[0][0]) if rows else 0
 
 
 def apply_pending(conn) -> list[int]:

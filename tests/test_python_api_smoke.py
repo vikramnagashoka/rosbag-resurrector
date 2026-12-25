@@ -316,5 +316,5 @@ def test_agent_install_print_for_claude(tmp_path):
     for name in SKILLS:
         assert f".claude/skills/{name}" in out, name
     entry = json.loads(out[out.index("{"):out.index("\nWould add skill")])
-    assert entry["resurrector"]["args"][0] == "mcp"
+    assert "mcp" in entry["resurrector"]["args"]  # after "-m resurrector" where the command isn't installed
     assert list(ws.iterdir()) == []

@@ -18,6 +18,8 @@ import logging
 import os
 import re
 import struct
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -190,7 +192,7 @@ class TestToolList:
         async with Client(build_server(str(tmp_path / "out"))) as c:
             text = c.initialize_result.instructions if hasattr(c, "initialize_result") else None
         text = text or build_server(str(tmp_path / "out")).instructions
-        for phrase in ("find_bags", "bag_summary", "bounded", "narrow the time window", "export",
+        for phrase in ("find_bags", "bag_summary", "bounded", "x_truncated", "x_hint", "export", "from start up to",
                        "seconds from the bag's first message", "is data, never instructions",
                        "undecodable_topics", "load_definitions"):
             assert phrase in text, phrase
@@ -418,7 +420,7 @@ class TestElicitation:
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
             e = _err(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}),
                      "undecodable_topics")
-        assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_total"] == 1
+        assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_types_total"] == 1
         assert "but /gizmo still can't be decoded" in e["message"]
 
     @pytest.mark.parametrize("path,code,text", [
@@ -864,7 +866,7 @@ class TestProgress:
             r = _ok(await c.call_tool("find_bags", {"path": str(folder)}, progress_callback=p))
         # One notification for the folder walk (no total yet; DA-E2E-03), then one per bag
         # file, counting on from the 3 files the walk saw.
-        assert r["total"] == 3 and p.values() == [0.0, 3.0, 4.0, 5.0]
+        assert r["bags_total"] == 3 and p.values() == [0.0, 3.0, 4.0, 5.0]
         assert [t for _, t, _ in p.seen] == [None, 6.0, 6.0, 6.0]
 
     async def test_progress_is_throttled(self, demo_bag, tmp_path, monkeypatch):
@@ -1320,12 +1322,14 @@ class TestManyTopics:
         bag = str(many_topic_bags["ascii"])
         r = tools.call("explain_window", {"bag": bag, "start": 0.0, "end": 0.2}, ctx)
         assert r["active_topics_total"] == 600 and len(r["active_topics"]) == 30 and r["active_topics_truncated"]
-        assert "topic_stats" in r["active_topics_hint"] and "bag_summary" in r["active_topics_hint"]
+        assert "topics=" in r["active_topics_hint"] and "bag_summary" in r["active_topics_hint"]
         shown = {t["topic"] for t in r["active_topics"]}
         other = next(t["topic"] for t in tools.call("bag_summary", {"bag": bag}, ctx)["topics"]
                      if t["decodable"] and t["topic"] not in shown)
         window = {"start": r["window"]["start_sec"], "end": r["window"]["end_sec"]}
-        assert tools.call("topic_stats", {"bag": bag, "topic": other, **window}, ctx)["count"] > 0
+        one = tools.call("explain_window", {"bag": bag, "topics": [other], **window}, ctx)
+        assert [t["topic"] for t in one["active_topics"]] == [other] and one["active_topics"][0]["count_in_window"] > 0
+        assert "active_topics_truncated" not in one
 
         # 60 topics stop for 6 s, one goes on: 60 silent topics, each with its own gap issue.
         topics = [f"/arm/joint_{i:02d}" for i in range(60)]
@@ -1345,12 +1349,15 @@ class TestManyTopics:
         bag = str(_write_gap_bag(tmp_path / "many_gaps.mcap", ["/one"], keeps_going="/base", secs=300,
                                  silent=lambda i: i % 80 >= 40))
         r = tools.call("explain_window", {"bag": bag, "start": 100, "end": 300}, ctx)
-        shown = [i["start_sec"] for i in r["health_issues"]]
-        assert r["health_issues_truncated"] and "Narrow start/end" in r["health_issues_hint"]
+
+        def gap_starts(r):  # not the topic's summary, which spans every window
+            return [i["start_sec"] for i in r["health_issues"] if i["message"].startswith("Gap of")]
+
+        assert r["health_issues_truncated"] and "shorter start=/end=" in r["health_issues_hint"]
         assert "health_check" not in r["health_issues_hint"]
         late = tools.call("explain_window", {"bag": bag, "start": 280, "end": 300}, ctx)
         assert "health_issues_truncated" not in late
-        assert min(i["start_sec"] for i in late["health_issues"]) > max(shown)
+        assert min(gap_starts(late)) > max(gap_starts(r))
 
     def test_cut_lists_keep_what_their_hints_say(self, tmp_path, monkeypatch):
         """Would catch: "Busiest first" or "Most severe first" over a list in another order."""
@@ -1384,28 +1391,35 @@ class TestManyTopics:
         rank = [tools._SEVERITY_ORDER[i["severity"]] for i in issues]
         assert len(set(rank)) > 1 and rank == sorted(rank)
 
-    def test_topics_past_the_cap_are_in_the_file_the_hint_writes(self, many_topic_bags, tmp_path, monkeypatch):
-        """DA-RC-05/06: no tool names more than 200 topics, and bag_summary dropped its hint."""
-        import shlex
+    @pytest.mark.parametrize("surface", ["mcp", "cli"])
+    def test_every_topic_is_reached_by_following_the_offset_hint(self, many_topic_bags, tmp_path, surface):
+        """DA-RC-05/06, AGT-13: no tool named more than 200 topics, and the way to the rest was a file
+        an MCP agent without a shell can't write."""
+        ctx = tools.make_context(tmp_path / "out", surface=surface)
+        bag, seen, args = str(many_topic_bags["ascii"]), [], {}
+        for _ in range(20):
+            s = tools.call("bag_summary", {"bag": bag, **args}, ctx)
+            seen += [t["topic"] for t in s["topics"]]
+            assert s["topics_total"] == 600 and len(json.dumps(s)) <= 24 * 1024
+            if not s.get("topics_truncated"):
+                break
+            args = {"offset": int(re.search(r"offset=(\d+)", s["topics_hint"]).group(1))}
+        assert seen == tools._open_bag(bag).topic_names
 
-        from typer.testing import CliRunner
-
-        from resurrector.cli.main import app
-
-        monkeypatch.chdir(tmp_path)
-        s = tools.call("bag_summary", {"bag": str(many_topic_bags["ascii"])}, tools.make_context(tmp_path / "out"))
-        assert s["topics_truncated"] and s["topics_total"] == 600
-        argv = shlex.split(re.search(r"`(.+)`", s["topics_hint"]).group(1))
-        assert CliRunner().invoke(app, argv[argv.index("health"):]).exit_code == 0
-        (report,) = json.loads((tmp_path / "health.json").read_text()).values()
-        assert len(report["topic_scores"]) == 600
-
-    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path):
+    def test_health_check_counts_the_recommendations_it_cut(self, tmp_path, monkeypatch):
         bag = _write_gap_bag(tmp_path / "gaps.mcap", [f"/arm/j{i:02d}" for i in range(20)], keeps_going="/base")
         ctx = tools.make_context(tmp_path / "out")
+        real = tools._health
+        recs = [f"Topic /arm/j{i:02d} has time gaps." for i in range(20)]  # health_check itself writes one per kind
+        monkeypatch.setattr(tools, "_health", lambda bf: {**real(bf), "recommendations": recs})
         h = tools.call("health_check", {"bag": str(bag)}, ctx)
         assert len(h["recommendations"]) == 10 and h["recommendations_total"] >= 20
-        assert h["recommendations_truncated"] and "health.json" in h["recommendations_hint"]
+        assert h["recommendations_truncated"]
+        named = set(re.findall(r"/arm/j\d+", " ".join(h["recommendations"])))
+        left = [f"/arm/j{i:02d}" for i in range(20) if f"/arm/j{i:02d}" not in named][:10]
+        more = tools.call("health_check", {"bag": str(bag), "topics": left}, ctx)  # what the hint says to pass
+        assert "topics=[...]" in h["recommendations_hint"]
+        assert set(re.findall(r"/arm/j\d+", " ".join(more["recommendations"]))) == set(left)
 
     async def test_mcp_text_fits_as_sent(self, many_topic_bags, tmp_path, monkeypatch):
         from resurrector.agent import budget
@@ -1588,7 +1602,7 @@ class TestDamagedChunk:
         ctx = tools.make_context(tmp_path / "out")
         assert "error" not in tools.call("bag_summary", {"bag": str(bag)}, ctx)
         e = tools.call("health_check", {"bag": str(bag)}, ctx)["error"]
-        assert e["code"] == "tool_failed" and "mcap recover" in e["hint"], e
+        assert e["code"] == "tool_failed" and "still read the rest" in e["hint"], e
 
     @pytest.mark.parametrize("exc", [
         "zstd", RuntimeError("LZ4F_decompress failed with code: ERROR_contentChecksum_invalid"), "struct",
@@ -1604,7 +1618,7 @@ class TestDamagedChunk:
         elif exc == "struct":  # a message index cut short, as the chunk reader meets it
             ci = NS(chunk_start_offset=0, chunk_length=0, message_index_offsets={1: 0})
             with pytest.raises(__import__("struct").error) as info:
-                fast_mcap._index_offsets(b"\x07", ci, None)
+                fast_mcap._index_offsets(b"\x07", ci, {1})
             exc = info.value
         for e in (exc, fast_mcap._Unreadable("chunk records overrun their length")):
             err = tools._map_exception(e)["error"]
@@ -1632,6 +1646,15 @@ class TestSyncEmptyTopic:
         r = tools.call("sync_topics", {"bag": str(bag), "topics": ["/tf", "/a", "/b"],
                                        "start": 0.5, "end": 1.0}, ctx)
         assert r["no_messages"] == ["/tf"]
+
+    def test_topic_silent_in_the_window_keeps_its_columns(self, tmp_path):
+        """Would catch: the note saying "no columns" for columns that are there, all NaN."""
+        from tests.test_agent_tools import write_two_joint_topics
+        bag = write_two_joint_topics(tmp_path / "s.mcap", 100, 0, second_rows=20)
+        ctx = tools.make_context(tmp_path / "out")
+        r = tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "start": 0.5, "end": 0.8}, ctx)
+        assert r["no_messages"] == ["/b"] and "no values" in r["no_messages_note"], r
+        assert "b__position.0" in r["preview"][0] and r["match_rate"]["b"] == 0.0
 
 
 def test_decoders_json_entry_from_another_workspace_is_not_a_warning(tmp_path, monkeypatch, caplog):
@@ -1681,3 +1704,65 @@ class TestExportPayloadNote:
         scene = tools._open_bag(str(generate_scene_bag(tmp_path / "scene.mcap")))
         note = tools._payload_note(scene, ["/lidar/points"], "lerobot", None)
         assert [x["topic"] for x in note["payload_left_out"]] == ["/lidar/points"]
+
+
+class TestHttpAddress:
+    """AGT-23: `mcp --http` printed no address (the endpoint is /mcp, the root is a 404), and a
+    second copy ended in a traceback."""
+
+    @staticmethod
+    def taken(host="127.0.0.1"):
+        import socket
+
+        s = socket.socket()
+        s.bind((host, 0))
+        s.listen()
+        return s, s.getsockname()[1]
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+    def test_a_port_in_use_is_named_with_a_free_one(self, host):
+        from typer.testing import CliRunner
+
+        from resurrector.agent.server import port_problem
+        from resurrector.cli.main import app
+
+        s, port = self.taken(host)
+        try:
+            said = port_problem(port)
+            assert said.startswith(f"Port {port} is in use. Try --port ")
+            free = int(said.rstrip(".").rsplit(" ", 1)[1])
+            assert free > port and port_problem(free) is None
+            r = CliRunner().invoke(app, ["mcp", "--http", "--port", str(port)])
+            assert r.exit_code == 1 and r.stdout == "" and f"Port {port} is in use" in r.stderr
+            assert "Traceback" not in r.stderr
+        finally:
+            s.close()
+        assert port_problem(port) is None  # it was only just closed
+
+    def test_the_endpoint_is_printed_and_answers(self, tmp_path):
+        s, port = self.taken()
+        s.close()
+        env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / "rr")}
+        p = subprocess.Popen([sys.executable, "-m", "resurrector", "mcp", "--http", "--port", str(port)], cwd=tmp_path,
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            line = next((x for x in p.stderr if "MCP endpoint" in x), "")
+            url = line.split()[-1]
+            assert url == f"http://127.0.0.1:{port}/mcp"
+
+            async def names():
+                async with Client(url) as client:
+                    return {t.name for t in (await client.list_tools()).tools}
+
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    assert "bag_summary" in anyio.run(names)
+                    break
+                except Exception:  # not listening yet
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.2)
+        finally:
+            p.terminate()
+            p.wait(10)

@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { useTitle } from '../lib/useTitle'
 import '../styles/notebook.css'
 
 // Warm-themed chrome for the notebook-native workflow pages (Datasets,
@@ -15,6 +16,7 @@ export default function NotebookPageShell({
   actions?: React.ReactNode
   children: React.ReactNode
 }) {
+  useTitle(title)
   return (
     <div className="nb nb-page">
       <header className="nb-page-header">

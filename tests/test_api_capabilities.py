@@ -41,9 +41,9 @@ class TestCapabilitiesEndpoint:
         d = _client().get("/api/system/capabilities").json()
         assert "pip install" in d["vision"]["install_command"]
 
-    def test_ros1_install_command_mentions_mcap(self):
+    def test_ros1_install_command_adds_the_extra(self):
         d = _client().get("/api/system/capabilities").json()
-        assert "mcap" in d["ros1_convert"]["install_command"].lower()
+        assert "[ros1]" in d["ros1_convert"]["install_command"]
 
 
 class TestBridgeStartLiveModePreCheck:
@@ -140,6 +140,8 @@ def test_restart_applies_only_where_the_command_adds_to_this_copy(monkeypatch, t
     caps = {name: cap.to_dict() for name, cap in get_capabilities().items()}
     for name in ("vision", "all_exports", "lerobot", "publish", "copilot"):
         assert caps[name]["restart_applies"] is restarts, (name, caps[name])
-    # Not Python extras: ROS 2 and the mcap CLI land outside any copy.
-    assert caps["bridge_live"]["restart_applies"] is True
-    assert caps["ros1_convert"]["restart_applies"] is True
+    # Not Python extras: ROS 2 lands outside any copy, and only the desktop app
+    # can't use one that arrives. The mcap CLI lands outside too, and is what
+    # the desktop app gets for ROS 1 bags.
+    assert caps["bridge_live"]["restart_applies"] is (kind != "frozen")
+    assert caps["ros1_convert"]["restart_applies"] is (restarts or kind == "frozen")

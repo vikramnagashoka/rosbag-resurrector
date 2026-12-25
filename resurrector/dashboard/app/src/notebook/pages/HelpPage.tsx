@@ -22,7 +22,7 @@ const CLI: [string, string][] = [
   ['resurrector info bag.mcap', 'Detailed summary of one bag'],
   ['resurrector health bag.mcap', '0–100 quality score + per-topic breakdown'],
   ['resurrector export bag.mcap -t /imu/data -f parquet -o ./out', 'Export topics'],
-  ['resurrector index-frames bag.mcap', 'Build CLIP embeddings (one-time)'],
+  ['resurrector index-frames bag.mcap', 'After scan: make camera frames searchable'],
   ['resurrector dashboard', 'Launch this dashboard'],
   ['resurrector bridge playback bag.mcap', 'PlotJuggler-compatible WebSocket bridge'],
 ]
@@ -77,6 +77,11 @@ export default function HelpPage() {
             (PlotJuggler WebSocket relay). Header <b>Export</b> writes the active bag to Parquet / HDF5 /
             CSV / LeRobot / RLDS.
           </p>
+          <p className="nb-doc-muted">
+            The <Link className="nb-doc-link" to="/classic">Classic pages</Link> have what the notebook doesn’t: an
+            Explorer with bookmarks, message density, range trim and Open in Jupyter, Compare runs with time offsets,
+            and search across all bags.
+          </p>
         </section>
 
         <section className="nb-panel nb-doc-card" id="cli">
@@ -106,14 +111,15 @@ df = bf["/imu/data"].to_polars()               # any topic → Polars
 
 # Stream a large topic without OOM
 for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
-    process(chunk)
+    print(chunk.height, "messages")
 
 # Multi-stream sync
 synced = bf.sync(["/imu/data", "/joint_states"], method="nearest", tolerance_ms=50)
 
 # Health + export
 report = bf.health_report()
-bf.export(topics=["/imu/data"], format="parquet", output="./out", sync=True)`}</Block>
+print(report.score, len(report.issues), "issues")
+bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out", sync=True)`}</Block>
         </section>
 
         <section className="nb-panel nb-doc-card" id="rest">

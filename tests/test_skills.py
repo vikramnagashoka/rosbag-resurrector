@@ -21,7 +21,6 @@ import builtins
 import importlib.util
 import inspect
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -206,13 +205,21 @@ def _python_kwargs(demo) -> set[str]:
     return out
 
 
+def _list_fields(module) -> set[str]:
+    """``x_total``, ``x_truncated`` and ``x_hint`` for every list ``x`` that ``budget.put_list`` writes."""
+    keys = {n.args[1].value for n in ast.walk(ast.parse(Path(module.__file__).read_text()))
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "put_list" and isinstance(n.args[1], ast.Constant)}
+    assert "health_issues" in keys
+    return {f"{k}_{end}" for k in keys for end in ("total", "truncated", "hint")}
+
+
 def known_words(demo) -> set[str]:
     """Bare identifiers a skill may put in backticks."""
     from resurrector.agent import budget
     from resurrector.core import bag_diff, benchmark, contract, export, qc
 
     return (set(tools.REGISTRY) | TOOL_PARAMS | set(gen.error_codes()) | _python_names(demo)
-            | _source_literals(tools, budget, qc, contract, bag_diff, benchmark, export)
+            | _source_literals(tools, budget, qc, contract, bag_diff, benchmark, export) | _list_fields(tools)
             | set(GROUP.commands) | {"resurrector", "true", "false", "null"})
 
 
@@ -463,6 +470,24 @@ def test_ci_gate_contract_example_loads_and_checks(demo, tmp_path):
 # ---------------------------------------------------------------- tests: generated parts
 
 
+def test_ci_gate_says_which_json_has_the_times(tmp_path):
+    # Would catch: sending the agent from `health --json` to health_check for
+    # times that the JSON has.
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    says = _flat(parse("resurrector-ci-gate")[2])
+    assert "in tool results and in `resurrector health --json`" in says and "`qc` issues carry no times" in says
+    bag = generate_bag(tmp_path / "gap.mcap", BagConfig(time_gap=True, gap_topic="/imu/data", gap_start_sec=4.0))
+    health, qc = (json.loads(CliRunner().invoke(app, [c, str(bag), "--json", "-"]).stdout) for c in ("health", "qc"))
+    [gap] = [i for i in health[str(bag)]["issues"] if i["topic"] == "/imu/data"]
+    assert gap["start_sec"] == pytest.approx(4.0, abs=0.1)
+    [checked] = qc["bags"]
+    assert checked["issues"] and not any("sec" in key or "time" in key for i in checked["issues"] for key in i)
+
+
 def test_references_are_current():
     # Would catch: a tool renamed, an argument or default changed, or a cap
     # changed without regenerating the reference the skills link to.
@@ -510,8 +535,8 @@ def _template(*args) -> dict:
 
 @pytest.mark.parametrize("window", [
     {}, {"start": 1.0025, "end": 2.0025},
-    # Would catch: [start, end) instead of topic_stats' inclusive end on the
-    # 5 ms message grid, and a start-only window cut at the bag's end.
+    # Would catch: another rule for the window's end than topic_stats' on the
+    # 5 ms message grid (GAP-19), and a start-only window cut at the bag's end.
     {"start": 1.0, "end": 2.0}, {"start": 0.0}, {"end": 1.0},
 ])
 def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
@@ -523,12 +548,14 @@ def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
     ref = tools.call("topic_stats", {"bag": str(demo["path"]), "topic": "/imu/data", **window}, ctx)
     assert mine["count"] == ref["count"] and mine["window"] == ref["window"]
     assert mine["rate_hz"] == pytest.approx(ref["rate_hz"])
-    assert set(mine["fields"]) == set(ref["fields"])
-    for field, st in ref["fields"].items():
+    numeric = {f: st for f, st in ref["fields"].items() if "mean" in st}
+    assert set(mine["fields"]) == set(numeric) and len(numeric) >= 10
+    for field, st in numeric.items():
         got = mine["fields"][field]
         assert got["count"] == st["count"] and got["nulls"] == st["nulls"], field
-        for k in ("min", "max", "mean", "std"):
-            assert got[k] == pytest.approx(st[k], rel=1e-5, abs=1e-9), (field, k)
+        assert (got["min"], got["max"]) == (st["min"], st["max"]), field
+        for k in ("mean", "std"):
+            assert got[k] == pytest.approx(st[k], rel=1e-12, abs=1e-15), (field, k)
 
 
 def test_chunked_template_has_no_rate_for_one_message(tmp_path):
@@ -546,7 +573,8 @@ def test_chunked_template_has_no_rate_for_one_message(tmp_path):
     (["--start", 2, "--end", 1], {"start": 2, "end": 1}, "end (1.0) is before start (2.0)"),
     (["--start", 500], {"start": 500}, "is after the bag ends"),
     (["--start", "nan"], {"start": float("nan")}, "finite"),
-    (["--fields", "nope"], {"fields": ["nope"]}, "No field(s) ['nope'] on /imu/data"),
+    (["--start", 1, "--end", 1], {"start": 1, "end": 1}, "is empty"),
+    (["--fields", "nope"], {"fields": ["nope"]}, "No numeric field(s) ['nope'] on /imu/data"),
 ])
 def test_chunked_template_refuses_what_topic_stats_refuses(flags, args, says, demo, tmp_path):
     # Would catch: an empty or wrong answer with exit 0 where topic_stats
@@ -724,29 +752,9 @@ def test_dataset_skill_routes_images_to_lerobot_or_export_frames():
     assert any(x.startswith("resurrector export-frames ") for x in commands_in("resurrector-dataset"))
 
 
-def test_custom_messages_skill_reaches_definitions_outside_the_allowed_folders(tmp_path):
-    """/opt/ros is outside the default folders. The skill's two ways in: the hint over MCP, and
-    RESURRECTOR_DECODERS in a shell. Would catch: listing /opt/ros as a folder load_definitions
-    reads, or the shell form not working for a folder outside the allowed ones."""
-    from tests.fixtures.undecodable_bag import write_msg_folder, write_undecodable_bag
-
-    _, _, body = parse("resurrector-custom-messages")
-    text = _flat(body)
+def test_custom_messages_skill_covers_definitions_installed_with_ros():
+    """Would catch: sending agents to a folder load_definitions refuses without saying what then
+    (/opt/ros itself needs no permission: test_agent_tools)."""
+    text = _flat(parse("resurrector-custom-messages")[2])
     at = text.index("`/opt/ros/<distro>/share/`")
-    assert "path_not_allowed" in text[at:at + 250] and "`hint`" in text[at:at + 300]
-    assert "`RESURRECTOR_DECODERS=/opt/ros/<distro>/share`" in text[at:at + 500]
-
-    allowed, opt_ros = tmp_path / "ws", write_msg_folder(tmp_path / "opt" / "share")
-    allowed.mkdir()
-    bag = write_undecodable_bag(allowed / "u.mcap")
-    env = {**os.environ, "RESURRECTOR_ALLOWED_ROOTS": str(allowed), "RESURRECTOR_HOME": str(tmp_path / "home"),
-           "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-
-    def tool(*args, **extra):
-        r = subprocess.run([sys.executable, "-m", "resurrector", "tool", *args], cwd=allowed, env={**env, **extra},
-                           capture_output=True, text=True, timeout=120)
-        return json.loads(r.stdout)
-
-    assert tool("load_definitions", "--path", str(opt_ros))["error"]["code"] == "path_not_allowed"
-    assert tool("bag_summary", "--bag", str(bag))["undecodable"]
-    assert tool("bag_summary", "--bag", str(bag), RESURRECTOR_DECODERS=str(opt_ros))["undecodable"] == []
+    assert "path_not_allowed" in text[at:at + 250] and "`hint`" in text[at:at + 250]

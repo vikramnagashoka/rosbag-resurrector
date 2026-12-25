@@ -1,161 +1,132 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { api, Bag, CompareTopicsResponse } from '../../api'
+import { api, Bag, bagLabel, bagState, CompareSeriesResponse } from '../../api'
+import BagPicker from '../../components/BagPicker'
+import { fmtValue, noMessages } from '../../lib/format'
+import { defaultColumn, isClockName, Line, spreadOf } from '../../lib/plotSeries'
+import LineChart from './LineChart'
 import { SERIES_COLORS } from './series'
 
-// `compare` cell body — overlay ONE topic across multiple bags on a shared
-// relative-time axis. The notebook-native port of the classic Compare-runs
-// page: pick 2+ bags + a topic + a value column, and each bag becomes a
-// series. Uses /api/compare/topics; renders inline SVG (no Plotly) to match
-// the plot/transform cells.
+// `compare` cell body: overlay ONE topic across several bags, each on its own
+// seconds from the bag's start. Pick 2+ bags, a topic and a value column, and
+// each bag becomes a line. Uses /api/compare/topics.
 
-// Columns that are never useful to overlay (join keys + raw metadata).
-// stamp_sec/stamp_nsec are wall-clock fields — overlaying them just draws
-// monotonic staircases, so they lose the "useful default" race too.
-const NON_VALUE = new Set(['bag_label', 'relative_t_sec', 'timestamp_ns'])
-const META_RE = /(_offset$|^data_length$|sequence|frame_id|stamp_sec|stamp_nsec|_ns$)/i
-
-function basename(p: string): string { return p.split(/[/\\]/).pop() || p }
+const MAX_POINTS = 800
 
 interface Props {
   topic?: string
   column?: string
-  bagIds?: number[]
+  bagPaths?: string[]
   allBags: Bag[]
   defaultBagId?: number
   onRuntime?: (ms: number) => void
-  onPatch: (patch: { topic?: string; column?: string; bagIds?: number[] }) => void
+  onPatch: (patch: { topic?: string; column?: string; bagPaths?: string[] }) => void
 }
 
 export default function CompareCell({
-  topic, column, bagIds, allBags, defaultBagId, onRuntime, onPatch,
+  topic, column, bagPaths, allBags, defaultBagId, onRuntime, onPatch,
 }: Props) {
-  const [resp, setResp] = useState<CompareTopicsResponse | null>(null)
+  const [resp, setResp] = useState<CompareSeriesResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
-  // Seed the selection: the active bag + the first other bag, if unset.
+  const hasTopic = (b: Bag, name: string) => b.topics.some(t => t.name === name)
+
+  // Seed the selection: the active bag and the first other bag that recorded
+  // this topic. Not just any other bag: the cell would open on an error.
   useEffect(() => {
-    if (bagIds && bagIds.length) return
-    const seed: number[] = []
-    if (defaultBagId != null) seed.push(defaultBagId)
-    const other = allBags.find(b => b.id !== defaultBagId)
-    if (other) seed.push(other.id)
-    if (seed.length) onPatch({ bagIds: seed })
+    if (bagPaths?.length) return
+    const seed = allBags.filter(b => b.id === defaultBagId)
+    const other = allBags.find(b => b.id !== defaultBagId && !b.missing && (!topic || hasTopic(b, topic)))
+    if (other) seed.push(other)
+    if (seed.length) onPatch({ bagPaths: seed.map(b => b.path) })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const selected = bagIds ?? []
+  // Bags that are gone from the library can't be compared.
+  const selected = useMemo(
+    () => (bagPaths ?? []).flatMap(p => allBags.find(b => b.path === p)?.id ?? []),
+    [bagPaths, allBags],
+  )
+  const chosen = allBags.filter(b => selected.includes(b.id))
+  const without = topic ? chosen.filter(b => !hasTopic(b, topic)) : []
+  const silent = topic
+    ? chosen.filter(b => b.topics.some(t => t.name === topic && t.message_count === 0)).map(bagLabel).join(' and ') : ''
 
-  // Topics offered: union across the selected bags (so a topic present in at
-  // least one bag is pickable). Falls back to the active bag's topics.
+  // Every topic of the chosen bags; only those all of them recorded can be
+  // overlaid, and they come first.
   const topicOptions = useMemo(() => {
-    const names = new Set<string>()
+    const count = new Map<string, number>()
     for (const b of allBags) {
-      if (selected.includes(b.id)) b.topics.forEach(t => names.add(t.name))
+      if (selected.includes(b.id)) for (const t of b.topics) count.set(t.name, (count.get(t.name) ?? 0) + 1)
     }
-    return [...names].sort()
+    return [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   }, [allBags, selected])
 
-  // Fetch the overlay whenever the bag set or topic changes.
+  // Other bags or another topic: nothing of the old overlay stays. Another
+  // file under one of them: until the new overlay is here.
+  useEffect(() => { setResp(null); setError(null); setLoading(false) }, [selected.join(), topic, without.length])
   useEffect(() => {
-    if (selected.length < 2 || !topic) { setResp(null); return }
+    if (selected.length < 2 || !topic || without.length) return
     let cancelled = false
-    setLoading(true); setError(null)
+    setLoading(true)
     const t0 = performance.now()
-    api.compareTopics({ bag_ids: selected, topic, max_points_per_bag: 120 })
-      .then(r => { if (!cancelled) { setResp(r); onRuntime?.(performance.now() - t0) } })
+    api.compareTopicSeries({ bag_ids: selected, topic, max_points_per_bag: MAX_POINTS })
+      .then(r => { if (!cancelled) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!cancelled) { setError(String(e?.message ?? e)); setResp(null) } })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(selected), topic])
+  }, [selected.join(), topic, without.length, chosen.map(bagState).join()])
 
-  // Numeric value columns available in the response (metadata de-prioritized).
-  const valueColumns = useMemo(() => {
-    if (!resp) return []
-    return resp.columns.filter(c => {
-      if (NON_VALUE.has(c)) return false
-      return resp.data.some(r => typeof r[c] === 'number')
-    })
-  }, [resp])
-  const usefulColumns = valueColumns.filter(c => !META_RE.test(c))
-
-  // Default column: the first non-metadata column whose values actually vary.
-  // A flat default (orientation.x pinned at 0, say) renders as an empty-looking
-  // chart and reads as broken; a varying signal is what the user meant to see.
-  const defaultCol = useMemo(() => {
-    if (!resp) return undefined
-    const ranked = [...usefulColumns, ...valueColumns.filter(c => !usefulColumns.includes(c))]
-    for (const c of ranked) {
-      let first: number | null = null
-      for (const r of resp.data) {
-        const v = r[c]
-        if (typeof v !== 'number' || !Number.isFinite(v)) continue
-        if (first === null) first = v
-        else if (v !== first) return c
-      }
+  // Columns any of the bags has, signals first. The default is the first one
+  // whose values change: a constant looks like an empty chart.
+  const { valueColumns, valueCol } = useMemo(() => {
+    const lines: Line[] = []
+    for (const bag of resp?.series ?? []) {
+      for (const [label, line] of Object.entries(bag)) lines.push({ label, ...line })
     }
-    return ranked[0]
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resp, valueColumns.join(',')])
+    const names = [...new Set(lines.map(l => l.label))]
+    const columns = [...names.filter(n => !isClockName(n)), ...names.filter(isClockName)]
+    return { valueColumns: columns, valueCol: column && columns.includes(column) ? column : defaultColumn(lines) }
+  }, [resp, column])
 
-  const valueCol = column && valueColumns.includes(column) ? column : defaultCol
-
-  // One series per bag label: x = relative_t_sec, y = value column.
-  const chart = useMemo(() => {
-    if (!resp || !valueCol) return null
-    const bySeries = resp.labels.map(label => {
-      const rows = resp.data.filter(r => r.bag_label === label)
-      const pts = rows.map(r => ({ t: Number(r.relative_t_sec), v: Number(r[valueCol]) }))
-        .filter(p => Number.isFinite(p.t) && Number.isFinite(p.v))
-      return { label, pts }
-    }).filter(s => s.pts.length)
-    if (!bySeries.length) return null
-    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity
-    for (const s of bySeries) for (const p of s.pts) {
-      tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t)
-      vMin = Math.min(vMin, p.v); vMax = Math.max(vMax, p.v)
-    }
-    const tSpan = (tMax - tMin) || 1
-    const vSpan = (vMax - vMin) || 1
-    const x = (t: number) => ((t - tMin) / tSpan) * 1000
-    const y = (v: number) => 10 + (1 - (v - vMin) / vSpan) * 180
-    const polylines = bySeries.map((s, i) => ({
-      label: s.label,
+  // One line per bag; the server's labels tell two runs of one file name apart.
+  const lines = useMemo(() => {
+    if (!resp || !valueCol) return []
+    return resp.series.map((bag, i) => ({
+      label: resp.labels[i],
       color: SERIES_COLORS[i % SERIES_COLORS.length],
-      last: s.pts[s.pts.length - 1]?.v,
-      points: s.pts.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' '),
+      ...(bag[valueCol] ?? { t: [], v: [] }),
     }))
-    return { polylines, tSpan }
   }, [resp, valueCol])
+  const hasValues = lines.some(l => l.v.some(v => v !== null))
+  const spread = useMemo(() => spreadOf(...lines), [lines])   // the same digits for every bag
+  const lastValue = (v: (number | null)[]) => {
+    for (let i = v.length - 1; i >= 0; i--) if (v[i] !== null) return v[i]
+    return null
+  }
 
-  function toggleBag(id: number) {
-    const next = selected.includes(id) ? selected.filter(x => x !== id) : [...selected, id]
-    onPatch({ bagIds: next })
+  function toggleBag(bag: Bag) {
+    const paths = bagPaths ?? []
+    onPatch({ bagPaths: paths.includes(bag.path) ? paths.filter(p => p !== bag.path) : [...paths, bag.path] })
   }
 
   return (
     <div className="nb-compare">
-      <div className="nb-cmp-bags">
-        <span className="nb-cmp-lbl">Bags</span>
-        {allBags.map(b => (
-          <button
-            key={b.id}
-            className={`nb-cmp-bagchip${selected.includes(b.id) ? ' on' : ''}`}
-            onClick={() => toggleBag(b.id)}
-            title={b.path}
-          >
-            {basename(b.path)}
-          </button>
-        ))}
-      </div>
+      <BagPicker label="Bags to compare" bags={allBags} chosen={selected} onToggle={toggleBag} />
 
       <div className="nb-cmp-controls">
         <label className="nb-tf-field">
           <span>Topic</span>
           <select value={topic ?? ''} onChange={e => onPatch({ topic: e.target.value })}>
             {!topic && <option value="">select…</option>}
-            {topicOptions.map(t => <option key={t} value={t}>{t}</option>)}
+            {topic && !topicOptions.some(([name]) => name === topic) && <option value={topic}>{topic}</option>}
+            {topicOptions.map(([name, n]) => (
+              // Bags without the topic make it unusable here; say so in the list.
+              <option key={name} value={name} disabled={n < chosen.length && name !== topic}>
+                {n < chosen.length ? `${name} (in ${n} of ${chosen.length} bags)` : name}
+              </option>
+            ))}
           </select>
         </label>
         {valueColumns.length > 0 && (
@@ -170,38 +141,33 @@ export default function CompareCell({
 
       {selected.length < 2 ? (
         <div className="nb-cell-loading">Select at least two bags to overlay.</div>
-      ) : error ? (
-        <div className="nb-cell-loading">{error}</div>
-      ) : !chart ? (
+      ) : without.length ? (
         <div className="nb-cell-loading">
-          {loading ? 'Overlaying…' : `No numeric series to overlay for ${topic ?? 'this topic'}.`}
+          {without.map(bagLabel).join(' and ')} {without.length === 1 ? 'has' : 'have'} no {topic}.
+          Pick another topic, or take {without.length === 1 ? 'that bag' : 'those bags'} out.
+        </div>
+      ) : error ? (
+        <div className="nb-cell-loading" role="alert">{error}</div>
+      ) : !hasValues ? (
+        <div className="nb-cell-loading">
+          {loading ? 'Overlaying…'
+            : topic && silent ? noMessages(topic, silent)
+              : `No numeric series to overlay for ${topic ?? 'this topic'}.`}
         </div>
       ) : (
         <>
           <div className="nb-plot-legend">
-            {chart.polylines.map((p, i) => (
-              <span className="nb-legend-chip" key={p.label + i}>
-                <span className="nb-legend-swatch" style={{ background: p.color }} />
-                {p.label}
-                {p.last != null && Number.isFinite(p.last) && <span className="nb-legend-val">{p.last.toFixed(2)}</span>}
+            {lines.map(l => (
+              <span className="nb-legend-chip" key={l.label}>
+                <span className="nb-legend-swatch" style={{ background: l.color }} />
+                {l.label}
+                <span className="nb-legend-val">{fmtValue(lastValue(l.v), spread)}</span>
               </span>
             ))}
-            <span className="nb-plot-meta">{valueCol}{loading && ' · updating…'}</span>
+            <span className="nb-plot-meta">{valueCol}</span>
           </div>
-          <div className="nb-chart-wrap">
-            <svg className="nb-chart" viewBox="0 0 1000 200" preserveAspectRatio="none">
-              {[50, 100, 150].map(gy => (
-                <line key={gy} x1="0" x2="1000" y1={gy} y2={gy} stroke="#f0ebe1" strokeWidth="1" />
-              ))}
-              {chart.polylines.map((p, i) => (
-                <polyline key={i} points={p.points} fill="none" stroke={p.color}
-                  strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-              ))}
-            </svg>
-            <div className="nb-chart-xaxis">
-              {[0, 0.25, 0.5, 0.75, 1].map((f, i) => <span key={i}>{(chart.tSpan * f).toFixed(1)}s</span>)}
-            </div>
-          </div>
+          <LineChart lines={lines} />
+          {topic && silent && <div className="nb-plot-note">{noMessages(topic, silent)}</div>}
         </>
       )}
     </div>

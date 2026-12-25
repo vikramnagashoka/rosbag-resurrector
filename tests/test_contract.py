@@ -21,9 +21,11 @@ from resurrector.core.contract import (
     check_contract,
     infer_contract,
     load_contract,
+    most_have_a_typical_rate,
     save_contract,
 )
 from resurrector.demo.sample_bag import generate_bag, BagConfig
+from resurrector.ingest.parser import TopicInfo
 
 
 @pytest.fixture
@@ -281,3 +283,162 @@ class TestBadContracts:
         p.write_text('{"topics": {"/imu/data": {"rate_hz": {"minimum": 25}}}}')
         err = tools.call("run_qc", {"path": str(bag), "contract": str(p)})["error"]
         assert err["code"] == "invalid_arguments" and "unknown key 'minimum'" in err["message"]
+
+
+def _cli(*args):
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+
+    return CliRunner().invoke(app, ["contract", *[str(a) for a in args]])
+
+
+def _latched(path: Path, seconds: int, qos: str = "", tf_static: list[int] | None = None) -> Path:
+    """/imu/data at 50 Hz for ``seconds``; /tf_static 4 times at the start and
+    once at the end, or at ``tf_static``; /plan 12 times at the start and once at the end, with
+    ``qos`` as rosbag2 writes it; /mode 3 times."""
+    from mcap.writer import Writer
+
+    t0, end = 1_700_000_000_000_000_000, seconds * 1_000_000_000 - 20_000_000
+    times = {"/imu/data": range(0, end + 1, 20_000_000),
+             "/tf_static": tf_static or [0, 10**9, 2 * 10**9, 3 * 10**9, end],
+             "/plan": [*range(0, 12 * 10**8, 10**8), end],
+             "/mode": [0, end // 2, end]}
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        schema = w.register_schema(name="std_msgs/msg/Float64", encoding="ros2msg", data=b"float64 data\n")
+        ids = {t: w.register_channel(topic=t, message_encoding="cdr", schema_id=schema,
+                                     metadata={"offered_qos_profiles": qos} if t == "/plan" else {}) for t in times}
+        for t, topic in sorted((t0 + o, topic) for topic, offsets in times.items() for o in offsets):
+            w.add_message(channel_id=ids[topic], log_time=t, publish_time=t, data=b"\x00\x01\x00\x00" + bytes(8))
+        w.finish()
+    return path
+
+
+class TestRatesInAContract:
+    @pytest.mark.parametrize("qos", ["- history: 1\n  depth: 1\n  durability: 1\n", "- durability: transient_local\n"],
+                             ids=["humble", "jazzy"])
+    def test_latched_topics_get_no_rate(self, tmp_dir, qos):
+        # Would catch: a healthy 60 s bag failing a contract from a healthy
+        # 30 s one on /tf_static, "0.1 Hz below contract min 0.1 Hz".
+        contract = tmp_dir / "c.json"
+        r = _cli("init", _latched(tmp_dir / "good30.mcap", 30, qos), "-o", contract)
+        assert r.exit_code == 0 and "No rate limit for /mode, /plan, /tf_static" in r.stdout
+        c = load_contract(contract)
+        assert set(c.topics) == {"/imu/data", "/mode", "/plan", "/tf_static"}  # still required
+        assert [t for t, tc in c.topics.items() if tc.min_rate_hz or tc.max_rate_hz] == ["/imu/data"]
+        r = _cli("check", _latched(tmp_dir / "good60.mcap", 60, qos), "-c", contract, "--fail-on-violation")
+        assert r.exit_code == 0, r.output
+
+    def test_tf_static_is_latched_whatever_the_bag_says(self, tmp_dir):
+        # Would catch: /tf_static getting a rate limit when 10 or more static
+        # broadcasters wrote to it and the channel carries no QoS.
+        times = [*range(0, 12 * 10**8, 10**8)]
+        c = infer_contract([_latched(tmp_dir / "a.mcap", 30, tf_static=times)])
+        assert "/tf_static" in c.topics and c.topics["/tf_static"].min_rate_hz is None
+
+    def test_a_volatile_topic_with_enough_messages_has_a_rate(self, tmp_dir):
+        # Control: durability 2 is volatile, the default for sensors.
+        c = infer_contract([_latched(tmp_dir / "a.mcap", 30, "- history: 1\n  durability: 2\n")])
+        assert c.topics["/plan"].min_rate_hz
+
+    def test_close_rates_print_with_digits_that_differ(self, tmp_dir):
+        # Would catch: "50.0 Hz below contract min 50.0 Hz".
+        bag = _latched(tmp_dir / "a.mcap", 30)
+        low = check_contract(bag, Contract(topics={"/imu/data": TopicContract(min_rate_hz=50.02)}))
+        assert low.violations[0].message == "/imu/data: 50.00 Hz below contract min 50.02 Hz"
+        high = check_contract(bag, Contract(topics={"/imu/data": TopicContract(max_rate_hz=49.999)}))
+        assert high.violations[0].message == "/imu/data: 50.000 Hz above contract max 49.999 Hz"
+
+    def test_no_tolerance_still_passes_the_bag_it_came_from(self, tmp_dir):
+        # Would catch: rates rounded to the nearest in the file, so a 33.337
+        # Hz bag failed the "min 33.34" written from it.
+        from tests.fixtures.sync_fixtures import write_sync_fixture
+
+        t0 = 1_700_000_000_000_000_000
+        for i, period in enumerate((29_996_700, 30_003_300, 7_770_007)):
+            bag = write_sync_fixture(tmp_dir / f"{i}.mcap", [t0 + k * period for k in range(100)], [])
+            contract = tmp_dir / f"{i}.yaml"
+            assert _cli("init", bag, "-o", contract, "--rate-tolerance", 0).exit_code == 0
+            r = _cli("check", bag, "-c", contract, "--fail-on-violation")
+            assert r.exit_code == 0, r.output
+
+    def test_the_file_rounds_outwards_and_by_a_hundredth_at_most(self):
+        rate = TopicContract(min_rate_hz=33.337, max_rate_hz=33.333).to_dict()["rate_hz"]
+        assert rate == {"min": 33.33, "max": 33.34}
+
+    def test_a_topic_with_a_rate_in_only_one_bag_gets_no_limit(self, tmp_dir):
+        # Would catch: a crash, or a limit from one bag that the other good one fails.
+        def bag(name, sec):  # 60 messages have a rate, 3 don't
+            return generate_bag(tmp_dir / name, BagConfig(duration_sec=sec, imu_hz=30, joint_hz=0))
+        contract = infer_contract([bag("long.mcap", 2.0), bag("short.mcap", 0.1)])
+        assert (contract.topics["/imu/data"].min_rate_hz, contract.topics["/imu/data"].max_rate_hz) == (None, None)
+
+    def test_more_than_half_of_the_bags_decide_whether_rates_are_compared(self):
+        def topic(count):
+            return TopicInfo("/imu", "sensor_msgs/msg/Imu", count, 30.0)
+        assert most_have_a_typical_rate([topic(60), topic(60), topic(3)])
+        assert not most_have_a_typical_rate([topic(60), topic(3)])
+
+    @pytest.mark.parametrize("tolerance", ["-0.1", "1", "20", "nan"])
+    def test_a_tolerance_that_allows_anything_is_refused(self, tmp_dir, good_bags, tolerance):
+        # Would catch: --rate-tolerance 20 (meant as 20%) writing min 0.
+        r = _cli("init", good_bags[0], "-o", tmp_dir / "c.json", "--rate-tolerance", tolerance)
+        assert r.exit_code == 2 and not (tmp_dir / "c.json").exists()
+        with pytest.raises(ValueError, match="from 0 up to 1"):
+            infer_contract(good_bags, rate_tolerance=float(tolerance))
+
+
+class TestBagsAContractCantRead:
+    def test_init_leaves_out_a_broken_bag_in_a_folder_and_exits_1(self, tmp_dir):
+        # Would catch: one broken bag in the folder ending init in a
+        # traceback, or being left out with exit 0.
+        folder = tmp_dir / "good_bags"
+        folder.mkdir()
+        generate_bag(folder / "good.mcap", BagConfig(duration_sec=0.5))
+        (folder / "broken.mcap").write_text("junk")
+        r = _cli("init", folder, "-o", tmp_dir / "c.yaml")
+        assert r.exit_code == 1 and "broken.mcap" in r.stderr and "Traceback" not in r.output
+        assert "1 of 2 bags couldn't be read" in r.stderr
+        assert "/imu/data" in load_contract(tmp_dir / "c.yaml").topics
+
+    def test_init_keeps_a_contract_that_is_there(self, tmp_dir, good_bags):
+        # Would catch: a second `contract init` replacing the contract edited by hand since the first.
+        contract = tmp_dir / "contract.yaml"
+        assert _cli("init", good_bags[0], "-o", contract).exit_code == 0
+        contract.write_text("edited: by hand")
+        r = _cli("init", good_bags[0], "-o", contract)
+        assert r.exit_code == 1 and f"{contract} already exists. Pass --overwrite" in r.stderr
+        assert contract.read_text() == "edited: by hand"
+        assert _cli("init", good_bags[0], "-o", contract, "--overwrite").exit_code == 0
+        assert "topics:" in contract.read_text()
+
+    def test_init_into_a_folder_asks_for_a_file(self, tmp_dir, good_bags):
+        # Would catch: an offer to replace the folder with --overwrite.
+        r = _cli("init", good_bags[0], "-o", tmp_dir)
+        assert r.exit_code == 1 and f"is a folder. Give a file name, e.g. -o {tmp_dir / 'contract.yaml'}" in r.stderr
+
+    def test_init_with_no_bag_writes_nothing(self, tmp_dir):
+        (tmp_dir / "empty").mkdir()
+        r = _cli("init", tmp_dir / "empty", "-o", tmp_dir / "c.yaml")
+        assert r.exit_code == 1 and "No bags found" in r.stderr and not (tmp_dir / "c.yaml").exists()
+
+    @pytest.mark.parametrize("flags", [[], ["--fail-on-violation"], ["--json", "{out}"]])
+    def test_check_exits_1_with_or_without_the_flag(self, tmp_dir, flags):
+        # Would catch: exit 0 for a bag that can't be opened.
+        (tmp_dir / "broken.mcap").write_text("junk")
+        (tmp_dir / "c.json").write_text('{"topics": {"/imu/data": {}}}')
+        r = _cli("check", tmp_dir / "broken.mcap", "-c", tmp_dir / "c.json",
+                 *[f.format(out=tmp_dir / "o.json") for f in flags])
+        assert r.exit_code == 1 and "broken.mcap" in r.stderr and "it isn't an MCAP file" in r.stderr
+
+    def test_a_failed_check_with_a_json_file_says_why(self, tmp_dir):
+        # Would catch: "Result saved to v.json" as all a CI log said.
+        bag = generate_bag(tmp_dir / "run.mcap", BagConfig(duration_sec=0.5))
+        (tmp_dir / "c.json").write_text('{"topics": {"/lidar": {}, "/imu/data": {"rate_hz": {"min": 900}}}}')
+        r = _cli("check", bag, "-c", tmp_dir / "c.json", "--fail-on-violation", "--json", tmp_dir / "v.json")
+        assert r.exit_code == 1
+        assert r.stderr.splitlines() == [
+            "FAIL run.mcap: missing_topic: Required topic '/lidar' is absent",
+            "FAIL run.mcap: rate_low: /imu/data: 200.0 Hz below contract min 900.0 Hz"]

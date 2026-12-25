@@ -1,94 +1,101 @@
-import React, { useEffect, useState } from 'react'
-import { api, Dataset } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import React, { useState } from 'react'
 import { addVersionHint, useCliPrefix } from '../lib/cliCommand'
-import ExportFailure, {
-  CLASSIC_EXPORT_FAILURE_STYLE,
-  type DatasetExportError,
-} from '../components/ExportFailure'
+import { useDatasets } from '../lib/useDatasets'
+import { useDialog } from '../lib/useDialog'
+import { useTitle } from '../lib/useTitle'
+import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from '../components/ExportFailure'
+import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from '../components/ExportLeftovers'
+import NewVersion from '../components/NewVersion'
+import VersionContents from '../components/VersionContents'
+import { count, fmtWhen } from '../lib/format'
+
+const fieldStyle: React.CSSProperties = {
+  width: '100%',
+  background: '#0d1117',
+  border: '1px solid #30363d',
+  borderRadius: 6,
+  padding: '8px 12px',
+  color: '#e1e4e8',
+  marginTop: 4,
+}
+
+function NewDataset({ onCreate, onClose }: {
+  onCreate: (name: string, description: string) => Promise<boolean>
+  onClose: () => void
+}) {
+  const dialog = useDialog(onClose)
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    if (name.trim() && await onCreate(name.trim(), description)) onClose()
+  }
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0,0,0,0.7)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 100,
+      }}
+    >
+      <div
+        {...dialog}
+        aria-label="New dataset"
+        onClick={e => e.stopPropagation()}
+        style={{ background: '#161b22', border: '1px solid #30363d', borderRadius: 8, padding: 24, width: 420, maxWidth: '100%' }}
+      >
+        <form onSubmit={submit}>
+          <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>New dataset</h2>
+          <label style={{ display: 'block', marginBottom: 12 }}>
+            <span style={{ fontSize: 13, color: '#8b949e' }}>Name</span>
+            <input
+              value={name} autoFocus placeholder="pick-and-place-v1"
+              onChange={e => setName(e.target.value)} style={fieldStyle}
+            />
+          </label>
+          <label style={{ display: 'block', marginBottom: 16 }}>
+            <span style={{ fontSize: 13, color: '#8b949e' }}>Description (optional)</span>
+            <textarea
+              value={description} onChange={e => setDescription(e.target.value)}
+              style={{ ...fieldStyle, minHeight: 72, fontFamily: 'inherit' }}
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              type="button"
+              onClick={onClose}
+              style={{ background: '#21262d', border: '1px solid #30363d', borderRadius: 6, padding: '6px 14px', color: '#e1e4e8', cursor: 'pointer' }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!name.trim()}
+              style={{ background: name.trim() ? '#238636' : '#21262d', border: 'none', borderRadius: 6, padding: '6px 14px', color: name.trim() ? '#fff' : '#8b949e', cursor: name.trim() ? 'pointer' : 'not-allowed' }}
+            >
+              Create
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
 
 export default function Datasets() {
+  useTitle('Datasets')
   const cliPrefix = useCliPrefix()
-  const [datasets, setDatasets] = useState<Dataset[]>([])
-  const [selected, setSelected] = useState<Dataset | null>(null)
+  const ds = useDatasets()
+  const { selected, exported } = ds
   const [creating, setCreating] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [newDesc, setNewDesc] = useState('')
-  const [exportPath, setExportPath] = useState('./datasets')
-  const [exportError, setExportError] = useState<DatasetExportError | null>(null)
-  const toast = useErrorToast()
-
-  async function refresh() {
-    const r = await runWithToast(toast, () => api.listDatasets())
-    if (r) setDatasets(r.datasets)
-  }
-
-  useEffect(() => {
-    refresh()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  async function handleCreate(e: React.FormEvent) {
-    e.preventDefault()
-    if (!newName.trim()) return
-    const r = await runWithToast(
-      toast,
-      () => api.createDataset({ name: newName.trim(), description: newDesc }),
-      { errorPrefix: 'Create dataset' },
-    )
-    if (r) {
-      toast.push('info', `Created "${newName}"`)
-      setCreating(false)
-      setNewName('')
-      setNewDesc('')
-      refresh()
-    }
-  }
-
-  async function handleDelete(name: string) {
-    if (!confirm(`Delete dataset "${name}" and all its versions?`)) return
-    const r = await runWithToast(
-      toast,
-      () => api.deleteDataset(name),
-      { errorPrefix: 'Delete' },
-    )
-    if (r) {
-      toast.push('info', `Deleted "${name}"`)
-      if (selected?.name === name) setSelected(null)
-      setExportError(e => (e?.name === name ? null : e))
-      refresh()
-    }
-  }
-
-  async function handleDeleteVersion(name: string, version: string) {
-    if (!confirm(`Delete version ${version} of "${name}"?`)) return
-    const r = await runWithToast(toast, () => api.deleteDatasetVersion(name, version))
-    if (r) {
-      toast.push('info', `Deleted ${name}@${version}`)
-      setExportError(e => (e?.name === name && e.version === version ? null : e))
-      if (selected?.name === name) {
-        const updated = await runWithToast(toast, () => api.getDataset(name))
-        if (updated) setSelected(updated)
-      }
-      refresh()
-    }
-  }
-
-  async function handleExport(name: string, version: string) {
-    setExportError(null)
-    const prefix = `Export of ${name}@${version} failed`
-    const r = await runWithToast(
-      toast,
-      () => api.exportDatasetVersion(name, version, exportPath),
-      // Kept on the page too (ExportFailure): a failed-columns error lists
-      // each column and what to do.
-      {
-        errorPrefix: prefix,
-        onError: m => setExportError({ name, version, message: `${prefix}: ${m}` }),
-      },
-    )
-    if (r) toast.push('info', `Exported to ${r.output}`)
-  }
+  const [adding, setAdding] = useState(false)
 
   return (
     <div>
@@ -122,24 +129,38 @@ export default function Datasets() {
         </button>
       </div>
 
+      {ds.loadError && (
+        <p role="alert" style={{ color: '#ffa198', marginBottom: 24, overflowWrap: 'anywhere' }}>
+          Couldn't read the datasets. {ds.loadError}
+        </p>
+      )}
       {/* Page level, not in the selected dataset's panel, so it stays on
           screen whichever dataset is selected. */}
-      {exportError && (
+      {ds.failed && (
         <ExportFailure
-          message={exportError.message}
+          message={ds.failed.message}
+          onOverwrite={ds.overwrite}
           style={{ ...CLASSIC_EXPORT_FAILURE_STYLE, marginBottom: 24 }}
         />
+      )}
+      {exported && (
+        <div style={{ marginBottom: 24 }}>
+          <div data-testid="export-result" style={{ color: '#3fb950', fontSize: 13, overflowWrap: 'anywhere', marginBottom: 6 }}>
+            Exported to {exported.output}
+          </div>
+          <ExportLeftovers result={exported} style={CLASSIC_LEFTOVERS_STYLE} />
+        </div>
       )}
 
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: '1fr 2fr',
+          gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 2fr)',
           gap: 24,
         }}
       >
         <div>
-          {datasets.length === 0 ? (
+          {ds.datasets.length === 0 ? !ds.loadError && (
             <div
               style={{
                 background: '#161b22',
@@ -153,47 +174,38 @@ export default function Datasets() {
               No datasets yet. Click "New dataset" to create one.
             </div>
           ) : (
-            datasets.map(d => (
+            ds.datasets.map(d => (
               <div
                 key={d.id}
-                onClick={() => setSelected(d)}
                 style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
                   background: '#161b22',
-                  border:
-                    selected?.id === d.id
-                      ? '1px solid #1f6feb'
-                      : '1px solid #30363d',
+                  border: selected?.id === d.id ? '1px solid #1f6feb' : '1px solid #30363d',
                   borderRadius: 8,
-                  padding: 12,
                   marginBottom: 8,
-                  cursor: 'pointer',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ color: '#58a6ff', fontSize: 14 }}>{d.name}</strong>
-                  <button
-                    onClick={e => {
-                      e.stopPropagation()
-                      handleDelete(d.name)
-                    }}
-                    style={{
-                      background: 'transparent',
-                      border: 'none',
-                      color: '#8b949e',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-                {d.description && (
-                  <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
-                    {d.description}
-                  </div>
-                )}
-                <div style={{ color: '#8b949e', fontSize: 11, marginTop: 4 }}>
-                  {d.versions?.length || 0} version(s)
-                </div>
+                <button
+                  aria-pressed={selected?.id === d.id}
+                  onClick={() => ds.select(d.name)}
+                  style={{
+                    flex: 1, minWidth: 0, padding: 12, textAlign: 'left', overflowWrap: 'anywhere',
+                    background: 'transparent', border: 'none', color: '#8b949e', fontSize: 12, cursor: 'pointer',
+                  }}
+                >
+                  <strong style={{ display: 'block', color: '#58a6ff', fontSize: 14 }}>{d.name}</strong>
+                  {d.description && <span style={{ display: 'block', marginTop: 4 }}>{d.description}</span>}
+                  <span style={{ display: 'block', fontSize: 11, marginTop: 4 }}>{count(d.versions?.length ?? 0, 'version')}</span>
+                </button>
+                <button
+                  aria-label={`Delete ${d.name}`}
+                  title="Delete dataset"
+                  onClick={() => ds.remove(d.name)}
+                  style={{ background: 'transparent', border: 'none', padding: 12, color: '#8b949e', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
               </div>
             ))
           )}
@@ -209,7 +221,7 @@ export default function Datasets() {
                 padding: 16,
               }}
             >
-              <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 8 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 8, overflowWrap: 'anywhere' }}>
                 {selected.name}
               </h2>
               {selected.description && (
@@ -219,12 +231,13 @@ export default function Datasets() {
               )}
 
               <div style={{ marginBottom: 16 }}>
-                <label style={{ fontSize: 13, color: '#8b949e', marginRight: 8 }}>
+                <label htmlFor="dataset-export-dir" style={{ fontSize: 13, color: '#8b949e', marginRight: 8 }}>
                   Export output dir:
                 </label>
                 <input
-                  value={exportPath}
-                  onChange={e => setExportPath(e.target.value)}
+                  id="dataset-export-dir"
+                  value={ds.exportPath}
+                  onChange={e => ds.setExportPath(e.target.value)}
                   style={{
                     background: '#0d1117',
                     border: '1px solid #30363d',
@@ -233,11 +246,20 @@ export default function Datasets() {
                     color: '#e1e4e8',
                     fontSize: 13,
                     width: 280,
+                    maxWidth: '100%',
                   }}
                 />
               </div>
 
-              <h3 style={{ fontSize: 14, color: '#8b949e', marginBottom: 8 }}>Versions</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <h3 style={{ fontSize: 14, color: '#8b949e' }}>Versions</h3>
+                <button
+                  onClick={() => setAdding(true)}
+                  style={{ background: '#21262d', border: '1px solid #30363d', borderRadius: 6, padding: '4px 12px', color: '#e1e4e8', cursor: 'pointer', fontSize: 12 }}
+                >
+                  New version
+                </button>
+              </div>
               {!selected.versions || selected.versions.length === 0 ? (
                 <div
                   style={{
@@ -250,14 +272,15 @@ export default function Datasets() {
                     textAlign: 'center',
                   }}
                 >
-                  No versions yet. Create one with{' '}
-                  <code>{addVersionHint(cliPrefix, selected.name)}</code>
+                  No versions yet. A version is a set of bags and how to export them. Add one here, or in a terminal:
+                  <code style={{ display: 'block', marginTop: 8, overflowWrap: 'anywhere' }}>{addVersionHint(cliPrefix, selected.name)}</code>
                 </div>
               ) : (
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid #30363d' }}>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Version</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Holds</th>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Format</th>
                       <th style={{ padding: '6px 8px', textAlign: 'left', color: '#8b949e' }}>Created</th>
                       <th style={{ padding: '6px 8px', textAlign: 'right' }} />
@@ -265,13 +288,16 @@ export default function Datasets() {
                   </thead>
                   <tbody>
                     {selected.versions.map(v => (
-                      <tr key={v.version} style={{ borderBottom: '1px solid #21262d' }}>
+                      <tr key={v.version} style={{ borderBottom: '1px solid #21262d', verticalAlign: 'top' }}>
                         <td style={{ padding: '6px 8px', color: '#58a6ff' }}>{v.version}</td>
+                        <td style={{ padding: '6px 8px' }}><VersionContents version={v} bags={ds.bags} /></td>
                         <td style={{ padding: '6px 8px' }}>{v.export_format}</td>
-                        <td style={{ padding: '6px 8px', color: '#8b949e' }}>{v.created_at}</td>
-                        <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                        <td style={{ padding: '6px 8px', color: '#8b949e' }}>{fmtWhen(v.created_at)}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <button
-                            onClick={() => handleExport(selected.name, v.version)}
+                            onClick={() => ds.exportVersion(selected.name, v.version)}
+                            disabled={ds.exporting}
+                            aria-label={`Export ${selected.name} ${v.version}`}
                             style={{
                               background: '#238636',
                               color: '#fff',
@@ -286,7 +312,8 @@ export default function Datasets() {
                             Export
                           </button>
                           <button
-                            onClick={() => handleDeleteVersion(selected.name, v.version)}
+                            onClick={() => ds.removeVersion(selected.name, v.version)}
+                            aria-label={`Delete ${selected.name} ${v.version}`}
                             style={{
                               background: 'transparent',
                               border: '1px solid #30363d',
@@ -323,99 +350,13 @@ export default function Datasets() {
         </div>
       </div>
 
-      {creating && (
-        <div
-          onClick={() => setCreating(false)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.7)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 100,
-          }}
-        >
-          <form
-            onClick={e => e.stopPropagation()}
-            onSubmit={handleCreate}
-            style={{
-              background: '#161b22',
-              border: '1px solid #30363d',
-              borderRadius: 8,
-              padding: 24,
-              width: 420,
-            }}
-          >
-            <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>New dataset</h2>
-            <label style={{ display: 'block', marginBottom: 12 }}>
-              <span style={{ fontSize: 13, color: '#8b949e' }}>Name</span>
-              <input
-                value={newName}
-                onChange={e => setNewName(e.target.value)}
-                autoFocus
-                placeholder="pick-and-place-v1"
-                style={{
-                  width: '100%',
-                  background: '#0d1117',
-                  border: '1px solid #30363d',
-                  borderRadius: 6,
-                  padding: '8px 12px',
-                  color: '#e1e4e8',
-                  marginTop: 4,
-                }}
-              />
-            </label>
-            <label style={{ display: 'block', marginBottom: 16 }}>
-              <span style={{ fontSize: 13, color: '#8b949e' }}>Description (optional)</span>
-              <textarea
-                value={newDesc}
-                onChange={e => setNewDesc(e.target.value)}
-                style={{
-                  width: '100%',
-                  background: '#0d1117',
-                  border: '1px solid #30363d',
-                  borderRadius: 6,
-                  padding: '8px 12px',
-                  color: '#e1e4e8',
-                  marginTop: 4,
-                  minHeight: 72,
-                  fontFamily: 'inherit',
-                }}
-              />
-            </label>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setCreating(false)}
-                style={{
-                  background: '#21262d',
-                  border: '1px solid #30363d',
-                  borderRadius: 6,
-                  padding: '6px 14px',
-                  color: '#e1e4e8',
-                  cursor: 'pointer',
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                style={{
-                  background: '#238636',
-                  border: 'none',
-                  borderRadius: 6,
-                  padding: '6px 14px',
-                  color: '#fff',
-                  cursor: 'pointer',
-                }}
-              >
-                Create
-              </button>
-            </div>
-          </form>
-        </div>
+      {adding && selected && (
+        <NewVersion
+          classic dataset={selected.name} taken={(selected.versions ?? []).map(v => v.version)}
+          onAdd={body => ds.addVersion(selected.name, body)} onClose={() => setAdding(false)}
+        />
       )}
+      {creating && <NewDataset onCreate={ds.create} onClose={() => setCreating(false)} />}
     </div>
   )
 }

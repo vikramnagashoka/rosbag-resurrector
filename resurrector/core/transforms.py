@@ -11,11 +11,16 @@ Provides utilities for:
 
 from __future__ import annotations
 
+import difflib
+import functools
 import math
+import re
 from typing import Any, Iterable, Iterator
 
 import numpy as np
 import polars as pl
+
+from resurrector.core.streaming import concat_chunks, for_expression
 
 
 def quaternion_to_euler(
@@ -26,28 +31,40 @@ def quaternion_to_euler(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert quaternion (x, y, z, w) to Euler angles (roll, pitch, yaw) in radians.
 
-    Uses the ZYX (yaw-pitch-roll) convention common in robotics.
+    Uses the ZYX (yaw-pitch-roll) convention common in robotics. The
+    quaternion needn't have unit length; an all-zero one, which is no
+    rotation, gives NaN. At a pitch of +/-90 degrees only roll and yaw
+    together are defined: roll is 0 and yaw carries both, so the angles
+    still rebuild the same rotation.
     """
-    qx, qy, qz, qw = (np.asarray(v, dtype=float) for v in (qx, qy, qz, qw))
+    q = np.stack(np.broadcast_arrays(
+        *(np.asarray(v, dtype=float) for v in (qx, qy, qz, qw))))
+    with np.errstate(invalid="ignore"):  # 0/0 is the NaN described above
+        qx, qy, qz, qw = q / np.sqrt((q * q).sum(axis=0))
 
     # Roll (x-axis rotation)
     sinr_cosp = 2.0 * (qw * qx + qy * qz)
     cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
     roll = np.arctan2(sinr_cosp, cosr_cosp)
 
-    # Pitch (y-axis rotation)
-    sinp = 2.0 * (qw * qy - qz * qx)
-    pitch = np.where(
-        np.abs(sinp) >= 1.0,
-        np.copysign(np.pi / 2, sinp),
-        np.arcsin(sinp),
-    )
+    # Pitch (y-axis rotation). arctan2, because arcsin loses precision near
+    # 90 degrees and fails when rounding takes its argument past 1.
+    cosp = np.hypot(sinr_cosp, cosr_cosp)
+    pitch = np.arctan2(2.0 * (qw * qy - qz * qx), cosp)
 
     # Yaw (z-axis rotation)
     siny_cosp = 2.0 * (qw * qz + qx * qy)
     cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
     yaw = np.arctan2(siny_cosp, cosy_cosp)
 
+    # Near +/-90 degrees both arctan2 calls above see only rounding noise.
+    locked = cosp < 1e-7
+    roll = np.where(locked, 0.0, roll)[()]  # [()] keeps scalars scalar
+    yaw = np.where(
+        locked,
+        np.arctan2(2.0 * (qw * qz - qx * qy), 1.0 - 2.0 * (qx * qx + qz * qz)),
+        yaw,
+    )[()]
     return roll, pitch, yaw
 
 
@@ -104,6 +121,12 @@ def add_euler_columns(df: pl.DataFrame, prefix: str = "orientation") -> pl.DataF
     ])
 
 
+def check_rate(hz: float, name: str = "target_hz") -> None:
+    """Raise ValueError unless ``hz`` is a rate something can be resampled to."""
+    if not 0 < hz < math.inf:
+        raise ValueError(f"{name} must be above 0 messages per second, got {hz:g}.")
+
+
 def downsample_temporal(
     df: pl.DataFrame,
     target_hz: float,
@@ -113,30 +136,11 @@ def downsample_temporal(
 
     Selects the nearest message to each target timestamp.
     """
+    check_rate(target_hz)
     if df.height == 0:
         return df
 
-    timestamps = df[timestamp_col].to_numpy()
-    start = timestamps[0]
-    end = timestamps[-1]
-    interval_ns = int(1e9 / target_hz)
-
-    target_times = np.arange(start, end, interval_ns)
-    indices = np.searchsorted(timestamps, target_times)
-    indices = np.clip(indices, 0, len(timestamps) - 1)
-
-    # Check if previous index is closer
-    for i in range(len(indices)):
-        idx = indices[i]
-        if idx > 0:
-            d1 = abs(timestamps[idx] - target_times[i])
-            d2 = abs(timestamps[idx - 1] - target_times[i])
-            if d2 < d1:
-                indices[i] = idx - 1
-
-    # Remove duplicates while preserving order
-    unique_indices = list(dict.fromkeys(indices.tolist()))
-    return df[unique_indices]
+    return concat_chunks(iter_downsample_temporal([df], target_hz, timestamp_col))
 
 
 def iter_downsample_temporal(
@@ -150,77 +154,45 @@ def iter_downsample_temporal(
     selects, in order, without concatenating. The target grid starts at
     the first row of the stream and carries across chunk boundaries, so
     unlike downsampling each chunk on its own, chunking doesn't shift
-    or drop samples. Memory: one chunk plus at most two carried rows.
+    or drop samples.
 
-    A target is resolved once a strictly later timestamp has arrived:
-    that proves it lies before the stream's last timestamp (the
-    ``np.arange(start, end)`` bound) and its right neighbour is known.
-    Timestamps must be non-decreasing, as for :func:`downsample_temporal`.
+    Of two rows as near to a target the later one is taken, and of rows with
+    the same time the first, or the last where the target comes after them.
+    Timestamps must be non-decreasing. Empty chunks are skipped.
 
-    Empty chunks are skipped. If no row is selected, one empty frame
-    with the input schema is yielded, so a writer still creates its file.
+    Memory: one chunk and one carried row. Each row is checked for a target
+    it is the nearest to, rather than each target for its nearest row: a
+    high rate over a long silence has billions of those.
     """
-    interval_ns = int(1e9 / target_hz)
-    start: int | None = None
-    next_k = 0  # grid index of the first unresolved target
-    carry: pl.DataFrame | None = None
-    carry_index = np.empty(0, dtype=np.int64)
-    rows_seen = 0
-    last_emitted = -1
-    empty: pl.DataFrame | None = None
-    emitted_any = False
+    check_rate(target_hz)
+    interval_ns = int(min(max(1e9 / target_hz, 1.0), 2.0**62))
+    start = 0
+    carry: pl.DataFrame | None = None  # the last row, which a later target can still pick
+    carry_taken = False
 
     for chunk in chunks:
         if chunk.height == 0:
             continue
-        if empty is None:
-            empty = chunk.clear()
-        chunk_ts = chunk[timestamp_col].to_numpy()
-        if start is None:
-            start = int(chunk_ts[0])
-        chunk_index = np.arange(rows_seen, rows_seen + chunk.height, dtype=np.int64)
-        rows_seen += chunk.height
-
         if carry is None:
-            work, ts, index = chunk, chunk_ts, chunk_index
+            start = int(chunk[timestamp_col][0])
+            work = chunk
         else:
-            # A column that starts partway through the stream (a synced
-            # export adds one, late_columns="add") is null in the carried rows.
-            work = pl.concat(
-                [carry, chunk],
-                how="vertical" if carry.columns == chunk.columns else "diagonal",
-            )
-            ts = np.concatenate([carry[timestamp_col].to_numpy(), chunk_ts])
-            index = np.concatenate([carry_index, chunk_index])
-
-        newest = int(ts[-1])
-        resolvable = -(-(newest - start) // interval_ns)  # targets < newest
-        if resolvable > next_k:
-            targets = start + np.arange(next_k, resolvable, dtype=np.int64) * interval_ns
-            idx = np.searchsorted(ts, targets)
-            d_at = np.abs(ts[idx] - targets)
-            d_before = np.abs(ts[np.maximum(idx - 1, 0)] - targets)
-            picks = np.where((idx > 0) & (d_before < d_at), idx - 1, idx)
-            # Picks never move backwards, so dedup is "newer than the last".
-            picked = index[picks]
-            fresh = picked > np.concatenate(([last_emitted], picked[:-1]))
-            last_emitted = max(last_emitted, int(picked[-1]))
-            next_k = resolvable
-            if fresh.any():
-                emitted_any = True
-                yield work[picks[fresh]]
-
-        # Keep what an unresolved target (>= newest) can still pick: the
-        # first row of the trailing run at ``newest`` (where searchsorted
-        # lands for a target equal to it) and the last row (left
-        # neighbour of the next chunk's first row).
-        run_start = int(np.searchsorted(ts, newest))
-        keep = [run_start] if run_start == len(ts) - 1 else [run_start, len(ts) - 1]
-        carry = work[keep]
-        carry_index = index[keep]
-
-    if not emitted_any and empty is not None:
-        yield empty
+            # A column that starts partway through the stream is null in the
+            # carried row, which takes the chunk's dtypes where they differ.
+            work = concat_chunks([carry, chunk])
+        since = work[timestamp_col].to_numpy() - start
+        before, after = since[:-1], since[1:]
+        # The first target later than one row, and the last by the next row.
+        first = (before // interval_ns + 1) * interval_ns
+        last = after // interval_ns * interval_ns
+        take = np.zeros(work.height, dtype=bool)
+        take[0] = carry is None  # the grid starts there
+        take[:-1] |= first - before < after - first
+        take[1:] |= (last > before) & (last - before >= after - last)
+        take[0] &= not carry_taken
+        if take.any():
+            yield work.filter(pl.Series(take))
+        carry, carry_taken = work[-1:], bool(take[-1])
 
 
 def laser_scan_to_cartesian(
@@ -231,13 +203,28 @@ def laser_scan_to_cartesian(
 ) -> np.ndarray:
     """Convert laser scan polar coordinates to Cartesian (x, y) points.
 
+    Args:
+        ranges: One range per ray (``sensor_msgs/LaserScan.ranges``).
+        angle_min: Angle of the first ray, in radians.
+        angle_max: Angle of the last ray, in radians.
+        angle_increment: Angle between rays. Pass the message's own value
+            when you have it; by default the rays are spread evenly from
+            ``angle_min`` to ``angle_max``.
+
     Returns:
         Array of shape (N, 2) with x, y coordinates.
+
+    Example::
+
+        scan = next(bf["/lidar/scan"].iter_messages()).data
+        points = laser_scan_to_cartesian(
+            scan["ranges"], scan["angle_min"], scan["angle_max"], scan["angle_increment"])
     """
+    ranges = np.asarray(ranges, dtype=float)
     n = len(ranges)
     if angle_increment is None:
-        angle_increment = (angle_max - angle_min) / n
-    angles = np.arange(angle_min, angle_min + n * angle_increment, angle_increment)[:n]
+        angle_increment = (angle_max - angle_min) / max(n - 1, 1)
+    angles = angle_min + np.arange(n) * angle_increment
 
     x = ranges * np.cos(angles)
     y = ranges * np.sin(angles)
@@ -268,6 +255,14 @@ _TRANSFORM_OPS = {
 }
 
 
+def _param(params: dict[str, Any], name: str, default: float, whole: bool = False) -> Any:
+    value = params.get(name, default)
+    try:
+        return int(value) if whole else float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a {'whole ' if whole else ''}number, got {value!r}.") from None
+
+
 def apply_transform(
     df: pl.DataFrame,
     column: str,
@@ -279,8 +274,9 @@ def apply_transform(
     ``timestamp_ns`` must exist in ``df`` for time-derivative/integral.
     Operators:
 
-    - ``derivative`` — d(col)/dt with respect to timestamp_ns (returned in
-      units of col / second)
+    - ``derivative`` — d(col)/dt with respect to timestamp_ns, from the
+      message before (in units of col / second). The first message has none,
+      nor has one with the same time as the message before
     - ``integral`` — cumulative trapezoidal integral wrt timestamp_ns
     - ``moving_average`` — rolling mean; param ``window=N`` (samples)
     - ``low_pass`` — single-pole IIR low-pass; param ``alpha=0..1``
@@ -288,6 +284,10 @@ def apply_transform(
     - ``scale`` — multiply by ``factor`` (default 1.0)
     - ``abs`` — element-wise absolute value
     - ``shift`` — lag/lead by ``periods`` (default 1)
+
+    A message without a value (missing, NaN or infinite) has no result
+    either. ``low_pass`` and ``integral`` go on after it as if it weren't
+    there.
     """
     if op not in _TRANSFORM_OPS:
         raise ValueError(
@@ -301,49 +301,50 @@ def apply_transform(
     if op == "abs":
         return s.abs().alias(f"abs({column})")
     if op == "scale":
-        factor = float(params.get("factor", 1.0))
+        factor = _param(params, "factor", 1.0)
         return (s * factor).alias(f"{column}*{factor}")
     if op == "shift":
-        periods = int(params.get("periods", 1))
-        return s.shift(periods).alias(f"shift({column},{periods})")
+        periods = _param(params, "periods", 1, whole=True)
+        return s.shift(max(-s.len(), min(periods, s.len()))).alias(f"shift({column},{periods})")
     if op == "moving_average":
-        window = max(1, int(params.get("window", 5)))
-        return s.rolling_mean(window).alias(f"ma({column},{window})")
+        window = max(1, _param(params, "window", 5, whole=True))
+        return s.rolling_mean(min(window, s.len() + 1)).alias(f"ma({column},{window})")
     if op == "low_pass":
-        alpha = float(params.get("alpha", 0.1))
+        alpha = _param(params, "alpha", 0.1)
         if not 0.0 < alpha <= 1.0:
             raise ValueError(f"alpha must be in (0, 1]; got {alpha}")
-        # Vectorized single-pole IIR via numpy: y[n] = alpha*x[n] + (1-alpha)*y[n-1]
+        # Single-pole IIR: y[n] = alpha*x[n] + (1-alpha)*y[n-1]
         x = s.to_numpy().astype(float)
-        y = np.empty_like(x)
-        if len(x) == 0:
-            return pl.Series(f"lpf({column},{alpha})", y)
-        y[0] = x[0]
-        one_minus = 1.0 - alpha
-        for i in range(1, len(x)):
-            y[i] = alpha * x[i] + one_minus * y[i - 1]
+        y = np.full_like(x, np.nan)
+        seen = np.flatnonzero(np.isfinite(x))
+        # Over the values there are: one NaN fed back would make the rest NaN.
+        smooth = x[seen[0]] if len(seen) else 0.0
+        for i in seen:
+            smooth = y[i] = alpha * x[i] + (1.0 - alpha) * smooth
         return pl.Series(f"lpf({column},{alpha})", y)
     if op in {"derivative", "integral"}:
         if "timestamp_ns" not in df.columns:
             raise ValueError(
                 f"{op} requires a 'timestamp_ns' column for time reference"
             )
-        t_sec = (df.get_column("timestamp_ns").cast(pl.Float64) / 1e9).to_numpy()
+        # Differences are taken in whole nanoseconds: a clock time as a float
+        # of seconds is only good to 0.2 microseconds.
+        t_ns = df.get_column("timestamp_ns").cast(pl.Int64).to_numpy()
         x = s.to_numpy().astype(float)
         if op == "derivative":
-            dt = np.diff(t_sec, prepend=t_sec[0] if len(t_sec) else 0.0)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                dx = np.diff(x, prepend=x[0] if len(x) else 0.0)
-                deriv = np.where(dt > 0, dx / dt, 0.0)
+            deriv = np.full_like(x, np.nan)
+            dt = np.diff(t_ns)
+            later = np.flatnonzero(dt > 0)
+            with np.errstate(invalid="ignore"):  # inf - inf
+                deriv[later + 1] = np.diff(x)[later] / (dt[later] / 1e9)
             return pl.Series(f"d({column})/dt", deriv)
-        # integral: cumulative trapezoidal
-        if len(x) == 0:
-            return pl.Series(f"int({column})dt", np.empty(0))
-        # cumulative trapezoid: 0, then accumulate (x[i-1]+x[i])/2 * dt[i]
-        deltas = np.diff(t_sec)
-        avg = (x[1:] + x[:-1]) * 0.5
-        increments = avg * deltas
-        cum = np.concatenate([[0.0], np.cumsum(increments)])
+        # integral: cumulative trapezoid over the values there are, so one NaN
+        # doesn't make the rest of the sum NaN.
+        cum = np.full_like(x, np.nan)
+        seen = np.flatnonzero(np.isfinite(x))
+        if len(seen):
+            x = x[seen]
+            cum[seen] = np.concatenate([[0.0], np.cumsum((x[1:] + x[:-1]) * 0.5 * (np.diff(t_ns[seen]) / 1e9))])
         return pl.Series(f"int({column})dt", cum)
     raise AssertionError(f"unreachable: {op}")  # pragma: no cover
 
@@ -356,6 +357,63 @@ _SAFE_PL_NAMES = {
     "col", "lit", "when", "concat_str", "min_horizontal", "max_horizontal",
     "sum_horizontal", "mean_horizontal",
 }
+
+
+# Python, polars and the checks below each go down an expression level by
+# level.
+_MAX_LEVELS = 1000
+TOO_DEEP = ("nested too deep to be read. Each | or & adds a level: to compare a field with many values, "
+            "use one .is_in([...])")
+
+
+def parse_expression(text: str):
+    """The syntax tree of an expression. ``ValueError`` when it isn't one, or
+    is nested so deep that reading it would take all the time or memory."""
+    import ast
+
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"not a valid expression: {e.msg}") from e
+    except (MemoryError, RecursionError):
+        tree = None  # the parser's own limit
+    level, depth = [tree] if tree else [], 0
+    while level and depth <= _MAX_LEVELS:
+        level, depth = [child for node in level for child in ast.iter_child_nodes(node)], depth + 1
+    if tree is None or depth > _MAX_LEVELS:
+        raise ValueError(TOO_DEEP)
+    return tree
+
+
+def _grouped(tree):
+    """``a | b | c | d`` as ``(a | b) | (c | d)``: the same value, 40 times as
+    fast with 1,000 conditions, since polars takes the square of the depth."""
+    import ast
+
+    done = set()
+    for node in ast.walk(tree):
+        if node in done or not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.BitAnd))):
+            continue
+        parts, left = [], node
+        while isinstance(left, ast.BinOp) and type(left.op) is type(node.op):
+            done.add(left)
+            parts.append(left.right)
+            left = left.left
+        parts = [left, *reversed(parts)]
+        while len(parts) > 2:
+            pairs = [ast.copy_location(ast.BinOp(a, node.op, b), node) for a, b in zip(parts[::2], parts[1::2])]
+            parts = pairs + parts[2 * len(pairs):]
+        node.left, node.right = parts
+    return tree
+
+
+def _compiled(expr_str: str):
+    """The code of an expression that passed the sandbox. ``ValueError`` if it doesn't."""
+    tree = validate_polars_expression(expr_str)
+    try:
+        return compile(_grouped(tree), "<expression>", "eval")
+    except (MemoryError, RecursionError) as e:  # Python 3.10 goes down the tree with what is left of its stack
+        raise ValueError(TOO_DEEP) from e
 
 
 def validate_polars_expression(expr_str: str):
@@ -377,16 +435,13 @@ def validate_polars_expression(expr_str: str):
 
     import ast
 
-    try:
-        tree = ast.parse(expr_str, mode="eval")
-    except SyntaxError as e:
-        raise ValueError(f"not a valid expression: {e.msg}") from e
+    tree = parse_expression(expr_str)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             if node.id != "pl":
                 raise ValueError(
-                    f"Disallowed name in expression: {node.id!r}. "
-                    f"Only 'pl' is allowed at the top level."
+                    f"Disallowed name in expression: {node.id!r}. Write a "
+                    f"column as pl.col(\"{node.id}\"); 'pl' is the only name there is."
                 )
         if isinstance(node, ast.Attribute):
             # pl.col, pl.col().rolling_mean, etc. — allow attribute walks but
@@ -410,9 +465,9 @@ def validate_polars_expression(expr_str: str):
                 and node.func.attr not in _SAFE_PL_NAMES
             ):
                 raise ValueError(
-                    f"pl.{node.func.attr!r} is not in the allowlist. "
-                    f"Allowed top-level Polars functions: {sorted(_SAFE_PL_NAMES)}. "
-                    f"You can still chain methods on a pl.col(...) result."
+                    f"pl.{node.func.attr} is not in the allowlist: "
+                    f"{', '.join('pl.' + n for n in sorted(_SAFE_PL_NAMES))}. "
+                    f"Methods chained on pl.col(...) all work, like pl.col(\"x\").mean()."
                 )
     return tree
 
@@ -436,24 +491,45 @@ def apply_polars_expression(
     ``AttributeError`` — those are wrapped so the API can return clean
     400 responses.
     """
-    tree = validate_polars_expression(expr_str)
+    code = _compiled(expr_str)
 
     # Evaluate in a namespace that exposes only ``pl``.
     safe_globals = {"__builtins__": {}, "pl": pl}
     try:
-        expr = eval(compile(tree, "<expression>", "eval"), safe_globals, {})
-        result_df = df.select(expr)
+        expr = eval(code, safe_globals, {})
+        result_df = for_expression(df).select(expr)
     except Exception as e:  # noqa: BLE001
-        raise ValueError(f"expression error: {type(e).__name__}: {e}") from e
+        raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 
     if result_df.width != 1:
         raise ValueError(
-            f"expression must produce a single column; got {result_df.width}"
+            f"expression must produce a single column; got {result_df.width}. "
+            f"Name one with pl.col(\"...\")."
         )
     series = result_df.to_series(0)
     if alias:
         series = series.alias(alias)
     return series
+
+
+def _expression_problem(e: Exception, df: pl.DataFrame) -> str:
+    """What's wrong with an expression polars refused, in a sentence or two."""
+    text = str(e)
+    if isinstance(e, pl.exceptions.ColumnNotFoundError):
+        asked = re.search(r'"([^"]*)"', text)
+        name = asked.group(1) if asked else ""
+        columns = [c for c in df.columns if c != "timestamp_ns"]
+        close = difflib.get_close_matches(name, columns, n=3, cutoff=0.5) or [
+            c for c in columns if name and name.lower() in c.lower()][:3]
+        hint = (f"Did you mean {' or '.join(close)}?" if close else
+                f"It has {', '.join(columns[:8])}{' and more' if len(columns) > 8 else ''}.")
+        return f"there's no column {name!r} here. {hint}"
+    if isinstance(e, AttributeError):
+        asked = re.search(r"has no attribute '(\w+)'", text)
+        if asked:
+            return f"Polars has no .{asked.group(1)} to use there. Check the spelling of the method."
+    # The first line says what; the rest repeats the expression.
+    return text.strip().split("\n")[0] or type(e).__name__
 
 
 def _flatten_for_filter(d: dict, out: dict, prefix: str = "") -> None:
@@ -497,14 +573,32 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
         True if the message passes the filter, False otherwise.
         Filters that error (missing column, type mismatch) return False
         — fail-closed so a malformed expression doesn't accidentally
-        forward everything.
+        forward everything. :func:`filter_message` says why.
 
     Raises:
         ValueError: For sandbox violations or invalid syntax (caller
             should catch and turn into a 400 / WS error message).
     """
+    return filter_message(msg_data, expr_str, explain=False)[0]
+
+
+_checked = functools.lru_cache(maxsize=256)(_compiled)
+
+
+@functools.lru_cache(maxsize=256)
+def _expression(expr_str: str) -> Any:
+    """What a filter's text stands for. Kept: with an ``.is_in()`` of 2,000
+    values, making it takes 80 times as long as using it, and the bridge uses
+    it for every message."""
+    return eval(_checked(expr_str), {"__builtins__": {}, "pl": pl}, {})
+
+
+def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple[bool, str | None]:
+    """:func:`evaluate_message_filter`, and why the filter can't be applied to
+    this message (None when it can). Without ``explain`` always None: finding
+    the reason takes ten times as long as the filter."""
     if not expr_str or not expr_str.strip():
-        return True  # Empty filter = pass everything
+        return True, None  # Empty filter = pass everything
 
     # Validate AST first — sandbox violations (forbidden names, bad
     # imports, syntax errors) raise ValueError regardless of message
@@ -512,28 +606,24 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
     # using apply_polars_expression() here because it wraps ALL errors
     # as ValueError, conflating sandbox violations with per-message
     # runtime errors.
-    tree = validate_polars_expression(expr_str)
+    _checked(expr_str)
 
     flat: dict = {}
     _flatten_for_filter(msg_data, flat)
-    if not flat:
-        return False  # No fields to filter on; fail closed
+    if not flat:  # fail closed
+        return False, "its messages have no single values to filter by." if explain else None
 
-    safe_globals = {"__builtins__": {}, "pl": pl}
+    df = pl.DataFrame()
     try:
         df = pl.DataFrame([flat])
-        expr = eval(compile(tree, "<filter>", "eval"), safe_globals, {})
-        result_df = df.select(expr)
-    except Exception:
+        result_df = df.select(_expression(expr_str))
+    except Exception as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS
         # message. Don't reject the filter — another message on the
         # same topic might have the referenced column.
-        return False
+        return False, _expression_problem(e, df) if explain else None
 
     if result_df.height == 0 or result_df.width == 0:
-        return False
-    val = result_df.to_series(0)[0]
-    if val is None:
-        return False
-    return bool(val)
+        return False, None
+    return bool(result_df.to_series(0)[0]), None

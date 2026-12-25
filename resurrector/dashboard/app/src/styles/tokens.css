@@ -76,6 +76,12 @@
   border-radius: var(--radius-sm);
 }
 
+/* The classic pages style their buttons inline, which has no :disabled. */
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed !important;
+}
+
 /* Subtle global polish — body background + base typography */
 body {
   background: var(--color-bg);
@@ -115,4 +121,83 @@ a:hover {
 }
 body {
   scrollbar-color: var(--color-border) var(--color-bg);
+}
+
+/* The classic Sync tab's table (components/SyncTable.tsx) */
+.sync-table-scroll { overflow: auto; max-height: 420px; }
+.sync-table { border-collapse: collapse; font-size: 12px; font-family: var(--font-mono); }
+.sync-table th, .sync-table td {
+  padding: 3px 10px; text-align: right; white-space: nowrap;
+  border-bottom: 1px solid var(--color-border);
+}
+.sync-table th { position: sticky; top: 0; background: var(--color-bg-card); color: var(--color-text-secondary); }
+/* Recorded text (Messages.tsx), wrapped as it was written. */
+.messages-table.messages-table :is(th, td) { text-align: left; vertical-align: top; }
+.messages-table.messages-table td:not(:first-child) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.messages-table td:first-child { white-space: nowrap; }
+.sync-table-foot { font-size: 12px; color: var(--color-text-secondary); margin-top: 8px; }
+
+/* The classic Explorer: topics, chart, bookmarks. The chart gives way first
+ * (minmax(0, …): a wide picture or table can't push the bookmarks out of the
+ * window), then the bookmarks go under it, then everything stacks. */
+.explorer-grid {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr) 260px;
+  gap: 24px;
+  margin-top: 24px;
+}
+.explorer-side {
+  position: sticky;
+  top: 64px;   /* under the navigation bar */
+}
+.explorer-topics {
+  max-height: calc(100vh - 76px);
+}
+@media (max-width: 1100px) {
+  .explorer-grid {
+    grid-template-columns: 240px minmax(0, 1fr);
+  }
+  .explorer-bookmarks {
+    grid-column: 2;
+    position: static;
+  }
+}
+@media (max-width: 760px) {
+  .explorer-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .explorer-bookmarks {
+    grid-column: 1;
+  }
+  .explorer-side {
+    position: static;
+  }
+  .explorer-topics {
+    max-height: 40vh;
+  }
+}
+
+/* The classic Help page: contents beside the text, or above it on a phone. */
+.help-grid {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  align-items: start;
+  gap: 24px;
+}
+.help-grid section {
+  scroll-margin-top: 64px;   /* under the navigation bar */
+  overflow-wrap: anywhere;
+}
+.help-toc {
+  position: sticky;
+  top: 64px;
+}
+@media (max-width: 760px) {
+  .help-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .help-toc {
+    position: static;
+  }
 }

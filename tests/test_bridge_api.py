@@ -9,6 +9,7 @@ can't leak a process that holds a port.
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import socket
 import subprocess
@@ -18,6 +19,7 @@ import threading
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 from fastapi.testclient import TestClient
 
@@ -127,11 +129,40 @@ class TestBridgeOutputCannotBlockBridge:
             "INFO:     Waiting for application shutdown.\n"
             "INFO:     Application shutdown complete.\n\n"
         )
-        line = dash_api._last_error_line(log)
+        line = dash_api._startup_error(log)
         assert line.startswith("ERROR:")
         assert "address already in use" in line
 
-        assert dash_api._last_error_line(tmp_path / "missing.log") == ""
+        assert dash_api._startup_error(tmp_path / "missing.log") == ""
+
+    def test_startup_error_reads_the_command_lines_error_box(self, tmp_path):
+        """Would have caught: 1,000 dashes of the box's border, and no reason."""
+        log = tmp_path / "bridge.log"
+        text = "Invalid value for 'BAG': File '/data/run.mcap' is not readable."
+        log.write_text("Usage: python -m resurrector.cli.main bridge playback [OPTIONS] BAG\n"
+                       "Try 'python -m resurrector.cli.main bridge playback --help' for help.\n"
+                       f"╭─ Error {'─' * 990}╮\n│ {text:<996} │\n╰{'─' * 998}╯\n", encoding="utf-8")
+        assert dash_api._startup_error(log) == text
+
+    @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs a file this user can't read")
+    def test_a_bag_that_cannot_be_read_says_so(self, bridge_env):
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.5))
+        bag.chmod(0)
+        r = TestClient(dash_api.app).post(
+            "/api/bridge/start", json={"mode": "playback", "bag_path": str(bag), "port": _free_port()})
+        assert r.status_code == 403 and r.json()["detail"] == (
+            f"Can't open {bag}: permission denied. Check its permissions.")
+
+    def test_startup_error_keeps_a_whole_message_and_only_a_crashs_exception(self, tmp_path):
+        # Would catch: only the last line of a message with several, which
+        # answered a .bag file with the advice for .db3 (DM-31).
+        log = tmp_path / "bridge.log"
+        message = "Can't read r.bag: no converter.\n  .bag -> install the mcap CLI\n  .db3 -> install ROS 2"
+        log.write_text("INFO:     Started\n" + message + "\n\n")
+        assert dash_api._startup_error(log) == message
+        log.write_text("something first\nTraceback (most recent call last):\n  File \"x.py\", line 1\n"
+                       "    boom()\nValueError: first line\nsecond line\n")
+        assert dash_api._startup_error(log) == "ValueError: first line\nsecond line"
 
 
 def _block_log_dir(bridge_env: Path, monkeypatch) -> Path:
@@ -169,6 +200,8 @@ class TestBridgeLogFallback:
         # uvicorn logs this to stderr before it binds, and the dashboard
         # only reports ready once the port accepts connections.
         assert "Started server process" in logs[0].read_text()
+        # The page says which bag it streams, also after a reload.
+        assert client.get("/api/bridge/status").json()["bag"] == str(bag.resolve())
         assert client.post("/api/bridge/stop").json() == {"stopped": True}
 
     def test_startup_crash_names_the_fallback_log(self, bridge_env, monkeypatch):
@@ -216,6 +249,63 @@ class TestBridgeCliFatalErrors:
         assert "exit code 1" in detail
         assert "Live mode requires rclpy" in detail
         assert "no error output" not in detail
+
+
+class TestBridgeStart:
+    @pytest.mark.parametrize("port", [80, 0, 1023, 65536, 99999, None, "", "9090", 9090.5, True])
+    def test_a_port_that_cannot_work_is_named_at_once(self, bridge_env, port):
+        # Would catch: 80 answered "already in use", 99999 a 500, and a blank
+        # port a 10 s wait (DM-31).
+        r = TestClient(dash_api.app).post(
+            "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": port},
+        )
+        assert r.status_code == 400
+        assert "from 1024 to 65535" in r.json()["detail"]
+
+    def test_a_port_in_use(self, bridge_env):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            port = s.getsockname()[1]
+            r = TestClient(dash_api.app).post(
+                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": port},
+            )
+        assert r.status_code == 409 and f"Port {port} is already in use" in r.json()["detail"]
+
+    @pytest.mark.parametrize("speed", [0, -1, "fast", None])
+    def test_what_is_not_a_speed(self, bridge_env, speed):
+        r = TestClient(dash_api.app).post("/api/bridge/start", json={
+            "mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": _free_port(), "speed": speed,
+        })
+        assert r.status_code == 400 and "0.1 to 20" in r.json()["detail"]
+
+    def test_only_this_machine_can_connect_and_the_log_is_in_resurrectors_folder(
+        self, bridge_env, monkeypatch,
+    ):
+        # Would catch: a bridge started from the dashboard listening on every
+        # interface (DM-32); its log in ~/.resurrector with RESURRECTOR_HOME
+        # set (DM-47).
+        monkeypatch.delenv("RESURRECTOR_BRIDGE_LOG_DIR")
+        monkeypatch.setenv("RESURRECTOR_HOME", str(bridge_env / "home"))
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=1.0))
+        port = _free_port()
+        client = TestClient(dash_api.app)
+        proc = _start_playback_bridge(client, bag, port)
+        process = psutil.Process(proc.pid)
+        sockets = (getattr(process, "net_connections", None) or process.connections)()  # its name before psutil 6
+        assert {c.laddr.ip for c in sockets if c.status == psutil.CONN_LISTEN} == {"127.0.0.1"}
+        assert (bridge_env / "home" / "logs" / f"bridge-{port}.log").is_file()
+        status = client.get("/api/bridge/proxy/api/status").json()
+        assert (status["state"], status["position_sec"]) == ("stopped", 0.0)
+        client.post("/api/bridge/stop")
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc"])
+def test_api_docs_say_something_without_internet(path):
+    # Would catch: blank pages when the docs' CDN can't be reached (DM-40).
+    page = TestClient(dash_api.app).get(path)
+    assert page.status_code == 200
+    assert "/openapi.json" in page.text and "needs the internet" in page.text
 
 
 class _StoppableProc:
@@ -273,6 +363,40 @@ class TestBridgeStop:
         finally:
             old.exit_now.set()
             _reset_bridge_state()
+
+    async def test_a_bridge_that_is_starting_can_be_stopped_and_not_started_twice(self, bridge_env, monkeypatch):
+        """Would have caught: two starts at the same moment, of which the
+        first bridge kept its port with nothing left to stop it."""
+        started = []
+        real = subprocess.Popen
+
+        def popen(cmd, **kw):
+            # A bridge that takes for ever to load, as on a busy computer.
+            started.append(real([sys.executable, "-c", "import time; time.sleep(600)"], **kw))
+            return started[-1]
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.5))
+        body = {"mode": "playback", "bag_path": str(bag), "port": _free_port()}
+        transport = httpx.ASGITransport(app=dash_api.app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://dashboard") as c:
+                first = asyncio.create_task(c.post("/api/bridge/start", json=body))
+                while not started:
+                    await asyncio.sleep(0.01)
+                status = (await c.get("/api/bridge/status")).json()
+                assert (status["running"], status["starting"], status["port"]) == (False, True, body["port"])
+                second = await c.post("/api/bridge/start", json={**body, "port": _free_port()})
+                assert second.status_code == 409 and "is starting on port" in second.json()["detail"]
+                assert (await c.post("/api/bridge/stop")).json() == {"stopped": True}
+                answer = await asyncio.wait_for(first, 30)
+            assert answer.status_code == 409 and "stopped while it was starting" in answer.json()["detail"]
+            assert len(started) == 1 and started[0].poll() is not None
+            assert dash_api._get_bridge_state()["process"] is None
+        finally:
+            for proc in started:
+                proc.kill()
+                proc.wait(10)
 
     async def test_stop_does_not_block_the_dashboard_event_loop(self, monkeypatch):
         # Regression: stop called proc.wait(timeout=5) inside an async def,

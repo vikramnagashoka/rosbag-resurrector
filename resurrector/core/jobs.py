@@ -13,8 +13,8 @@ the right amount of machinery here; anything more is for a different product.
 
 A job's worker receives a ``progress`` callback — ``progress(frac, message)``
 — so long operations report incremental status the UI can render as a bar.
-Workers should also check ``job.cancelled`` cooperatively at chunk
-boundaries; the manager can't force-kill a thread.
+It returns False once the job is cancelled: the worker should then stop and
+return what it has, since the manager can't force-kill a thread.
 """
 
 from __future__ import annotations
@@ -59,8 +59,9 @@ class Job:
         }
 
 
-# Type of a job worker: receives a progress reporter, returns a JSON-able result.
-ProgressFn = Callable[[float, str], None]
+# Type of a job worker: receives a progress reporter (it returns False once the
+# job is cancelled), returns a JSON-able result.
+ProgressFn = Callable[[float, str], bool]
 WorkerFn = Callable[[ProgressFn], Any]
 
 
@@ -107,15 +108,16 @@ class JobManager:
         return job_id
 
     def _run(self, job_id: str, worker: WorkerFn) -> None:
-        def progress(frac: float, message: str = "") -> None:
+        def progress(frac: float, message: str = "") -> bool:
             with self._lock:
                 j = self._jobs.get(job_id)
-                if j is None:
-                    return
+                if j is None or j.cancelled:
+                    return False
                 j.progress = max(0.0, min(1.0, frac))
                 if message:
                     j.message = message
                 j.updated_at = self._now()
+                return True
 
         with self._lock:
             j = self._jobs.get(job_id)
@@ -146,11 +148,11 @@ class JobManager:
         with self._lock:
             j = self._jobs.get(job_id)
             if j is not None:
+                j.result = result  # a cancelled job's is what it did until then
                 if j.cancelled:
                     j.status = "cancelled"
                 else:
                     j.status = "succeeded"
-                    j.result = result
                     j.progress = 1.0
                     j.message = j.message or "done"
                 j.updated_at = self._now()
@@ -168,7 +170,7 @@ class JobManager:
 
     def cancel(self, job_id: str) -> bool:
         """Request cooperative cancellation. Returns True if the job exists and
-        wasn't already finished. The worker must check ``job.cancelled``."""
+        wasn't already finished. The worker's next ``progress`` call returns False."""
         with self._lock:
             j = self._jobs.get(job_id)
             if j is None or j.status in ("succeeded", "failed", "cancelled"):
@@ -179,6 +181,11 @@ class JobManager:
                 # Hasn't started — mark cancelled now; _run will short-circuit.
                 j.status = "cancelled"
             return True
+
+    def cancel_all(self) -> None:
+        """Ask every job that hasn't finished to stop."""
+        for job in self.list_jobs():
+            self.cancel(job.id)
 
     def shutdown(self, wait: bool = False) -> None:
         self._executor.shutdown(wait=wait)

@@ -29,7 +29,9 @@ from typing import Iterator
 
 import polars as pl
 
-from resurrector.core.bag_frame import BagFrame
+from resurrector.core.bag_frame import BagFrame, share_warnings
+from resurrector.core.paths import user_path
+from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import Message, TopicInfo
 
 
@@ -81,9 +83,10 @@ class ConcatenatedTopicView:
         don't span bag boundaries. If you want a single contiguous
         DataFrame, call ``to_polars()`` (which collects + concats).
         """
-        for view in self._views:
-            for chunk in view.iter_chunks(chunk_size=chunk_size):
-                yield chunk
+        for i, view in enumerate(self._views):
+            yield from view.iter_chunks(chunk_size=chunk_size)
+            # The next bags leave out the same fields: one warning for all.
+            share_warnings(view, self._views[i + 1:])
 
     def to_polars(self) -> pl.DataFrame:
         """Concatenate all bags' messages into one DataFrame.
@@ -92,10 +95,7 @@ class ConcatenatedTopicView:
         N-bag concatenations, prefer ``iter_chunks()`` and process
         chunk-by-chunk.
         """
-        chunks = list(self.iter_chunks())
-        if not chunks:
-            return pl.DataFrame()
-        return pl.concat(chunks, how="diagonal_relaxed")
+        return concat_chunks(self.iter_chunks())
 
     def __len__(self) -> int:
         return self.message_count
@@ -133,7 +133,7 @@ class ConcatenatedBagFrame:
                 f"mode must be 'time' or 'index'; got {mode!r}"
             )
         self._mode = mode
-        self._bag_paths = [Path(p) for p in bag_paths]
+        self._bag_paths = [user_path(p) for p in bag_paths]
         self._bag_frames = [BagFrame(p) for p in self._bag_paths]
         self._bag_ids = list(bag_ids) if bag_ids else list(range(len(self._bag_paths)))
         self._labels = (
@@ -233,6 +233,17 @@ class ConcatenatedBagFrame:
 
     def __contains__(self, topic: str) -> bool:
         return topic in self.topics
+
+    def __iter__(self) -> Iterator[str]:
+        """The topic names, as for :class:`BagFrame`."""
+        return iter(self.topics)
+
+    def __len__(self) -> int:
+        """Number of topics (:attr:`n_bags` counts bags)."""
+        return len(self.topics)
+
+    def __bool__(self) -> bool:
+        return True
 
     def iter_messages(self, topic: str) -> Iterator[Message]:
         """Stream every message on a topic from every bag in order."""

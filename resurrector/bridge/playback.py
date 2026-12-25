@@ -10,17 +10,31 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Callable
 
-from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, resolve_bag_path
+from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, parse_bag, resolve_bag_path
 
 logger = logging.getLogger("resurrector.bridge.playback")
 
 # Longest the playback loop may run without yielding to the event loop when
 # it's behind schedule. Bounds pause/HTTP/WebSocket latency during catch-up.
 _MAX_HOLD_SEC = 0.005
+# Longest single sleep while waiting for the next message, so pause and speed
+# changes apply at once in a gap between messages too.
+_MAX_SLEEP_SEC = 0.05
+
+MIN_SPEED, MAX_SPEED = 0.1, 20.0
+
+
+def check_speed(speed: float) -> float:
+    """The speed playback will run at when asked for ``speed``: the nearest
+    one in 0.1x to 20x. Raises ValueError for what isn't a speed."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError(f"Speed must be a number from {MIN_SPEED:g} to {MAX_SPEED:g}, got {speed:g}.")
+    return max(MIN_SPEED, min(speed, MAX_SPEED))
 
 
 class PlaybackState(enum.Enum):
@@ -30,7 +44,7 @@ class PlaybackState(enum.Enum):
 
 
 class PlaybackEngine:
-    """Replays MCAP bag messages with timing control.
+    """Replays a bag's messages with timing control.
 
     The playback loop is an asyncio coroutine that integrates cleanly
     with FastAPI/uvicorn's event loop.
@@ -45,9 +59,9 @@ class PlaybackEngine:
         message_callback: Callable[[Message], None] | None = None,
     ):
         self._bag_path = resolve_bag_path(bag_path)
-        self._parser = MCAPParser(self._bag_path)
+        self._parser = parse_bag(self._bag_path)  # converts a .bag or .db3, or finds its copy
         self._metadata: BagMetadata = self._parser.get_metadata()
-        self._speed = max(0.1, min(speed, 20.0))
+        self._speed = max(MIN_SPEED, min(speed, MAX_SPEED))
         self._topics = topics
         self._loop = loop
         self._callback = message_callback
@@ -57,6 +71,7 @@ class PlaybackEngine:
         self._current_timestamp_ns: int = self._metadata.start_time_ns
         self._task: asyncio.Task | None = None
         self._stop_requested = False
+        self.error: str | None = None  # why the last run ended early
         # Timing reference for the playback loop. Exposed as instance
         # attributes so pause→resume can re-zero them; otherwise the
         # wall clock advances during pause but bag time doesn't, and
@@ -94,8 +109,18 @@ class PlaybackEngine:
     def duration_sec(self) -> float:
         return self._metadata.duration_sec
 
+    @property
+    def position_sec(self) -> float:
+        """Seconds from the bag's start."""
+        return max(0, self._current_timestamp_ns - self._metadata.start_time_ns) / 1e9
+
+    @property
+    def topics(self) -> list[TopicInfo]:
+        """The topics this engine plays: the bag's, or the ones it was given."""
+        return [t for t in self._metadata.topics if self._topics is None or t.name in self._topics]
+
     def get_topics_info(self) -> list[dict]:
-        """Return topic metadata for discovery."""
+        """Return metadata of the topics being played, for discovery."""
         return [
             {
                 "name": t.name,
@@ -103,12 +128,35 @@ class PlaybackEngine:
                 "count": t.message_count,
                 "hz": t.frequency_hz,
             }
-            for t in self._metadata.topics
+            for t in self.topics
         ]
 
+    def resolve_time(self, t: float) -> int:
+        """The bag time in nanoseconds a user means by ``t``.
+
+        Seconds from the bag's start, or a timestamp inside the bag. In a bag
+        recorded in simulation time, where a number can be both, it is
+        seconds from the start. Raises ValueError when it is neither.
+        """
+        meta = self._metadata
+        if 0 <= t <= meta.duration_sec:
+            return meta.start_time_ns + round(t * 1e9)
+        if meta.start_time_sec <= t <= meta.end_time_sec:
+            return round(t * 1e9)
+        raise ValueError(
+            f"{t:.10g} is outside the bag. Give seconds from its start, 0 to {meta.duration_sec:.3f}, "
+            f"or a timestamp from {meta.start_time_sec:.3f} to {meta.end_time_sec:.3f}."
+        )
+
+    def due(self, msg: Message) -> float:
+        """When ``msg`` should go out, on the ``time.monotonic()`` clock. The
+        loop sends what is due in small bursts, so the time now says less."""
+        return self._wall_start + (msg.timestamp_ns - self._bag_start_ns) / (self._speed * 1e9)
+
     async def play(self) -> None:
-        """Start or resume playback."""
-        if self._state == PlaybackState.PAUSED:
+        """Start or resume playback. At the end of the bag it starts again
+        from the beginning."""
+        if self._state == PlaybackState.PAUSED and self._task is not None:
             # Re-zero the timing reference so the loop's sleep_time
             # calc doesn't count paused wall-time as elapsed. Set BEFORE
             # the event so the loop never observes stale values.
@@ -116,20 +164,27 @@ class PlaybackEngine:
             self._bag_start_ns = self._current_timestamp_ns
             self._pause_event.set()
             self._state = PlaybackState.PLAYING
-            logger.info("Resumed playback at %.1fx", self._speed)
+            logger.info("Playing at %gx from %.2f s", self._speed, self.position_sec)
             return
 
         if self._state == PlaybackState.PLAYING:
             return
 
+        if self._current_timestamp_ns >= self._metadata.end_time_ns:
+            self._current_timestamp_ns = self._metadata.start_time_ns
+        self._start()
+
+    def _start(self) -> None:
+        """Play from the current position."""
         self._stop_requested = False
         # A pause that landed on the previous run's final message leaves the
         # event cleared after the run ends STOPPED; re-arm it or the new
         # task waits forever while state reports PLAYING.
         self._pause_event.set()
         self._state = PlaybackState.PLAYING
-        self._task = asyncio.create_task(self._playback_loop())
-        logger.info("Started playback at %.1fx", self._speed)
+        self.error = None
+        self._task = asyncio.create_task(self._run())
+        logger.info("Playing at %gx from %.2f s", self._speed, self.position_sec)
 
     async def pause(self) -> None:
         """Pause playback."""
@@ -137,25 +192,30 @@ class PlaybackEngine:
             return
         self._pause_event.clear()
         self._state = PlaybackState.PAUSED
-        logger.info("Paused at %.2fs", self.current_timestamp_sec)
+        logger.info("Paused at %.2f s", self.position_sec)
 
     async def seek(self, timestamp_sec: float) -> None:
-        """Seek to a specific time. Restarts playback from new position."""
-        was_playing = self._state == PlaybackState.PLAYING
+        """:meth:`seek_ns` in epoch seconds."""
+        await self.seek_ns(int(timestamp_sec * 1e9))
+
+    async def seek_ns(self, target_ns: int) -> None:
+        """Go to a bag time, clamped to the bag (see :meth:`resolve_time`).
+        Playing goes on from there, paused stays paused."""
+        state = self._state
         await self.stop()
 
-        # Clamp to bag bounds
-        target_ns = int(timestamp_sec * 1e9)
         target_ns = max(self._metadata.start_time_ns, min(target_ns, self._metadata.end_time_ns))
         self._current_timestamp_ns = target_ns
 
-        if was_playing:
-            await self.play()
-        logger.info("Seeked to %.2fs", timestamp_sec)
+        if state == PlaybackState.PLAYING:
+            self._start()
+        else:
+            self._state = state
+        logger.info("Moved to %.2f s", self.position_sec)
 
     async def set_speed(self, speed: float) -> None:
         """Change playback speed."""
-        self._speed = max(0.1, min(speed, 20.0))
+        self._speed = max(MIN_SPEED, min(speed, MAX_SPEED))
         if self._state == PlaybackState.PLAYING:
             # Re-anchor pacing at the current position, as resume does.
             # Otherwise the loop measures the whole elapsed bag span against
@@ -163,7 +223,7 @@ class PlaybackEngine:
             # sleeps for seconds before the next message.
             self._wall_start = time.monotonic()
             self._bag_start_ns = self._current_timestamp_ns
-        logger.info("Speed set to %.1fx", self._speed)
+        logger.info("Speed set to %gx", self._speed)
 
     async def stop(self) -> None:
         """Stop playback entirely."""
@@ -177,6 +237,17 @@ class PlaybackEngine:
                 pass
         self._task = None
         self._state = PlaybackState.STOPPED
+
+    async def _run(self) -> None:
+        """The playback loop, ending in STOPPED with the reason in ``error``
+        when the bag can't be read any further (a damaged chunk, a drive that
+        went away). It used to die with the state still saying "playing"."""
+        try:
+            await self._playback_loop()
+        except Exception as e:
+            self.error = f"Playback stopped at {self.position_sec:.2f} s: {e}"
+            self._state = PlaybackState.STOPPED
+            logger.error("%s", self.error)
 
     async def _playback_loop(self) -> None:
         """Core playback loop: iterate messages with timing control.
@@ -196,36 +267,37 @@ class PlaybackEngine:
             emitted = 0
 
             # Create a fresh parser for each loop iteration (to support seek)
-            parser = MCAPParser(self._bag_path)
+            parser = MCAPParser(self._parser.path)
 
             for msg in parser.read_messages(
                 topics=self._topics,
                 start_time_ns=self._current_timestamp_ns,
             ):
-                if self._stop_requested:
-                    return
-
-                # Wait if paused
-                await self._pause_event.wait()
-
-                if self._stop_requested:
-                    return
-
-                # Read instance attrs so pause→resume's re-zeroed clock
-                # takes effect on the very next message.
-                bag_elapsed_ns = msg.timestamp_ns - self._bag_start_ns
-                target_wall_elapsed = bag_elapsed_ns / (self._speed * 1e9)
-                actual_wall_elapsed = time.monotonic() - self._wall_start
-                sleep_time = target_wall_elapsed - actual_wall_elapsed
-
-                if sleep_time > 0.001:  # Only sleep if > 1ms
-                    await asyncio.sleep(sleep_time)
-                    last_yield = time.monotonic()
-                elif time.monotonic() - last_yield >= _MAX_HOLD_SEC:
+                if time.monotonic() - last_yield >= _MAX_HOLD_SEC:
                     # Behind schedule: yield periodically (not per message,
                     # which measurably slows a playback that is already
                     # behind) so the rest of the event loop stays live.
                     await asyncio.sleep(0)
+                    last_yield = time.monotonic()
+
+                while True:
+                    # Wait if paused
+                    await self._pause_event.wait()
+
+                    if self._stop_requested:
+                        return
+
+                    # Read instance attrs so pause→resume's re-zeroed clock
+                    # and a new speed take effect before this message.
+                    sleep_time = self.due(msg) - time.monotonic()
+                    if sleep_time <= 0.001:  # Only sleep if > 1ms
+                        break
+                    # The position moves on through a gap between messages.
+                    self._current_timestamp_ns = max(
+                        self._current_timestamp_ns,
+                        msg.timestamp_ns - int(sleep_time * self._speed * 1e9),
+                    )
+                    await asyncio.sleep(min(sleep_time, _MAX_SLEEP_SEC))
                     last_yield = time.monotonic()
 
                 self._current_timestamp_ns = msg.timestamp_ns
@@ -238,21 +310,23 @@ class PlaybackEngine:
                 # A full pass from the start produced nothing (the topic
                 # filter matches no messages). Looping would re-open the bag
                 # forever without awaiting: a permanent event-loop freeze.
-                logger.warning(
-                    "No messages for topics %s in %s; stopping playback",
-                    self._topics, self._bag_path.name,
-                )
+                self.error = (f"{self._bag_path.name} has no messages"
+                              f"{' on ' + ', '.join(self._topics) if self._topics else ''}, so there is nothing to play.")
+                logger.warning("%s", self.error)
                 self._state = PlaybackState.STOPPED
                 return
 
             # Bag finished
             if self._loop and not self._stop_requested:
                 self._current_timestamp_ns = self._metadata.start_time_ns
-                logger.info("Looping playback")
+                logger.info("Reached the end of the bag, starting again")
                 await asyncio.sleep(0)
                 last_yield = time.monotonic()
                 continue
             else:
+                # The end, not the last message's time: with a topic filter
+                # that can be earlier, and play() rewinds from the end.
+                self._current_timestamp_ns = self._metadata.end_time_ns
                 self._state = PlaybackState.STOPPED
-                logger.info("Playback finished")
+                logger.info("Reached the end of the bag. Play starts it again.")
                 return

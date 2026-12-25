@@ -11,12 +11,16 @@ nobody will type.
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
 import typer
-from rich.console import Console
+from resurrector.cli.console import Console
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 from rich.table import Table
@@ -61,30 +65,36 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
     Returns :data:`RETRY` after loading decoders from a path (the caller
     checks again: a definition can still be missing a type it uses) or
     :data:`SKIP` when the user chose to go on without these topics. Exits
-    1 when the user stops, and when there's no terminal to ask in.
+    1 when the user stops, and when there's no terminal to ask in or
+    nothing to choose. Loading is only offered when a definition could help.
     """
-    if not _interactive():
+    loadable = _loadable(problems)
+    if not _interactive() or not (loadable or can_skip):
         _print_problems(problems, err_console)
-        how = "--decoders PATH (a folder of .msg files, or a Python file that calls register_decoder)"
-        tail = f" or --skip-undecodable to go on without {_them(problems)}," if can_skip else ","
-        err_console.print(
-            f"Pass {how} to decode {_them(problems)},{tail} or set {ENV_VAR}=PATH "
-            f"for every command."
-        )
+        if loadable:
+            err_console.print(
+                f"Pass --decoders PATH (a folder of .msg files, or a Python file that calls "
+                f"register_decoder) to decode {_them(problems)}, or set {ENV_VAR}=PATH for every command."
+            )
+        if can_skip:
+            err_console.print(f"Pass --skip-undecodable to go on without {_them(problems)}.")
         raise typer.Exit(1)
 
     _print_problems(problems, console)
-    options = [("1", "Load decoders from a path (a folder of .msg files, or a Python file)")]
+    options = []
+    if loadable:
+        options.append((RETRY, "Load decoders from a path (a folder of .msg files, or a Python file)"))
     if can_skip:
-        options.append(("2", f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
-    options.append(("3", "Stop"))
+        options.append((SKIP, f"Go on without {_them(problems)}; the health checks still cover {_them(problems)}"))
+    options.append(("stop", "Stop"))
     console.print("\nThe built-in decoders can't read these message types. Choose:")
-    for key, text in options:
+    for key, (_, text) in enumerate(options, 1):
         console.print(f"  [bold]{key}[/bold]  {text}")
-    choice = Prompt.ask("Choice", choices=[k for k, _ in options], default="1", console=console)
-    if choice == "2":
+    keys = [str(k) for k in range(1, len(options) + 1)]
+    choice, _ = options[int(Prompt.ask("Choice", choices=keys, default="1", console=console)) - 1]
+    if choice == SKIP:
         return SKIP
-    if choice == "3":
+    if choice == "stop":
         raise typer.Exit(1)
 
     while True:
@@ -96,11 +106,30 @@ def ask(problems: list[UndecodableTopic], *, can_skip: bool = True) -> str:
         except (OSError, ValueError) as e:
             console.print(f"[red]{rich_escape(str(e))}[/red]")
             continue
+        quoted = rich_escape(shlex.quote(raw))
         console.print(
             f"[green]Loaded {_count(len(types), 'message type')} from {rich_escape(raw)}.[/green] "
-            f"[dim]Next time pass --decoders {rich_escape(raw)}, or export {ENV_VAR}={rich_escape(raw)}.[/dim]"
+            f"[dim]Next time pass --decoders {quoted}, or export {ENV_VAR}={quoted}.[/dim]",
+            soft_wrap=True,
         )
         return RETRY
+
+
+@contextlib.contextmanager
+def own_note(module: str = "bag_frame", starts: str = "Left out ") -> Iterator[None]:
+    """Silence a warning of ``resurrector.core.<module>`` for a command that
+    prints it itself: by default ``BagFrame.export``'s about the topics it
+    leaves out, which :func:`left_out_note` prints."""
+    log = logging.getLogger(f"resurrector.core.{module}")
+
+    def keep(record: logging.LogRecord) -> bool:
+        return not record.getMessage().startswith(starts)
+
+    log.addFilter(keep)
+    try:
+        yield
+    finally:
+        log.removeFilter(keep)
 
 
 def left_out_note(problems: list[UndecodableTopic]) -> None:
@@ -122,8 +151,14 @@ def info_note(problems: list[UndecodableTopic]) -> None:
     )
     for t in problems:
         console.print(f"  [cyan]{rich_escape(t.topic)}[/cyan]  {rich_escape(t.message_type)}: {rich_escape(t.reason)}")
-    console.print(f"[dim]  Decode {_them(problems)} with --decoders PATH or {ENV_VAR}=PATH "
-                  f"(a folder of .msg files, or a Python file that calls register_decoder).[/dim]")
+    if _loadable(problems):
+        console.print(f"[dim]  Decode {_them(problems)} with --decoders PATH or {ENV_VAR}=PATH "
+                      f"(a folder of .msg files, or a Python file that calls register_decoder).[/dim]")
+
+
+def _loadable(problems: list[UndecodableTopic]) -> bool:
+    """Whether definitions could decode any of them (not JSON, say)."""
+    return any(t.loadable for t in problems)
 
 
 def _print_problems(problems: list[UndecodableTopic], out: Console) -> None:

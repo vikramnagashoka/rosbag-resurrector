@@ -966,9 +966,10 @@ class TestScoreAndIsolation:
         monkeypatch.setenv("AGENT_EVAL_HOME", str(tmp_path))
         venv = arms.envs_dir() / "resurrector"
         venv.mkdir(parents=True)
+        os.chmod(venv, 0o750)
         with runner.answers_locked(extra=[venv]):
             assert stat.S_IMODE(venv.stat().st_mode) == 0
-        assert stat.S_IMODE(venv.stat().st_mode) == 0o755
+        assert stat.S_IMODE(venv.stat().st_mode) == 0o750
         os.chmod(venv, 0)
         runner.unlock_all()
         assert os.access(venv, os.R_OK | os.X_OK)

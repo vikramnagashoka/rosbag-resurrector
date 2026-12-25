@@ -124,6 +124,20 @@ class TestCameraFrameAt:
         # dt should be small (within one frame interval = ~33 ms at 30 Hz)
         assert abs(body["dt_ns"]) < 35_000_000
 
+    async def test_a_frames_own_time(self, app_client, indexed_bag):
+        # Would catch: a frame viewer that can't say when its picture was taken.
+        _, _, bag_id = indexed_bag
+        url = f"/api/bags/{bag_id}/scene/camera-frame-at"
+        async with app_client as client:
+            seventh = (await client.get(url, params={"topic": "/camera/rgb", "frame": 7})).json()
+            again = (await client.get(url, params={"topic": "/camera/rgb", "time_ns": seventh["frame_time_ns"]})).json()
+            past = await client.get(url, params={"topic": "/camera/rgb", "frame": 99999})
+            both = await client.get(url, params={"topic": "/camera/rgb", "frame": 7, "t_sec": 1})
+        assert seventh["frame_index"] == again["frame_index"] == 7
+        assert seventh["t_sec"] == again["t_sec"] > 0
+        assert past.status_code == 404 and "has no frame 99999" in past.json()["detail"]
+        assert both.status_code == 422
+
     async def test_unknown_topic_returns_404(self, app_client, indexed_bag):
         _, _, bag_id = indexed_bag
         async with app_client as client:

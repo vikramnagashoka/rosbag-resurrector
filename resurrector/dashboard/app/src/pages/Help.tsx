@@ -1,5 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
+import { useTitle } from '../lib/useTitle'
 
 const cardStyle: React.CSSProperties = {
   background: '#161b22',
@@ -88,11 +89,6 @@ const tdStyle: React.CSSProperties = {
   verticalAlign: 'top',
 }
 
-const tocStyle: React.CSSProperties = {
-  ...cardStyle,
-  position: 'sticky',
-  top: 12,
-}
 
 function Code({ children }: { children: React.ReactNode }) {
   return <code style={inlineCodeStyle}>{children}</code>
@@ -103,10 +99,11 @@ function CodeBlock({ children }: { children: string }) {
 }
 
 export default function Help() {
+  useTitle('Help')
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 24 }}>
+    <div className="help-grid">
       {/* Sidebar TOC */}
-      <aside style={tocStyle}>
+      <aside className="help-toc" style={cardStyle}>
         <div
           style={{ fontSize: 12, color: '#8b949e', textTransform: 'uppercase', marginBottom: 8 }}
         >
@@ -211,8 +208,8 @@ export default function Help() {
                   what you're looking for; results return ranked thumbnails.
                 </td>
                 <td style={tdStyle}>
-                  "Find that one moment in the recording I half-remember." Requires{' '}
-                  <Code>[vision]</Code> extra and an <Code>index-frames</Code> run first.
+                  "Find that one moment in the recording I half-remember." With the{' '}
+                  <Code>[vision]</Code> extra: <Code>scan</Code>, then <Code>index-frames</Code>.
                 </td>
               </tr>
               <tr>
@@ -301,7 +298,7 @@ export default function Help() {
                 ['resurrector quicklook bag.mcap', 'Compact terminal overview with sparklines'],
                 ['resurrector health bag.mcap', '0–100 quality score + per-topic breakdown'],
                 ['resurrector export bag.mcap -t /imu/data -f parquet -o ./out', 'Export topics'],
-                ['resurrector index-frames bag.mcap', 'Build CLIP embeddings (one-time)'],
+                ['resurrector index-frames bag.mcap', 'After scan: make camera frames searchable (one-time)'],
                 ['resurrector search-frames "robot arm" --save ./hits', 'Natural-language frame search'],
                 ['resurrector dashboard', 'Launch this dashboard'],
                 ['resurrector bridge playback bag.mcap', 'PlotJuggler-compatible WebSocket bridge'],
@@ -341,12 +338,14 @@ df = bf["/imu/data"].to_polars()               # any topic → Polars
 df_pd = bf["/imu/data"].to_pandas()            # or Pandas`}</CodeBlock>
 
           <h3 style={h3Style}>Stream a large topic without OOM</h3>
-          <CodeBlock>{`for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
-    process(chunk)
+          <CodeBlock>{`for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
+    print(chunk.height, "messages")            # chunk is a Polars DataFrame
 
-# Or with explicit-lifecycle Arrow IPC for filter/projection pushdown:
+# Or on disk as Arrow IPC, reading only the rows and columns asked for:
+import polars as pl
+
 with bf["/imu/data"].materialize_ipc_cache() as cache:
-    df = cache.scan().filter(pl.col("x") > 0).collect()`}</CodeBlock>
+    df = cache.scan().filter(pl.col("linear_acceleration.z") > 9.8).collect()`}</CodeBlock>
 
           <h3 style={h3Style}>Multi-stream sync</h3>
           <CodeBlock>{`synced = bf.sync(
@@ -361,7 +360,7 @@ report = bf.health_report()
 print(f"{report.score}/100, {len(report.issues)} issues")
 
 # Export
-bf.export(topics=["/imu/data"], format="parquet", output="./out",
+bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out",
           sync=True, sync_method="nearest", downsample_hz=50)
 
 # Search across the index

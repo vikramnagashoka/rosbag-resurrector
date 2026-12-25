@@ -1,18 +1,22 @@
-import React, { useState } from 'react'
-import { api, TopicDataResponse } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import React, { useEffect, useRef, useState } from 'react'
+import { api, SyncedDataResponse } from '../api'
+import { useBagFile } from '../lib/bagFile'
+import SyncTable from './SyncTable'
 
 interface Props {
   bagId: number
   availableTopics: string[]
+  // Topics with no decoder: they have no fields to align.
+  undecodableTopics?: string[]
 }
 
-export default function SyncView({ bagId, availableTopics }: Props) {
-  const [selectedTopics, setSelectedTopics] = useState<string[]>([])
+export default function SyncView({ bagId, availableTopics, undecodableTopics = [] }: Props) {
+  const [picked, setSelectedTopics] = useState<string[]>([])
+  const selectedTopics = picked.filter(t => availableTopics.includes(t))   // another file can have others
   const [method, setMethod] = useState<'nearest' | 'interpolate' | 'sample_and_hold'>('nearest')
-  const [data, setData] = useState<TopicDataResponse | null>(null)
+  const [data, setData] = useState<SyncedDataResponse | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const toast = useErrorToast()
 
   function toggleTopic(topic: string) {
     setSelectedTopics(prev =>
@@ -20,17 +24,30 @@ export default function SyncView({ bagId, availableTopics }: Props) {
     )
   }
 
+  const asked = useRef<[string[], typeof method] | null>(null)
   async function sync() {
     if (selectedTopics.length < 2) return
-    setLoading(true)
-    const r = await runWithToast(
-      toast,
-      () => api.getSyncedData(bagId, selectedTopics, method),
-      { errorPrefix: 'Sync' },
-    )
-    if (r) setData(r)
-    setLoading(false)
+    setData(null)
+    await align([selectedTopics, method])
   }
+  async function align(request: [string[], typeof method]) {
+    asked.current = request
+    setLoading(true); setError(null)
+    try {
+      const got = await api.getSyncedData(bagId, ...request)
+      if (asked.current === request) setData(got)
+    } catch (e: any) {
+      // A failed sync leaves its reason here, not the last table.
+      if (asked.current === request) { setData(null); setError(e?.message ?? String(e)) }
+    }
+    if (asked.current === request) setLoading(false)
+  }
+  // The table on screen, from the file that's there now.
+  const file = useBagFile()
+  useEffect(() => {
+    if (asked.current) align([...asked.current])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file])
 
   return (
     <div
@@ -41,9 +58,9 @@ export default function SyncView({ bagId, availableTopics }: Props) {
         padding: 16,
       }}
     >
-      <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+      <h2 style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
         Synchronized Multi-Topic View
-      </h3>
+      </h2>
 
       <div style={{ display: 'flex', gap: 16, marginBottom: 16, flexWrap: 'wrap' }}>
         {availableTopics.map(topic => (
@@ -61,9 +78,11 @@ export default function SyncView({ bagId, availableTopics }: Props) {
             <input
               type="checkbox"
               checked={selectedTopics.includes(topic)}
+              disabled={undecodableTopics.includes(topic)}
               onChange={() => toggleTopic(topic)}
             />
             {topic}
+            {undecodableTopics.includes(topic) && ' (no decoder)'}
           </label>
         ))}
       </div>
@@ -71,6 +90,7 @@ export default function SyncView({ bagId, availableTopics }: Props) {
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 16 }}>
         <select
           value={method}
+          aria-label="Sync method"
           onChange={e => setMethod(e.target.value as typeof method)}
           style={{
             background: '#0d1117',
@@ -102,55 +122,10 @@ export default function SyncView({ bagId, availableTopics }: Props) {
         </button>
       </div>
 
-      {data && (
-        <div>
-          <div style={{ fontSize: 13, color: '#8b949e', marginBottom: 8 }}>
-            {data.total.toLocaleString()} synchronized rows · {data.columns.length} columns
-          </div>
-          <div style={{ overflow: 'auto', maxHeight: 400 }}>
-            <table style={{ borderCollapse: 'collapse', fontSize: 12, width: '100%' }}>
-              <thead>
-                <tr>
-                  {data.columns.slice(0, 12).map(col => (
-                    <th
-                      key={col}
-                      style={{
-                        padding: '4px 8px',
-                        textAlign: 'right',
-                        color: '#8b949e',
-                        borderBottom: '1px solid #30363d',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {col}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {data.data.slice(0, 50).map((row, i) => (
-                  <tr key={i}>
-                    {data.columns.slice(0, 12).map(col => (
-                      <td
-                        key={col}
-                        style={{
-                          padding: '2px 8px',
-                          textAlign: 'right',
-                          borderBottom: '1px solid #21262d',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {typeof row[col] === 'number'
-                          ? Number(row[col]).toFixed(4)
-                          : String(row[col] ?? '')}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {error && <div role="alert" style={{ color: '#f85149', fontSize: 13 }}>Couldn’t align these topics: {error}</div>}
+      {data && (data.data.length
+        ? <SyncTable resp={data} tableClass="sync-table" scrollClass="sync-table-scroll" footClass="sync-table-foot" />
+        : <div style={{ color: '#8b949e', fontSize: 13 }}>No rows: these topics have no messages.</div>
       )}
     </div>
   )

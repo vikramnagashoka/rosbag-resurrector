@@ -1,26 +1,36 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
-import TopicPlot, { PlotSeries } from '../components/TopicPlot'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
+import TopicPlot from '../components/TopicPlot'
+import Messages, { TextFields } from '../components/Messages'
 import Timeline from '../components/Timeline'
-import HealthBadge from '../components/HealthBadge'
+import { BagBadge } from '../components/HealthBadge'
 import ExportDialog from '../components/ExportDialog'
+import { IMAGE_TYPES } from '../lib/imageTypes'
 import SyncView from '../components/SyncView'
 import ImageViewer from '../components/ImageViewer'
 import SceneViewer from '../components/SceneViewer'
 import ErrorBoundary from '../components/ErrorBoundary'
+import BookmarkDialog from '../components/BookmarkDialog'
 import BookmarksPanel from '../components/BookmarksPanel'
+import ChangedBag from '../components/ChangedBag'
 import DensityRibbon from '../components/DensityRibbon'
 import TransformEditor from '../components/TransformEditor'
 import TrimExportPopover from '../components/TrimExportPopover'
 import JupyterButton from '../components/JupyterButton'
 import ExplainPanel from '../components/ExplainPanel'
-import { api, Annotation, Bag, TopicDataResponse } from '../api'
+import PageProblem from '../components/PageProblem'
+import { api, Annotation, Bag, bagLabel, bagState, TopicSeriesResponse } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { BagFile, useBagFile } from '../lib/bagFile'
+import { useBagNow } from '../lib/useBagNow'
+import { useDerived, type Derived } from '../lib/useDerived'
+import { useLoad } from '../lib/useLoad'
+import { useTitle } from '../lib/useTitle'
+import { count, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
+import {
+  Line, damagedLine, defaultColumn, drawnLine, leftOutLine, readablePart, shownLines, signalsFirst, toLines,
+} from '../lib/plotSeries'
 
-const IMAGE_TYPES = new Set([
-  'sensor_msgs/msg/Image',
-  'sensor_msgs/msg/CompressedImage',
-])
 
 function formatSize(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -32,53 +42,70 @@ function formatSize(bytes: number): string {
   return `${size.toFixed(1)} PB`
 }
 
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path
-}
+// Each shown line gets its own subplot; past this many the page is all chart.
+const MAX_SUBPLOTS = 40
 
-function timestampsAndSeries(topicData: TopicDataResponse): {
-  ts_ns: number[]
-  series: PlotSeries[]
-  numericColumns: string[]
-} {
-  if (!topicData.data.length)
-    return { ts_ns: [], series: [], numericColumns: [] }
-  const ts_ns: number[] = topicData.data.map(r => Number(r.timestamp_ns))
-  const series: PlotSeries[] = []
-  const numericColumns: string[] = []
-  for (const col of topicData.columns) {
-    if (col === 'timestamp_ns') continue
-    const sampleValue = topicData.data[0][col]
-    if (typeof sampleValue !== 'number') continue
-    numericColumns.push(col)
-    const values = topicData.data.map(r => {
-      const v = r[col]
-      return typeof v === 'number' ? v : NaN
-    })
-    series.push({ label: col, timestamps_ns: ts_ns, values })
-  }
-  return { ts_ns, series, numericColumns }
+// What the plot tab has for a topic: its lines in the window asked for, or
+// why it has none. Kept with the topic's name, so one topic's chart or error
+// never shows under another's.
+interface Loaded {
+  topic: string
+  resp: TopicSeriesResponse | null
+  error: string | null
 }
 
 type Tab = 'plot' | 'sync' | 'images' | 'scene'
 
 export default function Explorer() {
   const { id } = useParams<{ id: string }>()
-  const bagId = Number(id)
-  const toast = useErrorToast()
+  const { data: bag, problem, retry, refresh } = useLoad(() => api.getBagAt(id), [id])
+  useTitle(bag && bagLabel(bag))
+  useBagNow(bag ? [bag] : [], refresh)
 
-  const [bag, setBag] = useState<Bag | null>(null)
-  const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
-  const [topicData, setTopicData] = useState<TopicDataResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  if (problem) return <PageProblem title="Can't open this bag" message={problem} onRetry={retry} />
+  if (!bag) return <p style={{ color: '#8b949e' }}>Loading...</p>
+  if (bag.missing) {
+    return (
+      <PageProblem
+        title={`${bagLabel(bag)}: file missing`}
+        message={`It isn't at ${bag.path} any more. Put it back and try again, or scan the folder it's in now. To drop it, remove it in the Library.`}
+        onRetry={retry}
+      />
+    )
+  }
+  return (
+    <BagFile.Provider value={bagState(bag)}>
+      <BagExplorer key={bag.id} bag={bag} onScanned={refresh} />
+    </BagFile.Provider>
+  )
+}
+
+function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
+  const bagId = bag.id
+  const file = useBagFile()
+  const toast = useErrorToast()
+  // What the address opens: a topic, a window of it (start, end), or one
+  // frame (a search result's link). The page keeps the first three up to
+  // date, so a reload or a copied address shows the same view.
+  const [params, setParams] = useSearchParams()
+  const [linked] = useState(() => fromAddress(params, bag))
+
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(linked.topic)
+  const [loaded, setLoaded] = useState<Loaded | null>(null)
+  // The lines picked for this topic; undefined = the default (signals only).
+  const [shown, setShown] = useState<string[] | undefined>(undefined)
+  const [undecodable, setUndecodable] = useState<string[]>([])
   const [showExport, setShowExport] = useState(false)
   const [activeTab, setActiveTab] = useState<Tab>('plot')
-  const [xRangeSec, setXRangeSec] = useState<{ start: number; end: number } | null>(null)
+  // The zoomed window, in seconds from the bag's start. Null = all of it.
+  const [xRangeSec, setXRangeSec] = useState<{ start: number; end: number } | null>(linked.range)
   const [showExplain, setShowExplain] = useState(false)
 
   // v0.3.1 state
   const [showTransformEditor, setShowTransformEditor] = useState(false)
-  const [derivedSeries, setDerivedSeries] = useState<PlotSeries[]>([])
+  const [derived, setDerived] = useState<Derived[]>([])
+  const nextDerivedId = useRef(0)
+  const { lines: derivedSeries, problems: derivedProblems } = useDerived(derived, xRangeSec)
   const [trimRange, setTrimRange] = useState<{ start: number; end: number } | null>(null)
   // When true, the chart's drag-mode switches to box-select so the
   // user's next drag opens the trim popover. Auto-disengages after a
@@ -93,80 +120,76 @@ export default function Explorer() {
   const [annotationsLoading, setAnnotationsLoading] = useState(true)
 
   useEffect(() => {
-    setLoading(true)
-    runWithToast(toast, () => api.getBag(bagId)).then(b => {
-      if (b) setBag(b)
-      setLoading(false)
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
-
-  // Fetch topic data on topic change OR zoom.
-  useEffect(() => {
-    if (!selectedTopic) {
-      setTopicData(null)
-      return
+    const next = new URLSearchParams(params)
+    for (const [name, value] of [['topic', selectedTopic], ['start', xRangeSec?.start], ['end', xRangeSec?.end]] as const) {
+      if (value == null) next.delete(name)
+      else next.set(name, String(value))
     }
-    runWithToast(
-      toast,
-      () =>
-        api.getTopicData(bagId, selectedTopic, {
-          maxPoints: 2000,
-          startSec: xRangeSec?.start,
-          endSec: xRangeSec?.end,
-        }),
-      { errorPrefix: 'Load topic' },
-    ).then(d => {
-      if (d) setTopicData(d)
-    })
+    if (selectedTopic !== linked.topic) next.delete('frame')
+    if (next.toString() !== params.toString()) setParams(next, { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, selectedTopic, xRangeSec])
+  }, [selectedTopic, xRangeSec])
 
-  // When the user picks a different topic, drop derived series — they're
-  // computed against the previous topic's columns and would be confusing
-  // to keep.
   useEffect(() => {
-    setDerivedSeries([])
-  }, [selectedTopic])
+    let cancelled = false
+    api.getBagDecoders(bagId)
+      .then(r => { if (!cancelled) setUndecodable(r.undecodable.map(t => t.topic)) })
+      .catch(() => { /* the server still refuses them, with the reason */ })
+    return () => { cancelled = true }
+  }, [bagId, file])
 
-  // Load annotations once per bag. Both TopicPlot and BookmarksPanel
-  // consume this state via props.
+  // Scanned again, and the topic isn't in the new recording.
   useEffect(() => {
-    setAnnotationsLoading(true)
-    runWithToast(toast, () => api.listAnnotations(bagId)).then(r => {
-      if (r) setAnnotations(r.annotations)
-      setAnnotationsLoading(false)
-    })
+    if (!selectedTopic || bag.topics.some(t => t.name === selectedTopic)) return
+    setSelectedTopic(null)
+    setXRangeSec(null)
+    setDerived([])
+    // Closed with it, or they'd open again by themselves on the next topic.
+    setShowTransformEditor(false)
+    setShowExplain(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId])
+  }, [bag])
 
   const selectedTopicInfo = useMemo(
-    () => bag?.topics.find(t => t.name === selectedTopic) || null,
+    () => bag.topics.find(t => t.name === selectedTopic) || null,
     [bag, selectedTopic],
   )
   const isImageTopic =
     selectedTopicInfo && IMAGE_TYPES.has(selectedTopicInfo.message_type)
 
-  const { ts_ns, series, numericColumns } = useMemo(
-    () =>
-      topicData
-        ? timestampsAndSeries(topicData)
-        : { ts_ns: [], series: [], numericColumns: [] },
-    [topicData],
-  )
-  const firstTs = ts_ns[0] ?? 0
+  // Fetch the lines on topic change OR zoom. An image topic has pictures to
+  // show; its header fields are only read when its plot is asked for.
+  const skipPlot = !!isImageTopic && activeTab !== 'plot'
+  useEffect(() => {
+    if (!selectedTopic || skipPlot) return
+    let cancelled = false
+    api.getTopicSeries(bagId, selectedTopic, {
+      maxPoints: 2000,
+      startSec: xRangeSec?.start,
+      endSec: xRangeSec?.end,
+    })
+      .then(resp => { if (!cancelled) setLoaded({ topic: selectedTopic, resp, error: null }) })
+      .catch(e => { if (!cancelled) setLoaded({ topic: selectedTopic, resp: null, error: String(e?.message ?? e) }) })
+    return () => { cancelled = true }
+  }, [bagId, selectedTopic, xRangeSec, skipPlot, file])
 
-  // First-message timestamp from the bag (used by BookmarksPanel +
-  // DensityRibbon time alignment). Falls back to firstTs from current
-  // topic data when bag-wide info isn't available.
-  const bagFirstTs = useMemo(() => {
-    // The /api/bags response doesn't currently include start_time_ns;
-    // density and bookmark APIs return absolute timestamps that we
-    // align against firstTs from the current topic. Good enough for
-    // ribbon shading; bookmarks display relative t which is what users
-    // care about visually.
-    return firstTs
-  }, [firstTs])
+  const plot = loaded?.topic === selectedTopic ? loaded : null
+  const topicData = plot?.resp ?? null
+
+  // Both TopicPlot and BookmarksPanel consume this state via props. Read again
+  // for another file: the times count from its start.
+  useEffect(() => {
+    runWithToast(toast, () => api.listAnnotations(bagId)).then(r => {
+      if (r) setAnnotations(r.annotations)
+      setAnnotationsLoading(false)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bagId, file])
+
+  const lines = useMemo(() => (topicData ? signalsFirst(toLines(topicData.series)) : []), [topicData])
+  const on = useMemo(() => shownLines(lines, shown), [lines, shown])
+  const series = useMemo(() => lines.filter(l => on.has(l.label)).slice(0, MAX_SUBPLOTS), [lines, on])
+  const numericColumns = useMemo(() => lines.map(l => l.label), [lines])
 
   // When the user picks an image topic, switch to the images tab.
   useEffect(() => {
@@ -175,30 +198,73 @@ export default function Explorer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isImageTopic])
 
-  function handleJumpToTimestamp(relativeSec: number) {
+  // Another topic: its own lines, in the window that's open, to see one
+  // moment on several topics. Derived series go, since they are computed from
+  // the last topic's columns.
+  const centerRef = useRef<HTMLDivElement>(null)
+  function selectTopic(name: string) {
+    if (name !== selectedTopic) {
+      setSelectedTopic(name)
+      setShown(undefined)
+      setDerived([])
+    }
+    // With many topics the row clicked can be far from the chart it changes.
+    requestAnimationFrame(() => centerRef.current?.scrollIntoView({ block: 'nearest' }))
+  }
+
+  // Zoom to a window: at the precision it's written with, and inside the bag.
+  function zoomTo(start: number | null, end: number | null) {
+    if (start === null || end === null) { setXRangeSec(null); return }
+    const [a, b] = snapWindow([Math.max(0, start), Math.min(justAfter(bag.duration_sec ?? Infinity), end)])
+    setXRangeSec(b > a ? { start: a, end: b } : null)
+  }
+
+  // Notes made in Python or on another topic can be about a topic that isn't
+  // here, or none: those keep the plot that's open.
+  function openBookmark(mark: Annotation) {
+    if (mark.topic && bag.topics.some(t => t.name === mark.topic)) selectTopic(mark.topic)
+    handleJumpToTimestamp(mark.t_sec, mark.topic)
+  }
+
+  // A new bookmark's time: the click on the chart, or for the button and the
+  // key the time last pointed at there, if that's in view.
+  const pointedAt = useRef<number | null>(null)
+  const [marking, setMarking] = useState<number | null>(null)
+  function startBookmark() {
+    const at = pointedAt.current, from = xRangeSec?.start ?? 0
+    setMarking(at !== null && at >= from && at <= (xRangeSec?.end ?? Infinity) ? at : from)
+  }
+  async function saveBookmark(sec: number, text: string) {
+    const made = await runWithToast(toast, () =>
+      api.createAnnotation(bagId, { t_sec: sec, text, topic: selectedTopic ?? undefined }))
+    if (!made) return   // the dialog stays, with the note in it
+    setAnnotations(now => [...now, made].sort((a, b) => a.timestamp_ns - b.timestamp_ns))
+    setMarking(null)
+  }
+  const onKey = useRef<(e: KeyboardEvent) => void>()
+  onKey.current = e => {
+    if (e.key.toLowerCase() !== 'b' || e.metaKey || e.ctrlKey || e.altKey) return
+    if ((e.target as HTMLElement).closest('input, textarea, select') || document.querySelector('[role="dialog"]')) return
+    e.preventDefault()   // or the note starts with a b
+    startBookmark()
+  }
+  useEffect(() => {
+    const listen = (e: KeyboardEvent) => onKey.current?.(e)
+    document.addEventListener('keydown', listen)
+    return () => document.removeEventListener('keydown', listen)
+  }, [])
+
+  function handleJumpToTimestamp(relativeSec: number, topic: string | null = null) {
     // Set a small window centered on the bookmark / ribbon click so the
     // user sees what's around the point. ~1 second window by default.
     const half = 0.5
-    setXRangeSec({
-      start: Math.max(0, relativeSec - half),
-      end: relativeSec + half,
-    })
-    if (!selectedTopic && bag?.topics.length) {
+    zoomTo(relativeSec - half, relativeSec + half)
+    if (!selectedTopic && !bag.topics.some(t => t.name === topic)) {
       // Need a topic selected to render anything; pick the first
       // numeric-looking topic.
-      const first = bag.topics.find(t => !IMAGE_TYPES.has(t.message_type))
+      const first = bag.topics.find(t => !IMAGE_TYPES.has(t.message_type) && !undecodable.includes(t.name))
       if (first) setSelectedTopic(first.name)
     }
-  }
-
-  function handleAddDerivedSeries(label: string, points: Array<{ t_ns: number; v: number }>) {
-    const ts = points.map(p => p.t_ns)
-    const vs = points.map(p => p.v)
-    setDerivedSeries(prev => [...prev, { label, timestamps_ns: ts, values: vs }])
-  }
-
-  if (loading || !bag) {
-    return <p style={{ color: '#8b949e' }}>Loading...</p>
   }
 
   return (
@@ -206,19 +272,28 @@ export default function Explorer() {
       <div
         style={{
           display: 'flex',
+          flexWrap: 'wrap',
           justifyContent: 'space-between',
           alignItems: 'center',
+          gap: '12px',
           marginBottom: '24px',
         }}
       >
-        <div>
-          <h1 style={{ fontSize: '24px', fontWeight: 600 }}>{basename(bag.path)}</h1>
+        <div style={{ minWidth: 0 }}>
+          <h1 title={bag.path} style={{ fontSize: '24px', fontWeight: 600, overflowWrap: 'anywhere' }}>{bagLabel(bag)}</h1>
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
-            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} |{' '}
-            {bag.message_count?.toLocaleString()} messages
+            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
+          {bag.changed && (
+            <ChangedBag bag={bag} onScanned={onScanned} style={{ color: '#d29922', fontSize: '14px', marginTop: '4px' }} />
+          )}
+          {bag.damage && !bag.changed && (
+            <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>
+              Damaged in part: {bag.damage} The rest of it reads.
+            </div>
+          )}
         </div>
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
           <button
             onClick={() => setShowTransformEditor(true)}
             disabled={!selectedTopic || numericColumns.length === 0}
@@ -263,13 +338,15 @@ export default function Explorer() {
           </button>
           <button
             onClick={() => setShowExport(true)}
+            disabled={bag.message_count === 0}
+            title={bag.message_count === 0 ? 'This bag has no messages to export' : undefined}
             style={{
               background: '#21262d',
               border: '1px solid #30363d',
               borderRadius: '6px',
               padding: '6px 12px',
-              color: '#e1e4e8',
-              cursor: 'pointer',
+              color: bag.message_count === 0 ? '#484f58' : '#e1e4e8',
+              cursor: bag.message_count === 0 ? 'not-allowed' : 'pointer',
               fontSize: '13px',
             }}
           >
@@ -289,83 +366,26 @@ export default function Explorer() {
           >
             View Health Report
           </Link>
-          <HealthBadge score={bag.health_score} />
+          <BagBadge bag={bag} />
         </div>
       </div>
 
       <Timeline
         topics={bag.topics as any}
-        onSelectTopic={setSelectedTopic}
+        onSelectTopic={selectTopic}
         selectedTopic={selectedTopic}
       />
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '300px 1fr 260px',
-          gap: '24px',
-          marginTop: '24px',
-        }}
-      >
-        {/* Topic list */}
-        <div
-          style={{
-            background: '#161b22',
-            border: '1px solid #30363d',
-            borderRadius: '8px',
-            padding: '12px',
-            height: 'fit-content',
-            position: 'sticky',
-            top: 12,
-          }}
-        >
-          <h3
-            style={{
-              fontSize: '14px',
-              fontWeight: 600,
-              marginBottom: '12px',
-              color: '#8b949e',
-            }}
-          >
-            Topics
-          </h3>
-          {bag.topics.map(topic => (
-            <div
-              key={topic.name}
-              onClick={() => {
-                setSelectedTopic(topic.name)
-                setXRangeSec(null)
-              }}
-              style={{
-                padding: '8px 12px',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                marginBottom: '4px',
-                background: selectedTopic === topic.name ? '#1f6feb22' : 'transparent',
-                border:
-                  selectedTopic === topic.name
-                    ? '1px solid #1f6feb'
-                    : '1px solid transparent',
-              }}
-            >
-              <div
-                style={{
-                  fontSize: '13px',
-                  fontWeight: 500,
-                  color: '#58a6ff',
-                }}
-              >
-                {topic.name}
-              </div>
-              <div style={{ fontSize: '12px', color: '#8b949e' }}>
-                {topic.message_type} | {topic.message_count.toLocaleString()} msgs
-              </div>
-            </div>
-          ))}
-        </div>
+      <div className="explorer-grid">
+        <TopicList
+          topics={bag.topics}
+          undecodable={undecodable}
+          selected={selectedTopic}
+          onSelect={selectTopic}
+        />
 
         {/* Center: tabbed data view */}
-        <div>
+        <div ref={centerRef} style={{ minWidth: 0, scrollMarginTop: 64 }}>
           {!selectedTopic ? (
             <div
               style={{
@@ -377,8 +397,9 @@ export default function Explorer() {
                 color: '#8b949e',
               }}
             >
-              Select a topic to view its data. The density ribbon and bookmarks
-              panel work without a topic selected.
+              {bag.message_count === 0
+                ? 'This bag has no messages, so there is nothing to show.'
+                : 'Select a topic to view its data, or a bookmark to see what was recorded around it.'}
             </div>
           ) : (
             <>
@@ -417,13 +438,32 @@ export default function Explorer() {
                     highlightTopic={selectedTopic}
                     zoomRangeSec={xRangeSec}
                     onJumpToTimestampSec={handleJumpToTimestamp}
+                    onZoom={zoomTo}
+                    quiet={!plot || plot.error !== null || plot.resp!.damaged.length > 0}
                   />
 
-                  {topicData && (
+                  {!plot ? (
+                    <PlotMessage>Loading {selectedTopic}…</PlotMessage>
+                  ) : plot.error !== null ? (
+                    <PlotMessage alert>
+                      {plot.error}
+                      {xRangeSec && (
+                        <div style={{ marginTop: 8 }}>
+                          <button onClick={() => setXRangeSec(null)} style={toolButtonStyle}>Reset zoom</button>
+                        </div>
+                      )}
+                      {undecodable.includes(selectedTopic) && (
+                        <div style={{ marginTop: 8 }}>
+                          <Link to={`/n/nb-bag-${bagId}`} style={{ color: '#58a6ff' }}>Open this bag&apos;s notebook</Link>
+                        </div>
+                      )}
+                    </PlotMessage>
+                  ) : topicData && (
                     <>
                       <div
                         style={{
                           display: 'flex',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           gap: 8,
                           fontSize: 12,
@@ -432,15 +472,19 @@ export default function Explorer() {
                         }}
                       >
                         <span>
-                          {topicData.total.toLocaleString()} messages
-                          {topicData.downsampled &&
-                            ` · downsampled to ${topicData.data.length}`}
-                          {xRangeSec &&
-                            ` · zoomed to ${xRangeSec.start.toFixed(2)}-${xRangeSec.end.toFixed(2)}s`}
-                          {derivedSeries.length > 0 &&
-                            ` · ${derivedSeries.length} derived series`}
+                          {drawnLine(topicData.total, topicData.downsampled, lines)}
+                          {xRangeSec && ` · zoomed to ${fmtWindow([xRangeSec.start, xRangeSec.end])}`}
                         </span>
                         <span style={{ flex: 1 }} />
+                        {xRangeSec && (
+                          <button
+                            onClick={() => setXRangeSec(null)}
+                            title="Or double-click the chart"
+                            style={toolButtonStyle}
+                          >
+                            Reset zoom
+                          </button>
+                        )}
                         <button
                           onClick={() => setSelectMode(prev => !prev)}
                           title={
@@ -449,64 +493,77 @@ export default function Explorer() {
                               : 'Click, then drag horizontally on the chart to pick a range'
                           }
                           style={{
-                            background: selectMode ? '#1f6feb' : '#21262d',
-                            color: '#fff',
-                            border: selectMode ? '1px solid #1f6feb' : '1px solid #30363d',
-                            borderRadius: 6,
-                            padding: '4px 12px',
-                            cursor: 'pointer',
-                            fontSize: 12,
+                            ...toolButtonStyle,
+                            ...(selectMode ? { background: '#1f6feb', color: '#fff', border: '1px solid #1f6feb' } : {}),
                           }}
                         >
                           {selectMode ? '✓ Drag to select range' : 'Select range…'}
                         </button>
                         <button
-                          onClick={() => {
-                            // Use current zoom window if any, else
-                            // a 1-second window at the start of the bag.
-                            const start = xRangeSec?.start ?? 0
-                            const end = xRangeSec?.end ?? Math.max(1, start + 1)
-                            setTrimRange({ start, end })
-                          }}
+                          onClick={() => setTrimRange(xRangeSec ?? readablePart(topicData, bag.duration_sec ?? 1))}
                           title={
                             xRangeSec
                               ? 'Use the current zoom range'
-                              : 'Open trim popover with default range'
+                              : 'Export this topic, or type the times to cut at'
                           }
-                          style={{
-                            background: '#21262d',
-                            color: '#e1e4e8',
-                            border: '1px solid #30363d',
-                            borderRadius: 6,
-                            padding: '4px 12px',
-                            cursor: 'pointer',
-                            fontSize: 12,
-                          }}
+                          style={toolButtonStyle}
                         >
                           {xRangeSec ? 'Trim current zoom…' : 'Trim manually…'}
                         </button>
                       </div>
-                      <TopicPlot
-                        bagId={bagId}
-                        topicName={selectedTopic}
-                        series={series}
-                        derivedSeries={derivedSeries}
-                        firstTimestampNs={firstTs}
-                        onZoom={(s, e) => {
-                          if (s === null || e === null) setXRangeSec(null)
-                          else setXRangeSec({ start: s, end: e })
-                        }}
-                        onRangeSelected={(s, e) => {
-                          setTrimRange({ start: s, end: e })
-                          // Auto-exit select mode after a successful pick
-                          // so subsequent drags pan/zoom rather than re-
-                          // opening the popover.
-                          setSelectMode(false)
-                        }}
-                        selectMode={selectMode}
-                        annotations={annotations}
-                        onAnnotationsChanged={setAnnotations}
-                      />
+                      {damagedLine(topicData.damaged) && (
+                        <div role="alert" style={{ fontSize: 12, color: '#d29922', marginBottom: 8 }}>
+                          {damagedLine(topicData.damaged)} To save the rest as a bag of its own, use Trim manually.
+                        </div>
+                      )}
+                      <SeriesPicker lines={lines} on={on} shown={shown} onShown={setShown} />
+                      {derived.length > 0 && (
+                        <DerivedList derived={derived} onRemove={id => setDerived(prev => prev.filter(d => d.id !== id))} />
+                      )}
+                      {derivedProblems.map(problem => (
+                        <div key={problem} role="alert" style={{ fontSize: 12, color: '#f85149', marginBottom: 8 }}>{problem}</div>
+                      ))}
+                      {leftOutLine(topicData.left_out) && (
+                        <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 8 }}>
+                          {leftOutLine(topicData.left_out)}
+                        </div>
+                      )}
+                      {topicData.total === 0 ? (
+                        <PlotMessage>
+                          No messages on {selectedTopic}{xRangeSec && ` between ${fmtWindow([xRangeSec.start, xRangeSec.end])}`}.
+                          {topicData.first_sec !== null && topicData.last_sec !== null &&
+                            ` It runs from ${fmtSec(topicData.first_sec)} to ${fmtSec(topicData.last_sec)}.`}
+                        </PlotMessage>
+                      ) : lines.length === 0 && topicData.text.length > 0 ? (
+                        <PlotMessage>
+                          {selectedTopic} holds no numbers to plot. Its messages:
+                          <Messages classic bagId={bagId} topic={selectedTopic} range={xRangeSec} />
+                        </PlotMessage>
+                      ) : series.length === 0 && derivedSeries.length === 0 && lines.length > 0 ? (
+                        <PlotMessage>Every line is hidden. Click a name above to show it.</PlotMessage>
+                      ) : (
+                        <TopicPlot
+                          series={series}
+                          derivedSeries={derivedSeries}
+                          range={xRangeSec}
+                          onZoom={zoomTo}
+                          onRangeSelected={(s, e) => {
+                            const [start, end] = snapWindow([Math.max(0, s), e])
+                            setTrimRange({ start, end })
+                            // Auto-exit select mode after a successful pick
+                            // so subsequent drags pan/zoom rather than re-
+                            // opening the popover.
+                            setSelectMode(false)
+                          }}
+                          selectMode={selectMode}
+                          annotations={annotations}
+                          onPoint={sec => { pointedAt.current = sec }}
+                          onMark={setMarking}
+                        />
+                      )}
+                      {lines.length > 0 && (
+                        <TextFields classic key={selectedTopic} fields={topicData.text} bagId={bagId} topic={selectedTopic} range={xRangeSec} />
+                      )}
                     </>
                   )}
                 </>
@@ -516,14 +573,17 @@ export default function Explorer() {
                 <SyncView
                   bagId={bagId}
                   availableTopics={bag.topics.map(t => t.name)}
+                  undecodableTopics={undecodable}
                 />
               )}
 
               {activeTab === 'images' && isImageTopic && (
                 <ImageViewer
+                  key={selectedTopic}
                   bagId={bagId}
                   topic={selectedTopic}
                   totalFrames={selectedTopicInfo!.message_count}
+                  initialFrame={selectedTopic === linked.topic ? linked.frame : 0}
                 />
               )}
 
@@ -599,18 +659,30 @@ export default function Explorer() {
         {/* Right rail: bookmarks */}
         <BookmarksPanel
           bagId={bagId}
-          firstTimestampNs={bagFirstTs}
-          onJumpToTimestampSec={handleJumpToTimestamp}
+          onJump={openBookmark}
           annotations={annotations}
           loading={annotationsLoading}
           onAnnotationsChanged={setAnnotations}
+          onAdd={startBookmark}
         />
       </div>
+
+      {marking !== null && (
+        <BookmarkDialog
+          at={marking}
+          lastSec={bag.changed ? null : bag.duration_sec ?? 0}
+          topic={selectedTopic}
+          onSave={saveBookmark}
+          onClose={() => setMarking(null)}
+        />
+      )}
 
       {showExport && (
         <ExportDialog
           bagId={bagId}
-          availableTopics={bag.topics.map(t => t.name)}
+          availableTopics={bag.topics.map(t => t.name).filter(t => !undecodable.includes(t))}
+          undecodableTopics={undecodable}
+          imageTopics={bag.topics.filter(t => IMAGE_TYPES.has(t.message_type)).map(t => t.name)}
           onClose={() => setShowExport(false)}
         />
       )}
@@ -629,7 +701,8 @@ export default function Explorer() {
           bagId={bagId}
           topic={selectedTopic}
           numericColumns={numericColumns}
-          onSave={handleAddDerivedSeries}
+          initialColumn={defaultColumn(lines)}
+          onSave={added => setDerived(prev => [...prev, { ...added, id: nextDerivedId.current++ }])}
           onClose={() => setShowTransformEditor(false)}
         />
       )}
@@ -640,10 +713,239 @@ export default function Explorer() {
           startSec={trimRange.start}
           endSec={trimRange.end}
           availableTopics={bag.topics.map(t => t.name)}
+          undecodableTopics={undecodable}
           defaultTopics={selectedTopic ? [selectedTopic] : []}
           onClose={() => setTrimRange(null)}
         />
       )}
+    </div>
+  )
+}
+
+function fromAddress(params: URLSearchParams, bag: Bag) {
+  const name = params.get('topic')
+  const topic = bag.topics.some(t => t.name === name) ? name : null
+  const [start, end] = [Number(params.get('start') ?? NaN), Number(params.get('end') ?? NaN)]
+  return {
+    topic,
+    range: topic && start >= 0 && end > start && end !== Infinity ? { start, end } : null,
+    frame: Number(params.get('frame')) || 0,
+  }
+}
+
+const toolButtonStyle: React.CSSProperties = {
+  background: '#21262d',
+  color: '#e1e4e8',
+  border: '1px solid #30363d',
+  borderRadius: 6,
+  padding: '4px 12px',
+  cursor: 'pointer',
+  fontSize: 12,
+}
+
+// What stands where the chart would.
+function PlotMessage({ alert = false, children }: { alert?: boolean; children: React.ReactNode }) {
+  return (
+    <div
+      role={alert ? 'alert' : undefined}
+      style={{
+        background: '#161b22',
+        border: `1px solid ${alert ? '#f85149' : '#30363d'}`,
+        borderRadius: 8,
+        padding: 24,
+        color: alert ? '#e1e4e8' : '#8b949e',
+        textAlign: 'center',
+        fontSize: 13,
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
+// The series added in the Transform editor, each with a way out.
+function DerivedList({ derived, onRemove }: { derived: Derived[]; onRemove: (id: number) => void }) {
+  return (
+    <div
+      role="group" aria-label="Derived series"
+      style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 8, fontSize: 11, color: '#8b949e' }}
+    >
+      Derived:
+      {derived.map(({ id, label }) => (
+        <span
+          key={id}
+          style={{
+            display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 4px 2px 10px', maxWidth: '100%',
+            border: '1px solid #a371f7', borderRadius: 12, color: '#e1e4e8', overflowWrap: 'anywhere',
+          }}
+        >
+          {label}
+          <button
+            aria-label={`Remove ${label}`} title={`Remove ${label}`} onClick={() => onRemove(id)}
+            style={{ background: 'none', border: 'none', color: '#8b949e', cursor: 'pointer', padding: '0 6px', fontSize: 13 }}
+          >×</button>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+// The topic's fields as buttons that hide or show their line. Header stamps
+// and sequence numbers start hidden (plotSeries.ts says why).
+function SeriesPicker({ lines, on, shown, onShown }: {
+  lines: Line[]
+  on: Set<string>
+  shown: string[] | undefined
+  onShown: (labels: string[] | undefined) => void
+}) {
+  if (lines.length < 2) return null
+  const set = (keep: (label: string) => boolean) => onShown(lines.map(l => l.label).filter(keep))
+  const chip = (isOn: boolean): React.CSSProperties => ({
+    background: isOn ? '#1f6feb22' : 'transparent',
+    border: `1px solid ${isOn ? '#1f6feb' : '#30363d'}`,
+    borderRadius: 12,
+    padding: '2px 10px',
+    color: isOn ? '#e1e4e8' : '#8b949e',
+    cursor: 'pointer',
+    fontSize: 11,
+  })
+  return (
+    <div
+      role="group"
+      aria-label="Lines shown"
+      style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8, maxHeight: 92, overflowY: 'auto' }}
+    >
+      {lines.map(({ label }) => (
+        <button
+          key={label}
+          aria-pressed={on.has(label)}
+          title={on.has(label) ? `Hide ${label}` : `Show ${label}`}
+          onClick={() => set(l => (l === label ? !on.has(label) : on.has(l)))}
+          style={chip(on.has(label))}
+        >
+          {label}
+        </button>
+      ))}
+      {lines.length <= MAX_SUBPLOTS && <button onClick={() => set(() => true)} style={{ ...chip(false), border: 'none' }}>All</button>}
+      <button onClick={() => set(() => false)} style={{ ...chip(false), border: 'none' }}>None</button>
+      {shown && <button onClick={() => onShown(undefined)} style={{ ...chip(false), border: 'none' }}>Default</button>}
+    </div>
+  )
+}
+
+// Past this many topics the list gets a filter.
+const FILTER_FROM = 12
+
+// The sidebar: a box that scrolls on its own, so the chart stays put, with
+// one Tab stop and arrow keys between the topics.
+function TopicList({ topics, undecodable, selected, onSelect }: {
+  topics: Bag['topics']
+  undecodable: string[]
+  selected: string | null
+  onSelect: (name: string) => void
+}) {
+  const [filter, setFilter] = useState('')
+  const needle = filter.trim().toLowerCase()
+  const listed = needle
+    ? topics.filter(t => `${t.name} ${t.message_type}`.toLowerCase().includes(needle))
+    : topics
+  const tabStop = listed.some(t => t.name === selected) ? selected : listed[0]?.name
+
+  function onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const rows = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button')]
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement)
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[e.key]
+    if (at < 0 || to === undefined) return
+    e.preventDefault()
+    rows[Math.max(0, Math.min(rows.length - 1, to))].focus()
+  }
+
+  return (
+    <div
+      className="explorer-side explorer-topics"
+      style={{
+        background: '#161b22',
+        border: '1px solid #30363d',
+        borderRadius: '8px',
+        padding: '12px',
+        height: 'fit-content',
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      <h2
+        style={{
+          fontSize: '14px',
+          fontWeight: 600,
+          marginBottom: '12px',
+          color: '#8b949e',
+        }}
+      >
+        Topics
+      </h2>
+      {topics.length > FILTER_FROM && (
+        <input
+          type="search"
+          value={filter}
+          onChange={e => setFilter(e.target.value)}
+          placeholder={`Filter ${topics.length} topics…`}
+          aria-label="Filter topics"
+          style={{
+            background: '#0d1117',
+            border: '1px solid #30363d',
+            borderRadius: 6,
+            padding: '6px 8px',
+            color: '#e1e4e8',
+            fontSize: 12,
+            marginBottom: 8,
+          }}
+        />
+      )}
+      <div style={{ overflowY: 'auto', minHeight: 0 }} onKeyDown={onKeyDown}>
+        {listed.map(topic => (
+          <button
+            key={topic.name}
+            tabIndex={topic.name === tabStop ? 0 : -1}
+            aria-pressed={selected === topic.name}
+            onClick={() => onSelect(topic.name)}
+            style={{
+              display: 'block',
+              width: '100%',
+              textAlign: 'left',
+              fontFamily: 'inherit',
+              padding: '8px 12px',
+              borderRadius: '6px',
+              cursor: 'pointer',
+              marginBottom: '4px',
+              background: selected === topic.name ? '#1f6feb22' : 'transparent',
+              border:
+                selected === topic.name
+                  ? '1px solid #1f6feb'
+                  : '1px solid transparent',
+            }}
+          >
+            <div
+              style={{
+                fontSize: '13px',
+                fontWeight: 500,
+                color: '#58a6ff',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {topic.name}
+            </div>
+            <div style={{ fontSize: '12px', color: '#8b949e', overflowWrap: 'anywhere' }}>
+              {topic.message_type} | {count(topic.message_count, 'msg')}
+              {undecodable.includes(topic.name) && ' | no decoder'}
+            </div>
+          </button>
+        ))}
+        {listed.length === 0 && (
+          <div style={{ fontSize: 12, color: '#8b949e', padding: 8 }}>
+            {topics.length ? `No topic matches “${filter}”.` : 'This bag has no topics.'}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

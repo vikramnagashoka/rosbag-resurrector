@@ -1,22 +1,25 @@
-// TrimExportPopover — appears when the user shift-drags a region on
-// the chart to select a time window. Lets them export that slice to
-// any supported format with one click.
+// TrimExportPopover: exports a time window to a file or a folder of files.
 //
-// Reuses the v0.4.0 backend endpoint POST /api/bags/{id}/trim. The
-// brush selection happens in TopicPlot via Plotly's onSelected event;
-// the parent forwards the start/end seconds and the available topics
-// for the format choices.
+// Opens with the window dragged in the chart, the one zoomed to, or the
+// whole bag, and the plotted topic checked (POST /api/bags/{id}/trim).
 
-import React, { useState } from 'react'
-import { api, TrimResponse } from '../api'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import React, { useEffect, useState } from 'react'
+import { api } from '../api'
+import AllOrNone from './AllOrNone'
+import { timeDigits } from '../lib/format'
+import { useDialog } from '../lib/useDialog'
+import { useExport, useExportFolder } from '../lib/useExport'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
+import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 
 interface Props {
   bagId: number
   startSec: number
   endSec: number
   availableTopics: string[]
+  // Topics with no decoder. MCAP copies their messages as they are; every
+  // other format needs their fields.
+  undecodableTopics?: string[]
   // Pre-checked topics (typically just the topic the user is plotting).
   defaultTopics?: string[]
   onClose: () => void
@@ -34,26 +37,46 @@ const FORMATS = [
 
 type FormatStr = typeof FORMATS[number]['value']
 
+const ENDING: Record<FormatStr, string> = {
+  mcap: 'mcap', parquet: 'parquet', csv: 'csv', hdf5: 'h5', numpy: 'npz', zarr: 'zarr', mp4: 'mp4',
+}
+const FILE_ENDING = /\.(mcap|mp4|parquet|csv|h5|hdf5|npz|zarr)$/i
+
+// A path as the server takes it (trim_target in core/trim.py): a file with the
+// format's ending, or a folder for a file per topic.
+function fitPath(path: string, ending: string | null): string {
+  if (!path.trim() || /[/\\]\s*$/.test(path)) return path  // a folder, said so
+  const stem = path.trim().replace(FILE_ENDING, '')
+  return ending ? `${stem}.${ending}` : stem
+}
+
+function pathProblem(path: string, format: FormatStr, oneFile: boolean): string | null {
+  if (!path.trim()) return oneFile ? 'Enter a file name.' : 'Enter an output folder.'
+  const isFolder = /[/\\]\s*$/.test(path)
+  return isFolder && (format === 'mcap' || format === 'mp4') ? 'That’s a folder. Add a file name.' : null
+}
+
 export default function TrimExportPopover({
   bagId,
   startSec,
   endSec,
   availableTopics,
+  undecodableTopics = [],
   defaultTopics,
   onClose,
 }: Props) {
-  const toast = useErrorToast()
+  const dialog = useDialog(onClose)
   const [format, setFormat] = useState<FormatStr>('mcap')
   // Output directory persists across sessions via localStorage so users
   // who always export to the same place don't have to re-type it.
   // Filename is per-export based on the format.
   const SAVED_DIR_KEY = 'resurrector.exportDir'
   const REMEMBER_KEY = 'resurrector.exportDirRemember'
-  const [savedDir, setSavedDir] = useState<string>(() => {
+  const [savedDir, setSavedDir] = useState<string | null>(() => {
     try {
-      return localStorage.getItem(SAVED_DIR_KEY) || './'
+      return localStorage.getItem(SAVED_DIR_KEY)
     } catch {
-      return './'
+      return null
     }
   })
   const [rememberDir, setRememberDir] = useState<boolean>(() => {
@@ -63,83 +86,62 @@ export default function TrimExportPopover({
       return false
     }
   })
-  const [outputPath, setOutputPath] = useState(`${savedDir.replace(/\/$/, '')}/trimmed.mcap`)
-  const [topics, setTopics] = useState<string[]>(
+  const [picked, setPicked] = useState<string[]>(
     defaultTopics ?? availableTopics,
   )
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<TrimResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const canTake = (t: string) => availableTopics.includes(t) && (format === 'mcap' || !undecodableTopics.includes(t))
+  const topics = picked.filter(canTake)
   // Editable start/end seeded from props so the user can fine-tune
   // after picking via select-drag, current-zoom, or manual open.
   const [start, setStart] = useState<number>(startSec)
   const [end, setEnd] = useState<number>(endSec)
 
   function toggleTopic(t: string) {
-    setTopics(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]))
+    setPicked(prev => (prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]))
   }
 
-  function setFormatWithDefault(newFormat: FormatStr) {
-    setFormat(newFormat)
-    // Update the output path extension to match the format.
-    const ext = newFormat === 'numpy' ? 'npz' : newFormat
-    setOutputPath(prev => {
-      const stem = prev.replace(/\.[^.]+$/, '')
-      // Parquet/CSV/HDF5/Zarr/NumPy are multi-file or directory outputs.
-      // For simplicity, always set the extension on the path; the
-      // backend treats the parent dir as the output for those formats.
-      return `${stem || './trimmed'}.${ext}`
-    })
-  }
+  // One file: the bag file or video itself, or the table of one topic.
+  const oneFile = format === 'mcap' || format === 'mp4' || topics.length === 1
+  const ending = oneFile ? ENDING[format] : null
+  const folder = useExportFolder(bagId)
+  const digits = timeDigits(end - start)
+  const what = oneFile && format !== 'mcap' && topics.length === 1
+    ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : 'trim'
+  // A folder is named after its format: the same window as Parquet and then
+  // as CSV are two exports, not one that replaces the other.
+  const suggested = fitPath(
+    `${(savedDir ?? folder).replace(/[/\\]$/, '')}/${what}_${start.toFixed(digits)}-${end.toFixed(digits)}s${oneFile ? '' : `_${format}`}`,
+    ending)
+  // Null until the path is edited: the suggestion follows the form.
+  const [typedPath, setTypedPath] = useState<string | null>(null)
+  const outputPath = typedPath ?? suggested
+  useEffect(() => { setTypedPath(p => p && fitPath(p, ending)) }, [ending])
 
-  async function handleExport() {
-    if (end <= start) {
-      toast.push('error', 'End must be greater than start')
-      return
-    }
-    if (topics.length === 0) {
-      toast.push('error', 'Select at least one topic')
-      return
-    }
-    if (format === 'mp4' && topics.length !== 1) {
-      toast.push('error', 'MP4 export requires exactly one image topic')
-      return
-    }
-    setBusy(true)
-    setResult(null)
-    setError(null)
-    const r = await runWithToast(
-      toast,
-      () =>
-        api.trimRange(bagId, {
-          start_sec: start,
-          end_sec: end,
-          topics,
-          format,
-          output_path: outputPath,
-        }),
-      // Kept in the popover too (ExportFailure): a failed-columns error
-      // lists each column and what to do.
-      { errorPrefix: 'Trim export', onError: setError },
-    )
-    if (r) {
-      setResult(r)
-      toast.push('info', `Exported to ${r.output}`)
-      // Persist the directory portion of the path the user actually
-      // succeeded with — that's a strong signal of where they want
-      // future exports to go.
-      if (rememberDir) {
-        const dir = outputPath.replace(/[\/\\][^\/\\]*$/, '') || '.'
-        try {
-          localStorage.setItem(SAVED_DIR_KEY, dir)
-          localStorage.setItem(REMEMBER_KEY, '1')
-        } catch {
-          // localStorage disabled; non-fatal.
-        }
-        setSavedDir(dir)
+  const { run, exporting, result, problem } = useExport(
+    overwrite => api.trimRange(bagId, {
+      start_sec: start, end_sec: end, topics, format, output_path: fitPath(outputPath, ending), overwrite,
+    }),
+    { outputOf: r => r.output, errorPrefix: 'Trim export', form: [start, end, picked, format, outputPath] },
+  )
+
+  // Why Export is off.
+  const wrong = end <= start ? 'The end has to be after the start.'
+    : topics.length === 0 ? 'Pick at least one topic.'
+    : format === 'mp4' && topics.length !== 1 ? 'MP4 takes one image topic.'
+    : pathProblem(outputPath, format, oneFile)
+
+  async function handleExport(overwrite = false) {
+    // The folder of an export that worked is likely where the next one goes.
+    if (await run(overwrite) && rememberDir) {
+      const dir = outputPath.replace(/[\/\\][^\/\\]*$/, '') || '.'
+      try {
+        localStorage.setItem(SAVED_DIR_KEY, dir)
+        localStorage.setItem(REMEMBER_KEY, '1')
+      } catch {
+        // localStorage disabled; non-fatal.
       }
+      setSavedDir(dir)
     }
-    setBusy(false)
   }
 
   const overlayStyle: React.CSSProperties = {
@@ -157,6 +159,7 @@ export default function TrimExportPopover({
     borderRadius: 12,
     padding: 20,
     width: 520,
+    maxWidth: 'calc(100vw - 16px)',
     maxHeight: '85vh',
     overflow: 'auto',
   }
@@ -171,7 +174,7 @@ export default function TrimExportPopover({
 
   return (
     <div style={overlayStyle} onClick={onClose}>
-      <div style={dialogStyle} onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Trim and export" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>
           Trim &amp; export
         </h2>
@@ -180,6 +183,7 @@ export default function TrimExportPopover({
           <strong style={{ color: '#e1e4e8' }}>
             {(end - start).toFixed(3)}s
           </strong>
+          , in seconds from the bag's start
         </p>
 
         <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
@@ -211,7 +215,7 @@ export default function TrimExportPopover({
           <span style={{ fontSize: 13, color: '#8b949e' }}>Format</span>
           <select
             value={format}
-            onChange={e => setFormatWithDefault(e.target.value as FormatStr)}
+            onChange={e => setFormat(e.target.value as FormatStr)}
             style={{ ...inputStyle, width: '100%', marginTop: 4 }}
           >
             {FORMATS.map(f => (
@@ -223,12 +227,15 @@ export default function TrimExportPopover({
         </label>
 
         <label style={{ display: 'block', marginBottom: 8 }}>
-          <span style={{ fontSize: 13, color: '#8b949e' }}>Output path</span>
+          <span style={{ fontSize: 13, color: '#8b949e' }}>
+            {oneFile ? 'Output file' : 'Output folder (one file per topic)'}
+          </span>
           <input
             type="text"
             value={outputPath}
-            onChange={e => setOutputPath(e.target.value)}
-            placeholder="./trimmed.mcap"
+            onChange={e => setTypedPath(e.target.value)}
+            onBlur={() => setTypedPath(p => p && fitPath(p, ending))}
+            placeholder={suggested}
             style={{ ...inputStyle, width: '100%', marginTop: 4 }}
           />
         </label>
@@ -267,7 +274,8 @@ export default function TrimExportPopover({
 
         <div style={{ marginBottom: 16 }}>
           <span style={{ fontSize: 13, color: '#8b949e', display: 'block', marginBottom: 6 }}>
-            Topics
+            Topics ({topics.length} of {availableTopics.length}){' '}
+            <AllOrNone onAll={() => setPicked(availableTopics)} onNone={() => setPicked([])} />
           </span>
           <div
             style={{
@@ -294,9 +302,11 @@ export default function TrimExportPopover({
                 <input
                   type="checkbox"
                   checked={topics.includes(t)}
+                  disabled={!canTake(t)}
                   onChange={() => toggleTopic(t)}
                 />
                 {t}
+                {!canTake(t) && ' (no decoder: MCAP only)'}
               </label>
             ))}
           </div>
@@ -318,12 +328,18 @@ export default function TrimExportPopover({
             ✓ {result.output}
           </div>
         )}
+        {result && <ExportLeftovers result={result} style={CLASSIC_LEFTOVERS_STYLE} />}
 
-        {error && (
-          <ExportFailure message={`Export failed: ${error}`} style={CLASSIC_EXPORT_FAILURE_STYLE} />
+        {problem && (
+          <ExportFailure
+            message={`Export failed: ${problem.message}`}
+            onOverwrite={problem.inUse ? () => handleExport(true) : undefined}
+            style={CLASSIC_EXPORT_FAILURE_STYLE}
+          />
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
+          {wrong && <span role="status" style={{ flex: 1, fontSize: 13, color: '#d29922' }}>{wrong}</span>}
           <button
             onClick={onClose}
             style={{
@@ -338,19 +354,19 @@ export default function TrimExportPopover({
             Close
           </button>
           <button
-            onClick={handleExport}
-            disabled={busy}
+            onClick={() => handleExport()}
+            disabled={exporting || !!wrong}
             style={{
-              background: busy ? '#21262d' : '#238636',
+              background: exporting || wrong ? '#21262d' : '#238636',
               color: '#fff',
               border: 'none',
               borderRadius: 6,
               padding: '8px 16px',
-              cursor: busy ? 'not-allowed' : 'pointer',
+              cursor: exporting || wrong ? 'not-allowed' : 'pointer',
               fontWeight: 600,
             }}
           >
-            {busy ? 'Exporting...' : 'Export'}
+            {exporting ? 'Exporting...' : 'Export'}
           </button>
         </div>
       </div>

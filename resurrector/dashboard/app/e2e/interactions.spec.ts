@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import AxeBuilder from '@axe-core/playwright'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Locator, type Page, type Route } from '@playwright/test'
 import {
@@ -9,6 +8,7 @@ import {
   EXPORT_COLUMN_FAILURES_BODY,
   EXPORT_COLUMN_FAILURES_MESSAGE,
   EXPORT_FAILED_COLUMN_LINES,
+  NOTHING_LEFT_OUT,
   RLDS_NO_WHEEL_REASON,
   UVX_NOTE,
   UV_TOOL_UPGRADE_NOTE,
@@ -17,6 +17,8 @@ import {
   type ExportEnv,
 } from '../src/exportPresetFixtures'
 import { quoteArg, type CliShell } from '../src/lib/cliCommand'
+import { axeFindings } from './axe'
+import { CAMERA, mockFrameSearch } from './frameSearchMock'
 
 // Behavioural tests for interactions that screenshot diffs can't
 // reliably capture (clicks, state changes, WebGL canvas content,
@@ -25,6 +27,16 @@ import { quoteArg, type CliShell } from '../src/lib/cliCommand'
 // Pair these with visual.spec.ts: visual tests catch *what it looks
 // like*, interactions catch *what it does*. Both layers need to exist
 // for features that ship with new UI affordances.
+
+// Every bag with a camera to search: the indexed ones have none.
+async function withCameras(page: Page) {
+  await page.route(/\/api\/bags(\?|$)/, async route => {
+    const r = await route.fetch()
+    const bags = await r.json()
+    for (const bag of bags) bag.topics.push({ name: '/camera/front', message_type: 'sensor_msgs/msg/Image', message_count: 28 })
+    await route.fulfill({ response: r, json: bags })
+  })
+}
 
 test.describe('Notebook workspace (v0.8 overhaul)', () => {
   test('rail is backed by real indexed bags + switching swaps the header', async ({ page }) => {
@@ -185,6 +197,7 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await expect(lerobotOption).toBeAttached()
 
     if (!caps.lerobot.available) {
+      await unfoldExtras(modal)
       const banner = modal.locator('.nb-bridge-banner', { hasText: 'LeRobot extra' })
       await expect(banner).toBeVisible()
       await expect(banner.locator('code')).toContainText("rosbag-resurrector[lerobot]")
@@ -349,10 +362,10 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
 
-    // Stats — table with the sampled-points footer.
+    // Stats — the footer says how many messages the numbers come from.
     await page.getByRole('button', { name: /Statistics/ }).click()
     await expect(page.locator('.nb-table').first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(/sampled points/)).toBeVisible()
+    await expect(page.getByText(/^From all \d+ messages/)).toBeVisible()
 
     // Sync — aligned head() via /api/bags/:id/sync.
     await page.getByRole('button', { name: /Synchronize/ }).click()
@@ -362,6 +375,30 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     await page.getByRole('button', { name: /3D scene/ }).click()
     await expect(page.locator('.nb-scene-live canvas')).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('.nb-scene-caption')).toContainText('drag to orbit')
+  })
+
+  test('axe finds no accessibility violations in the notebook, cells open', async ({ page }) => {
+    // Would catch: run times, message counts, table headers and file names in
+    // a grey no one can read (1.8:1), or a page without its main landmark.
+    await page.setViewportSize({ width: 1280, height: 4000 })
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    expect(await axeFindings(page), 'no cells').toEqual([])
+    for (const chip of ['Plot signal', 'Transform', 'Statistics', 'Health report', 'Synchronize', 'Compare bags', 'Query']) {
+      await page.locator('.nb-chip', { hasText: chip }).click()
+    }
+    await expect(page.locator('.nb-cell-runtime')).toHaveCount(6)   // all but the query have run
+    await page.locator('.nb-cell-help').first().click()
+    await page.locator('.nb-legend-chip').first().click()           // a line hidden
+    expect(await axeFindings(page), 'seven cells').toEqual([])
+    await page.getByRole('button', { name: 'Export', exact: true }).click()
+    await expect(page.locator('.nb-modal')).toBeVisible()
+    expect(await axeFindings(page), 'export dialog').toEqual([])
+    for (const path of ['library', 'datasets', 'bridge']) {
+      await page.goto(`/n/${path}`)
+      await expect(page.locator('.nb-page-sub')).toBeVisible()
+      expect(await axeFindings(page), path).toEqual([])
+    }
   })
 
   test('command palette filters the catalog + Enter runs the top match', async ({ page }) => {
@@ -606,6 +643,7 @@ test.describe('Notebook workspace (v0.8 overhaul)', () => {
     const caps = await request.get('/api/system/capabilities').then(r => r.ok() ? r.json() : null)
     const visionInstalled = caps?.vision?.available === true
 
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -679,7 +717,7 @@ test.describe('Copy-paste commands name this install', () => {
     await page.route(/\/api\/system\/capabilities(\?|$)/, route =>
       route.fulfill({ json: { ...caps, vision: { ...caps.vision, available: true } } }))
     await page.route(/\/api\/bags\/\d+\/frame-index-status/, route =>
-      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [] } }))
+      route.fulfill({ json: { bag_id: 0, indexed: false, frame_count: 0, topics_indexed: [], topics_missing: ['/camera/image'] } }))
   }
 
   test('notebook search cell: index-frames runs this install on the full bag path', async ({ page, request }) => {
@@ -689,6 +727,7 @@ test.describe('Copy-paste commands name this install', () => {
     await mockVisionInstalled(page, request)
     const copied = await captureClipboard(page)
 
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -712,7 +751,7 @@ test.describe('Copy-paste commands name this install', () => {
       vision_available: true,
       install_command: "pip install 'rosbag-resurrector[vision]'",
       indexed_bags: [],
-      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], frame_count: 0 }],
+      unindexed_bags: [{ bag_id: 1, name: 'run 1.mcap', path, image_topics: ['/camera/image'], missing_topics: ['/camera/image'], frame_count: 0 }],
     } }))
     const copied = await captureClipboard(page)
 
@@ -724,6 +763,18 @@ test.describe('Copy-paste commands name this install', () => {
     await expect(copy).toHaveAttribute('title', want)
     await copy.click()
     await expect.poll(copied).toEqual([want])
+
+    // Over plain http from another machine there is no clipboard. Would
+    // catch: a TypeError, and a button that says Copied with nothing copied.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      document.execCommand = () => false
+    })
+    await copy.click()   // back from "Copied" after 1.5 s
+    const command = page.getByLabel(/Press (⌘C|Ctrl\+C) to copy this command/)
+    await expect(command).toBeFocused()
+    await expect(command).toHaveValue(want)
+    expect(await command.evaluate((el: HTMLInputElement) => el.selectionEnd! - el.selectionStart!)).toBe(want.length)
   })
 
   test('Datasets page: the add-version hint runs this install', async ({ page, request }) => {
@@ -746,6 +797,193 @@ test.describe('Copy-paste commands name this install', () => {
     // as an unknown option (-n) however the name is quoted.
     await page.locator('.nb-ds-item', { hasText: dashed }).click()
     await expect(hint).toHaveText(`${cli} dataset add-version -b <bag> … -- ${dashed} 1.0`)
+  })
+})
+
+test.describe('Index open in another process', () => {
+  const HELD = 'The index is open in Python (PID 4242), such as a Python session or a dataset export.'
+  const PAGES = [
+    { path: '/classic', empty: 'No bags indexed yet' },
+    { path: '/classic/compare-runs', empty: /No bags indexed/ },
+    { path: '/classic/datasets', empty: /No datasets yet/ },
+    { path: '/n/library', empty: /No indexed bags yet\. Scan a folder/ },
+    { path: '/n/datasets', empty: /No datasets yet/ },
+  ]
+  for (const { path, empty } of PAGES) {
+    test(`${path} says so, not that there is nothing`, async ({ page }) => {
+      // Would catch: a library full of bags shown as "No bags indexed yet"
+      // because the list couldn't be read, with the reason gone in a toast.
+      await page.route(/\/api\/(bags|datasets)(\?.*)?$/, route => route.fulfill({
+        status: 503, json: { detail: { kind: 'index_busy', message: HELD } },
+      }))
+      await page.goto(path)
+      await expect(page.getByText(/Couldn.t read the (library|datasets)\./)).toContainText(HELD)
+      await expect(page.getByText(empty)).toHaveCount(0)
+    })
+  }
+
+  test('/n says so once, offers nothing to start, and loads when it is free again', async ({ page }) => {
+    // Would catch: "it's done.. Reload the page" beside "Start your analysis",
+    // with no bag to start on.
+    let held = true
+    await page.route(/\/api\/bags(\?.*)?$/, route => held
+      ? route.fulfill({ status: 503, json: { detail: { kind: 'index_busy', message: HELD } } })
+      : route.continue())
+    await page.goto('/n')
+    await expect(page.getByRole('alert')).toHaveText(['Couldn’t read the library' + HELD + 'Try again'])
+    await expect(page.getByText(/Start your analysis|No indexed bags yet/)).toHaveCount(0)
+    await expect(page.getByTitle('Add notebook or folder')).toBeDisabled()
+    held = false
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(page.locator('.nb-list-item').first()).toBeVisible()
+    await expect(page.getByText('Start your analysis')).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+  })
+})
+
+test.describe('Frame search results', () => {
+  const NO_MODEL = {
+    status: 503,
+    detail: { kind: 'clip_model_unavailable', message: "The CLIP model isn't on this machine and couldn't be downloaded." },
+  }
+
+  test('a result names its bag, camera and time, opens that frame, and Back keeps the results', async ({ page, request }) => {
+    // Would catch: a link to the bag with no camera or frame picked, cards
+    // with the same topic for two bags and an epoch time, "20 frames" for 28
+    // matches, and an empty form after Back.
+    await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    await page.getByLabel('What to look for').fill('a red box')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+
+    const card = page.locator('a[href*="frame="]').nth(3)
+    await expect(card).toContainText('warehouse_run.mcap')
+    await expect(card).toContainText(CAMERA)
+    await expect(card).toContainText('8.60 s')
+    await card.click()
+    await expect(page).toHaveURL(/\/classic\/bag\/999\?topic=%2Fcamera%2Ffront&frame=86$/)
+    await expect(page.getByText(`Image Viewer — ${CAMERA}`)).toBeVisible()
+    await expect(page.getByText('frame 86 / 199 at 8.60s')).toBeVisible()
+    await expect(page.getByAltText('Frame 86')).toHaveAttribute('src', /\/frame\/86\?/)
+
+    await page.goBack()
+    await expect(page.getByLabel('What to look for')).toHaveValue('a red box')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+  })
+
+  test('a clip shows its best frame and its place in the bag', async ({ page, request }) => {
+    // Would catch: clips without a picture, given in epoch seconds, and the
+    // pause setting not reaching the search.
+    const mock = await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    await page.getByLabel('What to look for').fill('a red box')
+    await page.getByLabel(/Return clips/).check()
+    await page.getByLabel(/Longest pause/).fill('3.5')
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('1 matching clip')
+    const card = page.locator('a[href*="frame="]')
+    await expect(card).toContainText('8.0 s to 10.8 s (2.8 s, 15 frames)')
+    await expect(card.locator('img')).toHaveAttribute('src', /\/frame\/80\?/)
+    await expect(card).toHaveAttribute('href', /frame=80$/)
+    expect(mock.searches.at(-1)!.get('clip_duration')).toBe('3.5')
+  })
+
+  test('cameras that are not indexed stay listed once one bag is', async ({ page, request }) => {
+    // Would catch: the index-frames commands gone, and nothing said about the
+    // other bags, as soon as one bag was indexed.
+    await mockFrameSearch(page, request)
+    await page.goto('/classic/search')
+    const more = page.locator('summary')
+    await expect(more).toHaveText("1 bag has cameras this search can't see yet. Index it")
+    await more.click()
+    await expect(page.getByText('night_shift.mcap')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toHaveAttribute('title', / index-frames \/demo\/night_shift\.mcap$/)
+  })
+
+  test('a search that fails says why and leaves it on the page', async ({ page, request }) => {
+    // Would catch: "Internal Server Error" in a toast that goes away, over
+    // "Enter a query above" as if nothing had been asked.
+    const mock = await mockFrameSearch(page, request)
+    mock.fail = NO_MODEL
+    await page.goto('/classic/search?q=a+red+box')
+    const why = page.getByText("The search didn't run.").locator('..')
+    await expect(why).toContainText(NO_MODEL.detail.message)
+    await expect(page.getByText(/Enter a query above/)).toHaveCount(0)
+    mock.fail = null
+    await page.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText(/of 28 matching frames/)
+    await expect(why).toHaveCount(0)
+  })
+
+  test('notebook cell: a typed search runs, is kept, and one that waited for the index starts by itself', async ({ page, request }) => {
+    // Would catch: search("a red box") adding an idle cell, the query gone
+    // after a reload, and a cell that stays shut after index-frames ran
+    // until the page is reloaded.
+    const mock = await mockFrameSearch(page, request)
+    let indexed = false
+    await page.route(/\/api\/bags\/\d+\/frame-index-status/, route => route.fulfill({ json: {
+      bag_id: 0, indexed, frame_count: 28, topics_indexed: indexed ? ['/camera/front'] : [], topics_missing: indexed ? [] : ['/camera/front'] } }))
+    await withCameras(page)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    const bar = page.locator('.nb-cmd-input')
+    await bar.fill('search("a red box")')
+    await bar.press('Enter')
+    const banner = page.locator('.nb-cell-banner')
+    await expect(banner).toContainText('aren’t indexed yet')
+    await banner.getByRole('button', { name: 'Check again' }).click()
+    await expect(banner.getByRole('status')).toContainText('Still not indexed.')
+    expect(mock.searches).toHaveLength(0)
+
+    indexed = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const count = page.locator('.nb-search-controls [role=status]')
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    await expect(banner).toHaveCount(0)
+    expect(mock.searches[0].get('q')).toBe('a red box')
+
+    await page.locator('.nb-search-input').fill('a forklift')
+    await page.locator('.nb-search-input').press('Enter')
+    await expect(page.locator('.nb-cell-cmd')).toHaveText('search("a forklift")')
+    await page.reload()
+    await expect(page.locator('.nb-search-input')).toHaveValue('a forklift', { timeout: 10_000 })
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    expect(mock.searches.at(-1)!.get('q')).toBe('a forklift')
+  })
+
+  test('notebook cell: how many matched, the rest on request, and the slider decides on the server', async ({ page, request }) => {
+    // Would catch: "24 frames matched" when 28 did, an epoch time, and a
+    // camera left out of the search without a word.
+    const mock = await mockFrameSearch(page, request)
+    await withCameras(page)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /Semantic search/ }).click()
+    await expect(page.locator('.nb-search-missing summary')).toHaveText('Not indexed yet, so not searched: /camera/rear')
+    await page.locator('.nb-search-input').fill('a red box')
+    await page.locator('.nb-search-row .nb-search-go').click()
+    const count = page.locator('.nb-search-controls [role=status]')
+    const cards = page.locator('.nb-search-card')
+    await expect(count).toHaveText('Showing the best 24 of 28 matching frames')
+    await expect(cards.first()).toContainText('warehouse_run.mcap')
+    await expect(cards.first()).toContainText('8.00 s')
+
+    await page.getByRole('button', { name: 'Show 4 more' }).click()
+    await expect(count).toHaveText('28 matching frames')
+    await expect(cards).toHaveCount(28)
+
+    // The text box holds the next question; the slider still narrows this one.
+    await page.locator('.nb-search-input').fill('something else')
+    await page.locator('.nb-search-slider').fill('0.25')
+    await expect(count).toHaveText('15 matching frames')
+    await expect(cards).toHaveCount(15)
+    expect(mock.searches.at(-1)!.get('q')).toBe('a red box')
+    expect(mock.searches.at(-1)!.get('min_similarity')).toBe('0.25')
+
+    mock.fail = NO_MODEL
+    await page.locator('.nb-search-row .nb-search-go').click()
+    await expect(page.locator('.nb-search-msg')).toHaveText(`Search failed: ${NO_MODEL.detail.message}`)
   })
 })
 
@@ -807,6 +1045,7 @@ test.describe('Install banner', () => {
       // the extra, restart the dashboard" and no note, which never clears
       // the gate for this install.
       await mockVisionMissing(page, { ...install, restart_applies: false })
+      await withCameras(page)
       await page.goto('/n')
       await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
       await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -822,6 +1061,7 @@ test.describe('Install banner', () => {
     // Would catch: the restart line lost where it is the whole follow-up
     // (a pip install; a backend without restart_applies).
     await mockVisionMissing(page, { install_command: "pip install 'rosbag-resurrector[vision]'", install_note: '' })
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.getByText('INVESTIGATIONS')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('.nb-list-item').first()).toBeVisible()
@@ -846,6 +1086,7 @@ test.describe('Install banner', () => {
       all_exports: { ...caps.all_exports, install_command: command, install_note: UV_TOOL_UPGRADE_NOTE },
     } }))
     const modal = await openNotebookExportDialog(page)
+    await unfoldExtras(modal)
     const shown = modal.getByText(command, { exact: true })
     const note = modal.getByText(UV_TOOL_UPGRADE_NOTE, { exact: true })
     await expect(shown).toBeVisible()
@@ -1092,7 +1333,7 @@ async function expectLerobotExportControlsHonest(page: Page, modal: Locator) {
   const sent: URL[] = []
   await page.route(/\/api\/bags\/\d+\/export\?/, async route => {
     sent.push(new URL(route.request().url()))
-    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot' } })
+    await route.fulfill({ json: { status: 'completed', output_path: '/tmp/e2e-lerobot', ...NOTHING_LEFT_OUT } })
   })
   await exportButton.click()
   await expect.poll(() => sent.length).toBe(1)
@@ -1145,6 +1386,11 @@ async function openNotebookExportDialog(page: Page): Promise<Locator> {
   return modal
 }
 
+// What the presets that can't run here need is folded away under the picker.
+async function unfoldExtras(modal: Locator) {
+  await modal.locator('summary', { hasText: 'can’t run yet' }).click()
+}
+
 async function openClassicExportDialog(page: Page): Promise<Locator> {
   await page.goto('/classic')
   await page.getByText(/scene_demo\.mcap/).first().click()
@@ -1192,13 +1438,14 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
   const rlds = modal.locator('select:has(option[value="training-tabular"]) option[value="rlds"]')
   // Banner text comes from the capabilities response; once it is up, both
   // payloads have rendered and the absence checks below mean something.
+  await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_NO_WHEEL_DESCRIPTION)).toBeVisible()
   await expect(modal.getByText(RLDS_NO_WHEEL_REASON)).toBeVisible()
   await expect(rlds).toHaveAttribute('disabled', '')
   await expect(rlds).toHaveAttribute('title', RLDS_NO_WHEEL_REASON)
   await expect(rlds).not.toContainText('extras not installed')
   await expect(modal).not.toContainText('extras not installed')
-  await expect(modal).not.toContainText('need the Zarr / RLDS extras')
+  await expect(modal).not.toContainText('the Zarr / RLDS extras')
   // No copy block or <code> line holding the bare command.
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toHaveCount(0)
   await expect(modal.getByRole('button', { name: 'Copy' })).toHaveCount(0)
@@ -1209,9 +1456,10 @@ async function expectRldsExplainedWithoutPip(modal: Locator) {
 // banner and its pip command are the whole fix, as before.
 async function expectPipOfferedForRlds(modal: Locator) {
   const rlds = modal.locator('select:has(option[value="training-tabular"]) option[value="rlds"]')
+  await unfoldExtras(modal)
   await expect(modal.getByText(ALL_EXPORTS_CMD, { exact: true })).toBeVisible()
   await expect(modal.getByText(
-    /^1 preset\(s\) (unavailable — Zarr \/ RLDS extras not installed|need the Zarr \/ RLDS extras)\.$/,
+    /^1 preset (unavailable — Zarr \/ RLDS extras not installed|needs the Zarr \/ RLDS extras)\.$/,
   )).toBeVisible()
   await expect(rlds).toHaveAttribute('disabled', '')
   await expect(rlds).toHaveText('rlds (extras not installed)')
@@ -1220,7 +1468,7 @@ async function expectPipOfferedForRlds(modal: Locator) {
 
 test.describe('Export dialog when pip cannot install tensorflow', () => {
   test('notebook dialog says why rlds is off instead of offering pip', async ({ page }) => {
-    // Would catch: the notebook dialog showing "1 preset(s) need the Zarr /
+    // Would catch: the notebook dialog showing "1 preset needs the Zarr /
     // RLDS extras." with the [all-exports] command, and "rlds (extras not
     // installed)", on Python 3.14 where that command can't install
     // tensorflow; the backend's unavailable_reason never reaching the UI.
@@ -1249,6 +1497,26 @@ test.describe('Export dialog when pip cannot install tensorflow', () => {
     await expectPipOfferedForRlds(await openClassicExportDialog(page))
   })
 })
+
+for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', openClassicExportDialog]] as const) {
+  test(`${name} export dialog: the form comes first, install steps with the format that needs them`, async ({ page }) => {
+    // Would catch: a dialog that opens on boxes of install commands, with
+    // the format and the output folder below the fold.
+    await page.setViewportSize({ width: 1280, height: 720 })
+    await mockExportEnv(page, 'tensorflow-missing')
+    const modal = await open(page)
+    const format = modal.locator('select:has(option[value="hdf5"])')
+    await expect(modal.locator('summary')).toHaveText(/^1 of \d+ presets can’t run yet: what it needs$/)
+    await expect(format).toBeInViewport({ ratio: 1 })
+    await expect(modal.getByLabel('Output directory')).toBeInViewport({ ratio: 1 })
+    const command = modal.getByText(ALL_EXPORTS_CMD, { exact: true })
+    await expect(command).toBeHidden()
+    await format.selectOption('rlds')
+    await expect(command).toBeVisible()
+    await format.selectOption('csv')
+    await expect(command).toBeHidden()
+  })
+}
 
 test.describe('Export dialog success message', () => {
   test('notebook dialog shows the path a real export wrote', async ({ page, request }) => {
@@ -1311,7 +1579,7 @@ async function expectFailureShownOnce(page: Page, inline: Locator, text: string,
 async function expectFailedColumnsExplained(page: Page, modal: Locator) {
   await page.route(
     /\/api\/bags\/\d+\/export\?/,
-    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry' }),
+    successThenFailureThenSuccess({ status: 'completed', output_path: '/tmp/e2e-retry', ...NOTHING_LEFT_OUT }),
   )
   const exportButton = modal.getByRole('button', { name: 'Export', exact: true })
   await modal.locator('select:has(option[value="csv"])').selectOption('csv')
@@ -1403,7 +1671,7 @@ test.describe('Trim popover when columns fail to serialize', () => {
     const popover = page.locator('div:has(> h2:text-is("Trim & export"))')
     await expect(popover).toBeVisible()
     await page.route(/\/api\/bags\/\d+\/trim$/, successThenFailureThenSuccess({
-      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim',
+      bag_id: 1, format: 'csv', start_sec: 0, end_sec: 1, output: '/tmp/e2e-trim', ...NOTHING_LEFT_OUT,
     }))
     await popover.locator('select:has(option[value="csv"])').selectOption('csv')
     const exportButton = popover.getByRole('button', { name: 'Export', exact: true })
@@ -1476,15 +1744,15 @@ test.describe('Datasets page when columns fail to serialize', () => {
     await page.route(
       new RegExp(`/api/datasets/${name}/versions/v1/export$`),
       successThenFailureThenSuccess(
-        { name, version: 'v1', output: '/tmp/e2e-ds-first' },
-        { name, version: 'v1', output: '/tmp/e2e-ds-retry' },
+        { name, version: 'v1', output: '/tmp/e2e-ds-first', ...NOTHING_LEFT_OUT },
+        { name, version: 'v1', output: '/tmp/e2e-ds-retry', ...NOTHING_LEFT_OUT },
       ),
     )
     await page.goto('/n/datasets')
     await page.locator('.nb-ds-item', { hasText: name }).click()
     const exportButton = page
       .getByRole('row').filter({ has: page.getByRole('cell', { name: 'v1', exact: true }) })
-      .getByRole('button', { name: 'Export', exact: true })
+      .getByRole('button', { name: /^Export / })
     const inline = page.getByTestId('export-failure')
 
     await exportButton.click()
@@ -1539,23 +1807,23 @@ test.describe('Datasets page when columns fail to serialize', () => {
     const { name, other, text } = await datasetsWithFailingV1(page, request)
     await page.goto('/n/datasets')
     await page.locator('.nb-ds-item', { hasText: name }).click()
-    await versionRow(page, 'v1').getByRole('button', { name: 'Export', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Export / }).click()
     const inline = page.getByTestId('export-failure')
     await expect(inline).toHaveText(text)
 
     await page.locator('.nb-ds-item', { hasText: other }).click()
     await expect(page.locator('.nb-panel-title')).toHaveText(other)
     await expect(inline).toHaveText(text)
-    await versionRow(page, 'v1').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v1')).toHaveCount(0)
     await expect(inline).toHaveText(text)
 
     await page.locator('.nb-ds-item', { hasText: name }).click()
-    await versionRow(page, 'v2').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v2').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v2')).toHaveCount(0)
     await expect(inline).toHaveText(text)
 
-    await versionRow(page, 'v1').getByRole('button', { name: 'Delete', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Delete / }).click()
     await expect(versionRow(page, 'v1')).toHaveCount(0)
     await expect(inline).toHaveCount(0)
   })
@@ -1567,21 +1835,20 @@ test.describe('Datasets page when columns fail to serialize', () => {
     // deleting another dataset clearing it.
     const { name, other, text } = await datasetsWithFailingV1(page, request)
     await page.goto('/classic/datasets')
-    // A list item's name; the ✕ that deletes the dataset sits next to it.
     const listName = (ds: string) => page.locator('strong', { hasText: new RegExp(`^${ds}$`) })
     await listName(name).click()
-    await versionRow(page, 'v1').getByRole('button', { name: 'Export', exact: true }).click()
+    await versionRow(page, 'v1').getByRole('button', { name: /^Export / }).click()
     const inline = page.getByTestId('export-failure')
     await expect(inline).toHaveText(text)
 
     await listName(other).click()
     await expect(page.getByRole('heading', { name: other })).toBeVisible()
     await expect(inline).toHaveText(text)
-    await listName(other).locator('xpath=following-sibling::button').click()
+    await page.getByRole('button', { name: `Delete ${other}`, exact: true }).click()
     await expect(page.getByTestId('toast').filter({ hasText: `Deleted "${other}"` })).toHaveCount(1)
     await expect(inline).toHaveText(text)
 
-    await listName(name).locator('xpath=following-sibling::button').click()
+    await page.getByRole('button', { name: `Delete ${name}`, exact: true }).click()
     await expect(page.getByTestId('toast').filter({ hasText: `Deleted "${name}"` })).toHaveCount(1)
     await expect(inline).toHaveCount(0)
   })
@@ -1625,6 +1892,8 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await notice.getByRole('button', { name: 'Health only' }).click()
     await expect(notice).toHaveCount(0)
     await expect(page.getByText('/gizmo: health only, no decoder.')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('/gizmo: health only, no decoder.')).toBeVisible()
     await page.getByRole('button', { name: 'Load definitions…' }).click()
     await expect(notice).toBeVisible()
 
@@ -1639,6 +1908,8 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await field.fill(`${root}/ws/src`)
     await notice.getByRole('button', { name: 'Load definitions' }).click()
     await expect(page.getByText(/Loaded 1 message type from .*\/gizmo decodes now\./)).toBeVisible()
+    // They go when the dashboard stops; the command that keeps them is there.
+    await expect(page.locator('.nb-decoder-ok code')).toContainText(/ dashboard .*--decoders .*ws\/src$/)
     await expect(notice).toHaveCount(0)
     const after = await (await request.get(`/api/bags/${bagId}/decoders`)).json()
     expect(after.undecodable).toEqual([])
@@ -1793,6 +2064,7 @@ test.describe('Help: use with your coding agent', () => {
       },
     } }))
     await noClipboard(page)
+    await withCameras(page)
     await page.goto('/n')
     await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: /Semantic search/ }).click()
@@ -1811,10 +2083,10 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText('resurrector agent install --for claude')
   })
 
-  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser }) => {
+  test('remembers the picked host across reloads; blocked storage falls back to Claude Code', async ({ browser, baseURL }) => {
     // Would catch: the pick lost on reload, or a blocked localStorage
     // (private window, policy) throwing and blanking the Help page.
-    const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const ctx = await browser.newContext({ baseURL })
     const page = await ctx.newPage()
     await page.goto('/n/help')
     await card(page).getByRole('tab', { name: 'Codex' }).click()
@@ -1824,7 +2096,7 @@ test.describe('Help: use with your coding agent', () => {
     await expect(card(page)).toContainText('only in projects you trust')
     await ctx.close()
 
-    const blocked = await browser.newContext({ baseURL: 'http://127.0.0.1:8967' })
+    const blocked = await browser.newContext({ baseURL })
     await blocked.addInitScript(() => {
       Object.defineProperty(window, 'localStorage', {
         configurable: true,
@@ -1881,27 +2153,12 @@ test.describe('Help: use with your coding agent', () => {
     // Would catch: tabs without roles or names, a copy button with no
     // accessible name, a scrolling command keyboard users can't reach, or a
     // contrast failure anywhere on the page.
-    //
-    // Tall enough that nothing sits below the fold: axe skips the contrast
-    // of text scrolled out of view, which hid the muted lines at 800 px.
     await page.setViewportSize({ width: 1280, height: 3600 })
     await page.goto('/n/help')
     await expect(card(page)).toBeVisible()
     for (const [name] of HOSTS) {
       await card(page).getByRole('tab', { name }).click()
-      const results = await new AxeBuilder({ page }).analyze()
-      const found = results.violations.flatMap(v => v.nodes.map(n => `${v.id}: ${n.target.join(' ')}`))
-      // Shared notebook chrome, not this page: the page subtitle and table
-      // headers use --nb-text-faint (3.0:1, under AA's 4.5:1) on every
-      // notebook page. Listed so a new failure anywhere still fails here.
-      const known = [
-        'color-contrast: .nb-page-sub',
-        'color-contrast: #tour > table > thead > tr > th:nth-child(1)',
-        'color-contrast: #tour > table > thead > tr > th:nth-child(2)',
-        'color-contrast: #cli > table > thead > tr > th:nth-child(1)',
-        'color-contrast: #cli > table > thead > tr > th:nth-child(2)',
-      ]
-      expect(found.filter(f => !known.includes(f)), `host tab ${name}`).toEqual([])
+      expect(await axeFindings(page), `host tab ${name}`).toEqual([])
     }
   })
 })

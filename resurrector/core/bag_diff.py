@@ -23,6 +23,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.bag_text import rates_apart
+from resurrector.core.exceptions import BagNotFoundError
+from resurrector.core.paths import user_path
 from resurrector.ingest.parser import parse_bag
 
 # A rate change below this fraction is treated as noise, not a real shift.
@@ -124,11 +127,11 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         (unlike fleet QC, a pairwise diff with a missing operand is a hard
         error — there's no partial result worth returning).
     """
-    bag_a, bag_b = Path(bag_a), Path(bag_b)
+    bag_a, bag_b = user_path(bag_a), user_path(bag_b)
     if not bag_a.exists():
-        raise FileNotFoundError(f"Baseline bag not found: {bag_a}")
+        raise BagNotFoundError(bag_a, "Baseline bag")
     if not bag_b.exists():
-        raise FileNotFoundError(f"Candidate bag not found: {bag_b}")
+        raise BagNotFoundError(bag_b, "Candidate bag")
 
     meta_a = parse_bag(bag_a).get_metadata()
     meta_b = parse_bag(bag_b).get_metadata()
@@ -169,9 +172,10 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         if ra and rb and ra > 0:
             frac = abs(rb - ra) / ra
             if frac >= _RATE_CHANGE_THRESHOLD:
+                before, after = rates_apart(ra, rb)
                 changes.append(TopicChange(
                     topic=name, kind="rate",
-                    detail=f"rate {ra:.1f} Hz → {rb:.1f} Hz ({(rb - ra) / ra * 100:+.0f}%)",
+                    detail=f"rate {before} Hz → {after} Hz ({(rb - ra) / ra * 100:+.0f}%)",
                     a_value=round(ra, 2), b_value=round(rb, 2),
                 ))
 

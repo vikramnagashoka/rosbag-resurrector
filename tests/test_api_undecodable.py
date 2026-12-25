@@ -8,10 +8,12 @@ that reads fields answers 422 ``undecodable_topics`` until then.
 from __future__ import annotations
 
 import importlib
+import shutil
 
 import pytest
 from fastapi.testclient import TestClient
 
+from resurrector.core import paths
 from resurrector.ingest import custom_decoders
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
@@ -63,7 +65,7 @@ def test_reading_fields_is_a_422_naming_the_topic(setup):
     detail = r.json()["detail"]
     assert detail["code"] == "undecodable_topics"
     assert detail["topics"][0]["topic"] == "/gizmo"
-    assert "notice above the notebook" in detail["message"]
+    assert "at the top of the bag's notebook" in detail["message"]
     r = client.get(f"/api/bags/{bag_id}/sync", params={"topics": "/gizmo,/widget"})
     assert r.status_code == 422, r.text
     assert client.get(f"/api/bags/{bag_id}/topics/widget").status_code == 200
@@ -78,7 +80,7 @@ def test_export_422_then_skip(setup):
     r = client.post(f"/api/bags/{bag_id}/export",
                     params={"output_dir": str(out), "skip_undecodable": "true"})
     assert r.status_code == 200, r.text
-    assert sorted(p.name for p in out.iterdir()) == ["widget.parquet"]
+    assert [p.name for p in out.glob("[!.]*")] == ["widget.parquet"]
 
 
 def test_load_a_msg_folder(setup):
@@ -105,6 +107,19 @@ def test_bad_paths(setup, make, status, text):
     assert r.status_code == status, r.text
     assert text in r.json()["detail"]
     assert custom_decoders.loaded_paths() == []
+
+
+def test_definitions_installed_with_ros_need_no_permission(setup, tmp_path_factory, monkeypatch):
+    """Would catch: a 403 for /opt/ros/<distro>/share, where ROS's own packages keep theirs."""
+    client, bag_id, msg_dir, _ = setup
+    ros = tmp_path_factory.mktemp("opt") / "ros"
+    shutil.copytree(msg_dir, ros / "humble" / "share")
+    r = client.post("/api/decoders", json={"path": str(ros / "humble" / "share")})
+    assert r.status_code == 403  # outside the roots, and not where ROS is installed
+    monkeypatch.setattr(paths, "ROS_INSTALL_ROOT", ros)
+    r = client.post("/api/decoders", json={"path": str(ros / "humble" / "share")})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/bags/{bag_id}/decoders").json()["undecodable"] == []
 
 
 def test_python_file_is_never_run(setup):

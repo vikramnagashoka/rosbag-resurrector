@@ -1,22 +1,114 @@
 """Auto-generate a README.md for exported datasets.
 
 Creates a self-documenting directory with bag sources, topic list,
-sync config, health scores, and a Python snippet to load the data.
+sync config, and a Python snippet to load the data. The folder may be
+copied to another machine, so bags go by name (``dataset_config.json`` has
+their paths) and the snippet reads from the README's own folder.
 
 LeRobot exports are described on their own terms: they ignore
-``sync_config`` and per-bag topic filters, write one episode per bag, and
-put every frame on a causal uniform grid whose fps is ``downsample_hz``
+``sync_config``, write one episode per bag, and put every frame on a causal uniform grid whose fps is ``downsample_hz``
 (default 30). Their README says that instead of listing tabular-export
 settings that were never applied.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import textwrap
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+# Reads every file of an export under ``folder``, whatever its layout: one
+# file per topic, per bag or per split. tests/test_dataset_readme.py runs each.
+_LOADERS = {
+    "parquet": ("import polars as pl", """
+        data = {p.relative_to(folder).as_posix(): pl.read_parquet(p) for p in sorted(folder.rglob("*.parquet"))}
+        for name, table in data.items():
+            print(name, table.shape)
+    """),
+    "csv": ("import polars as pl", """
+        data = {p.relative_to(folder).as_posix(): pl.read_csv(p, infer_schema_length=None)
+                for p in sorted(folder.rglob("*.csv"))}
+        for name, table in data.items():
+            print(name, table.shape)
+    """),
+    "hdf5": ("import h5py", """
+        data = {}
+        for p in sorted(folder.rglob("*.h5")):
+            with h5py.File(p) as f:
+                for topic, columns in f.items():
+                    # text columns read back as bytes; columns[name].asstr()[:] gives str
+                    data[p.relative_to(folder).as_posix()] = {name: columns[name][:] for name in columns}
+        for name, columns in data.items():
+            print(name, len(columns["timestamp_ns"]), "rows:", ", ".join(columns))
+    """),
+    "numpy": ("import numpy as np", """
+        data = {p.relative_to(folder).as_posix(): dict(np.load(p)) for p in sorted(folder.rglob("*.npz"))}
+        for name, columns in data.items():
+            print(name, len(columns["timestamp_ns"]), "rows:", ", ".join(columns))
+    """),
+    "zarr": ("import zarr", """
+        data = {}
+        for p in sorted(folder.rglob("*.zarr")):
+            group = zarr.open_group(str(p), mode="r")
+            data[p.relative_to(folder).as_posix()] = {name: group[name][:] for name in group.array_keys()}
+        for name, columns in data.items():
+            print(name, len(columns["timestamp_ns"]), "rows:", ", ".join(columns))
+    """),
+    "rlds": ("import tensorflow_datasets as tfds  # pip install tensorflow-datasets", """
+        for info in sorted(folder.rglob("dataset_info.json")):
+            dataset = tfds.builder_from_directory(str(info.parent)).as_dataset(split="all")
+            for episode in dataset:
+                print(info.parent.name, episode["episode_metadata"]["bag"].numpy().decode(), len(episode["steps"]))
+                for step in episode["steps"].take(1):
+                    print(list(step["observation"]))
+    """),
+}
+
+
+def loading_code(export_format: str, folder: str, imports: tuple[str, ...] = ()) -> list[str]:
+    """Python that reads all of an export's files. ``folder`` is the line
+    that sets the ``folder`` variable to where they are, ``imports`` what it
+    needs. Empty for a format this doesn't know."""
+    if export_format not in _LOADERS:
+        return []
+    package, body = _LOADERS[export_format]
+    return [*imports, package, "", folder, *textwrap.dedent(body).strip("\n").rstrip().split("\n")]
+
+
+# Hidden where the file is shown as a page.
+_CHECKSUM = re.compile(r"\n<!-- checksum ([0-9a-f]{16})\b.*-->\n?")
+# What only a file from 0.9.0 or earlier says. Those have no checksum.
+_BEFORE_CHECKSUMS = re.compile(r"^\*Card auto-generated\. Edit freely|^## Quick Start\n\n```python$", re.MULTILINE)
+
+
+def _checksum(text: str) -> str:
+    return hashlib.sha256(text.rstrip().encode()).hexdigest()[:16]
+
+
+def with_checksum(text: str) -> str:
+    """``text`` with a last line that tells later on whether someone edited
+    it. In the file itself: a folder can be copied without its listing."""
+    return (f"{text.rstrip()}\n\n<!-- checksum {_checksum(text)}, so that `resurrector publish` doesn't replace this "
+            f"file once you have edited it -->\n")
+
+
+def has_checksum(text: str) -> bool:
+    return _CHECKSUM.search(text) is not None
+
+
+def was_edited(text: str) -> bool:
+    """Whether someone changed a file of ours. One without the checksum was,
+    unless it is from 0.9.0 or earlier: no telling then."""
+    line = _CHECKSUM.search(text)
+    if line is None:
+        return not _BEFORE_CHECKSUMS.search(text)
+    return _checksum(text[:line.start()] + text[line.end():]) != line[1]
 
 
 def generate_dataset_readme(
@@ -26,6 +118,8 @@ def generate_dataset_readme(
     config: dict[str, Any],
     metadata: dict[str, Any],
     manifest: dict[str, str],
+    listing: dict[str, Any] | None = None,
+    no_data: Sequence[int] = (),
 ) -> Path:
     """Generate a README.md in the export directory.
 
@@ -36,6 +130,10 @@ def generate_dataset_readme(
         config: Dataset config dict.
         metadata: Dataset metadata dict.
         manifest: File manifest {filename: sha256}.
+        listing: What the export records about itself
+            (``.resurrector-export.json``): which topic each file holds.
+        no_data: Places in ``bag_refs`` of the bags with no messages to
+            export, which have no episode.
 
     Returns:
         Path to the generated README.md.
@@ -46,6 +144,7 @@ def generate_dataset_readme(
     export_format = config.get("export_format", "parquet")
     downsample_hz = config.get("downsample_hz")
     is_lerobot = export_format == "lerobot"
+    one_dataset = export_format in ("lerobot", "rlds")  # an episode per bag
 
     # Determine file listing
     data_files = [f for f in manifest.keys() if not f.endswith(".json")]
@@ -87,13 +186,19 @@ def generate_dataset_readme(
 
     # Source bags
     from resurrector.core.dataset import bag_folder_names
+    from resurrector.core.export import listed_prefixes, topic_of_file
+    from resurrector.core.sync import effective_tolerance_ms
 
-    folders = None if is_lerobot else bag_folder_names(bag_refs)
+    folders = None if one_dataset else bag_folder_names(bag_refs)
     lines.extend(["## Source Bags", ""])
+    episode = 0
     for i, ref in enumerate(bag_refs):
-        path = ref.get("path", "?")
-        if is_lerobot:
-            line = f"- Episode {i}: `{path}`"
+        path = re.split(r"[/\\\\]", ref.get("path", "?"))[-1]
+        if one_dataset and i in no_data:
+            line = f"- `{path}` (no messages to export, so no episode)"
+        elif one_dataset:
+            line = f"- Episode {episode}: `{path}`"
+            episode += 1
         elif folders and any(k.startswith(folders[i] + "/") or k.startswith(folders[i] + "\\")
                              for k in manifest):
             line = f"- `{folders[i]}/`: `{path}`"
@@ -101,10 +206,10 @@ def generate_dataset_readme(
             line = f"- `{path}` (no messages to export, so no `{folders[i]}/` folder)"
         else:
             line = f"- `{path}`"
-        if ref.get("start_time") or ref.get("end_time"):
-            line += f" (slice: {ref.get('start_time', '0')} → {ref.get('end_time', 'end')})"
-        # LeRobot applies the dataset-level topic list to every episode.
-        if ref.get("topics") and not is_lerobot:
+        start, end = _bound(ref.get("start_time")), _bound(ref.get("end_time"))
+        if start or end:
+            line += f" (slice: {start or '0s'} → {end or 'end'})"
+        if ref.get("topics"):
             line += f" — topics: {', '.join(ref['topics'])}"
         lines.append(line)
     lines.append("")
@@ -120,15 +225,19 @@ def generate_dataset_readme(
             "",
         ])
 
+    if config.get("action_topics") and one_dataset:
+        lines.extend([f"Actions come from: {', '.join(f'`{t}`' for t in config['action_topics'])}", ""])
+
     # Configuration
     lines.extend(["## Configuration", ""])
     lines.append(f"- **Export format**: `{export_format}`")
     if is_lerobot:
-        lines.extend(_lerobot_config_lines(output_path, downsample_hz))
+        lines.extend(_lerobot_config_lines(output_path, downsample_hz, bool(no_data)))
     else:
         if sync_cfg:
             lines.append(f"- **Sync method**: `{sync_cfg['method']}`")
-            lines.append(f"- **Sync tolerance**: `{sync_cfg['tolerance_ms']}ms`")
+            tolerance = effective_tolerance_ms(sync_cfg["method"], sync_cfg.get("tolerance_ms"))
+            lines.append("- **Sync tolerance**: " + ("no limit" if tolerance is None else f"`{tolerance}ms`"))
             if sync_cfg.get("anchor"):
                 lines.append(f"- **Anchor topic**: `{sync_cfg['anchor']}`")
         if downsample_hz:
@@ -142,101 +251,75 @@ def generate_dataset_readme(
             for f in data_files
             if (output_path / f).exists()
         )
-        lines.extend([
-            "## Files",
-            "",
-            f"Total size: **{_format_size(total_size)}**",
-            "",
-            "| File | SHA256 (first 12) |",
-            "|------|-------------------|",
-        ])
+        lines.extend(["## Files", "", f"Total size: **{_format_size(total_size)}**", ""])
+        # The name isn't always the topic's own: a_b_2.parquet can be /a_b.
+        topic_of = {f: topic_of_file(listing or {}, f) for f in data_files}
+        if any(topic_of.values()):
+            lines.extend(["| File | Topic | SHA256 (first 12) |", "|------|-------|-------------------|"])
+        else:
+            lines.extend(["| File | SHA256 (first 12) |", "|------|-------------------|"])
         for f in sorted(data_files):
-            sha = manifest.get(f, "?")[:12]
-            lines.append(f"| `{f}` | `{sha}...` |")
+            topic = f" `{topic_of[f]}` |" if topic_of[f] else " |" if any(topic_of.values()) else ""
+            lines.append(f"| `{f}` |{topic} `{manifest.get(f, '?')[:12]}...` |")
         lines.append("")
+    if prefixes := listed_prefixes(listing or {}):
+        lines.extend(["The synced table's columns start with their topic's name. Here:", ""])
+        lines.extend([f"- `{topic}`: `{prefix}`" for topic, prefix in prefixes.items()] + [""])
 
     # Quick start code snippet
     lines.extend([
         "## Quick Start",
         "",
+        "Run this in the folder this README is in:",
+        "",
         "```python",
     ])
 
-    # Absolute paths: export_version's default output dir is relative
-    # ("./datasets"), and a relative path in the snippet only resolves from
-    # the directory the export ran in. repr() keeps quotes and Windows
-    # backslashes in the path from breaking the string literal.
-    root = output_path.resolve()
-    first_file = data_files[0] if data_files else None
-
-    def _path_literal(*parts: str) -> str:
-        return repr(str(root.joinpath(*parts)))
-
+    folder = 'folder = Path(".")  # the folder this README is in'
     if is_lerobot:
         repo_id = "local/" + (re.sub(r"[^A-Za-z0-9_.-]+", "_", dataset_name) or "dataset")
         lines.extend([
             "from lerobot.datasets.lerobot_dataset import LeRobotDataset",
             "",
-            f"ds = LeRobotDataset({repo_id!r}, root={_path_literal()})",
+            f'ds = LeRobotDataset({repo_id!r}, root=".")  # the folder this README is in',
             'print(f"episodes: {ds.num_episodes}, frames: {ds.num_frames}, fps: {ds.fps}")',
             "print(ds[0].keys())",
         ])
-    elif export_format == "parquet":
-        lines.extend([
-            "import polars as pl",
-            "",
-            f"df = pl.read_parquet({_path_literal(first_file or 'data.parquet')})",
-            "print(df.head())",
-        ])
-    elif export_format == "hdf5":
-        lines.extend([
-            "import h5py",
-            "",
-            f'with h5py.File({_path_literal(first_file or "data.h5")}, "r") as f:',
-            '    for key in f.keys():',
-            '        print(key, f[key].shape)',
-        ])
-    elif export_format == "csv":
-        lines.extend([
-            "import polars as pl",
-            "",
-            f'df = pl.read_csv({_path_literal(first_file or "data.csv")})',
-            "print(df.head())",
-        ])
-    elif export_format == "numpy":
-        lines.extend([
-            "import numpy as np",
-            "",
-            f'data = np.load({_path_literal(first_file or "data.npz")})',
-            "print(list(data.keys()))",
-        ])
     else:
-        lines.append(f"# Load your {export_format} files from this directory")
+        lines.extend(loading_code(export_format, folder, ("from pathlib import Path", "")))
 
     lines.extend([
         "```",
         "",
         "---",
-        f"*Reproducible dataset — see `manifest.json` for file checksums and `dataset_config.json` for full configuration.*",
+        "*Reproducible dataset — see `manifest.json` for file checksums and `dataset_config.json` for full configuration.*",
     ])
 
     readme_path = output_path / "README.md"
     # Force UTF-8 — the README contains arrows / em-dashes that the
     # Windows cp1252 default encoding can't represent, which made
     # dataset export crash hard on Windows.
-    readme_path.write_text("\n".join(lines), encoding="utf-8")
+    readme_path.write_text(with_checksum("\n".join(lines)), encoding="utf-8")
     return readme_path
 
 
-def _lerobot_config_lines(output_path: Path, downsample_hz: float | None) -> list[str]:
+def _bound(value: str | float | None) -> str:
+    """A slice's start or end as text, ``""`` when open."""
+    if value is None or value == "":
+        return ""
+    return value if isinstance(value, str) else f"{value:g}s"
+
+
+def _lerobot_config_lines(output_path: Path, downsample_hz: float | None, bag_skipped: bool) -> list[str]:
     """Configuration bullets for a LeRobot export.
 
     ``meta/info.json`` is what LeRobot actually wrote, so its fps and
     totals win; ``downsample_hz`` (the fps the export was asked for) is the
-    fallback when the file is missing.
+    fallback when the file is missing. ``bag_skipped``: one had no messages.
     """
     from resurrector.core.lerobot_export import DEFAULT_FPS
 
+    episodes = "one per source bag" + (" that has messages" if bag_skipped else "")
     try:
         info = json.loads((output_path / "meta" / "info.json").read_text(encoding="utf-8"))
     except Exception:
@@ -246,10 +329,10 @@ def _lerobot_config_lines(output_path: Path, downsample_hz: float | None) -> lis
     if info.get("total_episodes") is not None and info.get("total_frames") is not None:
         lines.append(
             f"- **Episodes**: {info['total_episodes']} ({info['total_frames']} frames), "
-            "one per source bag"
+            f"{episodes}"
         )
     else:
-        lines.append("- **Episodes**: one per source bag")
+        lines.append(f"- **Episodes**: {episodes}")
     lines.append(
         "- **Resampling**: every topic is sampled onto a uniform 1/fps grid; "
         "each frame holds the latest sample at or before its timestamp "

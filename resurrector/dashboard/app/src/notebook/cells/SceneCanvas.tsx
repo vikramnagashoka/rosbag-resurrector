@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Canvas, useThree } from '@react-three/fiber'
 import { OrbitControls, Grid, Html } from '@react-three/drei'
 import * as THREE from 'three'
-import { api, SceneTfTree, ScenePointCloud } from '../../api'
+import { api } from '../../api'
 import { resolveFramePoses, posesCentroid } from '../../components/sceneMath'
+import { useBagFile } from '../../lib/bagFile'
+import { useLatest } from '../../lib/useLatest'
 
 // Slim live 3D render for the notebook scene cell — point cloud + TF triads
 // at a chosen bag time, sized to fit the cell. Reuses the tested pose math
@@ -112,35 +114,37 @@ export default function SceneCanvas({
   onRuntime?: (ms: number) => void
   onStats?: (s: { nPoints: number; nFrames: number }) => void
 }) {
-  const [tree, setTree] = useState<SceneTfTree | null>(null)
-  const [cloud, setCloud] = useState<ScenePointCloud | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
+  const at = Math.round(timeNs)
+  const file = useBagFile()
+  const started = useRef(0)
+  const tf = useLatest(() => { started.current = performance.now(); return api.getSceneTfTree(bagId, at) }, [bagId, at, file])
+  const points = useLatest(() => api.getScenePointCloud(bagId, topic, { timeNs: at, maxPoints }), [bagId, topic, at, maxPoints, file])
+  const tree = tf.data
+  const cloud = points.data
+  const settled = !tf.loading && !points.loading && (tree !== null || cloud !== null)
   useEffect(() => {
-    let cancelled = false
-    const t0 = performance.now()
-    Promise.all([
-      api.getSceneTfTree(bagId, Math.round(timeNs)).catch(() => null),
-      api.getScenePointCloud(bagId, topic, { timeNs: Math.round(timeNs), maxPoints }).catch(() => null),
-    ]).then(([t, c]) => {
-      if (cancelled) return
-      setTree(t); setCloud(c)
-      onRuntime?.(performance.now() - t0)
-      onStats?.({ nPoints: c?.n_points ?? 0, nFrames: t?.frames.length ?? 0 })
-      if (!t && !c) setError('No scene data at this time.')
-    })
-    return () => { cancelled = true }
+    if (!settled) return
+    onRuntime?.(performance.now() - started.current)
+    onStats?.({ nPoints: cloud?.n_points ?? 0, nFrames: tree?.frames.length ?? 0 })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topic, timeNs, maxPoints])
+  }, [settled, tree, cloud])
 
   const poses = useMemo(() => (tree ? resolveFramePoses(tree) : new Map()), [tree])
 
   if (!WEBGL_AVAILABLE) {
     return <div className="nb-scene-label" style={{ margin: 'auto' }}>WebGL unavailable — 3D render disabled</div>
   }
-  if (error) return <div className="nb-cell-loading" style={{ margin: 'auto' }}>{error}</div>
+  const cloudProblem = points.problem ?? cloud?.warning
+  const problems = [cloudProblem && `${topic}: ${cloudProblem}`, tf.problem && `Transforms: ${tf.problem}`].filter(Boolean)
+  // Nothing at all to draw: the reasons take the scene's place. Else they are over it.
+  const why = problems.length > 0 && (
+    <div className="nb-scene-problem" role="alert">{[...new Set(problems)].map(p => <div key={String(p)}>{p}</div>)}</div>
+  )
+  if (why && !cloud?.points.length && !tree?.frames.length) return why
 
   return (
+    <>
+    {why}
     <Canvas
       camera={{ position: [3, 3, 3], fov: 50, near: 0.01, far: 1000 }}
       gl={{ antialias: true }}
@@ -157,5 +161,6 @@ export default function SceneCanvas({
       <OrbitControls makeDefault />
       <AutoFit poses={poses} />
     </Canvas>
+    </>
   )
 }

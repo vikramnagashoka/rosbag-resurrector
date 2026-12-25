@@ -76,6 +76,7 @@ project).
 5. **Restrict to a window.** `bf.time_slice("10s", "30s")` (seconds from the
    bag's first message, or strings like `"500ms"`, `"2min"`) returns a view
    whose topics read only that range: `bf.time_slice(10, 30)["/imu/data"]`.
+   A message at exactly 30 s isn't in it, as with the tools' `end`.
 6. **Sync without holding the result.** `bf.sync(topics)` returns one
    DataFrame with a row per anchor message; on long bags write it in chunks
    instead:
@@ -101,7 +102,8 @@ project).
    `sync_topics` and `export` tools (`resurrector tool export --bag run.mcap --format parquet`)
    do the same without code.
 8. **Health in code.** `bf.health_report()` is one streaming pass; read
-   `.score`, `.issues` and `.topic_scores`.
+   `.score`, `.issues` and `.topic_scores`. For other thresholds pass
+   `config=HealthConfig(...)` (from `resurrector.ingest.health_check`).
 
 ## Pitfalls
 

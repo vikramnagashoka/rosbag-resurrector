@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -146,6 +147,15 @@ class TestSummaryAndHealth:
         assert any(i["check"] == "time_gaps" and i["topic"] == "/camera/rgb" for i in w["health_issues"])
         assert w["window"]["start_sec"] == pytest.approx(g["start_sec"] - 0.2, abs=1e-6)
 
+    def test_advice_is_about_the_topics_asked_for(self, ctx, fault_bag):
+        """Would catch: the advice about one topic left out because another one was asked for too."""
+        def advice(*topics):
+            return ok(tools.call("health_check", {"bag": str(fault_bag), "topics": list(topics)}, ctx))["recommendations"]
+
+        camera = advice("/camera/rgb")
+        assert camera and any("/camera/rgb" in r for r in camera)
+        assert advice("/camera/rgb", "/joint_states") == camera and advice("/joint_states") == []
+
     def test_window_past_the_end_is_refused_with_the_bag_range(self, ctx, demo_bag):
         e = err(tools.call("topic_stats", {"bag": str(demo_bag), "topic": "/imu/data", "start": 1.7e9}, ctx),
                 "invalid_arguments")
@@ -174,19 +184,18 @@ class TestSeries:
         assert env["t_start_sec"][0] >= 0 and env["t_end_sec"][-1] <= 5.0 + 1e-6
         assert all(lo <= hi for lo, hi in zip(env["linear_acceleration.x.min"], env["linear_acceleration.x.max"]))
 
-    def test_500_raw_rows_of_three_fields_fit_the_budget(self, ctx, demo_bag):
-        r = ok(tools.call("read_series", {"bag": str(demo_bag), "topic": "/imu/data",
-                                          "fields": ["linear_acceleration.x", "linear_acceleration.y",
-                                                     "angular_velocity.z"], "start": 0.0, "end": 2.49}, ctx))
-        assert r["kind"] == "samples" and len(r["columns"]["t_sec"]) >= 495
+    def test_samples_past_the_budget_become_fewer_points_not_fewer_digits(self, ctx, demo_bag):
+        """500 rows of three float64 fields are 30 KB at full precision. Would catch rounding them to fit."""
+        args = {"bag": str(demo_bag), "topic": "/imu/data",
+                "fields": ["linear_acceleration.x", "linear_acceleration.y", "angular_velocity.z"], "start": 0.0}
+        r = ok(tools.call("read_series", {**args, "end": 2.49}, ctx))
+        assert r["kind"] == "minmax_envelope" and r["truncated"] is True and r["messages_in_window"] >= 495
         assert len(json.dumps(r)) <= budget.max_bytes()
-        assert not r.get("truncated")
-
-    def test_string_fields_are_skipped(self, ctx, demo_bag):
-        r = ok(tools.call("read_series", {"bag": str(demo_bag), "topic": "/imu/data", "start": 1, "end": 1.1,
-                                          "fields": ["header.frame_id", "linear_acceleration.x"]}, ctx))
-        assert r["skipped_fields"] == ["header.frame_id"]
-        assert "header.frame_id" not in r["columns"]
+        rows = int(re.search(r"about (\d+) of", r["hint"]).group(1))
+        # The hint is right: a window with that many messages returns every sample.
+        r = ok(tools.call("read_series", {**args, "end": (rows - 5) / 200}, ctx))
+        assert r["kind"] == "samples" and len(r["columns"]["t_sec"]) == r["messages_in_window"] >= rows - 6
+        assert len(json.dumps(r)) <= budget.max_bytes() and "truncated" not in r
 
     def test_topic_stats_matches_the_data(self, ctx, demo_bag):
         import polars as pl
@@ -211,7 +220,7 @@ class TestEvents:
         whole = ok(tools.call("find_events", args, ctx))
         monkeypatch.setattr(tools, "CHUNK_SIZE", 7)
         chunked = ok(tools.call("find_events", args, ctx))
-        assert whole["total"] > 1
+        assert whole["events_total"] > 1
         assert chunked["events"] == whole["events"]
 
     def test_min_duration_drops_short_intervals(self, ctx, demo_bag):
@@ -231,6 +240,25 @@ class TestEvents:
         e = err(tools.call("find_events", {"bag": str(demo_bag), "topic": "/imu/data", "where": where}, ctx),
                 "bad_expression")
         assert "chunk" in e["message"]
+
+    @pytest.mark.parametrize("where, says", [
+        ('__import__("os").system("true")', "__import__() isn't something"),
+        ("abs(linear_acceleration.x) > 1", "abs() isn't something"),
+        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements() isn't one of the methods"),
+        ("linear_acceleration.x >", "`where` is not a valid expression: invalid syntax."),
+        ("not " * 20_000 + "linear_acceleration.x > 1", "`where` is nested too deep to be read"),
+        ("linear_acceleration.x" + " + 1" * 20_000 + " > 1", "`where` is nested too deep to be read"),
+        (" | ".join(["(linear_acceleration.x > 1)"] * 1_500), "use one .is_in([...])."),
+        ("linear_acceleration.x" + " + 1" * 490 + " > 1", None),   # an answer, whichever this Python can give
+    ])
+    def test_a_refused_call_gets_a_reason_that_fits(self, ctx, demo_bag, where, says):
+        """Would have caught: "it looks across rows" for os.system, "'Expr' object is not callable" for abs()."""
+        got = tools.call("find_events", {"bag": str(demo_bag), "topic": "/imu/data", "where": where}, ctx)
+        if says is None and "error" not in got:
+            return
+        e = err(got, "bad_expression")
+        assert (says or "nested too deep") in e["message"] and "across rows" not in e["message"]
+        assert ("nested too deep" in e["message"]) == ("use one .is_in([...])" in e["message"])
 
     def test_row_wise_when_then_and_cast_are_allowed(self, ctx, demo_bag):
         where = ('pl.when(pl.col("linear_acceleration.x").cast(pl.Float64).abs() > 0.05)'
@@ -304,8 +332,8 @@ class TestFramesSyncExport:
         bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
         assert r["left_out_columns"] == [{"column": "b__velocity.0", "starts_sec": 0.7}]
-        assert r["left_out_total"] == 1 and "left_out_truncated" not in r
-        assert "sync a window" in r["left_out_note"]
+        assert r["left_out_columns_total"] == 1 and "left_out_columns_truncated" not in r
+        assert "sync a window" in r["left_out_columns_note"]
         got = pl.read_parquet(r["path"])
         assert got.height == r["rows"] == 100 and "b__velocity.0" not in got.columns
 
@@ -326,8 +354,21 @@ class TestFramesSyncExport:
         monkeypatch.setattr(tools, "LEFT_OUT_CAP", 3)
         bag = write_two_joint_topics(tmp_path / "late.mcap", rows=100, velocity_from=70, width=5)
         r = ok(tools.call("sync_topics", {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a"}, ctx))
-        assert len(r["left_out_columns"]) == 3 and r["left_out_total"] == 5
-        assert r["left_out_truncated"] is True and "starts_sec" in r["left_out_hint"]
+        assert len(r["left_out_columns"]) == 3 and r["left_out_columns_total"] == 5
+        assert r["left_out_columns_truncated"] is True and "start=" in r["left_out_columns_hint"]
+
+    def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):
+        """PY-08: the result said tolerance_ms 50 while holding a value of any age. ``tolerance_ms``
+        in the result is the one used, None for no limit."""
+        bag = write_two_joint_topics(tmp_path / "s.mcap", 100, 0, second_rows=20)
+        args = {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a", "method": "sample_and_hold"}
+        r = ok(tools.call("sync_topics", args, ctx))
+        assert r["tolerance_ms"] is None and r["match_rate"]["b"] == 1.0
+        r = ok(tools.call("sync_topics", {**args, "tolerance_ms": 100}, ctx))
+        assert r["tolerance_ms"] == 100 and r["match_rate"]["b"] == 0.3
+        assert ok(tools.call("sync_topics", {**args, "method": "nearest"}, ctx))["tolerance_ms"] == 50
+        e = tools.call("sync_topics", {**args, "tolerance_ms": -1}, ctx)["error"]
+        assert e["code"] == "invalid_arguments" and "0 or more" in e["message"]
 
     def test_sync_match_rate_looks_at_every_field_of_its_own_topic(self, ctx, tmp_path):
         """Would catch: a topic judged by its first field alone (x is NaN in
@@ -634,6 +675,34 @@ class TestPathsAndDecoders:
         e = err(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx), "path_not_allowed")
         assert "RESURRECTOR_ALLOWED_ROOTS" in e["hint"] and str(allowed.resolve()) in e["allowed_roots"]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+    def test_a_link_out_of_the_allowed_folders_is_named_not_read(self, tmp_path, monkeypatch, demo_bag):
+        """Would have caught: find_bags and run_qc describing a bag that bag_summary refuses to open."""
+        allowed, secret = tmp_path / "allowed", tmp_path / "secret"
+        allowed.mkdir()
+        secret.mkdir()
+        shutil.copy(demo_bag, allowed / "own.mcap")
+        shutil.copy(demo_bag, secret / "s.mcap")
+        (allowed / "link.mcap").symlink_to(secret / "s.mcap")
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(allowed))
+        ctx = tools.make_context(allowed / "out")
+        bags = {Path(b["path"]).name: b for b in ok(tools.call("find_bags", {"path": str(allowed)}, ctx))["bags"]}
+        assert "topic_count" in bags["own.mcap"] and bags["link.mcap"].keys() == {"path", "error", "hint"}
+        assert "outside the folders" in bags["link.mcap"]["error"] and "RESURRECTOR_ALLOWED_ROOTS" in bags["link.mcap"]["hint"]
+        qc = ok(tools.call("run_qc", {"path": str(allowed)}, ctx))
+        assert [Path(b["bag_path"]).name for b in qc["bags"]] == ["own.mcap"] and not qc["passed"]
+        assert "1 of 2 bags weren't checked" in qc["reasons"][0] and "link.mcap" in qc["reasons"][0]
+        (allowed / "own.mcap").unlink()
+        assert len(ok(tools.call("run_qc", {"path": str(allowed)}, ctx))["reasons"]) == 1  # not "There is no bag"
+
+        # A rosbag2 folder of the allowed folder's own, whose .db3 is the link.
+        folder = allowed / "trip"
+        folder.mkdir()
+        (folder / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
+        (secret / "trip_0.db3").write_bytes(b"SQLite format 3\0")
+        (folder / "trip_0.db3").symlink_to(secret / "trip_0.db3")
+        err(tools.call("bag_summary", {"bag": str(folder)}, ctx), "path_not_allowed")
+
     def test_undecodable_topic_then_load_definitions_then_retry(self, ctx, tmp_path):
         bag = write_undecodable_bag(tmp_path / "u.mcap")
         src = write_msg_folder(tmp_path / "ws" / "src")
@@ -651,6 +720,29 @@ class TestPathsAndDecoders:
         bag = write_undecodable_bag(tmp_path / "u.mcap")
         r = ok(tools.call("health_check", {"bag": str(bag), "topics": ["/gizmo"]}, ctx))
         assert "/gizmo" in r["topic_scores"]
+
+    def test_definitions_installed_with_ros_need_no_permission(self, tmp_path, monkeypatch):
+        """Would catch: path_not_allowed for /opt/ros/<distro>/share, where ROS's own packages are,
+        on the first call or when a later server process reloads the remembered folder."""
+        from resurrector.core import paths
+        from resurrector.ingest import custom_decoders
+
+        ros = tmp_path / "opt" / "ros"
+        share = write_msg_folder(ros / "humble" / "share")
+        (tmp_path / "ws").mkdir()
+        bag = write_undecodable_bag(tmp_path / "ws" / "u.mcap")
+        monkeypatch.setattr(paths, "ROS_INSTALL_ROOT", ros)
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path / "ws"))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        server = lambda: tools.make_context(tmp_path / "ws" / "out", surface="mcp")  # noqa: E731
+        first = server()
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, first))["undecodable"]
+        assert ok(tools.call("load_definitions", {"path": str(share)}, first))["loaded_types"]
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, first))["undecodable"] == []
+        custom_decoders._msg_files.clear(), custom_decoders._loaded.clear()  # a new server process
+        assert ok(tools.call("bag_summary", {"bag": str(bag)}, server()))["undecodable"] == []
+        stray = write_undecodable_bag(ros / "stray.mcap")
+        err(tools.call("bag_summary", {"bag": str(stray)}, first), "path_not_allowed")
 
     def test_load_definitions_refuses_python(self, ctx, tmp_path):
         py = tmp_path / "dec.py"
@@ -707,7 +799,7 @@ class TestFindBags:
         folder.mkdir()
         (folder / "a.mcap").write_bytes(demo_bag.read_bytes())
         r = ok(tools.call("find_bags", {"path": str(folder)}, ctx))
-        assert r["total"] == 1 and r["bags"][0]["topic_count"] >= 5
+        assert r["bags_total"] == 1 and r["bags"][0]["topic_count"] >= 5
         misses = ctx.cache.misses
         ok(tools.call("find_bags", {"path": str(folder)}, ctx))
         assert ctx.cache.misses == misses
@@ -728,17 +820,19 @@ class TestFindBags:
         for i in range(5):
             (folder / f"b{i}.bag").write_bytes(b"")
         r = ok(tools.call("find_bags", {"path": str(folder)}, ctx))
-        assert r["scan_truncated"] and r["total"] == 3
+        assert r["scan_truncated"] and r["bags_total"] == 3
 
+    @pytest.mark.parametrize("held_for", [30, 0.4])
     def test_index_filters_skipped_while_another_process_holds_the_index(self, ctx, tmp_path, demo_bag,
-                                                                          monkeypatch):
+                                                                          monkeypatch, held_for):
+        """Another command has it open for well under a second: that much is waited for."""
         db = tmp_path / "index.db"
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
         ready = tmp_path / "ready"
         holder = subprocess.Popen([sys.executable, "-c", (
             "import sys, time, pathlib\n"
             "from resurrector.ingest.indexer import BagIndex\n"
-            f"idx = BagIndex({str(db)!r}); pathlib.Path({str(ready)!r}).write_text('1'); time.sleep(30)\n"
+            f"idx = BagIndex({str(db)!r}); pathlib.Path({str(ready)!r}).write_text('1'); time.sleep({held_for})\n"
         )])
         try:
             for _ in range(200):
@@ -750,7 +844,8 @@ class TestFindBags:
             folder.mkdir()
             (folder / "a.mcap").write_bytes(demo_bag.read_bytes())
             r = ok(tools.call("find_bags", {"path": str(folder), "query": "health:>10"}, ctx))
-            assert r["filters_skipped"] == ["health:>10"] and r["total"] == 1
+            assert r.get("filters_skipped") == (["health:>10"] if held_for == 30 else None)
+            assert r["bags_total"] == (held_for == 30)  # with the filter, none: it isn't indexed
         finally:
             holder.kill()
             holder.wait()
@@ -891,21 +986,23 @@ class TestDispatch:
         assert e["hint"] == ("This Resurrector is a temporary uvx copy, so installing into it doesn't last. "
                              f"{how} Or install a lasting copy with uv tool install and the extra.")
 
+    @pytest.mark.parametrize("platform, name", [("darwin", "The desktop app"), ("linux", "The .deb package")])
     def test_missing_extra_in_the_desktop_app_says_to_point_the_agent_at_the_new_copy(
-            self, raising, monkeypatch, tmp_path):
+            self, raising, monkeypatch, tmp_path, platform, name):
         """Would catch: 'install, then restart the agent', which relaunches the app's binary."""
         from resurrector.core import invocation
         from resurrector.core.exceptions import MissingExtraError
 
         monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "platform", platform)
         monkeypatch.setattr(invocation, "WINDOWS", False)
         monkeypatch.setattr(invocation.shutil, "which", lambda name: None)
         ctx = tools.make_context(tmp_path / "out", surface="mcp")
         e = err(tools.call(raising(MissingExtraError("vision-lite", "Video export", "OpenCV")), {}, ctx),
                 "missing_extra")
-        cmd = "pipx install 'rosbag-resurrector[vision-lite]'"
+        cmd = "uv tool install 'rosbag-resurrector[vision-lite]'"
         assert e["install_command"] == cmd
-        assert e["hint"] == (f"The desktop app can't load optional extras. Install Resurrector as a Python "
+        assert e["hint"] == (f"{name} can't load optional extras. Install Resurrector as a Python "
                              f"package with the extra (`{cmd}`), point the agent's MCP server at that copy's "
                              f"resurrector command (pipx and uv tool put it in ~/.local/bin), then restart the agent.")
 
@@ -957,8 +1054,9 @@ class TestBudget:
         big = {"items": list(range(20_000)), "small": [1, 2]}
         out = budget.finalize(big, budget=4096)
         assert out["truncated"] and len(json.dumps(out)) <= 4096
-        assert out["budget"]["trimmed"]["items"]["total"] == 20_000
-        assert out["small"] == [1, 2]
+        assert out["budget"]["trimmed"]["items"]["total"] == out["items_total"] == 20_000
+        assert out["items_truncated"] is True and out["items_hint"]
+        assert out["small"] == [1, 2] and "small_truncated" not in out
 
     def test_finalize_trims_column_dicts_together(self):
         out = budget.finalize({"columns": {"a": list(range(5000)), "b": list(range(5000))}}, budget=4096)
@@ -972,8 +1070,9 @@ class TestBudget:
         assert len(out["nested"][0]["bag_text"]) == budget.STRING_CAP
 
     def test_round_sig(self):
-        assert budget.round_sig(1.2345678) == 1.23457
-        assert budget.round_sig(-0.000123456789) == -0.000123457
+        """AGT-01: six digits put a latitude 11 m off. Ten is the least a computed value gets."""
+        assert budget.round_sig(1.23456789012) == 1.23456789
+        assert budget.round_sig(-0.000123456789012) == -0.000123456789
         assert budget.round_sig(float("nan")) is None
         assert budget.round_sig(3) == 3
 
@@ -1040,6 +1139,20 @@ class TestSurfaces:
 
         r = CliRunner().invoke(app, ["mcp", "--expect-version", "0.0.0-nope"])
         assert r.exit_code == 1
+
+    @pytest.mark.parametrize("kind, start", [
+        ("venv", f"{sys.executable} -m pip install "), ("pipx", "pipx install --force "), ("uv-tool", "uv tool install "),
+    ])
+    def test_mcp_expect_version_names_this_installs_command(self, monkeypatch, kind, start):
+        """Would have caught: `uv tool install`, which leaves a venv's copy as it was."""
+        from resurrector.core import invocation
+
+        monkeypatch.setattr(invocation, "install_kind", lambda: kind)
+        monkeypatch.setattr(invocation, "installed_extras", lambda: ["ros1"])
+        monkeypatch.setattr(invocation, "_has_pip", lambda: True)
+        monkeypatch.setattr(invocation, "_install_python", lambda: sys.executable)
+        command = invocation.version_install_command("1.2.3")
+        assert command == start + "'rosbag-resurrector[ros1]==1.2.3'"
 
     async def test_mcp_server_lists_tools_and_returns_json(self, demo_bag, tmp_path):
         from mcp import Client

@@ -10,14 +10,6 @@
 
 import React, { useEffect, useRef } from 'react'
 
-// A Datasets page's failed export. The page keeps which version it was,
-// to drop the error when that version or its dataset is deleted.
-export interface DatasetExportError {
-  name: string
-  version: string
-  message: string
-}
-
 // Red-on-dark block for the classic (dark) pages. The notebook pages use
 // the .nb-export-error class instead.
 export const CLASSIC_EXPORT_FAILURE_STYLE: React.CSSProperties = {
@@ -30,8 +22,10 @@ export const CLASSIC_EXPORT_FAILURE_STYLE: React.CSSProperties = {
   marginBottom: 16,
 }
 
-export default function ExportFailure({ message, className, style }: {
+export default function ExportFailure({ message, onOverwrite, className, style }: {
   message: string
+  // For files the export would replace: sends it again, to replace them.
+  onOverwrite?: () => void
   className?: string
   style?: React.CSSProperties
 }) {
@@ -55,6 +49,18 @@ export default function ExportFailure({ message, className, style }: {
       }}
     >
       {message}
+      {onOverwrite && (
+        <button
+          type="button"
+          onClick={onOverwrite}
+          style={{
+            display: 'block', marginTop: 8, padding: '4px 12px', font: 'inherit', color: 'inherit',
+            background: 'transparent', border: '1px solid currentColor', borderRadius: 6, cursor: 'pointer',
+          }}
+        >
+          Overwrite
+        </button>
+      )}
     </div>
   )
 }

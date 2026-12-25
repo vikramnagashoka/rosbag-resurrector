@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 from resurrector.cli.main import app
 from resurrector.core.bag_frame import BagFrame
 from resurrector.demo import sample_bag
-from resurrector.demo.sample_bag import BagConfig, generate_bag, stale_sample_reason
+from resurrector.demo.sample_bag import BagConfig, demo_config, generate_bag, stale_sample_reason
 
 
 def _placeholder_jpeg(*_args) -> bytes:
@@ -41,6 +41,22 @@ def placeholder_bag(tmp_path, monkeypatch):
 def _first_compressed_shape(path) -> tuple[int, ...]:
     _, frame = next(iter(BagFrame(path)["/camera/compressed"].iter_images()))
     return frame.shape
+
+
+class TestDemoBag:
+    def test_every_topic_has_messages_and_the_frames_connect(self, tmp_path):
+        """Would catch: a new user's first bag showing /tf as EMPTY, with no
+        frames in the 3D scene."""
+        from resurrector.dashboard.api import _build_tf_tree
+
+        bag = generate_bag(tmp_path / "demo.mcap", demo_config(2.0))
+        bf = BagFrame(bag)
+        assert {t.name: t.message_count for t in bf.topics}["/tf"] == 40
+        assert min(t.message_count for t in bf.topics) > 0
+        assert bf.health_report().issues == []
+        edges = {(e["parent_frame"], e["child_frame"]) for e in _build_tf_tree(str(bag)).to_dict(bf.metadata.end_time_ns)["edges"]}
+        assert edges >= {("world", "base_link"), ("base_link", "imu_link"), ("base_link", "laser_link"),
+                         ("base_link", "camera_rgb_optical_frame")}
 
 
 class TestGenerateBagOutput:
@@ -266,3 +282,23 @@ class TestReadableWithoutResurrector:
             m.setattr(sample_bag, "CDR_LAYOUT", "2")
             old = generate_bag(tmp_path / "d.mcap", BagConfig(duration_sec=0.5))
         assert "earlier version" in stale_sample_reason(old)
+
+
+class TestWhereTheSampleGoes:
+    """Would have caught: ``demo -o bags`` writing a file no command opens,
+    and stopping on a folder as if it were someone's recording."""
+
+    def _demo(self, *args):
+        return CliRunner().invoke(app, ["demo", *map(str, args)])
+
+    def test_a_folder_gets_the_sample_in_it(self, tmp_path):
+        assert self._demo("-o", tmp_path).exit_code == 0
+        assert [p.name for p in tmp_path.iterdir()] == ["demo_sample.mcap"]
+
+    @pytest.mark.parametrize("download", [[], ["--download"]])
+    @pytest.mark.parametrize("name,better", [("bags", "bags.mcap"), ("run_1.5s", "run_1.5s.mcap"), ("a.db3", "a.mcap")])
+    def test_another_ending_is_refused_before_anything_is_written(self, tmp_path, monkeypatch, name, better, download):
+        monkeypatch.setattr("resurrector.demo.download.download_sample", lambda **_: pytest.fail("downloaded"))
+        result = self._demo("-o", tmp_path / name, *download)
+        assert result.exit_code == 1 and not list(tmp_path.iterdir())
+        assert f"Use {tmp_path / better}." in result.stderr

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import sys
@@ -11,6 +12,7 @@ import pytest
 
 from rich.console import Console
 
+from resurrector.ingest.indexer import BagIndex
 from resurrector.cli.doctor import (
     CheckResult,
     _check_allowed_roots,
@@ -66,10 +68,55 @@ class TestIndexLocation:
         assert str(home) in _check_index_path().detail
         db = tmp_path / "custom" / "idx.db"
         db.parent.mkdir()
-        db.write_bytes(b"x")
+        BagIndex(db).close()
         monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
         r = _check_index_path()
         assert r.status == "pass" and str(db) in r.detail
+
+    def test_first_run_passes(self, tmp_path, monkeypatch):
+        # Would catch: a warning on every fresh install ("does not exist yet
+        # ... no action needed"), when nothing is wrong.
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "new" / ".resurrector"))
+        r = _check_index_path()
+        assert r.status == "pass" and "the first scan creates it" in r.detail
+
+    @needs_permissions
+    def test_first_run_in_a_folder_you_cant_write_fails(self, tmp_path, monkeypatch):
+        # Control: the missing folder must be one that scan can create.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        monkeypatch.setenv("RESURRECTOR_HOME", str(locked / ".resurrector"))
+        locked.chmod(0o555)
+        try:
+            r = _check_index_path()
+        finally:
+            locked.chmod(0o755)
+        assert r.status == "fail" and "can't be created" in r.detail
+
+    @pytest.mark.parametrize("how", ["not-an-index", "opens-but-rows-unreadable"])
+    def test_damaged_index_fails_and_says_what_to_do(self, how, tmp_path, monkeypatch):
+        # Would catch: doctor passing an index that list, search and the
+        # dashboard can't read, so nothing said why they failed.
+        db = tmp_path / "index.db"
+        if how == "not-an-index":
+            db.write_bytes(b"x" * 5000)
+        else:
+            index = BagIndex(db)
+            index.conn.execute("INSERT INTO bags (id, path) SELECT i, md5(i::VARCHAR) FROM range(20000) t(i)")
+            index.close()
+            data = db.read_bytes()
+            first = 3 * 4096 + 256 * 1024  # DuckDB's headers and its first block, which holds the table list
+            db.write_bytes(data[:first] + bytes(len(data) - first))
+            import duckdb
+
+            try:
+                duckdb.connect(str(db), read_only=True).close()
+            except duckdb.IOException:
+                pytest.skip("this DuckDB finds the damage when it opens the file")
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+        r = _check_index_path()
+        assert r.status == "fail" and str(db) in r.detail and "\n" not in r.detail
+        assert "resurrector scan" in r.fix_hint
 
     @needs_permissions
     def test_unwritable_home_fails_with_chown(self, tmp_path, monkeypatch):
@@ -195,7 +242,7 @@ class TestOptionalExtraCommands:
     could install rclpy.
     """
 
-    MODULES = ("cv2", "sentence_transformers", "openai", "rclpy", "watchdog", "zarr", "lerobot", "tensorflow")
+    MODULES = ("cv2", "sentence_transformers", "rclpy", "zarr", "lerobot", "tensorflow")
 
     @pytest.fixture
     def uv_tool(self, tmp_path, monkeypatch):
@@ -217,10 +264,11 @@ class TestOptionalExtraCommands:
 
     def test_rows_name_this_installs_command(self, uv_tool):
         rows = {r.name: r for r in run_all_checks() if r.tier == "optional"}
-        for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search (local)", "vision"),
-                               ("CLIP semantic search (OpenAI)", "vision-openai"), ("Zarr export", "all-exports"),
-                               ("Watch mode (auto-index new bags)", "watch")):
+        for feature, extra in (("Video export", "vision-lite"), ("CLIP semantic search", "vision"),
+                               ("Zarr export", "all-exports")):
             assert rows[feature].fix_hint == uv_tool(extra), feature
+        # Would catch: a row for watchdog, which nothing here imports.
+        assert not [name for name in rows if "watch" in name.lower()]
         assert "ROS 2" in rows["Live ROS 2 bridge"].fix_hint
         assert "bridge-live" not in rows["Live ROS 2 bridge"].fix_hint
         if sys.version_info >= (3, 12):
@@ -383,7 +431,7 @@ class TestOnPath:
         monkeypatch.setenv("SHELL", f"/bin/{shell}")
         r = self.check()
         assert r.fix_hint == f"source {install['exe'].parent / script}"
-        assert "pipx or uv tool" in r.detail
+        assert "pipx or uv tool" in r.note
 
     @pytest.mark.parametrize("parts,receipt,fix", [
         ((".local", "share", "uv", "tools", "rosbag-resurrector"), True, "uv tool update-shell"),
@@ -446,7 +494,7 @@ class TestOnPath:
         r = self.check()
         assert r.fix_hint == ("sudo mkdir -p /usr/local/bin && sudo ln -sf "
                               f"{shlex.quote(str(app_exe))} /usr/local/bin/resurrector")
-        assert "Install Command" in r.detail
+        assert "Install Command" in r.note
 
     def test_frozen_binary_already_in_usr_local_bin_is_never_linked_to_itself(self, install, monkeypatch):
         """`ln -sf X X` on macOS replaces the binary with a link to itself."""
@@ -501,7 +549,7 @@ class TestOnPath:
         monkeypatch.setenv("UV", "/opt/homebrew/bin/uv")
         r = self.check()
         assert r.status == "warn" and r.fix_hint == "uv tool install rosbag-resurrector && uv tool update-shell"
-        assert "uv run --with runs a temporary copy" in r.detail
+        assert "uv run --with runs a temporary copy" in r.note
 
     def test_uv_run_with_on_a_project_venv_is_not_a_pass(self, install, tmp_path, monkeypatch):
         """Resurrector in the project's venv, run as `uv run --with X resurrector doctor`.
@@ -560,6 +608,19 @@ class TestOnPath:
         assert f"{other} comes first on PATH, not this install ({install['exe']})" in r.detail
         assert "update-shell" not in r.fix_hint and "ensurepath" not in r.fix_hint
         assert str(install["exe"].parent) in r.fix_hint and '"${ZDOTDIR:-$HOME}/.zshrc"' in r.fix_hint
+
+    @pytest.mark.parametrize("parts,fix", [
+        ((".cache", "uv", "archive-v0", "Xy12"), "uv tool install rosbag-resurrector && uv tool update-shell"),
+        ((".local", "pipx", ".cache", "d059dc3"), "pipx install rosbag-resurrector && pipx ensurepath"),
+    ], ids=["uvx", "pipx run"])
+    def test_a_temporary_copy_never_goes_on_path_for_good(self, install, tmp_path, monkeypatch, parts, fix):
+        # Would catch: `echo 'export PATH=~/.cache/pipx/d059dc3/bin...' >> ~/.zshrc`, a folder pipx deletes later.
+        install["at"](tmp_path.joinpath(*parts), venv=True)
+        other = write_console_script_at(tmp_path / "other" / "bin")
+        monkeypatch.setenv("PATH", str(other.parent))
+        r = self.check()
+        assert r.status == "warn" and r.fix_hint == fix
+        assert r.detail.startswith(f"{other} comes first on PATH, not this temporary copy ({install['exe']})")
 
     def test_shadowed_venv_says_activate(self, install, tmp_path, monkeypatch):
         install["at"](install["prefix"], venv=True)
@@ -647,6 +708,72 @@ class TestOnPath:
             doctor.Console = original
         assert (passed, warned, failed) == (1, 0, 0)
         assert "Command line" in buf.getvalue() and "Core install looks good" in buf.getvalue()
+
+    def test_what_to_do_after_the_command_comes_after_it(self, monkeypatch):
+        """Would have caught: "then open a new terminal" printed above the command to run first."""
+        buf = io.StringIO()
+        monkeypatch.setattr("resurrector.cli.doctor.Console", lambda *a, **k: Console(file=buf, width=200))
+        render([CheckResult("resurrector on PATH", "warn", "not on PATH", "pipx ensurepath", tier="setup",
+                            note="then open a new terminal")])
+        out = buf.getvalue()
+        assert 0 < out.index("pipx ensurepath") < out.index("Then open a new terminal.")
+
+
+class TestBagConverters:
+    """Would have caught: "Install mcap only if you need to convert legacy bags",
+    which reads like the mcap Python package every install already has."""
+
+    @pytest.fixture
+    def nothing(self, monkeypatch, tmp_path):
+        from resurrector.ingest import convert
+
+        monkeypatch.setattr(convert, "ROS_INSTALL_ROOT", tmp_path / "ros")
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which", lambda name, **kw: None)
+        find = importlib.util.find_spec
+        monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n == "rosbags" else find(n, *a))
+        return tmp_path / "ros"
+
+    @staticmethod
+    def rows():
+        return {r.name: r for r in run_all_checks()}
+
+    def test_ros1_names_the_extra_and_the_tool_that_isnt_the_python_package(self, nothing):
+        r = self.rows()["ROS 1 .bag files"]
+        assert r.status == "warn" and "[ros1]" in r.fix_hint
+        assert "https://mcap.dev/guides/cli" in r.note and "not the mcap Python package" in r.note
+
+    def test_ros2_says_source_it_when_it_is_installed(self, nothing):
+        r = self.rows()["ROS 2 .db3 bags"]
+        assert "rosbags" in r.fix_hint + r.note and "--dst-storage mcap" in r.fix_hint + r.note
+        assert "--src-typestore" in r.note and "https://docs.ros.org" in r.note
+        (nothing / "humble").mkdir(parents=True)
+        (nothing / "humble" / "setup.bash").write_text("")
+        assert self.rows()["ROS 2 .db3 bags"].fix_hint == f"source {nothing}/humble/setup.bash"
+
+    def test_a_ros2_that_cant_write_mcap_gets_the_plugins_name(self, nothing, monkeypatch):
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which",
+                            lambda name, **kw: "/opt/ros/humble/bin/ros2" if name == "ros2" else None)
+        monkeypatch.setenv("AMENT_PREFIX_PATH", str(nothing / "humble"))
+        monkeypatch.setenv("ROS_DISTRO", "humble")
+        r = self.rows()["ROS 2 .db3 bags"]
+        assert (r.status, r.fix_hint) == ("warn", "sudo apt install ros-humble-rosbag2-storage-mcap")
+        (nothing / "humble" / "share" / "rosbag2_storage_mcap").mkdir(parents=True)
+        assert self.rows()["ROS 2 .db3 bags"].status == "pass"
+
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="a shell script")
+    @pytest.mark.parametrize("storages,status", [
+        ("{sqlite3,my_test_plugin}", "warn"), ("{mcap,sqlite3}", "pass"), ("STORAGE", "pass")])
+    def test_a_ros2_that_isnt_sourced_here_is_asked(self, nothing, monkeypatch, tmp_path, storages, status):
+        # Would catch: "ROS 2 .db3 bags OK" for a `ros2` that runs in a container without the MCAP
+        # plugin: AMENT_PREFIX_PATH isn't set here, and opening a .db3 then fails.
+        ros2 = tmp_path / "ros2"
+        ros2.write_text(f"#!/bin/sh\necho 'usage: ros2 bag record [-h] [-a] [-s {storages}] [-f {{s,a}}]'\n")
+        ros2.chmod(0o755)
+        monkeypatch.setattr("resurrector.cli.doctor.shutil.which",
+                            lambda name, **kw: str(ros2) if name == "ros2" else None)
+        monkeypatch.delenv("AMENT_PREFIX_PATH", raising=False)
+        assert self.rows()["ROS 2 .db3 bags"].status == status
 
 
 def write_console_script_at(folder):

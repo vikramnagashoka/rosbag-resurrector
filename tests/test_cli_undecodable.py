@@ -7,6 +7,8 @@ without the topic, or stop. Without one the command exits 1 naming
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from typer.testing import CliRunner
 
@@ -37,8 +39,25 @@ def msg_dir(tmp_path):
     return write_msg_folder(tmp_path / "ws")
 
 
+@pytest.fixture
+def json_bag(tmp_path):
+    """/state holds JSON, which no .msg definition can decode, beside a readable /name."""
+    from mcap.writer import Writer
+
+    path = tmp_path / "json.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start()
+        state = w.register_channel("/state", "json", w.register_schema("state", "jsonschema", b"{}"))
+        name = w.register_channel("/name", "cdr", w.register_schema("std_msgs/msg/String", "ros2msg", b"string data"))
+        w.add_message(state, log_time=1, publish_time=1, data=b"{}")
+        w.add_message(name, log_time=2, publish_time=2, data=b"\0\1\0\0" + b"\3\0\0\0" + b"hi\0")
+        w.finish()
+    return path
+
+
 def _files(path):
-    return sorted(p.name for p in path.iterdir()) if path.exists() else []
+    return sorted(p.name for p in path.iterdir() if p.name[0] != ".") if path.exists() else []
 
 
 class TestExportWithoutATerminal:
@@ -50,11 +69,12 @@ class TestExportWithoutATerminal:
         assert "--decoders PATH" in r.output and "--skip-undecodable" in r.output
         assert _files(out) == []
 
-    def test_skip_undecodable(self, bag, tmp_path):
+    def test_skip_undecodable(self, bag, tmp_path, caplog):
         out = tmp_path / "out"
         r = runner.invoke(app, ["export", str(bag), "-o", str(out), "--skip-undecodable"])
         assert r.exit_code == 0, r.output
         assert "Left out /gizmo" in r.output
+        assert "Left out" not in caplog.text  # said once, not again by the library
         assert _files(out) == ["widget.parquet"]
 
     def test_skip_with_nothing_left(self, bag, tmp_path):
@@ -93,7 +113,7 @@ class TestExportPrompt:
         out = tmp_path / "out"
         r = runner.invoke(app, ["export", str(bag), "-o", str(out)], input=f"1\n{msg_dir}\n")
         assert r.exit_code == 0, r.output
-        assert f"Next time pass --decoders {msg_dir}" in r.output.replace("\n", "")
+        assert f"Next time pass --decoders {msg_dir}" in r.output
         assert _files(out) == ["gizmo.parquet", "widget.parquet"]
 
     def test_a_bad_path_asks_again(self, bag, msg_dir, tmp_path):
@@ -122,6 +142,34 @@ class TestExportPrompt:
         assert _files(out) == []
 
 
+    def test_loading_isnt_offered_where_it_cant_help(self, json_bag, tmp_path):
+        """Would have caught (GAP-27): "1 Load decoders from a path" for a topic that holds JSON,
+        which asks again whatever you load."""
+        out = tmp_path / "out"
+        r = runner.invoke(app, ["export", str(json_bag), "-o", str(out)], input="1\n")
+        assert "Load decoders" not in r.output and "Choice [1/2]" in r.output, r.output
+        assert r.exit_code == 0 and _files(out) == ["name.parquet"], r.output
+
+    def test_nothing_is_asked_when_stopping_is_the_only_choice(self, json_bag, tmp_path):
+        """Would have caught (GAP-27): benchmark offering to load decoders for a JSON topic, for ever."""
+        spec = tmp_path / "m.json"
+        spec.write_text('[{"name": "mean:/state:x"}]')
+        r = runner.invoke(app, ["benchmark", str(json_bag), "--metrics", str(spec)])
+        assert r.exit_code == 1 and "/state" in r.output and "Choose" not in r.output, r.output
+
+
+def test_benchmark_loads_decoders_for_a_new_baseline(bag, msg_dir, tmp_path):
+    """Would have caught (GAP-26): --update-baseline ignoring --decoders, so a baseline
+    couldn't be written for the metric the gate then compared."""
+    spec, base = tmp_path / "m.json", tmp_path / "base.json"
+    spec.write_text('[{"name": "max:/gizmo:n"}]')
+    args = ["benchmark", str(bag), "--metrics", str(spec), "--baseline", str(base)]
+    without = runner.invoke(app, [*args, "--update-baseline"])
+    assert without.exit_code == 1 and "--decoders PATH" in without.output and not base.exists()
+    r = runner.invoke(app, [*args, "--update-baseline", "--decoders", str(msg_dir)])
+    assert r.exit_code == 0 and json.loads(base.read_text()) == {"max:/gizmo:n": 19}, r.output
+
+
 def test_env_var(bag, msg_dir, tmp_path, monkeypatch):
     monkeypatch.setenv(custom_decoders.ENV_VAR, str(msg_dir))
     out = tmp_path / "out"
@@ -145,3 +193,30 @@ def test_info_says_nothing_when_all_decode(bag, msg_dir):
     custom_decoders.load_decoders(msg_dir)
     r = runner.invoke(app, ["info", str(bag)])
     assert "can't be decoded" not in r.output
+
+
+@pytest.mark.parametrize("command", ["info", "quicklook"])
+def test_info_and_quicklook_take_the_flag_they_name(bag, msg_dir, command):
+    """Would have caught: "No such option: --decoders", right after the hint to pass it."""
+    r = runner.invoke(app, [command, str(bag), "--decoders", str(msg_dir)])
+    assert r.exit_code == 0, r.output
+    assert "can't be decoded" not in r.output and "acme_msgs" not in r.output.split("/gizmo")[0]
+
+
+def test_definitions_arent_suggested_where_they_cant_help(json_bag, tmp_path):
+    """Would have caught: --decoders offered for a topic that isn't ROS data at all."""
+    for args in (["info", str(json_bag)], ["export", str(json_bag), "-o", str(tmp_path / "out")]):
+        r = runner.invoke(app, args)
+        assert "/state" in r.output and "--decoders" not in r.output, r.output
+
+
+def test_an_export_fails_when_no_message_decodes(bag, tmp_path):
+    """Would have caught: "Exported to out", exit 0, for a table with only timestamp_ns in it."""
+    wrong = tmp_path / "ws" / "acme_msgs" / "msg"
+    wrong.mkdir(parents=True)
+    (wrong / "Gizmo.msg").write_text("float64[500] values\n")
+    out = tmp_path / "out"
+    r = runner.invoke(app, ["export", str(bag), "-t", "/gizmo", "-o", str(out), "--decoders", str(tmp_path / "ws")])
+    assert r.exit_code == 1 and _files(out) == []
+    assert "No message on /gizmo could be decoded as acme_msgs/msg/Gizmo" in r.output.replace("\n", " ")
+    assert "Traceback" not in r.output

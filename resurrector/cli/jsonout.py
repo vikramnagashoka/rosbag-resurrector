@@ -5,10 +5,11 @@ qc, diff, benchmark and contract check did before 0.10.0. ``--json -``
 prints the JSON alone on stdout: the option's callback sends everything
 else the command prints (tables, notes, prompts, stray ``print()`` calls)
 to stderr before any of it is printed, so an agent can parse stdout. The
-JSON is the same bytes either way (indent 2, as the files always were).
+JSON is the same bytes either way: indent 2, as the files always were, or
+compact when a result with an agent budget fits it only that way.
 
-A leaf module: it imports nothing from ``resurrector.cli``, so every CLI
-module (``main``, ``agent``) can declare its ``--json`` with it.
+A leaf module: it imports no command, so every CLI module (``main``,
+``agent``) can declare its ``--json`` with it.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import typer
-from rich.console import Console
+from resurrector.cli.console import Console
+from resurrector.cli.writing import file_to_write
 from rich.markup import escape
 
 _console = Console()
@@ -71,11 +73,11 @@ def route_stdout_to_stderr(ctx: typer.Context) -> None:
     ctx.find_root().with_resource(_StdoutToStderr())
 
 
-def _json_dest(ctx: typer.Context, value: Optional[Path]) -> Optional[Path]:
+def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
     if is_stdout(value):
         route_stdout_to_stderr(ctx)
-    return value
+    return file_to_write(param, value)
 
 
 def json_option(help: str):
@@ -101,6 +103,9 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
     followed by "<saved> saved to <dest>" on stdout. A file that can't be
     written is a one-line error and exit 1."""
     text = json.dumps(payload, indent=2, default=_default)
+    limit = (payload.get("budget") or {}).get("max_bytes") if isinstance(payload, dict) else None
+    if limit and len(text) + 1 > limit:
+        text = json.dumps(payload, default=_default)
     if is_stdout(dest):
         out = _SAVED_STDOUT[-1] if _SAVED_STDOUT else sys.stdout
         out.write(text + "\n")
@@ -113,4 +118,4 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
             e.strerror.lower() if e.strerror else str(e))
         _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(reason)}[/red]")
         raise typer.Exit(1)
-    _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]")
+    _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]", soft_wrap=True)

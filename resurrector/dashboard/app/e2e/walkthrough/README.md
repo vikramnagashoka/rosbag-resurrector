@@ -89,3 +89,4 @@ That writes each clip's `.mp4` and `.gif` and a `manifest.json` to
 `walkthrough-videos/prepared/`, the same folder CI hands to `publish`.
 
 `RR_WALKTHROUGH_VIDEO=0` runs them fast, without video, as CI's e2e job does.
+`RR_E2E_PORT` moves the dashboard off port 8967, to run two checkouts at once.

@@ -6,6 +6,7 @@ truth for the demo bag location and basic console formatting.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -52,7 +53,7 @@ def ensure_bag(path: Path, duration_sec: float = 5.0) -> Path:
     interrupted run, or holding the 1x1 placeholder frames that installs
     without Pillow used to write. Those are regenerated.
     """
-    from resurrector.demo.sample_bag import BagConfig, stale_sample_reason
+    from resurrector.demo.sample_bag import demo_config, stale_sample_reason
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -62,7 +63,7 @@ def ensure_bag(path: Path, duration_sec: float = 5.0) -> Path:
         print(f"  Regenerating {path}: {stale}.")
     else:
         print(f"  Generating demo bag at {path} (~{int(duration_sec)}s)...")
-    generate_bag_or_exit(path, BagConfig(duration_sec=duration_sec))
+    generate_bag_or_exit(path, demo_config(duration_sec))
     print(f"  [OK] Created {path.stat().st_size // 1024} KB bag\n")
     return path
 
@@ -98,18 +99,17 @@ def sparkline(values: list[float], width: int = 50) -> str:
     if not values:
         return "(empty)"
     chars = " ▁▂▃▄▅▆▇█"
-    if len(values) > width:
-        # Bucket the values down to ``width`` cells.
-        bucket_size = len(values) / width
-        bucketed = [
-            sum(values[int(i * bucket_size):int((i + 1) * bucket_size)])
-            / max(1, int((i + 1) * bucket_size) - int(i * bucket_size))
-            for i in range(width)
-        ]
-    else:
-        bucketed = list(values)
-    lo = min(bucketed)
-    hi = max(bucketed)
+    # One bucket of values per cell; a missing value (a derivative's first) counts for nothing.
+    cells = min(width, len(values))
+    size = len(values) / cells
+    buckets = [[v for v in values[int(i * size):int((i + 1) * size)] if v is not None and math.isfinite(v)]
+               for i in range(cells)]
+    bucketed = [sum(b) / len(b) if b else None for b in buckets]
+    known = [v for v in bucketed if v is not None]
+    if not known:
+        return " " * cells
+    lo = min(known)
+    hi = max(known)
     rng = hi - lo
     out = []
     if rng == 0:
@@ -118,6 +118,9 @@ def sparkline(values: list[float], width: int = 50) -> str:
         full = chars[len(chars) // 2 + 2]
         return full * len(bucketed) if hi > 0 else " " * len(bucketed)
     for v in bucketed:
+        if v is None:
+            out.append(" ")
+            continue
         idx = int(((v - lo) / rng) * (len(chars) - 1))
         out.append(chars[idx])
     return "".join(out)

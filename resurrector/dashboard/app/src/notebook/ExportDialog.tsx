@@ -1,8 +1,14 @@
 import React, { useEffect, useId, useState } from 'react'
 import { api, Capability, ExportPreset } from '../api'
+import AllOrNone from '../components/AllOrNone'
 import { useCapabilities } from '../components/InstallBanner'
+import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
-import { runWithToast, useErrorToast } from '../ErrorToast'
+import ExportLeftovers from '../components/ExportLeftovers'
+import { count } from '../lib/format'
+import { useDialog } from '../lib/useDialog'
+import { useExport, useExportFolder, useTicked } from '../lib/useExport'
+import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
@@ -11,7 +17,9 @@ import {
   hasGap,
   installWontFix,
   isLerobot,
+  noTopicsReason,
   presetOptionLabel,
+  presetTopics,
   rateError,
   syncAndRateParams,
 } from '../exportOptions'
@@ -20,51 +28,54 @@ import {
 // ExportDialog (preset / format / topics / sync / downsample → /api/bags/:id/
 // export) in the notebook paper palette. Opened from the notebook header.
 
-function isLikelyImageTopic(topic: string): boolean {
-  const t = topic.toLowerCase()
-  return t.includes('camera') || t.includes('image') || t.includes('rgb') || t.includes('depth')
-}
-function applyTopicFilter(topics: string[], filter: string | null): string[] {
-  if (!filter) return topics
-  if (filter === 'images') return topics.filter(isLikelyImageTopic)
-  if (filter === 'non-images') return topics.filter(t => !isLikelyImageTopic(t))
-  return topics
-}
-
 // An extra's install command and its note: for a uvx copy or the desktop
 // app the command alone doesn't make the extra stick.
 function InstallCommand({ capability }: { capability: Capability }) {
   return (
     <>
-      <code>{capability.install_command}</code>
+      <CopyCommand cmd={capability.install_command} />
       {capability.install_note && <div className="nb-bridge-banner-note">{capability.install_note}</div>}
     </>
   )
 }
 
 export default function ExportDialog({
-  bagId, availableTopics, undecodableTopics = [], onClose,
+  bagId, availableTopics, undecodableTopics = [], imageTopics, onClose,
 }: {
   bagId: number
   availableTopics: string[]
   // Topics with no decoder: left out of the list, named under it.
   undecodableTopics?: string[]
+  // The camera topics, for presets that take only or none of them.
+  imageTopics: string[]
   onClose: () => void
 }) {
+  const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
   const [selectedPreset, setSelectedPreset] = useState('')
-  const [selectedTopics, setSelectedTopics] = useState<string[]>(availableTopics)
+  const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
   const [downsampleHz, setDownsampleHz] = useState('')
-  const [outputDir, setOutputDir] = useState('./export')
-  const [exporting, setExporting] = useState(false)
-  const [result, setResult] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const toast = useErrorToast()
+  const folder = useExportFolder(bagId)
+  const [typedDir, setTypedDir] = useState<string | null>(null)
+  const outputDir = typedDir ?? folder
+  const { run, exporting, result, problem } = useExport(
+    overwrite => api.exportBag(bagId, {
+      topics: selectedTopics, format, output_dir: outputDir,
+      ...syncAndRateParams(format, sync, downsampleHz),
+      // The preset fills in what isn't sent; the form's own values win.
+      preset: selectedPreset || undefined,
+      overwrite,
+    }),
+    {
+      outputOf: r => r.output_path, errorPrefix: 'Export failed',
+      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+    },
+  )
   const presetId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
@@ -89,29 +100,7 @@ export default function ExportDialog({
     if (!p) return
     setFormat(p.format); setSync(p.sync)
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
-    setSelectedTopics(applyTopicFilter(availableTopics, p.topic_filter))
-  }
-
-  function toggleTopic(topic: string) {
-    setSelectedTopics(prev => prev.includes(topic) ? prev.filter(t => t !== topic) : [...prev, topic])
-  }
-
-  async function handleExport() {
-    setExporting(true)
-    setResult(null)
-    setError(null)
-    const r = await runWithToast(
-      toast,
-      () => api.exportBag(bagId, {
-        topics: selectedTopics, format, output_dir: outputDir,
-        ...syncAndRateParams(format, sync, downsampleHz), preset: selectedPreset || undefined,
-      }),
-      // Kept in the dialog too (ExportFailure): a failed-columns error
-      // lists each column and what to do.
-      { errorPrefix: 'Export failed', onError: setError },
-    )
-    if (r) { setResult(r.output_path); toast.push('info', `Exported to ${r.output_path}`) }
-    setExporting(false)
+    tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
 
   const presetMeta = selectedPreset ? presets.find(p => p.name === selectedPreset) : null
@@ -124,45 +113,12 @@ export default function ExportDialog({
   const stuckPresets = presets.filter(p => installWontFix(p, caps))
   const nAllExports = allExportsGap.fixable.length
   const nAllExportsStuck = allExportsGap.stuck.length
+  const needs = nAllExports === 1 ? 'needs' : 'need'
 
   return (
     <div className="nb-modal-backdrop" onClick={onClose}>
-      <div className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
+      <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
-
-        {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
-          <div className="nb-bridge-banner">
-            <div className="nb-bridge-banner-title">
-              {lerobotGap.fixable.length > 0
-                ? 'The LeRobot preset needs the LeRobot extra.'
-                : 'The LeRobot preset is unavailable on this interpreter.'}
-            </div>
-            <div className="nb-bridge-banner-body">
-              {lerobotGap.stuck.length > 0
-                ? lerobotCap.description
-                : 'Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot. Needs Python 3.12+.'}
-            </div>
-            {lerobotGap.fixable.length > 0 && <InstallCommand capability={lerobotCap} />}
-          </div>
-        )}
-        {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
-          <div className="nb-bridge-banner">
-            <div className="nb-bridge-banner-title">
-              {nAllExportsStuck === 0
-                ? `${nAllExports} preset(s) need the Zarr / RLDS extras.`
-                : nAllExports === 0
-                  ? `${nAllExportsStuck} preset(s) unavailable on this interpreter.`
-                  : `${nAllExports} preset(s) need the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
-            </div>
-            <div className="nb-bridge-banner-body">
-              {nAllExportsStuck > 0
-                // The backend's explanation of what the extra can't install here.
-                ? allExportsCap.description
-                : 'Parquet, HDF5, and CSV work without them. Install for Zarr or RLDS output.'}
-            </div>
-            {nAllExports > 0 && <InstallCommand capability={allExportsCap} />}
-          </div>
-        )}
 
         {presets.length > 0 && (
           // A div, not a wrapping <label>: the notes below must not become
@@ -188,17 +144,53 @@ export default function ExportDialog({
               ))}
             </select>
             {presetMeta && <div className="nb-export-hint">{presetMeta.description}</div>}
-            {stuckPresets.length > 0 && (
-              <div id={stuckNoteId}>
-                {stuckPresets.map(p => (
-                  <div key={p.name} className="nb-export-hint">
-                    <strong>{p.name}</strong>: {p.unavailable_reason}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
+
+        <ExportExtras presets={presets} format={format}>
+          {lerobotCap && !lerobotCap.available && hasGap(lerobotGap) && (
+            <div className="nb-bridge-banner">
+              <div className="nb-bridge-banner-title">
+                {lerobotGap.fixable.length > 0
+                  ? 'The LeRobot preset needs the LeRobot extra.'
+                  : 'The LeRobot preset is unavailable on this interpreter.'}
+              </div>
+              <div className="nb-bridge-banner-body">
+                {lerobotGap.stuck.length > 0
+                  ? lerobotCap.description
+                  : 'Writes a LeRobot v3 dataset (state, camera video) that loads directly in LeRobot. Needs Python 3.12+.'}
+              </div>
+              {lerobotGap.fixable.length > 0 && <InstallCommand capability={lerobotCap} />}
+            </div>
+          )}
+          {allExportsCap && !allExportsCap.available && hasGap(allExportsGap) && (
+            <div className="nb-bridge-banner">
+              <div className="nb-bridge-banner-title">
+                {nAllExportsStuck === 0
+                  ? `${count(nAllExports, 'preset')} ${needs} the Zarr / RLDS extras.`
+                  : nAllExports === 0
+                    ? `${count(nAllExportsStuck, 'preset')} unavailable on this interpreter.`
+                    : `${count(nAllExports, 'preset')} ${needs} the [all-exports] extra; ${nAllExportsStuck} more can't run on this interpreter.`}
+              </div>
+              <div className="nb-bridge-banner-body">
+                {nAllExportsStuck > 0
+                  // The backend's explanation of what the extra can't install here.
+                  ? allExportsCap.description
+                  : 'Parquet, HDF5, and CSV work without them. Install for Zarr or RLDS output.'}
+              </div>
+              {nAllExports > 0 && <InstallCommand capability={allExportsCap} />}
+            </div>
+          )}
+          {stuckPresets.length > 0 && (
+            <div id={stuckNoteId}>
+              {stuckPresets.map(p => (
+                <div key={p.name} className="nb-export-hint">
+                  <strong>{p.name}</strong>: {p.unavailable_reason}
+                </div>
+              ))}
+            </div>
+          )}
+        </ExportExtras>
 
         <div className="nb-export-row">
           <label className="nb-modal-field" style={{ flex: 1 }}>
@@ -235,19 +227,25 @@ export default function ExportDialog({
 
         <label className="nb-modal-field">
           <span>Output directory</span>
-          <input value={outputDir} onChange={e => setOutputDir(e.target.value)} />
+          <input value={outputDir} onChange={e => setTypedDir(e.target.value)} />
         </label>
 
         <div className="nb-modal-field">
-          <span>Topics ({selectedTopics.length} of {availableTopics.length})</span>
+          <span>
+            Topics ({selectedTopics.length} of {availableTopics.length}){' '}
+            <AllOrNone onAll={() => tick(null)} onNone={() => tick([])} />
+          </span>
           <div className="nb-export-topics">
             {availableTopics.map(topic => (
               <label key={topic} className="nb-export-topic">
-                <input type="checkbox" checked={selectedTopics.includes(topic)} onChange={() => toggleTopic(topic)} />
+                <input type="checkbox" checked={selectedTopics.includes(topic)} onChange={() => toggle(topic)} />
                 {topic}
               </label>
             ))}
           </div>
+          {selectedTopics.length === 0 && (
+            <div className="nb-export-hint">{noTopicsReason(presetMeta?.topic_filter, imageTopics)}</div>
+          )}
           {undecodableTopics.length > 0 && (
             <div className="nb-export-hint">
               Not exportable (no decoder): {undecodableTopics.join(', ')}. Load their .msg
@@ -269,14 +267,21 @@ export default function ExportDialog({
         {lerobot && <div id={syncNoteId} className="nb-export-hint">{LEROBOT_SYNC_NOTE}</div>}
 
         {/* No live role: the success toast is the copy that's announced. */}
-        {result && <div className="nb-export-result" data-testid="export-result">Exported to {result}</div>}
-        {error && <ExportFailure className="nb-export-error" message={`Export failed: ${error}`} />}
+        {result && <div className="nb-export-result" data-testid="export-result">Exported to {result.output_path}</div>}
+        {result && <ExportLeftovers className="nb-export-left" result={result} />}
+        {problem && (
+          <ExportFailure
+            className="nb-export-error"
+            message={`Export failed: ${problem.message}`}
+            onOverwrite={problem.inUse ? () => run(true) : undefined}
+          />
+        )}
 
         <div className="nb-modal-actions">
           <button className="nb-btn" onClick={onClose}>Close</button>
           <button
             className="nb-btn nb-btn-accent"
-            onClick={handleExport}
+            onClick={() => run()}
             disabled={exporting || selectedTopics.length === 0 || rateErr !== null}
           >{exporting ? 'Exporting…' : 'Export'}</button>
         </div>

@@ -8,9 +8,9 @@ from a path on the user's machine:
 
 - a folder of ``.msg`` files (a ROS workspace, or an installed ``share/``
   folder): each ``<pkg>/msg/<Type>.msg`` becomes a definition, compiled
-  like an embedded one. Types it uses that the folder doesn't have
-  (``std_msgs/Header``, say) come from the definitions the bag embeds for
-  its other topics.
+  like an embedded one. Types it uses that the folder doesn't have come from
+  the definitions the bag embeds for its other topics, then from
+  :mod:`resurrector.ingest.standard_msgs` (``std_msgs/Header``, say).
 - a Python file that calls :func:`~resurrector.ingest.parser.register_decoder`.
 
 Loaded definitions are process-wide, like registered decoders. Paths in
@@ -33,9 +33,11 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from resurrector.core.paths import user_path
 from resurrector.ingest.ros2msg import (
-    UnsupportedSchema, normalize_type_name, referenced_types, split_definitions,
+    UnsupportedSchema, has_fields, normalize_type_name, referenced_types, split_definitions,
 )
+from resurrector.ingest.standard_msgs import STANDARD_TYPES
 
 logger = logging.getLogger("resurrector.ingest.custom_decoders")
 
@@ -77,7 +79,7 @@ def load_decoders(path: str | os.PathLike) -> list[str]:
         resurrector.load_decoders("~/ros2_ws/src")
         df = resurrector.BagFrame("run.mcap")["/gizmo"].to_polars()
     """
-    p = Path(path).expanduser()
+    p = user_path(path)
     if not p.exists():
         raise FileNotFoundError(f"No such file or folder: {p}")
     p = p.resolve()
@@ -145,37 +147,36 @@ def definitions_fingerprint() -> str:
 
 def definition_for(msg_type: str, bag_bodies: Callable[[], dict[str, str]]) -> str | None:
     """A full ``ros2msg`` definition of ``msg_type`` built from loaded
-    ``.msg`` files, or None when they add nothing for it.
+    ``.msg`` files and :data:`STANDARD_TYPES`, or None when they add nothing
+    for it.
 
     ``bag_bodies()`` returns ``{"pkg/Type": fields}`` from the definitions
     the bag embeds; those take priority (they match what was recorded),
-    and loaded files fill in what the bag lacks. The main type may come
-    from the bag too, when its embedded definition failed only because a
-    type it uses was left out. Types neither has stay missing, and
-    compiling the result says which.
+    loaded files fill in what the bag lacks, and the standard types what
+    neither has. The main type may come from the bag too, when its embedded
+    definition failed only because a type it uses was left out. Types found
+    nowhere stay missing, and compiling the result says which.
     """
     _load_env_paths()
     with _lock:
-        if not _msg_files:
-            return None
         files = dict(_msg_files)
     main = normalize_type_name(msg_type)
     bodies = bag_bodies()
-    if main not in files and main not in bodies:
+    if main not in files and main not in bodies and main not in STANDARD_TYPES:
         return None
 
     texts: dict[str, str] = {}
     order: list[str] = []
-    from_files = False
+    filled_in = False
     stack = [main]
     while stack:
         name = stack.pop()
         if name in texts:
             continue
         body = bodies.get(name)
-        if body is None and name in files:
-            body = _read_msg(files[name])
-            from_files = from_files or body is not None
+        if (name in files or name in STANDARD_TYPES) and (body is None or not has_fields(name, body)):
+            body = _read_msg(files[name]) if name in files else STANDARD_TYPES[name]
+            filled_in = filled_in or body is not None
         if body is None:
             continue
         texts[name] = body
@@ -184,7 +185,7 @@ def definition_for(msg_type: str, bag_bodies: Callable[[], dict[str, str]]) -> s
             stack.extend(referenced_types(name, body))
         except UnsupportedSchema:
             pass  # compiling the whole definition reports it
-    if not from_files:
+    if not filled_in:
         return None  # the bag's own text, unchanged: it already failed
     parts = [texts[main].rstrip("\n") + "\n"]
     for name in order[1:]:
@@ -196,7 +197,7 @@ def bodies_from_schemas(schemas) -> dict[str, str]:
     """``{"pkg/Type": fields}`` for every type in a bag's ``ros2msg`` schemas."""
     out: dict[str, str] = {}
     for schema in schemas:
-        if schema.encoding != "ros2msg" or not schema.data:
+        if schema.encoding != "ros2msg":
             continue
         try:
             blocks = split_definitions(schema.name, schema.data.decode("utf-8", "replace"))

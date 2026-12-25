@@ -21,11 +21,12 @@ from resurrector.core.anomaly import (
     AnomalyReport,
     _median,
     _modified_zscores,
+    _outliers,
     detect_fleet_anomalies,
 )
 from resurrector.core.qc import run_qc
 from resurrector.demo.sample_bag import generate_bag, BagConfig
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.parser import BagMetadata, TopicInfo, parse_bag
 
 
 @pytest.fixture
@@ -144,6 +145,31 @@ class TestDetectFleetAnomalies:
         dur_issues = [i for i in report.issues if i.code == "anomaly_duration"]
         assert any("short.mcap" in (i.bag or "") for i in dur_issues)
 
+    @pytest.mark.parametrize("hz,sec,extra_topics,said", [
+        (40, 30, 0, ["40.0 Hz is a 40.1σ outlier (slower) vs fleet median 99.5 Hz across 6 bags",
+                     "1,200 messages is a 40.1σ outlier (fewer) vs fleet median 2,985",
+                     "total messages 1,200 is a 40.1σ outlier (low) vs fleet median 2,985"]),
+        (160, 30, 0, ["160.0 Hz is a 40.5σ outlier (faster) vs fleet median 100.0 Hz across 6 bags",
+                      "4,800 messages is a 40.5σ outlier (more) vs fleet median 3,000",
+                      "total messages 4,800 is a 40.5σ outlier (high) vs fleet median 3,000"]),
+        (100, 3, 0, ["300 messages is a 60.4σ outlier (fewer) vs fleet median 2,985",
+                     "duration 3.0s is an outlier (low) vs fleet median 30.0s",
+                     "total messages 300 is a 60.4σ outlier (low) vs fleet median 2,985"]),
+        (100, 30, 4, ["topic count 5 topics is an outlier (high) vs fleet median 1 topics"]),
+    ])
+    def test_says_which_way_a_bag_is_off(self, hz, sec, extra_topics, said):
+        """Would catch: a slow topic called faster, or a measure that is never compared."""
+        def meta(hz, sec=30, extra=0):
+            topics = [TopicInfo("/imu", "sensor_msgs/msg/Imu", hz * sec, hz)]
+            topics += [TopicInfo(f"/t{i}", "std_msgs/msg/String", 1) for i in range(extra)]
+            return BagMetadata(Path("x"), "mcap", sec, 0, sec * 10**9, hz * sec + extra, topics)
+
+        fleet = [(f"{x}.mcap", meta(x)) for x in (98, 99, 100, 101)] + [("again.mcap", meta(100))]
+        report = detect_fleet_anomalies([*fleet, ("odd.mcap", meta(hz, sec, extra_topics))])
+        assert [(i.bag, i.message) for i in report.issues] == [("odd.mcap", text) for text in said]
+        [ranked] = report.ranking
+        assert (ranked.bag_path, ranked.score, len(ranked.reasons)) == ("odd.mcap", len(said), len(said))
+
 
 # ---------------------------------------------------------------------------
 # Integration through run_qc
@@ -176,3 +202,23 @@ class TestRunQCIntegration:
         import json
         parsed = json.loads(report.to_json())
         assert isinstance(parsed["anomaly_ranking"], list)
+
+
+class TestWhatCountsAsAnOutlier:
+    """The fleet's own spread decides, but never for a difference under 5%."""
+
+    def test_one_short_bag_among_identical_ones(self):
+        # Would catch: three bags of 10 s and one of 2 s giving "no
+        # anomalies": when most are identical there is no spread to divide
+        # by, and the fallback's cutoff can't be reached with four bags.
+        assert list(_outliers([10.0, 10.0, 10.0, 2.0])) == [3]
+
+    def test_a_difference_nobody_can_see_is_not_one(self):
+        # Would catch: "10.0 Hz is a 7.1σ outlier vs fleet median 10.0 Hz":
+        # recorders with a stable clock differ in the fourth decimal.
+        assert _outliers([10.0, 10.0001, 9.9999, 10.0, 10.002]) == {}
+        assert _outliers([10.0, 10.0, 10.0, 10.001]) == {}
+
+    def test_an_outlier_from_zero(self):
+        # Control: a relative difference from a median of 0 doesn't divide by it.
+        assert _outliers([0.0, 0.0, 0.0, 4.0]) == {3: ("an outlier", "others 0")}

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 
@@ -23,8 +24,10 @@ from typer.testing import CliRunner
 
 from resurrector.cli.main import app
 from resurrector.core.export import EXPORT_FORMATS
+from resurrector.core.invocation import command_line
 from resurrector.core.sync import SYNC_METHODS
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.indexer import BagIndex
 
 # chmod 000 doesn't stop root, and Windows ignores it.
 needs_posix_permissions = pytest.mark.skipif(
@@ -106,7 +109,7 @@ def test_scan_names_a_file_that_isnt_mcap(tmp_path):
     (tmp_path / "fake.mcap").write_text("junk")
     result = _run("scan", tmp_path / "fake.mcap", "--db", tmp_path / "index.db")
     _assert_one_line_error(
-        result, "Error indexing fake.mcap: it isn't an MCAP file, or it was cut off mid-write")
+        result, "Error indexing fake.mcap: it isn't an MCAP file")
 
 
 def test_scan_folder_with_one_bad_bag(tmp_path, good_bag):
@@ -179,11 +182,11 @@ def test_open_bag_says_permission_denied(tmp_path, good_bag):
 
 def test_open_bag_on_a_file_too_short_to_be_an_mcap(tmp_path):
     # Control: the reader's seek past the start of a short file is an
-    # OSError (EINVAL) too, and keeps the not-an-MCAP wording.
+    # OSError (EINVAL) too, and says the file was cut off.
     short = tmp_path / "short.mcap"
     short.write_bytes(b"\x89MCAP0\r\n")
     line = _assert_one_line_error(_run("info", short), "Can't read")
-    assert "it isn't an MCAP file, or it was cut off mid-write" in line
+    assert "cut off or damaged, or is still being recorded" in line and "mcap recover" in line
 
 
 @pytest.fixture
@@ -253,22 +256,28 @@ def test_a_locked_folder_is_not_a_failed_bag(tmp_path, good_bag, with_bag):
 @needs_posix_permissions
 def test_health_reports_the_readable_bags_and_exits_1(folder_with_a_locked_bag):
     # Health exits 1 when any bag can't be read (as for a bag that isn't an
-    # MCAP), but the readable one still gets its report.
+    # MCAP), but the readable one still gets its report. Would also catch
+    # the unreadable one left out of the JSON, which then looks complete.
     result = _run("health", folder_with_a_locked_bag, "--format", "json")
     assert result.exit_code == 1, result.output
     assert len(_skipped_lines(result)) == 2, result.stderr
     import json
 
-    assert list(json.loads(result.stdout)) == [str((folder_with_a_locked_bag / "good.mcap").resolve())]
+    good, locked = (str((folder_with_a_locked_bag / name).resolve()) for name in ("good.mcap", "locked.mcap"))
+    bags = json.loads(result.stdout)
+    assert set(bags) == {good, locked}
+    assert bags[good]["score"] == 100 and "error" not in bags[good]
+    assert bags[locked]["score"] is None and "permission denied" in bags[locked]["error"]
 
 
 @needs_posix_permissions
 def test_index_frames_goes_on_past_an_unreadable_bag(folder_with_a_locked_bag, tmp_path, monkeypatch):
-    from resurrector.core.vision import FrameSearchEngine
+    from resurrector.core.vision import FrameSearchEngine, TopicIndexResult
 
     db = tmp_path / "index.db"
     assert _run("scan", folder_with_a_locked_bag, "--db", db).exit_code == 0
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", lambda self, bag_id, bag_path, **kw: 5)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics",
+                        lambda self, bag_id, bag_path, **kw: [TopicIndexResult("/cam", indexed=5, sampled=5)])
     result = _run("index-frames", folder_with_a_locked_bag, "--db", db)
     assert result.exit_code == 0, result.output
     assert len(_skipped_lines(result)) == 2, result.stderr
@@ -297,13 +306,20 @@ def test_watch_names_an_unreadable_bag_once_and_indexes_it_when_readable(
     # the warning repeated on every check.
     locked = folder_with_a_locked_bag / "locked.mcap"
     _stop_after_polls(monkeypatch, 4, between=lambda n: n == 2 and locked.chmod(0o644))
-    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0")
+    result = _run("watch", folder_with_a_locked_bag, "--db", tmp_path / "index.db", "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Traceback" not in result.output
-    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.0s.") == 1
-    assert result.stderr.count("sub: permission denied. Trying again every 0.0s.") == 1
+    assert result.stderr.count("locked.mcap: permission denied. Trying again every 0.1s.") == 1
+    assert result.stderr.count("sub: permission denied. Trying again every 0.1s.") == 1
     assert "New bag detected: locked.mcap" in result.stdout
     assert "Stopped watching." in result.stdout
+
+
+@pytest.mark.parametrize("interval", ["0", "0.01", "-1", "nan", "inf"])
+def test_watch_needs_a_pause_between_checks(tmp_path, interval):
+    # Would catch: --interval 0 reading the folder over and over, on a whole core.
+    r = _run("watch", tmp_path, "--interval", interval)
+    assert r.exit_code == 2 and "isn't between 0.1 and 86400 seconds" in r.stderr
 
 
 def test_watch_indexes_the_bags_already_in_the_folder(tmp_path, good_bag, monkeypatch):
@@ -353,16 +369,90 @@ def test_watch_indexes_a_bag_that_failed_once_it_is_complete(tmp_path, good_bag,
             bag.write_bytes(full)
 
     _stop_after_polls(monkeypatch, 5, between=record)
-    result = _run("watch", folder, "--db", db, "--interval", "0")
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
     assert result.exit_code == 0, result.output
     assert "Indexing existing bag 1 of 1: recording.mcap" in result.stdout
-    assert "cut off mid-write" in result.stdout
+    assert "it was cut off or damaged, or is still being recorded" in result.stdout
     # Checks 1 and 2 saw it change; check 3 saw it settled; check 4 left it be.
     assert result.stdout.count("Bag changed, indexing it again: recording.mcap") == 1
     index = BagIndex(db)
     try:
         indexed = index.get_bag_by_path(bag.resolve())
         assert indexed is not None and indexed["health_score"] is not None
+    finally:
+        index.close()
+
+
+def _other_program_opens(db) -> None:
+    """Another process opens the index to write; raises if it can't."""
+    done = subprocess.run(
+        [sys.executable, "-c", "import duckdb, sys; duckdb.connect(sys.argv[1]).close()", str(db)],
+        capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("command", ["watch", "scan"])
+def test_other_programs_can_use_the_index_meanwhile(command, tmp_path, good_bag, monkeypatch):
+    # Would catch: watch holding the index for as long as it runs, and scan
+    # while it reads a bag, so the dashboard and every other command said it
+    # was busy for minutes or days.
+    from resurrector.core.bag_frame import BagFrame
+
+    db = tmp_path / "index.db"
+    during = []
+
+    def meanwhile(*args):
+        _other_program_opens(db)
+        during.append(args)
+
+    report = BagFrame.health_report
+
+    def reading_a_bag(self, *args, **kwargs):
+        meanwhile("reading")
+        return report(self, *args, **kwargs)
+
+    monkeypatch.setattr(BagFrame, "health_report", reading_a_bag)
+    if command == "watch":
+        _stop_after_polls(monkeypatch, 2, between=meanwhile)
+    result = _run(command, good_bag.parent, "--db", db)
+    assert result.exit_code == 0, result.output
+    assert len(during) == (2 if command == "watch" else 1), result.output
+
+
+def test_watch_tries_again_when_the_index_was_busy(tmp_path, good_bag, monkeypatch):
+    # Would catch: a bag that settled while a dataset export had the index
+    # never being indexed, because watch marks each version of it as tried.
+    import resurrector.cli.main as cli
+    from resurrector.ingest.indexer import BagIndex
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    db = tmp_path / "index.db"
+    monkeypatch.setattr(cli, "_INDEX_WRITE_WAIT_SEC", 0.0)
+    holder = None
+
+    def between(n):
+        nonlocal holder
+        if n == 1:
+            shutil.copy(good_bag, folder / "new.mcap")
+        elif n == 2:  # the next check finds it settled, and the index taken
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import duckdb, sys; c = duckdb.connect(sys.argv[1]); "
+                                       "print('ready', flush=True); sys.stdin.read()", str(db)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            assert holder.stdout.readline().strip() == "ready"
+        elif n == 3:
+            holder.stdin.close()
+            holder.wait()  # with a timeout it would poll with the sleep this test counts
+
+    _stop_after_polls(monkeypatch, 6, between=between)
+    result = _run("watch", folder, "--db", db, "--interval", "0.1")
+    assert result.exit_code == 0, result.output
+    assert result.stderr.count("Can't write to the index: ") == 1
+    assert result.stdout.count("Indexed: ") == 1
+    index = BagIndex(db)
+    try:
+        assert index.get_bag_by_path((folder / "new.mcap").resolve())["health_score"] is not None
     finally:
         index.close()
 
@@ -493,7 +583,10 @@ def test_setup_logging_failure_leaves_logger_as_it_was(tmp_path):
 
 @pytest.fixture
 def db(tmp_path):
-    return tmp_path / "index.db"
+    """An index with nothing in it."""
+    db = tmp_path / "index.db"
+    BagIndex(db).close()
+    return db
 
 
 def _create(db, name="ds1"):
@@ -510,21 +603,36 @@ def test_dataset_create_twice(db):
     assert f"resurrector dataset list --db {db}" in line
 
 
+def test_dataset_names_that_differ_in_case(db, good_bag):
+    # Would catch: "Choose a name that differs in more than upper and lower case.. Choose another name;"
+    _create(db, "pick")
+    line = _assert_one_line_error(_run("dataset", "create", "PICK", "--db", db),
+                                  "There is a dataset 'pick' already, and on macOS and Windows 'PICK' would export to the "
+                                  "same folder. Choose another name; ")
+    assert line.count("Choose") == 1 and ".." not in line
+    assert _run("dataset", "add-version", "pick", "v1", "-b", good_bag, "--db", db).exit_code == 0
+    line = _assert_one_line_error(_run("dataset", "add-version", "pick", "V1", "-b", good_bag, "--db", db),
+                                  "Dataset 'pick' has a version 'v1' already, and on macOS and Windows 'V1' would export to "
+                                  "the same folder. Choose another version string; ")
+    assert line.count("Choose") == 1 and ".." not in line
+
+
 def test_add_version_to_unknown_dataset(db, good_bag):
     # Would catch: KeyError traceback "Dataset 'nosuch' not found. Create it first."
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
     # Would catch: hints without --db, which created 'nosuch' in the
     # default index while this add-version kept failing on --db's.
-    assert f"resurrector dataset create --db {db} nosuch" in line
+    assert f"resurrector dataset create nosuch --db {db}" in line
     assert f"resurrector dataset list --db {db}" in line
 
 
 def test_dataset_hints_quote_the_db_path(tmp_path, good_bag):
     db = tmp_path / "my db [1].db"
+    BagIndex(db).close()
     result = _run("dataset", "add-version", "nosuch", "1.0", "-b", good_bag, "--db", db)
     line = _assert_one_line_error(result, "Dataset 'nosuch' not found")
-    assert f"resurrector dataset create --db '{db}' nosuch" in line
+    assert f"resurrector dataset create nosuch --db '{db}'" in line
 
 
 def test_add_version_unknown_dataset_with_a_leading_dash(db, good_bag):
@@ -607,6 +715,7 @@ def test_dataset_export_with_a_moved_bag(db, good_bag, tmp_path):
     result = _run("dataset", "export", "ds1", "1.0", "-o", tmp_path / "out", "--db", db)
     line = _assert_one_line_error(result, "Export failed: Bag file not found")
     assert "moved.mcap" in line and "resurrector dataset add-version" in line
+    assert f"`{command_line('scan', '--db', str(db))}` on its new folder" in line
 
 
 def test_dataset_export_with_a_bag_that_isnt_mcap(db, good_bag, tmp_path):
@@ -616,11 +725,14 @@ def test_dataset_export_with_a_bag_that_isnt_mcap(db, good_bag, tmp_path):
     junk.write_text("junk")
     _create(db)
     args = ("dataset", "add-version", "ds1", "1.0", "-b", good_bag, "-b", junk, "--db", db)
+    _assert_one_line_error(_run(*args), f"Can't read {junk}: it isn't an MCAP file")
+    # A bag that breaks after the version was made.
+    shutil.copy(good_bag, junk)
     assert _run(*args).exit_code == 0
+    junk.write_text("junk")
     result = _run("dataset", "export", "ds1", "1.0", "-o", tmp_path / "out", "--db", db)
-    line = _assert_one_line_error(
-        result, f"Export failed: Can't read {junk}: it isn't an MCAP file, or it was cut off")
-    assert f"resurrector dataset add-version --db {db}" in line
+    line = _assert_one_line_error(result, "junk.mcap has changed since version")
+    assert "add a new version" in line
     assert not (tmp_path / "out").exists()
 
 
@@ -661,10 +773,11 @@ INDEX_COMMANDS = {
 
 
 @pytest.mark.parametrize("command", INDEX_COMMANDS)
-def test_index_held_by_another_process(command, held_index, good_bag):
+def test_index_held_by_another_process(command, held_index, good_bag, monkeypatch):
     # Would catch: duckdb's "IO Error: Could not set lock on file ...
     # Conflicting lock is held" ending in a traceback, in every command
     # that opens the index.
+    monkeypatch.setattr("resurrector.cli.main._INDEX_WAIT_SEC", 0.1)
     db, pid = held_index
     result = _run(*INDEX_COMMANDS[command](good_bag), "--db", db)
     line = _assert_one_line_error(result, f"Can't open the index {db}: another process")
@@ -686,7 +799,7 @@ def test_db_under_a_file(tmp_path):
     # The index's folder can't be created (OSError from mkdir, before duckdb).
     (tmp_path / "notes").write_text("a file")
     db = tmp_path / "notes" / "index.db"
-    result = _run("dataset", "list", "--db", db)
+    result = _run("dataset", "create", "ds1", "--db", db)
     _assert_one_line_error(result, f"Can't open the index {db}: part of that path is a file")
 
 
@@ -716,7 +829,7 @@ def test_search_frames_with_nothing_indexed_skips_clip(extra, db, monkeypatch):
     monkeypatch.setattr(vision, "CLIPEmbedder", _NoClip)
     result = _run("search-frames", "person walking", "--db", db, *extra)
     line = _assert_one_line_error(result, "No bags have CLIP frame embeddings yet")
-    assert "resurrector index-frames <bag-path> --db" in line
+    assert "resurrector index-frames --db" in line
     assert str(db) in line
     assert result.stdout == ""
 
@@ -725,11 +838,9 @@ def test_search_frames_with_nothing_indexed_skips_clip(extra, db, monkeypatch):
 def test_search_frames_with_no_clip_backend(extra, db, monkeypatch):
     # Would catch: the ImportError for a missing [vision] extra ending in a
     # traceback when the index has frames (indexed by another install).
-    # Both backends blocked, so CLIPEmbedder raises its own message.
     from resurrector.ingest.indexer import BagIndex
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
-    monkeypatch.setitem(sys.modules, "openai", None)
     monkeypatch.setattr(BagIndex, "count_frame_embeddings", lambda self, bag_id=None: 3)
     result = _run("search-frames", "person", "--db", db, *extra)
     assert result.exit_code == 1, result.output
@@ -737,7 +848,6 @@ def test_search_frames_with_no_clip_backend(extra, db, monkeypatch):
     assert "Traceback" not in result.output
     assert result.stderr.startswith("Semantic search needs the [vision] extra")
     assert "rosbag-resurrector[vision]" in result.stderr
-    assert "rosbag-resurrector[vision-openai]" in result.stderr
 
 
 def test_index_frames_missing_path(db, tmp_path):
@@ -752,18 +862,18 @@ def test_index_frames_with_a_relative_path(tmp_path, good_bag, monkeypatch):
     # Would catch: "Bag not indexed: good.mcap. Run 'resurrector scan'
     # first" (exit 0) right after `resurrector scan good.mcap`: scan stores
     # the absolute path, and index-frames looked up the path as typed.
-    from resurrector.core.vision import FrameSearchEngine
+    from resurrector.core.vision import FrameSearchEngine, TopicIndexResult
 
     monkeypatch.chdir(good_bag.parent)
     db = tmp_path / "index.db"
     assert _run("scan", good_bag.name, "--db", db).exit_code == 0
     indexed = []
 
-    def fake_index_bag(self, bag_id, bag_path, **kwargs):
+    def fake_index_topics(self, bag_id, bag_path, **kwargs):
         indexed.append(bag_path)
-        return 7
+        return [TopicIndexResult("/cam", indexed=7, sampled=7)]
 
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", fake_index_bag)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", fake_index_topics)
     result = _run("index-frames", good_bag.name, "--db", db)
     assert result.exit_code == 0, result.output
     assert "Bag not indexed" not in result.output
@@ -777,18 +887,60 @@ def test_index_frames_on_a_bag_that_wasnt_scanned(db, good_bag, monkeypatch):
     from resurrector.core.vision import FrameSearchEngine
 
     def never(self, *args, **kwargs):
-        raise AssertionError("index_bag called for a bag that isn't in the index")
+        raise AssertionError("index_topics called for a bag that isn't in the index")
 
-    monkeypatch.setattr(FrameSearchEngine, "index_bag", never)
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", never)
     line = _assert_one_line_error(_run("index-frames", good_bag, "--db", db), "Bag not indexed: good.mcap")
-    assert f"Run resurrector scan {good_bag} --db {db} first" in line
+    assert f"Run {command_line('scan', str(good_bag), '--db', str(db))} first" in line
+
+
+def test_index_frames_says_why_a_bag_isnt_indexed(tmp_path, good_bag, db, monkeypatch):
+    # Would catch: "Bag not indexed: cut.mcap. Run resurrector scan FOLDER first.", right after a
+    # scan that couldn't index it.
+    from resurrector.core.vision import FrameSearchEngine
+
+    monkeypatch.setattr(FrameSearchEngine, "index_topics", lambda self, *a, **kw: [])
+    folder = tmp_path / "bags"
+    folder.mkdir()
+    shutil.copy(good_bag, folder / "good.mcap")
+    (folder / "cut.mcap").write_bytes(good_bag.read_bytes()[:5000])
+    assert _run("scan", folder, "--db", db).exit_code == 0
+    r = _run("index-frames", folder, "--db", db)
+    assert "Bag not indexed" not in r.output and "scan" not in r.stderr
+    assert "cut.mcap: it was cut off or damaged" in r.stderr and "mcap recover" in r.stderr
 
 
 def test_tag_on_a_bag_that_wasnt_scanned(db, good_bag):
     # Would catch: "Run 'resurrector scan' first" on stdout, without the
     # path or the --db this command used.
     line = _assert_one_line_error(_run("tag", good_bag, "--db", db), "Bag not found in index")
-    assert f"Run resurrector scan {good_bag} --db {db} first" in line
+    assert f"Run {command_line('scan', str(good_bag), '--db', str(db))} first" in line
+
+
+@pytest.mark.parametrize("command", [["tag", "--add", "a:b"], ["index-frames"]])
+def test_the_scan_a_hint_suggests_runs_as_pasted(command, good_bag, tmp_path, monkeypatch):
+    # Would catch: "Run resurrector scan -dash.mcap first" (the ./ typed was
+    # dropped, so it's read as options) and a bare resurrector, which may be
+    # another install or not on PATH.
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(good_bag, "-dash.mcap")
+    BagIndex("./-my.db").close()
+    line = _assert_one_line_error(_run(*command, "./-dash.mcap", "--db", "./-my.db"), "scan")
+    suggested = line.partition("Run ")[2].partition(" first")[0]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([os.getcwd(), *sys.path])}
+    r = subprocess.run(suggested, shell=True, cwd="/", env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "Indexed 1 of 1 bag(s)" in r.stdout, r.stdout + r.stderr
+    assert _run("tag", "./-dash.mcap", "--db", "./-my.db").exit_code == 0
+
+
+def test_tag_on_a_path_that_isnt_there(db, good_bag, tmp_path):
+    # Would catch: a mistyped bag answered with "Run resurrector scan typo.mcap", which then fails.
+    bag = shutil.copy(good_bag, tmp_path / "run.mcap")
+    assert _run("scan", bag, "--db", db).exit_code == 0
+    _assert_one_line_error(_run("tag", tmp_path / "rum.mcap", "--db", db), f"Bag file not found: {tmp_path}/rum.mcap")
+    os.remove(bag)  # one the index holds keeps its tags, there or not
+    r = _run("tag", bag, "--add", "task:pick", "--db", db)
+    assert r.exit_code == 0 and "Current tags: task:pick" in r.stdout
 
 
 def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):
@@ -804,3 +956,23 @@ def test_health_json_on_stdout_is_valid_at_any_width(tmp_path, good_bag):
     result = CliRunner().invoke(app, ["health", str(bag), "--format", "json"], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
     assert list(json.loads(result.stdout)) == [str(bag)]
+
+
+@pytest.mark.parametrize("typed, option, other", [
+    (["--sync", "-f", "csv"], "--sync", "-f"),  # was "unexpected extra argument (csv)"
+    (["-o", "--overwrite"], "-o", "--overwrite"),  # was an export to a folder named --overwrite
+    (["-o", "--format=csv"], "-o", "--format=csv"),
+])
+def test_an_option_typed_without_its_value(typed, option, other, good_bag, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = _run("export", good_bag, "-t", "/imu/data", *typed)
+    assert r.exit_code == 2 and f"{option}: it needs a value, and {other} is another option" in r.output
+    assert [p.name for p in tmp_path.iterdir()] == []
+
+
+def test_a_value_can_look_like_an_option(good_bag, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert _run("export", good_bag, "-t", "/imu/data", "-o", "-out").exit_code == 0
+    assert _run("export", good_bag, "-t", "/imu/data", "--output=--overwrite").exit_code == 0
+    assert {"-out", "--overwrite"} <= {p.name for p in tmp_path.iterdir()}
+    assert "can't be negative" in _run("report", good_bag, "--start", "-1", "--end", "2", "-o", "x.html").output

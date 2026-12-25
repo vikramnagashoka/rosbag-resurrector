@@ -23,20 +23,23 @@ Two functions come out of the same generated reads:
   bytes past ``LIST_MAX`` elements; ``uint8[]``/``byte[]``/``char[]`` as
   ``bytes``; arrays of strings or messages as lists.
 - :func:`compile_row_decoder` returns the flat row ``iter_chunks`` builds
-  from that dict (dotted keys, numeric lists of up to 20 values expanded to
-  ``field.0``, ``field.1`` ..., everything else that ``_flatten_dict``
-  skips left out, same key order), without building the dict first.
+  from that dict (dotted keys, numeric lists of up to ``ROW_LIST_MAX``
+  values expanded to ``field.0``, ``field.1`` ..., everything else that
+  ``flatten_into`` skips left out, same key order), without building the
+  dict first.
 
 The definition comes from the bag file, so it's untrusted input. Names
 from it reach the generated source only through ``repr()`` (type names
 must also match a strict identifier pattern), so a crafted definition
-can't inject code; array sizes and empty element types are bounded so it
-can't make a decoder loop without consuming bytes either.
+can't inject code; array sizes are bounded by the message's own bytes so it
+can't make a decoder loop without consuming any either.
 
 Wire format: CDR little-endian (XCDR1), the encoding every common ROS 2
 middleware writes. Alignment is relative to the byte after the 4-byte
 encapsulation header, and a sequence's elements are aligned only if it has
-any (as Fast-CDR writes them and mcap_ros2 reads them). Other encodings
+any (as Fast-CDR writes them and mcap_ros2 reads them). A type without fields
+(``std_msgs/Empty``) is one byte of padding, wherever it stands: ROS 2 gives
+its struct a dummy member. Other encodings
 raise, and the parser turns that into a ``_parse_error`` placeholder.
 """
 
@@ -49,9 +52,11 @@ from typing import Any, Callable
 
 import numpy as np
 
-LIST_MAX = 64
-ROW_LIST_MAX = 20           # _flatten_dict expands numeric lists up to this length
+ROW_LIST_MAX = 128          # a row holds numeric lists of up to this many values
+LIST_MAX = ROW_LIST_MAX     # past it, iter_messages() gives a NumPy view instead of a list
+COVARIANCE_MAX = 20         # a 6x6 covariance would add 36 columns nobody plots
 MAX_ARRAY_LEN = 10_000_000  # past this a length prefix is corrupt, not data
+FIELD_LESS_MAX = 8          # the bytes of a message without fields: header, padding byte, padding
 
 # name: (struct code, size)
 _PRIMITIVES = {
@@ -70,14 +75,31 @@ _NUMPY = {"b": "<i1", "B": "<u1", "?": "?", "h": "<i2", "H": "<u2", "i": "<i4",
 _BUILTIN_TYPES = {
     "builtin_interfaces/Time": "int32 sec\nuint32 nanosec\n",
     "builtin_interfaces/Duration": "int32 sec\nuint32 nanosec\n",
+    "std_msgs/Empty": "",
+}
+
+# ROS 1's own primitives (:mod:`resurrector.ingest.ros1msg`), in ROS 2 terms.
+_ROS1_TYPES = {
+    "time": "builtin_interfaces/Time", "duration": "builtin_interfaces/Duration", "byte": "int8",
 }
 
 _FIELD_TYPE = re.compile(r"([A-Za-z_][\w/]*)(?:<=\d+)?(\[(<=)?(\d*)\])?")
 _SEPARATOR = re.compile(r"^=+\s*$", re.M)
 
 
+def row_list_max(field: str) -> int:
+    """How long a numeric list named ``field`` may be and still become
+    columns (``field.0``, ``field.1`` ...)."""
+    return COVARIANCE_MAX if field.endswith("covariance") else ROW_LIST_MAX
+
+
 class UnsupportedSchema(ValueError):
-    """The definition uses something this compiler can't decode."""
+    """The definition uses something this compiler can't decode. ``missing``
+    is the type it uses without defining it, when that's why."""
+
+    def __init__(self, why: str, missing: str | None = None):
+        super().__init__(why)
+        self.missing = missing
 
 
 class CDRDecodeError(ValueError):
@@ -94,7 +116,7 @@ class _Field:
 
 def _normalize(name: str, package: str = "") -> str:
     parts = name.split("/")
-    if len(parts) == 3 and parts[1] == "msg":
+    if len(parts) == 3 and parts[1] in ("msg", "srv", "action"):  # srv: pkg/srv/Go_Request
         return f"{parts[0]}/{parts[2]}"
     if len(parts) == 2:
         return name
@@ -132,8 +154,19 @@ def referenced_types(type_name: str, body: str) -> list[str]:
     return [f.base for f in fields if f.base not in _PRIMITIVES and f.base != "string"]
 
 
-def parse_definitions(type_name: str, text: str) -> dict[str, list[_Field]]:
-    """``{"pkg/Type": [fields]}`` for the main type and every type it uses."""
+def has_fields(type_name: str, body: str) -> bool:
+    """Whether ``body`` (as :func:`referenced_types` takes it) lists any field.
+    True for one that can't be read, so that compiling it says why."""
+    try:
+        return bool(parse_definitions(type_name, body)[_normalize(type_name)])
+    except UnsupportedSchema:
+        return True
+
+
+def parse_definitions(type_name: str, text: str, ros1: bool = False) -> dict[str, list[_Field]]:
+    """``{"pkg/Type": [fields]}`` for the main type and every type it uses.
+    ``ros1`` reads a ``ros1msg`` definition, whose ``time``, ``duration`` and
+    ``byte`` come back as the ROS 2 types that hold the same values."""
     raw = split_definitions(type_name, text)
     for name, body in _BUILTIN_TYPES.items():
         raw.setdefault(name, body)
@@ -146,6 +179,8 @@ def parse_definitions(type_name: str, text: str) -> dict[str, list[_Field]]:
             line = line.split("#", 1)[0].strip()
             if not line:
                 continue
+            if line == "---":
+                raise UnsupportedSchema(f"{name}: it's a service or action definition, not a message's")
             tokens = line.split()
             if len(tokens) < 2 or "=" in tokens[1] or (len(tokens) > 2 and tokens[2].startswith("=")):
                 continue  # a constant, not a field
@@ -154,6 +189,8 @@ def parse_definitions(type_name: str, text: str) -> dict[str, list[_Field]]:
             if not m:
                 raise UnsupportedSchema(f"{name}: can't read field type {ftype!r}")
             base = m.group(1)
+            if ros1:
+                base = _ROS1_TYPES.get(base, base)
             if base == "wstring":
                 raise UnsupportedSchema(f"{name}.{fname}: wstring is not supported")
             if base not in _PRIMITIVES and base != "string":
@@ -185,13 +222,15 @@ class _Gen:
 
     ``mode`` is "nested" (decode everything, for ``iter_messages``), "row"
     (skip what a row leaves out: arrays of strings or messages, numeric
-    arrays past 20 values, byte blobs) or "skip" (decode nothing, just move
+    arrays past :func:`row_list_max`, byte blobs) or "skip" (decode nothing, just move
     the offset past one value; for elements of skipped arrays).
     """
 
     def __init__(self, defs: dict[str, list[_Field]], env: dict, counter: list[int],
                  mode: str = "nested"):
         self.mode = mode
+        self.path: list[str] = []    # the field being read, from the message down
+        self.grows: list[str] = []   # the fields :meth:`note` covers
         self.defs = defs
         self.env = env
         self.counter = counter
@@ -208,6 +247,14 @@ class _Gen:
         name = self.fresh(prefix)
         self.env[name] = value
         return name
+
+    def note(self, count: str) -> str:
+        """A statement keeping how long this field got in ``seen``, for a row
+        that leaves it out."""
+        name = ".".join(self.path)
+        if name not in self.grows:
+            self.grows.append(name)
+        return f"if {count} > seen.get({name!r}, 0): seen[{name!r}] = {count}"
 
     # -- alignment -------------------------------------------------------
     def align(self, a: int) -> None:
@@ -267,13 +314,17 @@ class _Gen:
         self.unknown()
 
     def skip_loop(self, base: str, count: str) -> None:
-        if base != "string" and not self.defs.get(base):
-            raise UnsupportedSchema(f"array of field-less type {base}")
         self.flush()
+        self.bound_loop(count)
         elem = _skip_function(base, self.defs, self.env, self.counter)
         self.lines.append(f"for _ in range({count}):")
         self.lines.append(f"    o = {elem}(b, o, L)")
         self.unknown()
+
+    def bound_loop(self, count: str) -> None:
+        """Every element takes a byte or more, so a count past the message's end
+        is corrupt. Checked up front: the elements themselves may not read any."""
+        self.lines.append(f"if o + {count} > L: raise E('array runs past the message')")
 
     def flush(self) -> None:
         if not self.run:
@@ -296,13 +347,21 @@ class _Gen:
     # -- fields ------------------------------------------------------------
     def struct_node(self, type_name: str) -> _Node:
         if type_name not in self.defs:
-            raise UnsupportedSchema(f"definition of {type_name} is missing")
+            raise UnsupportedSchema(f"definition of {type_name} is missing", missing=type_name)
         fields = self.defs[type_name]
+        if not fields:
+            self.skip(1, 1)
+            return ("struct", [])
         if type_name == "std_msgs/Header" and _is_standard_header(fields, self.defs):
             sec, nsec = (self.field_node(f) for f in self.defs["builtin_interfaces/Time"])
             frame_id = self.field_node(fields[1])
             return ("struct", [("stamp_sec", sec), ("stamp_nsec", nsec), ("frame_id", frame_id)])
-        return ("struct", [(f.name, self.field_node(f)) for f in fields])
+        nodes = []
+        for f in fields:
+            self.path.append(f.name)
+            nodes.append((f.name, self.field_node(f)))
+            self.path.pop()
+        return ("struct", nodes)
 
     def field_node(self, f: _Field) -> _Node:
         dropping = self.mode != "nested"   # rows don't need it
@@ -331,7 +390,7 @@ class _Gen:
                 code, size = _PRIMITIVES[f.base]
                 if f.size == 0:
                     return ("list", "[]", 0)
-                if dropping and (everything or f.size > ROW_LIST_MAX):
+                if dropping and (everything or f.size > row_list_max(f.name)):
                     self.skip(size, f.size)
                     return none
                 if f.size > LIST_MAX:
@@ -348,6 +407,8 @@ class _Gen:
         if f.base in _BLOB:
             self.lines.append(f"if o + {count} > L: raise E('sequence runs past the message')")
             if dropping:
+                if not everything:
+                    self.lines.append(self.note(count))
                 self.lines.append(f"o += {count}")
                 self.unknown()
                 return none
@@ -367,12 +428,13 @@ class _Gen:
                 return none
             out = self.fresh("v")
             if dropping:
-                # Rows expand only lists of up to ROW_LIST_MAX numbers.
+                # A longer list gives this row no columns.
                 self.lines += [
                     f"if {count}:",
                     f"    {align}",
-                    f"    if {count} > {ROW_LIST_MAX}:",
+                    f"    if {count} > {row_list_max(f.name)}:",
                     f"        {bounds}",
+                    f"        {self.note(count)}",
                     f"        {out} = ()",
                     "    else:",
                     f"        {out} = unpack_from('<%d{code}' % {count}, b, o)",
@@ -397,6 +459,8 @@ class _Gen:
             self.unknown()
             return ("list", out, None)
         if dropping:
+            if not everything:
+                self.lines.append(self.note(count))
             self.skip_loop(f.base, count)
             return none
         return ("opaque", self.loop(f, count))
@@ -423,11 +487,8 @@ class _Gen:
 
     def loop(self, f: _Field, count: str) -> str:
         """An array of strings or messages, decoded element by element."""
-        if f.base != "string" and not self.defs.get(f.base):
-            # Each element must consume bytes, or a count from the data
-            # could spin the loop without ever running out of message.
-            raise UnsupportedSchema(f"array of field-less type {f.base}")
         self.flush()
+        self.bound_loop(count)
         elem = _element_function(f.base, self.defs, self.env, self.counter)
         out = self.fresh("v")
         self.lines += [
@@ -475,17 +536,18 @@ def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
                 continue
             _render_row(child, f"{prefix}.{key}" if prefix else key, out)
     elif kind == "scalar":
-        out.append(f"row[{prefix!r}] = {node[1]}")
+        key = "msg.timestamp_ns" if prefix == "timestamp_ns" else prefix
+        out.append(f"row[{key!r}] = {node[1]}")
     elif kind == "list":
         expr, n = node[1], node[2]
         if n is not None:
-            if n <= ROW_LIST_MAX:
+            if n <= row_list_max(prefix):
                 out.extend(f"row[{prefix + '.' + str(i)!r}] = {expr}[{i}]" for i in range(n))
         else:
+            # field_node already emptied a list that's too long for a row
             out += [
-                f"if len({expr}) <= {ROW_LIST_MAX}:",
-                f"    for i, x in enumerate({expr}):",
-                f"        row[{prefix!r} + '.' + str(i)] = x",
+                f"for i, x in enumerate({expr}):",
+                f"    row[{prefix!r} + '.' + str(i)] = x",
             ]
     # opaque values stay out of rows
 
@@ -553,17 +615,20 @@ def compile_decoder(type_name: str, definition: str | bytes) -> Callable[[bytes]
     Compiled once per (type, definition) and cached. Raises
     :class:`UnsupportedSchema` if the definition can't be decoded; the
     function itself raises :class:`CDRDecodeError` (or ``struct.error``)
-    on bytes that don't fit.
+    on bytes that don't fit. ``has_fields`` on it is False for a definition
+    without fields, whose messages hold nothing (``{}``).
     """
     return _compiled(type_name, definition)[0]
 
 
-def compile_row_decoder(type_name: str, definition: str | bytes) -> Callable[[bytes, int], dict]:
-    """``f(cdr_bytes, timestamp_ns) -> row``: the flat row ``iter_chunks``
-    makes from :func:`compile_decoder`'s dict, built directly.
+def compile_row_decoder(type_name: str, definition: str | bytes) -> Callable[..., dict]:
+    """``f(cdr_bytes, timestamp_ns, seen=None) -> row``: the flat row
+    ``iter_chunks`` makes from :func:`compile_decoder`'s dict, built directly.
 
     ``row`` starts with ``timestamp_ns`` and has the same keys, values and
     key order as ``{"timestamp_ns": ts}`` filled by ``_flatten_dict``.
+    ``seen`` is a dict that gets the longest length of each variable-length
+    field a row left out; ``grows`` on the function names all it could.
     """
     return _compiled(type_name, definition)[1]
 
@@ -588,18 +653,15 @@ def _compiled(type_name: str, definition: str | bytes) -> tuple[Callable, Callab
 def _compile(type_name: str, text: str) -> tuple[Callable, Callable]:
     defs = parse_definitions(type_name, text)
     main = _normalize(type_name)
-    if not defs[main]:
-        # A field-less definition (a placeholder, or std_msgs/Empty) says
-        # nothing about the bytes, so leave the message undecoded.
-        raise UnsupportedSchema(f"definition of {type_name} has no fields")
     env: dict[str, Any] = {"np": np, "unpack_from": struct.unpack_from, "E": CDRDecodeError}
     counter = [0]
     g = _Gen(defs, env, counter)
     r = _Gen(defs, env, counter, mode="row")
     try:
-        node = g.struct_node(main)
+        # Without fields there is nothing to read, not even the padding byte.
+        node = g.struct_node(main) if defs[main] else ("struct", [])
         g.flush()
-        rnode = r.struct_node(main)
+        rnode = r.struct_node(main) if defs[main] else ("struct", [])
         r.flush()
     except RecursionError:
         raise UnsupportedSchema(f"{type_name} contains itself") from None
@@ -612,7 +674,7 @@ def _compile(type_name: str, text: str) -> tuple[Callable, Callable]:
     src = (
         "def decode(b):\n" + _HEAD + body + _TAIL
         + f"    return {_render_nested(node)}\n\n"
-        "def decode_row(b, ts):\n" + _HEAD + row_reads + _TAIL
+        "def decode_row(b, ts, seen=None):\n    if seen is None: seen = {}\n" + _HEAD + row_reads + _TAIL
         + "    row = {'timestamp_ns': ts}\n" + row_body + "    return row\n"
     )
     exec(compile(src, f"<ros2msg {type_name}>", "exec"), env)
@@ -620,4 +682,6 @@ def _compile(type_name: str, text: str) -> tuple[Callable, Callable]:
     decode.__doc__ = f"Decode {type_name} (generated from its embedded definition)."
     decode_row.__doc__ = f"Decode {type_name} straight to an iter_chunks row."
     decode.source = decode_row.source = src  # for debugging
+    decode.has_fields = bool(defs[main])
+    decode_row.grows = tuple(r.grows)
     return decode, decode_row
