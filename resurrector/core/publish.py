@@ -68,6 +68,7 @@ from resurrector.core.dataset_readme import has_checksum, loading_code, was_edit
 from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
 from resurrector.core.output_folder import exports_in, note_written, read_listing, settled, some
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import safe_names
 from resurrector.core.zarr_stores import store_of
 
 logger = logging.getLogger("resurrector.core.publish")
@@ -342,7 +343,8 @@ def _all_exports(dataset_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]
     topics = list(dict.fromkeys(t for part in parts for t in part.get("topics", [])))
     where = {t: ", ".join([*([some([f"`{f}`" for f in files_of[t]], 3)] if t in files_of else []),
                            *([f"columns `{columns[t]}…`"] if t in columns else [])]) for t in topics}
-    return {**parts[0], "topics": topics} if parts else {}, formats, where
+    tables = {f: topic for part in parts for f, topic in part.get("tables", {}).items()}
+    return {**parts[0], "topics": topics, "tables": tables} if parts else {}, formats, where
 
 
 def _format_of(files: Iterable[str]) -> str | None:
@@ -374,7 +376,7 @@ def _table_columns(path: Path, export_format: str) -> tuple | None:
 
 
 def _table_configs(dataset_dir: Path, files: list[str], export_format: str,
-                   splits: Iterable[str]) -> dict[str, dict[str, list[str]]]:
+                   splits: Iterable[str], tables: dict[str, str]) -> dict[str, dict[str, list[str]]]:
     """``{config name: {split: files}}``, one config per table a reader can
     load whole.
 
@@ -383,24 +385,37 @@ def _table_configs(dataset_dir: Path, files: list[str], export_format: str,
     when their columns are the same; otherwise each file is its own config.
     """
     suffix = f".{export_format}"
-    splits = set(splits)
-    by_name: dict[str, list[str]] = {}
+    split_names = safe_names(splits, flatten=lambda s: re.sub(r"\W", "_", s), quiet=True)
+    # Different topics in separate bags can have the same file name
+    # and schema. Use the original ROS topic wherever we recorded one.
+    by_topic: dict[tuple[str, str], list[str]] = {}
     for name in files:
         if name.endswith(suffix):
-            by_name.setdefault(PurePosixPath(name).stem, []).append(name)
+            key = ("topic", tables[name]) if name in tables else ("file", PurePosixPath(name).stem)
+            by_topic.setdefault(key, []).append(name)
 
-    def split_of(name: str) -> str:
-        top = name.split("/")[0]
-        return re.sub(r"\W", "_", top) if top in splits else "train"
-
-    configs: dict[str, dict[str, list[str]]] = {}
-    for stem, names in by_name.items():
+    # Key each group by its first path until the display names have been
+    # disambiguated across the whole dataset.
+    groups: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
+    for names in by_topic.values():
         columns = [_table_columns(dataset_dir / n, export_format) for n in names] if len(names) > 1 else []
         # A CSV has no types: two files can read as int and as float.
         together = len(names) == 1 or None not in columns and len(set(columns)) == 1 and export_format == "parquet"
+        if together:
+            groups[names[0]] = names
+            labels[names[0]] = PurePosixPath(names[0]).stem
+        else:
+            for name in names:
+                groups[name] = [name]
+                labels[name] = name.removesuffix(suffix).replace("/", "_")
+    config_names = safe_names(groups, flatten=labels.__getitem__, quiet=True)
+    configs: dict[str, dict[str, list[str]]] = {}
+    for first, names in groups.items():
+        files_by_split = configs[config_names[first]] = {}
         for name in names:
-            key = stem if together else name.removesuffix(suffix).replace("/", "_")
-            configs.setdefault(key, {}).setdefault(split_of(name), []).append(name)
+            split = split_names.get(name.partition("/")[0], "train")
+            files_by_split.setdefault(split, []).append(name)
     return configs
 
 
@@ -491,14 +506,14 @@ def build_dataset_card(
         fm.append(f"- {tc}")
     configs = {}
     if export_format in ("parquet", "csv"):
-        configs = _table_configs(dataset_dir, _uploaded_files(dataset_dir), export_format,
-                                 listing.get("splits") or _load_json(dataset_dir / "split_manifest.json").get("splits") or ())
+        splits = listing.get("splits") or _load_json(dataset_dir / "split_manifest.json").get("splits") or ()
+        configs = _table_configs(dataset_dir, _uploaded_files(dataset_dir), export_format, splits, listing.get("tables", {}))
         if configs:
             fm.append("configs:")
         for config_name, by_split in configs.items():
             fm += [f"- config_name: {json.dumps(config_name)}", "  data_files:"]
             for split, names in by_split.items():
-                fm += [f"  - split: {split}", "    path:", *[f"    - {json.dumps(n)}" for n in names]]
+                fm += [f"  - split: {json.dumps(split)}", "    path:", *[f"    - {json.dumps(n)}" for n in names]]
     fm += ["---", ""]
 
     # --- Body -----------------------------------------------------------
@@ -783,14 +798,37 @@ def _published_before(api: Any, repo_id: str) -> dict[str, str]:
     return files if isinstance(files, dict) else {}
 
 
+def _export_summary(path: Path) -> dict[str, Any] | None:
+    """Identify export --json reports even if the caller chose a .log or no suffix."""
+    if path.suffix.lower() != ".json":
+        # emit_json indents the payload and writes the bag key first. Avoid
+        # trying to parse arbitrary (potentially very large) data files.
+        with path.open("rb") as stream:
+            if not stream.read(32).replace(b"\r\n", b"\n").startswith(b'{\n  "bag": '):
+                return None
+    data = _load_json(path)
+    if ("files_total" in data and "format" in data and isinstance(data.get("bag"), str)
+            and isinstance(data.get("path"), str)):
+        return data
+    return None
+
+
 def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
     """The files that name a bag by its local path, as they go up: with its
     name there instead."""
-    about = [f for f in files if PurePosixPath(f).suffix in _ABOUT_SUFFIXES]
+    about = []
     names: dict[str, str] = {}
     cleaned = {}
-    for name in about:
-        if PurePosixPath(name).name == _CONFIG_FILE:
+    for name in files:
+        if PurePosixPath(name).suffix.lower() in _ABOUT_SUFFIXES:
+            about.append(name)
+        if report := _export_summary(dataset_dir / name):
+            bag = report["bag"]
+            if _bag_name(bag) != bag:
+                names[bag] = _bag_name(bag)
+            report.update(bag=_bag_name(bag), path=".")
+            cleaned[name] = json.dumps(report, indent=2).encode()
+        elif PurePosixPath(name).name == _CONFIG_FILE:
             config, paths = _config_without_paths(dataset_dir / name)
             names |= {p: _bag_name(p) for p in paths}
             cleaned[name] = config

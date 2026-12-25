@@ -85,7 +85,9 @@ def held_value_notes(
     looks just like a measured one. A value within the match tolerance of
     the topic's own time is a match, not a held one.
     """
-    near = int(min((50.0 if tolerance_ms is None else tolerance_ms) * 1e6, 2.0**62))  # inf: any time matches
+    from resurrector.core.sync import _tolerance_ns
+
+    near = _tolerance_ns("nearest", tolerance_ms)
     start_ns = int(bf.metadata.start_time_ns or 0)
     names = safe_names(topics, quiet=True)
     notes = []

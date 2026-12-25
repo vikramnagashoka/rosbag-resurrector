@@ -601,6 +601,21 @@ def many(tmp_path_factory):
 
 
 @pytest.mark.parametrize("name", ["info", "quicklook"])
+def test_full_reports_do_not_depend_on_disk_cache(name, many, tmp_path, monkeypatch):
+    """A writable report destination does not imply a writable cache or a reliable file change time."""
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
+    monkeypatch.setattr(tools.AgentCache, "put", lambda *args: None)
+    report = tmp_path / "report.json"
+    r = run(name, many, "--json", report)
+    assert r.exit_code == 0, r.exception
+    data = json.loads(report.read_text())
+    assert len(data["topics"]) == data["topics_total"] == 240
+    assert all(t["health_score"] is not None for t in data["topics"])
+    if name == "quicklook":
+        assert len(data["issues"]) == data["issues_total"] == 240
+
+
+@pytest.mark.parametrize("name", ["info", "quicklook"])
 def test_tool_payloads_fit_the_budget_as_printed(name, many):
     # Would catch: the budget measured compact while --json - prints indent 2
     # (24-32% more), so a 240-topic quicklook printed past 24,576 bytes.
@@ -729,6 +744,38 @@ def test_report_and_explain_window_refuse_an_empty_window(bags, tmp_path):
     for start, end, says in ((dur, dur + 5, "holds no time"), (float("nan"), 1.0, "finite")):
         err = tools.call("explain_window", {"bag": str(bags["a"]), "start": start, "end": end}, ctx)["error"]
         assert err["code"] == "invalid_arguments" and says in err["message"]
+
+
+@pytest.mark.parametrize("filename", [
+    "train/imu_data.parquet", "split_manifest.json", ".resurrector-export.json",
+])
+def test_export_refuses_a_summary_over_its_own_files(filename, bags, tmp_path):
+    out = tmp_path / "tables"
+    result = run("export", bags["a"], "-t", "/imu/data", "-o", out, "--split", "train=1",
+                 "--json", out / filename, "--overwrite")
+    assert result.exit_code != 0 and "conflicts with the export" in result.output
+    assert not out.exists() or not list(out.iterdir())
+
+
+@pytest.mark.parametrize("target", ["table", "hardlink", "source"])
+def test_export_refuses_a_summary_over_an_earlier_table(bags, tmp_path, target):
+    out = tmp_path / "tables"
+    assert run("export", bags["a"], "-t", "/imu/data", "-o", out).exit_code == 0
+    imu = out / "imu_data.parquet"
+    before = imu.read_bytes()
+    source = Path(bags["a"])
+    original = source.read_bytes()
+    dest = imu
+    if target == "hardlink":
+        dest = tmp_path / "alias.json"
+        dest.hardlink_to(imu)
+    elif target == "source":
+        dest = source
+    result = run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", dest)
+    reason = "is a recording" if target == "source" else "conflicts with the export"
+    assert result.exit_code != 0 and reason in result.output
+    assert source.read_bytes() == original
+    assert imu.read_bytes() == before and not (out / "joint_states.parquet").exists()
 
 
 def test_export_json_lists_only_this_runs_files(bags, tmp_path):

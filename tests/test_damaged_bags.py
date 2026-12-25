@@ -490,6 +490,7 @@ def test_the_hint_counts_the_ways_out_it_leaves_out(tmp_path):
 def test_a_damaged_bag_is_read_through_once(tmp_path, monkeypatch):
     """Would catch: 1.5 s for each question about a damaged 57 MB bag, and minutes for a big
     one, where a good bag's second answer is instant."""
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: 123)
     path = write_bag(tmp_path / "bag.mcap")
     damage(path, chunk=1), damage(path, chunk=3)
     ctx = tools.make_context(tmp_path / "out")
@@ -553,9 +554,30 @@ def test_a_good_copy_with_the_same_size_and_time_is_a_good_bag(tmp_path, client,
     assert listed["health_score"] == 100 and listed["damage"] is None
 
 
+@pytest.mark.parametrize("change_time", [True, False])
+def test_qc_rechecks_a_clean_bag_replaced_with_a_damaged_copy(tmp_path, monkeypatch, change_time):
+    """A cached clean verdict must not hide a bad CRC after a same-size copy with preserved mtime."""
+    if not change_time:
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
+    before = path.stat()
+    args = {"path": str(path)}
+    ctx = tools.make_context(tmp_path / "out")
+    assert tools.call("run_qc", args, ctx)["passed"]
+    damage(path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    # Read the on-disk cache from a new context, as a CLI process would.
+    again = tools.make_context(tmp_path / "out")
+    assert tools.call("bag_summary", {"bag": str(path)}, again)["health_score"] is None
+    result = tools.call("run_qc", args, again)
+    assert not result["passed"] and result["summary"]["n_errors"] == 1
+    assert "damaged" in result["reasons"][0]
+
+
 def test_damage_is_not_kept_where_nothing_tells_the_files_apart(tmp_path, monkeypatch):
     """Would catch: on Windows, "is damaged" for good after a good copy."""
-    monkeypatch.setattr(tools, "recording_ctime_ns", lambda path: None)
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
     path = write_bag(tmp_path / "bag.mcap")
     good, before = path.read_bytes(), path.stat()
     damage(path)

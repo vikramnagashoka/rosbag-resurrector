@@ -180,7 +180,15 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     const example = `bf.sync([${plottableTopics(nb).slice(0, 2).map(t => `"${t}"`).join(', ')}])`
     if (!parts) return null
     const { plain, named } = readArgs(parts)
-    const list = /^\[(.*)\]$/s.exec(named.topics ?? plain[0] ?? '')
+    const keys = ['topics', 'method', 'tolerance_ms', 'anchor']
+    if (plain.length + Object.keys(named).length !== parts.length || plain.some((_, i) => keys[i] in named)) {
+      return { problem: 'Give each sync argument only once.' }
+    }
+    if (plain.length > keys.length || Object.keys(named).some(key => !keys.includes(key))) {
+      return { problem: 'This notebook supports topics, method, tolerance_ms and anchor for sync.' }
+    }
+    plain.forEach((value, i) => { named[keys[i]] = value })
+    const list = /^\[(.*)\]$/s.exec(named.topics ?? '')
     const topics = (list && splitArgs(list[1]) || []).map(readString)
     if (topics.length < 2 || topics.includes(null)) return { problem: `Name two or more topics to align: ${example}` }
     for (const name of topics as string[]) {
@@ -191,9 +199,13 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     if (method === null || (method && !['nearest', 'interpolate', 'sample_and_hold'].includes(method))) {
       return { problem: 'method is "nearest", "interpolate" or "sample_and_hold".' }
     }
-    const toleranceMs = named.tolerance_ms === undefined ? undefined : readNumber(named.tolerance_ms)
+    const toleranceMs = named.tolerance_ms === undefined || named.tolerance_ms === 'None' ? undefined : readNumber(named.tolerance_ms)
     if (toleranceMs === null) return { problem: 'tolerance_ms is a number of milliseconds, such as tolerance_ms=50.' }
-    return cell({ type: 'sync', topics: topics as string[], method, toleranceMs })
+    const anchor = named.anchor === undefined || named.anchor === 'None' ? undefined : readString(named.anchor)
+    if (anchor === null || (anchor !== undefined && !topics.includes(anchor))) {
+      return { problem: `Choose an anchor from the selected topics, such as anchor="${topics[0]}".` }
+    }
+    return cell({ type: 'sync', topics: topics as string[], method, toleranceMs, anchor })
   }
 
   const compare = /^compare\(\s*bf\[\s*(["'])(.+?)\1\s*\].*\)$/s.exec(typed)

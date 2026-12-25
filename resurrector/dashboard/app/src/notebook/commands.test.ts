@@ -31,6 +31,8 @@ describe('parseCommand', () => {
     ['bf["/imu"].plot()', { type: 'plot', topic: '/imu' }],
     ["bf['/imu'].stats()", { type: 'stats', topic: '/imu' }],
     ['.sync(["/imu", "/odom"])', { type: 'sync', topics: ['/imu', '/odom'] }],
+    ['bf.sync(["/imu", "/odom"], "sample_and_hold", 20, "/odom")',
+      { type: 'sync', topics: ['/imu', '/odom'], method: 'sample_and_hold', toleranceMs: 20, anchor: '/odom' }],
     ['.health()', { type: 'health' }],
     ['search("a red cup")', { type: 'search', query: 'a red cup' }],
     ['compare(bf["/imu"], bags)', { type: 'compare', topic: '/imu' }],
@@ -46,7 +48,7 @@ describe('parseCommand', () => {
     { type: 'plot', topic: '/imu' },
     { type: 'plot', topic: '/imu', window: [14, 15.2] },
     { type: 'stats', topic: '/odom' },
-    { type: 'sync', topics: ['/imu', '/odom'], method: 'interpolate', toleranceMs: 20 },
+    { type: 'sync', topics: ['/imu', '/odom'], method: 'interpolate', toleranceMs: 20, anchor: '/odom' },
     { type: 'image', topic: '/cam', frame: 7 },
     { type: 'scene', topic: '/points' },
     { type: 'search', query: 'gripper' },
@@ -68,6 +70,10 @@ describe('parseCommand', () => {
     expect(problemOf('bf["/imu"].filter()')).toMatch(/There is no \.filter\(\) here/)
     expect(problemOf('bf["/imu"].select(5, 2)')).toMatch(/a later end/)
     expect(problemOf('bf.sync(["/imu"])')).toMatch(/two or more topics/)
+    expect(problemOf('bf.sync(["/imu", "/odom"], "nearest", method="interpolate")')).toMatch(/only once/)
+    expect(problemOf('bf.sync(["/imu", "/odom"], anchro="/imu")')).toMatch(/supports/)
+    expect(problemOf('bf.sync(["/imu", "/odom"], anchor="/points")')).toMatch(/anchor from the selected topics/)
+    expect(problemOf('bf.sync(["/imu", "/odom"], anchor=12)')).toMatch(/anchor from the selected topics/)
     expect(problemOf('bf.sync(["/imu", "/odom"], method="fast")')).toMatch(/"nearest", "interpolate"/)
   })
 

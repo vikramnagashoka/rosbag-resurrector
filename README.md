@@ -449,6 +449,8 @@ df = imu.to_polars()
 #           angular_velocity.x, .y, .z, orientation.x, .y, .z, .w
 ```
 
+`timestamp_ns` is the recorded log time. If a message also defines `timestamp_ns`, its value appears in `msg.timestamp_ns`. When the message already contains a field named `msg`, the outer payload clock uses `@timestamp_ns` so nested fields keep their names. In `read_series` samples, `t_sec` is the time since the start of the bag. A payload field named `t_sec` appears as `@t_sec`, also listed in `field_aliases`.
+
 ### Jupyter Notebook Integration
 
 A bag, or a time slice of one, shows as a table with health badges and topic groups, in light and dark themes:

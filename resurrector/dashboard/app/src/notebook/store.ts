@@ -58,7 +58,7 @@ const CELL_FIELDS: { [K in Exclude<keyof Cell, 'id' | 'type'>]: (v: unknown) => 
   topic: isText, topics: listOf(isText), frame: isNumber, query: isText,
   op: isText, column: isText, expression: isText,
   params: v => !!v && typeof v === 'object' && Object.values(v).every(isNumber),
-  bagPaths: listOf(isText), method: isText, toleranceMs: isNumber,
+  bagPaths: listOf(isText), method: isText, toleranceMs: isNumber, anchor: isText,
   shown: listOf(isText), window: v => listOf(isNumber)(v) && v.length === 2 && v[0] < v[1],
   collapsed: v => typeof v === 'boolean', ownTime: v => typeof v === 'boolean',
 }
@@ -69,6 +69,7 @@ function readCell(raw: unknown, i: number): Cell | null {
   if (!CELL_TYPES.has(r.type as CellType)) return null
   const cell: Record<string, unknown> = { id: isText(r.id) ? r.id : `cell-${i}`, type: r.type }
   for (const [name, ok] of Object.entries(CELL_FIELDS)) if (ok(r[name])) cell[name] = r[name]
+  if (cell.anchor && (!Array.isArray(cell.topics) || !cell.topics.includes(cell.anchor))) delete cell.anchor
   return cell as unknown as Cell
 }
 

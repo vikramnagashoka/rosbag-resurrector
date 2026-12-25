@@ -48,7 +48,8 @@ export const CELL_GUIDES: Partial<Record<CellType, CellGuide>> = {
   sync: {
     what: 'Aligns two or more topics in time and shows the aligned rows.',
     rows: [
-      { label: 'Topics', text: '× leaves one out, Add topic brings one in. There is a row for every message of the topic with the most messages.' },
+      { label: 'Topics', text: '× leaves one out, Add topic brings one in.' },
+      { label: 'Anchor', text: 'Each message on this topic supplies a row and its timestamp. Auto picks the topic with the most messages. Removing the anchor switches back to Auto.' },
       { label: 'Method', text: 'nearest takes the closest message (ties prefer the later one), interpolate computes the value in between, sample and hold keeps the last one.' },
       { label: 'Tolerance', text: 'The largest time difference that counts as a match. Empty: 50 ms for nearest, no limit for the other two.' },
       { label: 'Rows', text: '50 aligned rows at a time with every column, under its name in Python. Scroll sideways for more. A note says where sample_and_hold repeats a topic’s last value after it ends.' },

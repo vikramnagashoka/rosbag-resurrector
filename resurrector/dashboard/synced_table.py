@@ -11,7 +11,6 @@ from __future__ import annotations
 import tempfile
 import threading
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import anyio
@@ -21,7 +20,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
-from resurrector.dashboard.cache import LruCache
+from resurrector.dashboard.cache import LruCache, file_version
 
 ROWS_PER_BATCH = 10_000
 
@@ -100,7 +99,9 @@ class SyncedTable:
 synced_tables = LruCache(4)
 
 
-def table_key(path: str, topics: list[str], method: str, tolerance_ms: float | None) -> tuple:
-    """What a table is the sync of: the bag as it is now, and how it's aligned."""
-    file = Path(path).stat()
-    return (path, file.st_mtime_ns, file.st_size, tuple(topics), method, tolerance_ms)
+def table_key(path: str, topics: list[str], method: str, tolerance_ms: float | None,
+              anchor: str | None = None) -> tuple | None:
+    """The recording version and alignment. A copy can keep size and mtime,
+    so skip reuse where a change time is unavailable."""
+    version = file_version(path, require_change_time=True)
+    return (path, version, tuple(topics), method, tolerance_ms, anchor) if version else None

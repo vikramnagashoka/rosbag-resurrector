@@ -103,6 +103,7 @@ import functools
 import itertools
 import logging
 from collections import deque
+from decimal import Decimal
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
@@ -465,9 +466,13 @@ def effective_tolerance_ms(method: str, tolerance_ms: float | None) -> float | N
 
 
 def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
-    """The same in nanoseconds."""
+    """Largest whole nanosecond within the requested decimal millisecond limit."""
     ms = effective_tolerance_ms(method, tolerance_ms)
-    return None if ms is None else int(min(ms * 1e6, 2.0**62))  # an int64, inf included
+    if ms is None:
+        return None
+    # Float multiplication can move an exact 1.001 ms cutoff one ns early.
+    # Convert once per sync, preserving the existing cap for large values and inf.
+    return int(min(Decimal(str(ms)) * 1_000_000, 2**62))
 
 
 # ---------------------------------------------------------------------------

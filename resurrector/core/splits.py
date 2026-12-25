@@ -360,12 +360,17 @@ def _time_windows(
     bag_frame: "BagFrame", split: dict[str, float],
 ) -> list[tuple[str, float, float, "BagFrame"]]:
     """``(split, start_sec, end_sec, its slice of the bag)`` in order."""
+    from resurrector.core.bag_frame import TimeslicedBagFrame
+
     boundaries = _cumulative_time_boundaries(split, bag_frame.duration_sec)
     windows, start_sec = [], 0.0
     for i, (name, end_sec) in enumerate(boundaries):
-        # A slice leaves out the message at its end, so the last split is open.
+        # time_slice treats a cut at the bag's duration as inclusive. An
+        # intermediate cut can round to that same nanosecond (or every cut
+        # can be zero). Keep it strictly exclusive until the final split.
         last = i == len(boundaries) - 1
-        windows.append((name, start_sec, end_sec, bag_frame.time_slice(start_sec, None if last else end_sec)))
+        part = TimeslicedBagFrame(bag_frame, start_sec, None if last else end_sec)
+        windows.append((name, start_sec, end_sec, part))
         start_sec = end_sec
     return windows
 

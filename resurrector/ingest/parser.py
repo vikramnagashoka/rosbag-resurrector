@@ -39,7 +39,7 @@ from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-
 from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
-    parse_definitions, row_list_max,
+    parse_definitions, payload_column, row_list_max,
 )
 
 
@@ -1196,7 +1196,8 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict, dict], bool]:
                 env["_skip"] = (np.ndarray, bytes, bytearray, memoryview)
             else:
                 lines.append(f"{pad}if type({v}) in _special: return False")
-                lines.append(f"{pad}row[{_column(full)!r}] = {v}")
+                column = payload_column(full, "msg" in node)
+                lines.append(f"{pad}row[{column!r}] = {v}")
                 env["_special"] = (dict, list, np.ndarray, bytes, bytearray, memoryview)
 
     emit(sample, "d", "", 0)
@@ -1214,7 +1215,8 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
     ...; longer lists, lists of anything else, NumPy arrays and byte blobs
     are left out (:func:`left_out` names them; they stay available from
     ``iter_messages()``). A message field called ``timestamp_ns`` becomes
-    ``msg.timestamp_ns``: that column is the bag's own time.
+    ``msg.timestamp_ns``, or ``@timestamp_ns`` if a real ``msg`` field exists.
+    The unprefixed ``timestamp_ns`` always holds the log time.
     """
     for key, value in d.items():
         if key.startswith("_"):
@@ -1232,7 +1234,7 @@ def flatten_into(d: dict, out: dict, prefix: str = "") -> None:
         elif isinstance(value, (np.ndarray, bytes, bytearray, memoryview)):
             continue
         else:
-            out[_column(full_key)] = value
+            out[payload_column(full_key, "msg" in d)] = value
 
 
 def _size(value) -> int:
@@ -1241,10 +1243,6 @@ def _size(value) -> int:
 
 def _is_columns(key: str, value: list) -> bool:
     return len(value) <= row_list_max(key) and all(isinstance(v, (int, float)) for v in value)
-
-
-def _column(name: str) -> str:
-    return "msg.timestamp_ns" if name == "timestamp_ns" else name
 
 
 def left_out(d: dict, prefix: str = "") -> dict[str, tuple[str, str]]:

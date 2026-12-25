@@ -110,6 +110,7 @@ installed it, and stop: retrying won't help.
   skill. `health_check` still covers those topics.
 - **`timeout_risk` errors.** The call would outlast the agent host's tool
   timeout. If the hint offers a shorter `start`/`end`, narrow the window.
-  Otherwise run the error's `shell_command` in a shell (no tool timeout
-  there; a health pass is then cached, so the retry here is instant), or
-  give the user `suggested_timeout_sec` and the fix the hint names.
+  Otherwise run the error's `shell_command` in a shell without the tool
+  timeout and use its result, or give the user `suggested_timeout_sec` and
+  the fix the hint names. A retry can reuse the health report only on
+  systems that track file changes.

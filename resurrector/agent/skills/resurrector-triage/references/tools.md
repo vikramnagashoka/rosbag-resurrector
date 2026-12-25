@@ -76,8 +76,8 @@ Shell: `resurrector tool bag_summary --bag <bag>`
 
 Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
-One streaming pass over message headers (no decoding), cached per bag, so
-repeat calls are instant. Works on topics that can't be decoded. Each
+One streaming pass over message headers (no decoding), cached when the
+system tracks file changes. Works on topics that can't be decoded. Each
 topic is judged against its own typical interval; one with no steady rate
 gets an info issue instead of gaps, and one with no messages scores null.
 Issues come most severe first, with start_sec/end_sec from the bag's
@@ -108,7 +108,8 @@ five largest are listed. ``start``/``end`` are seconds from the bag's
 first message; one at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
 ``other_fields`` names the rest. ``rate_hz`` is the average between the
-first and last message, null under 2 messages.
+first and last message, null under 2 messages. A field can start late.
+Missing entries count as nulls. Use dotted indices such as ``velocity.0``.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -139,7 +140,11 @@ one at ``end`` isn't (unless the bag ends there).
 Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
 first message; ``t_ns = t0_ns + round(t_sec * 1e9)`` is the message's
 exact time. ``not_finite`` counts NaN and infinite samples, which show
-as null. Strings are cut to 200 characters.
+as null. Strings are cut to 200 characters. Missing numeric samples
+are null even when a field such as ``velocity.0`` first appears late.
+A payload ``t_sec`` gets its own sample column named in ``field_aliases``.
+The payload's ``timestamp_ns`` is ``msg.timestamp_ns``, or ``@timestamp_ns``
+if the message already has a ``msg`` field.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -196,7 +201,7 @@ without decoding, and lists health issues whose time range overlaps it.
 An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
 message in the bag is inside the window, and ``silent_from_sec`` with
 ``silent_for_sec`` when it stopped for a second or more.
-Uses the cached health report (one full pass per bag, then instant);
+Uses the cached health report on systems that track file changes;
 on a bag with a damaged part elsewhere, ``health_note`` replaces it.
 Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
 has its full count in ``*_total`` and says how to get the rest. Pass
@@ -332,7 +337,7 @@ are listed and don't fail. ``contract`` is a contract file
 (``resurrector contract init`` writes one from a good bag); every bag
 is checked against it for missing topics and rates out of range.
 Lists up to 50 bags, failing ones first; ``offset`` skips that many to
-reach the rest. Health results are cached, so a repeat is quick.
+reach the rest. Health results are cached on systems that track file changes.
 
 | Argument | Type | Default |
 |---|---|---|

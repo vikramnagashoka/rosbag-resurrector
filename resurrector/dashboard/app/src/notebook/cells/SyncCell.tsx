@@ -20,7 +20,7 @@ const METHODS = [
 ]
 
 export default function SyncCell({
-  bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, cursor, onRuntime, onPatch,
+  bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, anchor, cursor, onRuntime, onPatch,
 }: {
   bagId?: number
   topics?: string[]
@@ -28,6 +28,7 @@ export default function SyncCell({
   messageCountFor: (topic: string) => number | undefined
   method?: string
   toleranceMs?: number
+  anchor?: string
   cursor?: number | null
   onRuntime?: (ms: number) => void
   onPatch: (patch: Partial<Cell>) => void
@@ -41,20 +42,21 @@ export default function SyncCell({
   const topicKey = topics.join(',')
   const enough = topics.length >= 2
   const empty = topics.every(t => messageCountFor(t) === 0)
+  const emptyAnchor = anchor && messageCountFor(anchor) === 0
 
   // Another table: nothing of the old one stays. Another file: until its rows are here.
-  useEffect(() => { setResp(null); setError(null) }, [bagId, topicKey, method, toleranceMs])
+  useEffect(() => { setResp(null); setError(null) }, [bagId, topicKey, method, toleranceMs, anchor])
 
   useEffect(() => {
-    if (bagId == null || !enough || empty) return
+    if (bagId == null || !enough || empty || emptyAnchor) return
     const request = new AbortController(), { signal } = request
     const t0 = performance.now()
-    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around, signal)
+    api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around, signal, anchor)
       .then(r => { if (!signal.aborted) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
       .catch(e => { if (!signal.aborted) setError(String(e?.message ?? e)) })
     return () => request.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topicKey, method, toleranceMs, around, file])
+  }, [bagId, topicKey, method, toleranceMs, anchor, empty, emptyAnchor, around, file])
 
   // The cursor is past the rows here, and the table has rows there.
   const times = resp?.t_sec ?? []
@@ -84,7 +86,7 @@ export default function SyncCell({
             {t}
             <button
               aria-label={`Leave out ${t}`} title={`Leave out ${t}`}
-              onClick={() => onPatch({ topics: topics.filter(x => x !== t) })}
+              onClick={() => onPatch({ topics: topics.filter(x => x !== t), anchor: t === anchor ? undefined : anchor })}
             >×</button>
           </span>
         ))}
@@ -97,6 +99,17 @@ export default function SyncCell({
             {more.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         )}
+        <label>
+          Anchor{' '}
+          <select
+            className="nb-cell-select" value={anchor ?? ''}
+            title="One row per message on this topic"
+            onChange={e => onPatch({ anchor: e.target.value || undefined })}
+          >
+            <option value="">Auto (most messages)</option>
+            {topics.map(t => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </label>
         <label>
           Method{' '}
           <select className="nb-cell-select" value={method} onChange={e => onPatch({ method: e.target.value })}>
@@ -121,6 +134,8 @@ export default function SyncCell({
         </div>
       ) : empty ? (
         <div className="nb-cell-loading">{topics.map(t => noMessages(t)).join(' ')}</div>
+      ) : anchor && emptyAnchor ? (
+        <div className="nb-cell-loading">{noMessages(anchor)} Choose another anchor to see rows.</div>
       ) : error ? (
         <div className="nb-cell-loading" role="alert">{error}</div>
       ) : !resp ? (

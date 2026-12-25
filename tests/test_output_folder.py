@@ -293,6 +293,18 @@ class TestACopiedFolder:
         with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
             _put(tmp_path, {"a.csv": "1,2,3"})
 
+    def test_an_edit_that_keeps_size_and_mtime(self, tmp_path):
+        _put(tmp_path, {"a.csv": "1,2,3"})
+        path = tmp_path / "a.csv"
+        before = path.stat()
+        path.write_text("1,2,4")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
+            _put(tmp_path, {"a.csv": "1,2,3"})
+        assert path.read_text() == "1,2,4"
+        _put(tmp_path, {"a.csv": "1,2,3"}, overwrite=True)
+        assert path.read_text() == "1,2,3"
+
     def test_only_a_file_with_another_time_is_read(self, tmp_path, monkeypatch):
         """Reading a folder of recordings again takes a while."""
         _put(tmp_path, {"a.csv": "1", "b.csv": "1"})

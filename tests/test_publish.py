@@ -722,6 +722,72 @@ def test_nothing_uploaded_names_a_local_path(someones_bag, tmp_path, monkeypatch
     assert str(bag) in (out / "dataset_config.json").read_text(encoding="utf-8")
 
 
+def _gripper(path: Path, topic: str) -> Path:
+    from mcap_ros2.writer import Writer
+
+    with Writer(str(path)) as writer:
+        schema = writer.register_msgdef("std_msgs/msg/Float64", "float64 data\n")
+        for i in range(20):
+            t = 1_780_000_000_123_456_789 + i * 10_000_000
+            writer.write_message(topic, schema, {"data": float(i)}, log_time=t, publish_time=t)
+    return path
+
+
+def _card_configs(out: Path) -> list[dict]:
+    import yaml
+
+    return yaml.safe_load(build_dataset_card(out, "me/grip").split("---", 2)[1])["configs"]
+
+
+def test_card_keeps_distinct_topics_with_the_same_filename(tmp_path):
+    from resurrector.core.dataset import BagRef, DatasetManager
+
+    mgr = DatasetManager(tmp_path / "index.db")
+    try:
+        mgr.create("grip")
+        refs = [BagRef(str(_gripper(tmp_path / f"{i}.mcap", topic)))
+                for i, topic in enumerate(("/grip/limit", "/grip_limit", "/grip/limit"))]
+        mgr.create_version("grip", "v1", refs)
+        out = mgr.export_version("grip", "v1", tmp_path / "out")
+    finally:
+        mgr.close()
+    configs = _card_configs(out)
+    assert len({c["config_name"] for c in configs}) == 2
+    assert [c["data_files"][0]["path"] for c in configs] == [
+        ["000_0/grip_limit.parquet", "002_2/grip_limit.parquet"], ["001_1/grip_limit.parquet"],
+    ]
+
+
+def test_card_keeps_distinct_splits_after_normalization(tmp_path):
+    from resurrector import BagFrame
+
+    bf = BagFrame(_gripper(tmp_path / "grip.mcap", "/grip"))
+    splits = {"train": .4, "val-1": .2, "val_1": .2, "val_1_2": .2}
+    out = bf.export(output=str(tmp_path / "out"), split=splits)
+    [config] = _card_configs(out)
+    assert len({d["split"] for d in config["data_files"]}) == len(splits)
+    assert sorted(d["path"] for d in config["data_files"]) == [[f"{s}/grip.parquet"] for s in sorted(splits)]
+
+
+@pytest.mark.parametrize("name", ["summary.json", "export.log", "dataset_config.json"])
+def test_plain_export_summary_has_no_local_paths_on_the_hub(tmp_path, monkeypatch, name):
+    from resurrector.cli.main import app
+
+    p = _gripper(tmp_path / "arm.mcap", "/grip")
+    out = tmp_path / "tables"
+    report = out / name
+    result = CliRunner().invoke(app, ["export", str(p), "-o", str(out), "--json", str(report)])
+    assert result.exit_code == 0, result.output
+    assert name in publish_dataset(out, "me/grip", dry_run=True).without_paths
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    publish_dataset(out, "me/grip")
+    assert not _with_a_path(hub, tmp_path)
+    sent = json.loads(hub.repo[name])
+    assert sent["bag"] == p.name and sent["path"] == "."
+    assert json.loads(report.read_text())["bag"] == str(p.resolve())
+
+
 class TestTheReadme:
     """publish, and a dry run, wrote the card over a README.md someone had
     written, and the next export deleted it."""

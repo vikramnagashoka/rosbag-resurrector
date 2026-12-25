@@ -75,6 +75,40 @@ def robot(tmp_path_factory) -> Path:
 # ---------------------------------------------------------------- AGT-01, AGT-09: numbers as recorded
 
 
+def test_sample_time_is_not_a_payload_clock(tmp_path, ctx):
+    schema = ("robot_msgs/msg/Timing", "float64 t_sec\nint32 mode\n")
+    bag = write_typed_bag(tmp_path / "timing.mcap", {"/control": schema},
+                          [(i * MS, "/control", {"t_sec": 3 + i / 1000, "mode": 1}) for i in range(3)])
+    result = ok("read_series", {"bag": bag, "topic": "/control", "fields": ["t_sec", "mode"]}, ctx)
+    assert result["columns"]["t_sec"] == [0, 0.001, 0.002]
+    assert result["columns"][result["field_aliases"]["t_sec"]] == [3, 3.001, 3.002]
+
+
+def test_sparse_field_spans_missing_chunks(tmp_path, ctx, monkeypatch):
+    """A field that starts late and ends early is reachable by every tool, with the missing rows intact."""
+    monkeypatch.setattr(tools, "CHUNK_SIZE", 5)
+    schema = ("robot_msgs/msg/Motor", "float64[] velocity\nbool active\nstring mode\n")
+    bag = write_typed_bag(tmp_path / "motor.mcap", {"/joints": schema},
+                          [(i * MS, "/joints", {"velocity": [i] if 7 <= i < 10 else [],
+                                               "active": True, "mode": "ON"}) for i in range(12)])
+    args = {"bag": bag, "topic": "/joints"}
+    fields = ["velocity.0", "mode", "active"] * 2
+    stats = ok("topic_stats", args, ctx)["fields"]
+    assert stats == ok("topic_stats", {**args, "fields": fields}, ctx)["fields"]
+    assert stats["velocity.0"]["count"] == 3 and stats["velocity.0"]["nulls"] == 9
+    assert stats["mode"]["count"] == stats["active"]["true"] == 12
+    raw = ok("read_series", {**args, "fields": fields}, ctx)["columns"]
+    assert raw["velocity.0"] == [None] * 7 + [7, 8, 9, None, None]
+    assert raw["mode"] == ["ON"] * 12 and raw["active"] == [True] * 12
+    envelope = ok("read_series", {**args, "fields": ["velocity.0"], "max_points": 4}, ctx)["columns"]
+    assert sum(envelope["count"]) == 12
+    assert envelope["velocity.0.min"] == [None, 7] and envelope["velocity.0.max"] == [None, 9]
+    for where, expected in [('pl.col("velocity.0").abs() > 0', [3]), ("velocity[0] == null", [7, 2]),
+                            ("pl.lit(True)", [12]), ("pl.lit(False)", [])]:
+        events = ok("find_events", {**args, "where": where}, ctx)["events"]
+        assert [e["messages"] for e in events] == expected
+
+
 class TestExactNumbers:
     FIELDS = ["latitude", "accuracy", "ticks", "sats"]
 
@@ -692,15 +726,20 @@ class TestRunQC:
         monkeypatch.setattr(tools, "_health", health)
         assert err("run_qc", {"path": folder}, ctx)["code"] == "cancelled"
 
-    def test_refuses_what_the_hosts_timeout_would_cut_off(self, tmp_path, ctx, monkeypatch):
+    @pytest.mark.parametrize("change_time", [123, None])
+    def test_refuses_what_the_hosts_timeout_would_cut_off(self, tmp_path, ctx, monkeypatch, change_time):
         folder = self.fleet(tmp_path)
         ctx.tool_timeout_sec = 60
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: change_time)
         monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", 1)
         assert err("run_qc", {"path": folder}, ctx)["code"] == "timeout_risk"
         ctx.tool_timeout_sec = None
         ok("run_qc", {"path": folder}, ctx)
         ctx.tool_timeout_sec = 60
-        ok("run_qc", {"path": folder}, ctx)  # every bag's health is cached now
+        if change_time is None:
+            assert err("run_qc", {"path": folder}, ctx)["code"] == "timeout_risk"
+        else:
+            ok("run_qc", {"path": folder}, ctx)  # every bag's health is cached now
 
     def test_contract_errors_point_the_right_way(self, tmp_path, ctx, monkeypatch):
         """A missing contract said "find_bags lists the bags"; without pyyaml, a bare `pip install`."""

@@ -28,6 +28,7 @@ export interface Cell {
   // sync cell; unset = the defaults of bf.sync
   method?: string
   toleranceMs?: number
+  anchor?: string
   // plot cell: the lines shown, by field name (unset = signals only), and
   // the brushed time window, in seconds from the bag's start
   shown?: string[]
@@ -156,6 +157,7 @@ export function cellCommand(cell: Cell): string {
       const options = [
         cell.method ? `, method="${cell.method}"` : '',
         cell.toleranceMs != null ? `, tolerance_ms=${cell.toleranceMs}` : '',
+        cell.anchor ? `, anchor=${JSON.stringify(cell.anchor)}` : '',
       ].join('')
       return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`
     }

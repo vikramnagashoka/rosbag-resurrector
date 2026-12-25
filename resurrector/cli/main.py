@@ -494,19 +494,19 @@ def _info_payload(path: Path, whole: bool = False) -> tuple[dict, dict]:
     adds its issues).
     """
     ctx = _tool_context()
+    if whole:
+        # Capture this invocation's reports before trimming. The disk cache
+        # may be read-only or disabled when file change times are unavailable.
+        ctx.full_reports = {}
     health = _tool_result("health_check", {"bag": str(path)}, ctx)
     summary = _tool_result("bag_summary", {"bag": str(path)}, ctx)
     summary["health_score"] = health["score"]
     summary.pop("health_hint", None)  # "run health_check": it just ran
-    if whole:
-        from resurrector.ingest.parser import resolve_bag_path
-
-        # What the two tools worked out, before they cut it for an agent.
-        bag = resolve_bag_path(path)
+    if ctx.full_reports is not None:
         summary, health = (
             {**{k: v for k, v in cut.items() if k not in ("truncated", "budget", "hint")
                 and not k.endswith(("_truncated", "_hint"))},
-             **{k: v for k, v in ctx.cache.get(ctx.cache.key(kind, bag)).items() if isinstance(v, (list, dict))}}
+             **{k: v for k, v in ctx.full_reports[kind].items() if isinstance(v, (list, dict))}}
             for cut, kind in ((summary, "summary"), (health, "health")))
     scores = health["topic_scores"]
     summary["topics"] = [{**t, "health_score": scores.get(t["topic"])} for t in summary["topics"]]
@@ -1251,6 +1251,7 @@ def export(
     from resurrector.cli import undecodable
     from resurrector.agent.tools import _count_failures as count_decode_failures
     from resurrector.core.exceptions import EarlierExportError, ResurrectorError, UndecodableTopicError
+    from resurrector.core.output_folder import separate_summary
 
     bf = _open_bag(path)
     if start is not None or end is not None:
@@ -1335,7 +1336,8 @@ def export(
             _export_failed(e)
 
     try:
-        result_path = exporting(ctx, output, bf.path, write)
+        with separate_summary(None if is_stdout(json_output) else json_output, bf.path):
+            result_path = exporting(ctx, output, bf.path, write)
     except EarlierExportError as e:
         _export_failed(e)
 

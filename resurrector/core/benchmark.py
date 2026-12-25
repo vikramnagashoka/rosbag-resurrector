@@ -92,12 +92,12 @@ class MetricCheck:
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "current": self.current,
-            "baseline": self.baseline,
+            "current": self.current if math.isfinite(self.current) else None,
+            "baseline": self.baseline if self.baseline is None or math.isfinite(self.baseline) else None,
             "direction": self.direction,
             "tolerance": self.tolerance,
             "regressed": self.regressed,
-            "delta": self.delta,
+            "delta": self.delta if math.isfinite(self.delta) else None,
             "delta_pct": self.delta_pct,
             "note": self.note,
         }
@@ -152,7 +152,9 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
     except KeyError:
         raise UnknownMetricError(f"topic {topic!r} not in bag")
 
-    total = 0.0
+    import polars as pl
+
+    total = 0
     n = 0
     cur_min = math.inf
     cur_max = -math.inf
@@ -160,14 +162,17 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
 
     for chunk in view.iter_chunks():
         if column not in chunk.columns:
+            # A variable-length array can be empty for an entire chunk
+            # and resume later. The peak can be in that later chunk.
             seen_columns = list(chunk.columns)
-            break
+            continue
         col = chunk[column]
-        # Drop nulls; coerce to float via polars sum/min/max which ignore nulls.
-        c_sum = col.sum()
+        # Cast before adding. Even six nanosecond timestamps can overflow
+        # a signed 64-bit sum. Widen integers without losing low bits.
+        c_sum = col.cast(pl.Int128).sum() if col.dtype.is_integer() else col.sum()
         c_len = col.len() - col.null_count()
         if c_sum is not None and c_len:
-            total += float(c_sum)
+            total += c_sum
             n += int(c_len)
             cmn = col.min()
             cmx = col.max()
@@ -255,6 +260,15 @@ def compute_metrics(bag_path: str | Path, metric_ids: list[str]) -> dict[str, fl
 
 
 def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> MetricCheck:
+    # An unordered comparison with NaN would otherwise count as no change
+    # in the zero-baseline branch. Neither infinity is a usable reading.
+    if not math.isfinite(current):
+        return MetricCheck(
+            name=spec.name, current=current, baseline=baseline,
+            direction=spec.direction, tolerance=spec.tolerance,
+            regressed=baseline is not None, delta=math.nan, delta_pct=None,
+            note="The current metric is not finite and cannot be compared.",
+        )
     if baseline is None:
         return MetricCheck(
             name=spec.name, current=current, baseline=None,
@@ -262,6 +276,8 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
             regressed=False, delta=0.0, delta_pct=None,
             note="no baseline — recorded current value",
         )
+    if not math.isfinite(baseline):
+        raise UnknownMetricError(f"{spec.name} has a non-finite baseline")
 
     delta = current - baseline
     if abs(baseline) > _ZERO_EPS:
@@ -271,9 +287,7 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         # full deviation, up or down, so we don't divide by zero.
         delta_pct = math.copysign(math.inf, delta) if abs(delta) > spec.tolerance else 0.0
 
-    if math.isnan(delta_pct):
-        regressed = True  # the value is NaN: no comparison with it would ever fail
-    elif spec.direction == "lower_is_better":
+    if spec.direction == "lower_is_better":
         regressed = delta_pct > spec.tolerance
     elif spec.direction == "higher_is_better":
         regressed = delta_pct < -spec.tolerance

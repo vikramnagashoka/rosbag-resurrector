@@ -56,6 +56,7 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,7 +91,7 @@ from resurrector.ingest.convert import (
 )
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import is_ros2_bag_directory, recording_ctime_ns, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -466,6 +467,8 @@ class AgentContext:
     # The JPEG get_frame wrote in this call; the MCP server attaches these
     # bytes, not whatever the file holds by the time it reads it.
     frame_jpeg: bytes | None = field(default=None, repr=False)
+    # Only info and quicklook writing a full JSON file request untrimmed reports.
+    full_reports: dict[str, dict[str, Any]] | None = field(default=None, repr=False)
     _decoders_mtime: float | None = field(default=None, repr=False)
 
     def tick(self, done: float | None = None, total: float | None = None, message: str | None = None) -> None:
@@ -993,11 +996,11 @@ def _refuse_slow(estimate: float, kind: str, resolved: dict[str, str], windowed:
     command = None
     name, args = _current_call.get((None, {}))
     if kind == "scan":
-        # A terminal run fills the shared health cache; this call then returns at once.
+        # A terminal run can fill the shared health cache.
         command = (_shell_command("health_check", resolved) if "bag" in resolved
                    else _shell_command(name, {**args, **resolved}))
-        hint += (f" Or run `{command}` in a terminal, where no tool timeout applies; the result is "
-                 f"cached, so this call then returns at once.")
+        hint += (f" Or run `{command}` in a terminal, where no tool timeout applies. "
+                 "The result is cached for reuse on systems that track file changes.")
     elif name:
         command = _shell_command(name, {**args, **{k: v for k, v in resolved.items() if k in args}})
         hint += f" Or run `{command}` in a terminal, where no tool timeout applies."
@@ -1210,6 +1213,44 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
                           "list elements by number (position.0).", **data)
 
 
+def _field_chunks(bf, info, start_ns: int, stop_ns: int, fields: list[str]):
+    """Yield requested columns even when a whole chunk lacks a value.
+
+    A field can appear after the first chunk, e.g. a JointState array
+    first populated in motion. In that case only, look ahead for its
+    actual dtype without buffering the preceding messages or reporting
+    decode failures twice. Math predicates need typed nulls.
+    """
+    import polars as pl
+
+    from resurrector.core.streaming import quietly
+
+    view = _view(bf, info.name, start_ns, stop_ns)
+    types = None
+    for chunk in view.iter_chunks(CHUNK_SIZE):
+        if not chunk.height:
+            continue
+        schema = chunk.schema
+        if types is None:
+            types = {f: schema[f] for f in fields if f in schema}
+            pending = {f for f in fields if types.get(f, pl.Null) == pl.Null}
+            if pending:
+                for later in quietly(view.iter_chunks(CHUNK_SIZE)):
+                    _ctx().tick(message="Locating requested fields")
+                    later_schema = later.schema
+                    for f in pending.intersection(later_schema):
+                        types[f] = later_schema[f]
+                        if types[f] != pl.Null:
+                            pending.remove(f)
+                    if not pending:
+                        break
+                if missing := [f for f in fields if f not in types]:
+                    raise _no_field(bf, info, missing, chunk, start_ns, stop_ns)
+        pad = [pl.lit(None, dtype=t).alias(f) for f, t in types.items()
+               if f not in schema or schema[f] == pl.Null]
+        yield chunk.with_columns(pad) if pad else chunk
+
+
 @contextlib.contextmanager
 def _count_failures(seen: dict[str, list] | None = None):
     """Collect what fails to decode while the block reads: ``{type: [count, first error]}``."""
@@ -1281,13 +1322,11 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     ``on_progress`` replaces this bag's own progress, for a call over several bags
     (which has checked the time they all take)."""
     ctx = _ctx()
-    key = ctx.cache.key("health", bf.path)
-    cached = ctx.cache.get(key)
-    written = recording_ctime_ns(bf.path)  # a good copy in place of a damaged bag can have its size and time
-    if cached is not None and "damage" not in cached:
+    key, cached = ctx.cache.lookup("health", bf.path)
+    if cached is not None:
+        if "damage" in cached:
+            raise DamagedBagError.known(str(bf.path), cached["damage"])
         return cached
-    if cached is not None and written is not None and cached.get("written") == written:
-        raise DamagedBagError.known(str(bf.path), cached["damage"])
     if on_progress is None:
         _preflight(bf, "scan")
         total = bf.metadata.message_count or None
@@ -1299,7 +1338,7 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
         rep = bf.health_report(progress=on_progress)
     except DamagedBagError as e:
         if e.all_parts:
-            ctx.cache.put(key, {"damage": e.as_known(), "written": written})
+            ctx.cache.put(key, {"damage": e.as_known()})
         raise
     t0 = bf.metadata.start_time_ns
     issues = []
@@ -1324,8 +1363,7 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
 def _summary(bf: BagFrame) -> dict[str, Any]:
     """Bag summary from metadata (no payload reads), cached by bag identity."""
     ctx = _ctx()
-    key = ctx.cache.key("summary", bf.path)
-    cached = ctx.cache.get(key)
+    key, cached = ctx.cache.lookup("summary", bf.path)
     if cached is not None:
         return cached
     meta = bf.metadata
@@ -1354,7 +1392,7 @@ def _summary(bf: BagFrame) -> dict[str, Any]:
 def _cached_health_score(bf_path: Path) -> int | None:
     ctx = _ctx()
     try:
-        entry = ctx.cache.peek(ctx.cache.key("health", bf_path))
+        _, entry = ctx.cache.lookup("health", bf_path, peek=True)
     except OSError:
         return None
     return entry.get("score") if entry else None
@@ -1674,6 +1712,8 @@ def bag_summary(bag: str, offset: int = 0) -> dict[str, Any]:
     """
     bf = _open_bag(bag)
     s = _summary(bf)
+    if (reports := _ctx().full_reports) is not None:
+        reports["summary"] = s
     offset = _page(offset)
     out: dict[str, Any] = {"bag": str(bf.path), **{k: v for k, v in s.items() if k not in ("topics", "undecodable")}}
     score = _cached_health_score(bf.path)
@@ -1701,8 +1741,8 @@ def _about(recommendation: str, topics: set[str]) -> bool:
 def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     """Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
-    One streaming pass over message headers (no decoding), cached per bag, so
-    repeat calls are instant. Works on topics that can't be decoded. Each
+    One streaming pass over message headers (no decoding), cached when the
+    system tracks file changes. Works on topics that can't be decoded. Each
     topic is judged against its own typical interval; one with no steady rate
     gets an info issue instead of gaps, and one with no messages scores null.
     Issues come most severe first, with start_sec/end_sec from the bag's
@@ -1712,6 +1752,8 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     for t in topics or []:
         _topic_info(bf, t)
     h = _health(bf)
+    if (reports := _ctx().full_reports) is not None:
+        reports["health"] = h
     issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
@@ -1735,7 +1777,7 @@ class _Numbers:
     kind = "number"
 
     def __init__(self) -> None:
-        self.n = self.nulls = self.inf = 0
+        self.n = self.inf = 0
         self.lo = self.hi = None
         self.base: int | None = None  # subtracted from ints first: a float can't hold 2**53 + 1
         self.mean = self.m2 = 0.0
@@ -1744,7 +1786,6 @@ class _Numbers:
         import numpy as np
 
         if values.dtype.is_integer():
-            self.nulls += values.null_count()
             values = values.drop_nulls()
             if not len(values):
                 return
@@ -1762,7 +1803,6 @@ class _Numbers:
 
             x = values.cast(pl.Float64, strict=False).to_numpy()  # nulls as NaN
             missing, infinite = np.isnan(x), np.isinf(x)
-            self.nulls += int(missing.sum())
             self.inf += int(infinite.sum())
             x = x[~(missing | infinite)]
             if not len(x):
@@ -1780,7 +1820,7 @@ class _Numbers:
         self.mean += delta * n / total
         self.n = total
 
-    def result(self, single: bool) -> dict[str, Any]:
+    def result(self, single: bool, total: int) -> dict[str, Any]:
         mean = std = None
         if self.n:
             # A float can't hold the mean of ints this large (nanosecond stamps); a whole number can.
@@ -1788,7 +1828,7 @@ class _Numbers:
             std = math.sqrt(self.m2 / self.n)
         return {"count": self.n, "min": budget.exact(self.lo, single), "max": budget.exact(self.hi, single),
                 "mean": budget.round_sig(mean, 15), "std": budget.round_sig(std, 15),
-                "nulls": self.nulls, **({"inf": self.inf} if self.inf else {})}
+                "nulls": total - self.n - self.inf, **({"inf": self.inf} if self.inf else {})}
 
 
 class _Values:
@@ -1796,7 +1836,7 @@ class _Values:
 
     def __init__(self, kind: str) -> None:
         self.kind = kind
-        self.n = self.nulls = self.changes = 0
+        self.n = self.changes = 0
         self.counts: dict[Any, int] = {}
         self.more = False  # values past DISTINCT_CAP
         self.last = None
@@ -1804,7 +1844,6 @@ class _Values:
     def add(self, values) -> None:
         import polars as pl
 
-        self.nulls += values.null_count()
         values = values.drop_nulls().alias("value")
         if not len(values):
             return
@@ -1826,8 +1865,8 @@ class _Values:
             else:
                 self.more = True
 
-    def result(self, single: bool) -> dict[str, Any]:
-        tail = {"changes": self.changes, "nulls": self.nulls}
+    def result(self, single: bool, total: int) -> dict[str, Any]:
+        tail = {"changes": self.changes, "nulls": total - self.n}
         if self.kind == "bool":
             return {"type": "bool", "count": self.n, "true": self.counts.get(True, 0),
                     "false": self.counts.get(False, 0), **tail}
@@ -1861,7 +1900,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     first message; one at ``start`` is in the window, one at ``end`` isn't
     (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
     ``other_fields`` names the rest. ``rate_hz`` is the average between the
-    first and last message, null under 2 messages.
+    first and last message, null under 2 messages. A field can start late.
+    Missing entries count as nulls. Use dotted indices such as ``velocity.0``.
     """
     import numpy as np
 
@@ -1881,6 +1921,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     prev_ts: int | None = None
     gap_count = 0
     largest: list[tuple[int, int, int]] = []  # (duration_ns, start_ns, end_ns) min-heap of size 5
+    fields = list(dict.fromkeys(fields or []))
     stats: dict[str, _Numbers | _Values] = {}
     with _count_failures() as failures:
         for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
@@ -1890,8 +1931,6 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
             ts = chunk["timestamp_ns"].to_numpy()
             if first_ts is None:
                 first_ts = int(ts[0])
-                if fields and (missing := [f for f in fields if f not in chunk.columns]):
-                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
             count += len(ts)
             if gap_ns:
                 seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
@@ -1905,19 +1944,21 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                     elif item > largest[0]:
                         heapq.heapreplace(largest, item)
             prev_ts = int(ts[-1])
-            for c in fields or chunk.columns:  # a field can start in a later chunk
-                if c not in chunk.columns or (not fields and c in _TIME_COLUMNS):
+            schema = chunk.schema
+            for c in fields or schema:  # a field can start in a later chunk
+                if c not in schema or (not fields and c in _TIME_COLUMNS):
                     continue
-                kind = _kind(chunk.schema[c])
+                kind = _kind(schema[c])
                 if kind == "other":
                     continue
                 have = stats.get(c)
                 if have is None or (have.n == 0 and have.kind != kind):  # only nulls so far: now its type shows
                     stats[c] = _Numbers() if kind == "number" else _Values(kind)
-                    stats[c].nulls = have.nulls if have else 0
                 if stats[c].kind == kind or chunk[c].null_count() == chunk.height:
                     stats[c].add(chunk[c])
 
+    if count and (missing := [f for f in fields if f not in stats]):
+        raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
     span = prev_ts - first_ts if count else 0
     out: dict[str, Any] = {
         "bag": str(bf.path), "topic": topic,
@@ -1943,7 +1984,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         out["fields_note"] = (f"{topic} has no field that is a plain number, bool or string, so there is nothing to "
                               f"compute here." if count else "No messages in this window.")
         return out
-    results = {c: st.result(c in single) for c, st in stats.items()}
+    # Count absent chunks as nulls, too, including those before a field first appeared.
+    results = {c: st.result(c in single, count) for c, st in stats.items()}
     more = "Pass fields=[...] with names from other_fields for the rest."
     kept = budget.put_list(out, "fields", results, FIELD_CAP, more, reserve=200)
     if kept < len(results):
@@ -2063,7 +2105,11 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
     Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
     first message; ``t_ns = t0_ns + round(t_sec * 1e9)`` is the message's
     exact time. ``not_finite`` counts NaN and infinite samples, which show
-    as null. Strings are cut to 200 characters.
+    as null. Strings are cut to 200 characters. Missing numeric samples
+    are null even when a field such as ``velocity.0`` first appears late.
+    A payload ``t_sec`` gets its own sample column named in ``field_aliases``.
+    The payload's ``timestamp_ns`` is ``msg.timestamp_ns``, or ``@timestamp_ns``
+    if the message already has a ``msg`` field.
     """
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -2100,29 +2146,30 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
                         s_ns, min(stop_ns, bf.metadata.end_time_ns), max(1, max_points // 2))
 
     with _count_failures() as failures:
-        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, fields):
             ctx.tick(message="read_series")
-            if chunk.height == 0:
-                continue
             last = chunk
+            schema = chunk.schema
             if not kinds:
-                missing = [f for f in fields if f not in chunk.columns or _kind(chunk.schema[f]) == "other"]
+                missing = [f for f in fields if _kind(schema[f]) == "other"]
                 if missing:
                     raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
-                kinds = {f: _kind(chunk.schema[f]) for f in fields}
+                kinds = {f: _kind(schema[f]) for f in fields}
                 single = {c for c, t in _declared_types(info, fields).items() if t == "float32"}
             for f in fields:
-                if f in chunk.columns and chunk.schema[f].is_float():
+                if schema[f].is_float():
                     nan[f] += int(chunk[f].is_nan().sum() or 0)
                     inf[f] += int(chunk[f].is_infinite().sum() or 0)
             if keep:
-                held.append(chunk.select([c for c in dict.fromkeys(["timestamp_ns", *fields]) if c in chunk.columns]))
+                held.append(chunk.select(list(dict.fromkeys(["timestamp_ns", *fields]))))
             else:
                 summary = summary or summarize()
                 summary.add(chunk)
     _note_failures(out, failures)
+    aliases = {"t_sec": "@t_sec"} if "t_sec" in fields else {}
     if not kinds:
-        return {**out, "kind": "samples", "columns": {"t_sec": [], **{f: [] for f in fields}}}
+        return {**out, "kind": "samples", "columns": {"t_sec": [], **{aliases.get(f, f): [] for f in fields}},
+                **({"field_aliases": aliases} if aliases else {})}
     if odd := {f: {k: v for k, v in (("nan", nan[f]), ("inf", inf[f])) if v} for f in fields if nan[f] or inf[f]}:
         out["not_finite"] = odd
 
@@ -2130,12 +2177,15 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         return [budget.clip(v) if isinstance(v, str) else budget.exact(v, f in single)
                 for c in chunks for v in (c[f].to_list() if f in c.columns else [None] * c.height)]
 
-    def times(chunks) -> list[float]:
-        return [_sec(t - t0) for c in chunks for t in c["timestamp_ns"].to_list()]
+    def samples(chunks) -> dict[str, list]:
+        times = [_sec(t - t0) for c in chunks for t in c["timestamp_ns"].to_list()]
+        return {"t_sec": times, **{aliases.get(f, f): values(f, chunks) for f in fields}}
 
     size, room = budget._size, budget.max_bytes() - 600  # the hint below
     if keep:
-        full = {**out, "kind": "samples", "columns": {"t_sec": times(held), **{f: values(f, held) for f in fields}}}
+        full = {**out, "kind": "samples", "columns": samples(held)}
+        if aliases:
+            full["field_aliases"] = aliases
         if size(full) <= room:
             return full
         per_row = (size(full) - size(out)) / n
@@ -2144,7 +2194,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
             summary.add(chunk)
     else:
         some = [last.head(200)]  # enough to say how many rows would fit
-        rows = {"t_sec": times(some), **{f: values(f, some) for f in fields}}
+        rows = samples(some)
         per_row = size(rows) / some[0].height
     fits = max(1, int((room - size(out)) / per_row))
 
@@ -2430,7 +2480,11 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     limit = max(1, min(int(limit), 200))
-    min_ns = float(min_duration_ms) * 1e6
+    # Match an event exactly at the inclusive threshold, even at 2.007 ms.
+    if not math.isfinite(min_duration_ms) or min_duration_ms < 0:
+        raise ToolError("invalid_arguments", "min_duration_ms must be finite and nonnegative.",
+                        "Use 0 to include single-message events.")
+    min_ns = Decimal(str(min_duration_ms)) * 1_000_000
 
     events: list[dict[str, Any]] = []
     total = 0
@@ -2454,15 +2508,8 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
 
     seen = skipped = 0
     with _count_failures() as failures:
-        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, names):
             ctx.tick(seen, info.message_count, "find_events")
-            if chunk.height == 0:
-                continue
-            if missing := [n for n in names if n not in chunk.columns]:
-                if not seen:
-                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
-                # A field with no value in this whole chunk has no column in it.
-                chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
             seen += chunk.height
             chunk = for_expression(chunk)
             if schema not in (None, chunk.schema):
@@ -2470,7 +2517,8 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
                 expr, names = _compile_row_wise(where, nan)
             schema = chunk.schema
             try:
-                mask_s = chunk.select(expr.alias("_m")).to_series()
+                # A scalar predicate still describes every message in the chunk.
+                mask_s = chunk.select("timestamp_ns", expr.alias("_m"))["_m"]
             except Exception as ex:  # noqa: BLE001
                 types = ", ".join(f"{n} is {_kind(chunk.schema[n])}" for n in names[:10])
                 raise ToolError("bad_expression", f"{type(ex).__name__}: {str(ex).split(chr(10))[0]}",
@@ -2532,7 +2580,7 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
     message in the bag is inside the window, and ``silent_from_sec`` with
     ``silent_for_sec`` when it stopped for a second or more.
-    Uses the cached health report (one full pass per bag, then instant);
+    Uses the cached health report on systems that track file changes;
     on a bag with a damaged part elsewhere, ``health_note`` replaces it.
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
     has its full count in ``*_total`` and says how to get the rest. Pass
@@ -2971,7 +3019,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     (``resurrector contract init`` writes one from a good bag); every bag
     is checked against it for missing topics and rates out of range.
     Lists up to 50 bags, failing ones first; ``offset`` skips that many to
-    reach the rest. Health results are cached, so a repeat is quick.
+    reach the rest. Health results are cached on systems that track file changes.
     """
     from types import SimpleNamespace
 

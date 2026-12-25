@@ -215,6 +215,27 @@ def test_a_field_named_timestamp_ns_does_not_replace_the_bag_time(tmp_path):
     assert synced["cam__v"].to_list() == pytest.approx(times)
 
 
+@pytest.mark.parametrize("nested_first", [True, False])
+def test_outer_nested_and_log_clocks_stay_distinct(tmp_path, nested_first):
+    """Both generated and dict-based row decoders must preserve all three clocks in either field order."""
+    from resurrector.ingest.parser import _compile_flattener
+
+    fields = ["uint64 timestamp_ns", "t/Reading msg"]
+    if nested_first:
+        fields.reverse()
+    definition = "\n".join(fields) + "\n" + "=" * 80 + "\nMSG: t/Reading\nuint64 timestamp_ns\n"
+    data = {"timestamp_ns": 111, "msg": {"timestamp_ns": 444}}
+    bag = write(tmp_path / "clocks.mcap", {"/cam": ("t/msg/Clock", definition, [(0, data), (1, data)])})
+    view = BagFrame(bag)["/cam"]
+    expected = {"timestamp_ns": T0, "@timestamp_ns": 111, "msg.timestamp_ns": 444}
+    assert view.to_polars().row(0, named=True) == expected
+    parsed = next(view.iter_messages()).data
+    flat, compiled = {"timestamp_ns": T0}, {"timestamp_ns": T0}
+    flatten_into(parsed, flat)
+    assert _compile_flattener(parsed)(parsed, compiled, {})
+    assert flat == compiled == expected
+
+
 def test_a_registered_decoder_can_return_timestamp_ns(tmp_path):
     from resurrector.ingest.parser import register_decoder, unregister_decoder
 

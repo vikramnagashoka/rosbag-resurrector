@@ -7,8 +7,8 @@ pass again. The cache lives on disk under ``$RESURRECTOR_HOME/cache/agent``
 (not in the DuckDB index, which another process may hold read-write), so
 ``resurrector tool`` processes and the MCP server share it.
 
-Key fields: resolved bag path, size, mtime (of a rosbag2 folder's recording
-files, for a folder), Resurrector version, and the
+Key fields: resolved bag path, size, mtime and change time (of a rosbag2
+folder's recording files, for a folder), Resurrector version, and the
 fingerprint of the decoder definitions loaded in this process. Loading a
 ``.msg`` folder or editing a loaded ``.msg`` file changes the key, so a
 cached "undecodable" summary is never served after the fix.
@@ -58,15 +58,26 @@ class AgentCache:
 
     def key(self, kind: str, bag_path: Path, extra: str = "") -> str:
         """Cache key for ``kind`` (e.g. ``"health"``) of the bag at ``bag_path``."""
+        return self._identity(kind, bag_path, extra)[0]
+
+    def _identity(self, kind: str, bag_path: Path, extra: str = "") -> tuple[str, bool]:
         from resurrector.ingest.custom_decoders import definitions_fingerprint
-        from resurrector.ingest.scanner import recording_mtime_ns, recording_size
+        from resurrector.ingest.scanner import recording_ctime_ns, recording_mtime_ns, recording_size
 
         p = Path(bag_path).resolve()
+        written = recording_ctime_ns(p)
         raw = "\0".join([
-            kind, str(p), str(recording_size(p)), str(recording_mtime_ns(p)),
+            kind, str(p), str(recording_size(p)), str(recording_mtime_ns(p)), str(written),
             _version(), definitions_fingerprint(), extra,
         ])
-        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+        return hashlib.sha256(raw.encode()).hexdigest()[:32], written is not None
+
+    def lookup(self, kind: str, bag_path: Path, *, peek: bool = False) -> tuple[str | None, dict[str, Any] | None]:
+        """Bypass the cache without a change time. A replacement can preserve size and mtime."""
+        key, reusable = self._identity(kind, bag_path)
+        if not reusable:
+            return None, None
+        return key, self.peek(key) if peek else self.get(key)
 
     def _file(self, key: str) -> Path:
         return self.root / f"{key}.json"
@@ -103,7 +114,9 @@ class AgentCache:
         except (OSError, json.JSONDecodeError):
             return None
 
-    def put(self, key: str, value: dict[str, Any]) -> None:
+    def put(self, key: str | None, value: dict[str, Any]) -> None:
+        if key is None:
+            return
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".tmp-", suffix=".json")

@@ -527,17 +527,25 @@ def _render_nested(node: _Node) -> str:
     return node[1]
 
 
-def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
+def payload_column(name: str, has_msg: bool) -> str:
+    """Reserve timestamp_ns for the log. A real msg field owns its own namespace."""
+    if name != "timestamp_ns":
+        return name
+    # @ cannot occur in a ROS field name.
+    return "@timestamp_ns" if has_msg else "msg.timestamp_ns"
+
+
+def _render_row(node: _Node, prefix: str, out: list[str], has_msg: bool = False) -> None:
     """Statements filling ``row`` the way ``_flatten_dict`` fills it."""
     kind = node[0]
     if kind == "struct":
+        has_msg = not prefix and any(key == "msg" for key, _ in node[1])
         for key, child in node[1]:
             if key.startswith("_"):
                 continue
-            _render_row(child, f"{prefix}.{key}" if prefix else key, out)
+            _render_row(child, f"{prefix}.{key}" if prefix else key, out, has_msg)
     elif kind == "scalar":
-        key = "msg.timestamp_ns" if prefix == "timestamp_ns" else prefix
-        out.append(f"row[{key!r}] = {node[1]}")
+        out.append(f"row[{payload_column(prefix, has_msg)!r}] = {node[1]}")
     elif kind == "list":
         expr, n = node[1], node[2]
         if n is not None:

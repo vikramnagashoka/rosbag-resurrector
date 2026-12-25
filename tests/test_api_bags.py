@@ -329,6 +329,38 @@ def test_a_touched_file_still_shows_its_camera(client, takes):
     assert client.get(f"/api/bags/{bag}/topics/cam/frame/3").status_code == 200
 
 
+def test_sync_reads_a_replacement_even_if_size_and_mtime_match(client, tmp_path):
+    # Would catch a sync page from the old run, both before and after a rescan.
+    from mcap.writer import CompressionType
+    from mcap_ros2.writer import Writer
+
+    path = tmp_path / "encoders.mcap"
+
+    def write(offset):
+        with Writer(str(path), compression=CompressionType.NONE) as writer:
+            scalar = writer.register_msgdef("std_msgs/msg/Float64", "float64 data\n")
+            for i in range(4):
+                for topic in ("/left", "/right"):
+                    writer.write_message(topic, scalar, {"data": offset + i}, log_time=T0 + i * 1_000_000)
+
+    def first_value():
+        response = client.get(f"/api/bags/{bag}/sync", params={"topics": "/left,/right", "limit": 1})
+        assert response.status_code == 200, response.text
+        return response.json()["data"][0]["left__data"]
+
+    write(0.25)
+    stat = path.stat()
+    [bag] = _index(path)
+    assert first_value() == 0.25
+    time.sleep(0.02)  # Let the filesystem's change clock advance.
+    write(100.25)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size
+    assert first_value() == 100.25
+    [bag] = _index(path)
+    assert first_value() == 100.25
+
+
 def test_a_recording_folder_has_a_version_too(tmp_path):
     # Would catch: a new part of a ros2 bag folder unseen, since the folder's
     # own time stays when a file in it is written again.

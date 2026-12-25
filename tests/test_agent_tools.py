@@ -128,13 +128,16 @@ class TestSummaryAndHealth:
         assert r["duration_sec"] == pytest.approx(5.0, abs=0.05)
         assert r["health_score"] is None and "health_check" in r["health_hint"]
 
-    def test_health_is_one_pass_then_cached(self, ctx, demo_bag):
+    @pytest.mark.parametrize("change_time", [123, None])
+    def test_health_is_one_pass_then_cached(self, ctx, demo_bag, monkeypatch, change_time):
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: change_time)
         ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
         hits = ctx.cache.hits
         r = ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
-        assert ctx.cache.hits == hits + 1
+        assert ctx.cache.hits == hits + int(change_time is not None)
         assert 0 <= r["score"] <= 100
-        assert ok(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx))["health_score"] == r["score"]
+        score = ok(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx))["health_score"]
+        assert score == (r["score"] if change_time is not None else None)
 
     def test_issue_times_are_bag_relative_and_feed_explain_window(self, ctx, fault_bag):
         h = ok(tools.call("health_check", {"bag": str(fault_bag), "topics": ["/camera/rgb"]}, ctx))

@@ -884,8 +884,8 @@ def get_topic_data(
     # Downsampled path: consult cache first.
     if max_points is not None:
         cache_key = topic_cache_key(
-            bag_id, topic_name, start_sec, end_sec, max_points, bag["path"],
-        ) + (layout,)
+            bag_id, topic_name, start_sec, end_sec, max_points, bag["path"], layout,
+        )
         cached = get_topic_cache(cache_key)
         if cached is not None:
             # As a response: a plot is long lists of numbers, which
@@ -1139,7 +1139,7 @@ def get_topic_stats(
     )
 
     bag = _indexed_bag(bag_id)
-    cache_key = topic_cache_key(bag_id, topic, start_sec, end_sec, 0, bag["path"]) + ("stats",)
+    cache_key = topic_cache_key(bag_id, topic, start_sec, end_sec, 0, bag["path"], "stats")
     cached = get_topic_cache(cache_key)
     if cached is not None:
         return cached
@@ -1182,6 +1182,7 @@ def get_synced_data(
     tolerance_ms: float | None = Query(default=None),
     limit: int = Query(default=1000, ge=1, le=10000),
     around_sec: float | None = Query(default=None, allow_inf_nan=False),
+    anchor: str | None = Query(default=None, description="Selected topic whose messages define the rows"),
 ) -> dict[str, Any]:
     """Time-align multiple topics and return up to ``limit`` synced rows.
 
@@ -1199,7 +1200,9 @@ def get_synced_data(
     outside the time it was recorded, which topics have no messages, and
     where the table rounds a topic's numbers. ``left_out`` names each topic's
     message fields that have no column, and what they hold. An unknown method
-    or negative tolerance is a 400, an unknown topic a 404.
+    or negative tolerance is a 400, an unknown topic a 404. Each message
+    on ``anchor`` supplies one row. It must be one of the selected topics
+    (400 otherwise) and defaults to the topic with the most messages.
 
     The first request for a table syncs the topics, and stops if the page
     closes the connection. Later ones, for other rows of the same table, read
@@ -1210,6 +1213,8 @@ def get_synced_data(
     topic_list = [t.strip() for t in topics.split(",") if t.strip()]
     if not topic_list:
         raise HTTPException(400, "Name at least one topic, separated by commas.")
+    if anchor is not None and anchor not in topic_list:
+        raise HTTPException(400, "Choose an anchor from the selected topics.")
 
     from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
 
@@ -1234,12 +1239,12 @@ def get_synced_data(
             **table.about,
         }
 
-    key = table_key(bag["path"], topic_list, method, tolerance_ms)
-    if (kept := synced_tables.get(key)) is not None:
+    key = table_key(bag["path"], topic_list, method, tolerance_ms, anchor)
+    if key is not None and (kept := synced_tables.get(key)) is not None:
         return page(kept)
     try:
         with _core_notes() as said:
-            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms)
+            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms, anchor=anchor)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1257,7 +1262,7 @@ def get_synced_data(
         "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({"fields_left_out": left_out}),
         "left_out": left_out,
     })
-    if table.stored:
+    if table.stored and key is not None:
         synced_tables.set(key, table)
     return page(table)
 
@@ -3089,21 +3094,17 @@ def get_bag_density_api(
 ) -> dict[str, Any]:
     """Per-topic message-count histograms for the timeline ribbon.
 
-    Cached per (bag_id, path, bins, topic, bag mtime) so repeated dashboard
-    visits hit RAM. Bag-file edits invalidate via the mtime component.
+    Reuse the histogram while the recording version stays the same.
     """
-    from resurrector.dashboard.cache import density_cache
+    from resurrector.dashboard.cache import density_cache, file_version
     from resurrector.ingest.density import compute_density
 
     bag = _indexed_bag(bag_id)
     if topic and topic not in {t["name"] for t in bag["topics"]}:
         raise HTTPException(404, f"Topic '{topic}' not found")
 
-    try:
-        mtime_ns = Path(bag["path"]).stat().st_mtime_ns
-    except OSError:
-        mtime_ns = -1
-    cache_key = (bag_id, bag["path"], bins, topic, mtime_ns)
+    version = file_version(bag["path"], require_change_time=True)
+    cache_key = (bag_id, bag["path"], bins, topic, version) if version else None
     cached = density_cache.get(cache_key)
     if cached is not None:
         return cached

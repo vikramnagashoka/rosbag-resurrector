@@ -1,13 +1,24 @@
 // The sync cell's requests while the cursor moves over the plot above it.
 
 import React from 'react'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type SyncedDataResponse } from '../../api'
 import SyncCell from './SyncCell'
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+it('explains an empty anchor and keeps the selection when a different topic is removed', () => {
+  const getRows = vi.spyOn(api, 'getSyncedData')
+  const patch = vi.fn()
+  render(<SyncCell bagId={1} topics={['/a', '/b', '/c']} choices={[]} anchor="/a"
+    messageCountFor={topic => topic === '/a' ? 0 : 1} onPatch={patch} />)
+  expect(screen.getByText(/Choose another anchor/).textContent).toContain('/a')
+  expect(getRows).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByLabelText('Leave out /b'))
+  expect(patch).toHaveBeenCalledWith({ topics: ['/a', '/c'], anchor: '/a' })
+})
 
 it('gives up on the rows it no longer needs', async () => {
   // Would catch: a request for every place the cursor rested, each one
