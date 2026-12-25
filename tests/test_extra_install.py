@@ -208,16 +208,18 @@ class TestToolInstallers:
             monkeypatch.setattr(export, "_running_platform", lambda: platform)
         return _desktop
 
+    @pytest.mark.parametrize("system,name", [("darwin", "The desktop app "), ("linux", "The .deb package ")])
     @pytest.mark.parametrize("have,tool", [
         (("pipx", "uv"), ["pipx", "install"]),
         ((), ["uv", "tool", "install"]),
         (("uv",), ["uv", "tool", "install"]),
     ])
-    def test_desktop_app_installs_the_package(self, desktop, have, tool):
+    def test_desktop_app_installs_the_package(self, desktop, monkeypatch, have, tool, system, name):
         desktop(*have)
+        monkeypatch.setattr(sys, "platform", system)
         install = invocation.extra_install("vision")
         assert shlex.split(install.command) == [*tool, REQ]
-        assert "desktop app" in install.note
+        assert install.note.startswith(name)
         # A user with neither tool is told where to get one.
         assert ("docs.astral.sh/uv" in install.note) == (not have)
 

@@ -346,6 +346,7 @@ def test_a_recording_folder_has_a_version_too(tmp_path):
     os.utime(folder, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert before and file_version(folder) != before
     before, stat = file_version(folder), shard.stat()
+    time.sleep(0.02)  # Linux moves a file's change time every 4 to 10 ms
     shard.write_bytes(b"rewritten now")
     os.utime(shard, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert (file_version(folder) != before) is (sys.platform != "win32")  # a good copy in place of a damaged one

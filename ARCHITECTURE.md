@@ -221,7 +221,7 @@ corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 
-- 6006 backend tests · 391 frontend unit tests · 213 Playwright e2e (205
+- 6009 backend tests · 391 frontend unit tests · 213 Playwright e2e (205
   behavioral, 8 visual), plus a 52-test memory-regression CI job
 - CI matrix: Python 3.10–3.14 · 8 optional-extra installs (LeRobot
   exports round-tripped through the real library) · wheel-install

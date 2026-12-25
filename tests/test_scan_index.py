@@ -393,16 +393,17 @@ def test_a_copy_leaves_dataset_versions_alone(folder, db, tmp_path):
 
 
 def test_a_search_word_is_taken_as_typed(folder, db):
-    """Would have caught: run_1 finding runs of any name with one letter
+    """Would have caught: qzx_1 finding bags of any name with one letter
     there, and 100% finding every bag."""
-    for old, new in (("a", "run_1"), ("b", "run-1"), ("c", "100%")):
+    # Not "run": a search looks at the whole path, and CI's is /tmp/pytest-of-runner.
+    for old, new in (("a", "qzx_1"), ("b", "qzx-1"), ("c", "100%")):
         (folder / f"{old}.mcap").rename(folder / f"{new}.mcap")
     assert scan(folder, "--db", db).exit_code == 0
     index = BagIndex(db)
-    found = {q: [Path(b["path"]).name for b in index.search(q)] for q in ("run_1", "100%", "run", "\\")}
+    found = {q: [Path(b["path"]).name for b in index.search(q)] for q in ("qzx_1", "100%", "qzx", "\\")}
     index.close()
-    assert found["run_1"] == ["run_1.mcap"] and found["100%"] == ["100%.mcap"]
-    assert len(found["run"]) == 2 and not found["\\"]
+    assert found["qzx_1"] == ["qzx_1.mcap"] and found["100%"] == ["100%.mcap"]
+    assert len(found["qzx"]) == 2 and not found["\\"]
 
 
 def test_a_bag_recorded_again_gets_its_own_frame_times(folder, db):
