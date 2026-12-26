@@ -11,57 +11,8 @@
 // URDF (A.2), markers (A.3), and camera-overlay (A.4) sub-features.
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Canvas, useFrame } from '@react-three/fiber'
-import { OrbitControls, Grid, Html } from '@react-three/drei'
 import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
-
-/**
- * Synchronous Three.js WebGL availability check. Runs once on first import.
- *
- * @react-three/fiber's <Canvas> throws "Error creating WebGL context"
- * asynchronously when Three.js's WebGLRenderer can't initialize, and
- * the error bypasses React error boundaries (fiber v8 internal portal
- * quirk). The fix is to detect availability up-front and skip mounting
- * the Canvas entirely when it's not supported — the user sees a
- * friendly fallback instead of a blank page.
- *
- * We probe exactly what fiber will do later: instantiate a
- * THREE.WebGLRenderer. A naive `getContext('webgl')` check is not
- * sufficient — some headless / software-rasterizer environments
- * (e.g. SwiftShader) return a non-null GL context but fail at the
- * actual renderer setup, blanking the page anyway.
- *
- * Returns true if Three.js can actually create a renderer, false otherwise.
- */
-function detectWebGL(): boolean {
-  if (typeof document === 'undefined') return false  // SSR safety
-  try {
-    const c = document.createElement('canvas')
-    c.width = 1; c.height = 1
-    // Fast-path: bail if even a raw context fails to create. Some
-    // privacy extensions, GPU driver issues, and locked-down corporate
-    // browsers refuse all WebGL contexts.
-    const gl = c.getContext('webgl2') || c.getContext('webgl')
-    if (!gl) return false
-    // Deeper check: can Three.js actually instantiate AND render with a
-    // renderer? Construction alone passes in some software-rasterizer
-    // headless environments (SwiftShader / ANGLE fallback) where actual
-    // rendering then fails. Force a 1x1 clear() to exercise the GL
-    // pipeline so we catch this failure mode synchronously instead of
-    // having fiber blank the page later.
-    const renderer = new THREE.WebGLRenderer({ canvas: c, antialias: false })
-    renderer.setSize(1, 1, false)
-    renderer.clear()
-    renderer.dispose()
-    return true
-  } catch {
-    return false
-  }
-}
-
-const WEBGL_AVAILABLE = detectWebGL()
-
 import {
   api,
   ApiError,
@@ -72,276 +23,71 @@ import { count } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
-import { resolveFramePoses, posesCentroid, rotation } from './sceneMath'
+import { apart, framePose, markerNote, poseRobot, resolveFramePoses, rotation, TEXT, MESH, unplaced } from './sceneMath'
+import { InFrame, Label, PointCloud, Stage, WEBGL_AVAILABLE } from './sceneParts'
 
 interface Props {
   bagId: number
   bagDurationSec: number
 }
 
-const AXIS_LENGTH = 0.3 // meters — drawn for each frame's local x/y/z axes
-
-// One frame's coordinate triad (red X / green Y / blue Z) + label.
-function FrameTriad({
-  pose, name,
-}: { pose: THREE.Matrix4; name: string }) {
-  const origin = useMemo(() => {
-    const v = new THREE.Vector3()
-    v.setFromMatrixPosition(pose)
-    return v
-  }, [pose])
-
-  const axisEnds = useMemo(() => {
-    const xLocal = new THREE.Vector3(AXIS_LENGTH, 0, 0).applyMatrix4(pose)
-    const yLocal = new THREE.Vector3(0, AXIS_LENGTH, 0).applyMatrix4(pose)
-    const zLocal = new THREE.Vector3(0, 0, AXIS_LENGTH).applyMatrix4(pose)
-    return { x: xLocal, y: yLocal, z: zLocal }
-  }, [pose])
-
+// One marker, in its frame. Kinds with points of their own aren't here:
+// markerNote says so.
+function MarkerShape({ marker }: { marker: SceneMarker }) {
+  const { type, position, scale, text } = marker
+  const quaternion = useMemo(() => rotation(marker.orientation), [marker.orientation])
+  const color = useMemo(() => new THREE.Color(...(marker.color.slice(0, 3) as [number, number, number])), [marker.color])
+  if (type === TEXT) return <Label at={position} color={`#${color.getHexString()}`}>{text}</Label>
+  const material = type === MESH
+    ? <meshBasicMaterial color={color} wireframe transparent opacity={marker.color[3]} />
+    : <meshStandardMaterial color={color} transparent opacity={marker.color[3]} />
   return (
-    <group>
-      <Line start={origin} end={axisEnds.x} color="#ff5454" />
-      <Line start={origin} end={axisEnds.y} color="#54ff54" />
-      <Line start={origin} end={axisEnds.z} color="#5454ff" />
-      <mesh position={origin}>
-        <sphereGeometry args={[0.015, 12, 12]} />
-        <meshBasicMaterial color="#e1e4e8" />
-      </mesh>
-      <Html position={[origin.x, origin.y + 0.05, origin.z]} center>
-        <div style={{
-          color: '#67e8f9',
-          fontSize: 11,
-          fontWeight: 600,
-          fontFamily: 'monospace',
-          background: 'rgba(0,0,0,0.85)',
-          padding: '2px 6px',
-          borderRadius: 3,
-          border: '1px solid rgba(103,232,249,0.5)',
-          whiteSpace: 'nowrap',
-          pointerEvents: 'none',
-          textShadow: '0 0 4px rgba(0,0,0,0.9)',
-        }}>{name}</div>
-      </Html>
+    <group position={position} quaternion={quaternion} scale={scale}>
+      {type === 0 && ( // ARROW: from the position along x
+        <mesh position={[0.5, 0, 0]} rotation={[0, 0, -Math.PI / 2]}><coneGeometry args={[0.5, 1, 12]} />{material}</mesh>
+      )}
+      {(type === 1 || type === MESH) && <mesh><boxGeometry args={[1, 1, 1]} />{material}</mesh>}
+      {type === 2 && <mesh><sphereGeometry args={[0.5, 16, 12]} />{material}</mesh>}
+      {type === 3 && ( // CYLINDER: along z; Three.js has them along y
+        <mesh rotation={[Math.PI / 2, 0, 0]}><cylinderGeometry args={[0.5, 0.5, 1, 16]} />{material}</mesh>
+      )}
     </group>
   )
 }
 
-// Drei doesn't expose a simple <Line> for 3D segments out of the box in
-// the 9.x line, so we render a thin BufferGeometry segment manually.
-function Line({
-  start, end, color,
-}: { start: THREE.Vector3; end: THREE.Vector3; color: string }) {
-  const ref = useRef<THREE.BufferGeometry>(null)
-  useEffect(() => {
-    if (!ref.current) return
-    const positions = new Float32Array([
-      start.x, start.y, start.z,
-      end.x, end.y, end.z,
-    ])
-    ref.current.setAttribute(
-      'position',
-      new THREE.BufferAttribute(positions, 3),
-    )
-    ref.current.computeBoundingSphere()
-  }, [start, end])
-
-  return (
-    <line>
-      <bufferGeometry ref={ref} />
-      <lineBasicMaterial color={color} linewidth={2} />
-    </line>
-  )
-}
-
-// Point cloud rendered as THREE.Points with z-color gradient.
-function PointCloud({ points }: { points: [number, number, number][] }) {
-  const geometry = useMemo(() => {
-    const geom = new THREE.BufferGeometry()
-    const positions = new Float32Array(points.length * 3)
-    const colors = new Float32Array(points.length * 3)
-
-    let zMin = Infinity, zMax = -Infinity
-    for (const [, , z] of points) {
-      if (z < zMin) zMin = z
-      if (z > zMax) zMax = z
-    }
-    const zRange = zMax - zMin || 1
-
-    for (let i = 0; i < points.length; i++) {
-      const [x, y, z] = points[i]
-      positions[i * 3] = x
-      positions[i * 3 + 1] = y
-      positions[i * 3 + 2] = z
-      // Viridis-ish: blue (low Z) → cyan → green → yellow (high Z)
-      const t = (z - zMin) / zRange
-      colors[i * 3] = Math.max(0, Math.min(1, t * 1.2))            // R rises with t
-      colors[i * 3 + 1] = Math.max(0, Math.min(1, 0.5 + t * 0.5))  // G high
-      colors[i * 3 + 2] = Math.max(0, Math.min(1, 1.0 - t))         // B falls with t
-    }
-
-    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-    return geom
-  }, [points])
-
-  return (
-    <points geometry={geometry}>
-      <pointsMaterial size={0.025} vertexColors sizeAttenuation />
-    </points>
-  )
-}
-
-// Render one marker as the appropriate Three.js primitive. v0.6.0 covers
-// CUBE / SPHERE / CYLINDER / ARROW; LINE_STRIP / LINE_LIST / POINTS /
-// MESH_RESOURCE / TEXT_VIEW_FACING / TRIANGLE_LIST are decoded but
-// rendered as a wireframe placeholder so they're visible without being
-// pretty. Frontend-only — no API surface depends on this.
-function MarkerMesh({ marker }: { marker: SceneMarker }) {
-  const position = marker.position
-  const q = marker.orientation
-  const scale = marker.scale
-  const color = marker.color
-
-  const quaternion = useMemo(() => rotation(q), [q])
-
-  // CUBE / CUBE_LIST — single cube at marker pose
-  if (marker.type === 1 || marker.type === 6) {
-    return (
-      <mesh
-        position={position}
-        quaternion={quaternion}
-        scale={scale}
-      >
-        <boxGeometry args={[1, 1, 1]} />
-        <meshStandardMaterial color={new THREE.Color(color[0], color[1], color[2])} transparent opacity={color[3]} />
-      </mesh>
-    )
-  }
-  // SPHERE / SPHERE_LIST
-  if (marker.type === 2 || marker.type === 7) {
-    return (
-      <mesh
-        position={position}
-        quaternion={quaternion}
-        scale={scale}
-      >
-        <sphereGeometry args={[0.5, 16, 12]} />
-        <meshStandardMaterial color={new THREE.Color(color[0], color[1], color[2])} transparent opacity={color[3]} />
-      </mesh>
-    )
-  }
-  // CYLINDER
-  if (marker.type === 3) {
-    return (
-      <mesh
-        position={position}
-        quaternion={quaternion}
-        scale={scale}
-      >
-        <cylinderGeometry args={[0.5, 0.5, 1, 16]} />
-        <meshStandardMaterial color={new THREE.Color(color[0], color[1], color[2])} transparent opacity={color[3]} />
-      </mesh>
-    )
-  }
-  // ARROW — render as a tapered cylinder for now
-  if (marker.type === 0) {
-    return (
-      <mesh
-        position={position}
-        quaternion={quaternion}
-        scale={scale}
-      >
-        <coneGeometry args={[0.3, 1, 12]} />
-        <meshStandardMaterial color={new THREE.Color(color[0], color[1], color[2])} transparent opacity={color[3]} />
-      </mesh>
-    )
-  }
-  // POINTS / LINE_STRIP / LINE_LIST / MESH_RESOURCE / TEXT_VIEW_FACING / TRIANGLE_LIST
-  // — render a wireframe cube placeholder so the user sees something
-  return (
-    <mesh
-      position={position}
-      quaternion={quaternion}
-      scale={scale}
-    >
-      <boxGeometry args={[1, 1, 1]} />
-      <meshBasicMaterial color={new THREE.Color(color[0], color[1], color[2])} wireframe transparent opacity={color[3]} />
-    </mesh>
-  )
-}
-
-// URDF loader component — parses a URDF XML string with `urdf-loader`,
-// applies optional joint angles, and adds the resulting THREE.Group to
-// the scene. The loader walks `<link>` and `<visual>` children; built-in
-// primitives (box / cylinder / sphere) render natively. Mesh-file
-// references (`<mesh filename="package://…">`) require a working
-// resolver — for v0.6.0 we punt on external meshes and only render
-// primitive-shape URDFs cleanly. `onNote` hears how many meshes aren't
-// drawn, or that the text isn't a URDF.
-function UrdfModel({
-  urdfXml, onNote, jointStates,
-}: {
+// A robot from its URDF, with its links where /tf had them. Meshes in other
+// files aren't loaded. `onNote` hears how many those are, that there's no
+// transform to the robot, or that the text isn't a URDF.
+function UrdfModel({ urdfXml, poses, onNote }: {
   urdfXml: string
+  poses: Map<string, THREE.Matrix4>
   onNote: (note: string | null) => void
-  jointStates?: Record<string, number>
 }) {
-  const groupRef = useRef<THREE.Group>(null)
-  const robotRef = useRef<any>(null)
-
-  useEffect(() => {
-    if (!groupRef.current || !urdfXml) return
-    const loader = new URDFLoader()
+  const [robot, meshes, problem] = useMemo(() => {
     let meshes = 0
-    loader.loadMeshCb = (_path, _manager, done) => {
-      meshes++
-      // Returning an empty Object3D = "no mesh available, render nothing"
-      done(new THREE.Object3D())
-    }
     try {
-      const root = new DOMParser().parseFromString(urdfXml, 'text/xml').documentElement
-      if (root.nodeName !== 'robot') throw new Error('it isn\'t XML with a <robot> element.')
-      const robot = loader.parse(urdfXml)
-      robotRef.current = robot
-      // Clear any previously-loaded robot
-      while (groupRef.current.children.length) {
-        groupRef.current.remove(groupRef.current.children[0])
-      }
-      groupRef.current.add(robot)
-      onNote(meshes ? `${meshes} mesh${meshes === 1 ? " isn't" : "es aren't"} drawn: only boxes, cylinders and spheres are.` : null)
+      const xml = new DOMParser().parseFromString(urdfXml, 'text/xml')
+      if (xml.documentElement.nodeName !== 'robot') throw new Error('it isn\'t XML with a <robot> element.')
+      const broken = xml.querySelector('parsererror div')
+      if (broken) throw new Error(broken.textContent ?? '')
+      const loader = new URDFLoader()
+      loader.loadMeshCb = (_path, _manager, done) => { meshes++; done(new THREE.Object3D()) }
+      return [loader.parse(urdfXml), meshes, null]
     } catch (e) {
-      onNote(`This URDF can't be drawn: ${e instanceof Error ? e.message : e}`)
+      return [null, 0, `This URDF can't be drawn: ${e instanceof Error ? e.message : e}`]
     }
-  }, [urdfXml, onNote])
+  }, [urdfXml])
 
-  // Apply joint states whenever they change
   useEffect(() => {
-    const robot = robotRef.current
-    if (!robot || !jointStates) return
-    for (const [name, value] of Object.entries(jointStates)) {
-      try {
-        if (robot.joints && robot.joints[name]) {
-          robot.joints[name].setJointValue(value)
-        }
-      } catch {
-        // setJointValue can throw if the value is outside joint limits;
-        // ignore — the next frame may have a valid value
-      }
-    }
-  }, [jointStates])
+    if (robot) poseRobot(robot, poses)
+    onNote(problem ?? [
+      meshes && `${meshes} mesh${meshes === 1 ? " isn't" : "es aren't"} drawn: only boxes, cylinders and spheres are.`,
+      robot && unplaced(poses, [robot.name]),
+    ].filter(Boolean).join(' '))
+    return () => onNote(null)
+  }, [robot, meshes, problem, poses, onNote])
 
-  return <group ref={groupRef} />
-}
-
-// Tiny widget that auto-fits the OrbitControls target to the scene's
-// bounding sphere on every TF tree change so the user doesn't have to
-// hunt for the scene with the mouse.
-function CameraAutoFit({ poses }: { poses: Map<string, THREE.Matrix4> }) {
-  useFrame((state) => {
-    const c = posesCentroid(poses)
-    if (!c) return
-    state.camera.lookAt(c.x, c.y, c.z)
-  })
-  return null
+  return robot && <primitive object={robot} />
 }
 
 export default function SceneViewer({ bagId, bagDurationSec }: Props) {
@@ -395,12 +141,15 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
     : null, [bagId, selectedCameraTopic, at, file])
   const tree = tf.data
   const pointCloud = cloud.data
-  const markers = marked.data
+  // Not the ones that take another marker away.
+  const markers = useMemo(() => (marked.data?.markers ?? []).filter(m => m.action < 2), [marked.data])
   const picture = useFrameError(frame.data?.url ?? '')
+  const poses = useMemo(() => (tree ? resolveFramePoses(tree) : new Map<string, THREE.Matrix4>()), [tree])
   const problems = [
-    ['Transforms', tf.problem],
-    [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning],
-    [selectedMarkerTopic, marked.problem],
+    ['Transforms', tf.problem ?? (tree && apart(tree, poses))],
+    [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning ?? (tree && pointCloud && unplaced(poses, [pointCloud.frame_id]))],
+    [selectedMarkerTopic, marked.problem ?? markerNote(markers)],
+    [selectedMarkerTopic, tree && unplaced(poses, markers.map(m => m.frame_id))],
     [selectedCameraTopic, frame.problem ?? picture.error],
   ].filter(([, why]) => why)
 
@@ -417,7 +166,6 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
       if (!live || ownUrdf.current) return
       setUrdfXml(urdf)
       setUrdfStatus(status)
-      setUrdfNote(null)
     })
     return () => { live = false }
   }, [bagId, file])
@@ -426,7 +174,6 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   const loadUrdfByPath = async (path: string) => {
     ownUrdf.current = true
     setUrdfStatus('loading…')
-    setUrdfNote(null)
     try {
       const r = await api.getUrdfByPath(path)
       setUrdfXml(r.urdf)
@@ -437,8 +184,6 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
       setUrdfXml(null)
     }
   }
-
-  const poses = useMemo(() => tree ? resolveFramePoses(tree) : new Map(), [tree])
 
   // WebGL availability gate — must run BEFORE any <Canvas> mounts.
   // @react-three/fiber v8's WebGL error bypasses React error boundaries
@@ -607,10 +352,8 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
                 }}
               >Hide</button>
             )}
-            {markers && markers.n_markers > 0 && (
-              <span style={{ color: '#8b949e', fontSize: 11 }}>
-                {markers.n_markers} marker{markers.n_markers === 1 ? '' : 's'}
-              </span>
+            {markers.length > 0 && (
+              <span style={{ color: '#8b949e', fontSize: 11 }}>{count(markers.length, 'marker')}</span>
             )}
           </label>
         )}
@@ -661,7 +404,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
         />
         {urdfXml && (
           <button
-            onClick={() => { ownUrdf.current = true; setUrdfXml(null); setUrdfStatus(null); setUrdfNote(null) }}
+            onClick={() => { ownUrdf.current = true; setUrdfXml(null); setUrdfStatus(null) }}
             style={{
               padding: '4px 10px', background: '#21262d', color: '#e1e4e8',
               border: '1px solid #30363d', borderRadius: 4, cursor: 'pointer',
@@ -677,7 +420,7 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
         {urdfNote && <span role="alert" style={{ color: '#d29922', fontSize: 11 }}>{urdfNote}</span>}
       </div>
       {problems.map(([what, why]) => (
-        <div key={what} role="alert" style={{ color: '#d29922', fontSize: 12, overflowWrap: 'anywhere' }}>
+        <div key={`${what} ${why}`} role="alert" style={{ color: '#d29922', fontSize: 12, overflowWrap: 'anywhere' }}>
           {what}: {why}
         </div>
       ))}
@@ -713,34 +456,19 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
             </div>
           </div>
         )}
-        <Canvas
-          camera={{ position: [3, 3, 3], fov: 50, near: 0.01, far: 1000 }}
-          gl={{ antialias: true }}
+        <Stage
+          poses={poses}
+          focus={pointCloud && pointCloud.points.length > 0 ? framePose(poses, pointCloud.frame_id) : undefined}
+          background="#0d1117"
         >
-          <color attach="background" args={['#0d1117']} />
-          <ambientLight intensity={0.5} />
-          <directionalLight position={[5, 10, 5]} intensity={0.8} />
-          <Grid
-            args={[20, 20]}
-            cellColor="#30363d"
-            sectionColor="#484f58"
-            sectionSize={5}
-            fadeDistance={30}
-            infiniteGrid
-          />
-          {tree && Array.from(poses.entries()).map(([frame, pose]) => (
-            <FrameTriad key={frame} pose={pose} name={frame} />
-          ))}
           {pointCloud && pointCloud.points.length > 0 && (
-            <PointCloud points={pointCloud.points} />
+            <InFrame pose={framePose(poses, pointCloud.frame_id)}><PointCloud points={pointCloud.points} /></InFrame>
           )}
-          {urdfXml && <UrdfModel urdfXml={urdfXml} onNote={setUrdfNote} />}
-          {markers && markers.markers.map((m, i) => (
-            <MarkerMesh key={`${m.ns}-${m.id}-${i}`} marker={m} />
+          {urdfXml && <UrdfModel urdfXml={urdfXml} poses={poses} onNote={setUrdfNote} />}
+          {markers.map((m, i) => (
+            <InFrame key={`${m.ns}-${m.id}-${i}`} pose={framePose(poses, m.frame_id)}><MarkerShape marker={m} /></InFrame>
           ))}
-          <OrbitControls makeDefault />
-          <CameraAutoFit poses={poses} />
-        </Canvas>
+        </Stage>
       </div>
     </div>
   )

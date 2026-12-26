@@ -3805,7 +3805,9 @@ def get_scene_markers(
     if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
-    markers = msg.data.get("markers", [msg.data["marker"]] if "marker" in msg.data else [])
+    markers = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers")
+    if markers is None:
+        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a marker")
     return {
         "topic": topic,
         "time_ns": msg.timestamp_ns,

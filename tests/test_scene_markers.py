@@ -439,6 +439,17 @@ class TestSceneMarkersEndpoint:
         body = r.json()
         assert body["n_markers"] == 3
 
+    async def test_a_damaged_marker_says_so(self, tmp_dir, monkeypatch):
+        """Would catch: a scene without its marker, and no word about it."""
+        bag_path = tmp_dir / "cut.mcap"
+        _generate_bag_with_marker(
+            bag_path, build_marker()[:20], topic="/marker", msg_type="visualization_msgs/msg/Marker")
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/marker"})
+        assert (r.status_code, "is damaged" in r.text) == (422, True)
+
     async def test_unknown_topic_returns_404(self, tmp_dir, monkeypatch):
         bag_path = tmp_dir / "markers.mcap"
         _generate_bag_with_marker(

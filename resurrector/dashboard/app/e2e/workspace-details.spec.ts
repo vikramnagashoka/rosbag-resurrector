@@ -40,6 +40,46 @@ test.describe('Explorer', () => {
     })
   })
 
+  test('the scene has a cloud, a marker and a robot where their frames were', async ({ page, request }) => {
+    // Would catch: the lidar's points and the markers at the map's origin, 25 m
+    // from the robot, and a scene lying on its side (z drawn as a horizontal axis).
+    await withBag(request, bag.root, 'robot_scene', 'robot_scene', async ({ id }) => {
+      const middle = async (at: Locator) => {
+        const box = (await at.boundingBox({ timeout: 1000 }))!
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+      }
+      const near = (a: number, b: number, off: number) => expect(Math.abs(a - b)).toBeLessThan(off)
+      const canvas = page.locator('canvas:visible')
+      const label = (name: string) => page.getByText(name, { exact: true }).last()
+
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      await expect(page.getByText('5 markers', { exact: true })).toBeVisible({ timeout: 15_000 })
+      expect(await page.getByRole('alert').allTextContents()).toEqual([
+        "/markers: 1 of 5 not drawn (LINE_LIST): their points aren't read.",
+        '/markers: No transform to elsewhere at this time: drawn at the origin.',
+      ])
+      await expect(async () => {   // the parts arrive one by one
+        const [center, lidar, base, text] = [
+          await middle(canvas), await middle(label('lidar')), await middle(label('base')), await middle(label('robot 7'))]
+        near(lidar.x, center.x, 3)
+        near(lidar.y, center.y, 20)
+        near(base.x, lidar.x, 3)
+        near(text.x, lidar.x, 3)
+        expect(base.y - lidar.y).toBeGreaterThan(50)
+        expect(lidar.y - text.y).toBeGreaterThan(50)
+      }).toPass({ timeout: 10_000 })
+
+      await page.goto(`/n/nb-bag-${id}`)
+      await page.getByRole('button', { name: '3D scene' }).click()
+      await expect(async () => {
+        const [center, lidar] = [await middle(canvas), await middle(label('lidar'))]
+        near(lidar.x, center.x, 3)
+        near(lidar.y, center.y, 20)
+      }).toPass({ timeout: 15_000 })
+    })
+  })
+
   test('a bag damaged in one place shows the rest, and saves it', async ({ page, request }) => {
     // Would catch: every view replaced by "its data from 14 s to 20 s is
     // damaged", with the readable seconds reachable only from Python.

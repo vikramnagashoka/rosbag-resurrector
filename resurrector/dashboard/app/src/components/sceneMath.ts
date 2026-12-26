@@ -61,10 +61,59 @@ export function resolveFramePoses(tree: SceneTfTree): Map<string, THREE.Matrix4>
   return out
 }
 
+/** Where a frame was. ROS 1 wrote some names with a slash in front. */
+export function framePose(poses: Map<string, THREE.Matrix4>, frame: string): THREE.Matrix4 | undefined {
+  return poses.get(frame) ?? poses.get(frame.startsWith('/') ? frame.slice(1) : `/${frame}`)
+}
+
+const list = (names: string[]) => [...new Set(names)].map(n => n || '(no name)').join(', ')
+
+/** Said of what is drawn at the origin because no transform leads to its
+ * frame. A single frame in a bag without transforms has nothing to be off from. */
+export function unplaced(poses: Map<string, THREE.Matrix4>, frames: string[]): string | null {
+  const missing = frames.filter(f => !framePose(poses, f))
+  if (!missing.length || (!poses.size && new Set(frames).size < 2)) return null
+  return `No transform to ${list(missing)} at this time: drawn at the origin.`
+}
+
+/** Said of the frames that nothing connects to the one the scene starts from. */
+export function apart(tree: SceneTfTree, poses: Map<string, THREE.Matrix4>): string | null {
+  const missing = tree.frames.filter(f => !poses.has(f))
+  return missing.length ? `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.` : null
+}
+
+/** Marker.type: ones with a drawing of their own, and those made of `points`. */
+export const TEXT = 9
+export const MESH = 10
+const OF_POINTS = [4, 5, 6, 7, 8, 11, 12]
+
+/** Said of the markers that aren't drawn as they are. */
+export function markerNote(markers: { type: number; type_name: string }[]): string | null {
+  const points = markers.filter(m => OF_POINTS.includes(m.type))
+  const meshes = markers.filter(m => m.type === MESH)
+  return [
+    points.length && `${points.length} of ${markers.length} not drawn (${list(points.map(m => m.type_name))}): their points aren't read.`,
+    meshes.length && `${meshes.length} of ${markers.length} drawn as an outline (MESH_RESOURCE).`,
+  ].filter(Boolean).join(' ') || null
+}
+
+/** Put a URDF's links where /tf had them. A joint between links that aren't
+ * both there stays as its file has it. */
+export function poseRobot(robot: THREE.Object3D, poses: Map<string, THREE.Matrix4>) {
+  const scale = new THREE.Vector3()
+  ;(framePose(poses, robot.name) ?? new THREE.Matrix4()).decompose(robot.position, robot.quaternion, scale)
+  robot.traverse(joint => {
+    if (!('isURDFJoint' in joint) || !joint.parent) return
+    const link = joint.children.find(c => 'isURDFLink' in c)
+    const from = framePose(poses, joint.parent.name), to = link && framePose(poses, link.name)
+    const inFile = joint.userData.inFile ??= new THREE.Matrix4().compose(joint.position, joint.quaternion, joint.scale)
+    ;(from && to ? from.clone().invert().multiply(to) : inFile).decompose(joint.position, joint.quaternion, scale)
+  })
+}
+
 /**
  * Compute the centroid of a set of frame poses' translations. Used by
- * the SceneViewer's auto-fit camera so the view focuses on something
- * meaningful when the bag's TF tree spans a wide spatial range.
+ * the camera to look at something when there is no point cloud to look at.
  *
  * Returns ``null`` if the input is empty.
  */

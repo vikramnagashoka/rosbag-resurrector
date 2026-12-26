@@ -550,6 +550,7 @@ MARKER_TYPES = {
     9: "TEXT_VIEW_FACING",
     10: "MESH_RESOURCE",
     11: "TRIANGLE_LIST",
+    12: "ARROW_STRIP",
 }
 
 # Marker.action enum
@@ -565,9 +566,8 @@ MARKER_ACTIONS = {
 class Marker:
     """Decoded visualization_msgs/Marker.
 
-    Subset of the full Marker message — covers the fields the SceneViewer
-    actually needs to render. Less-used fields (mesh_resource, mesh_use_embedded_materials,
-    text content for TEXT_VIEW_FACING) are present but not rendered in v0.6.0.
+    Not the whole message: ``points``, ``colors`` and the texture aren't here,
+    so the kinds made of points (LINE_LIST, POINTS, ...) can't be drawn from it.
     """
     frame_id: str
     timestamp_ns: int

@@ -8,7 +8,8 @@
 
 import { describe, it, expect } from 'vitest'
 import * as THREE from 'three'
-import { resolveFramePoses, posesCentroid, rotation } from './sceneMath'
+import URDFLoader from 'urdf-loader'
+import { apart, framePose, markerNote, poseRobot, posesCentroid, resolveFramePoses, rotation, unplaced } from './sceneMath'
 import { SceneTfTree, SceneTfEdge } from '../api'
 
 function edge(
@@ -224,5 +225,70 @@ describe('posesCentroid', () => {
     expect(approx(c.x, 5)).toBe(true)
     expect(approx(c.y, 6)).toBe(true)
     expect(approx(c.z, 7)).toBe(true)
+  })
+})
+
+const treeOf = (...edges: SceneTfEdge[]): SceneTfTree => {
+  const frames = [...new Set(edges.flatMap(e => [e.parent_frame, e.child_frame]))]
+  const children = new Set(edges.map(e => e.child_frame))
+  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length }
+}
+
+describe('what has a frame of its own', () => {
+  const poses = resolveFramePoses(treeOf(edge('map', 'base', [20, 0, 0]), edge('base', 'lidar', [0, 0, 1])))
+
+  it('is where that frame was', () => {
+    // Would catch: the lidar's points at the map's origin while the robot is 20 m away.
+    const at = (frame: string) => new THREE.Vector3().setFromMatrixPosition(framePose(poses, frame)!).toArray()
+    expect(at('lidar')).toEqual([20, 0, 1])
+    expect(at('/lidar')).toEqual([20, 0, 1])
+    expect(framePose(poses, 'gps')).toBeUndefined()
+  })
+
+  it('is said to be at the origin without a transform', () => {
+    expect(unplaced(poses, ['lidar', 'gps', 'gps', ''])).toBe('No transform to gps, (no name) at this time: drawn at the origin.')
+    expect(unplaced(poses, ['lidar', '/base'])).toBeNull()
+    expect(unplaced(new Map(), ['lidar', 'lidar'])).toBeNull()
+    expect(unplaced(new Map(), ['lidar', 'gps'])).toContain('lidar, gps')
+  })
+
+  it('has its frames named when nothing connects them', () => {
+    const tree = treeOf(edge('map', 'base'), edge('world', 'arm'))
+    expect(apart(tree, resolveFramePoses(tree))).toBe('Nothing connects world, arm to map: not drawn.')
+    expect(apart(treeOf(edge('map', 'base')), poses)).toBeNull()
+  })
+})
+
+it('says which markers are not drawn as they are', () => {
+  const kinds = [[1, 'CUBE'], [5, 'LINE_LIST'], [8, 'POINTS'], [8, 'POINTS'], [10, 'MESH_RESOURCE']] as const
+  const markers = kinds.map(([type, type_name]) => ({ type, type_name }))
+  expect(markerNote(markers)).toBe(
+    "3 of 5 not drawn (LINE_LIST, POINTS): their points aren't read. 1 of 5 drawn as an outline (MESH_RESOURCE).")
+  expect(markerNote(markers.slice(0, 1))).toBeNull()
+  expect(markerNote([])).toBeNull()
+})
+
+describe('a robot model', () => {
+  const urdf = `<robot name="r"><link name="base"/><link name="arm"/><link name="tool"/>
+    <joint name="a" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0 0.5"/><axis xyz="0 0 1"/></joint>
+    <joint name="b" type="fixed"><parent link="arm"/><child link="tool"/><origin xyz="1 0 0"/></joint></robot>`
+  const at = (robot: THREE.Object3D) => {
+    robot.updateMatrixWorld(true)
+    return ['base', 'arm', 'tool'].map(name => {
+      const link = name === 'base' ? robot : robot.getObjectByName(name)!
+      return new THREE.Vector3().setFromMatrixPosition(link.matrixWorld).toArray().map(v => +v.toFixed(6))
+    })
+  }
+
+  it('has its links where the transforms have them', () => {
+    // Would catch: a robot at the map's origin with every joint at zero.
+    const robot = new URDFLoader().parse(urdf)
+    const turned = [0, 0, Math.SQRT1_2, Math.SQRT1_2] as [number, number, number, number]
+    poseRobot(robot, resolveFramePoses(treeOf(edge('map', 'base', [20, 0, 0]), edge('base', 'arm', [0, 0, 0.5], turned))))
+    // No transform to the tool: it stays on the arm, which has turned to the left.
+    expect(at(robot)).toEqual([[20, 0, 0], [20, 0, 0.5], [20, 1, 0.5]])
+    // At a time without transforms it is as its file has it.
+    poseRobot(robot, new Map())
+    expect(at(robot)).toEqual([[0, 0, 0], [0, 0, 0.5], [1, 0, 0.5]])
   })
 })

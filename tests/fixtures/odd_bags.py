@@ -17,6 +17,11 @@
   has ``/extra`` too.
 - ``many_fields``: 10 s at 10 Hz of ``/many``, 14 fields, each its number;
   and ``/encoder``, a counter from 2**53 on that moves by 100.
+- ``robot_scene``: 5 s at 10 Hz of a robot that drives along x from 20 m on,
+  1 m/s, with a lidar 1 m above its base, turned to the left. ``/points``,
+  a wall 2 m ahead of the lidar; ``/markers``, one of each way to draw them,
+  one in a frame that has no transform and one that deletes; and
+  ``/robot_description``, whose arm ``/tf`` has straight up.
 
 Run (the e2e launcher does)::
 
@@ -30,6 +35,7 @@ from __future__ import annotations
 
 import io
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -49,6 +55,74 @@ def _picture(color: str) -> dict:
     out = io.BytesIO()
     Image.new("RGB", (64, 48), color).save(out, "JPEG")
     return {"header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "cam"}, "format": "jpeg", "data": out.getvalue()}
+
+
+_HEADER = (f"\n{_SEP}\nMSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id"
+           f"\n{_SEP}\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec")
+_XYZ, _XYZW = "float64 x\nfloat64 y\nfloat64 z", "float64 x\nfloat64 y\nfloat64 z\nfloat64 w"
+_TF = ("geometry_msgs/TransformStamped[] transforms"
+       f"\n{_SEP}\nMSG: geometry_msgs/TransformStamped\nstd_msgs/Header header\nstring child_frame_id\nTransform transform"
+       f"\n{_SEP}\nMSG: geometry_msgs/Transform\nVector3 translation\nQuaternion rotation"
+       f"\n{_SEP}\nMSG: geometry_msgs/Vector3\n{_XYZ}\n{_SEP}\nMSG: geometry_msgs/Quaternion\n{_XYZW}{_HEADER}")
+_CLOUD = ("std_msgs/Header header\nuint32 height\nuint32 width\nPointField[] fields\nbool is_bigendian\n"
+          "uint32 point_step\nuint32 row_step\nuint8[] data\nbool is_dense"
+          f"\n{_SEP}\nMSG: sensor_msgs/PointField\nstring name\nuint32 offset\nuint8 datatype\nuint32 count{_HEADER}")
+_MARKERS = (f"Marker[] markers\n{_SEP}\nMSG: visualization_msgs/Marker\nstd_msgs/Header header\nstring ns\nint32 id\n"
+            "int32 type\nint32 action\ngeometry_msgs/Pose pose\ngeometry_msgs/Vector3 scale\nstd_msgs/ColorRGBA color\n"
+            "builtin_interfaces/Duration lifetime\nbool frame_locked\ngeometry_msgs/Point[] points\n"
+            "std_msgs/ColorRGBA[] colors\nstring text\nstring mesh_resource\nbool mesh_use_embedded_materials"
+            f"\n{_SEP}\nMSG: geometry_msgs/Pose\nPoint position\nQuaternion orientation"
+            f"\n{_SEP}\nMSG: geometry_msgs/Point\n{_XYZ}\n{_SEP}\nMSG: geometry_msgs/Vector3\n{_XYZ}"
+            f"\n{_SEP}\nMSG: geometry_msgs/Quaternion\n{_XYZW}\n{_SEP}\nMSG: std_msgs/ColorRGBA\nfloat32 r\nfloat32 g\n"
+            f"float32 b\nfloat32 a\n{_SEP}\nMSG: builtin_interfaces/Duration\nint32 sec\nuint32 nanosec{_HEADER}")
+_ROBOT = """<?xml version="1.0"?>
+<robot name="arm_on_a_box">
+  <link name="base"><visual><geometry><box size="0.6 0.4 0.2"/></geometry></visual></link>
+  <link name="arm"><visual><origin xyz="0.4 0 0"/><geometry><box size="0.8 0.05 0.05"/></geometry></visual></link>
+  <joint name="shoulder" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0 0.1"/>
+    <axis xyz="0 1 0"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+</robot>
+"""
+
+
+def _in(frame: str) -> dict:
+    return {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": frame}
+
+
+def _edge(parent: str, child: str, xyz: tuple, xyzw: tuple = (0.0, 0.0, 0.0, 1.0)) -> dict:
+    return {"header": _in(parent), "child_frame_id": child, "transform": {
+        "translation": dict(zip("xyz", xyz)), "rotation": dict(zip("xyzw", xyzw))}}
+
+
+def _marker(n: int, kind: int, frame: str, xyz: tuple, scale: tuple, **more) -> dict:
+    return {"header": _in(frame), "ns": "robot", "id": n, "type": kind, "scale": dict(zip("xyz", scale)),
+            "pose": {"position": dict(zip("xyz", xyz)), "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+            "color": {"r": 1.0, "g": 0.6, "b": 0.1, "a": 1.0}, **more}
+
+
+def _robot_scene() -> list[tuple]:
+    turn = math.sqrt(0.5)
+    wall = b"".join(struct.pack("<3f", 2.0, y / 10, z / 10) for y in range(-10, 11) for z in range(11))
+    cloud = {"header": _in("lidar"), "height": 1, "width": len(wall) // 12, "is_bigendian": False, "point_step": 12,
+             "row_step": len(wall), "data": wall, "is_dense": True,
+             "fields": [{"name": axis, "offset": 4 * i, "datatype": 7, "count": 1} for i, axis in enumerate("xyz")]}
+    line = [{"x": float(i), "y": 0.0, "z": 0.0} for i in range(4)]
+    markers = {"markers": [
+        _marker(0, 3, "map", (21.0, -1.0, 0.5), (0.2, 0.2, 1.0)),       # a post
+        _marker(1, 0, "base", (0.4, 0.0, 0.0), (0.8, 0.1, 0.1)),       # where it drives
+        _marker(2, 9, "base", (0.0, 0.0, 2.0), (0.0, 0.0, 0.2), text="robot 7"),
+        _marker(3, 5, "base", (0.0, 0.0, 0.0), (0.05, 0.0, 0.0), points=line),
+        _marker(4, 1, "elsewhere", (0.0, 0.0, 0.0), (0.2, 0.2, 0.2)),
+        _marker(5, 1, "base", (0.0, 0.0, 0.0), (9.0, 9.0, 9.0), action=2),
+    ]}
+    rows = [(0, "/robot_description", "text", _ROBOT),
+            (0, "/tf_static", "tf", {"transforms": [_edge("base", "lidar", (0.0, 0.0, 1.0), (0.0, 0.0, turn, turn))]})]
+    for i in range(51):
+        t = i * 100_000_000
+        rows += [(t, "/tf", "tf", {"transforms": [_edge("map", "base", (20 + i / 10, 0.0, 0.0)),
+                                                  _edge("base", "arm", (0.0, 0.0, 0.1), (0.0, -turn, 0.0, turn))]}),
+                 (t, "/points", "cloud", cloud), (t, "/markers", "markers", markers)]
+    return rows
 
 
 LONG_NAME = "/" + "a_level_".ljust(63, "x")
@@ -82,6 +156,7 @@ def write_odd_bags(folder: Path) -> None:
             (i * 100_000_000, "/dropouts", "f64", {3: math.inf, 7: math.nan}.get(i % 10, 1.5)),
             *([(i * 100_000_000, "/slow", "f64", float(i))] if i % 40 == 0 else []),
         )],
+        "robot_scene": _robot_scene(),
         "many_fields": [row for i in range(101) for row in (
             (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),
             (i * 100_000_000, "/encoder", "i64", 2**53 + i),
@@ -97,6 +172,9 @@ def write_odd_bags(folder: Path) -> None:
                 "text": w.register_msgdef("std_msgs/msg/String", "string data"),
                 "fix": w.register_msgdef("acme_msgs/msg/Fix", _FIX),
                 "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", _IMAGE),
+                "tf": w.register_msgdef("tf2_msgs/msg/TFMessage", _TF),
+                "cloud": w.register_msgdef("sensor_msgs/msg/PointCloud2", _CLOUD),
+                "markers": w.register_msgdef("visualization_msgs/msg/MarkerArray", _MARKERS),
             }
             for t, topic, schema, data in rows:
                 message = data if isinstance(data, dict) else {"data": data}
