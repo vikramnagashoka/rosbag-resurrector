@@ -36,6 +36,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import (
     as_floats, concat_chunks, first_whole, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
+    view_range,
 )
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest.ros2msg import field_column
@@ -150,13 +151,13 @@ def difference_of_bags(
     sides = []
     offsets = _checked_offsets([bag_a, bag_b], offsets_sec)
     for path, offset, name in zip((bag_a, bag_b), offsets, unique_labels([bag_a, bag_b])):
-        view, start, _ = _open_topic(user_path(path), topic)
+        view, start, end = _open_topic(user_path(path), topic)
         # On one axis: nanoseconds from the bag's start, shifted by its offset.
-        sides.append((view, start - sec_to_ns(offset), name))
+        sides.append((view, start - sec_to_ns(offset), name, view_range(view, start, end)))
     flip = sides[0][0].message_count < sides[1][0].message_count
     if flip:
         sides.reverse()
-    (base, base_zero, _), (other, _, _) = sides
+    (base, base_zero, _, (first, last)), (other, *_) = sides
     has_column = set()
     zero_value = None  # taken off both sides before they become floats
 
@@ -175,15 +176,14 @@ def difference_of_bags(
     gap = silence_ns(other) or np.inf
 
     def frames() -> Iterator[pl.DataFrame]:
-        for t, v, at in _interpolated(chunks(*sides[0]), chunks(*sides[1]), gap):
+        for t, v, at in _interpolated(chunks(*sides[0][:3]), chunks(*sides[1][:3]), gap):
             yield pl.DataFrame({"timestamp_ns": t, column: (v - at) if flip else (at - v)})
 
-    first, last = base._info.first_time_ns, base._info.last_time_ns  # noqa: SLF001
     t, v = stream_series(
         frames(), max_points=max(4, max_points), message_count=base.message_count,
-        time_range=((first or 0) - base_zero, (last or 0) - base_zero), gap_ns=silence_ns(base),
+        time_range=(first - base_zero, last - base_zero), gap_ns=silence_ns(base),
     ).get(column, (np.array([], dtype=np.int64), np.array([])))
-    for _, _, name in sides:
+    for _, _, name, _ in sides:
         if name not in has_column:
             raise ValueError(f"Bag {name!r} has no numbers in {column!r} on {topic!r}")
     return t / 1e9, v

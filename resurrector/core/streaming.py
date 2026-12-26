@@ -470,12 +470,12 @@ def series_of_view(
     for, with a break where the topic was silent (:func:`silence_ns`)."""
     return stream_series(
         view.iter_chunks(chunk_size=chunk_size), max_points=max_points,
-        time_range=_view_range(view, bag_start_ns, bag_end_ns), message_count=view.message_count,
+        time_range=view_range(view, bag_start_ns, bag_end_ns), message_count=view.message_count,
         gap_ns=silence_ns(view),
     )
 
 
-def _view_range(view, bag_start_ns: int, bag_end_ns: int) -> tuple[int, int]:
+def view_range(view, bag_start_ns: int, bag_end_ns: int) -> tuple[int, int]:
     """First and last message time of the view, or its time range where the
     bag's summary doesn't say."""
     info = view._info  # noqa: SLF001
@@ -505,5 +505,5 @@ def stream_bucketed_minmax_from_view(
     return stream_bucketed_minmax(
         view.iter_chunks(chunk_size=chunk_size),
         num_buckets=num_buckets,
-        time_range=_view_range(view, bag_start_ns, bag_end_ns),
+        time_range=view_range(view, bag_start_ns, bag_end_ns),
     )

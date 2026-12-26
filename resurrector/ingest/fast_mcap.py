@@ -544,6 +544,23 @@ def channel_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return {cid: (t, last[cid]) for cid, t in first.items()}
 
 
+def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
+    """What :func:`channel_times` gives, for a file without message indexes or
+    with a damaged one: from the header of every message, half a second to three
+    seconds per million. A part that doesn't read is passed over."""
+    fd, prefix = f.fileno(), dict.fromkeys(summary.channels, 0)
+    times: dict[int, tuple[int, int]] = {}
+    for ci in _chunks(f, summary):
+        try:
+            entries = _read_chunk(fd, ci, None, None, None, prefix if isinstance(ci, _Span) else None, sort=False)
+        except (_BadChunk, _BadTime):
+            continue
+        for t, _, cid, *_ in entries:
+            first, last = times.get(cid, (t, t))
+            times[cid] = (t if t < first else first, t if t > last else last)
+    return times
+
+
 # How much of the index :func:`typical_timing` reads: this many runs of
 # consecutive chunks, evenly spread over the recording (every chunk when
 # there are no more than that). And how much it keeps: this many intervals

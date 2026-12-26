@@ -16,7 +16,7 @@ import struct
 import threading
 import zlib
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -127,6 +127,7 @@ _SUMMARIES: "OrderedDict[tuple, Any]" = OrderedDict()
 _CHANNEL_STATS: "OrderedDict[tuple, dict]" = OrderedDict()
 _SUMMARIES_LOCK = threading.Lock()
 _SUMMARIES_MAX = 2
+_CHANNEL_STATS_MAX = 256  # a few numbers each, and reading a file without an index again takes seconds
 
 
 @dataclass
@@ -370,8 +371,7 @@ class MCAPParser:
                     name=name,
                     message_type=message_type,
                     message_count=msg_count,
-                    frequency_hz=_rate_hz(
-                        msg_count, (last - first) / 1e9 if times else duration_sec),
+                    frequency_hz=_rate_hz(msg_count, (last - first) / 1e9) if times else None,
                     schema_encoding=schema.encoding if schema else "",
                     schema_data=definition,
                     first_time_ns=first,
@@ -401,8 +401,8 @@ class MCAPParser:
         """``{channel_id: (message count, first log time, last log time)}`` for
         every channel with messages. Counts come from the file's statistics
         and times from its message indexes, a few small reads; a file
-        without statistics (they're optional) is read through once. Times
-        are None when the file has no message index."""
+        without one of the two (they're optional) is read through once. Times
+        are None for a channel whose messages are all in a damaged part."""
         key = _file_key(f)
         with _SUMMARIES_LOCK:
             hit = _CHANNEL_STATS.get(key)
@@ -410,19 +410,32 @@ class MCAPParser:
             return hit
         out: dict[int, tuple[int, int | None, int | None]] = {}
         if summary.statistics:
+            counts = {cid: n for cid, n in summary.statistics.channel_message_counts.items() if n}
             times = fast_mcap.channel_times(f, summary)
-            for cid, n in summary.statistics.channel_message_counts.items():
-                if n:
-                    out[cid] = (n, *times.get(cid, (None, None)))
+            if not counts.keys() <= times.keys():
+                times = self._read_times(f, summary)
+            out = {cid: (n, *times.get(cid, (None, None))) for cid, n in counts.items()}
         else:
-            for channel, _, t, *_ in self._raw(None, None, None, lambda ch, sc: 0):
-                n, first, last = out.get(channel.id, (0, t, t))
-                out[channel.id] = (n + 1, min(first, t), max(last, t))
+            self._count_into(out)
         with _SUMMARIES_LOCK:
             _CHANNEL_STATS[key] = out
-            while len(_CHANNEL_STATS) > _SUMMARIES_MAX:
+            while len(_CHANNEL_STATS) > _CHANNEL_STATS_MAX:
                 _CHANNEL_STATS.popitem(last=False)
         return out
+
+    def _count_into(self, out: dict[int, tuple[int, int, int]]) -> None:
+        """Add ``{channel_id: (count, first, last)}`` of every message to ``out``."""
+        for channel, _, t, *_ in self._raw(None, None, None, lambda ch, sc: 0):
+            n, first, last = out.get(channel.id, (0, t, t))
+            out[channel.id] = (n + 1, min(first, t), max(last, t))
+
+    def _read_times(self, f, summary) -> dict[int, tuple[int, int]]:
+        if hasattr(os, "pread"):
+            return fast_mcap.read_times(f, summary)
+        seen: dict[int, tuple[int, int, int]] = {}
+        with suppress(UnreadableBagError):  # Windows: the messages before the damage
+            self._count_into(seen)
+        return {cid: span for cid, (_, *span) in seen.items()}
 
     def _raw(
         self,

@@ -8,12 +8,18 @@ import logging
 
 import numpy as np
 import pytest
-from mcap.writer import CompressionType, Writer
+from mcap.reader import make_reader
+from mcap.writer import CompressionType, IndexType, Writer
 from mcap_ros2.writer import Writer as Ros2Writer
 
 from resurrector.core import bag_frame
+from resurrector.core.bag_diff import diff_bags
 from resurrector.core.bag_frame import BagFrame
+from resurrector.core.contract import check_contract, infer_contract
+from resurrector.core.copilot import window_activity
+from resurrector.core.cross_bag import difference_of_bags, series_of_bags
 from resurrector.core.exceptions import ResurrectorError, UnreadableBagError
+from resurrector.dashboard.series import held_value_notes
 from resurrector.ingest.parser import flatten_into, parse_bag
 from tests.fixtures.ros2_definitions import DEFINITIONS
 
@@ -341,3 +347,73 @@ class TestUnreadable:
                 use()
             assert str(e.value).startswith(f"Can't read {bad}: {why}")
             assert isinstance(e.value, ResurrectorError) and isinstance(e.value, ValueError)
+
+
+def without_an_index(path, how):
+    """The bag at ``path``, message for message, in a file that has no message index (or a damaged one)."""
+    kinds = IndexType.ATTACHMENT | IndexType.CHUNK
+    options = {"unchunked": {"use_chunking": False}, "chunks": {"index_types": kinds},
+               "plain chunks": {"index_types": kinds, "compression": CompressionType.NONE, "enable_crcs": False},
+               "damaged index": {"chunk_size": 4096}}[how]
+    out = path.with_name(f"{path.stem} {how}.mcap")
+    with open(path, "rb") as f, open(out, "wb") as g:
+        w, channels = Writer(g, **options), {}
+        w.start(profile="ros2")
+        for schema, channel, m in make_reader(f).iter_messages():
+            if channel.id not in channels:
+                sid = w.register_schema(schema.name, schema.encoding, schema.data)
+                channels[channel.id] = w.register_channel(channel.topic, channel.message_encoding, sid)
+            w.add_message(channels[channel.id], m.log_time, m.data, m.publish_time, m.sequence)
+        w.finish()
+    if how == "damaged index":
+        with open(out, "r+b") as f:
+            [at, *_] = make_reader(f).get_summary().chunk_indexes[0].message_index_offsets.values()
+            f.seek(at)
+            f.write(b"\xff")
+    return out
+
+
+@pytest.mark.parametrize("how", ["unchunked", "chunks", "plain chunks", "damaged index"])
+class TestWithoutAMessageIndex:
+    """Would catch: a file without one (ROS 2's ``fastwrite`` writes such) rated over the whole bag's time."""
+
+    @pytest.fixture
+    def pair(self, tmp_path, how):
+        whole = [i / 100 for i in range(3001)]
+        late = [t for t in (20 + i / 100 for i in range(501)) if not 22 <= t < 24]
+        bag = write(tmp_path / "a.mcap", {"/whole": scalars(whole, [np.sin(t) for t in whole]), "/late": scalars(late)})
+        return bag, without_an_index(bag, how)
+
+    def test_every_answer_is_the_same(self, pair):
+        a, b = map(BagFrame, pair)
+        assert [vars(t) for t in a.topics] == [vars(t) for t in b.topics]
+        assert b.topics[0].first_time_ns == T0 + 20 * S
+        assert a["/late"].frequency_hz == b["/late"].frequency_hz != None  # noqa: E711
+        assert not diff_bags(*pair).topic_changes
+        assert check_contract(pair[1], infer_contract([pair[0]])).passed
+        both = ["/whole", "/late"]
+        notes = [held_value_notes(bf.sync(both, method="sample_and_hold", anchor="/whole"), bf, both) for bf in (a, b)]
+        assert notes[0] == notes[1] and len(notes[1]) == 1 and "/late ends (25.00 s)" in notes[1][0]
+        assert window_activity(a, 15, 25) == window_activity(b, 15, 25)
+
+    def test_every_line_is_the_same(self, pair):
+        for topic in ("/whole", "/late"):
+            (ours, *_), (theirs, *_) = series_of_bags(list(pair), topic, max_points_per_bag=500)
+            np.testing.assert_array_equal(ours["data"], theirs["data"])
+        assert np.isnan(theirs["data"][1]).sum() == 1  # the two silent seconds
+        for x, y in (pair, pair[::-1]):
+            t, v = difference_of_bags(x, y, "/whole", "data", max_points=400)
+            assert len(t) >= 200 and t[0] == 0 and t[-1] == 30 and not v.any()
+
+
+def test_a_topic_that_is_all_in_a_damaged_part_has_no_rate(tmp_path):
+    """Would catch: a rate over the whole bag's time for a topic none of whose messages read."""
+    bag = write(tmp_path / "a.mcap", {"/a": scalars([i / 10 for i in range(100)]), "/b": scalars([5.01, 5.02, 5.03])})
+    bag = without_an_index(bag, "unchunked")
+    with open(bag, "rb") as f:
+        data = f.read()
+    at = data.index(np.float64(5.01).tobytes()) - 4 - 31  # the header of /b's first message
+    bag.write_bytes(data[:at + 1] + b"\xff" * 8 + data[at + 9:])
+    a, b = BagFrame(bag).topics
+    assert (b.message_count, b.frequency_hz, b.first_time_ns, b.last_time_ns) == (3, None, None, None)
+    assert a.message_count == 100 and a.first_time_ns == T0 and a.last_time_ns == T0 + 5 * S
