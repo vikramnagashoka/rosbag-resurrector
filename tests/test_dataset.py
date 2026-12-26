@@ -850,6 +850,31 @@ class TestChangedBag:
             pass  # the byte can be one the reader trips on; the warning comes first
         assert "b.mcap was modified after version 1.0 of ds was made" in caplog.text
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows gives no change time")
+    @pytest.mark.parametrize("kind", ["file", "folder"])
+    def test_a_replacement_with_the_same_time_is_not_silent(self, mgr, tmp_dir, caplog, kind):
+        """Would catch: the same, when it brings the modification time too, as `cp -p` and rsync do."""
+        where = tmp_dir / ("run" if kind == "folder" else ".")
+        where.mkdir(exist_ok=True)
+        bag = generate_bag(where / "run_0.mcap", BagConfig(duration_sec=20.0))
+        if kind == "folder":
+            (where / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n"
+                                                 "  relative_file_paths:\n    - run_0.mcap\n")
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(where if kind == "folder" else bag), topics=["/imu/data"])])
+        mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert "after version" not in caplog.text
+        data = bytearray(bag.read_bytes())
+        data[2**20 + 5000] ^= 0xFF
+        was = bag.stat()
+        bag.write_bytes(data)
+        os.utime(bag, ns=(was.st_atime_ns, was.st_mtime_ns))
+        try:
+            mgr.export_version("ds", "1.0", tmp_dir / "out")
+        except Exception:
+            pass
+        assert "was copied there, renamed or tagged after version 1.0 of ds was made" in caplog.text
+
 
 class TestNegativeTime:
     @pytest.mark.parametrize("ref", [{"start_time": "-1s"}, {"start_time": -2, "end_time": -1}])

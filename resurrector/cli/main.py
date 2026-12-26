@@ -1448,7 +1448,8 @@ def publish(
     Builds a HuggingFace dataset card (README with YAML frontmatter) from the
     directory's manifest + config, optionally embeds a `resurrector qc`
     quality grade, writes it into the directory, and uploads the folder.
-    `dataset_config.json` goes up with bag names in place of their paths.
+    Reports and settings in the folder go up with bag names in place of
+    their local paths; the files on your disk stay as they are.
     Publishing to the same repo again removes the files an earlier publish
     put there that this dataset doesn't have, and no others.
 
@@ -1468,11 +1469,11 @@ def publish(
     """
     from resurrector.core.exceptions import FolderInUseError, InvalidRepoIdError, NotADatasetError, PublishError
     from resurrector.core.publish import (
+        bags_to_grade,
         check_dataset_dir,
         check_repo_id,
         publish_dataset,
         put_right,
-        read_dataset_config,
     )
 
     if not dataset_dir.is_dir():
@@ -1498,19 +1499,7 @@ def publish(
     # Optional QC pass over the source bags, if the config records them.
     qc_summary = None
     if qc:
-        bag_paths = []
-        try:
-            cfg, _ = read_dataset_config(dataset_dir)
-            # bag_refs are {path: ...} dicts (dataset export); plain path
-            # strings are accepted for hand-written configs.
-            raw_refs = cfg.get("bag_refs") or []
-            candidates = [
-                r.get("path") if isinstance(r, dict) else r
-                for r in raw_refs
-            ]
-            bag_paths = [c for c in candidates if c and Path(c).exists()]
-        except Exception:
-            bag_paths = []
+        bag_paths, not_graded = bags_to_grade(dataset_dir)
         if bag_paths:
             from resurrector.core.qc import run_qc
             report = run_qc(bag_paths)
@@ -1528,7 +1517,7 @@ def publish(
             if len(issues) > 5:
                 console.print(f"[dim]  and {len(issues) - 5} more: resurrector qc lists them all[/dim]")
         else:
-            console.print("[dim]QC skipped — no resolvable source bags in config.[/dim]")
+            console.print(f"[dim]No quality grade: {rich_escape(not_graded)}[/dim]", soft_wrap=True)
 
     try:
         result = publish_dataset(
@@ -1559,7 +1548,7 @@ def publish(
             f"{result.n_files} file(s) would upload to {rich_escape(result.url)}", soft_wrap=True
         )
         for name in result.files[:20]:
-            note = "  (with bag names in place of paths)" if name in result.without_paths else ""
+            note = "  (with names in place of local paths)" if name in result.without_paths else ""
             console.print(f"[dim]  {rich_escape(name)}{note}[/dim]", soft_wrap=True)
         if result.n_files > 20:
             console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
@@ -2612,7 +2601,7 @@ def dataset_add_version(
     The dataset itself is just metadata; this command attaches concrete
     bags. Re-export the same version later and you get the same data: a bag
     whose size or first megabyte changed since is refused, and one that was
-    only modified since gets a warning.
+    only modified, or put there again, since gets a warning.
 
     Example:
       resurrector dataset add-version pick-place-experiments 1.0 \\

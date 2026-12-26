@@ -873,10 +873,11 @@ _RECORD_FILES = ("manifest.json", "dataset_config.json", "README.md")
 
 
 def bag_stamp(path: Path) -> dict[str, Any]:
-    """A bag's size, modification time and change-detection fingerprint, as
-    the index computes them (:mod:`resurrector.ingest.scanner`): enough to
-    tell that another recording took its place."""
-    from resurrector.ingest.scanner import ROS2_BAG_MARKER, _fingerprint_fast
+    """A bag's size, times and change-detection fingerprint, as the index
+    computes them (:mod:`resurrector.ingest.scanner`): enough to tell that
+    another recording took its place, or may have. ``ctime_ns`` is when the
+    file was written here, which no copy brings along (None on Windows)."""
+    from resurrector.ingest.scanner import ROS2_BAG_MARKER, _fingerprint_fast, recording_ctime_ns
 
     if path.is_dir():
         # A rosbag2 folder: metadata.yaml changes with every recording. The
@@ -886,8 +887,29 @@ def bag_stamp(path: Path) -> dict[str, Any]:
         size = sum(p.stat().st_size for p in parts)
         named = marker if marker.is_file() else parts[0] if parts else None
         return {"size": size, "fingerprint": f"{size}-{_fingerprint_fast(named) if named else ''}",
-                "mtime_ns": max((p.stat().st_mtime_ns for p in parts), default=0)}
-    return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path), "mtime_ns": path.stat().st_mtime_ns}
+                "mtime_ns": max((p.stat().st_mtime_ns for p in parts), default=0),
+                "ctime_ns": max((t for p in parts if (t := recording_ctime_ns(p))), default=None)}
+    return {"size": path.stat().st_size, "fingerprint": _fingerprint_fast(path), "mtime_ns": path.stat().st_mtime_ns,
+            "ctime_ns": recording_ctime_ns(path)}
+
+
+def changed_since(ref: dict[str, Any], now: dict[str, Any] | None = None) -> str | None:
+    """How a version's bag differs from what it was when the version was
+    made: ``"gone"``, ``"replaced"`` (another size or first megabyte),
+    ``"modified"`` (a new modification time), ``"touched"`` (the same time,
+    but the file was put there, renamed, tagged or written since), or None."""
+    path = Path(ref["path"])
+    if not path.exists():
+        return "gone"
+    if "fingerprint" not in ref:
+        return None  # made before 0.10.0, or written by hand
+    now = now or bag_stamp(path)
+    if now["fingerprint"] != ref["fingerprint"]:
+        return "replaced"
+    for time, how in (("mtime_ns", "modified"), ("ctime_ns", "touched")):
+        if None not in (ref.get(time), now[time]) and ref[time] != now[time]:
+            return how
+    return None
 
 
 def _check_unchanged(ref: dict[str, Any], dataset: str, version: str) -> None:
@@ -896,17 +918,15 @@ def _check_unchanged(ref: dict[str, Any], dataset: str, version: str) -> None:
     it costs 2 to 3 s per GB, for each bag, both when the version is made and
     when it is exported. So a bag that only has a new time, by a copy or by
     an edit further in, gets a warning."""
-    path = Path(ref["path"])
-    if "fingerprint" not in ref or not path.exists():
-        return
-    now = bag_stamp(path)
-    if now["fingerprint"] != ref["fingerprint"]:
+    how = changed_since(ref)
+    if how == "replaced":
         raise BagChangedError(ref["path"], dataset, version)
-    if ref.get("mtime_ns", now["mtime_ns"]) != now["mtime_ns"]:
+    if how in ("modified", "touched"):
         logger.warning(
-            "%s was modified after version %s of %s was made. Its size and first megabyte are the same, and the "
-            "rest wasn't compared, so unless it is a copy of the same recording, this export can differ from "
-            "earlier ones.", ref["path"], version, dataset,
+            "%s was %s after version %s of %s was made. Its size and first megabyte are the same, and the "
+            "rest wasn't compared, so unless it is %sthe same recording, this export can differ from "
+            "earlier ones.", ref["path"], "modified" if how == "modified" else "copied there, renamed or tagged",
+            version, dataset, "a copy of " if how == "modified" else "",
         )
 
 

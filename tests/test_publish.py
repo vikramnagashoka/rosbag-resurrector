@@ -25,6 +25,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -487,11 +488,47 @@ class TestRealDatasetExport:
             "--repo-id", "me/pick-place", "--dry-run",
         ], env={"COLUMNS": "200"})
         assert result.exit_code == 0, result.stdout
-        assert "QC skipped" not in result.stdout
+        assert "No quality grade" not in result.stdout
         assert "across 1 bag(s)" in result.stdout
         card = (real_dataset_export / "README.md").read_text()
         assert "## Data quality" in card
         assert "Bags checked: 1" in card
+
+    @pytest.mark.parametrize("what, said", [
+        ("replaced", "bad.mcap is another recording now"),
+        ("one of two gone", "bad.mcap is not there any more"),
+        ("put there again", "bad.mcap was copied there, renamed or tagged since"),
+    ])
+    def test_grades_only_the_bags_it_was_made_from(self, tmp_path, what, said):
+        """Would catch: a dataset made from a bag with a dropped topic getting "Grade: A" on its page
+        because a good recording is at that path now, or because the bad one of its two is gone."""
+        import shutil
+
+        from resurrector.cli.main import app
+        from resurrector.core.dataset import BagRef, DatasetManager
+
+        bad = generate_bag(tmp_path / "bad.mcap", BagConfig(duration_sec=3.0))
+        good = generate_bag(tmp_path / "good.mcap", BagConfig(duration_sec=2.0))
+        mgr = DatasetManager(tmp_path / "i.db")
+        try:
+            mgr.create("d")
+            mgr.create_version("d", "1", [BagRef(path=str(b), topics=["/imu/data"]) for b in (bad, good)])
+            out = mgr.export_version("d", "1", tmp_path / "out")
+        finally:
+            mgr.close()
+        if what == "replaced":
+            bad.write_bytes(good.read_bytes())
+        elif what == "one of two gone":
+            bad.unlink()
+        else:
+            if os.name == "nt":
+                pytest.skip("Windows gives no change time")
+            shutil.copy2(bad, tmp_path / "copy.mcap")
+            os.replace(tmp_path / "copy.mcap", bad)
+        r = CliRunner().invoke(app, ["publish", str(out), "--repo-id", "me/x", "--dry-run"])
+        assert r.exit_code == 0, r.output
+        assert "No quality grade" in r.stdout and said in " ".join(r.stdout.split())
+        assert "Grade:" not in (out / "README.md").read_text()
 
     def test_card_for_all_topics_version(self, tmp_path):
         """DatasetManager stores topics=None for a version without a topic
@@ -786,6 +823,115 @@ def test_plain_export_summary_has_no_local_paths_on_the_hub(tmp_path, monkeypatc
     sent = json.loads(hub.repo[name])
     assert sent["bag"] == p.name and sent["path"] == "."
     assert json.loads(report.read_text())["bag"] == str(p.resolve())
+
+
+def _reports(bag: Path, other: Path, out: Path) -> None:
+    """Every report a command writes, next to the data in ``out``."""
+    from resurrector.cli.main import app
+
+    base, spec = out.parent / "base.json", out.parent / "spec.json"
+    spec.write_text('[{"name": "health_score"}, {"name": "count:/imu/data"}]')
+    commands = [
+        ["scan", bag, "--log-file", out / "scan.log"], ["scan", bag.parent],
+        ["info", bag, "--json", out / "info.json"],
+        ["health", bag.parent, "-o", out / "health.json"], ["health", bag, "--format", "json", "-o", out / "scores"],
+        ["qc", bag, other, "--json", out / "qc.report"],
+        ["quicklook", bag, "--json", out / "quicklook.json"],
+        ["list", "--json", out / "list.txt"],
+        ["benchmark", bag, "--metrics", spec, "--baseline", base, "--json", out / "bench.json"],
+        ["diff", bag, other, "--json", out / "diff.json"],
+        ["report", bag, "-s", 0, "-e", 0.4, "-o", out / "incident.html"],
+        ["report", bag, "-s", 0, "-e", 0.4, "-o", out / "incident.md", "--json", out / "incident.json"],
+        ["contract", "init", bag, "-o", out / "contract.yaml"],
+        ["contract", "check", bag, "--contract", out / "contract.yaml", "--json", out / "check.json"],
+        ["agent", "status", "--json", out / "agent.json"],
+    ]
+    for command in commands:
+        r = CliRunner().invoke(app, [str(a) for a in command])
+        assert r.exit_code in (0, 1), (command, r.output)
+    for tool in ("bag_summary", "health_check", "find_bags"):
+        r = CliRunner().invoke(app, ["tool", tool, "--path" if tool == "find_bags" else "--bag", str(bag)])
+        assert "invalid_arguments" not in r.stdout and "outside the folders" not in r.stdout
+        (out / f"{tool}.jsonl").write_text(json.dumps(json.loads(r.stdout)) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("gone", [False, True], ids=["bags still there", "bags moved since"])
+@pytest.mark.parametrize("kind", ["file", "folder", "damaged"])
+def test_no_report_next_to_the_data_names_a_local_path(tmp_path, monkeypatch, kind, gone):
+    """Would catch: health.json, qc.json, scan.log or incident.html, saved in the dataset's folder,
+    taking every bag's full path to a public page. Only `export --json` summaries were cleaned."""
+    home = tmp_path / "home-of-someone"
+    work = home / "client é & co" / "day 1"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("RESURRECTOR_HOME", str(home / ".resurrector"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(home))
+    bag = generate_bag(work / "run 1.mcap", BagConfig(duration_sec=2.0))
+    other = generate_bag(work / "run2.mcap", BagConfig(duration_sec=0.5))
+    if kind == "folder":
+        folder = work / "trip"
+        folder.mkdir()
+        bag.rename(folder / "trip_0.mcap")
+        (folder / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n"
+                                              "  relative_file_paths:\n    - trip_0.mcap\n")
+        bag = folder
+    out = home / "tables"
+    from resurrector.core.bag_frame import BagFrame
+
+    BagFrame(bag).export(topics=["/imu/data"], format="csv", output=str(out))
+    if kind == "damaged":
+        data = bytearray(bag.read_bytes())
+        data[len(data) // 3] ^= 0xFF
+        bag.write_bytes(bytes(data))
+    _reports(bag, other, out)
+    from resurrector.core.publish import _without_paths
+
+    before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file() and not p.name.startswith((".", "README"))}
+    if gone:
+        work.rename(home / "elsewhere")
+
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    result = publish_dataset(out, "me/x")
+    # Each on its own too: none leans on what another one says.
+    alone = {f"{n}, alone": d for n in before for d in _without_paths(out, [n]).values() or [before[n]]}
+    leaks = {n: re.findall(rb".{0,60}(?:home-of-someone|client |day 1).{0,60}", data) for n, data in {**hub.repo, **alone}.items()}
+    assert not {n: found[:3] for n, found in leaks.items() if found}
+    assert {"health.json", "qc.report", "list.txt", "bag_summary.jsonl", *(["scan.log"] if kind == "damaged" else [])} <= set(result.without_paths)
+    if kind != "damaged":
+        assert {"info.json", "scores", "quicklook.json", "bench.json", "diff.json", "incident.html", "incident.md", "incident.json",
+                "contract.yaml", "check.json", "agent.json"} <= {*before}
+        assert json.loads(hub.repo["info.json"])["bag"] in (bag.name, "trip_0.mcap")
+        assert b"/imu/data" in hub.repo["info.json"]  # a topic isn't a path
+    assert {n: (out / n).read_bytes() for n in before} == before  # the ones on disk stay as they are
+
+
+@pytest.mark.parametrize("text, sent", [
+    ("/imu/data in /srv/x/run.mcap, /tf.", "/imu/data in run.mcap, /tf."),
+    ('{"topic": "/imu/data", "path": "/srv/x/run_7"}', '{"topic": "/imu/data", "path": "run_7"}'),
+    ('{"/srv/x/a.bag": 1, "/srv/x/a.bag.mcap": 2}', '{"a.bag": 1, "a.bag.mcap": 2}'),
+    ("open file:///srv/x/run.mcap", "open file://run.mcap"),
+    ("mcap recover '/srv/x/run.db3' -o fixed.mcap", "mcap recover 'run.db3' -o fixed.mcap"),
+    ("HOME/notes and HOMEstead and xHOME", "~/notes and HOMEstead and xHOME"),
+    ("DATA/b.csv", "./b.csv"),
+    ("runs/a.mcap and ../a.mcap and https://example.com/a.mcap", "runs/a.mcap and ../a.mcap and https://example.com/a.mcap"),
+    ("caf\udce9 /srv/x/run.mcap", None),
+])
+def test_what_counts_as_a_path(tmp_path, monkeypatch, text, sent):
+    monkeypatch.setenv("HOME", str(tmp_path / "someone"))
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "t.csv").write_text("a\n/srv/x/run.mcap\n")
+
+    def real(s):
+        return s.replace("HOME", str(tmp_path / "someone")).replace("DATA", str(data))
+
+    (data / "notes").write_bytes(real(text).encode("utf-8", "surrogateescape"))
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub.module)
+    publish_dataset(data, "me/x")
+    assert hub.repo["t.csv"] == b"a\n/srv/x/run.mcap\n"  # recorded data
+    if sent is not None:
+        assert hub.repo["notes"].decode() == real(sent)
 
 
 class TestTheReadme:
