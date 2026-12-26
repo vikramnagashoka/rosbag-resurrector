@@ -192,6 +192,14 @@ def _alike(got, want) -> bool:
 
 
 @pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("text", ["pl.col('x').mean()", "pl.col('x').sum()", "pl.col('x') - pl.col('x').mean()"])
+def test_the_same_question_has_the_same_answer(text):
+    """Would catch: a mean that ends in ...01 once and in ...005 the next time (polars 2)."""
+    x = [None if i % 2 else 20 + (i * 37 % 101) / 7 for i in range(1000)]
+    df = pl.concat([pl.DataFrame({"x": x[i:i + 37]}) for i in range(0, 1000, 37)], rechunk=False)
+    assert len({tuple(apply_polars_expression(df, text).to_list()) for _ in range(1000)}) == 1
+
+
 def test_every_method_gives_what_polars_gives():
     """With numbers that can't overflow, on every method there is. Would catch: one that polars
     doesn't have for 128 bits (`rolling`, `interpolate_by`), as an error or another value."""
@@ -205,7 +213,7 @@ def test_every_method_gives_what_polars_gives():
             for column in "iusfb":
                 text = f'pl.col("{column}").{name}({given})'
                 try:
-                    want = SMALL.lazy().select(eval(text, {"pl": pl})).collect().to_series().to_list()
+                    want = SMALL.select(eval(text, {"pl": pl})).to_series().to_list()
                 except (Exception, pl.exceptions.PanicException):  # noqa: BLE001 - polars has no such thing itself
                     continue
                 checked += 1

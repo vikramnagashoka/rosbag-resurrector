@@ -891,7 +891,9 @@ def apply_polars_expression(
     try:
         expr, needs = make_expression(code, df.schema)
         # Lazily, the columns that the expression doesn't use are left as they are.
-        result_df = for_expression(df.lazy(), needs.beside).select(expr).collect()
+        # Polars 2's own choice, "streaming", adds up in the order its threads
+        # end: the last digits of a mean or a sum differ from run to run.
+        result_df = for_expression(df.lazy(), needs.beside).select(expr).collect(engine="in-memory")
     except (Exception, pl.exceptions.PanicException) as e:  # noqa: BLE001
         raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 
