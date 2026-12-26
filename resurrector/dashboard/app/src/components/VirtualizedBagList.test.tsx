@@ -80,6 +80,13 @@ describe('VirtualizedBagList', () => {
     expect(screen.queryByText('NOT SCORED')).toBeNull()
   })
 
+  it('marks part of a recording, whatever its own score', () => {
+    // Would catch: 100/100 in green for a trip with half its files gone.
+    render(withRouter(<VirtualizedBagList bags={[makeBag(1, { health_score: 100, missing_part: 'Part of it is missing.' })]} />))
+    expect(screen.getByText('INCOMPLETE')).toHaveAttribute('title', 'Part of it is missing. This file alone: health score 100 of 100.')
+    expect(screen.queryByText('100/100')).toBeNull()
+  })
+
   it('formats sizes in MB', () => {
     const bags = [makeBag(1, { size_bytes: 50 * 1024 * 1024 })]
     render(withRouter(<VirtualizedBagList bags={bags} />))

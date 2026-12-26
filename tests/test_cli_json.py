@@ -236,8 +236,9 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
     drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
-    said nothing of a topic without messages; and health's issues had no
-    start_sec and end_sec. After such a fix, run with
+    said nothing of a topic without messages; health's issues had no
+    start_sec and end_sec; and diff didn't give both rates of every topic
+    (``shared_topics``). After such a fix, run with
     RR_UPDATE_GOLDEN=1: it saves the new values, and fails if a key, the
     order of keys or a type changed."""
     got = text.replace(str(bags["root"]), "<BAGS>").replace(str(tmp_path), "<TMP>")

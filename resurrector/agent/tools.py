@@ -94,7 +94,9 @@ from resurrector.ingest.convert import (
 from resurrector.core.topic_names import comma_note, renamed, safe_names, topic_of_column
 from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import SAID, add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import (
+    SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
+)
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -1388,9 +1390,24 @@ def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None
 
 
 def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
-    """The bag's health report, from the cache or one streaming pass (then cached).
+    """The bag's health report (:func:`_own_health`), with the missing file of
+    a split recording: the cache watches the bag's file, not its folder."""
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE, missing_file_issue
+
+    report, missing = _own_health(bf, on_progress), missing_file_issue(bf.path)
+    if missing is None:
+        return report
+    return {**report, "issues": [{"severity": missing.severity.value, "topic": None, "check": missing.check_name,
+                                  "message": missing.message, "start_sec": None, "end_sec": None}, *report["issues"]],
+            "recommendations": [MISSING_FILE_ADVICE, *report["recommendations"]]}
+
+
+def _own_health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
+    """The health of the bag's own file, from the cache or one streaming pass (then cached).
     ``on_progress`` replaces this bag's own progress, for a call over several bags
     (which has checked the time they all take)."""
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE
+
     ctx = _ctx()
     key, cached = ctx.cache.lookup("health", bf.path)
     if cached is not None:
@@ -1414,19 +1431,21 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     issues = []
     for i in rep.issues:
         if i.check_name == "missing_file":
-            continue  # about the bag's folder, which the cache doesn't watch; every tool's notes say it
+            continue  # see _health
         sev = i.severity.value if hasattr(i.severity, "value") else str(i.severity)
         a, b = i.start_time_ns, i.end_time_ns
         issues.append({"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,
                        "start_sec": None if a is None else _sec(a - t0),
                        "end_sec": None if b is None else _sec(b - t0),
+                       # A line about several topics (too few messages to judge): which ones.
+                       **({"topics": list(i.details["topics"])} if i.topic is None and "topics" in i.details else {}),
                        **({} if a is None else {"start_ns": a}), **({} if b is None else {"end_ns": b})})
     issues.sort(key=lambda x: (_SEVERITY_ORDER.get(x["severity"], 9), x["start_sec"] if x["start_sec"] is not None else -1))
     value = {
         "score": rep.score,
         "topic_scores": {t: None if th.empty else th.score for t, th in rep.topic_scores.items()},
         "issues": issues,
-        "recommendations": list(rep.recommendations),
+        "recommendations": [r for r in rep.recommendations if r != MISSING_FILE_ADVICE],
     }
     ctx.cache.put(key, value)
     return value
@@ -1589,7 +1608,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
     left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
     ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
-    Health scores appear once health_check has run on a bag.
+    Health scores appear once health_check has run on a bag. ``missing_part``
+    says which files of a split recording aren't there.
     """
     ctx = _ctx()
     topic_terms, text_terms, index_terms = _split_query(query)
@@ -1713,6 +1733,8 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
                 "undecodable_topics": len(s["undecodable"]),
                 "health_score": _cached_health_score(f),
             })
+            if missing := missing_note(f):
+                entry["missing_part"] = missing
         else:
             if topic_terms:
                 not_converted += 1
@@ -1833,6 +1855,8 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     Issues come most severe first, with start_sec/end_sec from the bag's
     first message; pass ``topics`` to keep only those topics.
     """
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE
+
     bf = _open_bag(bag)
     for t in topics or []:
         _topic_info(bf, t)
@@ -1842,13 +1866,15 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
-        issues = [i for i in issues if i["topic"] in wanted]
+        issues = [i for i in issues if i["topic"] in wanted or wanted.intersection(i.get("topics", ()))
+                  or i["check"] == "missing_file"]
         scores = {t: s for t, s in scores.items() if t in wanted}
-        recs = [r for r in recs if _about(r, wanted)]
+        recs = [r for r in recs if _about(r, wanted) or r == MISSING_FILE_ADVICE]
     out: dict[str, Any] = {"bag": str(bf.path), "score": h["score"]}
     # A robot stack can have 1,000 topics; scores come in bag order, like bag_summary's topics.
     budget.put_list(out, "topic_scores", scores, TOPIC_CAP,
                     "In bag order. Pass topics=[...] for others; issues covers every topic, worst first.")
+    issues = [{k: v for k, v in i.items() if k != "topics"} for i in issues]  # its message names them
     budget.put_list(out, "issues", issues, ISSUE_CAP,
                     "Most severe first. Pass topics=[...] for one topic's, or explain_window(start=..., end=...) "
                     "for a time range.")
@@ -3064,12 +3090,14 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     return {**out, **_payload_note(bf, topics, format, preset)}
 
 
-@_tool(read_only=True, trim_hint=_next_page)
+@_tool(read_only=True, long_running=True, trim_hint=_next_page)
 def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
     """Compare two bags: topics added or removed, and count, rate and duration changes.
 
-    Use it for "what changed between the good run and the bad run". Reads
-    summaries only, so it is fast on any size. Each list holds up to 100
+    Use it for "what changed between the good run and the bad run".
+    ``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
+    both rates of every topic. Reads both bags to their end; one with a
+    damaged part is an error that names it. Each list holds up to 100
     entries; ``offset`` skips that many in every list to reach the rest.
     """
     from resurrector.core.bag_diff import diff_bags
@@ -3079,10 +3107,12 @@ def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
         if not p.exists():
             raise ToolError("not_found", f"No bag at {p}.", hint="find_bags lists the bags under a folder.")
     offset = _page(offset)
-    diff = diff_bags(pa, pb)
+    total = sum(_AgentBagFrame(p).metadata.message_count for p in (pa, pb))
+    _refuse_slow(total / SCAN_MSGS_PER_SEC, "read", {"a": str(pa), "b": str(pb)})
+    diff = diff_bags(pa, pb, progress=lambda n: _ctx().tick(n, total, "compare_bags"))
     out: dict[str, Any] = {"a": str(pa), "b": str(pb), **({"offset": offset} if offset else {})}
-    # A third of the budget each, so one long list leaves room for the others.
-    leave = {"topics_added": budget.max_bytes() * 2 // 3, "topics_removed": budget.max_bytes() // 3}
+    # A quarter of the budget each, so one long list leaves room for the others.
+    leave = {k: budget.max_bytes() * n // 4 for k, n in (("topics_added", 3), ("topics_removed", 2), ("topic_changes", 1))}
     for k, v in diff.to_dict().items():
         if isinstance(v, list):
             budget.put_list(out, k, v[offset:], 100, lambda n: _next_page(k, n, out), reserve=leave.get(k, 1200))

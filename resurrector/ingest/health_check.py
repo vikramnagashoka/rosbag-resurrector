@@ -31,6 +31,7 @@ from array import array
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -1658,6 +1659,19 @@ class HealthChecker:
         """Sudden changes in message size."""
         times = range(0, len(sizes) * 1_000_000_000, 1_000_000_000)
         return self._one("message_size_anomalies", topic, times, sizes=sizes)
+
+
+MISSING_FILE_ADVICE = ("Copy the missing part of the recording into its folder: the score, rates and "
+                       "durations are those of this file alone.")
+
+
+def missing_file_issue(path: Path) -> HealthIssue | None:
+    """What a split recording at ``path`` lacks. An ERROR: the score is that of
+    the file that was read, and nobody can tell what the missing one held."""
+    from resurrector.ingest.scanner import missing_note
+
+    note = missing_note(path)
+    return HealthIssue("missing_file", Severity.ERROR, note) if note else None
 
 
 def _recommendations(

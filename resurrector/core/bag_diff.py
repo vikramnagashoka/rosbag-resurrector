@@ -3,11 +3,12 @@
 Answers "what changed between these two runs?" — the bag equivalent of a
 git diff. Compares two bags' *structure and statistics*, not their raw bytes:
 topics added/removed, message-type changes, schema (`.msg` definition) drift,
-recording-rate shifts of 10% or more, message-count deltas, and duration change.
+recording-rate shifts of 10% or more, message-count deltas, and duration change,
+with both rates of every topic the two have.
 
-It reads the bags' summaries, not their messages (cheap, on huge bags too), so
-a damaged part goes unseen here; ``diff --fail-on-change``, ``contract check``
-and ``health`` read a bag whole. The intended uses:
+It reads both bags to their end, about a second per GB, and raises for one with
+a damaged part: its summary still counts the messages that can't be read, so
+"no changes" would say nothing. The intended uses:
 
 - "Did my code change alter what the robot records?" (run N vs run N-1)
 - "Why does this bag behave differently from the known-good one?"
@@ -20,15 +21,16 @@ outliers; this is a focused pairwise A-vs-B comparison with a clear baseline
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from resurrector.core.bag_text import rates_apart, short_repr
-from resurrector.core.exceptions import BagNotFoundError
+from resurrector.core.exceptions import BagNotFoundError, UnreadableBagError
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most
-from resurrector.ingest.parser import parse_bag
+from resurrector.ingest.parser import MCAPParser, parse_bag
 
 # A rate change below this fraction is treated as noise, not a real shift.
 # Recording rates wobble run-to-run; only flag meaningful deltas.
@@ -55,6 +57,16 @@ class TopicChange:
 
 
 @dataclass
+class SharedTopic:
+    """A topic both bags have, changed or not. A rate is None when the topic has too few messages for one."""
+    topic: str
+    count_a: int
+    count_b: int
+    rate_a_hz: float | None
+    rate_b_hz: float | None
+
+
+@dataclass
 class BagDiff:
     """Structured A-vs-B difference. A is the baseline, B the candidate."""
     bag_a: str
@@ -66,6 +78,7 @@ class BagDiff:
     duration_b_sec: float = 0.0
     message_count_a: int = 0
     message_count_b: int = 0
+    shared_topics: list[SharedTopic] = field(default_factory=list)
 
     __repr__ = short_repr
 
@@ -118,6 +131,7 @@ class BagDiff:
                 "topic_changes": len(self.topic_changes),
                 "has_changes": self.has_changes,
             },
+            "shared_topics": [vars(t) for t in self.shared_topics],
         }
 
     def to_json(self, indent: int | None = 2) -> str:
@@ -126,19 +140,45 @@ class BagDiff:
         return json.dumps(self.to_dict(), indent=indent)
 
 
-def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
+def _read_whole(parsers: tuple[MCAPParser, ...], progress: Callable[[int], None] | None) -> None:
+    """Raise for a bag that doesn't read to its end; for two, one error that names both."""
+    broken, seen = [], 0
+    for parser in parsers:
+        before = seen
+
+        def count(n: int) -> None:
+            nonlocal seen
+            seen = before + n
+            if progress is not None:
+                progress(seen)
+
+        try:
+            parser.read_through(count)
+        except UnreadableBagError as e:
+            broken.append(e)
+    if broken:
+        broken[0].also = tuple(e for e in broken[1:] if str(e) != str(broken[0]))  # not the same bag twice
+        raise broken[0]
+
+
+def diff_bags(
+    bag_a: str | Path, bag_b: str | Path, *, progress: Callable[[int], None] | None = None,
+) -> BagDiff:
     """Compute the structural + statistical diff from bag A (baseline) to bag B.
 
     Args:
         bag_a: Baseline bag path.
         bag_b: Candidate bag path.
+        progress: Called with the count of messages read so far, and can raise to stop.
 
     Returns:
-        :class:`BagDiff`. A rate counts as changed from 10% up. Raises
+        :class:`BagDiff`. A rate counts as changed from 10% up;
+        ``shared_topics`` has both rates of every topic. Raises
         FileNotFoundError if either path is missing (unlike fleet QC, a
         pairwise diff with a missing operand is a hard error — there's no
-        partial result worth returning), and ImpossibleTimeError for a bag
-        with a log time that isn't one, as every rate would come from it.
+        partial result worth returning), DamagedBagError for a bag with a
+        damaged part, and ImpossibleTimeError for one with a log time that
+        isn't one, as every rate would come from it.
     """
     bag_a, bag_b = user_path(bag_a), user_path(bag_b)
     if not bag_a.exists():
@@ -147,8 +187,7 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         raise BagNotFoundError(bag_b, "Candidate bag")
 
     parsers = parse_bag(bag_a), parse_bag(bag_b)
-    for parser in parsers:
-        parser.refuse_impossible_times()
+    _read_whole(parsers, progress)
     meta_a, meta_b = (parser.get_metadata() for parser in parsers)
 
     topics_a = {ti.name: ti for ti in meta_a.topics}
@@ -211,4 +250,7 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         duration_b_sec=meta_b.duration_sec,
         message_count_a=meta_a.message_count,
         message_count_b=meta_b.message_count,
+        shared_topics=[SharedTopic(name, topics_a[name].message_count, topics_b[name].message_count,
+                                   topics_a[name].frequency_hz or None, topics_b[name].frequency_hz or None)
+                       for name in sorted(set(topics_a) & set(topics_b))],
     )

@@ -649,18 +649,18 @@ class MCAPParser:
                 read = stamp.get(channel.id)
                 yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
 
-    def read_through(self) -> None:
+    def read_through(self, progress: Callable[[int], None] | None = None) -> None:
         """Raise :class:`UnreadableBagError` when a part of the bag doesn't
         read or a log time isn't a real one. A damaged bag's summary looks like
-        a good one's, so whoever calls a bag good reads all of it, about a second per GB."""
-        for _ in self.iter_timing():
-            pass
-
-    def refuse_impossible_times(self) -> None:
-        """Raise :class:`ImpossibleTimeError` for a bag whose durations and
-        rates come from a log time that isn't one. Other bags aren't read."""
-        if self.get_metadata().end_time_ns >= fast_mcap.TIME_LIMIT:
-            self.read_through()
+        a good one's, so whoever calls a bag good reads all of it, about a second
+        per GB. ``progress`` is called with the count so far, every 100,000
+        messages and at the end, and can raise to stop."""
+        n = 0
+        for n, _ in enumerate(self.iter_timing(), 1):
+            if progress is not None and n % 100_000 == 0:
+                progress(n)
+        if progress is not None:
+            progress(n)
 
     def all_damage(self, found: DamagedBagError, progress: Callable[[int], None] | None = None) -> DamagedBagError:
         """``found``, the part a read stopped at, as the error that names all

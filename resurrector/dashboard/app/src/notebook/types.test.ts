@@ -12,6 +12,10 @@ describe('bagHealth', () => {
     [{ health_score: 98, message_count: 5, missing: true }, 'none', 'NO FILE', 'The file isn’t where it was indexed any more'],
     [{ health_score: null, message_count: 5, damage: 'all but 2 s of it is damaged.' }, 'bad', 'DAMAGED',
       'Not scored: all but 2 s of it is damaged.'],
+    [{ health_score: 98, message_count: 5, missing_part: 'Part of it is missing.' }, 'bad', 'INCOMPLETE',
+      'Part of it is missing. This file alone: health score 98 of 100.'],
+    [{ health_score: null, message_count: 5, missing_part: 'Part of it is missing.' }, 'bad', 'INCOMPLETE', 'Part of it is missing.'],
+    [{ health_score: 98, message_count: 5, missing_part: null }, 'good', '98', 'Health score 98 of 100'],
     [{ health_score: -1, message_count: 5 }, 'none', 'NO FILE', 'The file isn’t where it was indexed any more'],
   ] as const)('%o', (bag, tier, label, title) => {
     // Would catch: a bag nobody has scored yet shown in red, as a score of 0.

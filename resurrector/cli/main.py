@@ -978,7 +978,7 @@ def list_bags(
     """
     from resurrector.cli.formatters import print_bag_list
     from resurrector.ingest.indexer import has_changed, is_missing, named_filter
-    from resurrector.ingest.scanner import say_missing
+    from resurrector.ingest.scanner import missing_note, say_missing
 
     for option, name, value in (("--after", "after", after), ("--before", "before", before),
                                 ("--has-topic", "topic", has_topic), ("--tag", "tag", tag)):
@@ -999,7 +999,8 @@ def list_bags(
         index.close()
     for bag in bags:
         bag["missing"], bag["changed"] = is_missing(bag["path"]), has_changed(bag)
-        if not bag["missing"]:
+        bag["missing_part"] = None if bag["missing"] else missing_note(Path(bag["path"]))
+        if bag["missing_part"]:
             say_missing(Path(bag["path"]))
     if json_output is not None:
         emit_json(_list_payload(bags, total), json_output, "Bag list")
@@ -1049,6 +1050,7 @@ def _list_payload(bags: list[dict], total: int) -> dict:
         "path": b["path"],
         "missing": b["missing"],
         "changed": b["changed"],
+        "missing_part": b["missing_part"],
         "format": b.get("format"),
         "size_bytes": b.get("size_bytes"),
         # A bag without messages has no start; its summary says 0, which is 1970.
@@ -1803,7 +1805,8 @@ def diff(
     json_output: Annotated[Optional[Path], json_option(
         "Write the structured diff as JSON to this path (stable schema, "
         "CI-friendly): topics added/removed, type/schema/rate/count "
-        "changes, duration + message deltas. e.g. --json diff.json.",
+        "changes, duration + message deltas, both rates of every topic. "
+        "e.g. --json diff.json.",
     )] = None,
     fail_on_change: Annotated[bool, typer.Option("--fail-on-change",
         help="Exit non-zero if any change is detected: a topic added or "
@@ -1814,17 +1817,17 @@ def diff(
              "e.g. --fail-on-change",
     )] = False,
 ):
-    """Compare topic lists, message counts, and durations across two bags.
+    """Compare topic lists, message counts, rates, and durations across two bags.
 
     Useful for "did this run record what the previous run did?" sanity
     checks and for diagnosing setup drift between recordings (a topic
     silently dropped, a frequency change of 10% or more, a duration
-    mismatch). It reads the bags' summaries, not their messages.
+    mismatch). It reads both bags to their end, about a second per GB, and
+    fails for one with a damaged part, naming the seconds that are damaged.
 
     With **--json** you get a machine-readable structured diff (the same
     shape the dashboard's /api/diff endpoint returns); with
-    **--fail-on-change** the command becomes a CI gate. It then reads both
-    bags whole, about a second per GB, and one with a damaged part fails.
+    **--fail-on-change** the command becomes a CI gate.
 
     To draw one topic of several bags in one chart, use the dashboard's
     Compare cell or its Compare runs page.
@@ -1839,11 +1842,7 @@ def diff(
     from resurrector.cli.formatters import print_diff
     from resurrector.core.bag_diff import diff_bags
 
-    opened = _open_bag(bag1), _open_bag(bag2)
-    if fail_on_change:  # a gate doesn't pass a bag with a damaged part, which the summaries don't show
-        for bf in opened:
-            bf._parser.read_through()
-    meta1, meta2 = (bf.metadata for bf in opened)
+    meta1, meta2 = (_open_bag(b).metadata for b in (bag1, bag2))
     result = diff_bags(bag1, bag2)
     if json_output is not None:
         emit_json(result.to_dict(), json_output, "Diff")
@@ -1882,7 +1881,7 @@ def _report_payload(bag: Path, out_path: Path, result, baseline: Path | None = N
     }
     if baseline is not None:  # the report file caps these too
         diffed = f"`{command_line('diff', baseline, bag, '--json', 'diff.json')}` writes them all to a file."
-        hints |= dict.fromkeys(("topics_added", "topics_removed", "topic_changes"), diffed)
+        hints |= dict.fromkeys(("topics_added", "topics_removed", "topic_changes", "shared_topics"), diffed)
 
     def capped(d: dict, key: str) -> None:
         kept, meta = budget.cap_list(d.get(key) or [], REPORT_JSON_CAP, hint=hints.get(key, "The report file has the rest."))
@@ -1906,7 +1905,7 @@ def _report_payload(bag: Path, out_path: Path, result, baseline: Path | None = N
         [("probable_cause", cause), ("probable_cause_certainty", certainty)] if k == "probable_cause" else [(k, v)])}
     if isinstance(sections.get("diff"), dict):
         sections["diff"] = dict(sections["diff"])
-        for key in ("topics_added", "topics_removed", "topic_changes"):
+        for key in ("topics_added", "topics_removed", "topic_changes", "shared_topics"):
             capped(sections["diff"], key)
     return {"bag": str(Path(bag).resolve()), "path": str(out_path.resolve()), "format": result.format,
             **sections,
@@ -1962,7 +1961,8 @@ def report(
              "e.g. --format md")] = None,
     baseline: Annotated[Optional[Path], typer.Option("--baseline",
         help="A known-good bag to diff against. Adds a 'diff vs baseline' "
-             "section. e.g. --baseline good_run.mcap")] = None,
+             "section. If either bag has a damaged part, the report says so "
+             "instead, and the exit code is 1. e.g. --baseline good_run.mcap")] = None,
     use_llm: Annotated[bool, typer.Option("--llm",
         help="Have a Claude model write the summary (needs [copilot] + "
              "ANTHROPIC_API_KEY). Sends topic names and types, counts, rates, health issues and "
@@ -2045,6 +2045,9 @@ def report(
         err_console.print(f"[yellow]{rich_escape(note)}{rule_based}[/yellow]")
     if json_output is not None:
         emit_json(_report_payload(bag, Path(out_path), result, baseline), json_output, "Report findings")
+    if note := result.sections["diff_note"]:
+        err_console.print(f"[red]{rich_escape(note)}[/red]", soft_wrap=True)
+        raise typer.Exit(1)
 
 
 # Bag Contracts — versioned 'what a good run looks like' spec, enforced in CI.

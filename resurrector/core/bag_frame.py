@@ -37,8 +37,10 @@ from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
 )
-from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
-from resurrector.ingest.scanner import missing_note, recording_size
+from resurrector.ingest.health_check import (
+    MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, missing_file_issue,
+)
+from resurrector.ingest.scanner import recording_size
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
@@ -1027,7 +1029,7 @@ class BagFrame:
             r = bf.health_report(config=HealthConfig(gap_multiplier=3.0))
         """
         from resurrector.ingest.health_check import (
-            EXACT_MESSAGES, HealthIssue, Severity, TopicHealthState, _worst_first, update_state,
+            EXACT_MESSAGES, TopicHealthState, _worst_first, update_state,
         )
 
         if config is not None and not isinstance(config, HealthConfig):
@@ -1087,8 +1089,9 @@ class BagFrame:
             bag_end_ns=self.metadata.end_time_ns,
             part="time slice" if isinstance(self, TimeslicedBagFrame) else "bag",
         )
-        if note := missing_note(self._parser.path):
-            report.issues = _worst_first([*report.issues, HealthIssue("missing_file", Severity.WARNING, note)])
+        if missing := missing_file_issue(self._parser.path):
+            report.issues = _worst_first([*report.issues, missing])
+            report.recommendations.insert(0, MISSING_FILE_ADVICE)
         return report
 
     def sync(

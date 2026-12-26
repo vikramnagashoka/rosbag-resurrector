@@ -142,6 +142,7 @@ export interface Bag {
   label?: string
   missing?: boolean   // the file was moved or deleted
   changed?: boolean   // the file isn't the one that was scanned
+  missing_part?: string | null   // which other files of a split recording aren't there
   file?: string       // its version: another one once it is written again
   fingerprint?: string   // of its content: the same wherever the file is
   duration_sec: number

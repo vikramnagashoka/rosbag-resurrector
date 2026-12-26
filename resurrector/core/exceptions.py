@@ -1006,7 +1006,13 @@ class UnreadableBagError(ResurrectorError, ValueError):
         path: The bag's path, as the caller gave it.
         reason: The reader's error (``struct.error`` or ``McapError``).
         why: What's wrong with the file and what to do.
+        also: The errors of other bags the same call couldn't read (a diff of two damaged ones).
     """
+
+    also: tuple[UnreadableBagError, ...] = ()
+
+    def __str__(self) -> str:
+        return " ".join([super().__str__(), *map(str, self.also)])
 
     def __init__(self, path: str, reason: BaseException, why: str | None = None):
         self.path = str(path)

@@ -5,7 +5,8 @@ Covers:
 - Topic added / removed (via include_tf toggle on the synth bag)
 - Rate shift detection (imu_hz change beyond the 10% threshold)
 - Message-count + duration deltas
-- Rainy day: missing operand raises FileNotFoundError
+- Rainy day: missing operand raises FileNotFoundError; a damaged one is an error everywhere
+- Both rates of every topic, however small the change
 - JSON round-trip + API endpoint
 """
 
@@ -179,3 +180,120 @@ def test_fail_on_change_fails_two_healthy_runs_of_different_length(tmp_dir):
     assert kinds == {"count"}
     help_text = " ".join(CliRunner().invoke(app, ["diff", "--help"], env={"COLUMNS": "200"}).stdout.split())
     assert "message count" in help_text and "different length fail" in help_text
+
+
+# --- a bag with a damaged part (the fixtures of test_damaged_bags) ---
+
+def _tool(a, b):
+    from resurrector.agent import tools
+
+    said = tools.call("compare_bags", {"a": str(a), "b": str(b)})
+    return json.dumps(said["error"]) if "error" in said else None
+
+
+def _python(a, b):
+    from resurrector.core.exceptions import DamagedBagError
+
+    try:
+        diff_bags(a, b)
+    except DamagedBagError as e:
+        return str(e)
+
+
+def _cli(*options):
+    def run(a, b):
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        said = CliRunner().invoke(app, ["diff", str(a), str(b), *options])
+        assert said.exit_code == (1 if said.stderr else 0) and not (said.stderr and said.stdout)
+        return said.stderr or None
+    return run
+
+
+def _dashboard(a, b):
+    from fastapi.testclient import TestClient
+
+    from resurrector.dashboard.api import app
+
+    client = TestClient(app)
+    ids = {p: client.post("/api/bags/upload", params={"filename": p.name}, content=p.read_bytes()).json()["id"] for p in {a, b}}
+    said = client.get("/api/diff", params={"bag_a_id": ids[a], "bag_b_id": ids[b]})
+    assert said.status_code in (200, 422)
+    return None if said.status_code == 200 else json.dumps(said.json())
+
+
+@pytest.mark.parametrize("ask", [_python, _cli(), _cli("--fail-on-change"), _cli("--json", "-"), _tool, _dashboard],
+                         ids=["python", "cli", "cli gate", "cli json", "tool", "dashboard"])
+def test_a_damaged_bag_is_an_error_not_no_changes(tmp_path, monkeypatch, ask):
+    """Would catch: "No changes" for a bag that doesn't read to its end, as its summary is a good bag's."""
+    from tests.test_damaged_bags import damage, write_bag
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("RESURRECTOR_DB_PATH", raising=False)
+    good, bad, worse = (write_bag(tmp_path / f"{n}.mcap") for n in ("good", "bad", "worse"))
+    start, _ = damage(bad)
+    damage(worse, chunk=3)
+    assert ask(good, good) is None
+    for a, b in ((good, bad), (bad, good), (bad, bad)):
+        said = ask(a, b)
+        assert said.count("is damaged") == 1 and f"{start:.3f} s" in said and "bad.mcap" in said and "good.mcap" not in said
+    said = ask(bad, worse)
+    assert said.count("is damaged") == 2 and "bad.mcap" in said and "worse.mcap" in said
+
+
+@pytest.mark.parametrize("bad, good", [("base", "run"), ("run", "base")])
+@pytest.mark.parametrize("fmt", ["html", "md"])
+def test_a_report_says_why_it_has_no_diff(tmp_path, bad, good, fmt):
+    """Would catch: a report without its diff and exit 0, or no report as the damage is far from its window."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from tests.test_damaged_bags import damage, write_bag
+
+    base, run = (write_bag(tmp_path / f"{n}.mcap") for n in ("base", "run"))
+    out = tmp_path / f"r.{fmt}"
+
+    def report():
+        said = CliRunner().invoke(app, ["report", str(run), "-s", "0", "-e", "0.5", "--baseline", str(base), "-o", str(out),
+                                        "--overwrite", "--json", "-"])
+        return said.exit_code, said.stderr, json.loads(said.stdout[said.stdout.index("{\n"):]), out.read_text()
+
+    code, said, found, text = report()
+    assert code == 0 and "Not compared" not in said and found["diff"] and found["diff_note"] is None and "Not compared" not in text
+    damage(tmp_path / f"{bad}.mcap", chunk=5)
+    code, said, found, text = report()
+    assert code == 1 and found["diff"] is None and found["topics"]
+    for words in (said, found["diff_note"], text):
+        assert "Not compared with the baseline" in words and f"{bad}.mcap: its data from" in words
+
+
+# --- the rates ---
+
+def test_both_rates_of_every_topic_are_shown(tmp_path):
+    """Would catch: 100 against 91 Hz told only as "count 1,000 -> 910", and
+    nothing at all where the run is longer by as much."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from tests.test_damaged_bags import write_bag
+
+    a = generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=2.0, imu_hz=100.0))
+    b = generate_bag(tmp_path / "b.mcap", BagConfig(duration_sec=2.2, imu_hz=100.0 / 1.1))
+    diff = diff_bags(a, b)
+    imu = {t.topic: t for t in diff.shared_topics}["/imu/data"]
+    assert (imu.count_a, imu.count_b) == (200, 200)
+    assert imu.rate_a_hz == pytest.approx(100) and imu.rate_b_hz == pytest.approx(100 / 1.1, rel=1e-3)
+    assert not [c for c in diff.topic_changes if c.topic == "/imu/data"]  # under 10%
+    row = next(x for x in CliRunner().invoke(app, ["diff", str(a), str(b)], env={"COLUMNS": "200"}).stdout.splitlines()
+               if "/imu/data" in x and "│" in x)
+    assert "100.0" in row and "90.9" in row
+    assert diff.to_dict()["shared_topics"] == [vars(t) for t in diff.shared_topics]
+    # A topic only one bag has isn't shared; one with a single message has no rate.
+    other = diff_bags(a, write_bag(tmp_path / "c.mcap"))
+    assert not other.shared_topics
+    one = write_bag(tmp_path / "one.mcap", seconds=0.01)
+    assert {(t.topic, t.rate_a_hz, t.rate_b_hz) for t in diff_bags(one, one).shared_topics} == {
+        ("/a", None, None), ("/b", None, None)}

@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
-import { knownBag, removeCopies, withBag } from './knownBag'
+import { addCopies, knownBag, removeCopies, withBag } from './knownBag'
 
 // The bags a page can trip over (damaged in one place, empty, one message,
 // long topic names, text) and the small things that get in the way of using
@@ -186,6 +186,43 @@ test.describe('Explorer', () => {
         await expect(page.getByRole('img', { name: /frame 13$/i })).toHaveJSProperty('naturalWidth', slider === 'Frame' ? 640 : 480)
       }
     })
+  })
+
+  test('part of a split recording is marked until the rest is back', async ({ page, request }) => {
+    // Would catch: a green score for a trip with half its files gone, and the
+    // note only in the terminal the dashboard was started from.
+    const folder = join(bag.root, 'half')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'metadata.yaml'),
+      'rosbag2_bagfile_information:\n  storage_identifier: mcap\n  relative_file_paths:\n    - half_0.mcap\n    - half_1.mcap\n')
+    const says = 'Part of this recording is missing: the metadata.yaml in half lists half_1.mcap, which isn\'t in the folder.'
+    try {
+      const [half] = await addCopies(request, bag.root, 'half', ['half_0.mcap'])
+      await page.goto('/n/library')
+      const card = page.getByRole('button', { name: /^half_0\.mcap/ })
+      await expect(card).toContainText('INCOMPLETE')
+      await expect(card.getByTitle(says)).toHaveAttribute('title', /This file alone: health score \d+ of 100\.$/)
+      await card.click()
+      await expect(page.locator('.nb-health-pill')).toContainText('INCOMPLETE')
+      await page.locator('.nb-cmd-input').fill('bf.health().report()')
+      await page.locator('.nb-cmd-input').press('Enter')
+      await expect(page.locator('.nb-cell').getByText(says).first()).toBeVisible({ timeout: 15_000 })
+
+      await page.goto('/classic')
+      const row = page.getByRole('link', { name: /half_0\.mcap/ })
+      await expect(row).toContainText('INCOMPLETE')
+      await row.click()
+      await expect(page.getByText(says)).toBeVisible()
+
+      copyFileSync(half.path, join(folder, 'half_1.mcap'))
+      await page.reload()
+      await expect(page.getByRole('heading', { name: 'half_0.mcap' })).toBeVisible()
+      await expect(page.getByText(says)).toHaveCount(0)
+      await page.goto('/classic')
+      await expect(page.getByRole('link', { name: /half_0\.mcap/ })).toContainText(/\d+\/100/)
+    } finally {
+      await removeCopies(request, bag.root, 'half')
+    }
   })
 
   test('a recording cut by a crash is scanned, marked and opened', async ({ page, request }) => {

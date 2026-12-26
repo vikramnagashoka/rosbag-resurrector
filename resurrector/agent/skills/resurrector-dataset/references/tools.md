@@ -41,7 +41,8 @@ The others read the index that ``resurrector scan`` fills; without it they
 are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
 left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
 ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
-Health scores appear once health_check has run on a bag.
+Health scores appear once health_check has run on a bag. ``missing_part``
+says which files of a split recording aren't there.
 
 | Argument | Type | Default |
 |---|---|---|
@@ -315,8 +316,10 @@ Shell: `resurrector tool export --bag <bag>`
 
 Compare two bags: topics added or removed, and count, rate and duration changes.
 
-Use it for "what changed between the good run and the bad run". Reads
-summaries only, so it is fast on any size. Each list holds up to 100
+Use it for "what changed between the good run and the bad run".
+``topic_changes`` has rate changes of 10% or more; ``shared_topics`` has
+both rates of every topic. Reads both bags to their end; one with a
+damaged part is an error that names it. Each list holds up to 100
 entries; ``offset`` skips that many in every list to reach the rest.
 
 | Argument | Type | Default |
@@ -325,7 +328,7 @@ entries; ``offset`` skips that many in every list to reach the rest.
 | `b` | `str` | required |
 | `offset` | `int` | `0` |
 
-Read-only.
+Read-only; long-running (reports progress, stops within one chunk when cancelled).
 
 Shell: `resurrector tool compare_bags --a <a> --b <b>`
 

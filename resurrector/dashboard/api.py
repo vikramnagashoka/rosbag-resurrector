@@ -585,15 +585,18 @@ def _search_or_400(index, query: str) -> list[dict[str, Any]]:
 def _for_page(index, bags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bag records with what a list of them shows besides: ``label``, a name no
     other indexed bag has, ``missing``, whether the file is gone, ``changed``, whether
-    it isn't the one that was scanned, and ``file``, its version now."""
+    it isn't the one that was scanned, ``missing_part``, which files of its recording
+    aren't there, and ``file``, its version now."""
     from resurrector.core.cross_bag import unique_labels
     from resurrector.dashboard.cache import file_version
     from resurrector.ingest.indexer import has_changed, is_missing
+    from resurrector.ingest.scanner import missing_note
 
     paths = index.bag_paths()
     labels = dict(zip(paths, unique_labels(list(paths.values()), extension=True)))
     return [{**bag, "label": labels[bag["id"]], "missing": is_missing(bag["path"]),
-             "changed": has_changed(bag), "file": file_version(bag["path"])} for bag in bags]
+             "changed": has_changed(bag), "missing_part": missing_note(Path(bag["path"])),
+             "file": file_version(bag["path"])} for bag in bags]
 
 
 @app.get("/api/bags")
@@ -619,7 +622,8 @@ def list_bags(
     ``health_score``, ``damage`` (what can't be read, for a bag that has no
     score because of it), ``duration_sec``, ``recorded_at``, topic count,
     and tags, plus ``label`` (the file's name, with its folder when another
-    bag has the same one) and ``missing`` (the file was moved or deleted).
+    bag has the same one), ``missing`` (the file was moved or deleted) and
+    ``missing_part`` (which other files of a split recording aren't there).
     400 when a filter can't be read.
     """
     index = _get_index()
@@ -762,9 +766,9 @@ def diff_bags_api(
 ) -> dict[str, Any]:
     """Semantic diff between two indexed bags (A = baseline, B = candidate).
 
-    Backs a future Compare-page "what changed" panel. Metadata-level —
-    reads summaries, not messages — so it's cheap even on large bags.
-    Returns the same shape as ``BagDiff.to_dict()``.
+    Backs a future Compare-page "what changed" panel. Reads both bags to
+    their end, about a second per GB; a bag with a damaged part is an error
+    that names it. Returns the same shape as ``BagDiff.to_dict()``.
     """
     index = _get_index()
     try:
@@ -1529,8 +1533,14 @@ async def _core_error_handler(request: Request, exc: ResurrectorError) -> JSONRe
 def _bag_error_text(exc: Exception) -> str:
     """What's wrong with a bag, with the way out a page has: the exception's
     own names flags and Python calls."""
+    if isinstance(exc, UnreadableBagError) and exc.also:
+        return " ".join(map(_one_bag_error, (exc, *exc.also)))
+    return _one_bag_error(exc) if isinstance(exc, DamagedBagError) else str(exc)
+
+
+def _one_bag_error(exc: UnreadableBagError) -> str:
     if not isinstance(exc, DamagedBagError):
-        return str(exc)
+        return exc.message
     return (
         f"Can't read {exc.path}: {exc.what} Copy the bag again from where it was recorded if you can."
         + (" To save the rest as a bag of its own, plot a topic in the Explorer and use Trim manually."

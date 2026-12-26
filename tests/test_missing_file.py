@@ -17,6 +17,7 @@ from resurrector.agent import tools
 from resurrector.cli.main import app
 from resurrector.core import copilot
 from resurrector.core.exceptions import ConversionError, NotABagError
+from resurrector.core.qc import run_qc
 from resurrector.core.report import generate_incident_report
 from resurrector.ingest import convert, scanner
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
@@ -121,12 +122,38 @@ def test_opening_the_folder_names_it(trip):
         BagFrame(trip)
 
 
+def test_quality_checks_fail_until_it_is_back(trip):
+    """Would catch: "passed" for half a recording. The tool caches a bag's health; the missing file isn't in it."""
+    part = str(trip / "trip_0.mcap")
+
+    def passes():
+        cli = CliRunner().invoke(app, ["qc", part, "--fail-on-error", "--json", "-"])
+        errors = json.loads(cli.stdout)["summary"]["n_errors"]
+        tool = tools.call("run_qc", {"path": part})
+        python = run_qc([part])
+        if not tool["passed"]:
+            assert SAYS in json.dumps(tool["bags"]) and SAYS in cli.stdout
+        assert (errors == 0) == (python.n_errors == 0) == tool["passed"] == (cli.exit_code == 0)
+        return tool["passed"]
+
+    assert [passes(), passes()] == [False, False]
+    shutil.copy(trip / "trip_0.mcap", trip / "trip_1.mcap")
+    assert passes()
+
+
+@pytest.mark.parametrize("topics", [None, ["/imu/data"]])
+def test_the_health_tool_calls_it_an_error(trip, topics):
+    said = tools.call("health_check", {"bag": str(trip / "trip_0.mcap"), "topics": topics})
+    assert [i["severity"] for i in said["issues"] if i["check"] == "missing_file"] == ["error"]
+    assert "Copy the missing part" in said["recommendations"][0]
+
+
 def test_in_python_the_health_report_lists_it_and_keeps_the_score(trip, caplog):
     with caplog.at_level(logging.WARNING, "resurrector"):
         bf = BagFrame(trip / "trip_0.mcap")
     assert SAYS in caplog.text
     (issue,) = [i for i in bf.health_report().issues if i.check_name == "missing_file"]
-    assert SAYS in issue.message and issue.severity.value == "warning"
+    assert SAYS in issue.message and issue.severity.value == "error"
     shutil.copy(trip / "trip_0.mcap", trip / "trip_1.mcap")
     whole = BagFrame(trip / "trip_0.mcap").health_report()
     assert whole.score == bf.health_report().score
@@ -151,7 +178,13 @@ def test_the_dashboards_health_lists_it(trip, tmp_path, monkeypatch):
     monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
     assert CliRunner().invoke(app, ["scan", str(trip), "--db", str(tmp_path / "index.db")]).exit_code == 0
     client = TestClient(api.app, base_url="http://localhost")
-    bag = client.get("/api/bags").json()[0]["id"]
+    rows = [client.get("/api/bags").json()[0]]
+    bag = rows[0]["id"]
+    rows.append(client.get(f"/api/bags/{bag}").json())
+    listed = CliRunner().invoke(app, ["list", "--db", str(tmp_path / "index.db"), "--json", "-"])
+    rows += [*json.loads(listed.stdout)["bags"], *tools.call("find_bags", {"path": str(trip)})["bags"]]
+    assert len(rows) == 6 and all(SAYS in r["missing_part"] for r in rows)
+    assert "incomplete" in CliRunner().invoke(app, ["list", "--db", str(tmp_path / "index.db")]).stdout
     issues = client.get(f"/api/bags/{bag}/health").json()["issues"]
     assert [i["message"] for i in issues if i["check"] == "missing_file" and SAYS in i["message"]]
 
