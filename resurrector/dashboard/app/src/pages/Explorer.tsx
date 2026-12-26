@@ -289,7 +289,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
           )}
           {bag.damage && !bag.changed && (
             <div style={{ color: '#d29922', fontSize: '14px', marginTop: '4px', overflowWrap: 'anywhere' }}>
-              Damaged in part: {bag.damage} The rest of it reads.
+              Damaged: {bag.damage}
             </div>
           )}
         </div>

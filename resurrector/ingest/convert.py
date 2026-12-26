@@ -30,6 +30,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -37,7 +38,7 @@ from pathlib import Path
 from resurrector.core.exceptions import BagNotFoundError, ConversionError
 from resurrector.core.paths import ROS_INSTALL_ROOT, user_path
 from resurrector.ingest.scanner import (
-    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_mtime_ns,
+    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_ctime_ns, recording_mtime_ns,
     recording_size, ros2_shards,
 )
 
@@ -87,9 +88,20 @@ def converted_copy(path: Path) -> Path | None:
     """The MCAP copy of the recording as it is now, if there is one."""
     path = user_path(path)
     copy = converted_path(path)
-    if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path):
+    if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path) and not _replaced_since(path, copy):
         return copy
     return _converted_by_hand(path)
+
+
+def _replaced_since(path: Path, copy: Path) -> bool:
+    """Whether the recording was written after its MCAP copy, as one copied
+    again with its own size and time is (``rsync -a``, ``scp -p``). A rename
+    or a new tag counts too, so that costs one more conversion. False where
+    the recording can't be converted again anyway, and for a change time that
+    is still to come, which each new copy would be older than."""
+    written = recording_ctime_ns(path)
+    return (written is not None and (recording_ctime_ns(copy) or 0) < written < time.time_ns()
+            and os.access(copy.parent, os.W_OK) and missing_converter(path) is None)
 
 
 def missing_converter(path: Path) -> ConversionError | None:
@@ -124,7 +136,7 @@ def converted_mcap(path: Path) -> Path:
         except ConversionError as e:
             # Copied here together with its recording, by something that didn't
             # keep modification times, from a machine that has the converter.
-            if e.missing and copy.is_file() and recording_mtime_ns(copy) > recording_mtime_ns(path):
+            if e.missing and copy.is_file() and recording_mtime_ns(copy) >= recording_mtime_ns(path):
                 return copy
             raise
 

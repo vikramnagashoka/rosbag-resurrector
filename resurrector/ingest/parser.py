@@ -115,7 +115,7 @@ def _summary(f, reader):
 
     Iterating topic by topic opens the file once per topic, and a summary
     with thousands of chunk indexes takes tens of milliseconds to parse
-    each time. Keyed on size, mtime and inode, so a rewritten file is
+    each time. Keyed on size, times and inode, so a rewritten file is
     read again. Raises :class:`UnreadableBagError` for a file that isn't
     an MCAP, was cut off, or has no index or a damaged one.
     """
@@ -244,7 +244,7 @@ def _rate_hz(count: int, span_sec: float) -> float | None:
 
 def _file_key(f) -> tuple:
     st = os.fstat(f.fileno())
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 class MCAPParser:

@@ -30,7 +30,7 @@ import numpy as np
 import pyarrow as pa
 
 from resurrector import __version__
-from resurrector.core.exceptions import DamagedBagError
+from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.ingest.health_check import BagHealthReport
@@ -220,10 +220,11 @@ def index_bag(
 ) -> tuple[int, BagHealthReport | DamagedBagError]:
     """Read a scanned bag, health check included, and write it to ``index``.
 
-    The bag is read to its end before anything is written, so one that can't
-    be read raises and leaves the index as it was. One with a damaged part is
-    indexed without a score, for the rest of it. Its image topics' frame
-    offsets are cached too with ``frame_offsets``.
+    The bag is read to its end before anything is written. One with a damaged
+    part is indexed without a score, for the rest of it. One that can't be
+    read at all raises, and if the index knows it, the reason takes the place
+    of its score. Its image topics' frame offsets are cached too with
+    ``frame_offsets``.
 
     ``index`` may be a function that opens it: it's called once the bag is
     read, and the index closed right after the write. Another process can't
@@ -234,20 +235,27 @@ def index_bag(
     """
     from resurrector.core.bag_frame import BagFrame
 
-    bf = BagFrame(scanned.path)
+    unreadable = None
     try:
+        bf = BagFrame(scanned.path)
         report = bf.health_report()
     except DamagedBagError as e:
-        if not (e.before or e.after):
-            raise  # nothing in it reads
-        report = e
-    if isinstance(index, BagIndex):
-        return _write_bag(index, scanned, bf, report, frame_offsets), report
-    opened = index()
+        report, unreadable = e, None if e.before or e.after else e
+    except UnreadableBagError as e:
+        unreadable = e
+    except ConversionError as e:
+        if e.missing or isinstance(e.__cause__, OSError):
+            raise  # about this machine, not the bag
+        unreadable = e
+    opened = index if isinstance(index, BagIndex) else index()
     try:
+        if unreadable:
+            opened.set_unreadable(scanned, bag_problem(unreadable))
+            raise unreadable
         return _write_bag(opened, scanned, bf, report, frame_offsets), report
     finally:
-        opened.close()
+        if opened is not index:
+            opened.close()
 
 
 def _write_bag(
@@ -256,15 +264,17 @@ def _write_bag(
     from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
 
     bag_id = index.upsert_bag(scanned, bf.metadata)
+    damage = f"{report.what} The rest of it reads." if isinstance(report, DamagedBagError) else None
+    index.drop_other_copy(bag_id, scanned, damage)
     # The bag's own score last: a scan doesn't read a bag again that has one, or is known to be damaged.
     if isinstance(report, DamagedBagError):
         for topic in bf.topics:
             index.update_topic_health(bag_id, topic.name, None)
-        index.update_health_score(bag_id, None, report.what, scanned.ctime_ns)
+        index.update_health_score(bag_id, None, damage, scanned.ctime_ns)
     else:
         for topic, health in report.topic_scores.items():
             index.update_topic_health(bag_id, topic, None if health.empty else health.score)
-        index.update_health_score(bag_id, report.score)
+        index.update_health_score(bag_id, report.score, ctime_ns=scanned.ctime_ns)
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
@@ -272,23 +282,26 @@ def _write_bag(
 
 
 def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
-    """What ``bag_scores.scored_by`` says of a bag: this version, and the
-    score it gave. 0.9 writes a new score and leaves this as it is, so with
-    the version alone its score would pass for ours.
+    """What ``bag_scores.scored_by`` says of a bag: this version, the score
+    it gave or "damaged", and which file that was, by its change time. Another
+    file can have the same name, size and modification time: a good copy of a
+    damaged bag, and a damaged copy of a good one.
 
-    For a damaged bag, which file it was: the one to copy again, and a good
-    copy can have the same size and time. None if the system can't tell."""
-    if score is not None:
-        return f"{__version__}:{score}"
-    return None if ctime_ns is None else f"{__version__}:damaged:{ctime_ns}"
+    0.9 writes a new score and leaves this as it is, so without the score in
+    it 0.9's would pass for ours. None for a damaged bag on a system without
+    change times (Windows): it is read again on every scan. A good bag isn't,
+    so there a damaged copy with the same size and time passes for it."""
+    if score is None and ctime_ns is None:
+        return None
+    return f"{__version__}:{'damaged' if score is None else score}:{ctime_ns or ''}"
 
 
 # The bags as get_bag, list_bags and search give them. A bag with a score reads
 # whole: 0.9 gave it one after the file was replaced, and left our word on it.
-# damaged_ctime_ns is which file `damage` is about (_scored_by).
+# scored_ctime_ns is which file the score or the damage is about (_scored_by).
 _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END AS damage, "
-         "CASE WHEN bags.health_score IS NULL THEN try_cast(split_part(s.scored_by, ':damaged:', 2) AS BIGINT) END "
-         "AS damaged_ctime_ns FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
+         "try_cast(split_part(s.scored_by, ':', -1) AS BIGINT) AS scored_ctime_ns "
+         "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
 
 
 class BagIndex:
@@ -548,8 +561,10 @@ class BagIndex:
         moved or renamed: the same recording at a path where there's no file
         any more, or another recording. One of the same name first, when
         copies of it are gone too."""
-        same = self.conn.execute("SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND size_bytes = ? "
-                                 "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
+        same = self.conn.execute(
+            "SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND (size_bytes = ? OR id IN "
+            "(SELECT bag_id FROM bag_scores WHERE scored_by LIKE '%:unreadable:%')) "  # its size is of what is there now
+            "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
         gone = [row for row in same if not _is_at(row[2], scanned.fingerprint)]
         gone.sort(key=lambda row: Path(row[2]).name != scanned.path.name)
         return gone[0] if gone else None
@@ -579,11 +594,13 @@ class BagIndex:
 
     def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
         # What was found in another file under this ID, or in a bag 0.9 removed
-        # (it knows no bag_scores), says nothing about this one.
+        # (it knows no bag_scores), says nothing about this one. The damage
+        # of a file that begins the same stays for drop_other_copy().
         self.conn.execute(
-            "UPDATE bag_scores SET scored_by = NULL, damage = NULL WHERE bag_id = ? AND NOT EXISTS "
-            "(SELECT 1 FROM bags WHERE id = ? AND fingerprint = ? AND mtime = ?)",
-            [bag_id, bag_id, scanned.fingerprint, scanned.mtime])
+            "UPDATE bag_scores SET scored_by = NULL, damage = CASE WHEN EXISTS "
+            "(SELECT 1 FROM bags WHERE id = $1 AND fingerprint = $2) THEN damage END WHERE bag_id = $1 AND NOT EXISTS "
+            "(SELECT 1 FROM bags WHERE id = $1 AND fingerprint = $2 AND mtime = $3)",
+            [bag_id, scanned.fingerprint, scanned.mtime])
         if is_new:
             self.conn.execute("""
                 INSERT INTO bags (id, path, format, fingerprint, sha256_full,
@@ -630,8 +647,8 @@ class BagIndex:
     def update_health_score(self, bag_id: int, score: int | None, damage: str | None = None,
                             ctime_ns: int | None = None):
         """Update the health score for a bag: None for one with a damaged
-        part. ``damage`` then says which, and ``ctime_ns`` in which file
-        (:attr:`ScannedFile.ctime_ns`).
+        part. ``damage`` then says which. ``ctime_ns`` is the file it is
+        about (:attr:`ScannedFile.ctime_ns`).
         """
         with self._lock:
             self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
@@ -639,6 +656,38 @@ class BagIndex:
                 "INSERT INTO bag_scores VALUES (?, ?, ?) "
                 "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
                 [bag_id, _scored_by(score, ctime_ns), damage])
+
+    def set_unreadable(self, scanned: ScannedFile, why: str) -> None:
+        """Replace the score of a bag in the index by the reason nothing in
+        its file reads now. A bag the index doesn't know stays out of it.
+
+        Its size and time are this file's, so :func:`has_changed` tells when
+        that changes. The rest is still the last good one's: a scan finds that
+        recording by its fingerprint if it was moved. No file is up to date
+        with this ``scored_by``, so each scan says again what is wrong."""
+        with self._lock:
+            row = self.conn.execute("SELECT id FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
+            if row is None:
+                return
+            self.conn.execute("UPDATE bags SET health_score = NULL, size_bytes = ?, mtime = ? WHERE id = ?",
+                              [scanned.size_bytes, scanned.mtime, row[0]])
+            self.conn.execute("UPDATE topics SET health_score = NULL WHERE bag_id = ?", [row[0]])
+            self.conn.execute(
+                "INSERT INTO bag_scores VALUES (?, ?, ?) "
+                "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
+                [row[0], f"{__version__}:unreadable:{scanned.ctime_ns or ''}", why])
+
+    def drop_other_copy(self, bag_id: int, scanned: ScannedFile, damage: str | None) -> None:
+        """Forget what holds for one copy of a recording only, once a copy
+        with other ``damage`` takes its place: the list of frames that can be
+        read, and the hash over all of the file. The two can have the same
+        fingerprint, which covers their first megabyte."""
+        with self._lock:
+            [[known]] = self.conn.execute(
+                "SELECT max(damage) FROM bag_scores WHERE bag_id = ?", [bag_id]).fetchall()
+            if known != damage:
+                self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
+                self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?", [scanned.sha256_full, bag_id])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""
@@ -1285,19 +1334,22 @@ def is_missing(path: str | Path) -> bool:
 
 
 def has_changed(bag: dict[str, Any]) -> bool:
-    """Whether an indexed bag's file isn't the one that was scanned, by its
-    size and time, so that its score and counts may no longer be true. A
-    bag whose file is gone (:func:`is_missing`) or can't be read hasn't.
+    """Whether an indexed bag's file isn't the one that was scanned, so that
+    its score and counts may no longer be true. A bag whose file is gone
+    (:func:`is_missing`) or can't be opened hasn't.
 
-    A damaged bag has also changed once it is written again with the same
-    size and time, as a good copy is."""
+    A bag without a score has also changed once its change time has, as a good
+    copy with the same size and time shows. That time also moves when a file
+    is renamed, tagged or synced, so one with a score stays as it is here:
+    the next scan reads it again and says which it was."""
     path = Path(bag["path"])
     if bag.get("mtime") is None:
         return False
     try:
         return (recording_size(path) != bag["size_bytes"]
                 or abs(recording_mtime_ns(path) / 1e9 - bag["mtime"]) > 0.001
-                or bag.get("damaged_ctime_ns") not in (None, recording_ctime_ns(path)))
+                or bag.get("health_score") is None
+                and bag.get("scored_ctime_ns") not in (None, recording_ctime_ns(path)))
     except (OSError, ValueError):  # ValueError: a recording folder without its files
         return False
 

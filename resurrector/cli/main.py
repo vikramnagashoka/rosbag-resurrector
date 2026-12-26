@@ -340,9 +340,9 @@ def scan(
     """Scan a directory for bag files and index them.
 
     Every bag is read to its end for its health score. One with a damaged
-    part is named here and indexed without a score; one that can't be read
-    at all is named and stays out of the index. Ctrl+C stops the scan and
-    keeps the bags indexed so far.
+    part is named here and indexed without a score. One that can't be read
+    at all is named too; it isn't added to the index, and loses its score if
+    it was there. Ctrl+C stops the scan and keeps the bags indexed so far.
 
     Exits 0 when at least one bag was indexed or the folder holds none, and
     1 when every bag failed. `resurrector health` exits 1 when it can't
@@ -353,7 +353,9 @@ def scan(
     fast on the first access. Use --skip-frame-index to defer that work.
 
     A bag that hasn't changed since its last scan isn't read again, so
-    scanning a folder with one new bag takes as long as that bag.
+    scanning a folder with one new bag takes as long as that bag. One that
+    was renamed, or whose permissions or tags changed, is read again: only
+    that tells it from another copy with the same size and time.
 
     Scanning doesn't make camera frames searchable. For `search-frames` and
     the dashboard's search, run `resurrector index-frames <path>` after it.
@@ -907,7 +909,9 @@ def list_bags(
 
     A bag whose file was moved or deleted shows **missing** instead of its
     score. `resurrector prune` drops those from the index. One whose file is
-    not the one that was scanned shows **changed**: scan it again.
+    not the one that was scanned shows **changed**: scan it again. One with
+    a part that can't be read, or that can't be read at all, shows
+    **damaged**, with the reason below the table.
 
     Examples:
       Everything in the index:
@@ -960,8 +964,8 @@ def list_bags(
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
     for b in [b for b in bags if b.get("damage") and not b["changed"]][:LIST_DAMAGED]:
-        console.print(f"[yellow]{rich_escape(Path(b['path']).name)} is damaged in part: {rich_escape(b['damage'])} "
-                      "The rest of it reads.[/yellow]", highlight=False, soft_wrap=True)
+        console.print(f"[yellow]Damaged: {rich_escape(Path(b['path']).name)}: {rich_escape(b['damage'])}[/yellow]",
+                      highlight=False, soft_wrap=True)
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
@@ -2447,7 +2451,7 @@ def watch(
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]", soft_wrap=True)
 
     def signature(scanned) -> tuple:
-        return scanned.fingerprint, scanned.mtime, scanned.size_bytes
+        return scanned.fingerprint, scanned.mtime, scanned.size_bytes, scanned.ctime_ns
 
     existing, _ = _scan_path(path, on_skip=skip)
     index = _open_index(db, create=True)

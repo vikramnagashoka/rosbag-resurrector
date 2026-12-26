@@ -556,8 +556,8 @@ def list_bags(
     how many there are.
 
     Returns a list of bag records; each has ``id``, ``path``,
-    ``health_score``, ``damage`` (the part that can't be read, for a bag
-    without a score), ``duration_sec``, ``recorded_at``, topic count,
+    ``health_score``, ``damage`` (what can't be read, for a bag that has no
+    score because of it), ``duration_sec``, ``recorded_at``, topic count,
     and tags, plus ``label`` (the file's name, with its folder when another
     bag has the same one) and ``missing`` (the file was moved or deleted).
     400 when a filter can't be read.

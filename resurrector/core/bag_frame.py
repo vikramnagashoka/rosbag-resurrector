@@ -263,7 +263,7 @@ class TopicView:
 
     def _left_out_key(self) -> tuple:
         st = self._bag_path.stat()
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, self._topic_name,
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, self._topic_name,
                 self._start_time_ns, self._end_time_ns, _DECODER_REGISTRY.get(self.message_type))
 
     def _find_left_out(self, scan: bool) -> LeftOut:

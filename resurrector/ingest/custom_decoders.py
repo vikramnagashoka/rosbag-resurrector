@@ -127,7 +127,7 @@ def definitions_fingerprint() -> str:
     """A short hash of every definition file and decoder module loaded in this process.
 
     Covers ``.msg`` files from :func:`load_decoders`, ``RESURRECTOR_DECODERS``
-    and Python decoder files, by path, size and modification time, so
+    and Python decoder files, by path, size and times, so
     editing a loaded ``.msg`` file changes the hash. Two processes with
     different decoder sets get different fingerprints for the same bag.
     """
@@ -139,7 +139,7 @@ def definitions_fingerprint() -> str:
     for name in files:
         try:
             st = os.stat(name)
-            h.update(f"{name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+            h.update(f"{name}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\n".encode())
         except OSError:
             h.update(f"{name}\0missing\n".encode())
     return h.hexdigest()[:16]

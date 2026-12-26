@@ -425,9 +425,9 @@ def test_every_damaged_part_is_named(tmp_path, client):
         said = f"its data {', '.join(said[:-1])} and {said[-1]} is damaged (its checksum doesn't match)."
         result = cli("scan", path)
         assert result.exit_code == 0 and f"{name}: {said} The rest of it is indexed" in result.stderr, (said, result.stderr)
-        assert f"{name} is damaged in part: {said} The rest of it reads." in cli("list").stdout
+        assert f"Damaged: {name}: {said} The rest of it reads." in cli("list").stdout
         [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(path)]
-        assert listed["damage"] == said
+        assert listed["damage"] == f"{said} The rest of it reads."
         # Would catch: only the first part from everything that isn't a scan, and "start=2.001"
         # as the way out, which ran into the next one.
         with pytest.raises(DamagedBagError) as raised:
@@ -748,7 +748,7 @@ def test_watch_indexes_a_bag_that_reads_in_part(bag, monkeypatch):
     result = cli("watch", bag.parent)
     assert "Indexed without a health score: its data from" in result.stdout, result.output
     result = cli("list")
-    assert "1 bag." in result.stdout and "run.mcap is damaged in part: its data from" in result.stdout
+    assert "1 bag." in result.stdout and "Damaged: run.mcap: its data from" in result.stdout
 
 
 def test_a_bag_damaged_all_through_is_not_indexed(tmp_path):

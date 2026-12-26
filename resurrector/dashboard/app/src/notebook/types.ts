@@ -120,7 +120,7 @@ export function bagHealth(
   // The server stores 0 for a bag without messages, and -1 for a lost file.
   if (missing || (score != null && score < 0)) return { tier: 'none', label: 'NO FILE', title: 'The file isn’t where it was indexed any more' }
   if (changed) return { tier: 'none', label: 'CHANGED', title: 'The file changed since its last scan. Scan its folder again to score it.' }
-  if (damage) return { tier: 'bad', label: 'DAMAGED', title: `Not scored: ${damage} The rest of it reads.` }
+  if (damage) return { tier: 'bad', label: 'DAMAGED', title: `Not scored: ${damage}` }
   if (message_count === 0) return { tier: 'none', label: 'EMPTY', title: 'Empty: this bag has no messages to score' }
   if (score == null) return { tier: 'none', label: 'NOT SCORED', title: 'Not scored yet: a Health report shows its score' }
   return { tier: tierForScore(score), label: String(score), title: `Health score ${score} of 100` }
