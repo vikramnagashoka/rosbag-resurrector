@@ -1371,22 +1371,21 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
                                   for t, (n, error) in seen.items()}
 
 
-def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None]:
+def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None, float | None]:
     """The interval the topic was sent at, by the whole bag, which health_check judges gaps by too, and
-    the rate to expect. Of messages that come a few at once: that between two sends, and the average."""
+    the rate to expect. Of messages that come a few at once: that between two sends, and the average.
+    Third: a shorter interval it may have been sent at, if many messages are lost (sent_every)."""
     from resurrector.ingest.health_check import sent_every, typical_interval
     from resurrector.ingest.parser import between_sends
 
     intervals = bf._parser.intervals_ns(info.name)
-    sent, sure = sent_every(intervals) or (0.0, False)
-    if sure:
-        return sent, 1e9 / sent
+    steps = sent_every(intervals)
     sends = between_sends(intervals)
     middle = typical_interval(sends)
     average = info.frequency_hz or None
     if middle > 0:
-        return middle, 1e9 / middle if len(sends) == len(intervals) else average
-    return 1e9 / average if average else None, average
+        return middle, 1e9 / middle if len(sends) == len(intervals) else average, steps
+    return 1e9 / average if average else None, average, steps
 
 
 def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
@@ -1438,7 +1437,7 @@ def _own_health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) 
                        "start_sec": None if a is None else _sec(a - t0),
                        "end_sec": None if b is None else _sec(b - t0),
                        # A line about several topics (too few messages to judge): which ones.
-                       **({"topics": list(i.details["topics"])} if i.topic is None and "topics" in i.details else {}),
+                       **({"topics": i.details["topics"]} if i.topic is None and "topics" in i.details else {}),
                        **({} if a is None else {"start_ns": a}), **({} if b is None else {"end_ns": b})})
     issues.sort(key=lambda x: (_SEVERITY_ORDER.get(x["severity"], 9), x["start_sec"] if x["start_sec"] is not None else -1))
     value = {
@@ -1851,11 +1850,12 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     One streaming pass over message headers (no decoding), cached when the
     system tracks file changes. Works on topics that can't be decoded. Each
     topic is judged against its own typical interval; one with no steady rate
-    gets an info issue instead of gaps, and one with no messages scores null.
+    gets a note instead of gaps, or a warning if it may have lost most of its
+    messages, and one with no messages scores null.
     Issues come most severe first, with start_sec/end_sec from the bag's
     first message; pass ``topics`` to keep only those topics.
     """
-    from resurrector.ingest.health_check import MISSING_FILE_ADVICE
+    from resurrector.ingest.health_check import MISSING_FILE_ADVICE, naming
 
     bf = _open_bag(bag)
     for t in topics or []:
@@ -1868,6 +1868,10 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
         wanted = set(topics)
         issues = [i for i in issues if i["topic"] in wanted or wanted.intersection(i.get("topics", ()))
                   or i["check"] == "missing_file"]
+        # A line about several topics names the first ten: name the ones asked for.
+        issues = [{**i, "message": naming(i["message"].partition(": ")[0],
+                                          {t: v for t, v in i["topics"].items() if t in wanted})}
+                  if "topics" in i else i for i in issues]
         scores = {t: s for t, s in scores.items() if t in wanted}
         recs = [r for r in recs if _about(r, wanted) or r == MISSING_FILE_ADVICE]
     out: dict[str, Any] = {"bag": str(bf.path), "score": h["score"]}
@@ -2017,6 +2021,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     """
     import numpy as np
 
+    from resurrector.ingest.health_check import lost_or_now_and_then
+
     ctx = _ctx()
     bf = _open_bag(bag)
     info = _topic_info(bf, topic)
@@ -2025,7 +2031,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
-    interval, expected_hz = _typical_interval_ns(bf, info)
+    interval, expected_hz, steps = _typical_interval_ns(bf, info)
     gap_ns = int(interval * 2.0) if interval else None
 
     count = 0
@@ -2092,6 +2098,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         gaps.update(largest_total=gap_count, largest_truncated=True,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
+    if steps and count > 1:
+        out["rate_note"] = lost_or_now_and_then(steps, count, span) + ". Compare with the publisher's rate."
     _note_failures(out, failures)
     _note_empty(out, empty)
     _note_left_out(out, _left_out(bf, topic, s_ns, stop_ns))
@@ -3129,7 +3137,10 @@ def compare_bags(a: str, b: str, offset: int = 0) -> dict[str, Any]:
         if not p.exists():
             raise ToolError("not_found", f"No bag at {p}.", hint="find_bags lists the bags under a folder.")
     offset = _page(offset)
-    total = sum(_AgentBagFrame(p).metadata.message_count for p in (pa, pb))
+    total = 0
+    for p in (pa, pb):
+        with contextlib.suppress(UnreadableBagError):  # diff_bags names it, and the other if that is broken too
+            total += _AgentBagFrame(p).metadata.message_count
     _refuse_slow(total / SCAN_MSGS_PER_SEC, "read", {"a": str(pa), "b": str(pb)})
     diff = diff_bags(pa, pb, progress=lambda n: _ctx().tick(n, total, "compare_bags"))
     out: dict[str, Any] = {"a": str(pa), "b": str(pb), **({"offset": offset} if offset else {})}

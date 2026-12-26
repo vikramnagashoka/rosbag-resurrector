@@ -328,9 +328,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   exports and `iter_messages()`. A topic recorded with more than one type
   has each of them in `info`, `diff`, `contract` and `qc`.
 - `scan --full-hash` covers every file of a recording folder.
-- `health` finds messages lost at random also when most of a topic is gone, a
-  rate that rose during the recording, and header stamps that stand still. It
-  names the topics it can't judge, and why.
+- `health` warns of a topic that lost most of its messages or only publishes
+  now and then, with the rate and the share lost that it would be. It finds a
+  rate that rose during the recording, slower stretches of topics with uneven
+  intervals, and header stamps that stand still or are missing. It names the
+  topics it can't judge, and why. A file without an index gets the same report
+  as one with it.
 - `diff` shows both rates of each topic, in its table and its JSON.
 - A recording in several files with one of them gone names it, in every
   command and the agent tools. It is an error in the health report, so

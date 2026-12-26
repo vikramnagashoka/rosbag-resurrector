@@ -172,6 +172,7 @@ class _Span:
     message_end_time: int
     message_index_offsets: frozenset[int]  # the channels with messages here
     damage: str = ""  # why it can't be read
+    anywhere: bool = False  # messages are missing, and it isn't known where: every read is told
     message_index_length = 0
     compression = ""
 
@@ -191,8 +192,11 @@ def can_read(summary) -> bool:
 
 
 def index_holds_up(summary, file_size: int) -> bool:
-    """Whether every chunk index entry points inside the file, at an index of
-    a channel it has. For a file whose summary has no CRC to tell."""
+    """Whether there is an index entry for every chunk, and each points inside
+    the file, at an index of a channel it has. For a file whose summary has no
+    CRC to tell."""
+    if summary.chunk_indexes and summary.statistics and len(summary.chunk_indexes) < summary.statistics.chunk_count:
+        return False
     for ci in summary.chunk_indexes:
         end = ci.chunk_start_offset + ci.chunk_length
         until = end + ci.message_index_length
@@ -225,6 +229,7 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     fd = f.fileno()
     out: list = []
     counts: Counter[int] = Counter()  # messages per channel
+    n_chunks = 0
     start, first, last, channels = -1, 0, 0, set()  # the open span; start -1: none
     damage = ""
     pos = _MAGIC_SIZE
@@ -257,6 +262,7 @@ def _find_chunks(f: IO[bytes], summary) -> list:
                     close(pos)
             elif op == _OP_CHUNK:
                 close(at)
+                n_chunks += 1
                 out.append(_chunk_at(fd, at, length, summary))
             elif op in (_OP_DATA_END, _OP_FOOTER):
                 break
@@ -266,7 +272,11 @@ def _find_chunks(f: IO[bytes], summary) -> list:
     since = max((c.message_end_time for c in out if not getattr(c, "damage", "")), default=0)
     stats = summary.statistics
     affected = frozenset(summary.channels)
-    if not damage and stats and all(isinstance(c, _Span) and not c.damage for c in out):
+    anywhere = not damage
+    if not damage and stats and n_chunks < stats.chunk_count:  # readers pass over a record of a type they don't know
+        damage = f"it holds {n_chunks:,} chunks where its index counts {stats.chunk_count:,}"
+        since = 0
+    elif not damage and stats and all(isinstance(c, _Span) and not c.damage for c in out):
         n, listed = sum(counts.values()), stats.channel_message_counts
         if stats.message_count != n:
             damage = f"it holds {n:,} messages where its index counts {stats.message_count:,}"
@@ -282,7 +292,7 @@ def _find_chunks(f: IO[bytes], summary) -> list:
             since, until = max(since, stats.message_start_time), stats.message_end_time
         else:
             until = since
-        out.append(_Span(pos, 0, since, max(since, until), affected, damage))
+        out.append(_Span(pos, 0, since, max(since, until), affected, damage, anywhere))
     return out
 
 
@@ -418,20 +428,31 @@ def _iterate(
                 yield from read(i)
         else:
             yield from _merge(chunks, read)
-        if start_time is None and end_time is None and getattr(summary, "unchecked", False) and summary.statistics:
-            counts = summary.statistics.channel_message_counts
-            listed = sum(n for cid, n in counts.items() if wanted is None or cid in wanted)
-            if n_read[0] < listed:
-                raise damaged(f.name, summary, ValueError(
-                    f"its index counts {listed:,} messages and leads to {n_read[0]:,}"
-                ), summary.statistics.message_start_time, summary.statistics.message_end_time)
+        # Its index may be damaged, or it has none and a chunk of a damaged type was passed over.
+        if start_time is None and end_time is None and (
+                getattr(summary, "unchecked", False) or not summary.chunk_indexes):
+            check_count(f.name, summary, n_read[0], wanted)
     except _BadChunk as e:
-        raise damaged(f.name, summary, e, e.ci.message_start_time, e.ci.message_end_time) from e
+        raise damaged(f.name, summary, e, e.ci.message_start_time, e.ci.message_end_time,
+                      getattr(e.ci, "anywhere", False)) from e
     except _BadTime as e:
         raise impossible_time(f.name, summary, e.first[2], e.first[0], e.last_good) from None
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+
+
+def check_count(path: str, summary, n_read: int, wanted) -> None:
+    """Raise when a whole file gave fewer messages of the channels ``wanted``
+    (None: all) than its summary counts."""
+    if not summary.statistics:
+        return
+    counts = summary.statistics.channel_message_counts
+    listed = sum(n for cid, n in counts.items() if wanted is None or cid in wanted)
+    if n_read < listed:
+        raise damaged(path, summary, ValueError(
+            f"its index counts {listed:,} messages and leads to {n_read:,}"
+        ), summary.statistics.message_start_time, summary.statistics.message_end_time, anywhere=True)
 
 
 def _bag_start(summary) -> int:
@@ -440,7 +461,8 @@ def _bag_start(summary) -> int:
     return min((ci.message_start_time for ci in summary.chunk_indexes), default=0)
 
 
-def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: int) -> DamagedBagError:
+def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: int,
+            anywhere: bool = False) -> DamagedBagError:
     """The error for messages between two log times that can't be read. Its
     range is rounded out to whole milliseconds, so a read that stops at its
     start or begins at its end stays clear of them."""
@@ -448,7 +470,7 @@ def damaged(path: str, summary, reason: BaseException, first_ns: int, last_ns: i
     end = (summary.statistics.message_end_time if summary.statistics else
            max((ci.message_end_time for ci in summary.chunk_indexes), default=last_ns))
     return DamagedBagError(path, reason, (first_ns - start) // 1_000_000 / 1e3,
-                           ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9)
+                           ((last_ns - start) // 1_000_000 + 1) / 1e3, (end - start) / 1e9, anywhere)
 
 
 def damaged_parts(
@@ -469,7 +491,7 @@ def damaged_parts(
             if run:  # nothing reads in between
                 why, first, last = list(dict.fromkeys(run[0] + why)), run[1], max(run[2], last)
                 parts.pop()
-            parts.append(damaged(f.name, summary, e, first, last))
+            parts.append(damaged(f.name, summary, e, first, last, getattr(ci, "anywhere", False)))
             parts[-1].reasons = why
             run = (why, first, last)
         except _BadTime as e:

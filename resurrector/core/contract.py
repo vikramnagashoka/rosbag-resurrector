@@ -295,7 +295,7 @@ def infer_contract(
             for ti in parser.get_metadata().topics if ti.message_count > 0
         })
         lossy.update({ti.name: p.name for ti in parser.get_metadata().topics
-                      if typical_rate_hz(ti) and (sent := sent_every(parser.intervals_ns(ti.name))) and sent[1]})
+                      if typical_rate_hz(ti) and sent_every(parser.intervals_ns(ti.name))})
         per_bag_frames.append(_discover_tf_frames(parser))
         left_out.update(dict.fromkeys(tf_left_out(parser.get_metadata().topics)))
 
@@ -323,8 +323,9 @@ def infer_contract(
             tc.min_rate_hz = max(0.0, lo * (1 - rate_tolerance))
             tc.max_rate_hz = hi * (1 + rate_tolerance)
         if name in lossy:
-            notes.append(f"{name} lost much of its messages in {lossy[name]} (see its health), so its range is that of "
-                         f"what is left. Leave the bag out, or raise the range to the rate the topic is sent at.")
+            notes.append(f"{name} lost many of its messages in {lossy[name]}, or only publishes now and then (see the "
+                         f"bag's health). Its range is that of what was recorded: if messages were lost, leave the bag "
+                         f"out, or raise the range to the rate the topic is sent at.")
         topics[name] = tc
 
     return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes)

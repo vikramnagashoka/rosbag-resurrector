@@ -160,7 +160,7 @@ def test_what_another_version_said_of_a_bag_is_looked_at_again(folder, db, monke
             index.update_health_score(bag_id, None, damage, first.ctime_ns)
         assert index.up_to_date(first)
         with monkeypatch.context() as m:
-            m.setattr("resurrector.ingest.indexer.__version__", "99.0")
+            m.setattr("resurrector.ingest.indexer.code_version", lambda: "99.0")
             assert not index.up_to_date(first)
     index.close()
 

@@ -192,11 +192,11 @@ def _tool(a, b):
 
 
 def _python(a, b):
-    from resurrector.core.exceptions import DamagedBagError
+    from resurrector.core.exceptions import UnreadableBagError
 
     try:
         diff_bags(a, b)
-    except DamagedBagError as e:
+    except UnreadableBagError as e:
         return str(e)
 
 
@@ -242,6 +242,36 @@ def test_a_damaged_bag_is_an_error_not_no_changes(tmp_path, monkeypatch, ask):
         assert said.count("is damaged") == 1 and f"{start:.3f} s" in said and "bad.mcap" in said and "good.mcap" not in said
     said = ask(bad, worse)
     assert said.count("is damaged") == 2 and "bad.mcap" in said and "worse.mcap" in said
+
+
+@pytest.mark.parametrize("a, b", [("cut", "cut2"), ("cut", "bad"), ("bad", "cut"), ("bad", "worse")])
+@pytest.mark.parametrize("ask", [_python, _cli(), _tool], ids=["python", "cli", "tool"])
+def test_two_broken_bags_are_both_named(tmp_path, ask, a, b):
+    """Would catch: one bag repaired, and the next run naming the other."""
+    from tests.test_damaged_bags import damage, write_bag
+
+    bags = {n: write_bag(tmp_path / f"{n}.mcap") for n in ("cut", "cut2", "bad", "worse")}
+    for n in ("cut", "cut2"):
+        bags[n].write_bytes(bags[n].read_bytes()[:5000])
+    damage(bags["bad"])
+    damage(bags["worse"], chunk=3)
+    said = ask(bags[a], bags[b])
+    assert f"{a}.mcap" in said and f"{b}.mcap" in said
+
+
+def test_the_agents_comparison_says_how_far_it_is_and_wont_start_what_cant_finish(tmp_path):
+    from resurrector.agent import tools
+    from tests.test_damaged_bags import write_bag
+
+    ctx = tools.make_context(tmp_path / "out")
+    a, b = (str(write_bag(tmp_path / f"{n}.mcap", seconds=600.0)) for n in "ab")
+    told = []
+    ctx.progress = lambda done, total, _: told.append((done, total))
+    assert "error" not in tools.call("compare_bags", {"a": a, "b": b}, ctx)
+    assert told and told[-1][1] == 2 * 66_000 and [d for d, _ in told] == sorted(d for d, _ in told)
+    ctx.tool_timeout_sec = 0.01
+    said = tools.call("compare_bags", {"a": a, "b": b}, ctx)
+    assert said["error"]["code"] == "timeout_risk"
 
 
 @pytest.mark.parametrize("bad, good", [("base", "run"), ("run", "base")])

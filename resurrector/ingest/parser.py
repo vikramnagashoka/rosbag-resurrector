@@ -15,6 +15,7 @@ import shlex
 import struct
 import threading
 import zlib
+from array import array
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -38,7 +39,6 @@ from resurrector.core.exceptions import (
     UnreadableBagError, bag_problem,
 )
 from resurrector.core.paths import user_path
-from resurrector.core.units import sec_to_ns
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
@@ -243,13 +243,18 @@ def _reader(f):
 def _mcap_messages(f, reader, summary, topics, start_time_ns, end_time_ns, log_time_order=True) -> Iterator[tuple]:
     """``(schema, channel, message)`` as the mcap reader yields them, for a
     file :mod:`fast_mcap` can't read, with the errors ``fast_mcap`` raises."""
+    n = 0
     try:
         for schema, channel, msg in reader.iter_messages(
             topics=topics, start_time=start_time_ns, end_time=end_time_ns, log_time_order=log_time_order,
         ):
             if msg.log_time >= fast_mcap.TIME_LIMIT:
                 raise fast_mcap.impossible_time(f.name, summary, channel.id, msg.log_time)
+            n += 1
             yield schema, channel, msg
+        if start_time_ns is None and end_time_ns is None:
+            # A record of a damaged type is skipped without a word.
+            fast_mcap.check_count(f.name, summary, n, None if topics is None else _channel_ids(summary, topics))
     except (UnreadableBagError, OSError, MemoryError):
         raise
     except Exception as e:  # each decompressor has its own error types
@@ -276,6 +281,36 @@ def _rate_hz(count: int, span_sec: float) -> float | None:
 def _file_key(f) -> tuple:
     st = os.fstat(f.fileno())
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+class _Sample:
+    """Times and sizes of one topic: all of them, or once there are 2,048 every
+    second, fourth... run of 64 messages, so they come from its whole length."""
+
+    RUN, MOST = 64, 32
+
+    def __init__(self) -> None:
+        self.n, self.every = 0, 1
+        self.runs: list[tuple[array, array]] = []
+
+    def add(self, time: int, size: int) -> None:
+        run, at = divmod(self.n, self.RUN)
+        self.n += 1
+        if run % self.every:
+            return
+        if at == 0:
+            if len(self.runs) == self.MOST:
+                self.runs, self.every = self.runs[::2], 2 * self.every
+            self.runs.append((array("q"), array("q")))
+        self.runs[-1][0].append(time)
+        self.runs[-1][1].append(size)
+
+    def timing(self) -> tuple[np.ndarray, np.ndarray]:
+        times = [np.array(t, np.int64) for t, _ in self.runs]
+        if self.every == 1:
+            times = [np.concatenate(times)]
+        return (np.concatenate([np.diff(np.sort(t)) for t in times]),
+                np.concatenate([np.array(s, np.int64) for _, s in self.runs]))
 
 
 class MCAPParser:
@@ -600,7 +635,7 @@ class MCAPParser:
     ) -> Iterator[tuple[str, int, int]]:
         """Yield ``(topic, log_time_ns, payload_size)``, reading as little as possible.
 
-        For health checks and density, which need nothing else: in an
+        For density and frame times, which need nothing else: in an
         indexed, uncompressed file only each message's record header is
         read, so a bag of camera frames costs a fraction of its size.
         """
@@ -674,20 +709,23 @@ class MCAPParser:
 
     def sampled_timing(
         self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+        progress: Callable[[int], None] | None = None,
     ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """``{topic: (intervals in ns, payload sizes)}``, a sample of the whole
-        recording from the message index (no messages are read). Topics with few
-        messages in the sample, and files without an index, are left out."""
+        recording from the message index, or from the messages when the index can't
+        be used. Topics with few messages in the sample may be left out."""
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
-            if not fast_mcap.can_read(summary):
-                return {}
-            return fast_mcap.sampled_timing(f, summary, start_time_ns, end_time_ns)
+            if summary.chunk_indexes and fast_mcap.can_read(summary):
+                return fast_mcap.sampled_timing(f, summary, start_time_ns, end_time_ns)
+        return self._timing_by_reading(start_time_ns, end_time_ns, progress)
 
     def intervals_ns(self, topic: str) -> np.ndarray:
         """The intervals between messages of ``topic`` over the whole bag: all of
         a small topic's, else a sample. From the message index, or without one
-        its first messages. Empty where the times don't read."""
+        from the messages. Empty where the times don't read."""
+        if not self._infos()[topic].message_count:
+            return np.zeros(0, dtype=np.int64)
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
             # Kept with the summary, for as long as the file is the same.
@@ -698,8 +736,9 @@ class MCAPParser:
                     found = self._indexed_intervals(f, summary, topic) if indexed else {}
                 except (ValueError, KeyError, struct.error):  # a damaged index
                     found = {}
-                kept.update(found if topic in found else self._first_intervals())
-        return kept[topic]
+                kept.update(found if topic in found else {
+                    t: d for t, (d, _) in self._timing_by_reading().items()})
+        return kept.get(topic, np.zeros(0, dtype=np.int64))
 
     def _indexed_intervals(self, f, summary, topic: str) -> dict[str, np.ndarray]:
         """:meth:`intervals_ns` of ``topic``, and of the others that cost no more."""
@@ -724,32 +763,24 @@ class MCAPParser:
             np.diff(fast_mcap.topic_times(f, summary, [topic], int(t), int(t) + width, limit=EXACT_MESSAGES)[topic])
             for t in starts])}
 
-    def _first_intervals(self) -> dict[str, np.ndarray]:
-        """The intervals between the first messages of each topic, in one pass that
-        ends when each has enough, or where the bag is damaged."""
-        from resurrector.ingest.health_check import EXACT_MESSAGES
-
-        wanting = {t: min(i.message_count, EXACT_MESSAGES) for t, i in self._infos().items()}
-        times: dict[str, list[int]] = {t: [] for t in wanting}
-        wanting = {t: n for t, n in wanting.items() if n}
-
-        def read(end_ns: int | None = None) -> None:
-            for topic, t, _ in self.iter_sizes(list(wanting), end_time_ns=end_ns) if wanting else ():
-                if topic in wanting:
-                    times[topic].append(t)
-                    if len(times[topic]) == wanting[topic]:
-                        del wanting[topic]
-                        if not wanting:
-                            return
-
+    def _timing_by_reading(
+        self, start_time_ns: int | None = None, end_time_ns: int | None = None,
+        progress: Callable[[int], None] | None = None,
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """:meth:`sampled_timing` in one pass over the messages, for a file whose
+        index can't be used. It ends where the bag is damaged."""
+        samples: dict[str, _Sample] = {}
         try:
-            read()
-        except ImpossibleTimeError as e:  # the times before it still say
-            if not any(times.values()):
-                read(self.get_metadata().start_time_ns + sec_to_ns(e.before_sec or 0))
-        except DamagedBagError:
+            for n, (topic, t, size, _) in enumerate(self.iter_timing(start_time_ns, end_time_ns)):
+                if t:  # 0: the recorder had no clock yet
+                    if topic not in samples:
+                        samples[topic] = _Sample()
+                    samples[topic].add(t, size)
+                if progress is not None and n % 100_000 == 0:
+                    progress(0)  # only the pass that follows counts, but this one can be stopped too
+        except (DamagedBagError, ImpossibleTimeError):
             pass
-        return {t: np.diff(np.sort(np.array(at, np.int64))) for t, at in times.items()}
+        return {topic: s.timing() for topic, s in samples.items()}
 
     def usual_interval_ns(self, topic: str) -> float | None:
         """How long ``topic`` usually takes from one send to the next

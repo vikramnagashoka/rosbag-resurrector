@@ -81,7 +81,8 @@ Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-
 One streaming pass over message headers (no decoding), cached when the
 system tracks file changes. Works on topics that can't be decoded. Each
 topic is judged against its own typical interval; one with no steady rate
-gets an info issue instead of gaps, and one with no messages scores null.
+gets a note instead of gaps, or a warning if it may have lost most of its
+messages, and one with no messages scores null.
 Issues come most severe first, with start_sec/end_sec from the bag's
 first message; pass ``topics`` to keep only those topics.
 

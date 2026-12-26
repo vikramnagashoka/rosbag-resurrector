@@ -771,6 +771,12 @@ class TestPathsAndDecoders:
         assert not marker.exists()
         assert any(str(p).endswith("Gizmo.msg") for p in custom_decoders._msg_files.values())
 
+    def test_cache_key_follows_the_code(self, ctx, demo_bag, monkeypatch):
+        """Would catch: a health report by the old rules after a pull that changed them."""
+        before = ctx.cache.key("health", demo_bag)
+        monkeypatch.setattr("resurrector.agent.cache.code_version", lambda: "other")
+        assert ctx.cache.key("health", demo_bag) != before
+
     def test_cache_key_follows_the_loaded_definitions(self, ctx, tmp_path):
         bag = write_undecodable_bag(tmp_path / "u.mcap")
         before = ctx.cache.key("summary", bag)

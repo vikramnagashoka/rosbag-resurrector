@@ -474,12 +474,14 @@ class TestOrder:
 
     def test_microseconds_and_unset_stamps_are_not_faults(self, tmp_path):
         """Would catch: a multi-threaded recorder's 0.1 ms swaps (248 on /tf of one
-        real bag) or stamps left at 0 called a clock fault."""
+        real bag) called a clock fault, or stamps left at 0 called one that went back."""
         t = every(100, 30).tolist()
         t[1000] = t[1001] + 100_000
         bag = write_bag(tmp_path / "b.mcap", [("/a", x, 0 if i % 2 else x) for i, x in enumerate(t)],
                         stamped={"/a"})
-        assert BagFrame(bag).health_report().topic_scores["/a"].issues == []
+        (unset,) = (th := BagFrame(bag).health_report().topic_scores["/a"]).issues
+        assert "header.stamp is not set (0) on 1,500 of 3,000 messages" in unset.message
+        assert th.score == 100
 
     def test_each_publisher_of_a_topic_has_its_own_clock(self, tmp_path):
         """Would catch: two nodes on one topic, one with a stale clock, called a
@@ -510,9 +512,8 @@ class TestTypicalTiming:
     def test_is_the_median_interval_and_size(self, tmp_path, kind):
         t = silent(every(200, 60), 20, 35).tolist()
         bag = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
-        want = {"/a": (5_000_000.0, 12.0)} if kind in ("chunked", "uncompressed") else {}
         got = {t: (np.median(ns), np.median(size)) for t, (ns, size) in parse_bag(bag).sampled_timing().items()}
-        assert got == want  # no index: the pass itself finds it
+        assert got == {"/a": (5_000_000.0, 12.0)}
 
     def test_a_topic_that_starts_slow_is_judged_by_its_usual_rate(self, tmp_path):
         """Would catch: the first 1,024 intervals taken for the whole topic: a
@@ -668,7 +669,7 @@ class TestOneLinePerTopicAndCheck:
         t = every(100, 30)
         t[1000:1060] = t[1060] - np.arange(60, 0, -1) * 1000
         ((*_, message),) = self.lines({"/a": t})
-        assert message == "1 gap of 610ms at 9.99s: none missing, the messages came late, all at once"
+        assert message == "1 gap of 610ms at 9.99s: none missing, the messages came late"
 
     def test_rate_drops(self):
         t, i = every(100, 60), np.arange(6000)

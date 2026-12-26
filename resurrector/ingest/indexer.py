@@ -30,9 +30,8 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 
-from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
-from resurrector.core.invocation import command_prefix
+from resurrector.core.invocation import code_version, command_prefix
 from resurrector.core.paths import default_index_path, user_path
 from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
@@ -336,7 +335,7 @@ def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
     so there a damaged copy with the same size and time passes for it."""
     if score is None and ctime_ns is None:
         return None
-    return f"{__version__}:{'damaged' if score is None else score}:{ctime_ns or ''}"
+    return f"{code_version()}:{'damaged' if score is None else score}:{ctime_ns or ''}"
 
 
 # The bags as get_bag, list_bags and search give them. A bag with a score reads
@@ -772,7 +771,7 @@ class BagIndex:
             self.conn.execute(
                 "INSERT INTO bag_scores VALUES (?, ?, ?) "
                 "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
-                [row[0], f"{__version__}:unreadable:{scanned.ctime_ns or ''}", why])
+                [row[0], f"{code_version()}:unreadable:{scanned.ctime_ns or ''}", why])
 
     def drop_other_copy(self, bag_id: int, scanned: ScannedFile, damage: str | None) -> None:
         """Forget what holds for one copy of a recording only, once a copy

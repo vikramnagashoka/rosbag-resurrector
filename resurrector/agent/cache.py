@@ -8,7 +8,7 @@ pass again. The cache lives on disk under ``$RESURRECTOR_HOME/cache/agent``
 ``resurrector tool`` processes and the MCP server share it.
 
 Key fields: resolved bag path, size, mtime and change time (of a rosbag2
-folder's recording files, for a folder), Resurrector version, and the
+folder's recording files, for a folder), Resurrector version (``code_version``), and the
 fingerprint of the decoder definitions loaded in this process. Loading a
 ``.msg`` folder or editing a loaded ``.msg`` file changes the key, so a
 cached "undecodable" summary is never served after the fix.
@@ -28,15 +28,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from resurrector.core.invocation import code_version
+
 logger = logging.getLogger("resurrector.agent.cache")
 
 MAX_ENTRIES = 200
-
-
-def _version() -> str:
-    from resurrector import __version__
-
-    return __version__
 
 
 def _remove(p: Path) -> None:
@@ -68,7 +64,7 @@ class AgentCache:
         written = recording_ctime_ns(p)
         raw = "\0".join([
             kind, str(p), str(recording_size(p)), str(recording_mtime_ns(p)), str(written),
-            _version(), definitions_fingerprint(), extra,
+            code_version(), definitions_fingerprint(), extra,
         ])
         return hashlib.sha256(raw.encode()).hexdigest()[:32], written is not None
 

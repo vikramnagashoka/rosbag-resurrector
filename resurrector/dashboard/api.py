@@ -1540,7 +1540,7 @@ def _bag_error_text(exc: Exception) -> str:
 
 
 def _one_bag_error(exc: UnreadableBagError) -> str:
-    if not isinstance(exc, DamagedBagError):
+    if not isinstance(exc, DamagedBagError) or exc.anywhere:  # neither names flags or Python calls
         return exc.message
     return (
         f"Can't read {exc.path}: {exc.what} Copy the bag again from where it was recorded if you can."

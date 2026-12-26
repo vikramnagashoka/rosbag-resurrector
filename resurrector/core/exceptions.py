@@ -1047,11 +1047,14 @@ class DamagedBagError(UnreadableBagError):
         all_parts: Whether ``parts`` is all there is. A read stops at the
             first; a scan and a health check find them all.
         reasons: What is wrong in them, each kind of damage once.
+        anywhere: Messages are missing and nothing in the file tells where,
+            so that no part of it is known to be whole.
     """
 
     def __init__(self, path: str, reason: BaseException, start_sec: float, end_sec: float,
-                 bag_end_sec: float | None = None):
+                 bag_end_sec: float | None = None, anywhere: bool = False):
         self.reason = reason
+        self.anywhere = anywhere
         self.start_sec = start_sec
         self.end_sec = end_sec
         self.before = start_sec > 0
@@ -1068,6 +1071,9 @@ class DamagedBagError(UnreadableBagError):
                     f"out {how}." if self.all_parts else
                     f" A time range that leaves that part out {how} still reads, unless there is more damage: "
                     f"`{command_line('health', Path(path))}` names all of it.")
+        if self.anywhere:
+            rest = (" The mcap command-line tool (https://mcap.dev/guides/cli) can save the messages that are there: "
+                    f"mcap recover {shlex.quote(str(path))} -o fixed.mcap")
         super().__init__(path, self.reason, f"{self.what} Copy the bag again from where it was recorded if you can.{rest}")
 
     def together_with(self, others: list[DamagedBagError]) -> DamagedBagError:
@@ -1082,12 +1088,14 @@ class DamagedBagError(UnreadableBagError):
                 parts.append((start, end))
         return DamagedBagError.known(self.path, {
             "parts": parts, "before": self.before, "after": last.after,
+            "anywhere": any(e.anywhere for e in (self, *others)),
             "reasons": list(dict.fromkeys(why for e in (self, *others) for why in e.reasons))}, self.reason)
 
     def as_known(self) -> dict:
         """All there is to say of the bag's damage, for :meth:`known`. As JSON
         it can be kept, so that nothing has to read the bag for it again."""
-        return {"parts": self.parts, "before": self.before, "after": self.after, "reasons": self.reasons}
+        return {"parts": self.parts, "before": self.before, "after": self.after, "reasons": self.reasons,
+                "anywhere": self.anywhere}
 
     @classmethod
     def known(cls, path: str, damage: dict, reason: BaseException | None = None) -> DamagedBagError:
@@ -1095,7 +1103,7 @@ class DamagedBagError(UnreadableBagError):
         parts = [(float(start), float(end)) for start, end in damage["parts"]]
         e = cls(path, reason or ValueError(damage["reasons"][0]), *parts[0])
         e.parts, e.before, e.after, e.reasons = parts, damage["before"], damage["after"], list(damage["reasons"])
-        e.all_parts = True
+        e.all_parts, e.anywhere = True, damage.get("anywhere", False)
         e._explain(path)
         return e
 
@@ -1110,6 +1118,8 @@ class DamagedBagError(UnreadableBagError):
     @property
     def what(self) -> str:
         why = "; ".join(self.reasons)
+        if self.anywhere:
+            return f"some of its messages are missing, and nothing tells which ({why})."
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
         named = [f"from {sec_text(start, 3)} s to {sec_text(end, 3)} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]

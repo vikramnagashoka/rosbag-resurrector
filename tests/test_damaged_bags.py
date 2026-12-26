@@ -29,6 +29,7 @@ from typer.testing import CliRunner
 from resurrector import BagFrame
 from resurrector.agent import tools
 from resurrector.cli.main import app
+from resurrector.core.bag_diff import diff_bags
 from resurrector.core.contract import Contract, check_contract
 from resurrector.core.exceptions import DamagedBagError, ImpossibleTimeError, UnreadableBagError
 from resurrector.core.invocation import command_line
@@ -306,7 +307,7 @@ def flip(path, find, at, value):
 
 def test_an_index_without_a_checksum_is_checked_against_the_file(tmp_path):
     """Would have caught: "This is a bug in Resurrector" for an entry that
-    points past the end of the file, and a chunk nobody missed."""
+    points past the end of the file, and a chunk nobody missed, in any time range."""
     path = write_bag(tmp_path / "run.mcap", enable_crcs=False)
     good = path.read_bytes()
     ci = summary(path).chunk_indexes[1]
@@ -316,8 +317,47 @@ def test_an_index_without_a_checksum_is_checked_against_the_file(tmp_path):
         BagFrame(path).metadata
     path.write_bytes(good)
     flip(path, entry, -9, 0x3F)  # not a chunk index record any more, so it is skipped
+    with pytest.raises(UnreadableBagError, match="no usable index.*mcap recover"):  # which finds that chunk too
+        BagFrame(path).metadata
+
+
+@pytest.mark.parametrize("writer, op", [({"index_types": IndexType.NONE}, 0x06), ({"use_chunking": False}, 0x05)],
+                         ids=["a chunk", "a message"])
+def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeypatch, writer, op):
+    """Would catch: 676 of 800 rows, a score of 100 and a diff, for a file in which nothing points at
+    the chunk whose type byte is damaged, so that readers pass it over as one they don't know. And "all
+    of its data is damaged" for 1 message of 880."""
+    good = write_bag(tmp_path / "good.mcap", **writer)
+    path = write_bag(tmp_path / "bad.mcap", **writer)
+    data, at, found = bytearray(path.read_bytes()), 8, []
+    while at < len(data) - 8:
+        if data[at] == op:
+            found.append(at)
+        at += 9 + struct.unpack_from("<Q", data, at + 1)[0]
+    data[found[len(found) // 2]] ^= 0x5A
+    path.write_bytes(bytes(data))
+    bf = BagFrame(path)
+    for read in (bf["/a"].to_polars, bf.health_report, bf.time_slice(1, 2).health_report,
+                 bf.time_slice(1, 2)["/a"].to_polars, lambda: diff_bags(good, path)):
+        with pytest.raises(DamagedBagError, match=(
+                r"some of its messages are missing, and nothing tells which \(it holds [0-9,]+ (chunks|messages) "
+                r"where its index counts [0-9,]+\)\. Copy the bag again .* mcap recover")):
+            read()
+    # As on Windows, where the mcap reader does the reading.
+    monkeypatch.setattr(fast_mcap, "can_read", lambda summary: False)
     for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
         with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages and leads to"):
+            read()
+    assert BagFrame(good)["/a"].to_polars().height == 800
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_a_chunk_whose_size_isnt_the_indexs_is_damaged(tmp_path, compression):
+    """Its checksum may be right, and the size is what gets allocated."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression)
+    damage_its_size(path, 1)
+    for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report, BagFrame(path)._parser.read_through):
+        with pytest.raises(DamagedBagError, match="hasn't the size its index says"):
             read()
 
 

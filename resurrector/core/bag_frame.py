@@ -1048,7 +1048,8 @@ class BagFrame:
 
         # The usual interval and size of the bigger topics, from the index;
         # a smaller one is judged by all its messages.
-        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns)
+        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns, progress) if any(
+            t.message_count > EXACT_MESSAGES for t in self.metadata.topics) else {}
         states: dict[str, TopicHealthState] = {}
         for ti, whole in zip(self.metadata.topics, self._recorded.topics):
             # Without an index nobody knows when the topic began: then don't claim it's late.

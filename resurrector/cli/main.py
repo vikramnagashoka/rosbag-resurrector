@@ -1852,7 +1852,12 @@ def diff(
     from resurrector.cli.formatters import print_diff
     from resurrector.core.bag_diff import diff_bags
 
-    meta1, meta2 = (_open_bag(b).metadata for b in (bag1, bag2))
+    opened = [_try_bag(b) for b in (bag1, bag2)]
+    if not all(bf for bf, _ in opened):
+        # Say what's wrong with both, also when one opens and has a damaged part.
+        whys = [why or _try_bag(b, lambda bf: bf._parser.read_through())[1] for b, (_, why) in zip((bag1, bag2), opened)]
+        raise _stop("\n".join(dict.fromkeys(filter(None, whys))))
+    meta1, meta2 = (bf.metadata for bf, _ in opened)
     result = diff_bags(bag1, bag2)
     if json_output is not None:
         emit_json(result.to_dict(), json_output, "Diff")
