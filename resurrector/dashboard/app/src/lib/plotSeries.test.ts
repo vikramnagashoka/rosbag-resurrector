@@ -35,6 +35,15 @@ describe('which lines show', () => {
     expect(defaultShown(lines)).toEqual(['x'])
   })
 
+  it('knows the bytes of an image from a measured offset', () => {
+    // Would catch: steering_offset and latency_ns left out of the plot, and
+    // last in every picker.
+    const lines = toLines(Object.fromEntries([
+      'steering_offset', 'latency_ns', 'height', 'exposure_time_ns', 'data_length', '_pixel_data_offset', '_pointcloud_data_length',
+    ].map(name => [name, at([1, 2])])))
+    expect(defaultShown(lines)).toEqual(['steering_offset', 'latency_ns', 'height', 'exposure_time_ns'])
+  })
+
   it('shows the clock of a topic that has nothing else', () => {
     // Would catch: an empty chart for a topic of header stamps.
     expect(defaultShown(toLines({ 'header.stamp_sec': at([1.7e9, 1.7e9 + 1]) }))).toEqual(['header.stamp_sec'])

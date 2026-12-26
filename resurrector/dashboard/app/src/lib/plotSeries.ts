@@ -16,9 +16,9 @@ export function toLines(series: Record<string, SeriesLine>): Line[] {
 }
 
 // Columns that count time or messages rather than measure something:
-// header stamps, sequence numbers, byte offsets. One of them on a shared y
-// axis (1.7e9 seconds) flattens every signal into a line.
-const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|_ns$|_offset$|^data_length$)/i
+// header stamps, sequence numbers, where an image's bytes are. One of them on
+// a shared y axis (1.7e9 seconds) flattens every signal into a line.
+const CLOCK_NAME = /((^|[._])stamp([._](sec|secs|nsec|nsecs|nanosec|nanoseconds))?$|(^|[._])(seq|sequence)$|(^|\.)(stamp|time|timestamp)_ns$|^_\w+_data_(offset|length)$|^data_length$)/i
 const EPOCH_SEC = 1e9
 
 export function isClockName(label: string): boolean {
