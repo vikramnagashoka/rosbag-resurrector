@@ -30,6 +30,7 @@ from typing import Iterator
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame, share_warnings
+from resurrector.core.cross_bag import unique_labels
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import Message, TopicInfo
@@ -136,9 +137,10 @@ class ConcatenatedBagFrame:
         self._bag_paths = [user_path(p) for p in bag_paths]
         self._bag_frames = [BagFrame(p) for p in self._bag_paths]
         self._bag_ids = list(bag_ids) if bag_ids else list(range(len(self._bag_paths)))
-        self._labels = (
-            list(labels) if labels else [p.stem for p in self._bag_paths]
-        )
+        self._labels = list(labels) if labels else unique_labels(self._bag_paths)
+        for name, given in (("labels", self._labels), ("bag_ids", self._bag_ids)):
+            if len(given) != len(self._bag_paths):
+                raise ValueError(f"{name} length {len(given)} != bags length {len(self._bag_paths)}")
 
         # Sort by mode
         if mode == "time":
@@ -271,14 +273,16 @@ def concatenate_bags(
         mode: ``"time"`` (sort by start_time_ns) or ``"index"`` (preserve
             user order). Default: ``"time"``.
         labels: Optional human-friendly labels per bag, paired by index.
-            Defaults to bag-file stems.
+            Defaults to the bags' file names, with their folders where two
+            are the same (:func:`~resurrector.core.cross_bag.unique_labels`).
 
     Returns:
         :class:`ConcatenatedBagFrame` — supports ``[topic]`` →
         :class:`ConcatenatedTopicView`, ``topics``, ``iter_messages``.
 
     Raises:
-        ValueError: If ``bags`` is empty or ``mode`` is invalid.
+        ValueError: If ``bags`` is empty, ``mode`` is invalid, or there
+            isn't one label per bag.
 
     Example::
 

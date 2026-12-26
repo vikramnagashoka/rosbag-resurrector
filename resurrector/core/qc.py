@@ -256,26 +256,25 @@ _RATE_DRIFT_THRESHOLD = 0.5  # 50% deviation from median is a warning
 def _check_schema_drift(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
     """Detect topics whose message_type or schema_data differs across bags."""
     issues: list[QCIssue] = []
-    # topic_name -> first (path, message_type, schema_data) seen
-    seen: dict[str, tuple[str, str, str]] = {}
+    seen: dict[str, tuple[str, Any]] = {}  # topic name -> the first bag with it, and its TopicInfo
     for path, meta in bag_metas:
         for ti in meta.topics:
             if ti.name not in seen:
-                seen[ti.name] = (path, ti.message_type, ti.schema_data or "")
+                seen[ti.name] = (path, ti)
                 continue
-            first_path, first_type, first_schema = seen[ti.name]
-            if ti.message_type != first_type:
+            first_path, first = seen[ti.name]
+            if ti.types != first.types:
                 issues.append(QCIssue(
                     severity="error",
                     code="schema_drift_type",
                     bag=path, topic=ti.name,
                     message=(
                         f"message_type mismatch: this bag has "
-                        f"{ti.message_type!r} but {first_path} has "
-                        f"{first_type!r}"
+                        f"{ti.types!r} but {first_path} has "
+                        f"{first.types!r}"
                     ),
                 ))
-            elif (ti.schema_data or "") != first_schema and (ti.schema_data and first_schema):
+            elif ti.definitions != first.definitions and ti.schema_data and first.schema_data:
                 # Only flag if both have a schema; "" vs "..." isn't drift,
                 # it's a missing schema in one bag (separate issue)
                 issues.append(QCIssue(
@@ -284,7 +283,7 @@ def _check_schema_drift(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                     bag=path, topic=ti.name,
                     message=(
                         f"schema_data differs from {first_path} (same type "
-                        f"{ti.message_type}, but the .msg definition strings "
+                        f"{ti.types}, but the .msg definition strings "
                         f"don't match — possible message-version drift)"
                     ),
                 ))

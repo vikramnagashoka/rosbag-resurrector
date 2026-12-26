@@ -842,7 +842,7 @@ def _reports(bag: Path, other: Path, out: Path) -> None:
         ["diff", bag, other, "--json", out / "diff.json"],
         ["report", bag, "-s", 0, "-e", 0.4, "-o", out / "incident.html"],
         ["report", bag, "-s", 0, "-e", 0.4, "-o", out / "incident.md", "--json", out / "incident.json"],
-        ["contract", "init", bag, "-o", out / "contract.yaml"],
+        ["contract", "init", other, "-o", out / "contract.yaml"],
         ["contract", "check", bag, "--contract", out / "contract.yaml", "--json", out / "check.json"],
         ["agent", "status", "--json", out / "agent.json"],
     ]

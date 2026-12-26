@@ -3,10 +3,11 @@
 Answers "what changed between these two runs?" — the bag equivalent of a
 git diff. Compares two bags' *structure and statistics*, not their raw bytes:
 topics added/removed, message-type changes, schema (`.msg` definition) drift,
-recording-rate shifts, message-count deltas, and duration change.
+recording-rate shifts of 10% or more, message-count deltas, and duration change.
 
-This is metadata-level by default (cheap — reads summaries, not messages), so
-it works on huge bags without loading them. The intended uses:
+It reads the bags' summaries, not their messages (cheap, on huge bags too), so
+a damaged part goes unseen here; ``health`` and ``contract check`` read a bag
+whole. The intended uses:
 
 - "Did my code change alter what the robot records?" (run N vs run N-1)
 - "Why does this bag behave differently from the known-good one?"
@@ -31,7 +32,7 @@ from resurrector.ingest.parser import parse_bag
 
 # A rate change below this fraction is treated as noise, not a real shift.
 # Recording rates wobble run-to-run; only flag meaningful deltas.
-_RATE_CHANGE_THRESHOLD = 0.10  # 10%
+RATE_CHANGE = 0.10  # 10%
 
 
 @dataclass
@@ -124,9 +125,11 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         bag_b: Candidate bag path.
 
     Returns:
-        :class:`BagDiff`. Raises FileNotFoundError if either path is missing
-        (unlike fleet QC, a pairwise diff with a missing operand is a hard
-        error — there's no partial result worth returning).
+        :class:`BagDiff`. A rate counts as changed from 10% up. Raises
+        FileNotFoundError if either path is missing (unlike fleet QC, a
+        pairwise diff with a missing operand is a hard error — there's no
+        partial result worth returning), and ImpossibleTimeError for a bag
+        with a log time that isn't one, as every rate would come from it.
     """
     bag_a, bag_b = user_path(bag_a), user_path(bag_b)
     if not bag_a.exists():
@@ -134,8 +137,10 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
     if not bag_b.exists():
         raise BagNotFoundError(bag_b, "Candidate bag")
 
-    meta_a = parse_bag(bag_a).get_metadata()
-    meta_b = parse_bag(bag_b).get_metadata()
+    parsers = parse_bag(bag_a), parse_bag(bag_b)
+    for parser in parsers:
+        parser.refuse_impossible_times()
+    meta_a, meta_b = (parser.get_metadata() for parser in parsers)
 
     topics_a = {ti.name: ti for ti in meta_a.topics}
     topics_b = {ti.name: ti for ti in meta_b.topics}
@@ -148,19 +153,17 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         ta, tb = topics_a[name], topics_b[name]
 
         # Message type change (the most significant — same topic, new type)
-        if ta.message_type != tb.message_type:
+        if ta.types != tb.types:
             changes.append(TopicChange(
                 topic=name, kind="message_type",
-                detail=f"type changed {ta.message_type} → {tb.message_type}",
-                a_value=ta.message_type, b_value=tb.message_type,
+                detail=f"type changed {ta.types} → {tb.types}",
+                a_value=ta.types, b_value=tb.types,
             ))
             # If the type changed, schema/rate comparisons are meaningless.
             continue
 
         # Schema (.msg definition) drift
-        sa = ta.schema_data or ""
-        sb = tb.schema_data or ""
-        if sa and sb and sa != sb:
+        if ta.schema_data and tb.schema_data and ta.definitions != tb.definitions:
             changes.append(TopicChange(
                 topic=name, kind="schema",
                 detail="schema_data differs (same type, different .msg definition)",
@@ -172,7 +175,7 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         rb = tb.frequency_hz
         if ra and rb and ra > 0:
             frac = abs(rb - ra) / ra
-            if at_most(_RATE_CHANGE_THRESHOLD, frac):
+            if at_most(RATE_CHANGE, frac):
                 before, after = rates_apart(ra, rb)
                 changes.append(TopicChange(
                     topic=name, kind="rate",

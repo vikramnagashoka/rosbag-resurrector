@@ -61,6 +61,19 @@ class TopicInfo:
     # The channel's own metadata: rosbag2 keeps the publishers' QoS in
     # "offered_qos_profiles", which `ros2 bag play` publishes with.
     channel_metadata: dict[str, str] = field(default_factory=dict)
+    # The other (type, definition) pairs the topic was recorded with, on
+    # channels of their own.
+    also_recorded_as: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def definitions(self) -> set[tuple[str, str]]:
+        """Every (type, definition) of the topic: one, unless two publishers disagree."""
+        return {(self.message_type, self.schema_data), *self.also_recorded_as}
+
+    @property
+    def types(self) -> str:
+        """The type; with commas when the topic was recorded with more than one."""
+        return ", ".join(sorted({name for name, _ in self.definitions}))
 
 
 @dataclass
@@ -333,23 +346,30 @@ class MCAPParser:
                 channels.setdefault(channel.topic, []).append(channel)
             topics: list[TopicInfo] = []
             for name in sorted(channels):
-                mine = [seen[c.id] for c in channels[name] if c.id in seen]
+                # A channel without messages says nothing about the ones there are.
+                recorded = [c for c in channels[name] if c.id in seen] or channels[name]
+                mine = [seen[c.id] for c in recorded if c.id in seen]
                 msg_count = sum(n for n, _, _ in mine)
                 times = [t for _, *span in mine for t in span if t is not None]
                 first, last = (min(times), max(times)) if times else (None, None)
-                schema = schemas_by_id.get(channels[name][0].schema_id)
+                schema = schemas_by_id.get(recorded[0].schema_id)
+                kinds = dict.fromkeys(
+                    (s.name, s.data.decode("utf-8", errors="replace")) if s else ("unknown", "")
+                    for s in (schemas_by_id.get(c.schema_id) for c in recorded))
+                (message_type, definition), *others = kinds
                 topics.append(TopicInfo(
                     name=name,
-                    message_type=schema.name if schema else "unknown",
+                    message_type=message_type,
                     message_count=msg_count,
                     frequency_hz=_rate_hz(
                         msg_count, (last - first) / 1e9 if times else duration_sec),
                     schema_encoding=schema.encoding if schema else "",
-                    schema_data=schema.data.decode("utf-8", errors="replace") if schema else "",
+                    schema_data=definition,
                     first_time_ns=first,
                     last_time_ns=last,
-                    message_encoding="cdr" if _to_cdr(channels[name][0]) else channels[name][0].message_encoding,
-                    channel_metadata=dict(channels[name][0].metadata),
+                    message_encoding="cdr" if _to_cdr(recorded[0]) else recorded[0].message_encoding,
+                    channel_metadata=dict(recorded[0].metadata),
+                    also_recorded_as=others,
                 ))
 
             # Read MCAP-level metadata
@@ -607,6 +627,19 @@ class MCAPParser:
             ):
                 read = stamp.get(channel.id)
                 yield channel.topic, msg.log_time, len(msg.data), read(msg.data) if read else None
+
+    def read_through(self) -> None:
+        """Raise :class:`UnreadableBagError` when a part of the bag doesn't
+        read or a log time isn't a real one. A damaged bag's summary looks like
+        a good one's, so whoever calls a bag good reads all of it, about a second per GB."""
+        for _ in self.iter_timing():
+            pass
+
+    def refuse_impossible_times(self) -> None:
+        """Raise :class:`ImpossibleTimeError` for a bag whose durations and
+        rates come from a log time that isn't one. Other bags aren't read."""
+        if self.get_metadata().end_time_ns >= fast_mcap.TIME_LIMIT:
+            self.read_through()
 
     def all_damage(self, found: DamagedBagError, progress: Callable[[int], None] | None = None) -> DamagedBagError:
         """``found``, the part a read stopped at, as the error that names all

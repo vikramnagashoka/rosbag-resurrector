@@ -13,15 +13,6 @@
       },
       {
         "check": "time_gaps",
-        "severity": "warning",
-        "message": "Gap of 400.0ms detected (~3 missing messages)",
-        "topic": "/lidar/scan",
-        "start_time": 1700000000.6,
-        "start_sec": 0.6,
-        "end_sec": 1.0
-      },
-      {
-        "check": "time_gaps",
         "severity": "error",
         "message": "Gap of 500.0ms detected (~4 missing messages)",
         "topic": "/lidar/scan",
@@ -37,6 +28,15 @@
         "start_time": 1700000000.4,
         "start_sec": 0.4,
         "end_sec": 1.5
+      },
+      {
+        "check": "time_gaps",
+        "severity": "warning",
+        "message": "Gap of 400.0ms detected (~3 missing messages)",
+        "topic": "/lidar/scan",
+        "start_time": 1700000000.6,
+        "start_sec": 0.6,
+        "end_sec": 1.0
       },
       {
         "check": "topic_completeness",

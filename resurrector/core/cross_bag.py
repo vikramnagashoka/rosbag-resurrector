@@ -24,6 +24,7 @@ e.g. when one run was started a beat earlier than the other.
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -39,6 +40,8 @@ from resurrector.core.streaming import (
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest.ros2msg import field_column
 from resurrector.ingest.scanner import BAG_EXTENSIONS
+
+logger = logging.getLogger(__name__)
 
 
 def unique_labels(bag_paths: list[str | Path], extension: bool = False) -> list[str]:
@@ -254,6 +257,9 @@ def align_bags_by_offset(
               message called ``relative_t_sec`` or ``bag_label`` is
               ``@relative_t_sec`` or ``@bag_label``
 
+        A bag without a message on ``topic`` has no rows, and a warning
+        names it.
+
     Raises:
         ValueError: if ``bag_paths`` is empty, lengths don't match, or
             a bag is missing the topic, or an offset isn't a finite number.
@@ -277,6 +283,7 @@ def align_bags_by_offset(
             view, num_buckets=num_buckets, bag_start_ns=bag_start, bag_end_ns=bag_end,
         )
         if df.height == 0:
+            logger.warning("%s has no messages on %s, so it isn't in the overlay.", labels[i], topic)
             continue
 
         # Seconds from this bag's start, then the user's offset. Not from the

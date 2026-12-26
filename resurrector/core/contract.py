@@ -19,21 +19,19 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from resurrector.core.bag_text import rate_text, rates_apart
-from resurrector.core.exceptions import ContractError, UnreadableBagError, bag_problem
+from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.small_file import write_whole
 from resurrector.core.units import at_most
 from resurrector.ingest.health_check import HealthConfig, _is_latched
-from resurrector.ingest.parser import TopicInfo, parse_bag
+from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
 
-# How many /tf messages to sample when discovering frames. Frames are
-# near-static, so a sample is plenty and keeps discovery memory-bounded.
-_TF_SAMPLE_LIMIT = 500
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
 # so normal run-to-run jitter doesn't trip the contract.
 _DEFAULT_RATE_TOLERANCE = 0.2
@@ -46,6 +44,12 @@ _TRANSIENT_LOCAL = re.compile(r"durability:\s*(1|transient_local)\b")
 CONTRACT_KEYS = ("version", "topics", "tf_frames")
 TOPIC_KEYS = ("type", "rate_hz")
 RATE_KEYS = ("min", "max")
+
+
+def _rounded(hz: float, whole) -> float:
+    """``hz`` to 2 decimals, or 3 digits that count: a frame a minute isn't 0.02 Hz."""
+    scale = 10 ** max(2, 2 - math.floor(math.log10(hz))) if hz > 0 else 1
+    return whole(hz * scale) / scale
 
 
 def _kind(v: Any) -> str:
@@ -87,8 +91,8 @@ class TopicContract:
         if self.min_rate_hz is not None or self.max_rate_hz is not None:
             # Rounded outwards: a min rounded up would fail the bag it came from.
             d["rate_hz"] = {
-                "min": math.floor(self.min_rate_hz * 100) / 100 if self.min_rate_hz is not None else None,
-                "max": math.ceil(self.max_rate_hz * 100) / 100 if self.max_rate_hz is not None else None,
+                "min": _rounded(self.min_rate_hz, math.floor) if self.min_rate_hz is not None else None,
+                "max": _rounded(self.max_rate_hz, math.ceil) if self.max_rate_hz is not None else None,
             }
         return d
 
@@ -188,44 +192,22 @@ class ContractResult:
 # ---------------------------------------------------------------------------
 
 
-def _discover_tf_frames(bag_path: str | Path) -> set[str]:
-    """Collect TF frame names (parent + child) from /tf and /tf_static.
+def _discover_tf_frames(parser: MCAPParser, wanted: Iterable[str] = ()) -> set[str]:
+    """The TF frame names (parent + child) on /tf_static and /tf.
 
-    Bounded: reads all of /tf_static (tiny) and samples up to
-    ``_TF_SAMPLE_LIMIT`` /tf messages. Best-effort: returns whatever it
-    parses (TF parsing failures shouldn't sink a contract run). Only a
-    damaged bag raises: the frames it lost aren't frames it never had.
+    Reads every message, as a node that starts late brings its frames late;
+    with ``wanted``, until it has seen all of those.
     """
     from resurrector.core.scene import parse_tf_message
 
     frames: set[str] = set()
-    try:
-        parser = parse_bag(bag_path)
-    except Exception:
-        return frames
-
-    topic_names = {ti.name for ti in parser.get_metadata().topics}
-    for topic, is_static, limit in (
-        ("/tf_static", True, None),
-        ("/tf", False, _TF_SAMPLE_LIMIT),
-    ):
-        if topic not in topic_names:
-            continue
-        n = 0
-        try:
-            for msg in parser.read_messages(topics=[topic]):
-                if msg.raw_data is None:
-                    continue
-                for tf in parse_tf_message(msg.raw_data, is_static=is_static):
-                    frames.add(tf.parent_frame)
-                    frames.add(tf.child_frame)
-                n += 1
-                if limit is not None and n >= limit:
-                    break
-        except UnreadableBagError:
-            raise
-        except Exception:
-            continue
+    missing = set(wanted)
+    for topic in ("/tf_static", "/tf"):
+        for msg in parser.read_messages(topics=[topic]):
+            for tf in parse_tf_message(msg.raw_data or b""):
+                frames |= {tf.parent_frame, tf.child_frame}
+            if wanted and not missing - frames:
+                return frames
     frames.discard("")
     return frames
 
@@ -273,7 +255,9 @@ def infer_contract(
     TF frames are those present in every bag.
 
     Raises ``ValueError`` if no bags are given, or for a ``rate_tolerance``
-    that isn't from 0 up to 1 (it would allow no rate, or any).
+    that isn't from 0 up to 1 (it would allow no rate, or any), and
+    :class:`UnreadableBagError` for a bag with a damaged part: what it lost
+    would be missing from the contract.
     """
     if not 0 <= rate_tolerance < 1:
         raise ValueError(f"rate_tolerance must be from 0 up to 1 (0.2 is ±20%), got {rate_tolerance}")
@@ -285,11 +269,12 @@ def infer_contract(
     per_bag_topics: list[dict[str, tuple[str, float | None]]] = []
     per_bag_frames: list[set[str]] = []
     for p in paths:
-        meta = parse_bag(p).get_metadata()
+        parser = parse_bag(p)
+        parser.read_through()
         per_bag_topics.append({
-            ti.name: (ti.message_type, typical_rate_hz(ti)) for ti in meta.topics if ti.message_count > 0
+            ti.name: (ti.types, typical_rate_hz(ti)) for ti in parser.get_metadata().topics if ti.message_count > 0
         })
-        per_bag_frames.append(_discover_tf_frames(p))
+        per_bag_frames.append(_discover_tf_frames(parser))
 
     # Required topics = intersection across all bags.
     common = set(per_bag_topics[0])
@@ -309,16 +294,7 @@ def infer_contract(
             tc.max_rate_hz = hi * (1 + rate_tolerance)
         topics[name] = tc
 
-    # Required frames = intersection (only meaningful if at least one bag had TF).
-    frames_with_tf = [f for f in per_bag_frames if f]
-    if frames_with_tf:
-        common_frames = set(frames_with_tf[0])
-        for f in frames_with_tf[1:]:
-            common_frames &= f
-    else:
-        common_frames = set()
-
-    return Contract(version=1, topics=topics, tf_frames=sorted(common_frames))
+    return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)))
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +316,9 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
         return result
 
     try:
-        meta = parse_bag(bag_path).get_metadata()
+        parser = parse_bag(bag_path)
+        parser.read_through()
+        meta = parser.get_metadata()
     except Exception as e:
         return unreadable(e)
 
@@ -354,11 +332,11 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                 message=f"Required topic {name!r} is absent",
             ))
             continue
-        if tc.message_type and ti.message_type != tc.message_type:
+        if tc.message_type and ti.types != tc.message_type:
             result.violations.append(ContractViolation(
                 code="wrong_type", topic=name,
                 message=(
-                    f"{name}: type {ti.message_type!r} != "
+                    f"{name}: type {ti.types!r} != "
                     f"contract {tc.message_type!r}"
                 ),
             ))
@@ -394,10 +372,7 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                 ))
 
     if contract.tf_frames:
-        try:
-            present = _discover_tf_frames(bag_path)
-        except UnreadableBagError as e:
-            return unreadable(e)
+        present = _discover_tf_frames(parser, contract.tf_frames)
         for frame in contract.tf_frames:
             if frame not in present:
                 result.violations.append(ContractViolation(

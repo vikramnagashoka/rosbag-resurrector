@@ -164,6 +164,23 @@ class TestTopicsThatStartStopOrPause:
         assert by["/dies"]["ends_sec"] == 6.99 and by["/pauses"]["silent_for_sec"] == 1.5
 
 
+@pytest.mark.parametrize("window", [(0, 1), (0, 0.5), (3, 4), (3.5, 4.5), (59, 60), (58, 60), (59.3, 60), (57.95, 59.95), (0, 60)])
+def test_a_regular_topic_has_one_rate(tmp_path_factory, window):
+    """Would catch: 2.0 Hz for a 1 Hz topic in the bag's last second, and 11.0
+    for 10 Hz: the last message was counted, and not the time after it."""
+    from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+    path = tmp_path_factory.getbasetemp() / "regular.mcap"
+    hz = {"/one": 1.0, "/ten": 10.0, "/three": 3.0, "/late_phase": 10.0}
+    if not path.exists():
+        write_typed_bag(path, {t: FLOAT for t in hz}, [
+            (round((i / rate + (0.05 if t == "/late_phase" else 0)) * 1e9), t, {"data": 1.0})
+            for t, rate in hz.items() for i in range(int(60 * rate) + (t != "/late_phase"))])
+    found = {t["topic"]: t["rate_in_window_hz"] for t in gather_evidence(path, *window)["topics"]}
+    assert found == {t: pytest.approx(rate, rel=1e-3) for t, rate in hz.items() if t in found}
+    assert {"/ten", "/three", "/late_phase"} <= found.keys()
+
+
 class TestRuleBasedSummary:
     def test_mentions_window_and_counts(self, bag):
         ev = gather_evidence(bag, 1.0, 2.0)

@@ -1756,7 +1756,8 @@ def diff(
     )] = None,
     fail_on_change: Annotated[bool, typer.Option("--fail-on-change",
         help="Exit non-zero if any change is detected: a topic added or "
-             "removed, a type, schema or rate change, or any change in a "
+             "removed, a type or schema change, a rate change of 10% or "
+             "more, or any change in a "
              "topic's message count, so two healthy runs of different "
              "length fail it. A CI gate for fixed-length or replayed runs. "
              "e.g. --fail-on-change",
@@ -1766,7 +1767,9 @@ def diff(
 
     Useful for "did this run record what the previous run did?" sanity
     checks and for diagnosing setup drift between recordings (a topic
-    silently dropped, a frequency change, a duration mismatch).
+    silently dropped, a frequency change of 10% or more, a duration
+    mismatch). It reads the bags' summaries, not their messages: `health`
+    finds a damaged part.
 
     With **--json** you get a machine-readable structured diff (the same
     shape the dashboard's /api/diff endpoint returns); with
@@ -2037,8 +2040,8 @@ def contract_init(
             resolved.append(b)
             continue
         for found in bag_files([b]):
-            bf, why = _try_bag(found)
-            if bf is None:
+            _, why = _try_bag(found, use=lambda bf: bf._parser.read_through())
+            if why:
                 unread += 1
                 err_console.print(f"[yellow]{rich_escape(why)}. Skipped it.[/yellow]")
             else:
@@ -2081,7 +2084,8 @@ def contract_check(
 
     Reports every violation (missing topic, a topic with no messages, wrong
     type, rate out of range or too few messages for a rate, missing TF
-    frame). With --fail-on-violation it's a CI gate: exit 1 on a violation.
+    frame). It reads the whole bag, about a second per GB, and one with a
+    damaged part fails. With --fail-on-violation it's a CI gate: exit 1 on a violation.
     A contract that can't be used (missing, not valid JSON/YAML, an unknown
     key such as a misspelled rule, a rate that isn't a number) is a one-line
     error and exit 2, so a broken contract never passes as a clean bag.
@@ -2111,6 +2115,7 @@ def contract_check(
             _say_failed([f"{bag.name}: {v.code}: {v.message}" for v in result.violations])
     elif unread:
         _open_bag(bag)  # says why, and exits 1
+        raise _stop(result.violations[0].message)  # it opens, and a part of it doesn't read
     elif result.passed:
         console.print(f"[green]PASS[/green] {rich_escape(bag.name)} satisfies {rich_escape(contract_path.name)}")
     else:

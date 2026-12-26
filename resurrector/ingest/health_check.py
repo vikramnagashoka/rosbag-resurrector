@@ -149,7 +149,7 @@ class BagHealthReport:
             told = [_in_one_line(r, self.bag_start_ns / 1e9) for r in th.results if r.issues]
             lines += told or th.issues  # a topic without messages has a note and no results
         lines += [i for i in self.issues if i.topic is None]
-        return sorted(lines, key=lambda i: -_RANK.index(i.severity))
+        return _worst_first(lines)
 
     def _worst_topics(self) -> list[TopicHealth]:
         scored = [th for th in self.topic_scores.values() if not th.empty and th.score < 100]
@@ -196,6 +196,10 @@ _HTML_LINES = 20
 def _cut(text: str, length: int = 80) -> str:
     """Names and messages come from the bag and can be any length."""
     return text if len(text) <= length else text[:length - 3] + "..."
+
+
+def _worst_first(issues: list[HealthIssue]) -> list[HealthIssue]:
+    return sorted(issues, key=lambda i: -_RANK.index(i.severity))
 
 
 def _tally(issues: list[HealthIssue]) -> str:
@@ -1355,7 +1359,7 @@ class HealthChecker:
             bag_score = sum(scores) // len(scores)
         else:
             bag_score = 0
-            all_issues.insert(0, HealthIssue(
+            all_issues.append(HealthIssue(
                 "topic_completeness", Severity.ERROR,
                 f"The {part} has no messages" + (" on the topics that aren't ignored" if ignored else "")))
 
@@ -1363,7 +1367,7 @@ class HealthChecker:
             score=bag_score,
             topic_scores=topic_healths,
             results=all_results,
-            issues=all_issues,
+            issues=_worst_first(all_issues),
             recommendations=_recommendations(states, topic_healths, bag_start_ns, real_span),
             bag_start_ns=bag_start_ns,
             ignored_topics=ignored,

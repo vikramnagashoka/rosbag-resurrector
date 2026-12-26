@@ -195,9 +195,10 @@ def window_activity(bf, start_sec: float, end_sec: float):
         and the total message count in the window. A topic has
 
         - ``count_in_window`` and ``overall_rate_hz``
-        - ``rate_in_window_hz``: over the part of the window between the
-          topic's first and last message in the bag, or one that starts
-          late would look slow. None in a window of no length.
+        - ``rate_in_window_hz``: its messages over the time they cover, from
+          the first to one interval past the last. A silence at the window's
+          start or end counts, unless the topic starts or ends there: one that
+          starts late isn't slow. None in a window of no length.
         - ``starts_sec``, ``ends_sec``: only when its first or last message
           in the bag lies inside the window, two intervals or more from its edge
         - ``silent_from_sec``, ``silent_for_sec``: its longest silence there,
@@ -213,7 +214,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
     win_dur = end_sec - start_sec
 
     infos = {ti.name: ti for ti in meta.topics}
-    seen: dict[str, list[int]] = {}  # topic -> [messages, latest time, longest silence, when it began]
+    seen: dict[str, list[int]] = {}  # topic -> [messages, latest time, longest silence, when it began, first time]
     for topic, ts, _size in bf._parser.iter_sizes(
         start_time_ns=win_start_ns, end_time_ns=win_stop_ns,
     ):
@@ -223,35 +224,41 @@ def window_activity(bf, start_sec: float, end_sec: float):
         if state is None:
             began = infos[topic].first_time_ns
             # Silent since the window began, if the topic had started by then.
-            state = seen[topic] = [0, win_start_ns if began is not None and began < win_start_ns else ts, 0, 0]
+            state = seen[topic] = [0, win_start_ns if began is not None and began < win_start_ns else ts, 0, 0, ts]
         state[0] += 1
         if ts > state[1]:
             if ts - state[1] > state[2]:
-                state[2:] = ts - state[1], state[1]
+                state[2:4] = ts - state[1], state[1]
             state[1] = ts
 
     topic_activity: list[dict[str, Any]] = []
     for ti in meta.topics:
         if ti.name not in seen:
             continue
-        count, latest, silence, since = seen[ti.name]
+        count, latest, silence, since, earliest = seen[ti.name]
         interval = 1e9 / ti.frequency_hz if ti.frequency_hz else 0.0
+        # Each message counts for the time up to the next one. Without that a
+        # 1 Hz topic has two messages in the bag's last second. Half a step of
+        # jitter at the window's edges is no silence.
+        step = ((latest - earliest) / (count - 1) if count > 1 else 0.0) or interval
+        starts, ends = earliest == ti.first_time_ns, latest == ti.last_time_ns
         first, last = win_start_ns, win_stop_ns
+        if interval and (starts or earliest - first <= 1.5 * step):
+            first = earliest
+        if interval and (ends or last - latest <= 1.5 * step):
+            last = latest + step
         activity: dict[str, Any] = {
             "topic": ti.name,
-            "message_type": ti.message_type,
+            "message_type": ti.types,
             "count_in_window": count,
             "rate_in_window_hz": None,
             "overall_rate_hz": ti.frequency_hz or None,
         }
-        if interval and ti.first_time_ns is not None and ti.first_time_ns > win_start_ns:
-            first = ti.first_time_ns
-            if first > win_start_ns + 2 * interval:
-                activity["starts_sec"] = (first - meta.start_time_ns) / 1e9
-        if interval and ti.last_time_ns is not None and ti.last_time_ns + interval < win_stop_ns:
-            last = ti.last_time_ns + interval
-            if last + interval < win_stop_ns:
-                activity["ends_sec"] = (ti.last_time_ns - meta.start_time_ns) / 1e9
+        if interval and starts and earliest > win_start_ns + 2 * interval:
+            activity["starts_sec"] = (earliest - meta.start_time_ns) / 1e9
+        if interval and ends and latest + interval < win_stop_ns:
+            if latest + 2 * interval < win_stop_ns:
+                activity["ends_sec"] = (latest - meta.start_time_ns) / 1e9
         elif win_stop_ns - latest > silence:
             silence, since = win_stop_ns - latest, latest
         if win_dur > 0:

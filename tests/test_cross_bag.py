@@ -118,6 +118,18 @@ class TestUniqueLabels:
         means = dict(df.group_by("bag_label").agg(pl.col("data").mean()).iter_rows())
         assert means == {"run_a/run": 1.0, "run_b/run": 5.0}
 
+    @pytest.mark.parametrize("which", [0, 1])
+    def test_a_bag_without_messages_there_is_named(self, tmp_dir, caplog, which):
+        """Would catch: an overlay of two bags that draws one, without a word."""
+        from tests.fixtures.sync_fixtures import write_sync_fixture
+
+        times = [T0 + i * 10**8 for i in range(10)]
+        full = write_sync_fixture(tmp_dir / "full.mcap", times, times)
+        empty = write_sync_fixture(tmp_dir / "empty.mcap", times, [])
+        bags = [full, empty] if which else [empty, full]
+        assert align_bags_by_offset(bags, topic="/joint_states")["bag_label"].unique().to_list() == ["full"]
+        assert "empty has no messages on /joint_states, so it isn't in the overlay." in caplog.messages
+
 
 class TestDifferenceOfBags:
     @staticmethod

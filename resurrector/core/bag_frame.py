@@ -886,7 +886,7 @@ class BagFrame:
         for topic in self.metadata.topics:
             scored = health.topic_scores.get(topic.name)
             health_str = scored.state if scored is not None else "?"
-            rows.append((topic.name, topic.message_type, f"{topic.message_count:,}",
+            rows.append((topic.name, topic.types, f"{topic.message_count:,}",
                          _hz_text(topic), health_str))
         widths = [max(map(len, column)) for column in zip(*rows)]
         table = ["  ".join(f"{cell:{'<' if i < 2 else '>'}{width}}"
@@ -1413,7 +1413,7 @@ class BagFrame:
                 icon = f"{'⚠️' if state == 'WARN' else '❌'} {scored.score}"
             rows.append("<tr>" + "".join((
                 cell("td", name(topic.name), style=wrap + "font-family:monospace;"),
-                cell("td", name(topic.message_type), style=wrap),
+                cell("td", name(topic.types), style=wrap),
                 cell("td", get_topic_group(topic.name)),
                 cell("td", f"{topic.message_count:,}", "right"),
                 cell("td", _hz_text(topic), "right"),

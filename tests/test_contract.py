@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -442,3 +443,63 @@ class TestBagsAContractCantRead:
         assert r.stderr.splitlines() == [
             "FAIL run.mcap: missing_topic: Required topic '/lidar' is absent",
             "FAIL run.mcap: rate_low: /imu/data: 200.0 Hz below contract min 900.0 Hz"]
+
+
+class TestFrames:
+    """The TF frames a contract requires: every one a bag has."""
+
+    @staticmethod
+    def _tf(path: Path, **frames: tuple[int, int]) -> Path:
+        """/tf at 100 Hz for 1000 messages; each frame, under ``odom``, in messages ``first <= i < stop``."""
+        from tests.fixtures.ros2_definitions import DEFINITIONS
+        from tests.fixtures.typed_bag import write_typed_bag
+
+        def transform(name: str, i: int) -> dict:
+            return {"header": {"stamp": {"sec": 1, "nanosec": i}, "frame_id": "odom"}, "child_frame_id": name,
+                    "transform": {"translation": {"x": 1.0, "y": 0.0, "z": 0.0},
+                                  "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}}
+
+        kind = ("tf2_msgs/msg/TFMessage", DEFINITIONS["tf2_msgs/msg/TFMessage"])
+        return write_typed_bag(path, {"/tf": kind}, [
+            (i * 10_000_000, "/tf", {"transforms": [transform(n, i) for n, (a, b) in frames.items() if a <= i < b]})
+            for i in range(1000)])
+
+    @pytest.mark.parametrize("window", [(0, 1), (499, 500), (500, 501), (520, 1000), (999, 1000)])
+    def test_a_frame_counts_wherever_it_starts(self, tmp_dir, window):
+        """Would catch: "Required TF frame 'map' not found" for a bag whose
+        localisation started after 500 messages, and a contract without it."""
+        good = self._tf(tmp_dir / "good.mcap", base=(0, 1000), map=(0, 1000))
+        late = self._tf(tmp_dir / "late.mcap", base=(0, 1000), map=window)
+        assert infer_contract([good, late]).tf_frames == ["base", "map", "odom"]
+        assert check_contract(late, infer_contract([good])).passed
+        assert check_contract(good, infer_contract([late])).passed
+
+    def test_every_missing_frame_is_named(self, tmp_dir):
+        """Control: reading stops early only when all of them were seen."""
+        good = self._tf(tmp_dir / "good.mcap", base=(0, 1000), map=(0, 1000), arm=(0, 1000))
+        bad = self._tf(tmp_dir / "bad.mcap", base=(0, 1000))
+        said = [v.message for v in check_contract(bad, infer_contract([good])).violations]
+        assert said == ["Required TF frame 'arm' not found", "Required TF frame 'map' not found"]
+
+    def test_a_bag_meets_the_contract_made_of_it(self, tmp_dir):
+        """Would catch: frames required that one of the good bags doesn't have,
+        when that bag has no /tf at all."""
+        bags = [self._tf(tmp_dir / "tf.mcap", base=(0, 1000)), self._tf(tmp_dir / "none.mcap")]
+        contract = infer_contract(bags)
+        assert contract.tf_frames == [] and all(check_contract(b, contract).passed for b in bags)
+
+
+@pytest.mark.parametrize("hz", [250.0, 33.3333333, 1.0, 0.0133333333, 0.0002])
+@pytest.mark.parametrize("off, passes", [(1.0, True), (1.19, True), (0.81, True), (1.3, False), (0.7, False)])
+def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, passes):
+    """Would catch: 0.0133 Hz ±20% written as 0.01 to 0.02, which lets a topic
+    at 1.5 times its rate pass, and 0.0002 Hz as 0.0 to 0.01."""
+    def topic(rate):
+        meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)])
+        return SimpleNamespace(get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [])
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))
+        path = save_contract(infer_contract(["good.mcap"]), tmp_dir / "c.json")
+        m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz * off))
+        assert check_contract("other.mcap", load_contract(path)).passed == passes

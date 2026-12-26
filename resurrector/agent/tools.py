@@ -1370,7 +1370,7 @@ def _summary(bf: BagFrame) -> dict[str, Any]:
     meta = bf.metadata
     und = {u.topic: u.reason for u in bf.undecodable_topics()}
     topics = [{
-        "topic": t.name, "type": t.message_type, "count": t.message_count,
+        "topic": t.name, "type": t.types, "count": t.message_count,
         "rate_hz": budget.round_sig(t.frequency_hz) if t.frequency_hz else None,
         "decodable": t.name not in und,
     } for t in meta.topics]

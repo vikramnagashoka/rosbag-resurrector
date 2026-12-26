@@ -11,7 +11,7 @@ from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
 from resurrector.cli.console import Console
-from resurrector.core.bag_diff import BagDiff
+from resurrector.core.bag_diff import RATE_CHANGE, BagDiff
 from resurrector.core.bag_text import rate_text, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
 from resurrector.ingest.parser import BagMetadata
@@ -92,7 +92,7 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
         health_str = topic_health_icon(th)
         table.add_row(
             escape(topic.name),
-            escape(topic.message_type),
+            escape(topic.types),
             f"{topic.message_count:,}",
             freq,
             health_str,
@@ -244,7 +244,8 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
         for c in diff.topic_changes:
             console.print(f"  [cyan]{escape(c.topic)}[/cyan]  {escape(c.detail)}", highlight=False)
     if not diff.has_changes:
-        console.print("\n[green]No changes: the same topics, types, rates and message counts.[/green]")
+        console.print("\n[green]No changes: the same topics, types and message counts, "
+                      f"and rates less than {RATE_CHANGE:.0%} apart.[/green]")
 
 
 def _score_text(score: int | None) -> str:
