@@ -155,6 +155,9 @@ asyncio_mode = "auto"
 # Exclude `slow` from the default pytest run so PRs stay fast.
 # Run them via `pytest -m slow` (CI's memory-regression job does this).
 addopts = "-m 'not slow'"
+# NumPy's warnings (a division by zero, the mean of nothing) from our own code: a
+# user would see them in the terminal.
+filterwarnings = ['error::RuntimeWarning:resurrector\..*']
 markers = [
     "smoke: end-to-end smoke tests intended for the wheel-install CI job",
     "slow: opt-in slow tests (memory regression, large synthetic bags); run with `pytest -m slow`",
