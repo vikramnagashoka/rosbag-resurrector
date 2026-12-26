@@ -233,13 +233,15 @@ class TestStandardTypes:
                 values.append(f"frame{len(values)}")
                 return values[-1]
             if kind == 1:
-                values.append(len(values) + (0.5 if arg[0].startswith("float") else 0))
+                n = len(values)
+                values.append(n + 0.5 if arg[0].startswith("float") else {"bool": bool(n % 2), "uint8": n % 251}.get(arg[0], n))
                 return values[-1]
             if kind == 2:
                 return build(arg)
             n = arg[1] or 2  # a sequence gets two
             items = [make(arg[0]) for _ in range(n)]
-            return np.array(items, dtype=arg[0][1][0]) if int(arg[0][0]) == 1 else items
+            numbers = int(arg[0][0]) == 1 and arg[0][1][0] != "string"
+            return np.array(items, dtype=arg[0][1][0]) if numbers else items
 
         def build(name):
             return store.types[name](**{field: make(node) for field, node in store.fielddefs[name][1]})
@@ -258,7 +260,7 @@ class TestStandardTypes:
         def leaves(v):
             if isinstance(v, dict):
                 return [x for item in v.values() for x in leaves(item)]
-            return [x for item in v for x in leaves(item)] if isinstance(v, (list, tuple)) else [v]
+            return [x for item in v for x in leaves(item)] if isinstance(v, (list, tuple, bytes)) else [v]
 
         (first, *_) = parse_bag(bag).read_messages()
         assert len(values) > 300 and leaves(first.data) == values

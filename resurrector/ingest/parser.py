@@ -19,6 +19,7 @@ from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -40,8 +41,9 @@ from resurrector.ingest.images import decode_compressed, decode_raw
 from resurrector.ingest.latched import LATCHED_QOS, LatchedMessages, is_latched
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
-    parse_definitions, payload_column, row_list_max,
+    parse_definitions, payload_column, row_list_max, split_definitions,
 )
+from resurrector.ingest.standard_msgs import STANDARD_TYPES
 
 
 @dataclass
@@ -671,12 +673,14 @@ class MCAPParser:
                     )
                     none_yet[channel.id] = (channel.topic, schema.name if schema else "unknown")
                 make, describe = maker
-                failed = failures.total
-                row = make(data, log_time)
-                if len(row) == 1 and size > len(data) and offset >= 0:
-                    # The metadata didn't fit in the prefix: decode it all.
+                if cut := size > len(data) and offset >= 0:
                     if fd < 0:
                         fd = os.open(self.path, os.O_RDONLY)
+                    data = _Head(data, fd, offset, size)
+                failed = failures.total
+                row = make(data, log_time)
+                if cut and len(row) == 1:
+                    # The metadata didn't fit in the prefix: decode it all.
                     failed = failures.total
                     data = os.pread(fd, size, offset)
                     row = make(data, log_time)
@@ -879,7 +883,8 @@ def _choose_decoder(
 ) -> tuple[DecoderFn | None, str | bytes | None, str | None]:
     """``(decoder, definition, reason)`` for one channel.
 
-    In order: the registered decoder for ``msg_type``; one compiled from
+    In order: the registered decoder for ``msg_type`` (a built-in one only
+    where :func:`_own_layout` finds nothing it would miss); one compiled from
     the definition the bag embeds (``schema``); one compiled from
     definitions loaded with :func:`load_decoders`, with types it uses
     filled in from ``bag_bodies()`` and the standard ones Resurrector has.
@@ -901,7 +906,7 @@ def _choose_decoder(
         own = decoder is not None and decoder not in _BUILTIN_DECODERS
         return (decoder, None, None) if own else (None, None, not_cdr)
     if decoder is not None:
-        return _layout_adapter(msg_type, decoder, schema) or decoder, None, None
+        return *(_own_layout(msg_type, decoder, schema) or (decoder, None)), None
     error = None
     text = schema.data if schema is not None and schema.encoding == "ros2msg" else None
     if text is None and msg_type == "std_msgs/msg/Empty":
@@ -939,38 +944,88 @@ def _decoder_for(msg_type: str, schema) -> DecoderFn | None:
     return _choose_decoder(msg_type, schema)[0]
 
 
-def _layout_adapter(msg_type: str, decoder: DecoderFn, schema) -> DecoderFn | None:
-    """A schema-based stand-in for a built-in decoder whose fixed field
-    order doesn't match the bag's definition, or None if it matches.
+# The fields the built-in decoders read, in order. Marker's are ROS 2
+# Humble's; Iron and later have four more, in the middle.
+_LAYOUTS = {
+    **STANDARD_TYPES,
+    "visualization_msgs/Marker": (
+        "std_msgs/Header header\nstring ns\nint32 id\nint32 type\nint32 action\ngeometry_msgs/Pose pose\n"
+        "geometry_msgs/Vector3 scale\nstd_msgs/ColorRGBA color\nbuiltin_interfaces/Duration lifetime\n"
+        "bool frame_locked\ngeometry_msgs/Point[] points\nstd_msgs/ColorRGBA[] colors\nstring text\n"
+        "string mesh_resource\nbool mesh_use_embedded_materials\n"),
+    "visualization_msgs/MarkerArray": "Marker[] markers\n",
+}
+# What a built-in decoder gives in place of ``data``, for compile_decoder.
+_PAYLOADS = {
+    "sensor_msgs/Image": ("data_length", "_pixel_data_offset", 4),
+    "sensor_msgs/CompressedImage": ("data_length", "_compressed_data_offset", 4),
+    "sensor_msgs/PointCloud2": ("_pointcloud_data_length", "_pointcloud_data_offset", 0),
+}
 
-    The Marker parser reads ROS 2 Humble's field order; Iron and later add
-    fields mid-message, which it would misread. With the bag's definition
-    at hand, decode from that and convert to the same output instead.
-    A user-registered decoder is never replaced.
+
+def _fields(name: str, text: str) -> dict[str, list]:
+    """The fields of type ``name`` and of each one it uses, as ``text`` has
+    them, or :data:`_LAYOUTS` for a type a writer left out."""
+    defs, found, todo = parse_definitions(name, text), {}, [name]
+    while todo:
+        name = todo.pop()
+        if name not in found and (name in defs or name in _LAYOUTS):
+            found[name] = defs[name] if name in defs else parse_definitions(name, _LAYOUTS[name])[name]
+            todo += [f.base for f in found[name]]
+    return found
+
+
+def _own_layout(msg_type: str, decoder: DecoderFn, schema) -> tuple[DecoderFn, str | None] | None:
+    """``(decoder, definition)`` made from the bag's definition of a type that
+    has a built-in decoder, when its fields aren't the ones that decoder reads:
+    a newer ROS's, or a robot's own version of the type. None when they are.
+
+    The messages come out as the built-in decoder's do, with the other fields
+    beside them. A decoder the user registered is never replaced.
     """
-    if decoder not in (_parse_marker, _parse_marker_array):
+    if decoder not in _BUILTIN_DECODERS or schema is None or schema.encoding != "ros2msg" or not schema.data:
         return None
-    if schema is None or schema.encoding != "ros2msg" or not schema.data:
-        return None
-    from resurrector.core.scene import HUMBLE_MARKER_FIELDS, marker_from_fields
-    from resurrector.ingest.ros2msg import parse_definitions
+    return _from_definition(msg_type, decoder, schema.data)
 
+
+@lru_cache(maxsize=256)
+def _from_definition(msg_type: str, decoder: DecoderFn, definition: bytes) -> tuple[DecoderFn, str | None] | None:
+    from resurrector.core.scene import marker_from_fields, transform_from_fields
+
+    name = normalize_type_name(msg_type)
     try:
-        defs = parse_definitions(msg_type, schema.data.decode("utf-8", "replace"))
-        fields = tuple(f.name for f in defs.get("visualization_msgs/Marker", ()))
-        if fields == HUMBLE_MARKER_FIELDS:
+        text = definition.decode("utf-8", "replace")
+        used, known = _fields(name, text), _fields(name, _LAYOUTS[name])
+        if used == known:
             return None
-        generic = compile_decoder(msg_type, schema.data)
+        given = split_definitions(name, text)
+        text += "".join(f"\n{'=' * 80}\nMSG: {n}\n{_LAYOUTS[n]}" for n in used if n not in given and n in _LAYOUTS)
+        lacks = {f.name for f in known[name]} - {f.name for f in used[name]}
+        payload = None if lacks else _PAYLOADS.get(name)
+        generic = compile_decoder(msg_type, text, payload)
     except UnsupportedSchema:
         return None
+    if payload:
+        return generic, None
+    if decoder is _parse_tf_message:
+        shape = partial(_with_the_rest, transform_from_fields, known["geometry_msgs/TransformStamped"])
+        return lambda data: _counted("transforms", [shape(t) for t in generic(data)["transforms"]]), None
+    if decoder in (_parse_marker, _parse_marker_array):
+        shape = partial(_with_the_rest, marker_from_fields, known["visualization_msgs/Marker"])
+        if decoder is _parse_marker:
+            return lambda data: {"marker": shape(generic(data))}, None
+        return lambda data: _counted("markers", [shape(m) for m in generic(data)["markers"]]), None
+    return generic, text
 
-    if decoder is _parse_marker:
-        return lambda data: {"marker": marker_from_fields(generic(data)).to_dict()}
 
-    def decode_array(data: bytes) -> dict[str, Any]:
-        markers = [marker_from_fields(m).to_dict() for m in generic(data)["markers"]]
-        return {"markers": markers, "_count": len(markers)}
-    return decode_array
+def _with_the_rest(build: Callable[[dict], Any], known: list, fields: dict[str, Any]) -> dict[str, Any]:
+    """What ``build`` makes of a message's ``known`` fields, and the others as they are."""
+    names = {f.name for f in known}
+    return {**{k: v for k, v in fields.items() if k not in names}, **build(fields).to_dict()}
+
+
+def _counted(key: str, items: list) -> dict[str, Any]:
+    return {key: items, "_count": len(items)}
 
 
 def _decode_with(
@@ -1070,6 +1125,18 @@ _METADATA_ONLY = {
 _METADATA_PREFIX = 65536
 
 
+class _Head(bytes):
+    """The start of a message whose rest is still in the file."""
+
+    def __new__(cls, data: bytes, fd: int, offset: int, size: int):
+        self = super().__new__(cls, data)
+        self.fd, self.offset, self.size = fd, offset, size
+        return self
+
+    def byte(self, at: int) -> bytes:
+        return os.pread(self.fd, 1, self.offset + at) if at < self.size else b""
+
+
 _STAMP_BYTES = 12  # CDR encapsulation (ROS 1: the header's seq), then its sec and nanosec
 _STAMP_LE, _STAMP_BE = struct.Struct("<iI").unpack_from, struct.Struct(">iI").unpack_from
 
@@ -1107,7 +1174,7 @@ def _row_prefix(channel, schema) -> int | None:
     if _to_cdr(channel) is not None:
         return None  # it converts whole messages
     msg_type = schema.name if schema else ""
-    if msg_type in _METADATA_ONLY and _DECODER_REGISTRY.get(msg_type) in _METADATA_DECODERS:
+    if msg_type in _METADATA_ONLY and _decoder_for(msg_type, schema) in _METADATA_DECODERS:
         return _METADATA_PREFIX
     return None
 
@@ -1438,7 +1505,7 @@ def _read_header(buf: bytes, offset: int, msg_type: str = "?") -> tuple[int, int
 
     Returns (sec, nsec, frame_id, new_offset). Bounds-checked.
     """
-    sec, nsec = _safe_unpack("<II", buf, offset, msg_type)
+    sec, nsec = _safe_unpack("<iI", buf, offset, msg_type)
     offset += 8
     frame_id, offset = _safe_read_string(buf, offset, msg_type)
     return sec, nsec, frame_id, offset
@@ -1489,7 +1556,7 @@ _MAX_ARRAY_LEN = 10_000_000
 
 
 _U32 = struct.Struct("<I")
-_U32X3 = struct.Struct("<III")
+_STAMP_AND_LENGTH = struct.Struct("<iII")
 
 
 def _parse_joint_state(buf: bytes) -> dict[str, Any]:
@@ -1504,7 +1571,7 @@ def _parse_joint_state(buf: bytes) -> dict[str, Any]:
     end = len(buf)
     if end < 12:
         raise CDRParseError(mt, 0, 12, end)
-    sec, nsec, n = _U32X3.unpack_from(buf, 0)
+    sec, nsec, n = _STAMP_AND_LENGTH.unpack_from(buf, 0)
     off = 12
     if off + n > end:
         raise CDRParseError(mt, off, n, end - off, detail=f"string length {n} exceeds buffer")
@@ -1676,10 +1743,7 @@ def _parse_tf_message(raw_data: bytes) -> dict[str, Any]:
     from resurrector.core.scene import parse_tf_message
 
     transforms = parse_tf_message(raw_data, is_static=False)
-    return {
-        "transforms": [t.to_dict() for t in transforms],
-        "_count": len(transforms),
-    }
+    return _counted("transforms", [t.to_dict() for t in transforms])
 
 
 def _parse_marker(raw_data: bytes) -> dict[str, Any]:
@@ -1694,8 +1758,7 @@ def _parse_marker(raw_data: bytes) -> dict[str, Any]:
 def _parse_marker_array(raw_data: bytes) -> dict[str, Any]:
     """Parse a visualization_msgs/MarkerArray into the message dict."""
     from resurrector.core.scene import parse_marker_array
-    markers = parse_marker_array(raw_data)
-    return {"markers": [m.to_dict() for m in markers], "_count": len(markers)}
+    return _counted("markers", [m.to_dict() for m in parse_marker_array(raw_data)])
 
 
 def _parse_pointcloud2(raw_data: bytes) -> dict[str, Any]:
@@ -1711,13 +1774,17 @@ def _parse_pointcloud2(raw_data: bytes) -> dict[str, Any]:
     meta = parse_pointcloud2_meta(raw_data)
     if meta is None:
         return {"_parse_error": True, "_msg_type": "sensor_msgs/msg/PointCloud2"}
+    if meta.is_dense is None and isinstance(raw_data, _Head):  # it comes after the points
+        dense = raw_data.byte(meta.data_offset + meta.data_length)
+        meta.is_dense = bool(dense[0]) if dense else None
     return {
-        "header": {"frame_id": meta.frame_id},
+        "header": {"stamp_sec": meta.stamp_sec, "stamp_nsec": meta.stamp_nsec, "frame_id": meta.frame_id},
         "height": meta.height,
         "width": meta.width,
         "point_step": meta.point_step,
         "row_step": meta.row_step,
         "is_bigendian": meta.is_bigendian,
+        "is_dense": meta.is_dense,
         "fields": meta.fields,
         "_pointcloud_data_offset": meta.data_offset,
         "_pointcloud_data_length": meta.data_length,

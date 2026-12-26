@@ -349,6 +349,18 @@ def _parse_transform_stamped(
     ), off
 
 
+def transform_from_fields(t: dict[str, Any]) -> Transform:
+    """A :class:`Transform` from a schema-decoded TransformStamped dict."""
+    header, move, turn = t["header"], t["transform"]["translation"], t["transform"]["rotation"]
+    return Transform(
+        parent_frame=header["frame_id"],
+        child_frame=t["child_frame_id"],
+        timestamp_ns=header["stamp_sec"] * 1_000_000_000 + header["stamp_nsec"],
+        translation=(move["x"], move["y"], move["z"]),
+        rotation=(turn["x"], turn["y"], turn["z"], turn["w"]),
+    )
+
+
 def _read_cdr_string(buf: bytes, off: int) -> tuple[str, int]:
     """Read a CDR-encoded length-prefixed string."""
     (n,) = struct.unpack_from("<I", buf, off)
@@ -385,10 +397,12 @@ class PointCloud2Meta:
     point_step: int
     row_step: int
     is_bigendian: bool
-    is_dense: bool
+    is_dense: bool | None  # False: some points can be NaN. None when the message ends before it
     fields: list[dict[str, Any]] = field(default_factory=list)
     data_offset: int = 0  # offset (within raw_data, AFTER CDR header) where points start
     data_length: int = 0
+    stamp_sec: int = 0
+    stamp_nsec: int = 0
 
 
 def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
@@ -445,7 +459,7 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
         (data_len,) = struct.unpack_from("<I", buf, off)
         off += 4
         data_offset = off + 4  # +4 for the CDR encapsulation header we skipped
-        # is_dense follows the data array; we don't read it (not on the hot path)
+        dense = raw_data[data_offset + data_len:data_offset + data_len + 1]
         return PointCloud2Meta(
             frame_id=frame_id,
             height=height,
@@ -453,10 +467,12 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
             point_step=point_step,
             row_step=row_step,
             is_bigendian=bool(is_bigendian),
-            is_dense=True,
+            is_dense=bool(dense[0]) if dense else None,
             fields=fields,
             data_offset=data_offset,
             data_length=data_len,
+            stamp_sec=sec,
+            stamp_nsec=nsec,
         )
     except Exception:
         return None
@@ -589,16 +605,6 @@ class Marker:
             "text": self.text,
             "mesh_resource": self.mesh_resource,
         }
-
-
-# The field order the hand-written parser below reads (ROS 2 Humble).
-# Iron and later insert texture_resource, texture and uv_coordinates
-# before text, and mesh_file before mesh_use_embedded_materials.
-HUMBLE_MARKER_FIELDS = (
-    "header", "ns", "id", "type", "action", "pose", "scale", "color", "lifetime",
-    "frame_locked", "points", "colors", "text", "mesh_resource",
-    "mesh_use_embedded_materials",
-)
 
 
 def marker_from_fields(m: dict[str, Any]) -> Marker:
