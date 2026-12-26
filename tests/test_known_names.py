@@ -79,6 +79,7 @@ def test_the_name_that_was_meant_is_said(tmp_path, monkeypatch):
 def test_a_command_to_the_bridge_too(bridge, command, meant):
     with TestClient(bridge).websocket_connect("/ws") as ws:
         ws.send_text(json.dumps(command))
+        ws.send_text("{}")  # an error whatever happens to the first, so a broken check fails and doesn't wait
         while (reply := json.loads(ws.receive_text()))["type"] != "error":
             pass
         assert reply["kind"] == "invalid_command"

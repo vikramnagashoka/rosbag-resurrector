@@ -1250,7 +1250,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   font-family: var(--nb-font-mono); font-size: 12.5px; line-height: 1.55;
   color: var(--nb-text-2); white-space: pre; margin: 0 0 12px;
 }
-.nb-doc-table { margin-bottom: 4px; }
+.nb-doc-table { margin-bottom: 12px; }
 .nb-doc-cmd { font-size: 12px; }
 .nb-doc-link { color: var(--nb-accent); text-decoration: none; }
 .nb-doc-link:hover { text-decoration: underline; }
