@@ -11,9 +11,11 @@ DuckDB said to upgrade Resurrector, which doesn't change DuckDB; and a mistyped
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,6 +23,7 @@ import time
 from pathlib import Path
 
 import duckdb
+import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -227,6 +230,73 @@ def test_every_surface_says_what_is_wrong(problem, db, bag, monkeypatch):
     assert r.status_code == 503 and says in message, r.text
     if "scan FOLDER" in message:  # would catch: `dashboard --db X` told to rebuild the default index
         assert f"scan FOLDER --db {shlex.quote(str(db))}" in message
+
+
+def _sqlite(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE messages (id INTEGER, data BLOB)")
+
+
+def _duckdb(path):
+    with duckdb.connect(str(path)) as conn:
+        conn.execute("CREATE TABLE topics (a INTEGER)")
+
+
+def _parquet(path):
+    pl.DataFrame({"a": [1]}).write_parquet(path)
+
+
+NOT_AN_INDEX = {
+    "metrics.json": lambda p: p.write_text('[{"a": 1}]'), "rows.ndjson": lambda p: p.write_text('{"a": 1}\n'),
+    "table.csv": lambda p: p.write_text("a,b\n1,2\n"), "empty.json": lambda p: p.write_text(""),
+    "empty.db": lambda p: p.write_text(""), "synced.parquet": _parquet, "run_0.db3": _sqlite, "other.duckdb": _duckdb,
+}
+
+
+@pytest.mark.parametrize("name", NOT_AN_INDEX)
+def test_a_file_that_is_no_index_is_refused_and_kept(name, tmp_path, bag, monkeypatch):
+    # Would catch: `scan --db metrics.json` saying "Indexed 1 of 1" and keeping nothing (DuckDB opens a .json, .csv or
+    # .parquet as an empty database in memory), and our tables added to another program's DuckDB file.
+    from resurrector.agent import tools
+    from resurrector.cli.doctor import _check_index_path
+    from resurrector.core.dataset import DatasetManager
+
+    path = tmp_path / name
+    NOT_AN_INDEX[name](path)
+    before, says = path.read_bytes(), "it isn't a resurrector index. Pass another path with "
+    commands = {**READERS, "scan": ["scan", "{bag}"], "dataset create": ["dataset", "create", "ds1"]}
+    for command, args in commands.items():
+        result = _run(*(str(bag) if a == "{bag}" else a for a in args), "--db", path)
+        assert says + "--db." in _one_error(result).rstrip() and "Indexed" not in result.output, command
+    for make in (BagIndex, DatasetManager):
+        with pytest.raises(duckdb.IOException, match="is not a resurrector index"):
+            make(path)
+    with pytest.raises(IndexUnusableError, match="it isn't a resurrector index"):
+        search("", db_path=path)
+
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(path))
+    assert _check_index_path().status == "fail"
+    found = tools.call("find_bags", {"path": str(bag.parent), "query": "health:>80"}, tools.make_context(out_dir=tmp_path))
+    assert says + "RESURRECTOR_DB_PATH" in found["filters_note"]
+    with TestClient(api.app) as client:
+        r = client.get("/api/bags")
+    assert r.status_code == 503 and says in r.json()["detail"]["message"], r.text
+    assert path.read_bytes() == before and not Path(f"{path}.wal").exists()
+
+
+@pytest.mark.parametrize("name", ["index.json", "index.csv", "index"])
+def test_an_index_may_have_any_name(name, tmp_path, bag):
+    for _ in range(2):  # a new one, and one that is there
+        assert _run("scan", bag, "--db", tmp_path / name).exit_code == 0
+        assert "run.mcap" in _run("list", "--db", tmp_path / name).stdout
+
+
+def test_a_name_is_found_in_any_case(db, bag):
+    # Would catch: RUN finding nothing for run.mcap in search() and the Library, while find_bags found it.
+    assert _run("scan", bag, "--db", db).exit_code == 0
+    for query in ("RUN", "run.MCAP", "run"):
+        assert [Path(b["path"]).name for b in search(query, db_path=db)] == ["run.mcap"], query
+    assert search("r_n", db_path=db) == []
 
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a file this user may not write")

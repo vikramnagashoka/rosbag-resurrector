@@ -32,7 +32,7 @@ import pyarrow as pa
 from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
-from resurrector.core.paths import default_index_path, user_path
+from resurrector.core.paths import default_index_path, resurrector_home, user_path
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
@@ -54,6 +54,7 @@ def index_holder(error: Exception) -> str | None:
     return f"another process (PID {pid[1]})" if pid else "another process"
 
 
+_NOT_OURS = "is not a resurrector index"
 _REFUSED = re.compile(r"(?i)permission denied|operation not permitted|read-only file system")
 
 
@@ -90,13 +91,17 @@ def index_problem(path: Path, error: Exception, db_flag: str = "", option: str =
             fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with {option}."
         return f"a newer DuckDB than this install's {duckdb.__version__} wrote it", fix
     if not (isinstance(error, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
-            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)):
+            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)
+            or _NOT_OURS in text):
         return None
     aside = {p: f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in (path, Path(f"{path}.wal"))
              if p.exists() or p == path}
     rebuild = " && ".join([*aside.values(), f"{command_prefix()} scan FOLDER{db_flag}"])
-    if "not a valid DuckDB" in text:
-        return "it isn't a resurrector index", f"Pass another path with {option}, or start a new one: {rebuild}"
+    if "not a valid DuckDB" in text or _NOT_OURS in text:
+        # Another path may well hold someone's data: no advice to move that.
+        ours = path.absolute() == (resurrector_home() / "index.db").absolute()
+        return "it isn't a resurrector index", (
+            f"Pass another path with {option}" + (f", or start a new one: {rebuild}" if ours else "."))
     if len(aside) == 2:  # what the .wal adds may be all that is damaged
         return "it's damaged", ("Put the changes made last aside, which may be all that is damaged, and try again: "
                                 f"{aside[Path(f'{path}.wal')]}")
@@ -112,6 +117,27 @@ index_lock = threading.Lock()
 # with its own BagIndex, both could take a bag for the same one that was moved,
 # and the first one's entry went to the second.
 _upsert_lock = threading.Lock()
+
+
+def _open_file(path: Path, read_only: bool) -> duckdb.DuckDBPyConnection:
+    """``duckdb.connect`` for an index, and for nothing else. DuckDB opens a
+    .json, .csv or .parquet as an empty database in memory, which kept nothing
+    of a scan that said "Indexed 1 of 1", a .db3 recording through SQLite, and
+    another program's database, which then had these tables too."""
+    if str(path) == ":memory:":
+        return duckdb.connect(":memory:")
+    with contextlib.suppress(OSError), open(path, "rb") as f:  # DuckDB says why it can't be read
+        if f.read(12)[8:] != b"DUCK":
+            raise duckdb.IOException(f'"{path}" {_NOT_OURS}')
+    conn = duckdb.connect(str(path), read_only=read_only)
+    try:
+        tables = {name for (name,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+        if tables and not tables & {"bags", "datasets"}:
+            raise duckdb.IOException(f'"{path}" {_NOT_OURS}')
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
@@ -131,7 +157,7 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
     while True:
         try:
             with index_lock:
-                return duckdb.connect(str(path), read_only=read_only)
+                return _open_file(path, read_only)
         except (duckdb.IOException, duckdb.ConnectionException) as e:
             holder, waited = index_holder(e), time.monotonic() - start
             if holder is None and is_new:
@@ -926,7 +952,7 @@ class BagIndex:
                 raise ValueError(f"Unknown filter {unknown[1]!r} in {token!r}. "
                                  f"Use topic, health, after, before or tag.")
             else:
-                conditions.append("b.path LIKE ? ESCAPE '\\'")
+                conditions.append("b.path ILIKE ? ESCAPE '\\'")
                 params.append("%" + re.sub(r"([\\%_])", r"\\\1", token) + "%")  # typed as they are
 
         # SAFETY: see _list_filters — `conditions` is constructed from string

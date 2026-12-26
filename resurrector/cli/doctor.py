@@ -116,10 +116,10 @@ def _index_damage(db: Path) -> tuple[str, str] | None:
     import duckdb
 
     from resurrector.core.paths import DB_PATH_ENV
-    from resurrector.ingest.indexer import index_holder, index_problem
+    from resurrector.ingest.indexer import connect_index, index_holder, index_problem
 
     try:
-        with duckdb.connect(str(db), read_only=True) as conn:
+        with connect_index(db, read_only=True) as conn:
             for (table,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall():
                 # Reads every column without holding the rows. Not the image
                 # embeddings: they can be gigabytes.

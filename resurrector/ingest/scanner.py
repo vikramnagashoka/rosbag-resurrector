@@ -102,16 +102,18 @@ def fingerprint_of(path: Path) -> str:
     return _fingerprint_fast(path / ROS2_BAG_MARKER if path.is_dir() else path)
 
 
-def _compute_sha256_full(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """Compute a real SHA256 over every byte of the file.
+def _compute_sha256_full(*files: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute a real SHA256 over every byte of the file, or of several one
+    after another (``cat a b | shasum -a 256``).
 
     Used when the user passes ``--full-hash`` to ``resurrector scan``,
     or when computing dataset manifests where reproducibility matters.
     """
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
-            h.update(chunk)
+    for path in files:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(chunk_size), b""):
+                h.update(chunk)
     return h.hexdigest()
 
 
@@ -400,10 +402,10 @@ def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
     """Create a ScannedFile for a ROS 2 directory bag.
 
     Aggregates size across the metadata.yaml + every shard.
-    Fingerprint and (optional) full hash are computed over the
-    metadata.yaml only — bag contents live in the .db3 shards but
-    metadata.yaml changes whenever the bag is re-recorded, which is
-    the change-detection signal we need.
+    The fingerprint is of the metadata.yaml only — bag contents live in
+    the .db3 shards but metadata.yaml changes whenever the bag is
+    re-recorded, which is the change-detection signal we need. The
+    (optional) full hash is of metadata.yaml and then every shard by name.
     """
     metadata = path / ROS2_BAG_MARKER
     return ScannedFile(
@@ -412,7 +414,7 @@ def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
         size_bytes=recording_size(path),
         fingerprint=_fingerprint_fast(metadata),
         mtime=max(p.stat().st_mtime for p in (metadata, *ros2_shards(path))),
-        sha256_full=_compute_sha256_full(metadata) if full_hash else None,
+        sha256_full=_compute_sha256_full(metadata, *ros2_shards(path)) if full_hash else None,
         ctime_ns=recording_ctime_ns(path),
     )
 
