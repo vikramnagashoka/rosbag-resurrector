@@ -5,6 +5,8 @@ import { useCapabilities } from '../components/InstallBanner'
 import ExportExtras from '../components/ExportExtras'
 import ExportFailure from '../components/ExportFailure'
 import ExportLeftovers from '../components/ExportLeftovers'
+import SyncSettings from '../components/SyncSettings'
+import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder, useTicked } from '../lib/useExport'
@@ -12,6 +14,9 @@ import CopyCommand from './CopyCommand'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
+  SYNC_NEEDS_TWO,
+  alignsTopics,
+  exportError,
   extraGap,
   fpsRoundingHint,
   hasGap,
@@ -61,6 +66,7 @@ export default function ExportDialog({
   const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState('')
   const folder = useExportFolder(bagId)
   const [typedDir, setTypedDir] = useState<string | null>(null)
@@ -69,14 +75,14 @@ export default function ExportDialog({
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
-      ...syncAndRateParams(format, sync, downsampleHz),
+      ...syncAndRateParams(format, sync, downsampleHz, settings, selectedTopics),
       // The preset fills in what isn't sent; the form's own values win.
       preset: selectedPreset || undefined,
       overwrite,
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [selectedTopics.join(), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
@@ -89,6 +95,7 @@ export default function ExportDialog({
   const lerobot = isLerobot(format)
   const rateErr = rateError(format, downsampleHz)
   const rateNote = rateErr ?? fpsRoundingHint(format, downsampleHz)
+  const blocked = exportError(format, downsampleHz, sync, settings, selectedTopics)
 
   useEffect(() => {
     let cancelled = false
@@ -104,6 +111,7 @@ export default function ExportDialog({
     const p = presets.find(x => x.name === name)
     if (!p) return
     setFormat(p.format); setSync(p.sync)
+    setSettings({ ...SYNC_DEFAULTS, method: p.sync_method })
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
     tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
@@ -278,6 +286,15 @@ export default function ExportDialog({
           Synchronize topics before export
         </label>
         {lerobot && <div id={syncNoteId} className="nb-export-hint">{LEROBOT_SYNC_NOTE}</div>}
+        {alignsTopics(format, sync, selectedTopics) ? (
+          <SyncSettings
+            topics={selectedTopics} value={settings} onChange={change => setSettings(now => ({ ...now, ...change }))}
+            row={{ className: 'nb-export-row', style: { flexWrap: 'wrap', rowGap: 0 } }}
+            field={{ className: 'nb-modal-field', style: { flex: '1 1 130px', minWidth: 0 } }}
+            anchorField={{ className: 'nb-modal-field', style: { flex: '2 1 160px', minWidth: 0 } }}
+            error={{ className: 'nb-export-hint is-error', style: { flexBasis: '100%', margin: '0 0 6px' } }}
+          />
+        ) : !lerobot && sync && <div className="nb-export-hint">{SYNC_NEEDS_TWO}</div>}
 
         {/* No live role: the success toast is the copy that's announced. */}
         {result && <div className="nb-export-result" data-testid="export-result">Exported to {result.output_path}</div>}
@@ -295,7 +312,7 @@ export default function ExportDialog({
           <button
             className="nb-btn nb-btn-accent"
             onClick={() => run()}
-            disabled={exporting || selectedTopics.length === 0 || rateErr !== null || noFolder}
+            disabled={exporting || selectedTopics.length === 0 || blocked !== null || noFolder}
           >{exporting ? 'Exporting…' : 'Export'}</button>
         </div>
       </div>

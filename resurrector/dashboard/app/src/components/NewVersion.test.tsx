@@ -34,6 +34,7 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     expect(topics.textContent).toContain('Not exportable (no decoder): /odd')
     fireEvent.change(screen.getByLabelText('Synchronize topics'), { target: { value: 'nearest' } })
     fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '25' } })
+    fireEvent.change(screen.getByLabelText('Anchor'), { target: { value: '/joints' } })
     fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '5O' } })
     expect(add()).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '50' } })
@@ -45,9 +46,25 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     await waitFor(() => expect(onClose).toHaveBeenCalled())
     expect(onAdd).toHaveBeenLastCalledWith({
       version: '1.0', bag_refs: [{ path: '/data/a.mcap' }, { path: '/data/b.mcap' }], topics: ['/imu', '/joints'],
-      action_topics: [], sync_config: { method: 'nearest', tolerance_ms: 25 }, export_format: 'parquet',
+      action_topics: [], sync_config: { method: 'nearest', tolerance_ms: 25, anchor: '/joints' }, export_format: 'parquet',
       downsample_hz: 50, metadata: {},
     })
+  })
+
+  it('leaves an anchor that is not in the version to the server', async () => {
+    // Would catch: a 400 for an anchor whose topic was unticked after it was picked.
+    const onAdd = vi.fn().mockResolvedValue(null)
+    render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={() => {}} />)
+    fireEvent.click(await screen.findByText('a.mcap'))
+    const sync = screen.getByLabelText('Synchronize topics')
+    await waitFor(() => expect(sync).toBeEnabled())
+    fireEvent.change(sync, { target: { value: 'interpolate' } })
+    fireEvent.change(screen.getByLabelText('Anchor'), { target: { value: '/tf' } })
+    fireEvent.click(screen.getByLabelText('/tf'))
+    expect(screen.getByLabelText('Anchor')).toHaveValue('')
+    fireEvent.click(add())
+    await waitFor(() => expect(onAdd).toHaveBeenCalled())
+    expect(onAdd.mock.calls[0][0].sync_config).toEqual({ method: 'interpolate', tolerance_ms: null })
   })
 
   it('does not offer to align one topic', async () => {
@@ -99,6 +116,8 @@ it('a version reads as one line', () => {
   expect(versionSummary({
     ...v, bags: ['/a', '/b'], topics: ['/x'], sync: { method: 'sample_and_hold', tolerance_ms: 25 }, downsample_hz: 50,
   })).toBe('2 bags, 1 topic, sample and hold within 25 ms, 50 Hz')
+  expect(versionSummary({ ...v, topics: ['/x', '/y'], sync: { method: 'nearest', tolerance_ms: null, anchor: '/y' } }))
+    .toBe('1 bag, 2 topics, nearest, anchor /y')
 })
 
 it('a version names its bags that are gone or replaced', () => {

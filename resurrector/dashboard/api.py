@@ -1653,6 +1653,12 @@ def export_bag(
     sync: bool | None = Query(default=None, description="Time-align before export; overrides preset"),
     sync_method: str | None = Query(
         default=None, description="nearest, interpolate or sample_and_hold, with sync; overrides preset"),
+    sync_tolerance_ms: float | None = Query(
+        default=None, description="With sync, the largest time difference that counts as a match "
+                                  "(left out: 50 for nearest, no limit for the other two)"),
+    sync_anchor: str | None = Query(
+        default=None, description="With sync, the exported topic whose messages define the rows "
+                                  "(left out: the one with the most messages)"),
     output_dir: str = Query(default="./export", description="Output directory"),
     preset: str | None = Query(default=None, description="Named export preset (lerobot, rlds, etc.)"),
     downsample_hz: float | None = Query(default=None, description="Downsample rate; overrides preset"),
@@ -1675,10 +1681,13 @@ def export_bag(
     The dashboard's ExportDialog hits this. Writes the chosen format
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
     formats stay bounded by chunk size, while lerobot holds one episode's
-    frame grid and ignores ``sync``. Returns 503 (``capability_unavailable``)
-    when an export's extra is missing, 413 for a topic with more messages than
-    the format takes, 409 when the folder holds files this
-    export may not replace or would mix with (see
+    frame grid and ignores ``sync``. ``sync_method``, ``sync_tolerance_ms`` and
+    ``sync_anchor`` are those of :meth:`BagFrame.sync`, as
+    ``GET /api/bags/{bag_id}/sync`` takes them: a negative tolerance, an
+    unknown method, or an anchor that isn't exported or has no messages is a
+    400. Returns 503 (``capability_unavailable``) when an export's extra is
+    missing, 413 for a topic with more messages than the format takes, 409
+    when the folder holds files this export may not replace or would mix with (see
     ``resurrector.core.output_folder``), and 422 (``export_column_failures``, see
     ``_export_error_handler``) when the chosen format can't store some
     columns. ``output_dir`` is validated against
@@ -1706,6 +1715,8 @@ def export_bag(
                 output=str(output),
                 sync=sync,
                 sync_method=sync_method,
+                sync_tolerance_ms=sync_tolerance_ms,
+                sync_anchor=sync_anchor,
                 downsample_hz=downsample_hz,
                 preset=preset,
                 skip_undecodable=skip_undecodable,
@@ -2647,7 +2658,7 @@ def create_dataset_version_api(
         "bag_refs": [{"path": "...", "topics": [...], "start_time": "...", "end_time": "..."}, ...],
         "topics": ["/imu/data", ...],
         "action_topics": ["/cmd_vel"],
-        "sync_config": {"method": "nearest", "tolerance_ms": 25},
+        "sync_config": {"method": "nearest", "tolerance_ms": 25, "anchor": "/imu/data"},
         "export_format": "parquet",
         "downsample_hz": 50,
         "metadata": {"description": "...", "license": "MIT", "task": "...", ...}

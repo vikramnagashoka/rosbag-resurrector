@@ -3,7 +3,9 @@ import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
 import { LEROBOT_DEFAULT_FPS, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useBags } from '../lib/useBags'
+import { SYNC_DEFAULTS, SYNC_METHODS, readSettings, toleranceError } from '../lib/syncSettings'
 import BagPicker from './BagPicker'
+import SyncSettings from './SyncSettings'
 
 // Adds a version to a dataset, for both Datasets pages: which bags, which of
 // the topics they share, and how to export them. Writes no data; Export on
@@ -70,7 +72,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const [actions, setActions] = useState<string[]>([])
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState('')
-  const [tolerance, setTolerance] = useState('')
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)   // but the method, which is `sync`
   const [rate, setRate] = useState('')
   const [task, setTask] = useState('')
   const [adding, setAdding] = useState(false)
@@ -92,8 +94,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const ticked = topics.filter(t => !off.includes(t))
   const episodes = format === 'lerobot' || format === 'rlds'
   const synced = ticked.length > 1 && !isLerobot(format) ? sync : ''   // one topic has nothing to line up with
-  const wrong = rateError(format, rate)
-    ?? (synced && tolerance.trim() && !(Number(tolerance) >= 0) ? 'The tolerance must be a number of milliseconds.' : null)
+  const wrong = rateError(format, rate) ?? (synced ? toleranceError(settings.tolerance) : null)
   const exists = taken.includes(version.trim())
   const missing = !version.trim() ? 'Give the version a name.'
     : exists ? `“${dataset}” already has a version ${version.trim()}.`
@@ -104,12 +105,13 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
     e.preventDefault()
     if (missing) return
     setAdding(true)
+    const aligned = synced ? readSettings({ ...settings, method: synced }, ticked) : null
     const why = await onAdd({
       version: version.trim(),
       bag_refs: chosen.map(b => ({ path: b.path })),
       topics: ticked,
       action_topics: episodes ? actions.filter(t => ticked.includes(t)) : [],
-      sync_config: synced ? { method: synced, tolerance_ms: tolerance.trim() ? Number(tolerance) : null } : null,
+      sync_config: aligned && { method: aligned.method, tolerance_ms: aligned.toleranceMs ?? null, anchor: aligned.anchor },
       export_format: format,
       downsample_hz: syncAndRateParams(format, false, rate).downsample_hz ?? null,
       metadata: episodes && task.trim() ? { task: task.trim() } : {},
@@ -175,20 +177,23 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
             ), 1)}
           </div>
           {!isLerobot(format) && (
-            <div style={{ display: 'flex', gap: 12 }}>
+            <>
               {field('Synchronize topics', (
                 <select value={synced} disabled={ticked.length < 2} onChange={e => setSync(e.target.value)} style={input}>
                   <option value="">{ticked.length < 2 ? 'needs two topics or more' : 'no, a table per topic'}</option>
-                  <option value="nearest">nearest</option>
-                  <option value="interpolate">interpolate</option>
-                  <option value="sample_and_hold">sample and hold</option>
+                  {SYNC_METHODS.map(([method, label]) => <option key={method} value={method}>{label}</option>)}
                 </select>
-              ), 1)}
-              {synced && field('Tolerance (ms)', (
-                <input value={tolerance} inputMode="decimal" style={input}
-                  placeholder={synced === 'nearest' ? 'default 50' : 'no limit'} onChange={e => setTolerance(e.target.value)} />
-              ), 1)}
-            </div>
+              ))}
+              {synced && (
+                <SyncSettings
+                  ownMethod topics={ticked} value={{ ...settings, method: synced }}
+                  onChange={change => setSettings(now => ({ ...now, ...change }))}
+                  row={{ style: { display: 'flex', gap: 12 } }}
+                  field={classic ? { style: { ...CLASSIC.field, flex: 1 } } : { className: 'nb-modal-field', style: { flex: 1, minWidth: 0 } }}
+                  name={classic ? { style: CLASSIC.name } : undefined} input={{ style: input }}
+                />
+              )}
+            </>
           )}
           {episodes && (
             <>

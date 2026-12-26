@@ -206,17 +206,23 @@ class EmptyExportError(ResurrectorError, ValueError):
 
     A topic with no messages is skipped (with a warning) when other topics
     have data; this is raised only when nothing at all could be written,
-    instead of reporting a successful export of nothing.
+    instead of reporting a successful export of nothing. ``anchor`` is the
+    topic without a message when the others of a synced table have some.
     """
 
-    def __init__(self, topics: list[str], bag: str | os.PathLike):
+    def __init__(self, topics: list[str], bag: str | os.PathLike, anchor: str | None = None):
         self.topics = list(topics)
         self.bag = bag
+        self.anchor = anchor
         names = ", ".join(repr(t) for t in self.topics)
+        name = os.path.basename(os.fspath(bag))
         self.message = (
-            f"No messages to export from {os.path.basename(os.fspath(bag))}: "
+            f"No messages to export from {name}: "
             f"{names} {'has' if len(self.topics) == 1 else 'have'} none in the "
             f"exported range, so no file was written."
+        ) if anchor is None else (
+            f"No rows to export from {name}: each one is a message on the anchor, and "
+            f"{anchor!r} has none in the exported range, so no file was written. Choose another anchor."
         )
         super().__init__(self.message)
 

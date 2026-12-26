@@ -969,6 +969,43 @@ test.describe('classic Explorer', () => {
     })
   }
 
+  for (const [name, url] of [['Explorer', '/classic/bag/'], ['notebook', '/n/nb-bag-']]) {
+    test(`${name}: a synced export has the anchor, method and tolerance of the dialog`, async ({ page }) => {
+      // Would catch: a dialog that aligns to the busiest topic within 50 ms
+      // whatever you need, and a setting that never reaches the file.
+      await page.goto(`${url}${bag.id}`)
+      await page.getByRole('button', { name: 'Export', exact: true }).first().click()
+      const dialog = page.getByRole('dialog', { name: 'Export data' })
+      await dialog.locator('select:has(option[value="hdf5"])').selectOption('csv')
+      await dialog.getByRole('button', { name: 'None', exact: true }).click()
+      await dialog.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+      await dialog.getByLabel('Synchronize topics before export').check()
+      await expect(dialog).toContainText('Sync needs at least two topics.')
+      await expect(dialog.getByLabel('Anchor')).toHaveCount(0)
+      await dialog.getByRole('checkbox', { name: '/joints_grow', exact: true }).check()
+
+      const rows = async (folder: string) => {
+        const out = join(bag.root, `synced-${name}-${folder}`)
+        await dialog.getByLabel('Output directory').fill(out)
+        await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+        await expect(dialog.getByTestId('export-result')).toContainText(folder)
+        const [head, ...lines] = readFileSync(join(out, 'synced.csv'), 'utf8').trim().split('\n').map(line => line.split(','))
+        const value = lines.map(line => line[head.indexOf('joints_grow__position.0')])
+        return { rows: lines.length, matched: value.filter(v => v && v !== 'NaN').length, at50ms: Number(value[5]) }
+      }
+      // /ramp is every 10 ms, /joints_grow every 100 ms with its time as the value.
+      await dialog.getByLabel('Tolerance').fill('2O')
+      await expect(dialog.getByRole('button', { name: 'Export', exact: true })).toBeDisabled()
+      await dialog.getByLabel('Tolerance').fill('20')
+      expect(await rows('tolerance')).toMatchObject({ rows: 2001, matched: 998 })   // 0 to 20 ms after 0 s, then 5 around each
+      await dialog.getByLabel('Tolerance').fill('')
+      await dialog.getByLabel('Method').selectOption('interpolate')
+      expect((await rows('method')).at50ms).toBeCloseTo(0.05)
+      await dialog.getByLabel('Anchor').selectOption('/joints_grow')
+      expect(await rows('anchor')).toMatchObject({ rows: 200, matched: 200 })
+    })
+  }
+
   test('one bad frame doesn’t stop the viewer, and another camera starts over', async ({ page }) => {
     // Would catch: "Could not load frame 10" staying up for every later
     // frame, and /cam_b opening at /cam_a's frame.
@@ -1033,5 +1070,38 @@ test.describe('classic Explorer', () => {
     await page.getByRole('button', { name: 'Synchronize' }).click()
     await expect(page.getByRole('columnheader', { name: 'joints_grow__position.2' })).toBeAttached({ timeout: 10_000 })
     await expect(page.getByText(/^First 200 of .* rows, \d+ columns/)).toBeVisible()
+  })
+
+  test('the Sync tab aligns with the anchor, method and tolerance you set', async ({ page }) => {
+    // Would catch: a tab with one row per message of the busiest topic and a
+    // 50 ms match, and no way to ask for another; settings lost on reload.
+    await page.goto(`/classic/bag/${bag.id}`)
+    await topicRow(page, '/ramp').click()
+    await page.getByRole('button', { name: 'Sync', exact: true }).click()
+    for (const topic of ['/ramp', '/joints_grow']) await page.getByLabel(topic, { exact: true }).check()
+    const align = page.getByRole('button', { name: 'Synchronize' })
+    const joint = async () => {   // joint_0, whose position is its time, at 50 ms on /ramp
+      const table = page.getByRole('region', { name: 'Synced rows' })
+      const at = (await table.getByRole('columnheader').allTextContents()).indexOf('joints_grow__position.0')
+      return table.locator('tbody tr').nth(5).locator('td').nth(at)
+    }
+    await align.click()
+    await expect(page.getByText(/^First 200 of 2,001 rows/)).toBeVisible({ timeout: 10_000 })
+    await expect(await joint()).toHaveText('0.1')
+    await page.getByLabel('Tolerance').fill('2O')
+    await expect(align).toBeDisabled()
+    await page.getByLabel('Tolerance').fill('20')
+    await align.click()
+    await expect(await joint()).toHaveText('—')
+    await page.getByLabel('Anchor').selectOption('/joints_grow')
+    await page.getByLabel('Method').selectOption('sample_and_hold')
+    await align.click()
+    await expect(page.getByText(/^200 rows/)).toBeVisible()
+
+    await expect.poll(() => page.evaluate(() => JSON.stringify(history.state))).toContain('sample_and_hold')
+    await page.reload()
+    await expect(page.getByLabel('Anchor')).toHaveValue('/joints_grow')
+    await expect(page.getByLabel('Method')).toHaveValue('sample_and_hold')
+    await expect(page.getByLabel('Tolerance')).toHaveValue('20')
   })
 })

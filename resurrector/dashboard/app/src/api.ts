@@ -330,7 +330,7 @@ export interface NewDatasetVersion {
   bag_refs: { path: string }[]
   topics: string[]
   action_topics: string[]
-  sync_config: { method: string; tolerance_ms: number | null } | null
+  sync_config: { method: string; tolerance_ms: number | null; anchor?: string } | null
   export_format: string
   downsample_hz: number | null
   metadata: { task?: string }
@@ -344,7 +344,7 @@ export interface DatasetVersion {
   missing: string[]           // of them, those whose file is gone
   changed: string[]           // and those with another recording in their place
   topics: string[] | null     // null: every topic of each bag
-  sync: { method: string; tolerance_ms: number | null } | null
+  sync: { method: string; tolerance_ms: number | null; anchor?: string | null } | null
   downsample_hz: number | null
 }
 
@@ -683,6 +683,8 @@ export const api = {
       output_dir: string
       sync?: boolean
       sync_method?: string
+      sync_tolerance_ms?: number
+      sync_anchor?: string
       downsample_hz?: number
       preset?: string
       overwrite?: boolean
@@ -693,6 +695,8 @@ export const api = {
     output_dir: body.output_dir,
     sync: body.sync,
     sync_method: body.sync_method,
+    sync_tolerance_ms: body.sync_tolerance_ms,
+    sync_anchor: body.sync_anchor,
     downsample_hz: body.downsample_hz,
     preset: body.preset,
     overwrite: body.overwrite,

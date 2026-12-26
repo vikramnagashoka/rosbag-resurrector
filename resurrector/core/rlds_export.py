@@ -598,7 +598,7 @@ def export_rlds(
             once that dataset is written without them.
     """
     from resurrector.core.exceptions import EmptyExportError
-    from resurrector.core.export import ExportError, bag_label, episode_names, synced_chunks, topic_chunks
+    from resurrector.core.export import ExportError, episode_names, no_rows, synced_chunks, topic_chunks
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
@@ -619,7 +619,9 @@ def export_rlds(
                 names.append(bag)
                 empty.discard(at)
             elif len(bags) > 1:
-                logger.warning("%s has no messages to export%s, so it has no episode.", bag, of)
+                anchor = no_rows(*bags[at], sync_anchor).anchor if sync else None
+                logger.warning("%s has no messages to export%s, so it has no episode.",
+                               bag, f" on the anchor {anchor}" if anchor else of)
         if not names:
             shutil.rmtree(where)
             return False
@@ -653,5 +655,7 @@ def export_rlds(
             if not write(folder / folder_name, tables, lambda column: topic in action_topics, f" on {topic}"):
                 logger.warning("Topic '%s' has no messages in the exported range; no dataset written for it", topic)
     if len(empty) == len(bags):
-        raise EmptyExportError(topics, bag_label(bags[0][0]) if len(bags) == 1 else f"any of the {len(bags)} bags")
+        errors = [no_rows(*bag, sync_anchor if sync else None) for bag in bags]
+        anchor = next((e.anchor for e in errors if e.anchor), None)
+        raise errors[0] if len(bags) == 1 else EmptyExportError(topics, f"any of the {len(bags)} bags", anchor)
     return sorted(empty)

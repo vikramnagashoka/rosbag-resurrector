@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react'
 import { api, SyncedDataResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
 import { noMessages } from '../../lib/format'
+import SyncSettings from '../../components/SyncSettings'
 import SyncTable from '../../components/SyncTable'
+import { toleranceError } from '../../lib/syncSettings'
 import type { Cell } from '../types'
 
 // `sync` cell body: two or more topics aligned in time, via
@@ -12,12 +14,6 @@ import type { Cell } from '../types'
 
 const ROWS = 50
 const REST_MS = 200   // how long the cursor stands still before rows are fetched
-
-const METHODS = [
-  { value: 'nearest', label: 'nearest' },
-  { value: 'interpolate', label: 'interpolate' },
-  { value: 'sample_and_hold', label: 'sample and hold' },
-]
 
 export default function SyncCell({
   bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, anchor, cursor, onRuntime, onPatch,
@@ -71,10 +67,8 @@ export default function SyncCell({
   }, [elsewhere, cursor])
 
   function commitTolerance() {
-    const ms = Number(typed)
-    if (typed.trim() === '') onPatch({ toleranceMs: undefined })
-    else if (Number.isFinite(ms) && ms >= 0) onPatch({ toleranceMs: ms })
-    else setTyped(toleranceMs == null ? '' : String(toleranceMs))
+    if (toleranceError(typed)) setTyped(toleranceMs == null ? '' : String(toleranceMs))
+    else onPatch({ toleranceMs: typed.trim() ? Number(typed) : undefined })
   }
 
   const more = choices.filter(t => !topics.includes(t))
@@ -99,34 +93,18 @@ export default function SyncCell({
             {more.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         )}
-        <label>
-          Anchor{' '}
-          <select
-            className="nb-cell-select" value={anchor ?? ''}
-            title="One row per message on this topic"
-            onChange={e => onPatch({ anchor: e.target.value || undefined })}
-          >
-            <option value="">Auto (most messages)</option>
-            {topics.map(t => <option key={t} value={t}>{t}</option>)}
-          </select>
-        </label>
-        <label>
-          Method{' '}
-          <select className="nb-cell-select" value={method} onChange={e => onPatch({ method: e.target.value })}>
-            {METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
-        <label>
-          Tolerance{' '}
-          <input
-            className="nb-cell-select nb-sync-tolerance" inputMode="decimal" value={typed}
-            placeholder={method === 'nearest' ? '50' : 'no limit'}
-            onChange={e => setTyped(e.target.value)}
-            onBlur={commitTolerance}
-            onKeyDown={e => { if (e.key === 'Enter') commitTolerance() }}
-          />{' '}
-          ms
-        </label>
+        <SyncSettings
+          topics={topics} value={{ method, tolerance: typed, anchor: anchor ?? '' }}
+          onChange={change => {
+            if (change.tolerance !== undefined) setTyped(change.tolerance)
+            if (change.anchor !== undefined) onPatch({ anchor: change.anchor || undefined })
+            if (change.method !== undefined) onPatch({ method: change.method })
+          }}
+          onToleranceDone={commitTolerance}
+          row={{ className: 'nb-sync-settings' }}
+          input={{ className: 'nb-cell-select' }}
+          tolerance={{ className: 'nb-cell-select nb-sync-tolerance' }}
+        />
       </div>
       {!enough ? (
         <div className="nb-cell-loading">

@@ -898,6 +898,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 }
 .nb-sync-topic button:hover { background: var(--nb-accent-band-border); }
 .nb-sync-topic button:focus-visible { outline: 2px solid var(--nb-accent); }
+.nb-sync-settings { display: contents; }
 .nb-sync-tolerance { width: 64px; }
 
 /* ------------------------------------------------------------ Image cell */

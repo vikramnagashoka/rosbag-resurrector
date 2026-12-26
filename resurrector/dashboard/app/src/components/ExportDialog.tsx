@@ -5,12 +5,17 @@ import { InstallBanner, useCapabilities } from './InstallBanner'
 import ExportExtras from './ExportExtras'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
+import SyncSettings from './SyncSettings'
+import { SYNC_DEFAULTS } from '../lib/syncSettings'
 import { count } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder, useTicked } from '../lib/useExport'
 import {
   LEROBOT_DEFAULT_FPS,
   LEROBOT_SYNC_NOTE,
+  SYNC_NEEDS_TWO,
+  alignsTopics,
+  exportError,
   extraGap,
   fpsRoundingHint,
   hasGap,
@@ -60,6 +65,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const { ticked: selectedTopics, tick, toggle } = useTicked(availableTopics)
   const [format, setFormat] = useState('parquet')
   const [sync, setSync] = useState(false)
+  const [settings, setSettings] = useState(SYNC_DEFAULTS)
   const [downsampleHz, setDownsampleHz] = useState<string>('') // string for empty-state UX
   const folder = useExportFolder(bagId)
   const [typedDir, setTypedDir] = useState<string | null>(null)
@@ -68,14 +74,14 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
-      ...syncAndRateParams(format, sync, downsampleHz),
+      ...syncAndRateParams(format, sync, downsampleHz, settings, selectedTopics),
       // The preset fills in what isn't sent; the form's own values win.
       preset: selectedPreset || undefined,
       overwrite,
     }),
     {
       outputOf: r => r.output_path, errorPrefix: 'Export failed',
-      form: [selectedTopics.join(), format, outputDir, sync, downsampleHz, selectedPreset],
+      form: [selectedTopics.join(), format, outputDir, sync, ...Object.values(settings), downsampleHz, selectedPreset],
     },
   )
   const presetId = useId()
@@ -89,7 +95,8 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const lerobot = isLerobot(format)
   const rateErr = rateError(format, downsampleHz)
   const rateNote = rateErr ?? fpsRoundingHint(format, downsampleHz)
-  const canExport = !exporting && selectedTopics.length > 0 && rateErr === null && !noFolder
+  const blocked = exportError(format, downsampleHz, sync, settings, selectedTopics)
+  const canExport = !exporting && selectedTopics.length > 0 && blocked === null && !noFolder
 
   // Fetch available presets once on mount
   useEffect(() => {
@@ -108,6 +115,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
     if (!p) return
     setFormat(p.format)
     setSync(p.sync)
+    setSettings({ ...SYNC_DEFAULTS, method: p.sync_method })
     setDownsampleHz(p.downsample_hz != null ? String(p.downsample_hz) : '')
     tick(presetTopics(availableTopics, p.topic_filter, imageTopics))
   }
@@ -331,7 +339,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             alignItems: 'center',
             gap: 8,
             fontSize: 13,
-            marginBottom: lerobot ? 6 : 16,
+            marginBottom: lerobot || sync ? 6 : 16,
             color: lerobot ? '#8b949e' : undefined,
             cursor: lerobot ? 'not-allowed' : 'pointer',
           }}
@@ -349,6 +357,18 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
           <div id={syncNoteId} style={{ fontSize: 12, color: '#8b949e', marginBottom: 16 }}>
             {LEROBOT_SYNC_NOTE}
           </div>
+        )}
+        {alignsTopics(format, sync, selectedTopics) ? (
+          <SyncSettings
+            topics={selectedTopics} value={settings} onChange={change => setSettings(now => ({ ...now, ...change }))}
+            row={{ style: { display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 16 } }}
+            field={{ style: { flex: '1 1 130px', minWidth: 0 } }}
+            anchorField={{ style: { flex: '2 1 160px', minWidth: 0 } }}
+            name={{ style: labelStyle }} input={{ style: fieldStyle }}
+            error={{ style: { flexBasis: '100%', fontSize: 12, color: '#f85149' } }}
+          />
+        ) : !lerobot && sync && (
+          <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 16 }}>{SYNC_NEEDS_TWO}</div>
         )}
 
         {/* No live role: the success toast is the copy that's announced. */}

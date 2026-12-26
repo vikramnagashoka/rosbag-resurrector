@@ -295,6 +295,73 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     expect(exportBag.mock.calls[0][1].downsample_hz).toBe(1)
   })
 
+  // Would catch: an export that aligns topics one way only, settings shown
+  // where nothing uses them, and one that is sent though it's hidden.
+  it('aligns with the method, tolerance and anchor of the form', async () => {
+    renderDialog(Dialog, ['/a', '/b', '/c'])
+    const sync = screen.getByLabelText('Synchronize topics before export')
+    const settings = () => ['Anchor', 'Method', 'Tolerance (ms)'].map(name => screen.queryByLabelText(name) as HTMLInputElement)
+    const sent = async () => {
+      exportBag.mockClear()
+      fireEvent.click(exportButton())
+      await waitFor(() => expect(exportButton()).toBeEnabled())
+      const { sync, sync_method, sync_tolerance_ms, sync_anchor } = exportBag.mock.lastCall![1]
+      return [sync, sync_method, sync_tolerance_ms, sync_anchor]
+    }
+    expect(settings()).toEqual([null, null, null])
+    expect(await sent()).toEqual([false, undefined, undefined, undefined])
+    fireEvent.click(sync)
+    // Left as they are, the tolerance and the anchor are the server's to pick.
+    expect(await sent()).toEqual([true, 'nearest', undefined, undefined])
+    let [anchor, method, tolerance] = settings()
+    expect(tolerance.placeholder).toBe('50')
+    fireEvent.change(method, { target: { value: 'sample_and_hold' } })
+    expect(tolerance.placeholder).toBe('no limit')
+    fireEvent.change(tolerance, { target: { value: '12.5' } })
+    fireEvent.change(anchor, { target: { value: '/b' } })
+    expect(await sent()).toEqual([true, 'sample_and_hold', 12.5, '/b'])
+
+    fireEvent.change(tolerance, { target: { value: '2O' } })
+    expect(exportButton()).toBeDisabled()
+    expect(tolerance).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more.')
+    // One topic, LeRobot or no sync: nothing to set, and what was typed doesn't count.
+    for (const name of ['/b', '/c']) fireEvent.click(screen.getByLabelText(name))
+    expect(settings()).toEqual([null, null, null])
+    expect(dialogBox()).toHaveTextContent('Sync needs at least two topics.')
+    expect(await sent()).toEqual([true, undefined, undefined, undefined])
+    fireEvent.click(screen.getByLabelText('/c'))
+    ;[anchor, method, tolerance] = settings()
+    fireEvent.change(tolerance, { target: { value: '0' } })
+    // /b isn't exported any more, so it can't be the anchor.
+    expect(anchor.value).toBe('')
+    expect(await sent()).toEqual([true, 'sample_and_hold', 0, undefined])
+    fireEvent.change(tolerance, { target: { value: '-1' } })
+    fireEvent.change(formatSelect(), { target: { value: 'lerobot' } })
+    expect(settings()).toEqual([null, null, null])
+    expect(await sent()).toEqual([undefined, undefined, undefined, undefined])
+    fireEvent.change(formatSelect(), { target: { value: 'rlds' } })
+    expect(exportButton()).toBeDisabled()
+    fireEvent.click(sync)
+    expect(await sent()).toEqual([false, undefined, undefined, undefined])
+  })
+
+  it('asks again whether to overwrite once a sync setting changes, and a preset sets them', async () => {
+    vi.spyOn(api, 'listExportPresets').mockResolvedValue(exportPresetsFor('no-wheel'))
+    renderDialog(Dialog)
+    const presets = (await screen.findByRole('option', { name: /^training-tabular/ })).parentElement!
+    fireEvent.click(screen.getByLabelText('Synchronize topics before export'))
+    for (const [name, value] of [['Method', 'interpolate'], ['Tolerance (ms)', '5'], ['Anchor', '/joint_states']]) {
+      exportBag.mockRejectedValueOnce(new ApiError(409, { detail: { kind: 'output_in_use', message: 'In use.' } }, ''))
+      fireEvent.click(exportButton())
+      await screen.findByRole('button', { name: 'Overwrite' })
+      fireEvent.change(screen.getByLabelText(name), { target: { value } })
+      expect(screen.queryByRole('button', { name: 'Overwrite' })).toBeNull()
+    }
+    fireEvent.change(presets, { target: { value: 'training-tabular' } })
+    expect(['Method', 'Tolerance (ms)', 'Anchor'].map(name => (screen.getByLabelText(name) as HTMLInputElement).value))
+      .toEqual(['nearest', '', ''])
+  })
+
   it('keeps the rounding hint out of the fps field accessible name', () => {
     renderDialog(Dialog)
     fireEvent.change(formatSelect(), { target: { value: 'lerobot' } })

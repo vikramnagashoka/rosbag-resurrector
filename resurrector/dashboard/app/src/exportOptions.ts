@@ -5,6 +5,7 @@
 // Mirrors Exporter.export in resurrector/core/export.py.
 
 import type { Capability, CapabilityMap, ExportPreset } from './api'
+import { SYNC_DEFAULTS, readSettings, toleranceError, type SyncSettings } from './lib/syncSettings'
 
 export const LEROBOT_DEFAULT_FPS = 30
 
@@ -58,25 +59,42 @@ export function rateError(format: string, rate: string): string | null {
   return n > 0 ? null : 'The rate must be above 0 Hz.'
 }
 
+export const SYNC_NEEDS_TWO = 'Sync needs at least two topics.'
+
+/** Whether an export aligns `topics`, so its sync settings do something. */
+export function alignsTopics(format: string, sync: boolean, topics: string[]): boolean {
+  return sync && !isLerobot(format) && topics.length > 1
+}
+
+/** Why the form must block Export: a rate or a tolerance that can't be sent. */
+export function exportError(format: string, rate: string, sync: boolean, settings: SyncSettings, topics: string[]): string | null {
+  return rateError(format, rate) ?? (alignsTopics(format, sync, topics) ? toleranceError(settings.tolerance) : null)
+}
+
 /**
- * The `sync` / `downsample_hz` part of an export request, matching what the
+ * The `sync*` / `downsample_hz` part of an export request, matching what the
  * dialog shows. For LeRobot, no `sync` (the backend would ignore whatever
  * stale value the hidden state holds) and the fps already rounded, so the
- * request names the frame rate the dataset will actually get.
+ * request names the frame rate the dataset will actually get. The sync's
+ * settings go along only when `topics` are aligned.
  *
- * Throws when `rateError` would block the form, so no request ever carries a
+ * Throws when `exportError` would block the form, so no request ever carries a
  * rate the form refuses, even if a caller skips the disabled-button gate.
  */
 export function syncAndRateParams(
   format: string,
   sync: boolean,
   rate: string,
-): { sync?: boolean; downsample_hz?: number } {
+  settings: SyncSettings = SYNC_DEFAULTS,
+  topics: string[] = [],
+): { sync?: boolean; sync_method?: string; sync_tolerance_ms?: number; sync_anchor?: string; downsample_hz?: number } {
   const n = parseRate(rate)
-  const error = rateError(format, rate)
+  const error = exportError(format, rate, sync, settings, topics)
   if (error) throw new Error(error)
-  if (!isLerobot(format)) return { sync, downsample_hz: n }
-  return { downsample_hz: n === undefined ? undefined : Math.round(n) }
+  if (isLerobot(format)) return { downsample_hz: n === undefined ? undefined : Math.round(n) }
+  if (!alignsTopics(format, sync, topics)) return { sync, downsample_hz: n }
+  const { method, toleranceMs, anchor } = readSettings(settings, topics)
+  return { sync, sync_method: method, sync_tolerance_ms: toleranceMs, sync_anchor: anchor, downsample_hz: n }
 }
 
 /** Shown under the fps field when LeRobot will round a fractional value. */

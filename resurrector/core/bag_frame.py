@@ -32,7 +32,7 @@ from resurrector.core.exceptions import (
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import comma_note, topic_list
-from resurrector.core.units import FOREVER_NS, sec_to_ns, whole_number
+from resurrector.core.units import FOREVER_NS, number, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -1183,6 +1183,8 @@ class BagFrame:
         action_topics: list[str] | None = None,
         skip_undecodable: bool = False,
         overwrite: bool = False,
+        sync_tolerance_ms: float | None = None,
+        sync_anchor: str | None = None,
     ) -> Path:
         """Export bag data to ML-friendly formats — the main bulk-export entry point.
 
@@ -1242,6 +1244,13 @@ class BagFrame:
                 write (a ``val`` split it no longer has), instead of raising.
                 Files under other names that no export wrote are never
                 removed.
+            sync_tolerance_ms: With ``sync``, the ``tolerance_ms`` of
+                :meth:`sync`: the largest time difference that counts as a
+                match. ``None`` is 50 for ``nearest``, no limit for the
+                other two.
+            sync_anchor: With ``sync``, the ``anchor`` of :meth:`sync`: the
+                exported topic whose messages are the rows. ``None`` picks
+                the one with the most messages.
 
         Returns:
             ``Path`` to the output directory.
@@ -1254,8 +1263,10 @@ class BagFrame:
                 written.
             ValueError: If ``preset`` is not known, ``split`` ratios don't
                 sum to ~1.0, ``split_strategy`` is unknown, the preset's
-                topic filter matches none of the bag's topics, or a random
-                split is asked to write ``lerobot`` or ``rlds``.
+                topic filter matches none of the bag's topics, a random
+                split is asked to write ``lerobot`` or ``rlds``, or
+                ``sync_tolerance_ms`` is negative or ``sync_anchor`` isn't
+                one of the synced topics.
             EarlierExportError: ``output`` holds an export of another
                 recording, a file this one would write that isn't the
                 earlier export's own, or files this one doesn't write, and
@@ -1265,8 +1276,9 @@ class BagFrame:
                 record holds; nothing is written.
             TopicNotFoundError: A topic isn't in the bag (also a
                 ``KeyError`` and a ``ValueError``); nothing is written.
-            EmptyExportError: None of the topics has a message in the
-                exported range (also a ``ValueError``); nothing is written.
+            EmptyExportError: None of the topics, or the anchor of a synced
+                table, has a message in the exported range (also a
+                ``ValueError``); nothing is written.
             ImportError: The format's optional dependency is missing
                 (``[all-exports]`` for zarr / rlds, ``[lerobot]`` on
                 Python 3.12+ for lerobot). Raised before anything is
@@ -1346,11 +1358,16 @@ class BagFrame:
             raise ValueError(f"Unknown sync method: {resolved['sync_method']}. Use {', '.join(SYNC_METHODS)}.")
         if split_strategy not in ("time", "stratified"):
             check_strategy(split_strategy, resolved["format"] if split else "parquet")
-        check_topics(self, action_topics or [])
+        if sync_tolerance_ms is not None:
+            sync_tolerance_ms = number("sync_tolerance_ms", sync_tolerance_ms)
+        check_topics(self, [*(action_topics or []), *([] if sync_anchor is None else [sync_anchor])])
         chosen = list(topic_names) if topic_names is not None else self.topic_names
         warn_unused(
-            resolved["format"], len({*chosen, *actions}), sync=bool(sync or sync_method),
-            synced=resolved["sync"], split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
+            resolved["format"], len({*chosen, *actions}), sync=bool(sync), synced=resolved["sync"],
+            sync_settings=[name for name, given in (
+                ("sync_method", sync_method), ("sync_tolerance_ms", sync_tolerance_ms), ("sync_anchor", sync_anchor),
+            ) if given is not None],
+            split_strategy=split_strategy if split is None else "time", task=task, action_topics=action_topics,
         )
 
         # Split path: compute splits, export each into its own subdir
@@ -1368,6 +1385,8 @@ class BagFrame:
                 task=task,
                 action_topics=action_topics or (),
                 overwrite=overwrite,
+                sync_tolerance_ms=sync_tolerance_ms,
+                sync_anchor=sync_anchor,
             )
 
         exporter = Exporter()
@@ -1381,6 +1400,8 @@ class BagFrame:
             downsample_hz=resolved["downsample_hz"],
             task=task,
             action_topics=action_topics or (),
+            sync_tolerance_ms=sync_tolerance_ms,
+            sync_anchor=sync_anchor,
             overwrite=overwrite,
         )
 

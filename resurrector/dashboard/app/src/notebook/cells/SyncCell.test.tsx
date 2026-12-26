@@ -20,6 +20,23 @@ it('explains an empty anchor and keeps the selection when a different topic is r
   expect(patch).toHaveBeenCalledWith({ topics: ['/a', '/c'], anchor: '/a' })
 })
 
+it('takes a method, an anchor and a tolerance, and puts back what isn’t one', () => {
+  const patch = vi.fn()
+  vi.spyOn(api, 'getSyncedData').mockReturnValue(new Promise(() => {}))
+  render(<SyncCell bagId={1} topics={['/a', '/b']} choices={[]} anchor="/a" toleranceMs={20}
+    messageCountFor={() => 1} onPatch={patch} />)
+  const tolerance = screen.getByLabelText('Tolerance (ms)') as HTMLInputElement
+  const type = (value: string) => { fireEvent.change(tolerance, { target: { value } }); fireEvent.blur(tolerance) }
+  fireEvent.change(screen.getByLabelText('Method'), { target: { value: 'interpolate' } })
+  fireEvent.change(screen.getByLabelText('Anchor'), { target: { value: '' } })
+  type('7.5')
+  type('')
+  expect(patch.mock.calls.map(([change]) => change)).toEqual(
+    [{ method: 'interpolate' }, { anchor: undefined }, { toleranceMs: 7.5 }, { toleranceMs: undefined }])
+  for (const wrong of ['soon', '-1', 'Infinity']) { type(wrong); expect(tolerance.value).toBe('20') }
+  expect(patch).toHaveBeenCalledTimes(4)
+})
+
 it('gives up on the rows it no longer needs', async () => {
   // Would catch: a request for every place the cursor rested, each one
   // running to its end on the server and the table jumping through them all.

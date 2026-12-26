@@ -658,7 +658,7 @@ class DatasetManager:
         they have no messages on any topic. ``about`` as in
         :meth:`Exporter._write`."""
         from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import NO_MESSAGES, Exporter, episode_names, skipped_by_bag
+        from resurrector.core.export import Exporter, episode_names, no_rows, skipped_by_bag, why_empty
 
         export_format = config.get("export_format", "parquet")
         action_topics = config.get("action_topics") or []
@@ -694,7 +694,9 @@ class DatasetManager:
             no_data = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
                 metadata=metadata, on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
-            return skipped_by_bag(episodes), no_data
+            why = {i: why_empty(no_rows(*episodes[i], settings["sync_anchor"] if synced else None), *episodes[i])
+                   for i in no_data}
+            return skipped_by_bag(episodes, why), no_data
 
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
@@ -715,10 +717,11 @@ class DatasetManager:
                 folder.rmdir()
                 logger.warning("%s Skipping that bag.", e)
                 empty[i] = e
-                left_out[i] = dict.fromkeys(topics, NO_MESSAGES)
+                left_out[i] = why_empty(e, bf, topics)
         if empty and len(empty) == len(episodes):
             topics = sorted({t for e in empty.values() for t in e.topics})
-            raise EmptyExportError(topics, f"any of the {len(episodes)} bags")
+            anchor = next((e.anchor for e in empty.values() if e.anchor), None)
+            raise EmptyExportError(topics, f"any of the {len(episodes)} bags", anchor)
         return skipped_by_bag(episodes, left_out), list(empty)
 
     def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:

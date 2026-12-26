@@ -837,7 +837,9 @@ class Exporter:
                 is written.
             ImportError: The format's optional dependency is missing.
                 Raised before ``output_dir`` is created.
-            ValueError: For unknown format strings.
+            ValueError: For unknown format strings, a negative
+                ``sync_tolerance_ms``, or a ``sync_anchor`` that isn't one of
+                the synced topics.
             TopicNotFoundError: A topic isn't in the bag (also a
                 ``KeyError`` and a ``ValueError``). Raised before anything
                 is written.
@@ -871,6 +873,7 @@ class Exporter:
         topics = check_export(bag_frame, topics, format, settings["downsample_hz"],
                               anchor=settings["sync_anchor"] if settings["sync"] else None)
         topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
+        check_anchor(settings.get("sync_anchor"), topics, format, settings["sync"])
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
@@ -936,7 +939,7 @@ class Exporter:
                 bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
             ))
             if chunks is None:
-                raise EmptyExportError(topics, bag_label(bag_frame))
+                raise no_rows(bag_frame, topics, sync_anchor)
             self._stream_dataframe_chunks(chunks, format, folder, "synced")
             return topics_without_messages(bag_frame, topics)
 
@@ -1325,6 +1328,12 @@ def check_export(
     return list(dict.fromkeys(topics))
 
 
+def check_anchor(anchor: str | None, topics: Sequence[str], format: str, sync: bool) -> None:
+    """Raise for an ``anchor`` that a synced table of ``topics`` can't have."""
+    if anchor is not None and sync and format != "lerobot" and len(topics) > 1 and anchor not in topics:
+        raise ValueError(f"The anchor {anchor} isn't one of the synced topics: {', '.join(topics)}.")
+
+
 def check_times(start, end, duration_sec: float) -> None:
     """Refuse a negative ``time_slice`` time, as the reports and the agent
     tools do: ``-1`` for "the last second" would export the whole bag."""
@@ -1369,20 +1378,23 @@ def with_action_topics(
 
 
 def warn_unused(
-    format: str, n_topics: int, *, sync: bool, synced: bool = True, split_strategy: str = "time",
-    task: str | None = None, action_topics: Sequence[str] | None = None, version_bags: Sequence[str] | None = None,
+    format: str, n_topics: int, *, sync: bool, synced: bool = True, sync_settings: Sequence[str] = (),
+    split_strategy: str = "time", task: str | None = None, action_topics: Sequence[str] | None = None,
+    version_bags: Sequence[str] | None = None,
 ) -> None:
     """One warning for the export options given that an export of ``n_topics``
-    topics doesn't use. For a dataset version, ``version_bags`` are its bags
+    topics doesn't use. ``sync_settings`` names the settings of a sync that
+    were given. For a dataset version, ``version_bags`` are its bags
     with fewer than two topics, and ``n_topics`` is the most a bag has."""
     unused = []
     if format not in ("lerobot", "rlds"):
         unused += [f"{name} only applies to the lerobot and rlds formats"
                    for name, value in (("task", task), ("action_topics", action_topics)) if value]
+    sync = sync or bool(sync_settings)
     if sync and format == "lerobot":
         unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
     elif sync and not synced:
-        unused.append("sync_method only applies with sync=True")
+        unused += [f"{name} only applies with sync=True" for name in sync_settings]
     elif sync and n_topics == 1:  # with none, the export fails and says that
         unused.append("sync needs two topics or more")
     elif sync and version_bags:
@@ -1497,6 +1509,22 @@ NO_MESSAGES = "no messages"
 
 def topics_without_messages(bag_frame, topics: Sequence[str]) -> dict[str, str]:
     return {t: NO_MESSAGES for t in topics if not bag_frame[t].message_count}
+
+
+def no_rows(bag_frame, topics: Sequence[str], anchor: str | None = None) -> EmptyExportError:
+    """The error for an export without a row, which names the ``anchor`` of
+    a synced table when only that has no messages."""
+    empty = topics_without_messages(bag_frame, topics)
+    only_anchor = anchor in empty and len(empty) < len(topics)
+    return EmptyExportError(topics, bag_label(bag_frame), anchor if only_anchor else None)
+
+
+def why_empty(e: EmptyExportError, bag_frame, topics: Sequence[str]) -> dict[str, str]:
+    """The topics that part of an export (a bag, a split) left out when it
+    raised ``e``, each with the reason."""
+    if e.anchor is None:
+        return dict.fromkeys(topics, NO_MESSAGES)
+    return {**dict.fromkeys(topics, f"{NO_MESSAGES} on the anchor {e.anchor}"), **topics_without_messages(bag_frame, topics)}
 
 
 def skipped_topics(empty: Iterable[str] | Mapping[str, str], **where) -> list[dict[str, str]]:

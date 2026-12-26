@@ -705,6 +705,8 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
+With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). The dashboard's export dialogs have the same three.
+
 `resurrector export run.mcap -t /imu/data -f hdf5 -o out` does the same from a terminal, and `--start 10s --end 1min` (or `bf.time_slice("10s", "1min").export(...)`) exports a part of the bag.
 
 Every topic you name must be in the bag; an unknown one fails the export before anything is written, with the bag's topic list in the message. A topic with no messages (in the bag, or in the exported time range) gets no file in any format (with `--sync`, no values in the table), with a warning, and an export whose topics are all empty (with `--sync`, whose synced table has no rows) fails instead of reporting success.

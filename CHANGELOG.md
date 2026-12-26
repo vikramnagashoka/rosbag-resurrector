@@ -215,8 +215,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - Derived series follow the zoom and can be removed. The Explorer's address
   keeps the topic and the zoom, and a drag on the message ribbon zooms. A
   zoom in value stays when you add a bookmark.
-- The notebook's sync cell has method, tolerance and anchor controls, and
-  the cursor moves its table. The Library search is on the notebook too.
+- Method, tolerance and anchor can be set wherever topics are aligned: the
+  notebook's sync cell, whose table follows the cursor, the Explorer's Sync
+  tab, the export dialogs and a dataset's new version. The Library search is
+  on the notebook too.
 - A page that can't load says why: the file moved, another program has the
   index open, the dashboard stopped. Pages keep answering during a long
   scan, export or explanation.
@@ -251,6 +253,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 ### Exports and datasets
 
 - RLDS exports hold one episode per bag and keep each field's type.
+- `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation.
