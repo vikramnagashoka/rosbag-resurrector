@@ -562,6 +562,40 @@ test.describe('Notebook', () => {
     await expect(why).toHaveCSS('border-top-color', 'rgb(176, 74, 58)')
   })
 
+  test('a bag’s name of one long word stays in its place', async ({ page }) => {
+    // Would catch: an uploaded bag, in a folder named with 32 letters, running
+    // out of the rail, the header, the bag picker and the bridge page.
+    const long = 'a9f3'.repeat(20)
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const bags = await (await route.fetch()).json() as { id: number }[]
+      await route.fulfill({ json: bags.map(b => b.id === bag.id ? { ...b, label: `${long}/run.mcap` } : b) })
+    })
+    const names = page.getByText(long).locator('visible=true')
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      for (const path of [`/n/nb-bag-${bag.id}`, '/n/bridge', 'the bag picker']) {
+        if (path.startsWith('/')) await page.goto(path)
+        else {
+          await page.goto('/n')
+          await page.locator('.nb-new-btn').click()
+          await page.getByRole('menuitem', { name: /New notebook/ }).click()
+          await expect(page.locator('.nb-bagpick-name', { hasText: long })).toBeVisible()
+        }
+        await expect(names.first()).toBeVisible()
+        const cut = await names.evaluateAll(all => all.filter(el => {
+          const text = document.createRange()
+          text.selectNodeContents(el)
+          let edge = innerWidth
+          for (let e: Element | null = el; e; e = e.parentElement) {
+            if (getComputedStyle(e).overflowX !== 'visible') edge = Math.min(edge, e.getBoundingClientRect().right)
+          }
+          return text.getBoundingClientRect().right > edge + 1
+        }).map(el => el.className))
+        expect(cut, `${path} at ${width}`).toEqual([])
+      }
+    }
+  })
+
   test('an uploaded bag gets one notebook, in view, and says which file was refused', async ({ page, request }) => {
     // Would catch: two entries for one upload, the open one far down the
     // rail, and "it isn't an MCAP file" without the file's name.

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { capabilitiesFor } from '../src/exportPresetFixtures'
+import { listBags } from './knownBag'
 
 // Visual regression tests — full-page screenshots compared against
 // committed baselines. Run `bun --bun run e2e:update-snapshots` after
@@ -12,6 +13,15 @@ import { capabilitiesFor } from '../src/exportPresetFixtures'
 // on interaction tests for those.
 //
 // Each test names the regression class it'd catch. Keep the annotation.
+
+// The bags run-dashboard.sh indexed. Other specs upload and scan more.
+const FIRST = /(?<!\/uploads\/.*)\/(scene_demo|scene_run_b|undecodable_demo)\.mcap$/
+
+test.beforeAll(async ({ request }) => {
+  for (const b of await listBags(request)) {
+    if (!FIRST.test(b.path)) expect((await request.delete(`/api/bags/${b.id}`)).ok()).toBe(true)
+  }
+})
 
 test.describe('Visual baselines', () => {
   test('Help page renders the full content card layout', async ({ page }) => {
@@ -30,9 +40,7 @@ test.describe('Visual baselines', () => {
     // health-badge color/contrast changes. The demo bag is fixed so
     // every field (name, size, msg count, duration) is deterministic.
     await page.goto('/classic')
-    // .first() — the shared hermetic index can hold more than one scene_demo
-    // (other specs upload/scan), so don't assume a unique match.
-    await expect(page.getByText(/scene_demo\.mcap/).first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('scene_demo.mcap')).toBeVisible({ timeout: 10_000 })
     await page.waitForLoadState('networkidle')
     await expect(page).toHaveScreenshot('library-with-demo-bag.png', {
       fullPage: true,
