@@ -1370,15 +1370,17 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
 
 
 def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None]:
-    """The topic's median interval over the whole bag, which health_check judges gaps by too, and
+    """The interval the topic was sent at, by the whole bag, which health_check judges gaps by too, and
     the rate to expect. Of messages that come a few at once: that between two sends, and the average."""
-    import statistics
-
+    from resurrector.ingest.health_check import sent_every, typical_interval
     from resurrector.ingest.parser import between_sends
 
     intervals = bf._parser.intervals_ns(info.name)
+    sent, sure = sent_every(intervals) or (0.0, False)
+    if sure:
+        return sent, 1e9 / sent
     sends = between_sends(intervals)
-    middle = float(statistics.median(sends.tolist() or [0]))
+    middle = typical_interval(sends)
     average = info.frequency_hz or None
     if middle > 0:
         return middle, 1e9 / middle if len(sends) == len(intervals) else average

@@ -511,7 +511,8 @@ class TestTypicalTiming:
         t = silent(every(200, 60), 20, 35).tolist()
         bag = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
         want = {"/a": (5_000_000.0, 12.0)} if kind in ("chunked", "uncompressed") else {}
-        assert parse_bag(bag).typical_timing() == want  # no index: the pass itself finds it
+        got = {t: (np.median(ns), np.median(size)) for t, (ns, size) in parse_bag(bag).sampled_timing().items()}
+        assert got == want  # no index: the pass itself finds it
 
     def test_a_topic_that_starts_slow_is_judged_by_its_usual_rate(self, tmp_path):
         """Would catch: the first 1,024 intervals taken for the whole topic: a
@@ -580,8 +581,8 @@ class TestTimeSlices:
         parser = sliceable._parser
         got = list(parser.iter_timing(lo, hi))
         assert got == [m for m in parser.iter_timing() if lo <= m[1] < hi] and got
-        if typical := parser.typical_timing(lo, hi):
-            assert {t: ns for t, (ns, _) in typical.items()} == dict.fromkeys(
+        if sampled := parser.sampled_timing(lo, hi):
+            assert {t: np.median(ns) for t, (ns, _) in sampled.items()} == dict.fromkeys(
                 ("/ref", "/late", "/died", "/faster"), 10_000_000.0)
 
 
@@ -820,8 +821,9 @@ class TestTimesThatCantBeRight:
 
     def test_one_time_for_every_message(self):
         r = self.of({"/a": np.full(1000, T0), "/few": np.full(3, T0)})
-        (issue,) = r.issues
+        issue, few = r.issues
         assert issue.severity is Severity.ERROR and issue.topic == "/a" and r.score < 100
+        assert few.topic is None and few.message.endswith("too few to check the rate, gaps and start: /few (3)")
         assert issue.message == "All 1000 messages have the same log time, so their rate and gaps can't be checked"
         assert "clock stood still" in r.recommendations[0]
         both = self.of({"/a": np.concatenate([np.zeros(5, np.int64), np.full(1000, T0)])})

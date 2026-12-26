@@ -1046,22 +1046,20 @@ class BagFrame:
         if cached is not None:
             return cached
 
-        # The median interval and size of the bigger topics, from the index;
-        # a smaller one is judged by the median of all its messages.
-        typical = self._parser.typical_timing(self._start_ns, self._end_ns)
+        # The usual interval and size of the bigger topics, from the index;
+        # a smaller one is judged by all its messages.
+        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns)
         states: dict[str, TopicHealthState] = {}
         for ti, whole in zip(self.metadata.topics, self._recorded.topics):
-            interval_ns, size = typical.get(ti.name, (None, None))
-            if ti.message_count <= EXACT_MESSAGES:
-                interval_ns = size = None
             # Without an index nobody knows when the topic began: then don't claim it's late.
-            states[ti.name] = TopicHealthState(
-                interval_ns=interval_ns, typical_size=size,
+            state = states[ti.name] = TopicHealthState(
                 runs_before=self._start_ns is not None and (
                     whole.first_time_ns is None or whole.first_time_ns < self._start_ns),
                 runs_after=self._end_ns is not None and (
                     whole.last_time_ns is None or whole.last_time_ns >= self._end_ns),
             )
+            if ti.name in sampled and ti.message_count > EXACT_MESSAGES:
+                state.judge_by(*sampled[ti.name])
 
         # Timestamps, sizes and header.stamp only, so payloads are never read.
         seen = 0

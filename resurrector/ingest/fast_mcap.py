@@ -561,7 +561,7 @@ def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return times
 
 
-# How much of the index :func:`typical_timing` reads: this many runs of
+# How much of the index :func:`sampled_timing` reads: this many runs of
 # consecutive chunks, evenly spread over the recording (every chunk when
 # there are no more than that). And how much it keeps: this many intervals
 # in all, shared between the topics and runs, each run's first ones. (Every
@@ -572,20 +572,6 @@ _SAMPLE_TOTAL = 2 ** 18
 _SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
 
 
-def typical_timing(
-    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
-) -> dict[str, tuple[float, float]]:
-    """``{topic: (median interval in ns, median payload size)}`` of :func:`sampled_timing`.
-
-    A topic's messages can be judged against its usual rate from the first
-    one on, without a pass over the messages to learn that rate.
-    """
-    import numpy as np
-
-    return {topic: (float(np.median(d)), float(np.median(sizes)))
-            for topic, (d, sizes) in sampled_timing(f, summary, start_time, end_time).items()}
-
-
 def sampled_timing(
     f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
 ) -> dict[str, tuple]:
@@ -593,7 +579,8 @@ def sampled_timing(
     message indexes of up to 256 chunks spread over the recording, or over
     its messages in ``[start_time, end_time)``. A topic with too few messages
     in the sampled chunks is left out, and so is every topic when the index
-    can't be read.
+    can't be read. So a topic's messages can be judged against its usual rate
+    from the first one on, without a pass over them to learn that rate.
     """
     import numpy as np
 

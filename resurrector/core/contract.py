@@ -31,7 +31,7 @@ from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
 from resurrector.core.streaming import silence_from
 from resurrector.core.units import at_most
-from resurrector.ingest.health_check import HealthConfig, _is_latched
+from resurrector.ingest.health_check import HealthConfig, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
 
 # Default rate tolerance when inferring: widen the observed [min,max] by ±20%
@@ -286,6 +286,7 @@ def infer_contract(
     per_bag_topics: list[dict[str, tuple[str, float | None, float]]] = []
     per_bag_frames: list[set[str]] = []
     left_out: dict[str, None] = {}
+    lossy: dict[str, str] = {}
     for p in paths:
         parser = parse_bag(p)
         parser.read_through()
@@ -293,6 +294,8 @@ def infer_contract(
             ti.name: (ti.types, hz := typical_rate_hz(ti), _rate_while_sending(parser, ti) if hz else 0.0)
             for ti in parser.get_metadata().topics if ti.message_count > 0
         })
+        lossy.update({ti.name: p.name for ti in parser.get_metadata().topics
+                      if typical_rate_hz(ti) and (sent := sent_every(parser.intervals_ns(ti.name))) and sent[1]})
         per_bag_frames.append(_discover_tf_frames(parser))
         left_out.update(dict.fromkeys(tf_left_out(parser.get_metadata().topics)))
 
@@ -319,6 +322,9 @@ def infer_contract(
                              f"without them. Its range takes in both; raise its rate_hz min for such a bag to fail.")
             tc.min_rate_hz = max(0.0, lo * (1 - rate_tolerance))
             tc.max_rate_hz = hi * (1 + rate_tolerance)
+        if name in lossy:
+            notes.append(f"{name} lost much of its messages in {lossy[name]} (see its health), so its range is that of "
+                         f"what is left. Leave the bag out, or raise the range to the rate the topic is sent at.")
         topics[name] = tc
 
     return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes)

@@ -94,7 +94,8 @@ def test_block_edges_change_nothing(seed):
     )
     first, last = int(t[0]), int(t[-1])
     bulk = HealthChecker(config).run_all_checks({"/a": t}, {"/a": sizes}, first, last)
-    state = TopicHealthState(interval_ns=float(np.median(np.diff(t))), typical_size=100.0)
+    state = TopicHealthState()
+    state.judge_by(np.diff(t).astype(float), sizes)
     for time, size in zip(t.tolist(), sizes.tolist()):
         update_state(state, "/a", time, size, config)
     assert HealthChecker(config).run_streaming({"/a": state}, first, last) == bulk

@@ -677,17 +677,17 @@ class MCAPParser:
             parts = fast_mcap.damaged_parts(f, _summary(f, _reader(f)), progress)
         return parts[0].together_with(parts[1:]) if parts else found
 
-    def typical_timing(
+    def sampled_timing(
         self, start_time_ns: int | None = None, end_time_ns: int | None = None,
-    ) -> dict[str, tuple[float, float]]:
-        """``{topic: (median interval in ns, median payload size)}`` from a
-        sample of the message index (no messages are read). Topics with few
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """``{topic: (intervals in ns, payload sizes)}``, a sample of the whole
+        recording from the message index (no messages are read). Topics with few
         messages in the sample, and files without an index, are left out."""
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
             if not fast_mcap.can_read(summary):
                 return {}
-            return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
+            return fast_mcap.sampled_timing(f, summary, start_time_ns, end_time_ns)
 
     def intervals_ns(self, topic: str) -> np.ndarray:
         """The intervals between messages of ``topic`` over the whole bag: all of
