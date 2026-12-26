@@ -183,8 +183,6 @@ class TopicView:
         # shares one dict with every view it hands out.
         self._counted: dict[str, TopicInfo] = {}
         self._cached_df: pl.DataFrame | None = None
-        # The topics a sync or export reads one by one, this one among them.
-        self._together: frozenset[str] = frozenset()
 
     @property
     def _info(self) -> TopicInfo:
@@ -438,7 +436,7 @@ class TopicView:
         if undecodable := parser.undecodable_topics([self._topic_name]):
             raise UndecodableTopicError(undecodable)
         rows = parser.iter_rows(topics=[self._topic_name], start_time_ns=self._start_time_ns,
-                                end_time_ns=self._end_time_ns, together=self._together)
+                                end_time_ns=self._end_time_ns)
         with contextlib.closing(rows):
             with peeking():  # what fails to decode before the page isn't on it
                 next(itertools.islice(rows, offset, offset), None)
@@ -455,7 +453,6 @@ class TopicView:
             start_time_ns=self._start_time_ns,
             end_time_ns=self._end_time_ns,
             left=found,
-            together=self._together,
         )
 
         def frame() -> pl.DataFrame:

@@ -446,7 +446,6 @@ class MCAPParser:
         start_time_ns: int | None,
         end_time_ns: int | None,
         prefix_for: Callable[[Any, Any], int | None] | None = None,
-        together: Iterable[str] = (),
     ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int, int]]:
         """``(channel, schema, log_time, sequence, data, size, data_offset, publish_time)``
         per message, in log-time order: the fast indexed reader when the
@@ -457,9 +456,6 @@ class MCAPParser:
         channel's caller needs; the fast reader then may cut ``data`` to
         that (``size`` stays the full length, ``data_offset`` is where the
         payload starts in the file, -1 if it can't be re-read from there).
-
-        ``together`` names the topics a caller reads one after another, this
-        one among them; see :func:`fast_mcap.iter_raw`.
         """
         if isinstance(topics, str):
             topics = [topics]
@@ -479,7 +475,7 @@ class MCAPParser:
                 try:
                     for m in fast_mcap.iter_raw(
                         f, summary, _channel_ids(summary, topics), start_time_ns, end_time_ns,
-                        prefix or None, _channel_ids(summary, together),
+                        prefix or None,
                     ):
                         channel, schema = info[m.channel_id]
                         yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
@@ -773,7 +769,6 @@ class MCAPParser:
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
         left: "LeftOut | None" = None,
-        together: Iterable[str] = (),
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield ``(topic, row)``: the flat row ``iter_chunks`` builds a frame from.
 
@@ -783,7 +778,7 @@ class MCAPParser:
         dict, which is most of what makes ``iter_chunks`` fast.
 
         ``left`` collects what the rows leave out of the messages, for a read
-        of one topic. ``together`` as in :meth:`_raw`.
+        of one topic.
 
         A message that doesn't decode is its timestamp alone. Raises
         :class:`~resurrector.core.exceptions.DecodeFailedError` at the end
@@ -798,7 +793,7 @@ class MCAPParser:
         fd = -1
         try:
             for channel, schema, log_time, _seq, data, size, offset, _ in self._raw(
-                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix, together=together,
+                topics, start_time_ns, end_time_ns, prefix_for=_row_prefix,
             ):
                 maker = makers.get(channel.id)
                 if maker is None:

@@ -111,10 +111,11 @@ def test_a_damaged_chunk_is_an_error_that_says_where(tmp_path, compression):
     """Would have caught: wrong values, a health score of 100."""
     path = write_bag(tmp_path / "run.mcap", compression=compression)
     first, last = damage(path)
-    reads = [BagFrame(path).health_report, BagFrame(path)["/a"].to_polars]
-    if compression == CompressionType.NONE:
-        reads.pop()  # one topic of an uncompressed chunk is read without the rest, so it can't be checked
-    for read in reads:
+    sec = (first + last) / 2
+    # The damaged message is one of /a's, or the read is of /b alone.
+    for read in (BagFrame(path).health_report, BagFrame(path)["/a"].to_polars, BagFrame(path)["/b"].to_polars,
+                 BagFrame(path).time_slice(sec, sec + 0.01)["/a"].to_polars,
+                 lambda: list(BagFrame(path)["/b"].iter_messages())):
         with pytest.raises(DamagedBagError) as e:
             read()
         assert first - 0.001 <= e.value.start_sec <= first and last <= e.value.end_sec <= last + 0.001
@@ -149,13 +150,26 @@ def test_an_export_checks_each_chunk_once(tmp_path, monkeypatch):
     path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
     passes = []
     monkeypatch.setattr(fast_mcap, "zlib", SimpleNamespace(
-        crc32=lambda data: passes.append(1) or zlib.crc32(data)))
+        crc32=lambda data, start=0: passes.append(1) or zlib.crc32(data, start)))
     bf = BagFrame(path)
     bf.export(format="csv", output=str(tmp_path / "all"))
     assert len(passes) == len(summary(path).chunk_indexes) > 3
     passes.clear()
     BagFrame(path).export(["/b"], format="csv", output=str(tmp_path / "one"))
-    assert not passes  # the documented limit: it would mean reading /a too
+    assert not passes  # the same file, checked already
+    os.utime(path, (1, 1))
+    BagFrame(path).export(["/b"], format="csv", output=str(tmp_path / "again"))
+    assert len(passes) == len(summary(path).chunk_indexes)
+
+
+def test_a_chunk_is_checked_a_piece_at_a_time(tmp_path, monkeypatch):
+    """Would catch: a bag in one uncompressed chunk of gigabytes, held in memory to read its IMU."""
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
+    monkeypatch.setattr(fast_mcap, "_PIECE", 1000)
+    longest = []
+    monkeypatch.setattr(fast_mcap, "zlib", SimpleNamespace(
+        crc32=lambda data, start=0: longest.append(len(data)) or zlib.crc32(data, start)))
+    assert len(BagFrame(path)["/b"].to_polars()) and max(longest) == 1000
 
 
 @pytest.mark.parametrize("compression", CODECS)

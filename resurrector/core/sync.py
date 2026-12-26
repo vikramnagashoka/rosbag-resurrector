@@ -176,10 +176,7 @@ _COLUMNS_PROBE = 20
 
 def views_of(bag, topics: Iterable[str]) -> dict[str, "TopicView"]:
     """The ``topic_views`` argument for some of a bag's (or time slice's) topics."""
-    views = {name: bag[name] for name in topic_list(topics, may_be_empty=True)}
-    for view in views.values():
-        view._together = frozenset(views)  # so that a bag read whole is checked for damage
-    return views
+    return {name: bag[name] for name in topic_list(topics, may_be_empty=True)}
 
 
 def synchronize(

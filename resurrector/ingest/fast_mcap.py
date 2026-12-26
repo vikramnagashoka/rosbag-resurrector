@@ -28,14 +28,12 @@ headers (:func:`_find_chunks`): the mcap reader would hold every message of the
 topic to sort them. Chunks without a message index and unknown compression are
 left to the mcap reader, which is bounded there: :func:`can_read` is False.
 
-Damage: a chunk whose every message is wanted is checked against the CRC its
-writer stored, also when only record headers are needed (health checks). So is
-a compressed chunk read for some topics, since it's decompressed whole, and an
-uncompressed one whose topics are all read one by one (an export, a sync), once.
-That costs one crc32 pass over the data. Two cases go unchecked: some topics of an
-uncompressed chunk, where the check would mean reading the other topics too
-(a camera's megabytes for an IMU's kilobytes: 5 times as long), and chunks
-without a CRC, which is how rosbag2 records by default. The messages read from one of those
+Damage: every chunk is checked against the CRC its writer stored, also when
+only some topics or record headers are needed. That costs one crc32 pass over
+the data; an uncompressed chunk, whose other topics would not be read at all, is
+checked the first time only (an IMU beside a camera, 1.5 GB: 0.1 s more, 0.2 s
+from disk). Chunks without a CRC, which is how rosbag2 records by default, go
+unchecked. The messages read from one of those
 are compared with its message index, which holds each one's time, place and channel a second
 time (:func:`_agree`): none goes missing or changes its time without a word, and only a changed
 value inside a message can't be seen. A chunk that fails its CRC, doesn't parse or lost a
@@ -83,6 +81,7 @@ _Entry = tuple
 _TIME, _CID = itemgetter(0), itemgetter(2)
 
 # A record is read only up to its prefix when that saves more than this.
+_PIECE = 1 << 20  # bytes a CRC is taken over at a time
 _PREFIX_SLACK = 4096
 
 _MAGIC_SIZE = 8           # before the first record and after the last
@@ -334,7 +333,6 @@ def iter_raw(
     start_time: int | None = None,
     end_time: int | None = None,
     prefix: dict[int, int] | None = None,
-    together: Iterable[int] = (),
 ) -> Iterator[RawMessage]:
     """Yield the messages of ``channel_ids`` (all if None) in log-time order.
 
@@ -348,12 +346,8 @@ def iter_raw(
     length and ``data_offset`` says where to re-read it): a camera frame
     costs a header read instead of a megabyte copy when only its metadata
     is wanted. ``{cid: 0}`` reads nothing past the record header.
-
-    ``together`` names the channels that this read and others like it get
-    through one by one (an export of every topic). A chunk that holds no
-    other is then checked against its CRC by the first of them.
     """
-    for e in _iterate(f, summary, channel_ids, start_time, end_time, prefix, together=frozenset(together)):
+    for e in _iterate(f, summary, channel_ids, start_time, end_time, prefix):
         yield RawMessage(e[2], e[3], e[0], e[4], e[5], e[6], e[7])
 
 
@@ -368,7 +362,7 @@ def iter_file_order(
 
 
 def _iterate(
-    f, summary, channel_ids, start_time, end_time, prefix, file_order=False, together: frozenset = frozenset(),
+    f, summary, channel_ids, start_time, end_time, prefix, file_order=False,
 ) -> Iterator[_Entry]:
     if not can_read(summary):
         raise ValueError("file has no usable message index; use the mcap reader")
@@ -395,11 +389,9 @@ def _iterate(
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
 
     def load(ci) -> list[_Entry]:
-        check = (bool(together) and ci.compression == "" and ci.chunk_start_offset not in checked
-                 and together.issuperset(ci.message_index_offsets))
-        entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order, check)
-        if check:
-            checked.add(ci.chunk_start_offset)
+        entries = _read_chunk(fd, ci, wanted, start_time, end_time, prefix, not file_order,
+                              ci.chunk_start_offset in checked)
+        checked.add(ci.chunk_start_offset)
         return entries
 
     def read(idx: int) -> list[_Entry]:
@@ -730,14 +722,14 @@ def _merge(chunks: list, read) -> Iterator[_Entry]:
             heapq.heappush(heap, (e[0], offset, e[1], entries, k))
 
 
-def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True, check=False) -> list[_Entry]:
+def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=True, checked=False) -> list[_Entry]:
     """One chunk's wanted messages, by (log_time, position), or by position if not ``sort``.
 
     Raises :class:`_BadChunk` when its bytes are damaged, and
     :class:`_BadTime` when a wanted message's log time is past
     :data:`TIME_LIMIT`."""
     try:
-        entries = _chunk_entries(fd, ci, wanted, prefix, check)
+        entries = _chunk_entries(fd, ci, wanted, prefix, checked)
     except (OSError, MemoryError):
         raise
     except Exception as e:  # each decompressor has its own error types
@@ -758,9 +750,9 @@ def _read_chunk(fd: int, ci, wanted, start_time, end_time, prefix=None, sort=Tru
     return entries
 
 
-def _chunk_entries(fd: int, ci, wanted, prefix=None, check=False) -> list[_Entry]:
-    """One chunk's wanted messages, in no particular order. ``check`` reads
-    all of a chunk that has a CRC, whatever is wanted of it."""
+def _chunk_entries(fd: int, ci, wanted, prefix=None, checked=False) -> list[_Entry]:
+    """One chunk's wanted messages, in no particular order. ``checked``: an
+    earlier read compared the chunk with its CRC, so this one needn't read all of it."""
     if isinstance(ci, _Span):
         return _span_entries(fd, ci, wanted, prefix)
     compression = ci.compression
@@ -769,8 +761,9 @@ def _chunk_entries(fd: int, ci, wanted, prefix=None, check=False) -> list[_Entry
     in_chunk = ci.message_index_offsets
     partial = wanted is not None and not wanted.issuperset(in_chunk)
 
-    if (compression == "" and (partial or (prefix and not _chunk_crc(fd, ci)))
-            and not (check and _chunk_crc(fd, ci))):
+    if compression == "" and (partial or prefix):
+        if not checked:
+            _check_whole(fd, ci, records_at)
         mine = wanted if wanted is not None else frozenset(in_chunk)
         try:
             return _read_indexed_uncompressed(fd, ci, records_at, mine, prefix)
@@ -875,9 +868,24 @@ def _span_entries(fd: int, span: _Span, wanted, prefix=None) -> list[_Entry]:
     return out
 
 
-def _chunk_crc(fd: int, ci) -> int:
-    """The CRC a chunk record stores for its uncompressed records (0: none)."""
-    return _CHUNK_CRC.unpack(os.pread(fd, _CHUNK_CRC.size, ci.chunk_start_offset + _CHUNK_CRC_AT))[0]
+def _check_whole(fd: int, ci, records_at: int) -> None:
+    """Compare an uncompressed chunk with its index entry and its CRC, if it has
+    one, a piece at a time: it can be larger than memory, and few of its
+    messages may be wanted."""
+    head = os.pread(fd, _RECORD.size + _CHUNK.size, ci.chunk_start_offset)
+    if len(head) < _RECORD.size + _CHUNK.size or head[0] != _OP_CHUNK:
+        raise _Unreadable("the index points at something else")
+    _, _, size, want, _ = _CHUNK.unpack_from(head, _RECORD.size)
+    if size != ci.uncompressed_size:
+        raise _Unreadable("it hasn't the size its index says")
+    crc, at, end = 0, records_at, records_at + size
+    while want and at < end:
+        piece = os.pread(fd, min(_PIECE, end - at), at)
+        if not piece:
+            raise _Unreadable("it is cut short")
+        crc, at = zlib.crc32(piece, crc), at + len(piece)
+    if crc != want:
+        raise _Unreadable("its checksum doesn't match")
 
 
 def _scan(records: memoryview, wanted, records_at: int | None = None) -> list[_Entry]:
