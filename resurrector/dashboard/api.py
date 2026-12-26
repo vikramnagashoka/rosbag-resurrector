@@ -24,7 +24,7 @@ logger = logging.getLogger("resurrector.dashboard.api")
 import duckdb
 import numpy as np
 import polars as pl
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -57,6 +57,7 @@ from resurrector.core.paths import (
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
 from resurrector.dashboard.docs_page import add_docs
+from resurrector.dashboard.known_names import fields, only_known_names
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
@@ -68,6 +69,7 @@ app = FastAPI(
     description="Interactive dashboard for rosbag analysis",
     version=__version__,
     docs_url=None, redoc_url=None,
+    dependencies=[Depends(only_known_names)],
 )
 add_docs(app)
 
@@ -492,7 +494,7 @@ def generate_demo_bag_api(payload: dict[str, Any] | None = None) -> dict[str, An
 
     Returns the indexed bag's id + path.
     """
-    payload = payload or {}
+    payload = fields(payload, "name", "duration_sec")
     name = str(payload.get("name", f"demo_{int(__import__('time').time())}")).strip()
     try:
         duration_sec = float(payload.get("duration_sec", 5.0))
@@ -829,6 +831,19 @@ _THUMB_SUBROUTE = "/thumbnail"
 def _topic_called(bag: dict[str, Any], name: str) -> str:
     """The topic that ``/topics/{name}`` asks for: the one with this name, else the one with a / before it."""
     return name if name.startswith("/") or any(t["name"] == name for t in bag["topics"]) else "/" + name
+
+
+def _topics_asked(bag: dict[str, Any], names: str) -> list[str]:
+    """The topics in a list with commas. A topic that isn't from ROS can have one in its name."""
+    parts, found = names.split(","), []
+    whole = {t["name"] for t in bag["topics"] if "," in t["name"]}
+    while parts:
+        n = next((n for n in range(len(parts), 1, -1) if ",".join(parts[:n]).strip() in whole), 1) if whole else 1
+        found.append(",".join(parts[:n]).strip())
+        parts = parts[n:]
+    if not any(found):
+        raise HTTPException(400, "Name at least one topic, separated by commas.")
+    return [name for name in found if name]
 
 
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}")
@@ -1245,9 +1260,7 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
-    topic_list = [t.strip() for t in topics.split(",") if t.strip()]
-    if not topic_list:
-        raise HTTPException(400, "Name at least one topic, separated by commas.")
+    topic_list = _topics_asked(bag, topics)
     if anchor is not None and anchor not in topic_list:
         raise HTTPException(400, "Choose an anchor from the selected topics.")
 
@@ -1552,7 +1565,7 @@ def load_decoders_api(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     from resurrector.ingest.custom_decoders import load_decoders, loaded_paths
 
-    raw = str((payload or {}).get("path") or "").strip()
+    raw = str(fields(payload, "path").get("path") or "").strip()
     if not raw:
         raise HTTPException(400, "'path' is required: a folder of .msg files")
     target = _validate_path(raw, validate_definitions_path)
@@ -1628,7 +1641,7 @@ def export_bag(
 
     from resurrector.core.bag_frame import BagFrame
     bf = BagFrame(bag["path"])
-    topic_list = [t.strip() for t in topics.split(",")] if topics else None
+    topic_list = _topics_asked(bag, topics) if topics else None
     try:
         with _core_notes() as said:
             output_path = bf.export(
@@ -1959,8 +1972,7 @@ def submit_scan_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     from resurrector.core.jobs import get_job_manager
 
-    payload = payload or {}
-    path = payload.get("path")
+    path = fields(payload, "path").get("path")
     if not path:
         raise HTTPException(400, "'path' is required")
     # Checked up front so a bad path fails the request, not silently the job.
@@ -2378,6 +2390,7 @@ def create_annotation_api(
     ``t_sec``. Annotations show up as Plotly markers on the Explorer page
     and persist across reloads.
     """
+    fields(payload, "text", "t_sec", "timestamp_ns", "topic")
     if "text" not in payload or not ("timestamp_ns" in payload or "t_sec" in payload):
         raise HTTPException(400, "Body must include 'text' and 't_sec' (or 'timestamp_ns')")
     text = str(payload["text"]).strip()
@@ -2421,7 +2434,7 @@ def update_annotation_api(
 
     Returns 404 if the annotation id doesn't exist.
     """
-    text = str(payload.get("text", "")).strip()
+    text = str(fields(payload, "text").get("text", "")).strip()
     if not text:
         raise HTTPException(400, "Annotation text cannot be empty")
     index = _get_index()
@@ -2479,7 +2492,7 @@ def create_dataset_api(payload: dict[str, Any]) -> dict[str, Any]:
     unique; collisions return 409, and a name that can't be a folder
     (``a/b``) 400.
     """
-    name = str(payload.get("name", "")).strip()
+    name = str(fields(payload, "name", "description").get("name", "")).strip()
     if not name:
         raise HTTPException(400, "'name' is required")
     mgr = _get_dataset_manager()
@@ -2569,6 +2582,8 @@ def create_dataset_version_api(
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
+    fields(payload, "version", "bag_refs", "topics", "action_topics", "sync_config", "export_format", "downsample_hz",
+           "metadata")
     version = str(payload.get("version", "")).strip()
     if not version:
         raise HTTPException(400, "'version' is required")
@@ -2663,7 +2678,7 @@ def export_dataset_version_api(
     with a hint naming the format that would keep them
     (``ExportError.suggested_formats``), since a version's format is fixed.
     """
-    payload = payload or {}
+    payload = fields(payload, "output_dir", "overwrite")
     output_dir = _output_folder(payload.get("output_dir", "./datasets"))
     overwrite = _flag(payload, "overwrite")
     mgr = _get_dataset_manager()
@@ -2771,6 +2786,11 @@ def _open_bridge_log(port: int) -> tuple[Path, Any]:
         return Path(fallback), os.fdopen(fd, "wb")
 
 
+def _crashed(log: Path) -> bool:
+    text = log.read_text(encoding="utf-8", errors="replace")
+    return "Traceback (most recent call last):" in text or "\nERROR:" in "\n" + text
+
+
 def _startup_error(path: Path, max_bytes: int = 8192) -> str:
     """Why the bridge that logged to ``path`` exited, as it said it.
 
@@ -2850,9 +2870,9 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     import subprocess
     from resurrector.bridge.playback import check_speed
     from resurrector.bridge.server import port_problem
-    payload = payload or {}
+    payload = fields(payload, "mode", "bag_path", "topics", "speed", "loop", "port")
     mode = payload.get("mode")
-    if mode not in {"playback", "live"}:
+    if mode not in ("playback", "live"):
         raise HTTPException(400, "mode must be 'playback' or 'live'")
 
     # Live mode needs rclpy; fail fast with a structured detail the
@@ -2975,10 +2995,11 @@ async def _wait_for_bridge(proc: Any, port: int, log_path: Path) -> None:
         if state.get("stopped") is proc:
             raise HTTPException(409, "The bridge was stopped while it was starting.")
         if rc is not None:
-            cause = _startup_error(log_path) or "no error output"
+            cause = _startup_error(log_path)
             raise HTTPException(
-                500,
-                f"Bridge exited during startup (exit code {rc}): {cause}\n"
+                # A message of the command, about the bag or the port, or a crash.
+                400 if cause and not _crashed(log_path) else 500,
+                f"Bridge exited during startup (exit code {rc}): {cause or 'no error output'}\n"
                 f"Full log: {log_path}",
             )
         try:
@@ -3193,10 +3214,10 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     """
     from resurrector.core.trim import trim_to_format
 
-    required = {"start_sec", "end_sec", "topics", "format", "output_path"}
-    missing = required - set(payload)
-    if missing:
-        raise HTTPException(400, f"Missing required fields: {sorted(missing)}")
+    required = "start_sec", "end_sec", "topics", "format", "output_path"
+    fields(payload, *required, "overwrite")
+    if missing := sorted(set(required) - set(payload)):
+        raise HTTPException(400, f"Missing required fields: {missing}")
 
     try:
         start_sec = float(payload["start_sec"])
@@ -3288,6 +3309,9 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
         apply_transform,
     )
 
+    fields(payload, "bag_id", "topic", "op", "column", "params", "expression", "max_points", "start_sec", "end_sec")
+    if "op" in payload and "expression" in payload:
+        raise HTTPException(400, "Provide either 'op' (menu) or 'expression', not both.")
     bag_id = payload.get("bag_id")
     topic = payload.get("topic")
     if bag_id is None or not topic:
@@ -3438,6 +3462,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
         align_bags_by_offset, difference_of_bags, series_of_bags, unique_labels,
     )
 
+    fields(payload, "bag_ids", "topic", "offsets_sec", "labels", "max_points_per_bag", "layout", "diff")
     bag_ids = payload.get("bag_ids")
     topic = payload.get("topic")
     if not isinstance(bag_ids, list) or not bag_ids:

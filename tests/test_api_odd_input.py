@@ -222,7 +222,7 @@ def test_tables_have_other_numbers_as_numbers(client):
     assert client.post("/api/transforms/preview", json=query).json()["exact"] == {}
 
 
-NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é"]
+NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é", "/a,b", "/a"]
 
 
 def test_a_topic_is_found_by_its_exact_name(tmp_path, monkeypatch):
@@ -249,6 +249,16 @@ def test_a_topic_is_found_by_its_exact_name(tmp_path, monkeypatch):
                 assert answer.json()["data"][0]["data"] == i, name
                 stats = await client.get("/api/bags/1/stats", params={"topic": name})
                 assert stats.json()["topic"] == name
+            for asked in ("/a,b,/a", "/a, /a,b", "/imu,/a,b,/a"):
+                answer = await client.get("/api/bags/1/sync", params={"topics": asked})
+                assert answer.status_code == 200, answer.text
+                assert len(answer.json()["columns"]) == asked.count("/") + 1, answer.text
+                answer = await client.post("/api/bags/1/export", params={
+                    "topics": asked, "format": "csv", "output_dir": str(tmp_path / "o"), "overwrite": True})
+                assert len(list((tmp_path / "o").glob("*.csv"))) == asked.count("/"), answer.text
+                answer = await client.post("/api/bags/1/export", params={
+                    "topics": " , ", "output_dir": str(tmp_path / "o")})
+                assert answer.status_code == 400 and "at least one topic" in answer.text
             answer = await client.get("/api/bags/1/topics/a%20b")  # the / can be left out
             assert answer.json()["data"][0]["data"] == 2
             for name in ("cam", "/cam%2F"):

@@ -108,10 +108,10 @@ def test_stdout_by_its_name(files):
         args = [*name, *(a.format(**fill) for a in _ARGS[name]), option, "/dev/stdout"]
         if name in (("health",), ("report",)) and option == "--output":
             args += ["--format", "json" if name == ("health",) else "md"]
-        env = {**os.environ, "RESURRECTOR_HOME": str(files / f"home{i}")}  # one index each
         (files / f"log{i}").write_text("first\n")
         with open(files / f"log{i}", "a") as log, open(files / f"new{i}", "w") as new:
             for out in (subprocess.PIPE, log, new):
+                env = {**os.environ, "RESURRECTOR_HOME": str(files / f"home{len(started)}")}  # one index each
                 started.append((i, option, args, out, subprocess.Popen(
                     [sys.executable, "-m", "resurrector", *(a.replace(str(files / "new"), str(files / f"new{len(started)}")) for a in args)],
                     stdout=out, stderr=subprocess.PIPE, env=env, cwd=files, text=True)))

@@ -88,7 +88,7 @@ class TestBridgeOutputCannotBlockBridge:
         with httpx.Client(timeout=30.0) as h:
             for i in range(300):
                 resp = h.get(
-                    f"http://127.0.0.1:{port}/api/status", params={"pad": pad},
+                    f"http://127.0.0.1:{port}/api/status", params={"index": pad},
                 )
                 assert resp.status_code == 200, f"request {i}: {resp.status_code}"
 
@@ -108,7 +108,7 @@ class TestBridgeOutputCannotBlockBridge:
             json={"mode": "playback", "bag_path": str(bad), "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exited during startup" in detail
         # The bridge opens the bag first, so the cause is the CLI's one-line
@@ -117,6 +117,17 @@ class TestBridgeOutputCannotBlockBridge:
         log_path = bridge_env / "logs" / f"bridge-{port}.log"
         assert str(log_path) in detail
         assert "isn't an MCAP file" in log_path.read_text()
+
+    def test_what_cannot_be_started_is_a_400(self, bridge_env):
+        # Would catch: "Something went wrong in the dashboard (TypeError)" for a
+        # mode that is a list, and a 500 for a folder without bags.
+        client = TestClient(dash_api.app, raise_server_exceptions=False)
+        folder = bridge_env / "nothing"
+        folder.mkdir()
+        for body, said in (({"mode": ["playback"]}, "'playback' or 'live'"), ({"mode": {}}, "'playback' or 'live'"),
+                           ({"mode": "playback", "bag_path": str(folder)}, "folder with no bags in it")):
+            r = client.post("/api/bridge/start", json={"port": _free_port(), **body})
+            assert r.status_code == 400 and said in r.json()["detail"], r.text
 
     def test_startup_error_line_skips_uvicorn_shutdown_chatter(self, tmp_path):
         # uvicorn logs INFO shutdown lines after a bind failure; the
@@ -216,7 +227,7 @@ class TestBridgeLogFallback:
             json={"mode": "playback", "bag_path": str(bad), "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exited during startup" in detail
         assert "isn't an MCAP file" in detail
@@ -245,7 +256,7 @@ class TestBridgeCliFatalErrors:
             json={"mode": "live", "topics": ["/imu/data"], "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exit code 1" in detail
         assert "Live mode requires rclpy" in detail

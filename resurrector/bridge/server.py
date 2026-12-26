@@ -22,7 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
+from fastapi import Depends, FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -38,6 +38,7 @@ from resurrector.bridge.protocol import (
 )
 from resurrector.bridge.recorder import BridgeRecorder, check_recording
 from resurrector.dashboard.docs_page import add_docs
+from resurrector.dashboard.known_names import fields, only_known_names, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.ingest.latched import LatchedMessages, is_latched
 from resurrector.ingest.parser import Message, TopicInfo
@@ -490,6 +491,7 @@ class BridgeServer:
             title="Resurrector Bridge",
             description="WebSocket bridge for rosbag data streaming",
             docs_url=None, redoc_url=None, lifespan=lifespan,
+            dependencies=[Depends(only_known_names)],
         )
         add_docs(app)
         app.add_middleware(
@@ -579,7 +581,7 @@ class BridgeServer:
             CLI tooling, custom alert pipelines) all converge through this
             single endpoint.
             """
-            text = str(payload.get("text", "")).strip()
+            text = str(fields(payload, "topic", "timestamp_ns", "text", "kind").get("text", "")).strip()
             if not text:
                 return JSONResponse({"error": "'text' is required"}, 400)
             try:
@@ -728,6 +730,9 @@ class BridgeServer:
         ``subscribe`` says all of what the client wants, topics and filters:
         the ones before are gone. Without ``topics`` that is every topic."""
         kind, topics, filters = cmd.get("type"), cmd.get("topics") or [], cmd.get("filters") or {}
+        known = _FIELDS.get(kind) if isinstance(kind, str) else None
+        if known and (problem := unknown_name(cmd, ("type", *known), f"{kind} command")):
+            return _invalid_command(problem)
         if not isinstance(topics, list) or not isinstance(filters, dict) or not all(isinstance(t, str) for t in topics):
             return _invalid_command('topics is a list of names and filters an object of {"/topic": "expression"}')
         if kind == "subscribe":
@@ -825,6 +830,10 @@ class BridgeServer:
         elif name != "heartbeat":
             return plotjuggler.reply(cmd, "error", message=f"This bridge has no command {name!r}.")
         return plotjuggler.reply(cmd)
+
+
+_FIELDS = {"subscribe": ("topics", "filters"), "unsubscribe": ("topics",),
+           "playback_control": ("action", "timestamp", "value")}
 
 
 def _invalid_command(reason: str) -> dict[str, Any]:

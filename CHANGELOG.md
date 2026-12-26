@@ -412,7 +412,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   time.
 - Answers name the index they came from in `X-Index-Id`. A request that
   sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
-- Bad input is a 400, 404 or 422 that names the value.
+- Bad input is a 400, 404 or 422 that names the value. So is a parameter,
+  a body field or a bridge command field that doesn't exist, with the name
+  it's closest to.
 - The scene routes take `t_sec`, seconds from the bag's start, and
   `/scene/markers` takes `max_points`. Clouds and markers come with their
   own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and
