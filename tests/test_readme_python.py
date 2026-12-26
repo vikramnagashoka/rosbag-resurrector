@@ -35,7 +35,6 @@ PATH_C = "### Path C"
 NEEDS = {
     "FrameSearchEngine(index)": ("the [vision] extra and its CLIP download", None),
     "export_video(": ("the [vision-lite] extra", "cv2"),
-    ".plot.line(": ("matplotlib", "matplotlib"),
     '["/gizmo"]': ("a bag with the reader's own message type", None),
 }
 

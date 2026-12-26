@@ -621,7 +621,7 @@ class TopicView:
         Example::
 
             df_pd = bf["/imu/data"].to_pandas()
-            df_pd.plot.line(x="timestamp_ns", y="linear_acceleration.x")
+            smooth = df_pd.set_index("timestamp_ns")["linear_acceleration.x"].rolling(20).mean()
         """
         df = self.to_polars(force=force)
         self._warn_gaps_round(df)
