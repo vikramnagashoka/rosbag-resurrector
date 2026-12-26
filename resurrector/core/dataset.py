@@ -30,6 +30,7 @@ import duckdb
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
 from resurrector.ingest.indexer import connect_index, index_lock, next_id
+from resurrector.ingest.scanner import recording_name
 from resurrector.core.exceptions import (  # noqa: F401
     BagChangedError,
     DatasetExistsError,
@@ -1135,13 +1136,13 @@ def _boundary(sync_cfg: dict[str, Any] | None, episodes: list[tuple["BagFrame", 
 
 def bag_folder_names(bag_refs: list[dict[str, Any]]) -> list[str] | None:
     """The subdirectory each bag of a multi-bag version exports into:
-    ``000_<file stem>``, ``001_<file stem>``, ... in ``bag_refs`` order
+    ``000_<its name>``, ``001_<its name>``, ... in ``bag_refs`` order
     (the index keeps two bags with the same file name apart). None for a
     single bag, which exports straight into the version directory."""
     if len(bag_refs) < 2:
         return None
     return [
-        f"{i:03d}_" + (re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(ref["path"]).stem) or "bag")
+        f"{i:03d}_" + (re.sub(r"[^A-Za-z0-9_.-]+", "_", recording_name(Path(ref["path"]))) or "bag")
         for i, ref in enumerate(bag_refs)
     ]
 

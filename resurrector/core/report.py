@@ -193,14 +193,17 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
     y = gap
     for t, count in zip(rows, counts):
         w = max(1, int(chart_w * t["count_in_window"] / max_count))
-        name = _html.escape(t["topic"][:28])
+        # 28 characters fit. Names that are alike differ at the end.
+        name = t["topic"] if len(t["topic"]) <= 28 else "…" + t["topic"][-27:]
         parts.append(
-            f"<text x='0' y='{y + bar_h - 5}' fill='#8b949e'>{name}</text>"
+            f"<text x='0' y='{y + bar_h - 5}' fill='#8b949e'>{_html.escape(name)}</text>"
             f"<rect x='{label_w}' y='{y}' width='{w}' height='{bar_h}' fill='#1f6feb' rx='2'/>"
             f"<text x='{label_w + w + 6}' y='{y + bar_h - 5}' fill='#e1e4e8'>{count}</text>"
         )
         y += bar_h + gap
     parts.append("</svg>")
+    if len(topics) > len(rows):
+        parts.append(f"<p class='meta'>{len(rows)} of {len(topics)} topics. The table has all.</p>")
     return "".join(parts)
 
 
@@ -286,7 +289,7 @@ def render_html(data: dict[str, Any]) -> str:
         d = data["diff"]
         s = d["summary"]
         diff_html = (
-            "<h3>Diff vs baseline</h3>"
+            f"<h3>Diff vs baseline {e(Path(d['bag_a']).name)}</h3>"
             f"<p>{s['topics_added']} topic(s) added, {s['topics_removed']} removed, "
             f"{s['topic_changes']} changed. "
             f"Duration {d['duration_delta_sec']:+.2f}s, "
@@ -357,7 +360,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append(f"- {_no_findings(data)}")
     if data.get("diff"):
         d = data["diff"]; s = d["summary"]
-        lines += ["", "## Diff vs baseline", "",
+        lines += ["", f"## Diff vs baseline {Path(d['bag_a']).name}", "",
                   f"{s['topics_added']} added, {s['topics_removed']} removed, "
                   f"{s['topic_changes']} changed; duration {d['duration_delta_sec']:+.2f}s, "
                   f"messages {d['message_count_delta']:+,}."]

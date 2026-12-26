@@ -923,7 +923,8 @@ class BagFrame:
         Args:
             start: Start time, in seconds from the bag's start: a number, or
                 text such as ``"10s"``, ``"5 seconds"``, ``"500ms"``,
-                ``"1.5min"`` or ``"2h"``. ``None`` is the bag's start.
+                ``"1.5min"`` or ``"2h"``. ``None`` is the bag's start, and so
+                is a time before it: -1 doesn't count from the end.
             end: End time, in the same forms. A message exactly at ``end``
                 isn't in the slice, so slices that meet share none. ``None``,
                 or the bag's own end, goes through the last message.
@@ -957,6 +958,8 @@ class BagFrame:
             end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         elif lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
             logger.warning("%s holds no messages. %s.", what, bag)
+        elif lo < 0 and end_sec is None:  # a list's [-1:] counts from the end
+            logger.warning("%s is the whole %s: times count from its start. %s.", what, part, bag)
         return TimeslicedBagFrame(self, None if lo <= 0 else start_sec, end_sec)
 
     def health_report(

@@ -196,6 +196,11 @@ class TestMultiBagExport:
         b = generate_bag(tmp_dir / "other" / "run.mcap", BagConfig(duration_sec=2.0))
         return a, b
 
+    def test_a_recording_folder_keeps_its_whole_name(self):
+        """Would catch: 000_run_12 for the recording folder run_12.30."""
+        from resurrector.core.dataset import bag_folder_names
+        assert bag_folder_names([{"path": "/d/run_12.30"}, {"path": "/d/run_12.mcap"}]) == ["000_run_12.30", "001_run_12"]
+
     def test_each_bag_gets_its_own_folder(self, mgr, two_bags, tmp_dir):
         import polars as pl
         from resurrector.core.bag_frame import BagFrame

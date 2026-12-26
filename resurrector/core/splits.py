@@ -207,7 +207,7 @@ def check_strategy(strategy: str, format: str) -> None:
         raise ValueError(
             f"A random split can't write {label} datasets: each episode is a "
             f"contiguous run of frames, and a random split scatters them. "
-            f"Use --split-strategy time."
+            f"Use split_strategy=\"time\" (--split-strategy time)."
         )
 
 

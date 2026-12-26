@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from resurrector.core.exceptions import BenchmarkFileError
+from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most
 
@@ -187,7 +188,7 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
         if seen_columns:
             raise UnknownMetricError(
                 f"column {column!r} not found in topic {topic!r}. "
-                f"Available: {', '.join(seen_columns[:12])}"
+                f"Available: {some(seen_columns, 12)}"
             )
         raise UnknownMetricError(
             f"topic {topic!r} produced no rows for column {column!r}"

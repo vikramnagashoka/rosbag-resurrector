@@ -151,16 +151,20 @@ def _log_lines_kept() -> Iterator[None]:
 def import_lerobot_dataset():
     """Import and return LeRobot's ``LeRobotDataset`` writer class.
 
-    Pulls in torch, so it costs seconds the first time. Raises
-    :func:`missing_lerobot_error` (an ImportError) chained to the real
-    failure, which may be a missing package or lerobot's own
-    ``require_package`` check.
+    Pulls in torch, so it costs seconds the first time. Raises an
+    ImportError chained to the real failure: :func:`missing_lerobot_error`
+    for a package that isn't there, or lerobot's own ``require_package``
+    check, and what went wrong for one that is there and fails to load.
     """
     try:
         with _log_lines_kept():
             from lerobot.datasets.lerobot_dataset import LeRobotDataset
     except Exception as e:
-        raise missing_lerobot_error() from e
+        # The words of require_package: LeRobot is there without its [dataset] extra.
+        if isinstance(e, ModuleNotFoundError) or "is required but not installed" in str(e):
+            raise missing_lerobot_error() from e
+        raise ImportError("LeRobot export can't run: lerobot is installed, but fails to load: "
+                          f"{(str(e).splitlines() or [type(e).__name__])[0]}") from e
     return LeRobotDataset
 
 

@@ -108,6 +108,19 @@ class TestRenderHtml:
         assert "RosBag Resurrector" in html
 
 
+    def test_chart_says_what_it_leaves_out(self):
+        """Would catch: 12 bars for 30 topics and no word of it, and two cameras with one name."""
+        def topics(n):
+            return [{"topic": f"/robot/camera_{i:02d}/color/image_raw/compressed", "count_in_window": 9,
+                     "rate_in_window_hz": 9.0} for i in range(n)]
+        svg = _activity_svg(topics(30))
+        assert svg.count("<rect") == 12 and "12 of 30 topics. The table has all." in svg
+        assert "The table has all" not in _activity_svg(topics(12))
+        pair = [{**t, "topic": f"/warehouse/robot_number_1/arm/{side}/joint"} for t, side in zip(topics(2), ("left", "right"))]
+        names = [part.split("</text>")[0] for part in _activity_svg(pair).split("fill='#8b949e'>")[1:]]
+        assert len(set(names)) == 2 and all(n.startswith("…") and len(n) == 28 for n in names), names
+
+
 class TestRenderMarkdown:
     def test_sections(self, clean_bag):
         data = build_incident_report(clean_bag, 0.0, 3.0, include_thumbnail=False)
@@ -207,6 +220,12 @@ class TestDiffNames:
         assert "- **Changed** /mode: " in md and "std_msgs/msg/Bool" in md
         assert "<strong>Added</strong> /new/00&lt;b&gt;</li>" in html and "<b>" not in html
         assert "<strong>Removed</strong> /gone</li>" in html and "<strong>Changed</strong> /mode: " in html
+
+    def test_names_the_baseline(self, tmp_dir):
+        run, base = self.bags(tmp_dir, 1)
+        data = build_incident_report(run, 0.0, 0.4, baseline_bag=base, include_thumbnail=False)
+        assert "## Diff vs baseline base.mcap\n" in render_markdown(data)
+        assert "<h3>Diff vs baseline base.mcap</h3>" in render_html(data)
 
     def test_a_long_list_ends_with_how_many_more(self, tmp_dir):
         from resurrector.core.report import DIFF_CAP
