@@ -187,6 +187,7 @@ class BridgeServer:
         loop_playback: bool = False,
         record_path: Path | str | None = None,
         autoplay: bool = False,
+        record_overwrite: bool = False,
     ):
         self.mode = mode
         self.bag_path = bag_path
@@ -234,7 +235,8 @@ class BridgeServer:
         # gives every topic's schema and QoS up front; in live mode the
         # subscriber registers each topic as it finds it.
         if record_path is not None and (self._playback is not None or mode == "live"):
-            check_recording(record_path, *([bag_path, self._playback.metadata.path] if self._playback else []))
+            check_recording(record_path, *([bag_path, self._playback.metadata.path] if self._playback else []),
+                            overwrite=record_overwrite)
             self._recorder = BridgeRecorder(
                 output_path=record_path,
                 topic_info=self._playback.metadata.topics if self._playback else [],
@@ -853,6 +855,7 @@ def create_bridge_app(
     loop_playback: bool = False,
     record_path: Path | str | None = None,
     autoplay: bool = False,
+    record_overwrite: bool = False,
 ) -> FastAPI:
     """Factory function to create a configured bridge app.
 
@@ -861,11 +864,13 @@ def create_bridge_app(
             each client. None sends every message.
         buffer_size: Messages that may wait for a slow client before every
             other one is dropped.
-        record_path: Optional MCAP destination, replaced if it exists. Every
-            message relayed by the bridge is also written there, once,
-            whatever clients ask for. ValueError if it is the bag being played.
+        record_path: Optional MCAP destination. Every message relayed by the
+            bridge is also written there, once, whatever clients ask for.
+            ValueError if it is the bag being played.
         autoplay: Start playing with the server instead of waiting for
             ``POST /api/playback/play``.
+        record_overwrite: Replace a file at ``record_path``. Otherwise one
+            that is there raises FileExistsError.
     """
     bridge = BridgeServer(
         mode=mode,
@@ -877,5 +882,6 @@ def create_bridge_app(
         loop_playback=loop_playback,
         record_path=record_path,
         autoplay=autoplay,
+        record_overwrite=record_overwrite,
     )
     return bridge.create_app()

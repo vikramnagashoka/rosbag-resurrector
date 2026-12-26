@@ -42,10 +42,12 @@ from resurrector.ingest.parser import TopicInfo
 logger = logging.getLogger("resurrector.bridge.recorder")
 
 
-def check_recording(path: str | Path, *sources: str | Path) -> None:
+def check_recording(path: str | Path, *sources: str | Path, overwrite: bool = False) -> None:
     """Raise ValueError if a recording can't go to ``path``: it's a folder, no
     command would open the file by that name, or it is one of the
-    ``sources``, the bag being played, which recording would erase."""
+    ``sources``, the bag being played, which recording would erase. And
+    FileExistsError if a file is there, unless ``overwrite``: it may be the
+    only recording of an earlier run."""
     from resurrector.core.export import refuse_to_overwrite_source
     from resurrector.ingest.scanner import check_mcap_name
 
@@ -54,6 +56,9 @@ def check_recording(path: str | Path, *sources: str | Path) -> None:
         raise ValueError(f"{path} is a folder. Give a file name, e.g. {path / 'session.mcap'}.")
     check_mcap_name(path)
     refuse_to_overwrite_source(path, *sources)
+    if not overwrite and path.exists() and path.stat().st_size:
+        raise FileExistsError(f"{path} is there already. Give another name, or pass --overwrite "
+                              "(record_overwrite=True in Python) to replace it.")
 
 
 class BridgeRecorder:

@@ -475,6 +475,28 @@ class TestPauseResume:
             await mp.stop()
 
     @pytest.mark.asyncio
+    async def test_a_bag_that_has_finished_stays_finished(self, bag_a, long_bag):
+        """Would catch: pause and play sending all of the short bag again."""
+        got = []
+        mp = MultiBagPlayback(
+            configs=[BagPlaybackConfig(bag_path=bag_a, bag_id="short"), BagPlaybackConfig(bag_path=long_bag, bag_id="long")],
+            speed=20.0, message_callback=lambda bag, m: got.append(bag))
+        short, long = mp._engines
+        await long.set_speed(0.1)
+        await mp.play()
+        await _wait_until(lambda: short.state == PlaybackState.STOPPED, "the short bag never finished")
+        n = got.count("short")
+        for _ in range(2):
+            await mp.pause()
+            await mp.play()
+            await asyncio.sleep(0.05)
+        assert got.count("short") == n > 0 and long.state == PlaybackState.PLAYING
+        await mp.stop()
+        await mp.play()  # a new session has every bag again
+        assert short.state == PlaybackState.PLAYING
+        await mp.stop()
+
+    @pytest.mark.asyncio
     async def test_play_after_stop_reapplies_offsets(self, bag_a, bag_b):
         """stop() ends the session, so the next play() serves offsets again.
 

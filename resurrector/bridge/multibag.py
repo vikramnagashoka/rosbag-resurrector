@@ -251,8 +251,9 @@ class MultiBagPlayback:
         From a stopped session, bags with ``offset_sec > 0`` start after
         ``offset_sec / speed`` wall seconds (a delayed engine.play() in an
         asyncio task) and the rest start now. After pause(), bags that had
-        already started resume at once, and bags still inside their offset
-        wait only for the part pause() interrupted. Each offset is served
+        already started resume at once, bags still inside their offset
+        wait only for the part pause() interrupted, and bags that reached
+        their end stay there. Each offset is served
         once per session; stop() and seek() end the session. Returns
         immediately: playback runs in the background until stop() is
         called or the bags finish.
@@ -272,8 +273,10 @@ class MultiBagPlayback:
             pending = self._pending.get(i)
             if pending is None:
                 # Offset already served (or zero): resumes a paused engine,
-                # starts a stopped one, leaves a playing one alone.
-                await engine.play()
+                # leaves a playing one alone. One that is stopped in a session
+                # that goes on has finished, and play() would start it over.
+                if fresh or engine.state != PlaybackState.STOPPED:
+                    await engine.play()
             elif pending.task is None:
                 self._schedule_start(i, pending)
         logger.info(

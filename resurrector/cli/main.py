@@ -3421,7 +3421,7 @@ def _stop_with(message: str) -> None:
 
 
 def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
-                          record: Optional[Path], source: Optional[Path] = None) -> None:
+                          record: Optional[Path], overwrite: bool, source: Optional[Path] = None) -> None:
     """Exit 1 with one line about the first option that can't work."""
     from resurrector.bridge.server import port_problem
     from resurrector.core.transforms import check_rate
@@ -3438,8 +3438,8 @@ def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
     from resurrector.bridge.recorder import check_recording
 
     try:
-        check_recording(record, *([source] if source else []))
-    except ValueError as e:
+        check_recording(record, *([source] if source else []), overwrite=overwrite)
+    except (ValueError, FileExistsError) as e:
         _stop_with(f"--record: {e}")
     try:
         record.parent.mkdir(parents=True, exist_ok=True)
@@ -3512,6 +3512,7 @@ def _run_bridge(bridge, host: str, port: int) -> None:
 
 @bridge_app.command("playback")
 def bridge_playback(
+    ctx: typer.Context,
     bag: Annotated[Path, typer.Argument(
         help="Path to MCAP bag file. e.g. resurrector bridge playback experiment.mcap",
     )],
@@ -3544,9 +3545,9 @@ def bridge_playback(
         help="Also write every message played to an MCAP file at this path, "
              "once even with --loop, with each topic's QoS, so `ros2 bag play` "
              "treats it like the original. --topic applies, --max-rate "
-             "doesn't. A file already there is replaced. e.g. --record "
-             "session.mcap",
+             "doesn't. e.g. --record session.mcap",
     )] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Replace the --record file if it exists.")] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,
     )] = None,
@@ -3583,7 +3584,9 @@ def bridge_playback(
         applied = check_speed(speed)
     except ValueError as e:
         _stop_with(str(e))
-    _check_bridge_options(host, port, max_rate, record, source=bf.metadata.path)
+    _check_bridge_options(host, port, max_rate, record, overwrite, source=bf.metadata.path)
+    if record is None:
+        _say_unused(ctx, overwrite="--overwrite only applies with --record")
     undecodable.load_paths(decoders)
     while problems := bf.undecodable_topics(topics):
         if skip_undecodable or undecodable.ask(problems) == undecodable.SKIP:
@@ -3598,7 +3601,7 @@ def bridge_playback(
     bridge = create_bridge_app(
         mode="playback", bag_path=bag, speed=applied,
         topics=topics, loop_playback=loop, max_rate_hz=max_rate,
-        record_path=record, autoplay=play,
+        record_path=record, autoplay=play, record_overwrite=overwrite,
     )
 
     console.print(f"[bold]Resurrector Bridge: {rich_escape(bag.name)}[/bold]")
@@ -3631,6 +3634,7 @@ def bridge_playback(
 
 @bridge_app.command("live")
 def bridge_live(
+    ctx: typer.Context,
     port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
     host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
     topics: Annotated[Optional[list[str]], typer.Option("--topic", "-t",
@@ -3642,9 +3646,10 @@ def bridge_live(
     max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
     record: Annotated[Optional[Path], typer.Option("--record",
         help="Also write every relayed message to an MCAP file at this path, "
-             "with each publisher's QoS. --max-rate doesn't apply. A file "
-             "already there is replaced. e.g. --record session.mcap",
+             "with each publisher's QoS. --max-rate doesn't apply. "
+             "e.g. --record session.mcap",
     )] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Replace the --record file if it exists.")] = False,
     no_browser: Annotated[bool, typer.Option("--no-browser",
         help="Accepted for API parity with `bridge playback`; live mode "
              "never opens a browser. e.g. --no-browser",
@@ -3671,9 +3676,12 @@ def bridge_live(
     if problem := rclpy_problem():
         _stop_with(problem)
     record = user_path(record) if record else None
-    _check_bridge_options(host, port, max_rate, record)
+    _check_bridge_options(host, port, max_rate, record, overwrite)
+    if record is None:
+        _say_unused(ctx, overwrite="--overwrite only applies with --record")
 
-    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate, record_path=record)
+    bridge = create_bridge_app(mode="live", topics=topics, max_rate_hz=max_rate, record_path=record,
+                               record_overwrite=overwrite)
 
     console.print("[bold]Resurrector Bridge: live ROS 2 topics[/bold]")
     _bridge_banner(host, port)
