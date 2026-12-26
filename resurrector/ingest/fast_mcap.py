@@ -52,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import repeat
 from operator import itemgetter
-from typing import IO, Callable, Iterable, Iterator, NamedTuple
+from typing import IO, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from mcap.records import ChunkIndex
 
@@ -395,7 +395,10 @@ def _iterate(
     if PREFETCH > 0 and n_chunks > 1 and ram and os.fstat(fd).st_size > ram:
         pool = ThreadPoolExecutor(PREFETCH, thread_name_prefix="mcap-read")
     pending: dict[int, object] = {}
-    n_read = [0]
+    # The index may be damaged, or there is none and a chunk of a damaged type was passed over.
+    count = start_time is None and end_time is None and (
+        getattr(summary, "unchecked", False) or not summary.chunk_indexes)
+    n_read: Counter[int] = Counter()  # per channel
     checked: set[int] = vars(summary).setdefault("checked_chunks", set())  # by file offset
 
     def load(ci) -> list[_Entry]:
@@ -419,7 +422,8 @@ def _iterate(
             entries = future.result() if future is not None else load(chunks[idx])
         else:
             entries = load(chunks[idx])
-        n_read[0] += len(entries)
+        if count:
+            n_read.update([e[2] for e in entries])
         return entries
 
     try:
@@ -428,10 +432,8 @@ def _iterate(
                 yield from read(i)
         else:
             yield from _merge(chunks, read)
-        # Its index may be damaged, or it has none and a chunk of a damaged type was passed over.
-        if start_time is None and end_time is None and (
-                getattr(summary, "unchecked", False) or not summary.chunk_indexes):
-            check_count(f.name, summary, n_read[0], wanted)
+        if count:
+            check_count(f.name, summary, n_read, wanted)
     except _BadChunk as e:
         raise damaged(f.name, summary, e, e.ci.message_start_time, e.ci.message_end_time,
                       getattr(e.ci, "anywhere", False)) from e
@@ -442,17 +444,19 @@ def _iterate(
             pool.shutdown(wait=True, cancel_futures=True)
 
 
-def check_count(path: str, summary, n_read: int, wanted) -> None:
-    """Raise when a whole file gave fewer messages of the channels ``wanted``
-    (None: all) than its summary counts."""
+def check_count(path: str, summary, n_read: Mapping[int, int], wanted) -> None:
+    """Raise when a whole file gave fewer messages of one of the channels ``wanted``
+    (None: all) than its summary counts: a chunk was passed over, or a damaged
+    channel id made a message another topic's."""
     if not summary.statistics:
         return
-    counts = summary.statistics.channel_message_counts
-    listed = sum(n for cid, n in counts.items() if wanted is None or cid in wanted)
-    if n_read < listed:
-        raise damaged(path, summary, ValueError(
-            f"its index counts {listed:,} messages and leads to {n_read:,}"
-        ), summary.statistics.message_start_time, summary.statistics.message_end_time, anywhere=True)
+    for cid, listed in summary.statistics.channel_message_counts.items():
+        if (wanted is None or cid in wanted) and n_read.get(cid, 0) < listed:
+            channel = summary.channels.get(cid)
+            raise damaged(path, summary, ValueError(
+                f"its index counts {listed:,} messages of {channel.topic if channel else f'channel {cid}'} "
+                f"and leads to {n_read.get(cid, 0):,}"
+            ), summary.statistics.message_start_time, summary.statistics.message_end_time, anywhere=True)
 
 
 def _bag_start(summary) -> int:
@@ -517,9 +521,10 @@ def impossible_time(path: str, summary, channel_id: int, log_time: int,
 def has_checksums(f: IO[bytes], summary) -> bool:
     """Whether the chunks store CRCs. The first one tells: it's a setting of
     the writer, for the whole file. A file without chunks has none."""
-    if not summary.chunk_indexes:
+    first = next((ci for ci in _chunks(f, summary) if not isinstance(ci, _Span)), None) if can_read(summary) else None
+    if first is None:
         return False
-    f.seek(summary.chunk_indexes[0].chunk_start_offset + _CHUNK_CRC_AT)
+    f.seek(first.chunk_start_offset + _CHUNK_CRC_AT)
     return f.read(_CHUNK_CRC.size) != b"\0" * _CHUNK_CRC.size
 
 
@@ -575,109 +580,76 @@ def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return times
 
 
-# How much of the index :func:`sampled_timing` reads: this many runs of
-# consecutive chunks, evenly spread over the recording (every chunk when
-# there are no more than that). And how much it keeps: this many intervals
-# in all, shared between the topics and runs, each run's first ones. (Every
-# n-th one would fall in step with a topic whose intervals alternate.)
-_SAMPLE_RUNS = 32
-_SAMPLE_RUN_CHUNKS = 8
-_SAMPLE_TOTAL = 2 ** 18
-_SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
-_SAMPLE_WINDOW = 128
-
-
-def sampled_timing(
-    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
-) -> dict[str, tuple]:
-    """``{topic: (intervals in ns, payload sizes)}``, two arrays from the
-    message indexes of up to 256 chunks spread over the recording, or over
-    its messages in ``[start_time, end_time)``. A topic with too few messages
-    in the sampled chunks is left out (see :func:`timing_in_windows`), and so is
-    every topic when the index can't be read. So a topic's messages can be judged against its usual rate
-    from the first one on, without a pass over them to learn that rate.
-    """
-    import numpy as np
-
-    lo = 0 if start_time is None else start_time
-    hi = 2 ** 63 - 1 if end_time is None else end_time
-    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= lo and ci.message_start_time < hi
-              and ci.message_end_time < TIME_LIMIT]
-    chunks.sort(key=lambda ci: (ci.message_start_time, ci.chunk_start_offset))
-    n = _SAMPLE_RUN_CHUNKS
-    if len(chunks) <= _SAMPLE_RUNS * n:
-        starts = range(0, len(chunks), n)
-    else:
-        step = (len(chunks) - n) / (_SAMPLE_RUNS - 1)
-        starts = [int(k * step) for k in range(_SAMPLE_RUNS)]
-    keep = max(8, _SAMPLE_TOTAL // max(1, len(starts) * len(summary.channels)))
-    intervals: dict[str, list] = {}
-    sizes: dict[str, list] = {}
-    last: dict[str, int] = {}  # each topic's last time, when the next run follows on
-    end = 0
-    for start in starts:
-        if start != end:
-            last = {}
-        end = start + n
-        times: dict[str, list] = {}
-        lengths: dict[str, list] = {}
-        for ci in chunks[start:end]:
-            try:
-                for topic, t, size in _chunk_index(f.fileno(), summary, ci):
-                    if ci.message_start_time < lo or ci.message_end_time >= hi:
-                        inside = (t >= lo) & (t < hi)
-                        t, size = t[inside], size[inside]
-                    if not t.all():  # 0: the recorder had no clock yet
-                        t, size = t[t != 0], size[t != 0]
-                    if not len(t):
-                        continue
-                    times.setdefault(topic, []).append(t)
-                    lengths.setdefault(topic, []).append(size)
-            except (ValueError, KeyError, struct.error):
-                return {}  # reading the messages will say what's wrong
-        for topic, parts in times.items():
-            t = np.sort(np.concatenate(([[last[topic]]] if topic in last else []) + parts))
-            last[topic] = int(t[-1])
-            intervals.setdefault(topic, []).append(np.diff(t[:keep + 1]))
-            sizes.setdefault(topic, []).append(np.concatenate(lengths[topic])[:keep].copy())
-    out = {}
-    for topic, parts in intervals.items():
-        d = np.concatenate(parts)
-        if len(d) >= _SAMPLE_MIN:
-            out[topic] = (d, np.concatenate(sizes[topic]))
-    return out
-
-
-def timing_in_windows(f: IO[bytes], summary, spans: dict[str, tuple[int, int, int]]) -> dict[str, tuple]:
-    """:func:`sampled_timing` for topics with few messages in a chunk: with a camera
-    frame in each, 256 chunks are ten seconds. ``spans`` has their first and last time and
-    their number of messages. Each is read in 8 windows spread over that time, as long as
-    _SAMPLE_WINDOW messages take on average. Raises what :func:`topic_times` does."""
+def timing_in_windows(
+    f: IO[bytes], summary, windows: dict[str, list[tuple[int, int]]], limit: int,
+) -> dict[str, list[tuple]]:
+    """``{topic: [(log times, payload sizes) of each window]}``, in the order they were
+    written, from the message indexes: ``windows`` are spans of log time, both ends included,
+    and of each one the first ``limit`` messages or a few more are given. Raises ValueError,
+    KeyError or struct.error for a damaged index."""
     import numpy as np
 
     chunks = sorted((ci for ci in summary.chunk_indexes if ci.message_end_time < TIME_LIMIT),
-                    key=lambda ci: ci.message_start_time)
+                    key=lambda ci: ci.chunk_start_offset)
     begins = np.array([ci.message_start_time for ci in chunks], dtype=np.int64)
     ends = np.array([ci.message_end_time for ci in chunks], dtype=np.int64)
-    parts: dict[tuple[str, int], list] = {}  # each window's times and sizes
-    wanted: dict[int, dict[str, list]] = {}  # which windows a chunk is in: a chunk is read once for all topics
-    for topic, (first, last, count) in spans.items():
-        width = (last - first) * _SAMPLE_WINDOW // max(1, count) + 1
-        for start in sorted({*np.linspace(first, max(first, last - width), 8).astype(np.int64).tolist()}):
-            for i in np.flatnonzero((ends >= start) & (begins < start + width)).tolist():
-                wanted.setdefault(i, {}).setdefault(topic, []).append((max(1, start), start + width))
-    for i, windows in sorted(wanted.items()):
-        for topic, t, size in _chunk_index(f.fileno(), summary, chunks[i]):
-            for lo, hi in windows.get(topic, ()):
-                inside = (t >= lo) & (t < hi)
-                parts.setdefault((topic, lo), []).append((t[inside], size[inside]))
-    intervals: dict[str, list] = {}
-    sizes: dict[str, list] = {}
-    for (topic, _), found in parts.items():
-        intervals.setdefault(topic, []).append(np.diff(np.sort(np.concatenate([t for t, _ in found]))))
-        sizes.setdefault(topic, []).extend(size for _, size in found)
-    return {topic: (np.concatenate(d), np.concatenate(sizes[topic])) for topic, d in intervals.items()
-            if sum(map(len, d)) >= _SAMPLE_MIN}
+    ids: dict[str, set[int]] = {}
+    for cid, ch in summary.channels.items():
+        ids.setdefault(ch.topic, set()).add(cid)
+    found = {topic: [[] for _ in spans] for topic, spans in windows.items()}
+    wanted: dict[int, dict[str, list[int]]] = {}  # which windows a chunk is in: a chunk is read once for all topics
+    for topic, spans in windows.items():
+        for k, (lo, hi) in enumerate(spans):
+            for i in np.flatnonzero((ends >= lo) & (begins <= hi)).tolist():
+                if not ids[topic].isdisjoint(chunks[i].message_index_offsets):
+                    wanted.setdefault(i, {}).setdefault(topic, []).append(k)
+    for i, here in sorted(wanted.items()):
+        here = {topic: left for topic, ks in here.items()
+                if (left := [k for k in ks if sum(len(t) for t, _ in found[topic][k]) < limit])}
+        if not here:
+            continue
+        index = _chunk_index(f.fileno(), summary, chunks[i])
+        for topic, ks in here.items():
+            t, size = index[topic]
+            for k in ks:
+                lo, hi = windows[topic][k]
+                inside = np.flatnonzero((t >= lo) & (t <= hi))[:limit]
+                found[topic][k].append((t[inside], size[inside]))
+    return {topic: [joined(parts) for parts in runs if parts] for topic, runs in found.items()}
+
+
+def timing_by_count(
+    f: IO[bytes], summary, topic: str, ranges: list[tuple[int, int]], start_time: int, end_time: int,
+) -> list[tuple]:
+    """``(log times, payload sizes)`` of the topic's messages with these numbers, counted
+    from its first one in ``[start_time, end_time)`` in the order they were written: for one
+    that is silent most of the time. Raises what :func:`timing_in_windows` does."""
+
+    ids = {cid for cid, ch in summary.channels.items() if ch.topic == topic}
+    found: list[list] = [[] for _ in ranges]
+    n = 0
+    for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset):
+        if (ci.message_end_time < start_time or ci.message_start_time >= min(end_time, TIME_LIMIT)
+                or ids.isdisjoint(ci.message_index_offsets)):
+            continue
+        t, size = _chunk_index(f.fileno(), summary, ci)[topic]
+        inside = (t >= start_time) & (t < end_time)
+        t, size = t[inside], size[inside]
+        for k, (first, last) in enumerate(ranges):
+            if first < n + len(t) and last > n:
+                part = slice(max(0, first - n), last - n)
+                found[k].append((t[part], size[part]))
+        n += len(t)
+        if n >= ranges[-1][1]:
+            break
+    return [joined(parts) for parts in found if parts]
+
+
+def joined(parts: list[tuple]) -> tuple:
+    """These arrays of times and sizes as one of each."""
+    import numpy as np
+
+    return tuple(np.concatenate(p) for p in zip(*parts))
 
 
 def topic_times(
@@ -711,25 +683,33 @@ def topic_times(
     return {topic: np.sort(np.concatenate(p)) for topic, p in parts.items()}
 
 
-def _chunk_index(fd: int, summary, ci) -> list[tuple]:
-    """``(topic, log times, payload sizes)`` per channel, from a chunk's message indexes."""
+def _chunk_index(fd: int, summary, ci) -> dict[str, tuple]:
+    """``{topic: (log times, payload sizes)}`` in the order the messages were written, from a
+    chunk's message indexes. Two nodes' channels of a topic are one there, as in the messages."""
     import numpy as np
 
     base = ci.chunk_start_offset + ci.chunk_length
     index = os.pread(fd, ci.message_index_length, base)
-    found = []
+    parts: dict[str, list] = {}
     for cid, at in ci.message_index_offsets.items():
         start, nbytes = _index_entries(index, at - base, cid)
         pairs = np.frombuffer(index, "<i8", nbytes // 8, start)
-        found.append((summary.channels[cid].topic, pairs[::2], pairs[1::2]))
-    times = np.concatenate([t for _, t, _ in found])
+        parts.setdefault(summary.channels[cid].topic, []).append((pairs[::2], pairs[1::2]))
+    found = {topic: joined(p) for topic, p in parts.items()}
+    times = np.concatenate([t for t, _ in found.values()])
     # A record ends where the next one starts.
-    ends = np.sort(np.concatenate([o for _, _, o in found] + [[ci.uncompressed_size]]))
+    ends = np.sort(np.concatenate([o for _, o in found.values()] + [[ci.uncompressed_size]]))
     # As signed numbers, a time or offset past 2^63 is negative.
     if len(times) and (times.min() < ci.message_start_time or times.max() > ci.message_end_time
                        or ends[0] < 0 or ends[-2] >= ci.uncompressed_size):
         raise _Unreadable("its message index is damaged")
-    return [(topic, t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD) for topic, t, o in found]
+    out = {}
+    for topic, (t, o) in found.items():
+        if len(parts[topic]) > 1:
+            order = np.argsort(o)
+            t, o = t[order], o[order]
+        out[topic] = t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD
+    return out
 
 
 def _merge(chunks: list, read) -> Iterator[_Entry]:

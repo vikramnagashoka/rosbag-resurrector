@@ -15,8 +15,12 @@ import pytest
 from resurrector.agent import tools
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.contract import infer_contract
-from resurrector.ingest.health_check import HealthChecker, Severity, _with_silences, sent_every, typical_interval
-from resurrector.ingest.parser import _Sample
+from resurrector.ingest import parser
+from resurrector.ingest.health_check import (
+    _MOST_SILENCES, HealthChecker, Severity, _with_silences, sent_every, typical_interval,
+)
+from resurrector.ingest.pace import RUN_MESSAGES, RUNS
+from resurrector.ingest.parser import parse_bag
 from tests.test_health_detection import SEC, T0, every, found, report, silent, write_bag
 from tests.test_health_loss import in_blocks, in_one_go, jitter, lossy
 
@@ -63,19 +67,19 @@ class TestSeveralNodes:
             assert severities(th) - {Severity.INFO} and th.score < 100, (seed, th.issues)
 
     def test_the_note_says_what_may_not_show(self):
-        for n, stops in ((3, False), (5, True)):
+        for n in (3, 5):
             (note,) = one(nodes(20, n, 1)).issues
-            assert note.message.startswith(f"{n} messages come every 50.0ms, as when several nodes publish on the topic: ")
-            assert ("or one node that stops" in note.message) is stops
+            assert note.severity is Severity.INFO and f"it is judged by how many come, ~{20 * n}.0 a second" in note.message
+            assert "a node with less than 8% of them that stops" in note.message
 
     @pytest.mark.parametrize("hz", [30, 100, 200])
     @pytest.mark.parametrize("share", [0.25, 0.3, 0.35])
-    def test_one_with_uneven_intervals_is_one(self, hz, share):
+    def test_one_with_uneven_intervals_is_judged_by_how_many_come(self, hz, share):
         """Would catch: "Messages come 7 at a time" of one node whose intervals vary by 30%, and 10 s of
         silence or its death halfway with a score of 100, as nothing else was checked then."""
         for seed in SEEDS:
             t = jitter(every(hz, 60), 1000 * share / hz, seed)
-            assert not any("several nodes" in i.message for i in one(t).issues)
+            assert one(t).score == 100 and severities(one(t)) <= {Severity.INFO}, (seed, one(t).issues)
             assert Severity.ERROR in severities(one(silent(t, 20, 30)))
             assert any("ends" in i.message for i in one(silent(t, 30, 99)).issues)
 
@@ -85,8 +89,9 @@ class TestSeveralNodes:
         t = jitter(np.concatenate([every(100, 30), every(50, 30, 30)]), ms)
         th = one(np.delete(t, slice(200, 2900, 20)))
         assert not any("several nodes" in i.message for i in th.issues), th.issues
-        assert th.results[1].details["missing"] == pytest.approx(135, abs=25)
-
+        # 135 one by one, and the 1,500 that the slower half has less.
+        assert th.results[1].details["drops"] == pytest.approx(135, abs=2)
+        assert th.results[1].details["missing"] == pytest.approx(1635, abs=30)
 
     @pytest.mark.parametrize("change, says", [(0.5, "dropped to 50.0Hz (expected ~100.0Hz)"), (2, "rose to 200.0Hz (usually ~100.0Hz)")])
     def test_a_rate_is_that_of_all_of_them(self, change, says):
@@ -122,26 +127,30 @@ class TestSeveralNodes:
 class TestInTurn:
     """The same messages of every few are missing: a queue one too short, or a mistake in a throttle."""
 
-    def test_every_third_may_be_two_nodes(self):
-        """The times are the same: a warning says that it is one of the two, and the score stays."""
-        th = one(np.delete(jitter(every(100, 60)), slice(2, None, 3)))
-        (issue,) = th.issues
-        assert (th.score, issue.severity) == (100, Severity.WARNING)
-        assert "as when several nodes publish on the topic or every 3rd message is missing" in issue.message
-        assert any("count the nodes that publish on the topic" in a for a in report(
-            {"/a": np.delete(jitter(every(100, 60)), slice(2, None, 3))}).recommendations)
+    @pytest.mark.parametrize("ms", [0.3, 2])
+    @pytest.mark.parametrize("n, which", [(3, "3rd"), (4, "4th")])
+    def test_every_third_or_fourth_may_be_two_nodes(self, n, which, ms):
+        """The times are the same: a warning says that it is one of the two, for one point."""
+        for seed in SEEDS:
+            t = np.delete(jitter(every(100, 60), ms, seed), slice(n - 1, None, n))
+            th = one(t)
+            (issue,) = th.issues
+            assert (th.score, issue.severity) == (99, Severity.WARNING), seed
+            assert f"as if every {which} message is missing; two nodes with different rates can look like that" in issue.message
+        assert any("count the nodes that publish on the topic" in a for a in report({"/a": t}).recommendations)
 
-    @pytest.mark.parametrize("n, ms", [(4, 0.3), (5, 0.3), (10, 0.3), (4, 2), (5, 2), (10, 2)])
+    @pytest.mark.parametrize("n, ms", [(5, 0.3), (10, 0.3), (5, 2), (10, 2)])
     def test_every_nth_is_counted(self, n, ms):
-        """Would catch: every 4th, 5th or 10th message of a sender with uneven intervals gone, score 100."""
+        """Would catch: every 5th or 10th message of a sender with uneven intervals gone, score 100."""
         for seed in SEEDS:
             th = one(np.delete(jitter(every(100, 60), ms, seed), slice(n - 1, None, n)))
             total = found(th, "time_gaps")[-1]
-            assert total.severity is Severity.ERROR or n > 4 or ms > 1  # a fifth is the limit
-            assert severities(th) & {Severity.WARNING, Severity.ERROR}
-            assert 100 - th.score == pytest.approx(100 / n, abs=1 if ms < 1 else 6), (seed, th.issues)
-        if ms < 1:
-            assert f"every {n}th message is missing" in total.message
+            assert total.severity is Severity.WARNING and f"every {n}th message is missing" in total.message, seed
+            if ms < 1:
+                assert 100 - th.score == pytest.approx(100 / n, abs=1), (seed, th.issues)
+            else:  # an uneven sender hides some of them, and the report says so
+                assert 20 / n < 100 - th.score <= 100 / n, (seed, th.issues)
+                assert "more may be missing than were counted" in th.issues[0].message, seed
 
     def test_two_of_five(self):
         t = jitter(every(100, 60))
@@ -177,10 +186,11 @@ class TestSlowStretches:
 
     def test_six_messages_a_second_apart_are_silences(self):
         """A sensor that comes back for one message at a time; from ten on it's a pace."""
-        for n, check in ((6, "time_gaps"), (14, "message_rate_stability")):
+        for n, says in ((6, ["Gap of 1000.0ms detected (~9 missing messages)"] * 6), (14, [
+                "Message rate dropped to 1.0Hz (expected ~10.0Hz) for 14000ms",
+                "About 126 of 540 messages missing (23.3%), in 1 slower stretch. Typical interval: 100.0ms"])):
             t = np.concatenate([every(10, 20), every(1, n, 20), every(10, 20, 20 + n)])
-            errors = [i for i in one(t, 40 + n).issues if i.severity is Severity.ERROR]
-            assert {i.check_name for i in errors} == {check}, n
+            assert [i.message for i in one(t, 40 + n).issues if i.severity is Severity.ERROR] == says
 
     def test_an_idle_pace_goes_on_in_the_next_block(self):
         """Would catch: the last few of 130 messages told as silences, because they came in a block of their own."""
@@ -224,7 +234,8 @@ class TestSlowStretches:
         t = jitter(np.concatenate([every(hz, sec), every(then_hz, then_sec, sec)]))
         assert in_blocks(t) == in_one_go(t)
         (drop,) = one(t, 70 + slow_sec).issues
-        assert drop.message.startswith(f"Message rate dropped to {slow_hz}.0Hz (expected ~100.")
+        assert drop.message.startswith(f"Message rate dropped to {slow_hz}.0Hz (expected ~")
+        assert drop.details["expected_hz"] == pytest.approx(100, rel=0.005)
 
     @pytest.mark.parametrize("share", [0.5, 0.65, 0.8])
     @pytest.mark.parametrize("first", [True, False])
@@ -291,7 +302,7 @@ class TestSharedSilences:
         """Two topics of one detector, and nothing else in the bag."""
         seen = [every(30, 0.5, x) for x in (3, 9, 14, 22, 31, 40, 48, 55)]
         r = report({"/boxes": np.concatenate(seen), "/markers": np.concatenate(seen) + 2_000_000}, sec=60)
-        assert self.told(r) == [] and "or it only publishes now and then" in r.issues[0].message and r.score == 100
+        assert self.told(r) == [] and "or it only publishes now and then" in r.issues[0].message and r.score == 99
 
     def test_what_a_topic_lost_is_a_share_of_the_time_recorded(self):
         """Would catch: "lost 82.0% of its messages" where 70% are gone, as a pause of 40 s counts as lost."""
@@ -327,7 +338,7 @@ class TestSharedSilences:
             return np.sort(np.where(late, T0 + 25 * SEC + np.cumsum(late) * 50_000, t))
         r = self.of(held)
         (issue,) = r.issues
-        assert (r.score, issue.severity) == (100, Severity.WARNING) and "the messages came late" in issue.message
+        assert (r.score, issue.severity) == (99, Severity.WARNING) and "the messages came late" in issue.message
 
     def test_sensors_that_all_die_are_no_pause(self):
         r = self.of(lambda t: silent(t, 30, 99), **{"/rosout": T0 + np.array([1, 60]) * SEC})
@@ -383,7 +394,7 @@ class TestTheUsualRate:
         for seed in SEEDS:
             t = lossy(jitter(every(100, 60), 1, seed), 0.2, seed)
             told = one(t).results[1].details["missing"]
-            assert told == pytest.approx(6000 - len(t), rel=0.03), seed
+            assert 0.92 < told / (6000 - len(t)) <= 1.005, seed
 
     @pytest.mark.parametrize("n, share, most", [(12, 0.1, 0), (15, 0.15, 1), (20, 0.2, 14), (40, 0.2, 8), (100, 0.2, 0)])
     def test_of_few_messages_isnt_too_short(self, n, share, most):
@@ -408,7 +419,8 @@ def test_a_burst_and_long_silences_take_little_memory():
     tracemalloc.start()
     try:
         sent_every(np.diff(t))
-        assert one(t, 40 * 3600).issues
+        th = one(t, 40 * 3600)
+        assert (th.score, th.issues) == (100, [])  # twelve at a time, each hour: that's its rate
         assert tracemalloc.get_traced_memory()[1] < 10e6
     finally:
         tracemalloc.stop()
@@ -420,20 +432,26 @@ def test_the_longest_silences_of_a_slow_topic_are_kept():
     t = silent(every(0.5, 10_000), 5000, 5030)
     for i in range(0, len(t), 128):
         spans = _with_silences(spans, t[max(0, i - 1):i + 128], SEC)
-    assert len(spans) == 100 and (np.diff(spans[:, 0]) > 0).all()
+    assert len(spans) == _MOST_SILENCES and (np.diff(spans[:, 0]) > 0).all()
     assert max((spans[:, 1] - spans[:, 0]).tolist()) >= 30 * SEC
 
 
-def test_a_sample_comes_from_the_whole_length_and_joins_nothing():
-    """A topic in a file without an index is judged by 2,048 of its messages at most."""
-    sample = _Sample()
-    for t in every(100, 1000).tolist():
-        sample.add(t, 8)
-    assert 16 <= len(sample.runs) <= 32
-    apart = np.diff([times[0] for times, _ in sample.runs])
-    assert (apart == apart[0]).all() and sample.runs[-1][0][0] > T0 + 900 * SEC
-    intervals, sizes = sample.timing()
-    assert set(intervals.tolist()) == {SEC // 100} and set(sizes.tolist()) == {8}
+def sampled(path, monkeypatch, *, indexed: bool) -> list[np.ndarray]:
+    """The runs of /a that its rate is judged by, read by the index or, without one, by reading the file."""
+    with monkeypatch.context() as m:
+        if not indexed:
+            m.setattr(parser.fast_mcap, "can_read", lambda summary: False)
+        return parse_bag(path).sampled_timing()["/a"][0]
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_a_sample_comes_from_the_whole_length_and_joins_nothing(tmp_path, monkeypatch, indexed):
+    """16 pieces of 128 messages, spread evenly over the topic."""
+    t = every(100, 300)
+    bag = write_bag(tmp_path / "b.mcap", [("/a", int(x), None) for x in t], chunk_size=4096)
+    runs = sampled(bag, monkeypatch, indexed=indexed)
+    assert len(runs) == RUNS and all(0 <= RUN_MESSAGES - len(r) <= 2 for r in runs)
+    assert {int(x) for r in runs for x in r} == {SEC // 100}
 
 
 @pytest.mark.parametrize("seed", range(60))

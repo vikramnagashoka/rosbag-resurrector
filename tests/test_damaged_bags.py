@@ -422,7 +422,7 @@ def test_a_record_of_a_damaged_type_is_missed_without_an_index(tmp_path, monkeyp
     # As on Windows, where the mcap reader does the reading.
     monkeypatch.setattr(fast_mcap, "can_read", lambda summary: False)
     for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
-        with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages and leads to"):
+        with pytest.raises(DamagedBagError, match="its index counts [0-9,]+ messages of /[a-z]+ and leads to"):
             read()
     assert BagFrame(good)["/a"].to_polars().height == 800
 

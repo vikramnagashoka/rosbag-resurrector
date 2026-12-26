@@ -48,7 +48,7 @@ def told(times: np.ndarray, sent: int, hz: float) -> str:
         assert th.score == pytest.approx(100 - lost, abs=6) and total[-1].severity is Severity.ERROR
         return "missing"
     (issue,) = th.issues
-    assert issue.severity is Severity.WARNING and th.score == 100, issue.message
+    assert issue.severity is Severity.WARNING and th.score == 99, issue.message
     says = re.search(r"sent at ~([\d.]+)Hz and lost ([\d.]+)% of its messages, or it only publishes", issue.message)
     assert float(says[1]) == pytest.approx(hz, rel=0.03) and float(says[2]) == pytest.approx(lost, abs=3)
     return "either"
@@ -156,7 +156,8 @@ class TestLostAtRandom:
         bag = write_bag(tmp_path / "good.mcap", [("/a", x, None) for x in t.tolist()])
         notes = [x for x in infer_contract([bag]).notes if "/a" in x]
         assert len(notes) == noted, notes
-        assert not noted or re.match(r"/a lost about \d+% of its messages in good\.mcap \(see the bag's health\)", notes[0]), notes
+        instead = ", or several nodes publish on it" if n == 4 else ""  # 2 of 3 intervals alike: that can be either
+        assert not noted or re.match(rf"/a lost about \d+% of its messages in good\.mcap{instead} \(see the bag's health\)", notes[0]), notes
         assert infer_contract([bag], rate_tolerance=0).notes  # no room at all: any loss is worth a note
 
     def test_a_clean_window_has_no_note(self, tmp_path):
@@ -196,18 +197,19 @@ class TestNotLost:
         assert all(i.severity is Severity.INFO for i in th.issues), th.issues
 
     @pytest.mark.parametrize("hz, chance", [(10, 0.05), (30, 0.1), (30, 0.3)])
-    @pytest.mark.parametrize("topic, severity", [("/detections", Severity.WARNING), ("/rosout", Severity.INFO)])
-    def test_now_and_then_from_a_loop(self, hz, chance, topic, severity):
+    @pytest.mark.parametrize("topic, score, text", [
+        ("/detections", 99, "or it only publishes now and then"), ("/rosout", 100, "Its messages are events, so the rate")])
+    def test_now_and_then_from_a_loop(self, hz, chance, topic, score, text):
         """Would catch: an ERROR and a score of 4 for a node that logs in one of 20 rounds of a 10 Hz loop."""
         t = every(hz, 600)
         th = report({topic: jitter(t[np.random.default_rng(2).random(len(t)) < chance])}).topic_scores[topic]
         (issue,) = th.issues
-        assert th.score == 100 and issue.severity is severity and "or it only publishes now and then" in issue.message
+        assert th.score == score and issue.severity is (Severity.WARNING if score < 100 else Severity.INFO) and text in issue.message
 
     def test_whole_milliseconds_are_steps_too(self):
         times = T0 + np.cumsum(np.random.default_rng(1).exponential(20, 3000)).round().astype(np.int64) * 10**6
         th = report({"/a": times}).topic_scores["/a"]
-        assert th.score == 100 and either("1000.0", "94.9") in th.issues[0].message
+        assert th.score == 99 and either("1000.0", "94.9") in th.issues[0].message
 
     def test_less_loss_is_counted_not_guessed(self):
         """Would catch: "it may only publish now and then" of a topic that is there four times in five."""
@@ -258,7 +260,9 @@ class TestRateThatRose:
     @pytest.mark.parametrize("ms", [0.3, 1, 1.5])
     def test_jitter_alone_is_neither(self, ms):
         for seed in range(5):
-            assert found(report({"/a": jitter(every(100, 120), ms, seed)}).topic_scores["/a"], "message_rate_stability") == []
+            th = report({"/a": jitter(every(100, 120), ms, seed)}).topic_scores["/a"]
+            assert th.score == 100 and (ms > 1 or not th.issues), th.issues
+            assert all("a single missing one may not show" in i.message for i in th.issues)
 
     @pytest.mark.parametrize("held, every_ns", [(5, 10_000), (80, 10_000), (150, 5_000_000), (300, 2_000_000)],
                              ids=["5 at once", "80 at once", "150 at twice the rate", "300 at five times"])
@@ -267,9 +271,9 @@ class TestRateThatRose:
         t = every(100, 30)
         t[1000:1000 + held] = t[1000 + held] - np.arange(held, 0, -1) * every_ns
         th = report({"/a": np.sort(t)}).topic_scores["/a"]
-        assert not any("rose" in i.message for i in th.issues) and th.score == 100
+        assert not any("rose" in i.message for i in th.issues) and th.score == (100 if held == 5 else 99)
         assert th.results[1].details["missing"] == 0
-        assert held < 100 or "none missing: the messages came late" in th.issues[0].message
+        assert held == 5 or "none missing: the messages came late" in th.issues[0].message
 
     def test_a_queue_is_no_rise_wherever_a_block_ends(self):
         """Would catch: the silence before a queue empties forgotten when it is the last interval of a block."""
@@ -300,8 +304,8 @@ class TestRateThatRose:
         """Would catch: 1,000 messages too many in 10 s, without a word."""
         t = every(100, 60)
         r = report({"/a": np.sort(np.concatenate([t, t[2000:3000:extra] + 800_000]))})
-        assert [i.message for i in r.issues] == [
-            "Message rate rose to 200.1Hz (usually ~100.0Hz) for 10.0s at 20.00s"] * rises
+        assert [i.message for i in r.warnings] == ["Message rate rose to 200.0Hz (usually ~100.0Hz) for 10.0s at 20.00s"] * rises
+        assert not r.errors
 
     def test_the_one_line_has_both_the_drop_and_the_rise(self):
         t = np.concatenate([every(50, 30), every(20, 5, 30), every(50, 20, 35), every(100, 5, 55), every(50, 20, 60)])
@@ -360,7 +364,7 @@ class TestHeaderStamps:
         stamps[np.linspace(5, 2990, unset).astype(int)] = 0
         r = stamped(self.T, stamps, tmp_path)
         (issue,) = r.issues
-        assert (issue.severity, r.score) == (severity, 100)
+        assert (issue.severity, r.topic_scores["/a"].score) == (severity, 100 if severity is Severity.INFO else 99)
         assert issue.message == f"header.stamp is not set (0) on {unset:,} of 3,000 messages"
 
     def test_one_that_stands_still_is_no_other_clock(self, tmp_path):
@@ -381,8 +385,10 @@ class TestHeaderStamps:
 
     @pytest.mark.parametrize("stamps, told", [
         (np.zeros(3000, np.int64), "header.stamp is never set (0): /a"),
-        (T - 90 * SEC, "header.stamp is a second or more off the log time, so its clock is another one: /a (90.0s behind)"),
-        (T + 4 * SEC, "header.stamp is a second or more off the log time, so its clock is another one: /a (4.0s ahead)"),
+        (T - 90 * SEC, "header.stamp is a second or more off the log time: another computer's clock, or a node "
+                       "that gives its output the time of its input: /a (90.0s behind)"),
+        (T + 4 * SEC, "header.stamp is a second or more off the log time: another computer's clock, or a node "
+                      "that gives its output the time of its input: /a (4.0s ahead)"),
     ], ids=["unset", "behind", "ahead"])
     def test_that_dont_give_the_time(self, tmp_path, stamps, told):
         """A note, not a fault: nothing is lost, but a sync by header.stamp isn't possible."""

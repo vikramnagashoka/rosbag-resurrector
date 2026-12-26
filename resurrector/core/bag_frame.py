@@ -32,7 +32,7 @@ from resurrector.core.exceptions import (
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import comma_note, topic_list
-from resurrector.core.units import FOREVER_NS, read_limit, sec_to_ns, whole_number
+from resurrector.core.units import FOREVER_NS, ms_to_ns, read_limit, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -41,7 +41,7 @@ from resurrector.ingest.health_check import (
     MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, HealthIssue, Severity,
     missing_file_issue,
 )
-from resurrector.ingest.scanner import recording_size
+from resurrector.ingest.scanner import files_around, recording_size
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
@@ -1030,8 +1030,9 @@ class BagFrame:
             from resurrector.ingest.health_check import HealthConfig
             r = bf.health_report(config=HealthConfig(gap_multiplier=3.0))
         """
+        from resurrector.ingest.clock import Clock
         from resurrector.ingest.health_check import (
-            EXACT_MESSAGES, TopicHealthState, _worst_first, update_state,
+            EXACT_MESSAGES, TopicHealthState, _worst_first, judge_by_the_rest, update_state,
         )
 
         if config is not None and not isinstance(config, HealthConfig):
@@ -1049,24 +1050,37 @@ class BagFrame:
 
         # The usual interval and size of the bigger topics, from the index;
         # a smaller one is judged by all its messages.
-        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns, progress) if any(
+        sampled = self._parser.sampled_timing(self._start_ns, self._end_ns, progress, self.metadata.topics) if any(
             t.message_count > EXACT_MESSAGES for t in self.metadata.topics) else {}
+        nodes = self._parser.publishers()
+        earlier, later = _in_the_files_around(self._parser.path, self._recorded.topics)
+        start, end = self._window_ns
         states: dict[str, TopicHealthState] = {}
         for ti, whole in zip(self.metadata.topics, self._recorded.topics):
             # Without an index nobody knows when the topic began: then don't claim it's late.
+            first, last = whole.first_time_ns, whole.last_time_ns
+            before = self._start_ns is not None and (first is None or first < self._start_ns)
+            after = self._end_ns is not None and (last is None or last >= self._end_ns)
             state = states[ti.name] = TopicHealthState(
-                runs_before=self._start_ns is not None and (
-                    whole.first_time_ns is None or whole.first_time_ns < self._start_ns),
-                runs_after=self._end_ns is not None and (
-                    whole.last_time_ns is None or whole.last_time_ns >= self._end_ns),
+                nodes=nodes.get(ti.name, 0),
+                runs_before=before or ti.name in earlier,
+                runs_after=after or ti.name in later,
+                begins_ns=start if ti.name in earlier or before and first is not None else None,
+                ends_ns=end if ti.name in later or after and last is not None else None,
             )
-            if ti.name in sampled and ti.message_count > EXACT_MESSAGES:
+            if ti.name in sampled:
                 state.judge_by(*sampled[ti.name])
+        clock = Clock(ms_to_ns(config.out_of_order_error_min_ms))
+
+        def last_of(topic: str) -> int | None:
+            state = states.get(topic)
+            return None if state is None else state.times[-1] if state.times else state.prev_log
 
         # Timestamps, sizes and header.stamp only, so payloads are never read.
         seen = 0
         try:
-            for topic, timestamp_ns, size, stamp_ns in self._parser.iter_timing(self._start_ns, self._end_ns):
+            for topic, timestamp_ns, size, stamp_ns in clock.undo(
+                    self._parser.iter_timing(self._start_ns, self._end_ns), last_of):
                 seen += 1
                 if progress is not None and seen % 100_000 == 0:
                     progress(seen)
@@ -1082,6 +1096,14 @@ class BagFrame:
             raise self._parser.all_damage(
                 e, None if progress is None else lambda n: progress(max(n, seen))) from None
 
+        for name, state in states.items():
+            if (state.begins_ns is None and state.ends_ns is None) or state.seen >= config.min_messages_for_rate_check:
+                continue
+            parser = earlier.get(name) or later.get(name) or self._parser
+            info = parser._infos()[name]  # noqa: SLF001
+            judge_by_the_rest(state, name, config, parser.interval_runs(name), info.message_count,
+                              (info.last_time_ns or 0) - (info.first_time_ns or 0))
+
         # Cached only once the pass finishes. A few configs at most: someone
         # sweeping thresholds shouldn't pile up reports.
         if len(self._health_reports) >= 8:
@@ -1091,6 +1113,7 @@ class BagFrame:
             bag_start_ns=self.metadata.start_time_ns,
             bag_end_ns=self.metadata.end_time_ns,
             part="time slice" if isinstance(self, TimeslicedBagFrame) else "bag",
+            clock=clock,
         )
         if missing := missing_file_issue(self._parser.path):
             report.issues = _worst_first([*report.issues, missing])
@@ -1534,6 +1557,22 @@ class TimeslicedBagFrame(BagFrame):
             f"TimeslicedBagFrame('{self._path.name}', "
             f"{_window_text(self._bag, self._start_ns, self._end_ns)})"
         )
+
+
+def _in_the_files_around(path: Path, topics: list[TopicInfo]) -> tuple[dict[str, MCAPParser], dict[str, MCAPParser]]:
+    """For a file of a split recording: which of its topics have messages in an earlier file,
+    and in a later one, each with the nearest file that does. Looks at three files each way."""
+    found: tuple[dict[str, MCAPParser], dict[str, MCAPParser]] = {}, {}
+    for files, here in zip(files_around(path), found):
+        for file in files[:3]:
+            if len(here) == len(topics):
+                break
+            with contextlib.suppress(UnreadableBagError, OSError):  # whoever checks that file is told
+                parser = parse_bag(file)
+                infos = parser._infos()  # noqa: SLF001
+                here.update({t.name: parser for t in topics
+                             if t.name not in here and t.name in infos and infos[t.name].message_count})
+    return found
 
 
 def _count_window(

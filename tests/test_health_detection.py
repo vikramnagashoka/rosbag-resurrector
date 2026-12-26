@@ -75,7 +75,8 @@ class TestMissingMessages:
         rng = np.random.default_rng(1)
         t = every(100, 30) + (rng.uniform(-0.45, 0.45, 3000) * 0.01 * SEC).astype(np.int64)
         th = report({"/a": np.sort(t)}).topic_scores["/a"]
-        assert (th.score, th.issues) == (100, [])
+        (note,) = th.issues  # by its messages' times it could as well be several nodes
+        assert th.score == 100 and note.severity is Severity.INFO and "so it is judged by how many come, ~100" in note.message
 
     @pytest.mark.parametrize("held", [5, 40])
     def test_messages_that_came_late_are_not_missing(self, held):
@@ -92,7 +93,7 @@ class TestMissingMessages:
         th = report({"/a": t}).topic_scores["/a"]
         (issue,) = th.issues
         assert "none missing" in issue.message and issue.severity is Severity.WARNING
-        assert th.score == 100
+        assert th.score == 99  # nothing is lost, but 100 would say that there's nothing to see
 
     def test_early_messages_make_up_for_a_long_interval_after_them(self):
         """Would catch: 18 drops on a tactile sensor that lost nothing: its timer
@@ -147,7 +148,7 @@ class TestWhatFailsAGate:
 
     @staticmethod
     def errors(times, **config) -> list[str]:
-        return [i.message for i in report({**REF, "/a": times}, HealthConfig(**config)).errors]
+        return [i.message for i in report({"/a": times}, HealthConfig(**config)).errors]
 
     def test_a_few_milliseconds_are_no_error(self):
         """Would catch: an ERROR for each 6 ms hole in a 1 kHz IMU: good robot
@@ -172,7 +173,7 @@ class TestWhatFailsAGate:
         rng = np.random.default_rng(1)
         keep = np.ones(6000, dtype=bool)
         for k in range(one_in, 6000 - one_in, one_in):  # apart, so that none make a gap or a slow stretch
-            keep[k + rng.integers(0, max(1, one_in - 3))] = False
+            keep[k + rng.integers(0, one_in - 1)] = False
         (summary,) = report({"/a": every(100, 60)[keep]}).topic_scores["/a"].issues
         assert summary.severity is severity and "messages missing" in summary.message
 
@@ -181,6 +182,18 @@ class TestWhatFailsAGate:
         t = every(100, 60)
         (message,) = self.errors(t[np.arange(len(t)) % 100 < 50])
         assert message.startswith("About 2950 of 5950 messages missing (49.6%), in 59 gaps")
+
+    def test_a_topic_that_stops_for_good(self):
+        """Would catch: a camera that died after 2 of 60 s passing ``qc --fail-on-error`` with a warning."""
+        a, long_ref = every(30, 60), {"/ref": every(100, 60)}
+        for sec, severity in ((2, Severity.ERROR), (47, Severity.ERROR), (50, Severity.WARNING), (56, Severity.WARNING)):
+            (end,) = report({**long_ref, "/a": a[:30 * sec]}).topic_scores["/a"].issues
+            assert end.severity is severity and end.message.startswith("Topic ends"), sec
+        # Of an hour the last half minute counts, too: 5% of it would be three.
+        hour = {"/ref": every(10, 3600)}
+        (end,) = report({**hour, "/a": every(10, 3570)}).topic_scores["/a"].issues
+        assert end.message.startswith("Topic ends 30.0s before") and end.severity is Severity.WARNING
+        assert report({**hour, "/a": every(10, 3595)}).issues == []
 
     def test_one_gap_over_a_fifth_of_a_short_topic(self):
         assert self.errors(silent(every(10, 3), 1, 1.7)) == ["Gap of 800.0ms detected (~7 missing messages)"]
@@ -200,8 +213,10 @@ class TestWhatFailsAGate:
         """Would catch: a TypeError, as no interval was ever about the expected one, or a
         warning only, which `qc --fail-on-error` passes."""
         r = HealthChecker().run_all_checks({"/a": every(0.5, 40)}, None, T0, T0 + 40 * SEC, {"/a": 100.0})
-        (issue,) = r.errors
-        assert issue.message == "Message rate dropped to 0.5Hz (expected ~100.0Hz) for 38000ms"
+        assert [i.message for i in r.errors] == [
+            "Message rate dropped to 0.5Hz (expected ~100.0Hz) for 38000ms",
+            "About 3781 of 3801 messages missing (99.5%), in 1 slower stretch. Typical interval: 10.0ms"]
+        assert r.score == 74  # the rate check's 25 points, and the one for a check with an error
 
     def test_thresholds(self):
         ms = np.delete(every(1000, 20), slice(5000, 5005))
@@ -234,21 +249,34 @@ class TestRateDrops:
 class TestNoFalseAlarms:
     def test_events_get_one_note_and_no_gaps(self):
         """Would catch: a topic of events scoring 48 with 'increase buffer size'."""
-        bursts = np.concatenate([every(20, 0.5, start=2 * k) for k in range(15)])
+        starts = 2 * np.arange(15) + np.random.default_rng(1).uniform(0, 1.4, 15)
+        bursts = np.concatenate([every(20, 0.5, start=at) for at in starts])
         r = report({**REF, "/events": bursts})
         th = r.topic_scores["/events"]
         (note,) = th.issues
         assert note.severity is Severity.INFO and "15 bursts of about 10" in note.message
         assert th.score == r.score == 100 and r.recommendations == []
 
-    def test_an_irregular_topic_gets_one_note_and_no_gaps(self):
+    @pytest.mark.parametrize("topic, text", [("/rosout", "Its messages are events"), ("/parameter_events", "Its messages are events"),
+                                             ("/robot1/rosout", "Its messages are events"), ("/clicks", "steady rate")])
+    def test_an_irregular_topic_gets_one_note_and_no_gaps(self, topic, text):
         """Would catch: /rosout scoring 49 because log lines don't come at a rate."""
         t = T0 + (np.sort(np.random.default_rng(3).uniform(0, 30, 80)) * SEC).astype(np.int64)
-        r = report({**REF, "/rosout": t})
-        (note,) = r.topic_scores["/rosout"].issues
-        assert note.severity is Severity.INFO and "steady rate" in note.message
+        r = report({**REF, topic: t})
+        (note,) = r.topic_scores[topic].issues
+        assert note.severity is Severity.INFO and text in note.message
         assert "All messages" not in note.message
-        assert r.topic_scores["/rosout"].score == 100 and r.recommendations == []
+        assert r.topic_scores[topic].score == 100 and r.recommendations == []
+
+    @pytest.mark.parametrize("n", [10, 12, 15, 20, 30, 100])
+    def test_a_few_log_lines_are_never_judged(self, n):
+        """Would catch: "Gap of 41 s, ~3 missing" of 15 log lines in five minutes: with few, the intervals
+        look even often enough (75 of 100 such recordings)."""
+        rng = np.random.default_rng(n)
+        for _ in range(20):
+            t = T0 + (np.sort(rng.uniform(0, 300, n)) * SEC).astype(np.int64)
+            th = report({"/ref": every(10, 300), "/rosout": t}).topic_scores["/rosout"]
+            assert th.score == 100 and {i.severity for i in th.issues} == {Severity.INFO}, th.issues
 
     def test_an_irregular_topic_says_when_its_messages_are(self):
         """Would catch: times counted from 1970 instead of the bag's start."""
@@ -353,7 +381,7 @@ def test_a_silence_shared_by_every_topic_is_the_recorder():
                             "or the recorder's clock was set forward") and jump.severity is Severity.ERROR
     # Told once, and no fault of a topic: it costs the bag its share of the 60 s.
     assert {t: (s.score, s.issues) for t, s in shared.topic_scores.items()} == {"/a": (100, []), "/b": (100, [])}
-    assert shared.score == 83 and "that isn't a sensor" in shared.recommendations[0]
+    assert shared.score == 83 and "Look at the recorder first" in shared.recommendations[0]
     alone = report({"/a": silent(a, 20, 30), "/b": b})
     assert [i for i in alone.issues if i.topic is None] == []
 
@@ -487,7 +515,7 @@ class TestOrder:
                         stamped={"/a"})
         (unset,) = (th := BagFrame(bag).health_report().topic_scores["/a"]).issues
         assert "header.stamp is not set (0) on 1,500 of 3,000 messages" in unset.message
-        assert th.score == 100
+        assert th.score == 99
 
     def test_each_publisher_of_a_topic_has_its_own_clock(self, tmp_path):
         """Would catch: two nodes on one topic, one with a stale clock, called a
@@ -514,12 +542,19 @@ class TestOrder:
 
 
 class TestTypicalTiming:
-    @pytest.mark.parametrize("kind", FILES)
-    def test_is_the_median_interval_and_size(self, tmp_path, kind):
-        t = silent(every(200, 60), 20, 35).tolist()
-        bag = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
-        got = {t: (np.median(ns), np.median(size)) for t, (ns, size) in parse_bag(bag).sampled_timing().items()}
-        assert got == {"/a": (5_000_000.0, 12.0)}
+    @pytest.mark.parametrize("times", [silent(every(200, 60), 20, 35), silent(every(200, 600), 20, 590)],
+                             ids=["silent for a quarter", "silent for nearly all of it"])
+    def test_is_the_same_however_the_file_is_cut(self, tmp_path, times):
+        """Would catch: a topic judged by the first chunk, so that a copy with other chunks, or
+        without an index, has another score."""
+        got = {}
+        for name, options in {**FILES, "small chunks": {"chunk_size": 2_000}, "big chunks": {"chunk_size": 200_000}}.items():
+            bag = write_bag(tmp_path / f"{name}.mcap", [("/a", x, None) for x in times.tolist()], **options)
+            ((topic, (runs, sizes)),) = parse_bag(bag).sampled_timing().items()
+            assert topic == "/a" and set(sizes) == {12} and 10 <= len(runs) <= 16
+            assert np.median(np.concatenate(runs)) == 5_000_000 and 1000 < sum(map(len, runs)) < 3000
+            got[name] = [d.tolist() for d in runs]
+        assert all(runs == got["chunked"] for runs in got.values())
 
     def test_messages_recorded_out_of_order_across_chunks(self, tmp_path):
         """Would catch: intervals of less than nothing in the sample of a topic that is in one chunk of
@@ -530,7 +565,7 @@ class TestTypicalTiming:
         messages = [m for x, late in zip(t.tolist(), a.tolist())
                     for m in [("/b", x, None), ("/a", late, None), *[("/b", x + i * 10**6, None) for i in range(1, 7)]]]
         bag = write_bag(tmp_path / "b.mcap", messages, chunk_size=60)
-        d, _ = parse_bag(bag).sampled_timing()["/a"]
+        d = np.concatenate(parse_bag(bag).sampled_timing()["/a"][0])
         assert len(d) > 900 and set(d.tolist()) == {10_000_000}
 
     def test_a_topic_that_starts_slow_is_judged_by_its_usual_rate(self, tmp_path):
@@ -567,8 +602,18 @@ class TestTimeSlices:
         topic started late, with 'Start all nodes before recording begins'."""
         for a, b in [(0, 20), (30, 60), (5, 15)]:
             r = sliceable.time_slice(a, b).health_report()
-            assert r.topic_scores["/quiet"].score == 100 and r.topic_scores["/quiet"].issues == []
-            assert r.topic_scores["/ref"].issues == [] and r.recommendations == []
+            quiet = [i.message for i in r.topic_scores["/quiet"].issues]
+            assert quiet == {0: ["Gap of 2010.0ms detected (~201 missing messages)"], 30: ["Gap of 2000.0ms detected (~200 missing messages)"],
+                             5: []}[a]  # it is silent there, and goes on beyond the edge
+            assert r.topic_scores["/ref"].issues == [] and not any("started" in x or "stopped" in x for x in r.recommendations)
+
+    def test_a_slice_within_a_silence_is_all_silence(self, sliceable):
+        """Would catch: "No messages in this time slice", a note, in the middle of a 100 Hz topic's outage."""
+        r = sliceable.time_slice(20, 30).health_report()
+        (issue,) = r.topic_scores["/quiet"].issues
+        assert issue.severity is Severity.ERROR and issue.details["estimated_missing"] == 1000, issue
+        assert issue.message == "No messages in this time slice, though the topic sends one every 10.0ms elsewhere in the recording"
+        assert r.topic_scores["/quiet"].score == 0
 
     def test_a_topic_that_began_or_ended_inside_is_told(self, sliceable):
         r = sliceable.time_slice(20, 40).health_report()
@@ -600,9 +645,9 @@ class TestTimeSlices:
         parser = sliceable._parser
         got = list(parser.iter_timing(lo, hi))
         assert got == [m for m in parser.iter_timing() if lo <= m[1] < hi] and got
-        if sampled := parser.sampled_timing(lo, hi):
-            assert {t: np.median(ns) for t, (ns, _) in sampled.items()} == dict.fromkeys(
-                ("/ref", "/late", "/died", "/faster"), 10_000_000.0)
+        if sampled := parser.sampled_timing(lo, hi, None, sliceable.time_slice(20, 31).metadata.topics):
+            assert sampled.keys() >= {"/ref", "/faster"}
+            assert {float(np.median(np.concatenate(runs))) for runs, _ in sampled.values()} == {10_000_000.0}
 
 
 @pytest.fixture(scope="module")
@@ -700,10 +745,11 @@ class TestOneLinePerTopicAndCheck:
             "for 3.0s at 10.00s"))]
 
     def test_order_ends_and_sizes(self):
-        back = np.concatenate([every(100, 15), every(100, 15, start=14.7), every(100, 10, start=29.5)])
+        t = every(100, 40)
+        back = np.insert(t, [1500, 2800], t[[1471, 2790]])  # two messages stored late: the clock wasn't set
         assert self.lines({"/a": back}) == [("error", "/a", "timestamp_ordering", (
-            "Log time jumped backwards 2 times, by up to 290.0ms at 14.99s"))]
-        assert self.lines({**REF, "/a": every(100, 15, start=5)}) == [("warning", "/a", "topic_completeness", (
+            "Log time jumped backwards 2 times, by up to 280.0ms at 14.99s"))]
+        assert self.lines({**REF, "/a": every(100, 15, start=5)}) == [("error", "/a", "topic_completeness", (
             "Topic starts 5.0s after bag start; Topic ends 9.9s before bag end"))]
         ((*_, size),) = self.lines({"/a": every(10, 30)}, sizes={"/a": [100] * 150 + [900] + [100] * 149})
         assert size.endswith("median: 100 bytes), first at 15.00s")
@@ -893,7 +939,7 @@ class TestIgnoredTopics:
     def test_no_score_no_issue_no_advice(self):
         topics = {**REF, "/contact": self.CONTACT}
         r = report(topics)
-        assert [i.topic for i in r.errors] == ["/contact"] and "--ignore-topic" in r.recommendations[0]
+        assert {i.topic for i in r.errors} == {"/contact"} and "--ignore-topic" in r.recommendations[0]
         r = report(topics, HealthConfig(ignore_topics=["/contact", "/typo"]))
         assert (r.score, r.issues, r.recommendations) == (100, [], [])
         assert list(r.topic_scores) == ["/ref"] and r.ignored_topics == ["/contact"]

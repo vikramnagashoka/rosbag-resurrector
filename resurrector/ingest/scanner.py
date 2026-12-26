@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextvars
 import errno
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -155,27 +156,47 @@ def ros2_shards(path: Path) -> list[Path]:
 _LISTED = re.compile(r"^(\s*)relative_file_paths:.*\n(?:\1\s*-.*\n?)*", re.MULTILINE)
 
 
-def missing_files(path: Path) -> list[str]:
-    """The files that the ``metadata.yaml`` of a rosbag2 recording lists and
-    that aren't in its folder. ``path`` is the folder, or one of the
-    recording's files. A listed file that was compressed or decompressed since
-    is there."""
-    import yaml
+def _bare(name: str) -> str:
+    return name.removesuffix(".zstd")
 
-    def bare(name: str) -> str:
-        return name.removesuffix(".zstd")
+
+def _files(path: Path) -> tuple[list[str], set[str]]:
+    """The names that the ``metadata.yaml`` of the rosbag2 recording at ``path`` (its folder, or
+    one of its files) lists, in order, and those in its folder, without ``.zstd``: a listed file
+    may have been compressed or decompressed since."""
+    import yaml
 
     folder = path if path.is_dir() else path.parent
     try:
         block = _LISTED.search((folder / ROS2_BAG_MARKER).read_text(errors="replace"))
         # Foxy and earlier list trip/trip_0.db3, with the folder's name at the time.
         listed = [Path(str(p)).name for p in yaml.safe_load(block[0])["relative_file_paths"] or ()] if block else []
-        there = {bare(name) for name in os.listdir(folder)}
+        there = {_bare(name) for name in os.listdir(folder)}
     except (OSError, yaml.YAMLError, TypeError):
-        return []
-    if path != folder and bare(path.name) not in map(bare, listed):
-        return []  # beside the recording, not of it
-    return [name for name in listed if bare(name) not in there]
+        return [], set()
+    if path != folder and _bare(path.name) not in map(_bare, listed):
+        return [], there  # beside the recording, not of it
+    return listed, there
+
+
+def missing_files(path: Path) -> list[str]:
+    """The files that the ``metadata.yaml`` of a rosbag2 recording lists and
+    that aren't in its folder. ``path`` is the folder, or one of the
+    recording's files."""
+    listed, there = _files(path)
+    return [name for name in listed if _bare(name) not in there]
+
+
+def files_around(path: Path) -> tuple[list[Path], list[Path]]:
+    """The MCAP files of the same split recording before ``path`` and after it, the nearest
+    first, each up to the first one that isn't there."""
+    listed, _ = _files(path)
+    if len(listed) < 2 or path.name not in listed:
+        return [], []
+    at = listed.index(path.name)
+    return tuple([path.parent / name for name in itertools.takewhile(
+        lambda name: name.endswith(".mcap") and (path.parent / name).is_file(), names)]
+        for names in (reversed(listed[:at]), listed[at + 1:]))
 
 
 def missing_note(path: Path) -> str | None:

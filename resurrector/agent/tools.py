@@ -1401,7 +1401,7 @@ def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None
     from resurrector.ingest.parser import between_sends
 
     intervals = bf._parser.intervals_ns(info.name)
-    steps = sent_every(intervals)
+    steps = sent_every(bf._parser.interval_runs(info.name))
     sends = between_sends(intervals)
     middle = typical_interval(sends)
     average = info.frequency_hz or None

@@ -584,7 +584,8 @@ def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, pa
         meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)])
         return SimpleNamespace(
             get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [],
-            usual_interval_ns=lambda topic: 1e9 / rate, intervals_ns=lambda topic: np.full(99, 1e9 / rate))
+            usual_interval_ns=lambda topic: 1e9 / rate, intervals_ns=lambda topic: np.full(99, 1e9 / rate),
+            interval_runs=lambda topic: [np.full(99, 1e9 / rate)])
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))

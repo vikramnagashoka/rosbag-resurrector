@@ -683,13 +683,16 @@ def get_bag(bag_id: int) -> dict[str, Any]:
         index.close()
 
 
-def _aggregate_checks(results: list[Any]) -> list[dict[str, Any]]:
+def _aggregate_checks(report: Any) -> list[dict[str, Any]]:
     """Collapse per-topic-per-check HealthResults into one row per check
     dimension. Score = worst (min) across topics so the failing dimension
-    is visible; issue_count = total across topics. Order is preserved by
-    first appearance (matches the configured check order)."""
+    is visible, or the bag's when it failed for the whole bag (its clock was
+    set, all topics were silent); issue_count = total across topics. Order is
+    preserved by first appearance (matches the configured check order)."""
+    from resurrector.ingest.health_check import Severity
+
     agg: dict[str, dict[str, Any]] = {}
-    for r in results:
+    for r in report.results:
         e = agg.get(r.check_name)
         if e is None:
             e = {"check": r.check_name, "score": r.score,
@@ -699,6 +702,11 @@ def _aggregate_checks(results: list[Any]) -> list[dict[str, Any]]:
             e["score"] = min(e["score"], r.score)
             e["passed"] = e["passed"] and r.passed
         e["issue_count"] += len(r.issues)
+    for i in report.issues:
+        if i.topic is None and i.severity is not Severity.INFO:
+            e = agg.setdefault(i.check_name, {"check": i.check_name, "score": 100, "passed": True, "issue_count": 0})
+            e["score"], e["passed"] = min(e["score"], report.score, 99), False
+            e["issue_count"] += 1
     return list(agg.values())
 
 
@@ -748,11 +756,8 @@ def get_bag_health(bag_id: int) -> dict[str, Any]:
             k: {"score": v.score, "issue_count": len(v.issues), "empty": v.empty}
             for k, v in report.topic_scores.items()
         },
-        # Per-check breakdown (the 5 health dimensions). report.results
-        # is per-topic-per-check, so aggregate by check name: worst score
-        # across topics (the informative one — surfaces the failing
-        # dimension) + total issues for that dimension.
-        "checks": _aggregate_checks(report.results),
+        # Per-check breakdown: the 5 health dimensions, and what else failed.
+        "checks": _aggregate_checks(report),
         # Cheap aggregate counts so the UI doesn't recompute them.
         "summary": {
             "errors": len(report.errors),
