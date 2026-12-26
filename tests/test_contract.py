@@ -10,6 +10,8 @@ Covers:
 
 from __future__ import annotations
 
+import math
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ from resurrector.core.contract import (
     most_have_a_typical_rate,
     save_contract,
 )
+from resurrector.core.exceptions import ContractError
 from resurrector.core.invocation import command_line
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 from resurrector.ingest.parser import TopicInfo
@@ -235,7 +238,6 @@ class TestBadContracts:
         ('', "not valid JSON"),
     ])
     def test_refused_with_one_line_naming_the_key(self, tmp_dir, text, expect):
-        from resurrector.core.exceptions import ContractError
 
         p = tmp_dir / "c.json"
         p.write_text(text)
@@ -279,7 +281,6 @@ class TestBadContracts:
 
     def test_invalid_yaml_is_one_line(self, tmp_dir):
         pytest.importorskip("yaml")
-        from resurrector.core.exceptions import ContractError
 
         p = tmp_dir / "c.yaml"
         p.write_text("topics:\n  /imu/data: {rate_hz: {min: 25\n")
@@ -379,8 +380,34 @@ class TestRatesInAContract:
             assert r.exit_code == 0, r.output
 
     def test_the_file_rounds_outwards_and_by_a_hundredth_at_most(self):
-        rate = TopicContract(min_rate_hz=33.337, max_rate_hz=33.333).to_dict()["rate_hz"]
-        assert rate == {"min": 33.33, "max": 33.34}
+        assert TopicContract(min_rate_hz=33.337).to_dict()["rate_hz"] == {"min": 33.33, "max": None}
+        assert TopicContract(max_rate_hz=33.333).to_dict()["rate_hz"] == {"min": None, "max": 33.34}
+
+    def test_an_infinite_limit_is_no_limit(self, good_bags, tmp_dir):
+        """Would catch: save_contract stopping with OverflowError."""
+        c = Contract(topics={"/imu/data": TopicContract(min_rate_hz=1.0, max_rate_hz=math.inf)})
+        assert check_contract(good_bags[0], c).passed
+        for name in ("c.json", "c.yaml"):
+            assert load_contract(save_contract(c, tmp_dir / name)).topics["/imu/data"].rate_limits() == (1.0, None)
+        assert TopicContract(min_rate_hz=-math.inf, max_rate_hz=math.inf).to_dict() == {}
+
+    @pytest.mark.parametrize("limits, says", [
+        ({"max_rate_hz": math.nan}, "nan is not a number of Hz"),
+        ({"min_rate_hz": math.inf}, "inf is not a number of Hz"),
+        ({"min_rate_hz": "25"}, "'25' is not a number of Hz"),
+        ({"min_rate_hz": 90, "max_rate_hz": 10}, "min 90.0 is above max 10.0"),
+    ])
+    def test_a_limit_that_is_none_is_refused_in_a_file_and_in_python(self, good_bags, tmp_dir, limits, says):
+        """Would catch: "200.0 Hz above contract max nan Hz", a TypeError, or a
+        contract saved that load_contract then refuses."""
+        c = Contract(topics={"/imu/data": TopicContract(**limits)})
+        written = {"rate_hz": {"min": limits.get("min_rate_hz"), "max": limits.get("max_rate_hz")}}
+        for do in (lambda: check_contract(good_bags[0], c), lambda: save_contract(c, tmp_dir / "c.json"),
+                   lambda: Contract.from_dict({"topics": {"/imu/data": written}})):
+            with pytest.raises(ContractError, match=re.escape(says)) as e:
+                do()
+            assert "topic /imu/data" in str(e.value)
+        assert not (tmp_dir / "c.json").exists()
 
     def test_a_topic_with_a_rate_in_only_one_bag_gets_no_limit(self, tmp_dir):
         # Would catch: a crash, or a limit from one bag that the other good one fails.

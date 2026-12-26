@@ -86,15 +86,28 @@ class TopicContract:
     min_rate_hz: float | None = None
     max_rate_hz: float | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def rate_limits(self, name: str = "?") -> tuple[float | None, float | None]:
+        """``(min, max)``, None for no limit. An infinite one is no limit either.
+
+        Raises :class:`ContractError` when one isn't a number, or no rate is within both.
+        """
+        where = f"topic {name}, rate_hz"
+        lo = _rate(None if self.min_rate_hz == -math.inf else self.min_rate_hz, f"{where}.min")
+        hi = _rate(None if self.max_rate_hz == math.inf else self.max_rate_hz, f"{where}.max")
+        if lo is not None and hi is not None and lo > hi:
+            raise ContractError(f"min {lo} is above max {hi}, so every bag would fail", where)
+        return lo, hi
+
+    def to_dict(self, name: str = "?") -> dict[str, Any]:
         d: dict[str, Any] = {}
         if self.message_type is not None:
             d["type"] = self.message_type
-        if self.min_rate_hz is not None or self.max_rate_hz is not None:
+        lo, hi = self.rate_limits(name)
+        if lo is not None or hi is not None:
             # Rounded outwards: a min rounded up would fail the bag it came from.
             d["rate_hz"] = {
-                "min": _rounded(self.min_rate_hz, math.floor) if self.min_rate_hz is not None else None,
-                "max": _rounded(self.max_rate_hz, math.ceil) if self.max_rate_hz is not None else None,
+                "min": _rounded(lo, math.floor) if lo is not None else None,
+                "max": _rounded(hi, math.ceil) if hi is not None else None,
             }
         return d
 
@@ -104,10 +117,7 @@ class TopicContract:
         where = f"topic {name}"
         d = _keys(d, TOPIC_KEYS, where)
         rate = _keys(d.get("rate_hz"), RATE_KEYS, f"{where}, rate_hz")
-        lo = _rate(rate.get("min"), f"{where}, rate_hz.min")
-        hi = _rate(rate.get("max"), f"{where}, rate_hz.max")
-        if lo is not None and hi is not None and lo > hi:
-            raise ContractError(f"min {lo} is above max {hi}, so every bag would fail", f"{where}, rate_hz")
+        lo, hi = cls(min_rate_hz=rate.get("min"), max_rate_hz=rate.get("max")).rate_limits(name)
         mtype = d.get("type")
         if mtype is not None and not isinstance(mtype, str):
             raise ContractError(f"type must be a message type string, got {_kind(mtype)}", f"{where}, type")
@@ -128,7 +138,7 @@ class Contract:
         """The contract as plain values, as :func:`save_contract` writes them."""
         return {
             "version": self.version,
-            "topics": {name: tc.to_dict() for name, tc in self.topics.items()},
+            "topics": {name: tc.to_dict(name) for name, tc in self.topics.items()},
             "tf_frames": sorted(self.tf_frames),
         }
 
@@ -360,6 +370,7 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
 
     for name, tc in contract.topics.items():
         ti = by_name.get(name)
+        lo, hi = tc.rate_limits(name)
         if ti is None:
             result.violations.append(ContractViolation(
                 code="missing_topic", topic=name,
@@ -381,25 +392,25 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
             ))
             continue
         hz = ti.frequency_hz
-        if (hz is None or hz <= 0) and tc.min_rate_hz is not None:
+        if (hz is None or hz <= 0) and lo is not None:
             # Under 2 messages (or all at one time) there is no rate; a
             # camera that died after one frame must not pass a minimum.
             result.violations.append(ContractViolation(
                 code="rate_low", topic=name,
                 message=(
                     f"{name}: {ti.message_count} message(s), no measurable rate; "
-                    f"contract min {rate_text(tc.min_rate_hz)} Hz"
+                    f"contract min {rate_text(lo)} Hz"
                 ),
             ))
         if hz is not None and hz > 0:
-            if tc.min_rate_hz is not None and not at_most(tc.min_rate_hz, hz):
-                rate, limit = rates_apart(hz, tc.min_rate_hz)
+            if lo is not None and not at_most(lo, hz):
+                rate, limit = rates_apart(hz, lo)
                 result.violations.append(ContractViolation(
                     code="rate_low", topic=name,
                     message=f"{name}: {rate} Hz below contract min {limit} Hz",
                 ))
-            if tc.max_rate_hz is not None and not at_most(hz, tc.max_rate_hz):
-                rate, limit = rates_apart(hz, tc.max_rate_hz)
+            if hi is not None and not at_most(hz, hi):
+                rate, limit = rates_apart(hz, hi)
                 result.violations.append(ContractViolation(
                     code="rate_high", topic=name,
                     message=f"{name}: {rate} Hz above contract max {limit} Hz",
