@@ -33,9 +33,9 @@ Python 3.12, memory added by the call:
 ### Coding agents
 
 Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
-result stays under 24 KB of JSON, and memory doesn't scale with the bag:
-8x the messages costs at most 50 MB more. A 100 s and an 800 s synthetic
-bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
+result stays under 24 KB of JSON, and memory stops growing once a topic
+fills a chunk of 50,000 messages. One IMU topic in a 100 s and an 800 s
+synthetic bag (100K and 800K messages), MacBook Air M5, Python 3.12:
 
 | Tool | Peak memory, 100 s to 800 s bag | Result size |
 |---|---|---|
@@ -46,6 +46,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 | `read_series` | 109 MB to 129 MB | 22 KB |
 | `sync_topics` (streaming engine) | 80 MB to 112 MB | 3.9 KB |
 | `export`, Parquet | 134 MB to 178 MB | 0.9 KB |
+
+A topic with more fields takes more: `export` of joint states, 18 numbers each,
+takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 - `resurrector agent install` adds the tools (an MCP server) and five
   skills to the project for each host it finds, or `--for
@@ -63,6 +66,7 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   `result.json` with every list in full beside its table.
 - Results carry `notes`: what was rounded, left out or guessed, in a
   sentence each. `find_bags` lists the bags it can't read and why.
+- `RESURRECTOR_AGENT_MAX_BYTES` changes the 24 KB. The least is 2,048.
 - `resurrector mcp` serves them over stdio, or streamable HTTP on
   127.0.0.1 with `--http`. Hosts that support it ask you what to do
   about a topic with no message definition; long calls report progress
@@ -298,6 +302,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   exports and `iter_messages()`. A topic recorded with more than one type
   has each of them in `info`, `diff`, `contract` and `qc`.
 - `scan --full-hash` covers every file of a recording folder.
+- A recording in several files with one of them gone names it, in every
+  command, the health report and the agent tools. For `.db3` files the error
+  has the `ros2 bag reindex` command that makes the rest readable.
 
 ### Bridge
 
@@ -371,8 +378,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - A reversed time range, an unknown sync option or a negative tolerance is
   a `ValueError`. `ExplainResult.note` says why there's no AI summary.
 - NaN or a negative number where a limit goes, a parameter an operation
-  doesn't take and a seek outside the bag are a `ValueError` too. A time
-  slice that begins before the bag says so.
+  doesn't take and a seek outside the bag are a `ValueError` too.
+  `time_slice(-5)` says that it's the whole bag: times count from its start.
 - The overlay of several bags keeps a field called `bag_label` or
   `relative_t_sec`, as `@bag_label` and `@relative_t_sec`.
 - `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset

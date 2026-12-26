@@ -5,8 +5,7 @@ advertised as bounded-memory in the README keeps peak RSS delta under
 its budget. Marked ``@pytest.mark.slow``; opt in via ``pytest -m slow``.
 CI runs them in the ``memory-regression`` job.
 
-The bags are small (32,500 to 120,000 messages) so the suite runs in
-seconds. A fixed budget only catches a whole-topic load when that load
+The bags have 32,500 to 960,000 messages, so the suite runs in minutes. A fixed budget only catches a whole-topic load when that load
 costs more than the budget on the fixture; the synced-export bag is
 sized for that (its whole synced table costs several hundred MB).
 """
@@ -739,6 +738,48 @@ def test_agent_tool_bounded_more(agent_bags, tmp_path, name, template, cap_mb, g
     small, big = runs["1x"]["delta_mb"], runs["8x"]["delta_mb"]
     assert big < cap_mb, f"{name} peak RSS delta {big:.1f} MB > {cap_mb} MB on the 8x bag"
     assert big - small < growth_mb, f"{name} peak RSS grew {big - small:.1f} MB from the 1x to the 8x bag"
+
+
+@pytest.fixture(scope="session")
+def joint_state_bags(tmp_path_factory):
+    """/joint_states alone, 200K and 800K messages: four and sixteen full chunks."""
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    root = tmp_path_factory.mktemp("oom_joint_states")
+    generate_bag(root / "one.mcap", BagConfig(duration_sec=100.0, **_AGENT_BAG_BASE))
+    with open(root / "one.mcap", "rb") as f:
+        rows = [(m.log_time, m.data, s) for s, _, m in make_reader(f).iter_messages(topics=["/joint_states"])]
+    bags = {}
+    for label, times in (("4x", 20), ("16x", 80)):
+        with open(root / f"{label}.mcap", "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="resurrector-tests")
+            schema = rows[0][2]
+            channel = w.register_channel("/joint_states", "cdr", w.register_schema(schema.name, schema.encoding, schema.data))
+            for k in range(times):
+                for t, data, _ in rows:
+                    w.add_message(channel, log_time=t + k * 100 * 10**9, publish_time=t, data=data)
+            w.finish()
+        bags[label] = root / f"{label}.mcap"
+    yield bags
+
+
+# On the 1x and 8x bags /joint_states only fills its first chunk, so neither shows whether memory levels
+# off after it. Measured Dec 25 at 240K, 720K and 1.44M messages: export 207-219, 242-255 and 201-243 MB,
+# topic_stats 165-196, 193-209 and 176-205 MB.
+@pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
+@pytest.mark.parametrize("name,extra", [
+    ("export", {"topics": ["/joint_states"]}), ("topic_stats", {"topic": "/joint_states"}),
+])
+def test_agent_tool_levels_off_after_the_first_chunk(joint_state_bags, tmp_path, name, extra):
+    child = _AGENT_TOOL_CHILD.replace('"/imu/data"', '"/joint_states"').replace('["linear_acceleration.x"]', '["position.0"]')
+    runs = {label: _run_agent_tool(name, {"bag": str(path), **extra}, tmp_path, label, child=child)
+            for label, path in joint_state_bags.items()}
+    assert not [r["error"] for r in runs.values() if r["error"]]
+    small, big = runs["4x"]["delta_mb"], runs["16x"]["delta_mb"]
+    assert big < 300, f"{name} peak RSS delta {big:.1f} MB on 800K messages"
+    assert big - small < 65, f"{name} peak RSS grew {big - small:.1f} MB from 200K to 800K messages"
 
 
 @pytest.fixture(scope="session")

@@ -41,8 +41,8 @@ from typing import Iterator
 from resurrector.core.exceptions import BagNotFoundError, ConversionError, UnreadableBagError
 from resurrector.core.paths import ROS_INSTALL_ROOT, user_path
 from resurrector.ingest.scanner import (
-    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_ctime_ns, recording_mtime_ns,
-    recording_name, recording_size, ros2_shards,
+    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, missing_note, recording_ctime_ns,
+    recording_mtime_ns, recording_name, recording_size, ros2_shards,
 )
 
 logger = logging.getLogger("resurrector.ingest.convert")
@@ -458,6 +458,7 @@ def _no_ros2(path: Path) -> ConversionError:
     if install:
         lines.append(install)
     lines.append(shell_line(argv))
+    lines.append(f"If it stops with an error, delete {copy} before you run it again.")
     if argv[0] == "uvx" and not shutil.which("uvx"):
         lines.append(f"uvx comes with uv: {UV_INSTALL}")
     if distro:
@@ -501,6 +502,12 @@ def _damaged_db3(path: Path) -> str | None:
 
 
 def _convert_ros2(path: Path, scratch: Path) -> Path:
+    from resurrector.core.invocation import shell_line
+
+    if path.is_dir() and (note := missing_note(path)):
+        raise ConversionError(path, (
+            f"{note[0].lower()}{note[1:]} Copy it there. To read the files that are there without it, let ROS 2 "
+            f"list them again: {shell_line(['ros2', 'bag', 'reindex', '-s', 'sqlite3', str(path.absolute())])}"))
     if shutil.which("ros2") is None:
         raise _no_ros2(path)
     source = path

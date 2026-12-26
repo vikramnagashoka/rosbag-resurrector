@@ -14,7 +14,7 @@ The same 13 tools run over MCP (`resurrector mcp`) and in a shell (`resurrector 
 
 ## Output contract
 
-- A result is at most 24576 bytes of JSON (`RESURRECTOR_AGENT_MAX_BYTES` changes it).
+- A result is at most 24576 bytes of JSON (`RESURRECTOR_AGENT_MAX_BYTES` changes it, 2048 at least).
 - Lists are capped: topics 200, issues 50, events 50, series rows `max_points` (default 500, at most 2000).
 - A list `x` comes with its full count, `x_total`. A cut one also has `x_truncated: true` and `x_hint`, which names the argument (`offset=`) or the tool (`topic_stats(topic=...)`) that gets the rest. When the final size guard had to trim, `truncated` is true and `budget` lists what it cut.
 - Integers and recorded samples are exact, and so are min and max. Computed numbers (rates, means) keep at least 10 significant digits. NaN and infinite values show as null, with a count beside them.

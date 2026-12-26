@@ -493,7 +493,8 @@ def _check_ros2_converter() -> CheckResult:
         note = [f"Then, to convert a .db3 recording without ROS 2: {convert}" if install else
                 "rosbags-convert needs no ROS 2. Open the new folder afterwards.",
                 "A .db3 from before ROS 2 Iron holds no message definitions: add --src-typestore ros2_humble (the ROS 2 "
-                "that recorded it). Only ROS's own message types convert."]
+                "that recorded it). Only ROS's own message types convert.",
+                "If the command stops with an error, delete NEW_FOLDER before you run it again."]
         if argv[0] == "uvx" and not shutil.which("uvx"):
             note.append(f"uvx comes with uv: {UV_INSTALL}")
         note.append("With ROS 2 installed and sourced, .db3 recordings open directly: "
@@ -562,6 +563,13 @@ def _check_rlds() -> CheckResult:
     )
 
 
+def _check_copilot() -> CheckResult:
+    r = _check_extra("anthropic", "AI summary in Explain", "copilot")
+    if r.status == "pass" and not os.environ.get("ANTHROPIC_API_KEY"):
+        r.detail += "; it needs ANTHROPIC_API_KEY, which isn't set"
+    return r
+
+
 def run_all_checks() -> list[CheckResult]:
     """Run every check and return results."""
     from resurrector.core.capabilities import ros2_fix
@@ -589,6 +597,8 @@ def run_all_checks() -> list[CheckResult]:
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
+        _check_copilot(),
+        _check_extra("huggingface_hub", "Publish to Hugging Face", "publish"),
         _check_ros1_converter(),
         _check_ros2_converter(),
     ]

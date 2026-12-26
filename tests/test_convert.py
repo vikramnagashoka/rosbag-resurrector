@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -319,12 +320,17 @@ class TestRos2:
         with pytest.raises(ConversionError) as e:
             BagFrame(path).metadata
         [first, *commands] = e.value.why.splitlines()
-        assert len(commands) == (1 if holds_definitions else 2)
+        assert len(commands) == (2 if holds_definitions else 3)
         assert ("--src-typestore ros2_humble" in commands[0]) is not holds_definitions
         done = subprocess.run(commands[0], shell=True, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
         copy = first.partition("then open ")[2].rstrip(":")
         assert BagFrame(copy)["/v"].to_polars()["data"].to_list() == [0.0, 0.5, 1.0]
+        # A folder that's there already, a failed first try's too, stops it.
+        assert commands[1] == f"If it stops with an error, delete {copy} before you run it again."
+        assert subprocess.run(commands[0], shell=True, capture_output=True).returncode != 0
+        shutil.rmtree(copy)
+        assert subprocess.run(commands[0], shell=True, capture_output=True).returncode == 0
 
     @pytest.mark.parametrize("version", [None, "0.10.9"])
     def test_without_rosbags_the_install_line_comes_first(self, folder, converter, monkeypatch, tmp_path, version):

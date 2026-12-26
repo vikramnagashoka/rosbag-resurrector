@@ -92,7 +92,7 @@ from resurrector.ingest.convert import (
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import SAID, add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -504,9 +504,11 @@ def make_context(out_dir: str | os.PathLike | None = None, surface: str = "cli")
     raw = os.environ.get(TOOL_TIMEOUT_ENV, "").strip() if surface == "mcp" else ""
     if raw:
         try:
-            timeout = float(raw)
+            timeout = number(TOOL_TIMEOUT_ENV, float(raw), least=1)
         except ValueError:
-            logger.warning("%s=%r is not a number; ignoring it", TOOL_TIMEOUT_ENV, raw)
+            logger.warning("%s=%r isn't a number of seconds from 1; ignoring it", TOOL_TIMEOUT_ENV, raw)
+    if problem := budget.problem():
+        logger.warning("%s", problem)
     ctx = AgentContext(out_dir=out, home=home, cache=AgentCache(home / "cache" / "agent"),
                        tool_timeout_sec=timeout, surface=surface)
     load_env_decoders()
@@ -683,12 +685,14 @@ class _CoreWarnings(logging.Handler):
 
     def __enter__(self) -> _CoreWarnings:
         self._token = _warned.set(self)
+        self._said = SAID.set(set())
         logging.getLogger("resurrector").addHandler(self)
         return self
 
     def __exit__(self, *exc) -> None:
         logging.getLogger("resurrector").removeHandler(self)
         _warned.reset(self._token)
+        SAID.reset(self._said)
 
     def emit(self, record: logging.LogRecord) -> None:
         if (_warned.get(None) is self and len(self._records) < self.LIMIT
@@ -1362,6 +1366,8 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     t0 = bf.metadata.start_time_ns
     issues = []
     for i in rep.issues:
+        if i.check_name == "missing_file":
+            continue  # about the bag's folder, which the cache doesn't watch; every tool's notes say it
         sev = i.severity.value if hasattr(i.severity, "value") else str(i.severity)
         a, b = i.start_time_ns, i.end_time_ns
         issues.append({"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,

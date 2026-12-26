@@ -99,7 +99,7 @@ def render_reference() -> str:
         "## Output contract",
         "",
         f"- A result is at most {budget.DEFAULT_MAX_BYTES} bytes of JSON (`{budget.MAX_BYTES_ENV}` "
-        "changes it).",
+        f"changes it, {budget.MIN_MAX_BYTES} at least).",
         f"- Lists are capped: topics {tools.TOPIC_CAP}, issues {tools.ISSUE_CAP}, events "
         f"{tools.EVENT_CAP}, series rows `max_points` (default {max_points}, at most "
         f"{tools.MAX_POINTS_CAP}).",

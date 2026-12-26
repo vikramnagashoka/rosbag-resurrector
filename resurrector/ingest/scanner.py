@@ -15,6 +15,7 @@ Two discovery modes:
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import hashlib
 import logging
@@ -149,6 +150,55 @@ def ros2_shards(path: Path) -> list[Path]:
     beside them was converted from them, so it isn't listed."""
     return sorted(p for pattern in ("*.db3", "*.db3.zstd", "*.mcap.zstd") for p in path.glob(pattern)
                   if p.is_file())
+
+
+_LISTED = re.compile(r"^(\s*)relative_file_paths:.*\n(?:\1\s*-.*\n?)*", re.MULTILINE)
+
+
+def missing_files(path: Path) -> list[str]:
+    """The files that the ``metadata.yaml`` of a rosbag2 recording lists and
+    that aren't in its folder. ``path`` is the folder, or one of the
+    recording's files. A listed file that was compressed or decompressed since
+    is there."""
+    import yaml
+
+    def bare(name: str) -> str:
+        return name.removesuffix(".zstd")
+
+    folder = path if path.is_dir() else path.parent
+    try:
+        block = _LISTED.search((folder / ROS2_BAG_MARKER).read_text(errors="replace"))
+        # Foxy and earlier list trip/trip_0.db3, with the folder's name at the time.
+        listed = [Path(str(p)).name for p in yaml.safe_load(block[0])["relative_file_paths"] or ()] if block else []
+        there = {bare(name) for name in os.listdir(folder)}
+    except (OSError, yaml.YAMLError, TypeError):
+        return []
+    if path != folder and bare(path.name) not in map(bare, listed):
+        return []  # beside the recording, not of it
+    return [name for name in listed if bare(name) not in there]
+
+
+def missing_note(path: Path) -> str | None:
+    """A sentence that names :func:`missing_files`, or None when all are there."""
+    missing = missing_files(path)
+    if not missing:
+        return None
+    folder = path if path.is_dir() else path.parent
+    shown = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if len(missing) > 3 else "")
+    return (f"Part of this recording is missing: the {ROS2_BAG_MARKER} in {folder.resolve().name} lists "
+            f"{shown}, which {'is' if len(missing) == 1 else 'are'}n't in the folder.")
+
+
+# What say_missing has said: once a process, and once in each agent tool call.
+SAID: contextvars.ContextVar[set[str]] = contextvars.ContextVar("resurrector_said", default=set())
+
+
+def say_missing(path: Path) -> None:
+    """Log :func:`missing_note` for a bag that's being opened, the first time."""
+    note = missing_note(path)
+    if note and note not in SAID.get():
+        SAID.get().add(note)
+        logger.warning(note)
 
 
 def recording_size(path: Path) -> int:

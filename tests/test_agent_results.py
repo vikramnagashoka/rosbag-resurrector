@@ -1028,3 +1028,24 @@ def test_a_mistyped_shell_call_gets_the_right_one_back(words, says):
     r = CliRunner().invoke(app, ["tool", *words])
     e = json.loads(r.stdout)["error"]
     assert r.exit_code == 1 and e["code"] == "invalid_arguments" and says in e["hint"], e
+
+
+@pytest.mark.parametrize("raw,used,says", [
+    ("", 24576, ""), ("4096", 4096, ""), ("2048", 2048, ""),
+    ("2047", 2048, "RESURRECTOR_AGENT_MAX_BYTES=2047 is under the least a result needs; using 2048"),
+    ("-5", 2048, "RESURRECTOR_AGENT_MAX_BYTES=-5 is under"),
+    ("24KB", 24576, "RESURRECTOR_AGENT_MAX_BYTES='24KB' isn't a whole number of bytes; using 24576"),
+])
+def test_an_output_size_that_cant_be_used_says_what_is(monkeypatch, caplog, raw, used, says):
+    """1000 gave the 24 KB default, without a word."""
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", raw)
+    tools.make_context()
+    assert budget.max_bytes() == used
+    assert [r.getMessage()[:len(says)] for r in caplog.records if "MAX_BYTES" in r.getMessage()] == ([says] if says else [])
+
+
+@pytest.mark.parametrize("raw,used", [("900", 900.0), ("1", 1.0), ("0", None), ("-3", None), ("nan", None), ("5m", None)])
+def test_a_tool_timeout_is_a_number_of_seconds_from_one(monkeypatch, caplog, raw, used):
+    monkeypatch.setenv("RESURRECTOR_TOOL_TIMEOUT", raw)
+    assert tools.make_context(surface="mcp").tool_timeout_sec == used
+    assert ("isn't a number of seconds from 1; ignoring it" in caplog.text) == (used is None)

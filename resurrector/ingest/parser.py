@@ -1877,7 +1877,7 @@ def resolve_bag_path(path: str | Path) -> Path:
     if files:
         raise NotABagError(
             f"{path.resolve().name} is split into {len(files)} MCAP files ({_names([Path(f.name) for f in files])}); "
-            f"open one of them"
+            f"open one of them" + (f". {note}" if (note := scanner.missing_note(path)) else "")
         )
     name = path.resolve().name
     if scanner.is_ros2_bag_directory(path):
@@ -1933,10 +1933,13 @@ def parse_bag(path: str | Path, auto_convert: bool = True) -> MCAPParser:
         BagNotFoundError: there's nothing at ``path``.
     """
     from resurrector.ingest.convert import converted_mcap, needs_conversion
+    from resurrector.ingest.scanner import say_missing
 
     path = resolve_bag_path(path)
     if path.suffix.lower() == ".mcap" and not path.is_dir():
-        return MCAPParser(path)
+        parser = MCAPParser(path)
+        say_missing(path)
+        return parser
     if not needs_conversion(path):
         if not path.exists():
             raise BagNotFoundError(path)

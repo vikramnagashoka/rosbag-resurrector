@@ -35,7 +35,7 @@ from resurrector.ingest.parser import (
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
 )
 from resurrector.ingest.health_check import BagHealthReport, HealthChecker, HealthConfig
-from resurrector.ingest.scanner import recording_size
+from resurrector.ingest.scanner import missing_note, recording_size
 
 logger = logging.getLogger("resurrector.core.bag_frame")
 
@@ -998,7 +998,8 @@ class BagFrame:
             ``.topic_scores`` (per-topic breakdown) and
             ``.issues_by_check()`` (one line per topic and check, as the
             terminal shows them). A gap is an error when it lasts a second
-            or the topic lost a fifth of its messages, else a warning.
+            and at least five of the topic's usual intervals, or the topic
+            lost a fifth of its messages; else a warning.
 
         Example::
 
@@ -1011,7 +1012,7 @@ class BagFrame:
             r = bf.health_report(config=HealthConfig(gap_multiplier=3.0))
         """
         from resurrector.ingest.health_check import (
-            EXACT_MESSAGES, TopicHealthState, update_state,
+            EXACT_MESSAGES, HealthIssue, Severity, TopicHealthState, _worst_first, update_state,
         )
 
         if config is not None and not isinstance(config, HealthConfig):
@@ -1073,6 +1074,8 @@ class BagFrame:
             bag_end_ns=self.metadata.end_time_ns,
             part="time slice" if isinstance(self, TimeslicedBagFrame) else "bag",
         )
+        if note := missing_note(self._parser.path):
+            report.issues = _worst_first([*report.issues, HealthIssue("missing_file", Severity.WARNING, note)])
         return report
 
     def sync(
