@@ -79,24 +79,27 @@ class TFTree:
         self._static: dict[str, Transform] = {}
         self._max_history = max_history
 
-    def add(self, tf: Transform) -> None:
+    def add(self, tf: Transform, at_ns: int | None = None) -> None:
         """Insert a transform. Static and dynamic stored separately.
 
-        For dynamic edges we keep at most ``max_history`` samples per
+        Lookups find it by ``at_ns``, or by its own stamp. A bag's messages
+        are found by when they were recorded, which a stamp of another
+        computer or of a simulation doesn't say. For dynamic edges we keep at most ``max_history`` samples per
         child frame to bound memory on long bags.
         """
         if tf.is_static:
             self._static[tf.child_frame] = tf
             return
         history = self._dynamic.setdefault(tf.child_frame, [])
+        at_ns = tf.timestamp_ns if at_ns is None else at_ns
         # Common case: incoming is newer than the tail → just append.
         # Out-of-order: keep the list sorted (rare; cheap to bisect-insert).
-        if not history or tf.timestamp_ns >= history[-1][0]:
-            history.append((tf.timestamp_ns, tf))
+        if not history or at_ns >= history[-1][0]:
+            history.append((at_ns, tf))
         else:
             import bisect
-            idx = bisect.bisect_left([h[0] for h in history], tf.timestamp_ns)
-            history.insert(idx, (tf.timestamp_ns, tf))
+            idx = bisect.bisect_left([h[0] for h in history], at_ns)
+            history.insert(idx, (at_ns, tf))
         # Evict oldest if over capacity
         if len(history) > self._max_history:
             del history[0:len(history) - self._max_history]

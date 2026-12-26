@@ -156,6 +156,41 @@ def test_a_scene_by_seconds_is_the_one_at_that_time(tmp_path, monkeypatch, part,
         assert exact["dynamic_count"] and len(exact["frames"]) == 6
 
 
+@pytest.mark.parametrize("stamp", [
+    lambda t: ODD_START + t, lambda t: ODD_START + t + 5 * 10**9, lambda t: ODD_START + t - 5 * 10**9,
+    lambda t: ODD_START + 10**17 + t, lambda t: t % (4 * 10**9), lambda t: 0,
+], ids=["same clock", "5 s ahead", "5 s behind", "another year", "simulation started again", "no stamp"])
+def test_a_transform_is_found_by_when_it_was_recorded(tmp_path, monkeypatch, stamp):
+    """Would catch: a robot that stands still in the 3D scene, or is 5 s behind
+    its point cloud, because the computer that sent /tf has another clock."""
+    from fastapi.testclient import TestClient
+    from mcap.writer import Writer
+    from resurrector.dashboard.api import app
+    from tests.fixtures.scene_bag import encode_tf_message
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    with open(tmp_path / "clock.mcap", "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="clock-test")
+        tf = w.register_channel("/tf", "cdr", w.register_schema("tf2_msgs/msg/TFMessage", "ros2msg", b""))
+        for i in range(101):
+            t = i * 10**8
+            data = encode_tf_message([{
+                "parent": "map", "child": "base", "ts_sec": stamp(t) // 10**9, "ts_nsec": stamp(t) % 10**9,
+                "translation": (i / 10, 0.0, 0.0), "rotation": (0.0, 0.0, 0.0, 1.0)}])
+            w.add_message(tf, ODD_START + t, data, ODD_START + t)
+        w.finish()
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+
+    def x(**time):
+        [edge] = client.get("/api/bags/1/scene/tf-tree", params=time).json()["edges"]
+        return edge["translation"][0]
+
+    assert [x(t_sec=0), x(t_sec=3), x(t_sec=6.5), x(t_sec=99), x()] == [0, 3, 6.5, 10, 10]
+
+
 def test_only_the_cloud_shown_is_decoded(tmp_path, monkeypatch):
     """Would catch: 7.7 s for the cloud at 29 s, with the 290 before it decoded on the way."""
     from fastapi.testclient import TestClient
