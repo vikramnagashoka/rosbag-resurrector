@@ -156,6 +156,31 @@ def test_a_scene_by_seconds_is_the_one_at_that_time(tmp_path, monkeypatch, part,
         assert exact["dynamic_count"] and len(exact["frames"]) == 6
 
 
+def test_only_the_cloud_shown_is_decoded(tmp_path, monkeypatch):
+    """Would catch: 7.7 s for the cloud at 29 s, with the 290 before it decoded on the way."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+    from resurrector.ingest.parser import MCAPParser
+    from tests.fixtures.make_scene_demo_bag import make_bag
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(make_bag(tmp_path / "s.mcap", 2.0, ODD_START))}).is_success
+    [row] = client.get("/api/bags").json()
+    decoded, read = [], MCAPParser.read_messages
+
+    def counted(self, *args, **kwargs):
+        for message in read(self, *args, **kwargs):
+            decoded.append(message.timestamp_ns)
+            yield message
+
+    monkeypatch.setattr(MCAPParser, "read_messages", counted)
+    r = client.get(f"/api/bags/{row['id']}/scene/pointcloud", params={"topic": "/lidar/points", "t_sec": 1.9})
+    assert r.status_code == 200, r.text
+    assert decoded == [r.json()["time_ns"]]
+
+
 @pytest.mark.parametrize("query, status", [
     ("t_sec=0&time_ns=5", 422), ("t_sec=nan", 422), ("t_sec=1e300", 422), ("t_sec=-3", 200)])
 @pytest.mark.parametrize("part", ["tf-tree?", "pointcloud?topic=/lidar/points&"])

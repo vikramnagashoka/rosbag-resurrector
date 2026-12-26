@@ -3530,15 +3530,15 @@ def _scene_time(start_ns: int, time_ns: int | None, t_sec: float | None) -> int 
 def _nearest_message(bf, topic: str, at: int | None):
     """The topic's message nearest to ``at``, its first without a time, or None."""
     nearest = None
-    for msg in bf._parser.read_messages(topics=[topic]):  # noqa: SLF001
-        if msg.raw_data is None:
-            continue
-        if at is None:
-            return msg
-        if nearest is not None and abs(msg.timestamp_ns - at) > abs(nearest.timestamp_ns - at):
+    # Times only: decoding every cloud on the way takes seconds.
+    for _, ts, _ in bf._parser.iter_sizes([topic]):  # noqa: SLF001
+        if nearest is not None and (at is None or abs(ts - at) > abs(nearest - at)):
             break  # they are in time order: the ones after it are further away
-        nearest = msg
-    return nearest
+        nearest = ts
+    if nearest is None:
+        return None
+    found = bf._parser.read_messages(topics=[topic], start_time_ns=nearest, end_time_ns=nearest + 1)  # noqa: SLF001
+    return next((msg for msg in found if msg.raw_data is not None), None)
 
 
 def _build_tf_tree(bag_path: str, time_ns: int | None = None):
