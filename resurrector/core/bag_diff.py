@@ -6,8 +6,8 @@ topics added/removed, message-type changes, schema (`.msg` definition) drift,
 recording-rate shifts of 10% or more, message-count deltas, and duration change.
 
 It reads the bags' summaries, not their messages (cheap, on huge bags too), so
-a damaged part goes unseen here; ``health`` and ``contract check`` read a bag
-whole. The intended uses:
+a damaged part goes unseen here; ``diff --fail-on-change``, ``contract check``
+and ``health`` read a bag whole. The intended uses:
 
 - "Did my code change alter what the robot records?" (run N vs run N-1)
 - "Why does this bag behave differently from the known-good one?"

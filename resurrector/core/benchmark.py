@@ -235,23 +235,15 @@ def compute_metrics(bag_path: str | Path, metric_ids: list[str]) -> dict[str, fl
         UnknownMetricError: if any metric id is malformed or its target is
             absent. (Benchmarks should fail loud on a typo'd metric, not
             silently skip it.)
+        UnreadableBagError: if a part of the bag is damaged.
     """
     from resurrector.core.bag_frame import BagFrame
 
     bf = BagFrame(bag_path)
     meta = bf.metadata
-    # health_score is only needed if requested — compute lazily.
-    report = None
-    needs_health = "health_score" in metric_ids
-    if needs_health:
-        report = bf.health_report()
-
-    out: dict[str, float] = {}
-    for mid in metric_ids:
-        if mid == "health_score" and report is None:
-            report = bf.health_report()
-        out[mid] = compute_metric(bf, meta, report, mid)
-    return out
+    # Both read the whole bag: a rate or a count comes from the summary, where a damaged part doesn't show.
+    report = bf.health_report() if "health_score" in metric_ids else bf._parser.read_through()
+    return {mid: compute_metric(bf, meta, report, mid) for mid in metric_ids}
 
 
 # ---------------------------------------------------------------------------

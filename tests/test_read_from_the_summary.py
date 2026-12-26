@@ -135,6 +135,28 @@ def test_a_damaged_bag_meets_no_contract(pair, compression):
     assert cli("contract", "check", good, "-c", folder / "c.json", "--fail-on-violation").exit_code == 0
 
 
+@pytest.mark.parametrize("gate", [
+    ["benchmark", "--metrics", "m.json", "--baseline", "base.json", "--fail-on-regression"],
+    ["contract", "check", "-c", "c.json", "--fail-on-violation"],
+    ["diff", "good.mcap", "--fail-on-change"],
+    ["qc", "--fail-on-error"],
+])
+@pytest.mark.parametrize("bad, why", [("cut.mcap", "is damaged"), ("late.mcap", "past the year 2262"), ("good.mcap", None)])
+def test_no_gate_passes_a_bag_it_cant_read(pair, monkeypatch, gate, bad, why):
+    """Would catch: exit 0 of a CI step for a bag with a part that doesn't read,
+    as its rates and counts are the good bag's."""
+    good, folder = pair
+    monkeypatch.chdir(folder)
+    damage(write_bag(folder / "cut.mcap"))
+    write_bag(folder / "late.mcap", last_time=2**63)
+    (folder / "m.json").write_text(json.dumps([{"name": "rate:/a"}, {"name": "count:/b"}]))
+    assert cli("benchmark", good, "--metrics", "m.json", "--baseline", "base.json").exit_code == 0
+    assert cli("contract", "init", good, "-o", "c.json").exit_code == 0
+    said = cli(*gate, bad)
+    assert (said.exit_code == 0) == (why is None), said.output
+    assert why is None or why in said.output
+
+
 def test_a_contract_is_made_of_the_bags_that_read(pair):
     """Would catch: a damaged bag of a folder used as a good one."""
     good, folder = pair

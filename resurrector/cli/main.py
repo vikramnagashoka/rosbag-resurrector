@@ -1768,12 +1768,12 @@ def diff(
     Useful for "did this run record what the previous run did?" sanity
     checks and for diagnosing setup drift between recordings (a topic
     silently dropped, a frequency change of 10% or more, a duration
-    mismatch). It reads the bags' summaries, not their messages: `health`
-    finds a damaged part.
+    mismatch). It reads the bags' summaries, not their messages.
 
     With **--json** you get a machine-readable structured diff (the same
     shape the dashboard's /api/diff endpoint returns); with
-    **--fail-on-change** the command becomes a CI gate.
+    **--fail-on-change** the command becomes a CI gate. It then reads both
+    bags whole, about a second per GB, and one with a damaged part fails.
 
     For visual / numeric trace overlays, use the dashboard's Compare or
     Cross-bag Overlay pages instead.
@@ -1788,7 +1788,11 @@ def diff(
     from resurrector.cli.formatters import print_diff
     from resurrector.core.bag_diff import diff_bags
 
-    meta1, meta2 = _open_bag(bag1).metadata, _open_bag(bag2).metadata
+    opened = _open_bag(bag1), _open_bag(bag2)
+    if fail_on_change:  # a gate doesn't pass a bag with a damaged part, which the summaries don't show
+        for bf in opened:
+            bf._parser.read_through()
+    meta1, meta2 = (bf.metadata for bf in opened)
     result = diff_bags(bag1, bag2)
     if json_output is not None:
         emit_json(result.to_dict(), json_output, "Diff")
