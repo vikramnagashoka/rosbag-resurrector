@@ -29,11 +29,7 @@ from tests.fixtures.sync_fixtures import (
     ALL_FIXTURE_BUILDERS,
     bursty_fast,
     fast_vs_slow,
-    missing_after_last,
     missing_before_first,
-    out_of_order_within_topic,
-    sparse_no_match,
-    tie_at_anchor,
     topic_stops_halfway,
 )
 

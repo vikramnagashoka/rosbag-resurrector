@@ -32,7 +32,6 @@ def test_rlds_raises_helpful_error_when_tf_missing(tmp_dir, sample_bag, monkeypa
     Hides tensorflow via sys.modules so this runs (rather than skips) in
     CI's all-exports job too, where a skip would trip the RLDS guard step.
     """
-    import sys
     monkeypatch.setitem(sys.modules, "tensorflow", None)
     bf = BagFrame(sample_bag)
     with pytest.raises(ImportError, match="tensorflow"):

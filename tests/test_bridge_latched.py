@@ -20,7 +20,7 @@ from resurrector.bridge.server import create_bridge_app
 from resurrector.core.trim import trim_to_mcap
 from tests.test_bridge_live import Durability, QoS, _wait, recorded, ros  # noqa: F401  (fixtures)
 from tests.test_bridge_plotjuggler import _command, _next, _read_frame
-from tests.test_trim import T0, TF_ROS1, _robot_bag, _tf, _trimmed
+from tests.test_trim import T0, TF_ROS1, _robot_bag, _trimmed
 
 
 def _ros1_robot_bag(path):

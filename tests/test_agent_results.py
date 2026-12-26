@@ -640,7 +640,7 @@ READ_TOOLS = [("bag_summary", {}), ("health_check", {}), ("topic_stats", {"topic
 def test_read_tools_work_with_no_temp_folder_and_a_read_only_disk(tmp_path, monkeypatch, decoders):
     """`codex exec` runs shell commands that way. Every tool said not_found, "No usable temporary
     directory found", or with a saved decoders.json printed a traceback."""
-    bag = generate_bag(tmp_path / "run.mcap", BagConfig(duration_sec=2.0, include_compressed=False))
+    generate_bag(tmp_path / "run.mcap", BagConfig(duration_sec=2.0, include_compressed=False))
     home = Path(tools.make_context(tmp_path / "out").home)
     home.mkdir(parents=True, exist_ok=True)
     if decoders:

@@ -24,7 +24,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 JobStatus = str  # "queued" | "running" | "succeeded" | "failed" | "cancelled"

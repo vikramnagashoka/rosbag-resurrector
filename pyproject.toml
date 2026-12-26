@@ -130,6 +130,13 @@ resurrector = "resurrector.cli.main:app"
 # executable named after the package.
 rosbag-resurrector = "resurrector.cli.main:app"
 
+# CI's lint job runs `ruff check` with pyflakes' rules only: names that don't
+# exist (an error on a path no test takes), and unused imports and variables.
+# F541, an f-string without a placeholder, breaks nothing.
+[tool.ruff.lint]
+select = ["F"]
+ignore = ["F541"]
+
 [tool.setuptools.packages.find]
 include = ["resurrector*"]
 

@@ -61,7 +61,6 @@ def build_frame_offsets(
     Returns a map of topic -> frame count for topics that were built
     during this call. Topics that were already cached return 0.
     """
-    from resurrector.ingest.parser import parse_bag
 
     target_topics = list(topics) if topics is not None else image_topics(bag_path)
     if not target_topics:

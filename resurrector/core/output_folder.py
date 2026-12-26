@@ -62,7 +62,7 @@ from resurrector.core.export_listing import (
     SPLIT_MANIFEST,
     Inside,
     exports_in,
-    files_beside,  # for those who import it from here
+    files_beside,  # noqa: F401  (for those who import it from here)
     files_in,
     is_card,
     only,

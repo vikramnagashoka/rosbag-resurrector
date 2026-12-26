@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from resurrector import (
-    ConcatenatedBagFrame, concatenate_bags,
+    concatenate_bags,
 )
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 

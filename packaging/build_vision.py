@@ -17,8 +17,6 @@ NOT a standalone executable. Users install it alongside the base:
 """
 
 import argparse
-import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent

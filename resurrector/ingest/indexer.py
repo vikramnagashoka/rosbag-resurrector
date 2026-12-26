@@ -37,7 +37,7 @@ from resurrector.core.paths import default_index_path, user_path
 from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
-from resurrector.ingest.parser import BagMetadata, TopicInfo
+from resurrector.ingest.parser import BagMetadata
 from resurrector.ingest.scanner import ScannedFile, recording_ctime_ns, recording_mtime_ns, recording_size
 
 logger = logging.getLogger("resurrector.ingest.indexer")
@@ -1322,7 +1322,7 @@ class BagIndex:
     def update_annotation(self, annotation_id: int, text: str) -> bool:
         """Update an annotation's text. Returns True if it existed."""
         with self._lock:
-            result = self.conn.execute(
+            self.conn.execute(
                 "UPDATE annotations SET text = ?, updated_at = current_timestamp "
                 "WHERE id = ?",
                 [text, annotation_id],

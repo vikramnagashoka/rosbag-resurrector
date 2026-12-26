@@ -32,7 +32,7 @@ import struct
 from typing import Callable
 
 from resurrector.ingest.ros2msg import (
-    _BUILTIN_TYPES, _PRIMITIVES, CDRDecodeError, MAX_ARRAY_LEN, UnsupportedSchema, _Field,
+    _PRIMITIVES, CDRDecodeError, MAX_ARRAY_LEN, UnsupportedSchema, _Field,
     normalize_type_name, parse_definitions,
 )
 

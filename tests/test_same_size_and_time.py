@@ -118,10 +118,10 @@ def test_a_bag_that_cant_be_read_any_more_loses_its_score(tmp_path, client, scan
     assert scan(path)[0] == 0
     cli("tag", path, "--add", "site:berlin")
     if harm == "every chunk":
-        good, before = damaged(path, *range(len(summary(path).chunk_indexes)))
+        good, _ = damaged(path, *range(len(summary(path).chunk_indexes)))
         why = "all of its data is damaged (its checksum doesn't match)."
     else:
-        good, before = path.read_bytes(), path.stat()
+        good = path.read_bytes()
         path.write_bytes(good[:len(good) // 2] if harm == "cut off" else b"")
         why = "it was cut off or damaged" if harm == "cut off" else "the file is empty (0 bytes)"
     for _ in range(2):  # and each scan says so, not "1 unchanged"

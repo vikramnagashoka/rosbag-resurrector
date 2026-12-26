@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 from resurrector.core.bag_frame import BagFrame
-from resurrector.ingest.health_check import Severity
 
 
 @pytest.fixture

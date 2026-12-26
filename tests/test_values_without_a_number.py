@@ -19,7 +19,7 @@ from resurrector.core.benchmark import UnknownMetricError, compute_metrics
 from resurrector.core.cross_bag import difference_of_bags
 from resurrector.core.downsample import downsample_dataframe, lttb
 from resurrector.core.transforms import apply_polars_expression, apply_transform, filter_message
-from tests.test_values_at_limits import F64, INF, MS, NAN, bag, numbers
+from tests.test_values_at_limits import INF, MS, NAN, bag, numbers
 
 BIG = 2**60  # a float holds every 256th whole number there
 

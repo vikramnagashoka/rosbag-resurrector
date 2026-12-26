@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from resurrector.core.bag_diff import BagDiff, TopicChange, diff_bags
+from resurrector.core.bag_diff import BagDiff, diff_bags
 from resurrector.demo.sample_bag import generate_bag, BagConfig
 
 

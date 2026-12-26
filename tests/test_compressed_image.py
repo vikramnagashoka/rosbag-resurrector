@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
-from resurrector.core.bag_frame import BagFrame, TopicView
+from resurrector.core.bag_frame import BagFrame
 from resurrector.ingest.parser import MCAPParser
 
 # CompressedImage tests require Pillow

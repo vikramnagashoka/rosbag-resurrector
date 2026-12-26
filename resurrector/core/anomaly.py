@@ -47,7 +47,7 @@ from typing import Any
 
 from resurrector.core.bag_text import rates_apart, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
-from resurrector.core.qc import QCIssue, Severity
+from resurrector.core.qc import QCIssue
 
 # Iglewicz-Hoaglin modified z-score cutoff. 3.5 is the textbook default;
 # we expose it so callers (and tests) can tighten/loosen.

@@ -38,6 +38,7 @@ Memory is bounded by a chunk size, not by the size of a bag, topic or export; an
 ```bash
 pip install -e ".[dev]"
 pytest tests/ --ignore=tests/test_vision.py
+pip install ruff==0.17.8 && ruff check
 cd resurrector/dashboard/app && npm ci && npm test && npm run build
 npx playwright install chromium && npm run e2e
 ```

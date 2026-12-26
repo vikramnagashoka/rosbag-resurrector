@@ -250,5 +250,6 @@ corrupts the dashboard's index.
 - **Visual baselines are macOS-only.** The e2e visual suite runs locally, not
   in CI, until Linux baselines land — so the maintainer is the gate for pixel
   regressions. Honest, but a bus-factor of one.
-- **Lint/typing came late.** `compileall` is the only CI linter; ruff/mypy on
-  a codebase this size is now a chore instead of a habit.
+- **Lint/typing came late.** CI checks syntax, undefined names and unused
+  imports (`ruff check`, pyflakes' rules only); style rules and mypy on
+  a codebase this size are now a chore instead of a habit.

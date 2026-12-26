@@ -21,7 +21,6 @@ from resurrector.core.export import (
     Exporter,
     ExportError,
     ExportColumnFailure,
-    _stream_numpy,
     _stream_hdf5,
 )
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
