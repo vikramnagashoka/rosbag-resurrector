@@ -10,9 +10,9 @@ let root: string
 test.beforeAll(async ({ request }) => { root = (await knownBag(request)).root })
 
 async function run(page: Page, command: string): Promise<Locator> {
-  const cells = page.locator('.nb-cell')
+  const cells = page.locator('.nb-cell'), input = page.locator('.nb-cmd-input')
+  await expect(input).toBeVisible()
   const before = await cells.count()
-  const input = page.locator('.nb-cmd-input')
   await input.fill(command)
   await input.press('Enter')
   await expect(cells).toHaveCount(before + 1)

@@ -30,6 +30,7 @@ from typing import Iterator
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame, share_warnings
+from resurrector.core.bag_text import length_text
 from resurrector.core.cross_bag import unique_labels
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
@@ -262,7 +263,7 @@ class ConcatenatedBagFrame:
         return (
             f"<ConcatenatedBagFrame mode='{self._mode}' "
             f"bags={self.n_bags} topics={len(self.topics)} "
-            f"total_duration={self.total_duration_sec:.1f}s>"
+            f"total_duration={length_text(self.total_duration_sec)}>"
         )
 
 

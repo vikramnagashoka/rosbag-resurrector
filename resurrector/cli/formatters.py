@@ -11,7 +11,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 
 from resurrector.cli.console import Console, Table
 from resurrector.core.bag_diff import RATE_CHANGE, BagDiff
-from resurrector.core.bag_text import rate_text, short_names
+from resurrector.core.bag_text import length_text, rate_text, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
 from resurrector.ingest.parser import BagMetadata
 
@@ -69,7 +69,7 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     console.print(panel(
         f"[bold]{escape(name or metadata.path.name)}[/bold]\n"
         f"Health: {_score_text(health.score)} | "
-        f"Duration: [cyan]{metadata.duration_sec:.1f}s[/cyan] | "
+        f"Duration: [cyan]{length_text(metadata.duration_sec)}[/cyan] | "
         f"Size: [cyan]{format_size(file_size)}[/cyan] | "
         f"Topics: [cyan]{len(metadata.topics)}[/cyan] | "
         f"Messages: [cyan]{metadata.message_count:,}[/cyan]",
@@ -197,7 +197,7 @@ def print_bag_list(bags: list[dict[str, Any]]):
         table.add_row(
             str(bag["id"]),
             escape(names.get(bag["path"], bag["path"])),
-            f"{bag['duration_sec']:.1f}s" if bag.get("duration_sec") else "?",
+            length_text(bag['duration_sec']) if bag.get("duration_sec") else "?",
             format_size(bag.get("size_bytes") or 0),
             str(len(bag.get("topics", []))),
             "[red]missing[/red]" if bag.get("missing") else "[yellow]changed[/yellow]" if bag.get("changed") else health,
@@ -216,7 +216,7 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
     table.add_column(name1, style="cyan")
     table.add_column(name2, style="green")
 
-    table.add_row("Duration", f"{meta1.duration_sec:.1f}s", f"{meta2.duration_sec:.1f}s")
+    table.add_row("Duration", length_text(meta1.duration_sec), length_text(meta2.duration_sec))
     table.add_row("Messages", f"{meta1.message_count:,}", f"{meta2.message_count:,}")
     table.add_row("Topics", str(len(meta1.topics)), str(len(meta2.topics)))
 

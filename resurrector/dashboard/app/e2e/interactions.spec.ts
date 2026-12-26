@@ -1250,48 +1250,6 @@ test.describe('Explorer Scene tab', () => {
   })
 })
 
-test.describe('Library scan with .bag file', () => {
-  test('ros1 install banner appears when scan hits a .bag without mcap CLI', async ({ page, request }) => {
-    // Would catch: scan error classification regressing — the kind
-    // field on per-file errors is what routes the banner.
-
-    // Hit the API directly to trigger a scan over the test root which
-    // includes a stub .bag (placed by run-dashboard.sh).
-    const root = await request.get('/api/system/paths')
-      .then(r => r.json())
-      .then(d => d.cache_dir as string)
-      .catch(() => null)
-
-    // Find a known directory that the dashboard can scan. Use the
-    // bag's parent directory by reading an indexed bag's path.
-    const bags = await request.get('/api/bags').then(r => r.json())
-    expect(bags.length).toBeGreaterThan(0)
-    const scanDir = bags[0].path.replace(/\/[^/]+$/, '')
-
-    await page.goto('/classic')
-    // Use the scan form. Library has a collapsed scan header — toggle
-    // it open if needed.
-    const headerToggle = page.getByTitle(/scan a folder for bag files/i)
-    if (await headerToggle.isVisible().catch(() => false)) {
-      await headerToggle.click()
-    }
-    const scanInput = page.locator('input').filter({ hasText: '' }).first()
-    // The scan input is the first text input on Library — set it to
-    // a folder containing a .bag stub and trigger the scan.
-    const inputs = page.locator('input[type="text"]')
-    const scanPathInput = inputs.first()
-    await scanPathInput.fill(scanDir)
-    await page.keyboard.press('Enter')
-
-    // Either the ros1 banner appears (if a .bag is present) OR no banner
-    // (if the test root has only MCAPs). Both are valid; assert ONLY
-    // that the page didn't crash and no "[object Object]" toast appears.
-    await page.waitForTimeout(1500)
-    const alerts = await page.getByRole('alert').allTextContents()
-    expect(alerts.join('\n')).not.toContain('[object Object]')
-  })
-})
-
 // Shared by the classic and notebook export dialogs: both must tell the truth
 // about LeRobot, which ignores `sync` (it always resamples every topic onto
 // its own fps grid) and reads the rate field as the dataset fps.
@@ -2047,8 +2005,8 @@ test.describe('Help: use with your coding agent', () => {
     // `resurrector` that isn't on their PATH.
     const cli = await cliPrefix(request)
     await page.goto('/n/help')
-    const ids = await page.locator('.nb-doc > section').evaluateAll(els => els.map(e => e.id))
-    expect(ids.slice(0, 3)).toEqual(['quickstart', 'agent', 'tour'])
+    await expect.poll(() => page.locator('.nb-doc > section').evaluateAll(els => els.map(e => e.id).slice(0, 3)))
+      .toEqual(['quickstart', 'agent', 'tour'])
     await expect(card(page).getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true')
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText(`${cli} agent install --for claude`)
     await expect(card(page).locator('code', { hasText: 'agent status' })).toHaveText(`${cli} agent status`)

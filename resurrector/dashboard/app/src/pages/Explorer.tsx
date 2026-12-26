@@ -26,7 +26,7 @@ import { useBagNow } from '../lib/useBagNow'
 import { useDerived, type Derived } from '../lib/useDerived'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
-import { count, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
+import { count, fmtLength, fmtSec, fmtWindow, justAfter, snapWindow } from '../lib/format'
 import {
   Line, damagedLine, defaultColumn, drawnLine, leftOutLine, readablePart, shownLines, signalsFirst, toLines,
 } from '../lib/plotSeries'
@@ -294,7 +294,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
         <div style={{ minWidth: 0 }}>
           <h1 title={bag.path} style={{ fontSize: '24px', fontWeight: 600, overflowWrap: 'anywhere' }}>{bagLabel(bag)}</h1>
           <div style={{ color: '#8b949e', fontSize: '14px', marginTop: '4px' }}>
-            {bag.duration_sec?.toFixed(1)}s | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
+            {fmtLength(bag.duration_sec)} | {formatSize(bag.size_bytes)} | {count(bag.message_count, 'message')}
           </div>
           {bag.changed && (
             <ChangedBag bag={bag} onScanned={onScanned} style={{ color: '#d29922', fontSize: '14px', marginTop: '4px' }} />

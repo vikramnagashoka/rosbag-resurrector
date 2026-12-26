@@ -86,7 +86,13 @@ export function cellText(value: unknown, exact?: string | null): string {
 
 // A topic's rate, as the findings write it: under 1 Hz with two digits that
 // count, so a camera with a frame every 80 s isn't at 0 Hz.
-export const fmtRate = (hz: number) => `${hz >= 0.95 || !hz ? hz.toFixed(1) : Number(hz.toPrecision(2))} Hz`
+export const fmtRate = (hz: number) => `${tenths(hz)} Hz`
+
+// How long something lasts, in seconds: 4.2s, and a recording of 40 ms is
+// 0.04s, not 0.0s.
+export const fmtLength = (sec: number) => `${tenths(sec)}s`
+
+const tenths = (v: number) => v >= 0.95 || !v ? v.toFixed(1) : String(Number(v.toPrecision(2)))
 
 // Decimals that tell two times apart in a window this long.
 export function timeDigits(spanSec: number): number {
@@ -95,6 +101,10 @@ export function timeDigits(spanSec: number): number {
   if (spanSec >= 0.01) return 4
   return 6
 }
+
+// The same for a value under the mouse in a plot this wide, where two
+// messages are closer than two labels: never less than a millisecond.
+export const hoverDigits = (spanSec: number) => Math.max(3, timeDigits(spanSec))
 
 export function fmtSec(sec: number, spanSec = 1): string {
   return `${sec.toFixed(timeDigits(spanSec))}s`
@@ -173,7 +183,7 @@ export function fmtWhen(stamp: string): string {
 // A recording's length: 4.2s, 2m 05s, 3h 04m. Rounded before it's split, so
 // 119.7 seconds is 2m 00s and not 1m 60s.
 export function fmtDuration(sec: number): string {
-  if (sec < 59.95) return `${sec.toFixed(1)}s`
+  if (sec < 59.95) return fmtLength(sec)
   const whole = Math.round(sec)
   const two = (n: number) => String(n).padStart(2, '0')
   if (whole < 3600) return `${Math.floor(whole / 60)}m ${two(whole % 60)}s`

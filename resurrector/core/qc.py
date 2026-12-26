@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.bag_text import rates_apart, short_names, short_repr
+from resurrector.core.bag_text import length_text, rates_apart, short_names, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
 from resurrector.core.export_listing import some
@@ -234,7 +234,7 @@ def qc_single_bag(
             code="very_short_bag",
             bag=str(bag_path),
             topic=None,
-            message=f"Bag duration only {meta.duration_sec:.2f}s — likely incomplete recording",
+            message=f"Bag duration only {length_text(meta.duration_sec)} — likely incomplete recording",
         ))
 
     return BagQCResult(
@@ -382,7 +382,7 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 severity="info" if gap_sec < 60 else "warning",
                 code="coverage_gap",
                 bag=None, topic=None,
-                message=f"Gap of {gap_sec:.1f}s between {names[latest[1]]} and {names[path]}",
+                message=f"Gap of {length_text(gap_sec)} between {names[latest[1]]} and {names[path]}",
             ))
         running = [(e, p) for e, p in running if e > start]
         if running and end > start:
@@ -393,7 +393,7 @@ def _check_coverage_gaps(bag_metas: list[tuple[str, Any]]) -> list[QCIssue]:
                 code="coverage_overlap",
                 bag=None, topic=None,
                 message=(
-                    f"Overlap of {length / 1e9:.1f}s between {names[other]} and "
+                    f"Overlap of {length_text(length / 1e9)} between {names[other]} and "
                     f"{names[path]} — bags share a wall-clock window{more}"
                 ),
             ))

@@ -18,9 +18,9 @@ async function openNotebook(page: Page) {
 
 // Type a command into the bar and run it; returns the cell it adds.
 async function run(page: Page, command: string): Promise<Locator> {
-  const cells = page.locator('.nb-cell')
+  const cells = page.locator('.nb-cell'), input = page.locator('.nb-cmd-input')
+  await expect(input).toBeVisible()
   const before = await cells.count()
-  const input = page.locator('.nb-cmd-input')
   await input.fill(command)
   await input.press('Enter')
   await expect(cells).toHaveCount(before + 1)
@@ -331,7 +331,7 @@ test.describe('notebook: around the cells', () => {
 
     await page.goto('/n/nb-bag-9003')
     await expect(page.locator('.nb-health-pill')).toHaveText('NOT SCORED')
-    expect(await dots('.nb-list-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-list-item')).toEqual(expected)
     await page.getByRole('button', { name: /silent/ }).click()
     await expect(page.locator('.nb-health-pill')).toHaveText('EMPTY')
     await expect(page.locator('.nb-health-pill')).toHaveAttribute('title', titles[3])
@@ -339,7 +339,7 @@ test.describe('notebook: around the cells', () => {
     await page.locator('.nb-new-btn').click()
     await page.getByRole('menuitem', { name: /New notebook/ }).click()
     await expect(page.locator('.nb-bagpick-item')).toHaveCount(4)
-    expect(await dots('.nb-bagpick-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-bagpick-item')).toEqual(expected)
 
     await page.goto('/n/library')
     await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])

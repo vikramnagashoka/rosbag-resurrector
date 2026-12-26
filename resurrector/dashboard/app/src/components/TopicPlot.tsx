@@ -28,7 +28,7 @@ import Plot from 'react-plotly.js'
 // @ts-ignore — the package exports ES modules but has no types.
 import Plotly from 'plotly.js-cartesian-dist-min'
 import { Annotation } from '../api'
-import { plotText, timeDigits } from '../lib/format'
+import { hoverDigits, plotText } from '../lib/format'
 import { flatRange, hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
 
 interface Props {
@@ -76,7 +76,7 @@ export default function TopicPlot({
   // parent never hears of.
   const [resets, setResets] = useState(0)
 
-  const digits = range ? Math.max(3, timeDigits(range.end - range.start)) : 3
+  const digits = range ? hoverDigits(range.end - range.start) : 3
   const plotData = useMemo(() => {
     const all = [
       ...series.map((s, i) => ({

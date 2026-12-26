@@ -716,7 +716,7 @@ test.describe('Every page', () => {
     await dialog.locator('summary', { hasText: 'can’t run yet' }).click()
     const [left, right] = await dialog.boundingBox().then(b => [b!.x, b!.x + b!.width])
     const copies = dialog.getByRole('button', { name: /^Copy: / })
-    expect(await copies.count()).toBeGreaterThanOrEqual(1)
+    await expect(copies.first()).toBeVisible()
     for (const copy of await copies.all()) {
       const box = await copy.boundingBox()
       expect(box!.x).toBeGreaterThanOrEqual(left)

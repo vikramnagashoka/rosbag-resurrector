@@ -35,7 +35,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from resurrector.core.bag_text import rate_text
+from resurrector.core.bag_text import length_text, rate_text
 from resurrector.core.units import at_most, ms_to_ns, number, sec_to_ns
 
 
@@ -967,11 +967,11 @@ def _rate_result(
     if uneven is not None:
         longest, at = state.longest
         message = (f"{uneven}, so the rate, gap, start, end and size checks don't apply. Longest silence: "
-                   f"{longest / 1e9:.1f}s, from {(at - zero_ns) / 1e9:.1f}s.")
+                   f"{length_text(longest / 1e9)}, from {length_text((at - zero_ns) / 1e9)}.")
         late, early = (state.first_ts - zero_ns) / 1e9, (state.last_ts - zero_ns) / 1e9
         if (bag_end_ns - bag_start_ns) - (state.last_ts - state.first_ts) > (
                 config.completeness_threshold * (bag_end_ns - bag_start_ns)):
-            message += f" All messages are between {late:.1f}s and {early:.1f}s."
+            message += f" All messages are between {length_text(late)} and {length_text(early)}."
         issue = HealthIssue(check, Severity.INFO, message, topic=topic,
                             **_span_of(at, at + longest))
         return _result(check, 100, [issue], irregular=True)
@@ -1126,7 +1126,7 @@ def _completeness_result(
         issues.append(HealthIssue(
             check_name=check,
             severity=severity,
-            message=f"Topic starts {delay / 1e9:.1f}s after {part} start",
+            message=f"Topic starts {length_text(delay / 1e9)} after {part} start",
             topic=topic,
             **_span_of(bag_start_ns, state.first_ts),
             details={"delay_sec": delay / 1e9},
@@ -1136,7 +1136,7 @@ def _completeness_result(
         issues.append(HealthIssue(
             check_name=check,
             severity=severity,
-            message=(f"Topic ends {early / 1e9:.1f}s before {part} end"
+            message=(f"Topic ends {length_text(early / 1e9)} before {part} end"
                      + (f". With {state.dated} messages, that may be all it had to send" if unsure else "")),
             topic=topic,
             **_span_of(state.last_ts, bag_end_ns),
@@ -1214,7 +1214,7 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
                    f"(expected ~{rate_text(shown.details['expected_hz'])}Hz) for "
                    f"{_length(1000 * (shown.end_time_sec - shown.start_time_sec))} {at()}")
         message = f"The rate dropped {longest}" if n == 1 else (
-            f"The rate dropped {n} times, for {found['slow_sec']:.1f}s in all, the longest time {longest}")
+            f"The rate dropped {n} times, for {length_text(found['slow_sec'])} in all, the longest time {longest}")
     elif result.check_name == "timestamp_ordering" and found["log_back"]:
         n = found["log_back"]
         wrong, back = issues[:found["wrong"]], issues[found["wrong"]:]

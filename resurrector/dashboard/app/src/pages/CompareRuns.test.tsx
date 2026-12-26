@@ -60,6 +60,19 @@ async function overlay() {
 }
 const rows = () => screen.getAllByRole('row').slice(1).map(r => within(r).getAllByRole('cell').map(c => c.textContent))
 
+it('names the lines as the bags are, and tells the times of a short run apart', async () => {
+  // Would catch: Plotly reading a<b>.mcap as bold, and t=0.000s for every
+  // message of a run of 2 ms.
+  compare.mockImplementation(async body => ({
+    topic: body.topic, bag_ids: body.bag_ids, labels: ['a<b>', 'c&amp;d'],
+    series: [{ data: { t: [0, 0.0004, 0.002], v: [1, 2, 3] } }, { data: { t: [0, 0.0004], v: [5, 6] } }],
+  }))
+  await overlay()
+  await screen.findByTestId('chart')
+  expect(plotted.data.map(d => d.name)).toEqual(['a&lt;b>', 'c&amp;amp;d'])
+  expect(plotted.data.map(d => /%\{x:\.(\d)f\}/.exec(d.hovertemplate)?.[1])).toEqual(['6', '6'])
+})
+
 it('draws each bag as its own line, with a gap where a value is missing', async () => {
   // Would catch: two bags called run.mcap drawn as one line, and a missing
   // value drawn as 0.

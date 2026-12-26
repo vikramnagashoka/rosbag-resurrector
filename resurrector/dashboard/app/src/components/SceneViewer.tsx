@@ -19,7 +19,7 @@ import {
   SceneMarker,
   SceneTopics,
 } from '../api'
-import { count } from '../lib/format'
+import { count, fmtSec } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
@@ -275,13 +275,13 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
             type="range"
             min={0}
             max={bagDurationSec}
-            step={0.05}
+            step={Math.min(0.05, bagDurationSec / 100) || 0.05}
             value={timeOffsetSec}
             onChange={e => setTimeOffsetSec(Number(e.target.value))}
             style={{ width: 240 }}
           />
           <span style={{ fontFamily: 'monospace', minWidth: 60 }}>
-            {timeOffsetSec.toFixed(2)}s
+            {fmtSec(timeOffsetSec, bagDurationSec)}
           </span>
         </label>
         {topics.pointclouds.length > 0 && (

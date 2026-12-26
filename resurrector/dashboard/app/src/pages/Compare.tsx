@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { BagBadge } from '../components/HealthBadge'
 import PageProblem from '../components/PageProblem'
 import { api, bagLabel } from '../api'
+import { fmtLength } from '../lib/format'
 import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
@@ -86,7 +87,7 @@ export default function Compare() {
             </thead>
             <tbody>
               {[
-                ['Duration', `${bag1.duration_sec?.toFixed(1)}s`, `${bag2.duration_sec?.toFixed(1)}s`],
+                ['Duration', fmtLength(bag1.duration_sec), fmtLength(bag2.duration_sec)],
                 ['Messages', bag1.message_count?.toLocaleString(), bag2.message_count?.toLocaleString()],
                 ['Size', formatSize(bag1.size_bytes), formatSize(bag2.size_bytes)],
                 ['Topics', String(bag1.topics.length), String(bag2.topics.length)],

@@ -435,6 +435,36 @@ class TestCli:
         assert r.exit_code == 1 and "encoded 'h264', a video codec" in r.output and not (tmp_path / "g").exists()
 
 
+@pytest.mark.parametrize("output", ["png", "jpeg", "video"])
+@pytest.mark.parametrize("encoding, shown, beside", [
+    ("rgba16", (1000, 2000, 3000), 65535), ("bgra16", (3000, 2000, 1000), 65535),
+    ("16UC2", (1000,), 60000), ("32FC2", (1.0,), 900.0),
+])
+def test_a_channel_the_picture_leaves_out_does_not_set_its_brightness(tmp_path, encoding, shown, beside, output):
+    """Would catch: a 12-bit camera with a 16-bit alpha exported almost black."""
+    kind = "<f4" if encoding == "32FC2" else "<u2"
+
+    def camera(name: str, last: float) -> list[bytes]:
+        frames = []
+        for brighter in (1, 1, 1.25, 1.25, 1.25):
+            pixel = np.array([*(v * brighter for v in shown), last], kind)
+            data = np.tile(pixel, (H, W, 1))
+            frames.append(raw_msg(encoding, data.tobytes(), data.nbytes // H))
+        return frames
+
+    bag = BagFrame(write_images(tmp_path / "c.mcap", {"/a": camera("/a", beside), "/b": camera("/b", shown[0])}))
+    pictures = []
+    for topic in ("/a", "/b"):  # the same picture, with an odd last channel and an ordinary one
+        if output == "video":
+            cv2 = pytest.importorskip("cv2")
+            film = cv2.VideoCapture(str(Exporter().export_video(bag[topic], tmp_path / f"{topic[1:]}.mp4")))
+            pictures.append([film.read()[1] for _ in range(5)][-1])
+        else:
+            out = Exporter().export_frames(bag[topic], tmp_path / topic[1:], format=output)
+            pictures.append(np.array(Image.open(next(out.glob("frame_000004.*")))))
+    assert np.array_equal(*pictures) and pictures[0].max() > 200  # the last frames are the bright ones
+
+
 def test_dashboard_and_agent_frames_show_the_right_colours(cameras, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from PIL import Image

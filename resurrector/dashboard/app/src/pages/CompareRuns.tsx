@@ -17,7 +17,7 @@ import { api, Bag, bagLabel, bagState, CompareSeriesResponse, FieldStats } from 
 import BagPicker from '../components/BagPicker'
 import { NumberField } from '../components/NumberField'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { fmtValue, plotText } from '../lib/format'
+import { fmtValue, hoverDigits, plotText } from '../lib/format'
 import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useBagNow } from '../lib/useBagNow'
 import { useLatest } from '../lib/useLatest'
@@ -269,6 +269,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   // isn't a difference: zoomed in on, two equal runs looked wildly different.
   const size = largest(lines.flatMap(l => l.v))
   const equal = !!diffLine && isRounding(largest(diffLine.v), size)
+  const digits = hoverDigits(largest(lines.flatMap(({ t }) => t.slice(-1))))
   const traces = lines.map(({ t, v }, i) => ({
     type: 'scattergl' as const,
     mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,
@@ -277,7 +278,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
     y: v,   // a missing value is null, which is a gap
     line: { color: colorOf(i), width: 1.4 },
     customdata: hoverValues({ t, v }, ...lines),
-    hovertemplate: `<b>%{fullData.name}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
+    hovertemplate: `<b>%{fullData.name}</b><br>t=%{x:.${digits}f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
   return (
@@ -325,7 +326,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
           line: { color: DIFF_COLOR, width: 1.4, dash: 'dash' as const },
           yaxis: 'y2',
           customdata: hoverValues(diffLine),
-          hovertemplate: '<b>diff</b><br>t=%{x:.3f}s<br>Δv=%{customdata}<extra></extra>',
+          hovertemplate: `<b>diff</b><br>t=%{x:.${digits}f}s<br>Δv=%{customdata}<extra></extra>`,
         }] : traces}
         layout={{
           autosize: true,

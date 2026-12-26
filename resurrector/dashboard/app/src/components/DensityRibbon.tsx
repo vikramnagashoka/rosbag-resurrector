@@ -11,7 +11,7 @@
 import React, { useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api } from '../api'
-import { count, plotText, shortNames } from '../lib/format'
+import { count, fmtTimes, plotText, shortNames } from '../lib/format'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
 
@@ -69,6 +69,8 @@ export default function DensityRibbon({
     // z is a 2D array — one row per topic, RIBBON_BINS columns.
     const z2d: number[][] = []
     const hoverTexts: string[][] = []
+    // The middle of each bin, no two of them written the same.
+    const at = fmtTimes(sample?.bins.map((_, i, all) => ((i + 0.5) / all.length) * dur) ?? [], 2)
     for (const t of allTopics) {
       const info = data.density[t]
       const row = info.bins
@@ -77,10 +79,7 @@ export default function DensityRibbon({
       const max = Math.max(1, ...row)
       z2d.push(row.map(c => c / max))
       hoverTexts.push(
-        row.map(
-          (c, i) =>
-            `${plotText(t)}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${count(c, 'msg')}`,
-        ),
+        row.map((c, i) => `${plotText(t)}<br>${at[i]}<br>${count(c, 'msg')}`),
       )
     }
     return { topics: allTopics, durationSec: dur, z: z2d, hover: hoverTexts }

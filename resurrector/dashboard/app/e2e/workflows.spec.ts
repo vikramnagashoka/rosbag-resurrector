@@ -32,7 +32,9 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
       await expect(form.getByText('Pick at least one bag.')).toBeVisible()
       await form.getByRole('button', { name: 'run_a/run.mcap' }).click()
       await form.getByRole('button', { name: 'run_b/run.mcap' }).click()
-      for (const topic of await form.getByRole('group', { name: 'Topics' }).getByRole('checkbox').all()) await topic.uncheck()
+      const topics = form.getByRole('group', { name: 'Topics' }).getByRole('checkbox')
+      await expect(topics.first()).toBeVisible()
+      for (const topic of await topics.all()) await topic.uncheck()
       await expect(form.getByText('Tick at least one topic.')).toBeVisible()
       await form.getByRole('checkbox', { name: '/ramp', exact: true }).check()
       await expect(form.getByLabel('Synchronize topics')).toBeDisabled()   // one topic has nothing to line up with

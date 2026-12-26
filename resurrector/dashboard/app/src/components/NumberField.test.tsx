@@ -1,7 +1,9 @@
 import { useState } from 'react'
-import { fireEvent, render, screen } from '@testing-library/react'
-import { expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
 import { NumberField } from './NumberField'
+
+afterEach(cleanup)
 
 it('keeps what is typed, and gives only numbers', () => {
   // Would catch: -0.4 typed as an offset being sent as 0.4. A browser gives
@@ -27,4 +29,13 @@ it('keeps what is typed, and gives only numbers', () => {
   expect(field.value).toBe('-0.4')
   fireEvent.click(screen.getByText('Seven'))
   expect(field.value).toBe('7')
+})
+
+it('shows the number again when Enter is pressed in an empty field', () => {
+  // Would catch: a dialog sent with Enter while its field shows nothing.
+  render(<NumberField aria-label="Rate" value={30} onValue={() => {}} />)
+  const field = screen.getByLabelText('Rate') as HTMLInputElement
+  fireEvent.change(field, { target: { value: '' } })
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(field.value).toBe('30')
 })

@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from resurrector.core.bag_text import rate_text, short_repr
+from resurrector.core.bag_text import length_text, rate_text, short_repr, time_text, window_text
 from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.exceptions import ResurrectorError
 from resurrector.core.small_file import write_whole
@@ -172,9 +172,9 @@ def _hz(rate: float | None) -> str:
     return "—" if rate is None else f"{rate_text(rate)} Hz"
 
 
-def _window_rate(topic: dict[str, Any]) -> str:
+def _window_rate(topic: dict[str, Any], window: dict[str, float]) -> str:
     """A topic's rate in the window, and the part of it that rate is for."""
-    part = [f"{word} {topic[key]:.2f}s" for word, key in (("from", "starts_sec"), ("until", "ends_sec")) if key in topic]
+    part = [f"{word} {time_text(topic[key], window['duration_sec'])}" for word, key in (("from", "starts_sec"), ("until", "ends_sec")) if key in topic]
     return _hz(topic["rate_in_window_hz"]) + (f" ({', '.join(part)})" if part else "")
 
 
@@ -257,7 +257,7 @@ def render_html(data: dict[str, Any]) -> str:
     topic_rows = "".join(
         f"<tr><td style='font-family:monospace;color:#58a6ff'>{e(t['topic'])}</td>"
         f"<td style='text-align:right'>{t['count_in_window']:,}</td>"
-        f"<td style='text-align:right'>{_window_rate(t)}</td>"
+        f"<td style='text-align:right'>{_window_rate(t, win)}</td>"
         f"<td style='text-align:right;color:#8b949e'>"
         f"{_hz(t.get('overall_rate_hz'))}</td></tr>"
         for t in data["topics"]
@@ -280,7 +280,7 @@ def render_html(data: dict[str, Any]) -> str:
     thumb_html = ""
     if frame := data.get("camera_frame"):
         thumb_html = (
-            f"<h3>Camera frame</h3><p class='meta'>{e(frame['topic'])} at {frame['time_sec']:.2f}s</p>"
+            f"<h3>Camera frame</h3><p class='meta'>{e(frame['topic'])} at {time_text(frame['time_sec'], win['duration_sec'])}</p>"
             f"<img src='{data['thumbnail']}' style='max-width:320px;border:1px solid #30363d;border-radius:6px'/>"
         )
 
@@ -313,8 +313,8 @@ footer{{color:#6e7681;font-size:12px;margin-top:28px;border-top:1px solid #21262
 a{{color:#58a6ff}}
 </style></head><body>
 <h1>Incident Report</h1>
-<p class="meta">{e(Path(data['bag_path']).name)} &middot; window {win.get('start_sec',0):.2f}s–{win.get('end_sec',0):.2f}s
-of {win.get('bag_duration_sec',0):.1f}s &middot; health score {data.get('health_score') if data.get('health_score') is not None else '—'}</p>
+<p class="meta">{e(Path(data['bag_path']).name)} &middot; window {window_text(win)}
+of {length_text(win['bag_duration_sec'])} &middot; health score {data.get('health_score') if data.get('health_score') is not None else '—'}</p>
 <p><strong>Probable cause:</strong> {e(_cause(data))} <span class="badge">{label}</span></p>
 {reasons_html}
 <div class="card"><h3 style="margin-top:0">Summary <span class="meta">({_SOURCE[data['narrative_source']]})</span></h3>
@@ -336,8 +336,8 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines = [
         f"# Incident Report — {Path(data['bag_path']).name}",
         "",
-        f"**Window:** {win.get('start_sec',0):.2f}s–{win.get('end_sec',0):.2f}s "
-        f"of {win.get('bag_duration_sec',0):.1f}s  |  "
+        f"**Window:** {window_text(win)} "
+        f"of {length_text(win['bag_duration_sec'])}  |  "
         f"**Health score:** {data.get('health_score') if data.get('health_score') is not None else '—'}",
         "",
         f"**Probable cause:** {_cause(data)} ({label.lower()})",
@@ -350,7 +350,7 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines += [data["narrative"], ""]
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
-        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_window_rate(t)} | {_hz(t.get('overall_rate_hz'))} |")
+        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_window_rate(t, win)} | {_hz(t.get('overall_rate_hz'))} |")
     lines += ["", "## Health findings", ""]
     if data["health_issues"]:
         for h in data["health_issues"]:

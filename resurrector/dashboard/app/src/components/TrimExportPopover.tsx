@@ -6,7 +6,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 import AllOrNone from './AllOrNone'
-import { timeDigits } from '../lib/format'
+import { hoverDigits, timeDigits } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
 import { useSystemPaths } from '../lib/useSystemPaths'
@@ -184,7 +184,7 @@ export default function TrimExportPopover({
         <p style={{ color: '#8b949e', fontSize: 13, marginBottom: 12 }}>
           Window:{' '}
           <strong style={{ color: '#e1e4e8' }}>
-            {(end - start).toFixed(3)}s
+            {(end - start).toFixed(hoverDigits(end - start))}s
           </strong>
           , in seconds from the bag's start
         </p>

@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.bag_text import rate_text
+from resurrector.core.bag_text import length_text, rate_text
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
     UnreadableBagError,
@@ -903,10 +903,10 @@ class BagFrame:
         size, facts = _format_size(recording_size(self._path)), []
         if isinstance(self, TimeslicedBagFrame):
             facts.append(("Slice", f"{_window_text(self._bag, *self._window_ns)} "
-                                   f"of {self._bag.duration_sec:.1f}s"))
+                                   f"of {length_text(self._bag.duration_sec)}"))
             size += " (whole file)"
         return facts + [
-            ("Duration", f"{self.duration_sec:.1f}s"), ("Size", size),
+            ("Duration", length_text(self.duration_sec)), ("Size", size),
             ("Topics", f"{len(self.topics)}"), ("Messages", f"{self.message_count:,}"),
         ]
 
@@ -1371,7 +1371,7 @@ class BagFrame:
     def __repr__(self) -> str:
         return (
             f"BagFrame('{self._path.name}', "
-            f"duration={self.metadata.duration_sec:.1f}s, "
+            f"duration={length_text(self.metadata.duration_sec)}, "
             f"topics={len(self.topics)}, "
             f"messages={self.metadata.message_count:,})"
         )

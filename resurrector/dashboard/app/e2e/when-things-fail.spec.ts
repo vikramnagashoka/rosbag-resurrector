@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { capabilitiesFor, exportPresetsFor } from '../src/exportPresetFixtures'
 import { addCopies, knownBag, listBags, removeCopies } from './knownBag'
 
 // What the dashboard says when something is wrong (a bag that isn't there, an
@@ -283,6 +284,26 @@ test('nothing is loaded from the internet', async ({ page, baseURL }) => {
   expect(await page.evaluate(async () => (await document.fonts.load('13px Geist')).length)).toBeGreaterThan(0)
 })
 
+test('a bag that is still being recorded is read now and then, not without a pause', async ({ page }) => {
+  // Would catch: a read that finds the file changed asking for the bag again,
+  // and that causing the next read, as fast as the server answers.
+  let change = 0, reads = 0
+  await page.route(url => url.pathname === `/api/bags/${bag.id}`, async route => {
+    const now = await (await route.fetch()).json()
+    await route.fulfill({ json: { ...now, file: `v${change++}` } })
+  })
+  await page.route(url => url.pathname === `/api/bags/${bag.id}/topics//ramp`, async route => {
+    const now = await (await route.fetch()).json()
+    reads++
+    await route.fulfill({ json: { ...now, file: `v${change++}` } })
+  })
+  await page.goto(`/classic/bag/${bag.id}?topic=/ramp`)
+  await expect(page.locator('.js-plotly-plot .scatterlayer, .js-plotly-plot canvas').first()).toBeAttached({ timeout: 15_000 })
+  await page.waitForTimeout(2000)
+  expect(reads).toBeGreaterThan(0)
+  expect(reads).toBeLessThan(5)
+})
+
 test.describe('Scanning a folder', () => {
   const files = Array.from({ length: 40 }, (_, i) => `rec_${String(i).padStart(2, '0')}.mcap`)
 
@@ -337,6 +358,35 @@ test.describe('Scanning a folder', () => {
       await removeBags(request, 'long-scan')
     }
   })
+
+  test('a ROS 1 bag that needs an extra says which, with the command', async ({ page }) => {
+    // Would catch: the reason a .bag was skipped arriving without the kind that
+    // brings up the install banner. The server here may have the extra, so its
+    // answer is made that of one that doesn't.
+    const folder = join(bag.root, 'ros1-stub')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'old.bag'), '#ROSBAG V2.0\nnothing')
+    await page.route(/\/api\/system\/capabilities(\?|$)/, async route => {
+      const caps = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...caps, ros1_convert: { ...caps.ros1_convert, available: false } } })
+    })
+    await page.route(/\/api\/jobs\/(?!scan)[^/]+$/, async route => {
+      const job = await (await route.fetch()).json()
+      for (const e of job.result?.errors ?? []) e.kind = 'ros1_convert_unavailable'
+      await route.fulfill({ json: job })
+    })
+    try {
+      await page.goto('/classic')
+      await page.getByRole('button', { name: '+ Scan folder' }).click()
+      await page.getByLabel('Folder or bag to scan').fill(folder)
+      await page.getByRole('button', { name: 'Scan', exact: true }).click()
+      await expect(page.getByRole('list', { name: 'Bags that couldn’t be read' })).toContainText('old.bag', { timeout: 15_000 })
+      await expect(page.getByText('1 ROS 1 .bag file skipped: they have to be converted to MCAP first.')).toBeVisible()
+      await expect(page.getByText(/pip install.*rosbag-resurrector\[ros1\]/).last()).toBeVisible()
+    } finally {
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
 })
 
 test.describe('An export that would replace a file', () => {
@@ -358,7 +408,9 @@ test.describe('An export that would replace a file', () => {
       await page.getByRole('button', { name: 'Export', exact: true }).first().click()
       const dialog = page.getByRole('dialog', { name: 'Export data' })
       await dialog.locator('select:has(option[value="csv"])').selectOption('csv')
-      for (const box of await dialog.getByRole('checkbox', { name: /^\// }).all()) await box.uncheck()
+      const topics = dialog.getByRole('checkbox', { name: /^\// })
+      await expect(topics.first()).toBeVisible()
+      for (const box of await topics.all()) await box.uncheck()
       await dialog.getByRole('checkbox', { name: '/ramp', exact: true }).check()
       await dialog.getByLabel('Output directory').fill(out)
       await dialog.getByRole('button', { name: 'Export', exact: true }).click()
@@ -524,18 +576,22 @@ test('no page scrolls sideways, at 1280 px or on a phone', async ({ page }) => {
   }
   // Nothing is under the health badge, or cut off beside it.
   await page.goto('/classic')
-  for (const card of await page.getByRole('link', { name: /\.mcap/ }).all()) {
+  const cards = page.getByRole('link', { name: /\.mcap/ })
+  await expect(cards.first()).toBeVisible()
+  for (const card of await cards.all()) {
     const badge = (await card.getByText(/\/100$/).boundingBox())!
     const count = (await card.getByText(/ msgs$/).boundingBox())!
     expect(count.x + count.width).toBeLessThan(badge.x)
     expect(count.y + count.height).toBeLessThan((await card.boundingBox())!.y + (await card.boundingBox())!.height)
   }
   // An install command wraps inside the export dialog.
+  await page.route(/\/api\/export-presets(\?|$)/, route => route.fulfill({ json: exportPresetsFor('tensorflow-missing') }))
+  await page.route(/\/api\/system\/capabilities(\?|$)/, route => route.fulfill({ json: capabilitiesFor('tensorflow-missing') }))
   await page.goto(`/n/nb-bag-${bag.id}`)
   await page.getByRole('button', { name: 'Export', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Export data' })
   await expect(dialog.locator('select').first()).toBeVisible()
-  for (const more of await dialog.locator('summary').all()) await more.click()
+  await dialog.locator('summary', { hasText: 'can’t run yet' }).click()
   expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
   await page.keyboard.press('Escape')
   // The notebook isn't squeezed beside its list of bags.

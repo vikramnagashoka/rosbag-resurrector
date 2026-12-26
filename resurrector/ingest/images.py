@@ -130,8 +130,15 @@ def decode_compressed(data: bytes, fmt: str, topic: str | None = None) -> np.nda
     return arr
 
 
+def _shown(arr: np.ndarray) -> np.ndarray:
+    """The channels a picture shows: gray, or red, green and blue. Not alpha,
+    and not the second one of two."""
+    return arr if arr.ndim == 2 else arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
+
+
 def value_range(arr: np.ndarray) -> tuple[float, float] | None:
-    """Smallest and largest real reading (finite, not 0: depth cameras send 0 for none), or None."""
+    """Smallest and largest real reading in the picture (finite, not 0: depth cameras send 0 for none), or None."""
+    arr = _shown(arr)
     ok = arr[np.isfinite(arr) & (arr != 0)]
     return (float(ok.min()), float(ok.max())) if ok.size else None
 
@@ -145,8 +152,7 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
     0 for pixels that have no reading; pass the same ``limits`` for every
     frame of a recording, or the same scene is brighter in one than in the next.
     """
-    if arr.ndim == 3:
-        arr = arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
+    arr = _shown(arr)
     if arr.dtype == np.bool_:
         return np.ascontiguousarray(arr.astype(np.uint8) * 255)
     if arr.ndim == 3 and arr.dtype == np.uint16:

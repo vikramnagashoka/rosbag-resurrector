@@ -14,7 +14,7 @@ import { Link } from 'react-router-dom'
 import { List, type RowComponentProps } from 'react-window'
 
 import { Bag, bagLabel } from '../api'
-import { count } from '../lib/format'
+import { count, fmtLength } from '../lib/format'
 import { BagBadge } from './HealthBadge'
 
 const VIRTUALIZE_AT = 100  // < 100 bags: render flat. >= 100: virtualize.
@@ -99,7 +99,7 @@ const BagRow = memo(function BagRow({ bag, height, onRemove }: BagRowProps) {
               </span>
             ) : (
               <>
-                <span>{bag.duration_sec?.toFixed(1)}s</span>
+                <span>{fmtLength(bag.duration_sec)}</span>
                 <span>{formatSize(bag.size_bytes)}</span>
                 <span>{count(bag.topics.length, 'topic')}</span>
                 <span>{count(bag.message_count, 'msg')}</span>

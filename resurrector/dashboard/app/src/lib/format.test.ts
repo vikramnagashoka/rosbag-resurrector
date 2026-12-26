@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  axisLabels, cellText, count, fmtDuration, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
+  axisLabels, cellText, count, fmtDuration, fmtLength, fmtRate, fmtRecorded, fmtValue, fmtWindow, issueText, issueWindow, justAfter, scalarText, shortNames, snapWindow,
 } from './format'
 
 describe('values', () => {
@@ -122,4 +122,11 @@ describe('times', () => {
     // Would catch: 119.7 s shown as "1m 60s".
     expect([4.21, 59.97, 119.7, 3599.7, 11050].map(fmtDuration)).toEqual(['4.2s', '1m 00s', '2m 00s', '1h 00m', '3h 04m'])
   })
+})
+
+it('never gives a short recording no length', () => {
+  // Would catch: 0.0s for a 40 ms recording, on the Library card and in Compare.
+  expect([0, 0.0004, 0.04, 0.5, 0.96, 4.23, 61.2].map(fmtLength)).toEqual(
+    ['0.0s', '0.0004s', '0.04s', '0.5s', '1.0s', '4.2s', '61.2s'])
+  expect(fmtDuration(0.04)).toBe('0.04s')
 })
