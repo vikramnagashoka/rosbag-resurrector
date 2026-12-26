@@ -289,6 +289,8 @@ export default function NotebookWorkspace() {
         `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`
       setDecodedNote(prev => ({ ...prev, [bagId]: { text, path } }))
     }
+    // The bags' versions have the definitions in them, and the cells read again on another one.
+    await refreshBags().catch(() => {})
   }
 
   // A cell appended to the ACTIVE notebook scrolls into view — otherwise

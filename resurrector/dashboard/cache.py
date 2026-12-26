@@ -63,8 +63,10 @@ clear_topic_cache = _topic_cache.clear
 
 def file_version(bag_path: str | Path, *, require_change_time: bool = False) -> str:
     """Another one whenever the bag file, or one of a rosbag2 folder's, is
-    written. Return "" when unavailable, including when a caller needs a
+    written, or other message definitions are loaded: the same bytes read as
+    other values. Return "" when unavailable, including when a caller needs a
     change time and the filesystem cannot supply it."""
+    from resurrector.ingest.custom_decoders import definitions_fingerprint
     from resurrector.ingest.scanner import recording_ctime_ns, recording_mtime_ns, recording_size
 
     path = Path(bag_path)
@@ -72,7 +74,7 @@ def file_version(bag_path: str | Path, *, require_change_time: bool = False) -> 
         changed = recording_ctime_ns(path)
         if require_change_time and changed is None:
             return ""
-        return f"{recording_mtime_ns(path)}-{recording_size(path)}-{changed}"
+        return f"{recording_mtime_ns(path)}-{recording_size(path)}-{changed}-{definitions_fingerprint()}"
     except OSError:
         return ""
 

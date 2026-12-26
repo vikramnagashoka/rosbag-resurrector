@@ -1873,7 +1873,22 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     const root: string = (await (await request.get('/api/system/paths')).json()).allowed_roots[0]
     const bagId = await bagIdFor(request, 'undecodable_demo')
 
+    // Cells kept from before, which the load has to bring up to date.
+    const kept = (await (await request.get(`/api/bags/${bagId}`)).json()) as { path: string; fingerprint: string }
+    await page.goto('/n/help')
+    await page.evaluate(({ path, fingerprint, id }) => localStorage.setItem(`rr.notebook.bag:${path}`, JSON.stringify({
+      id: `nb-bag-${id}`, title: 'undecodable_demo', bagPath: path, fingerprint, bagId: id,
+      cells: [
+        { id: 'c1', type: 'plot', topic: '/gizmo' },
+        { id: 'c2', type: 'stats', topic: '/gizmo' },
+        { id: 'c3', type: 'query', topic: '/gizmo', expression: 'pl.col("n") * 2' },
+        { id: 'c4', type: 'sync', topics: ['/gizmo', '/widget'] },
+      ],
+    })), { ...kept, id: bagId })
+
     await page.goto(`/n/nb-bag-${bagId}`)
+    const cells = page.locator('.nb-cell')
+    for (let i = 0; i < 4; i++) await expect(cells.nth(i)).toContainText('definition', { timeout: 10_000 })
     const notice = page.getByRole('region', { name: "Topics that can't be decoded" })
     await expect(notice).toBeVisible({ timeout: 10_000 })
     await expect(notice).toContainText('/gizmo')
@@ -1913,6 +1928,9 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await expect(notice).toHaveCount(0)
     const after = await (await request.get(`/api/bags/${bagId}/decoders`)).json()
     expect(after.undecodable).toEqual([])
+    // The cells were read again: they said "can't decode" until a reload.
+    for (const i of [0, 1]) await expect(cells.nth(i)).toContainText('200 messages')
+    for (let i = 0; i < 4; i++) await expect(cells.nth(i)).not.toContainText('definition')
 
     await page.getByRole('button', { name: 'Export', exact: true }).click()
     await expect(modal.locator('.nb-export-topic', { hasText: '/gizmo' })).toBeVisible()
