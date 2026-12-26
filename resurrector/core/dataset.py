@@ -487,7 +487,7 @@ class DatasetManager:
 
         Side effects:
           - Writes data files in the requested format
-          - Writes ``manifest.json`` (SHA256 of every output file) for
+          - Writes ``manifest.json`` (SHA256 of every data file) for
             reproducibility
           - Writes ``dataset_config.json`` (the exact config used)
           - Writes ``README.md`` (auto-generated, HuggingFace-card-friendly)

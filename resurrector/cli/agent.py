@@ -101,6 +101,11 @@ def install_cmd(
     again updates everything and keeps earlier `--allow` folders, `--out`,
     `--tool-timeout` and `--decoders`. A skill you edited stays as it is
     unless you pass `--force`.
+
+    Examples:
+      resurrector agent install
+      resurrector agent install --for claude,codex --allow /data/bags
+      resurrector agent install --print
     """
     from resurrector.agent.install import InstallOptions, detect_hosts, install_lock
 
@@ -175,6 +180,10 @@ def uninstall_cmd(
     """Remove the server entries and skills `agent install` wrote, and nothing else.
 
     A `resurrector` server entry written by hand stays where it is.
+
+    Examples:
+      resurrector agent uninstall
+      resurrector agent uninstall --for cursor
     """
     from resurrector.agent.install import InstallError, install_lock, parse_hosts
 
@@ -222,6 +231,9 @@ def status_cmd(
     last 7 days that ran past the tool timeout. Exit code 1 when anything is
     flagged. Runs no server command: versions come from the uvx pin or the
     files installed next to the command.
+
+    Example:
+      resurrector agent status
     """
     from resurrector.agent.install import HOST_NAMES, status
 

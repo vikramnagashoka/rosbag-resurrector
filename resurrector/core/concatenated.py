@@ -59,22 +59,23 @@ class ConcatenatedTopicView:
 
     @property
     def name(self) -> str:
+        """The topic's name."""
         return self._topic
 
     @property
     def message_count(self) -> int:
+        """The topic's messages in all the bags together."""
         return sum(v.message_count for v in self._views)
 
     @property
     def message_type(self) -> str:
-        # Pick the first view's type. Cross-bag schema drift is a real
-        # concern; if message_types differ across bags this returns the
-        # first one and the caller is responsible for handling it
-        # (use bag-side QC tool from Sub-feature B.3 to detect drift).
+        """The topic's type in the first bag that has it. Bags can differ:
+        ``resurrector qc FOLDER`` names a topic whose type does."""
         return self._views[0].message_type if self._views else "unknown"
 
     @property
     def n_bags_with_topic(self) -> int:
+        """How many of the bags have this topic."""
         return len(self._views)
 
     def iter_chunks(self, chunk_size: int = 50_000) -> Iterator[pl.DataFrame]:
@@ -156,10 +157,12 @@ class ConcatenatedBagFrame:
 
     @property
     def mode(self) -> str:
+        """How the bags were ordered: ``"time"`` or ``"index"``."""
         return self._mode
 
     @property
     def n_bags(self) -> int:
+        """How many bags there are."""
         return len(self._bag_frames)
 
     @property
@@ -207,10 +210,12 @@ class ConcatenatedBagFrame:
 
     @property
     def bag_paths(self) -> list[Path]:
+        """The bags' files, in the order they are read."""
         return list(self._bag_paths)
 
     @property
     def labels(self) -> list[str]:
+        """Each bag's name in :attr:`bag_paths` order, no two the same."""
         return list(self._labels)
 
     @property

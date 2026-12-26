@@ -71,14 +71,17 @@ class BagDiff:
 
     @property
     def duration_delta_sec(self) -> float:
+        """How much longer bag B is, in seconds (negative: shorter)."""
         return self.duration_b_sec - self.duration_a_sec
 
     @property
     def message_count_delta(self) -> int:
+        """How many more messages bag B has (negative: fewer)."""
         return self.message_count_b - self.message_count_a
 
     @property
     def has_changes(self) -> bool:
+        """Whether a topic was added, removed or changed. Durations alone don't count."""
         return bool(
             self.topics_added
             or self.topics_removed
@@ -87,6 +90,7 @@ class BagDiff:
 
     @property
     def n_changes(self) -> int:
+        """How many topics were added or removed, plus every change to one that both have."""
         return (
             len(self.topics_added)
             + len(self.topics_removed)
@@ -94,6 +98,8 @@ class BagDiff:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """The diff as plain values, times rounded to a millisecond: what
+        ``resurrector diff --json`` writes."""
         return {
             "bag_a": self.bag_a,
             "bag_b": self.bag_b,
@@ -115,6 +121,7 @@ class BagDiff:
         }
 
     def to_json(self, indent: int | None = 2) -> str:
+        """:meth:`to_dict` as JSON text."""
         import json
         return json.dumps(self.to_dict(), indent=indent)
 

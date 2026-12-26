@@ -28,9 +28,11 @@ A pandas-like data analysis tool for **ROS 2 (MCAP)** bag files — with automat
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate          # Windows: py -m venv .venv, then .venv\Scripts\activate
+source .venv/bin/activate
 pip install rosbag-resurrector
 ```
+
+On Windows the first two lines are `py -m venv .venv` and `.venv\Scripts\activate`.
 
 Requires Python 3.10 to 3.14 (on a newer one, pip has to compile `h5py` and `lz4` until they publish wheels for it). No ROS required. On Ubuntu and Debian, run `sudo apt install python3-venv` first.
 
@@ -99,13 +101,12 @@ sudo apt install python3-venv libpython3-dev binutils make ruby nodejs npm
 sudo gem install fpm
 ```
 
-Then run these from the repo root, in a venv:
+Then run these from the repo root, in a venv. The first line builds the dashboard; on Linux the last one is `make -C packaging ubuntu`:
 
 ```bash
-(cd resurrector/dashboard/app && npm ci && npm run build)   # the dashboard
+(cd resurrector/dashboard/app && npm ci && npm run build)
 pip install -e . pyinstaller
-make -C packaging macos    # on macOS
-make -C packaging ubuntu   # on Linux
+make -C packaging macos
 ```
 
 The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`. That `.deb` is for your machine's processor and runs on your release or a newer one. The one we publish is built on Ubuntu 22.04 so that it starts there too: after building the dashboard, `make -C packaging ubuntu-release` does that in Docker and needs no other package. `make -C packaging test-deb` then installs and starts it on Ubuntu 22.04, 24.04 and Debian 12.
@@ -114,21 +115,24 @@ The DMG lands in `dist/macos/`, the `.deb` in `dist/ubuntu/`. That `.deb` is for
 
 Resurrector gives a coding agent (Claude Code, Codex, Cursor, VS Code Copilot) tools that read your bags directly: summaries, health checks, field statistics, event search, time-aligned tables, camera frames and ML exports. Every result is bounded in size, so the agent can work on a bag far bigger than its context.
 
-Pick one, in your project folder:
+Pick one, in your project folder.
+
+The MCP server and five skills, for the hosts this folder shows signs of (or name them: `--for claude,codex,cursor,vscode`):
 
 ```bash
-# MCP server + five skills, for the hosts this folder shows signs of (or --for claude,codex,cursor,vscode)
 resurrector agent install
 ```
 
+The Claude Code plugin, typed into Claude Code (MCP server and skills; needs uv):
+
 ```text
-# Claude Code plugin, typed into Claude Code (MCP server + skills; needs uv)
 /plugin marketplace add vikramnagashoka/rosbag-resurrector
 /plugin install resurrector@rosbag-resurrector
 ```
 
+Skills only, for any host that reads Agent Skills (they call the `resurrector` command):
+
 ```bash
-# Skills only, for any host that reads Agent Skills (they call the resurrector command)
 npx skills add vikramnagashoka/rosbag-resurrector
 ```
 
@@ -186,7 +190,7 @@ Host notes:
 
 ### Bounded output, and other rules the tools follow
 
-- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A list `topics` that was cut comes with `topics_total`, `topics_truncated: true` and `topics_hint`, which names the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
+- **A tool's output is bounded by a configured size, not by bag, topic or export size.** Each result is at most 24 KB of JSON as sent (about 6k tokens; non-ASCII text counts as its `\u` escapes; `RESURRECTOR_AGENT_MAX_BYTES` changes it, 2,048 at least). Lists are capped (topics 200, issues 50, events 50, series 2000 points). A list `topics` that was cut comes with `topics_total`, `topics_truncated: true` and `topics_hint`, which names the argument that gets the rest. Synced tables, exports and frames go to files; the result has the path and a five-row preview.
 - Numbers are the bag's own: integers, samples, minimums and maximums are exact. Computed values (means, rates) are rounded, to no fewer than 10 significant digits.
 - Times in arguments are seconds from the bag's first message. A window includes `start` and not `end`, except that one ending at the bag's end keeps the last message. Every result names its bag, topic and time window.
 - NaN matches no comparison in `find_events`, and messages that don't decode are left out; the result says how many of each there were.
@@ -255,7 +259,7 @@ resurrector export ~/.resurrector/demo_sample.mcap \
 Two more steps need the `[vision]` extra (`pip install 'rosbag-resurrector[vision]'`), in this order after `scan`:
 
 ```bash
-# make the bags' camera frames searchable (downloads the CLIP model, about 600 MB, once)
+# make the camera frames searchable, which downloads the CLIP model once, about 600 MB
 resurrector index-frames ~/.resurrector/
 
 # find frames by describing them
@@ -325,15 +329,15 @@ In Jupyter, end a cell with `bf` to show it as a table with health badges and to
 
 Install only what you need:
 
-```bash
-pip install 'rosbag-resurrector[vision]'        # semantic frame search with CLIP, on your machine (downloads a ~600 MB model once)
-pip install 'rosbag-resurrector[vision-lite]'   # MP4 video export via OpenCV (image decoding needs no extra)
-pip install 'rosbag-resurrector[all-exports]'   # Zarr + RLDS (RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64)
-pip install 'rosbag-resurrector[lerobot]'       # LeRobot v3 export (Python 3.12+, pulls torch; not Intel macOS / Windows ARM64)
-pip install 'rosbag-resurrector[copilot]'       # Explain written by a Claude model (needs ANTHROPIC_API_KEY)
-pip install 'rosbag-resurrector[publish]'       # publish a dataset to the Hugging Face Hub
-pip install 'rosbag-resurrector[ros1]'          # opens ROS 1 .bag files without the mcap command-line tool; has rosbags-convert for .db3
-```
+| Install | What it adds |
+|---|---|
+| `pip install 'rosbag-resurrector[vision]'` | Semantic frame search with CLIP, on your machine. Downloads a model of about 600 MB once |
+| `pip install 'rosbag-resurrector[vision-lite]'` | MP4 video export with OpenCV. Reading and exporting images needs no extra |
+| `pip install 'rosbag-resurrector[all-exports]'` | Zarr and RLDS. RLDS needs tensorflow: Python 3.10-3.13, 3.10-3.12 on Intel macOS, not Windows ARM64 |
+| `pip install 'rosbag-resurrector[lerobot]'` | LeRobot v3 export. Python 3.12 or newer, installs torch; not on Intel macOS or Windows ARM64 |
+| `pip install 'rosbag-resurrector[copilot]'` | Explain written by a Claude model. Needs `ANTHROPIC_API_KEY` |
+| `pip install 'rosbag-resurrector[publish]'` | Publishing a dataset to the Hugging Face Hub |
+| `pip install 'rosbag-resurrector[ros1]'` | ROS 1 `.bag` files without the `mcap` command-line tool, and `rosbags-convert` for `.db3` |
 
 Live ROS 2 topics (`resurrector bridge live`) need no extra but a sourced ROS 2: see [Resurrector Bridge](#resurrector-bridge-plotjuggler-compatible-websocket-streaming).
 
@@ -344,21 +348,25 @@ Run `resurrector doctor` any time to see which extras are active.
 The repo ships with **26 standalone exploration scripts** under [examples/](https://github.com/vikramnagashoka/rosbag-resurrector/tree/main/examples) — one per major feature. They use a synthetic sample bag (auto-generated on first run) so you don't need your own data:
 
 ```bash
-python examples/01_bag_frame_basics.py        # the pandas-like API
-python examples/02_health_checks.py           # 0-100 quality score per bag
-python examples/03_multi_stream_sync.py       # align topics with mismatched rates
-python examples/04_image_video_export.py      # iterate frames, export MP4
-python examples/05_ml_export_formats.py       # Parquet/HDF5/NumPy/LeRobot/RLDS
-python examples/06_index_search_query_dsl.py  # DuckDB index + query DSL
-python examples/07_semantic_frame_search.py   # CLIP semantic search
-python examples/08_datasets_versioning.py     # versioned dataset collections
-python examples/09_plotjuggler_bridge.py      # WebSocket bridge for live viz
+python examples/01_bag_frame_basics.py
 ```
+
+| Script | Shows |
+|---|---|
+| `01_bag_frame_basics.py` | The pandas-like API |
+| `02_health_checks.py` | The 0-100 quality score of a bag |
+| `03_multi_stream_sync.py` | Topics with different rates in one table |
+| `04_image_video_export.py` | Reading camera frames, PNG and MP4 export |
+| `05_ml_export_formats.py` | Parquet, HDF5, NumPy, LeRobot and RLDS |
+| `06_index_search_query_dsl.py` | The index and its search syntax |
+| `07_semantic_frame_search.py` | Finding frames by describing them |
+| `08_datasets_versioning.py` | Versioned dataset collections |
+| `09_plotjuggler_bridge.py` | The WebSocket bridge |
 
 Plus the v0.3.1 power features (`11_density_ribbon.py` through `18_polars_lazy_filter.py`) — bookmarks, math/transform editor, brush-to-trim export, cross-bag overlay, "Open in Jupyter", lazy Polars filter pushdown. Then `19_export_presets_and_splits.py` through `26_bag_qc_fleet.py` cover export presets and splits, multi-bag playback, recording while streaming, bridge events and filters, TF + point clouds, custom message decoders, bag concatenation, and fleet QC, and `27_agent_tools.py` calls the coding-agent tools from Python and over MCP.
 
 Each script:
-- Finishes in seconds: most in under 2, `01` in about 10 on first run (it generates the demo bag), `09` in about 11 (it streams for 10). `15` runs the dashboard until Ctrl+C.
+- Finishes in seconds: 21 of the 26 in under 2 on a MacBook Air M5, `21` in 5, `09` in 11, `22` in 14 and, with `[vision]`, `07` in 16. `15` runs the dashboard until Ctrl+C.
 - Auto-generates the demo bag on first run
 - Auto-skips with install instructions when an optional extra (CLIP, OpenCV, etc.) isn't installed
 - Has a one-line "what this is and why" header so you can decide whether to keep reading
@@ -371,7 +379,7 @@ Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-res
 
 Every bag and every topic gets a quality score (0-100), and every point off has an issue that says why:
 
-- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
+- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. (With half or more gone, what is left sets the topic's usual interval, and fewer count as missing.) Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
 - **Rate drops** — a stretch where a topic published more slowly
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
@@ -487,7 +495,7 @@ Exporter().export_frames(bf["/camera/rgb"], "./frames")
 # Export as numbered PNG files
 resurrector export-frames experiment.mcap --topic /camera/rgb --output ./frames
 
-# Export as MP4 video (needs OpenCV: pip install 'rosbag-resurrector[vision-lite]')
+# Export as MP4 video, which needs the vision-lite extra
 resurrector export-frames experiment.mcap --topic /camera/rgb --video --output video.mp4 --fps 30
 ```
 
@@ -501,14 +509,14 @@ pip install 'rosbag-resurrector[vision]'
 # 1. List the bags in the index
 resurrector scan /path/to/bags/
 
-# 2. Make their camera frames searchable (once per bag)
+# 2. Make their camera frames searchable, once per bag
 resurrector index-frames /path/to/bags/
 
 # 3. Search by natural language
 resurrector search-frames "robot fails to catch ball"
 resurrector search-frames "gripper collision with table" --clips
 
-# Save matching frames + metadata to disk
+# Save matching frames and their metadata to disk
 resurrector search-frames "robot arm reaching" --save ./results
 ```
 
@@ -551,20 +559,20 @@ Stream bag data over WebSocket for real-time visualization — no DDS network co
 # Replay a bag at 2x, over and over. The built-in viewer opens in your browser.
 resurrector bridge playback experiment.mcap --speed 2.0 --loop --play
 
-# Relay topics of a running ROS 2 system (see "Live" below)
+# Relay topics of a running ROS 2 system. See Live below
 resurrector bridge live --topic /imu/data --topic /joint_states
 ```
 
 **Two modes:**
 - **Playback**: replay a recorded bag at 0.1x to 20x, with play, pause and seek. Without `--play` it waits at the start of the bag until you press Play in the viewer, so a client that connects later misses nothing.
-- **Live**: subscribe to topics of a running ROS 2 system with rclpy. Without `--topic` it relays every topic, also ones that appear later. Each subscription takes its publisher's QoS, so latched topics like `/tf_static` arrive too.
+- **Live**: subscribe to topics of a running ROS 2 system with rclpy. Without `--topic` it relays every topic but hidden ones, `/rosout` and `/parameter_events`, also ones that appear later. Each subscription takes its publisher's QoS, so latched topics like `/tf_static` arrive too.
 
 In both, a client that connects or subscribes later, and one that plays on after a seek, first gets the latest message of each latched topic, as from a ROS publisher.
 
-rclpy comes with ROS 2, not from PyPI, so live mode needs a shell where ROS 2 is sourced and a venv with the Python that ROS 2 uses:
+rclpy comes with ROS 2, not from PyPI, so live mode needs a shell where ROS 2 is sourced and a venv with the Python that ROS 2 uses. Put your distribution in place of `humble`, and source your workspace's `install/setup.bash` too:
 
 ```bash
-source /opt/ros/humble/setup.bash      # your distro; also your workspace's install/setup.bash
+source /opt/ros/humble/setup.bash
 python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-resurrector
 ~/resurrector-venv/bin/resurrector bridge live
 ```
@@ -657,7 +665,7 @@ output = mgr.export_version("pick-and-place-v1", "1.0", output_dir="./datasets")
 A version with one bag writes its files straight into `<output_dir>/<dataset>/<version>/`. A version with several bags writes one folder per bag (`000_session_001/`, `001_session_002/`, ...), each holding what a single-bag export writes; LeRobot and RLDS versions are the exception and write one dataset with an episode per bag. A bag with no messages in its selected topics and time range is skipped with a warning.
 
 Each exported dataset includes:
-- **manifest.json** — SHA256 hashes of every file for reproducibility
+- **manifest.json** — SHA256 hashes of every data file for reproducibility
 - **dataset_config.json** — full configuration for re-creating the dataset
 - **README.md** — auto-generated documentation with sources, config, and a Python code snippet to load the data
 
@@ -786,7 +794,7 @@ The left rail also opens:
 - **Library**: search and filter the indexed bags, for example `topic:/imu/data health:>=80`
 - **Datasets**: create versioned datasets, add bags to them and export them
 - **Bridge**: stream a bag to the browser viewer or PlotJuggler
-- **Help & Docs**: setup commands for coding agents, and the install command of each optional extra
+- **Help & Docs**: setup commands for coding agents, the most used commands and a Python example
 - **Classic pages** (`/classic`): the earlier page-per-feature dashboard, for what has no cell yet
 
 The classic pages have:
@@ -828,7 +836,7 @@ removed = index.remove_stale()   # drop them from the index
 ## CLI Reference
 
 ```bash
-# Scan and index a directory (the next scan reads only new and changed bags)
+# Scan and index a directory. The next scan reads only new and changed bags
 resurrector scan /path/to/bags/
 resurrector scan /path/to/bags/ --verbose --log-file scan.log
 
@@ -842,7 +850,7 @@ resurrector info experiment.mcap
 resurrector health experiment.mcap
 resurrector health /path/to/bags/ --format json --output report.json
 
-# Quality gate for CI: exits 1 on an error-level problem, or ranks a folder's outliers
+# Quality gate for CI: exits 1 on an error-level problem, or ranks the outliers of a folder
 resurrector qc experiment.mcap --fail-on-error
 resurrector qc /path/to/bags/ --anomalies --json qc.json
 
@@ -854,14 +862,14 @@ resurrector contract check experiment.mcap --fail-on-violation
 resurrector benchmark good_run.mcap --metrics metrics.json --baseline baseline.json --update-baseline
 resurrector benchmark experiment.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
 
-# Explain a time window in a report you can share (.html or .md)
+# Explain a time window in a report you can share, .html or .md
 resurrector report experiment.mcap --start 12 --end 18 -o incident.html
 
-# List indexed bags with filtering (the newest 100; --limit 0 shows all)
+# List indexed bags with filtering: the newest 100, or all with --limit 0
 resurrector list --after 2025-01-01 --has-topic /camera/rgb --min-health 70
 resurrector list --tag task:pick_and_place
 
-# Drop bags that were moved or deleted from the index (asks first)
+# Drop bags that were moved or deleted from the index. Asks first
 resurrector prune
 
 # Export
@@ -874,8 +882,8 @@ resurrector export experiment.mcap \
 # Compare two bags
 resurrector diff bag1.mcap bag2.mcap
 
-# CI gates: exit non-zero on a problem, and on a bag, baseline or contract they can't read
-# (`resurrector benchmark --help` shows a metrics.json). Write the contract and the baseline once, as above
+# CI gates: exit non-zero on a problem, and on a bag, baseline or contract that is missing or unreadable.
+# Write the contract and the baseline once, as above. resurrector benchmark --help shows a metrics.json
 resurrector qc /path/to/bags/ --fail-on-error
 resurrector contract check candidate.mcap --fail-on-violation
 resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression
@@ -883,7 +891,7 @@ resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.
 # Tag bags for organization
 resurrector tag experiment.mcap --add "task:pick_and_place" --add "robot:digit"
 
-# Watch a directory for new bags (auto-index on arrival)
+# Watch a directory and index new bags as they arrive
 resurrector watch /path/to/recording/dir/ --interval 5
 
 # Dataset management
@@ -893,13 +901,14 @@ resurrector dataset add-version my-dataset 1.0 \
   --topic /imu/data --topic /joint_states \
   --format parquet
 resurrector dataset export my-dataset 1.0 --output ./datasets
-resurrector dataset delete my-dataset 1.0   # from the index; exported files stay
 resurrector dataset list
+# Takes it out of the index. Exported files stay
+resurrector dataset delete my-dataset 1.0
 
-# Publish an exported dataset to the Hugging Face Hub ([publish] extra); --dry-run only writes its card
+# Publish an exported dataset to the Hugging Face Hub, with the publish extra. --dry-run only writes its card
 resurrector publish ./datasets/my-dataset/1.0 --repo-id your-name/my-dataset --dry-run
 
-# Camera frames: export them, or make them searchable and search ([vision] extra)
+# Camera frames: export them, or make them searchable and search, with the vision extra
 resurrector export-frames experiment.mcap --topic /camera/rgb --output ./frames
 resurrector index-frames experiment.mcap
 resurrector search-frames "robot arm reaching"
@@ -907,14 +916,15 @@ resurrector search-frames "robot arm reaching"
 # Launch web dashboard
 resurrector dashboard --port 8080
 
-# Bridge — stream bag data over WebSocket
+# Bridge: stream bag data over WebSocket
 resurrector bridge playback experiment.mcap --speed 2.0 --loop --port 9090
 resurrector bridge live --topic /imu/data --port 9090
 
-# Coding agents: install the MCP server and skills, see what's installed, remove it
+# Coding agents: install the MCP server and skills, see what is installed, remove it
 resurrector agent install
 resurrector agent status
 resurrector agent uninstall
+
 # Run one agent tool yourself, or start the server by hand
 resurrector tool bag_summary --bag experiment.mcap
 resurrector mcp
@@ -958,7 +968,7 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 | Format | Extension | Status |
 |--------|-----------|--------|
 | **MCAP (ROS 2 default)** | `.mcap` | **Fully supported** — primary format |
-| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file |
+| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file. When a file that `metadata.yaml` lists is missing, opening another one, its health report and the agent tools name it |
 | ROS 2 SQLite (directory bag) | dir with `metadata.yaml` + `.db3` | Converted on first open by `ros2 bag convert`, split and compressed ones included; one bag per folder |
 | ROS 2 SQLite (single file) | `.db3` | Converted on first open by `ros2 bag convert` |
 | ROS 1 bag | `.bag` | Converted on first open by the `[ros1]` extra or the `mcap` command-line tool |
@@ -978,7 +988,7 @@ pip install 'rosbag-resurrector[ros1]'
 rosbags-convert --src trip --dst trip_mcap --dst-storage mcap --src-typestore ros2_humble
 ```
 
-Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and names the ROS 2 that recorded it. `rosbags-convert` knows ROS's own message types only: a type of yours stops the conversion unless you leave it out with `--exclude-msgtype my_msgs/msg/Gizmo`. To keep it, open the recording once where that ROS 2 and your workspace are sourced, and bring back the `.mcap` beside it. A recording from Iron or later holds its definitions, so every type converts.
+Then open `trip_mcap`. `--src-typestore` is for a recording from before Iron and names the ROS 2 that recorded it. `rosbags-convert` knows ROS's own message types only: a type of yours stops the conversion unless you leave it out with `--exclude-msgtype my_msgs/msg/Gizmo`. To keep it, open the recording once where that ROS 2 and your workspace are sourced, and bring back the `.mcap` beside it. After a conversion that stopped with an error, delete `trip_mcap` before you run it again. A recording from Iron or later holds its definitions, so every type converts.
 
 ### Damaged bags
 
@@ -999,7 +1009,9 @@ Point Resurrector at a folder of `.msg` files (your ROS workspace's `src/`, or a
 
 ```bash
 resurrector export run.mcap --decoders ~/ros2_ws/src
-export RESURRECTOR_DECODERS=~/ros2_ws/src   # every command, the dashboard and Python
+
+# Or for every command, the dashboard and Python
+export RESURRECTOR_DECODERS=~/ros2_ws/src
 ```
 
 ```python
@@ -1075,7 +1087,7 @@ git clone https://github.com/vikramnagashoka/rosbag-resurrector.git
 cd rosbag-resurrector
 pip install -e ".[dev]"
 
-# Run tests (4,000+; they build their own bags). The slow memory tests run with -m slow
+# Run the tests, which build their own bags. The slow memory tests run with -m slow
 pytest tests/
 
 # Build dashboard frontend

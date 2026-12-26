@@ -160,8 +160,8 @@ export default function Help() {
         <section id="dashboard-tour" style={cardStyle}>
           <h2 style={h2Style}>Dashboard tour</h2>
           <p style={pStyle}>
-            What each top-nav page does. Most pages are read-only views over the same
-            indexed-bag data; the Library page is the only place that triggers index changes.
+            What each page does. They all show the bags in one index, which a scan, an upload or
+            Remove in the Library changes, and so does <Code>resurrector scan</Code>.
           </p>
 
           <table style={tableStyle}>
@@ -190,8 +190,8 @@ export default function Help() {
               <tr>
                 <td style={tdStyle}>Explorer (per-bag)</td>
                 <td style={tdStyle}>
-                  Plotly chart with brush-zoom + click-to-annotate, multi-stream Sync tab,
-                  Images tab for video topics, math/transform editor, brush-to-trim export.
+                  Plotly chart with brush-zoom + click-to-annotate, a Sync tab for several topics,
+                  an Images tab for cameras, a 3D Scene tab, math/transform editor, brush-to-trim export.
                 </td>
                 <td style={tdStyle}>
                   Inspect a single bag in detail. Most analysis happens here.
@@ -262,8 +262,8 @@ export default function Help() {
                 </td>
                 <td style={tdStyle}>
                   Start a PlotJuggler-compatible WebSocket bridge from any bag (playback) or
-                  live ROS 2 topics. Connect PlotJuggler → WebSocket Client →{' '}
-                  <Code>ws://host:9090/ws</Code>.
+                  live ROS 2 topics. In PlotJuggler 3.16 or newer: Streaming, PlotJuggler Bridge,
+                  Start, URL <Code>ws://127.0.0.1:9090</Code>.
                 </td>
                 <td style={tdStyle}>
                   Stream data into PlotJuggler for fast OpenGL plotting.
@@ -277,7 +277,7 @@ export default function Help() {
         <section id="cli" style={cardStyle}>
           <h2 style={h2Style}>CLI reference</h2>
           <p style={pStyle}>
-            Every command has full <Code>--help</Code> output with per-flag examples. Run{' '}
+            Every command has <Code>--help</Code> with its options and examples. Run{' '}
             <Code>resurrector --help</Code> for the full list. Most-used commands:
           </p>
 
@@ -368,8 +368,8 @@ from resurrector import search
 hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
 
           <p style={mutedStyle}>
-            Every public method has full <Code>help(method)</Code> docs in a Python REPL —
-            args, returns, raises, runnable example.
+            Every public class and method has a docstring: try <Code>help(bf.sync)</Code> in a
+            Python REPL.
           </p>
         </section>
 

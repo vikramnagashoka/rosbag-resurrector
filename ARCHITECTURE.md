@@ -44,7 +44,7 @@ flowchart LR
     subgraph surfaces["surfaces"]
         CLI[Typer CLI]
         API[FastAPI dashboard]
-        NB[React notebook UI<br/>every capability = a cell]
+        NB[React notebook UI<br/>ten cell types]
         BR[PlotJuggler WS bridge]
         AG[agent tools<br/>MCP server · resurrector tool<br/>skills]
     end
@@ -147,11 +147,13 @@ types a query.
 told me exactly what to install" is most of the difference between a dropped
 and a retained first-time user.
 
-### 5. The notebook UI: every capability is a cell
+### 5. The notebook UI: a new view of the data is a cell
 
-The v0.8 frontend rebuilt the dashboard around one rule: a capability ships as
-a **cell type** (plot, health, transform, free-form Polars query, cross-bag
-compare, 3D scene, semantic search, export), not as a page. Cells share
+The v0.8 frontend rebuilt the dashboard around one rule: a new view of the data
+ships as a **cell type**, not as a page. There are ten (plot, transform,
+statistics, health, sync, cross-bag compare, camera, 3D scene, semantic search,
+free-form Polars query). The classic pages remain for what has no cell yet:
+trim, bookmarks, the density ribbon, search across all bags. Cells share
 infrastructure — a linked time cursor, collapse/guide/delete chrome, a command
 palette that falls back to "run as query" for unrecognized input. The claim
 this makes about scaling: the surface grows by adding cell renderers, and the

@@ -11,13 +11,11 @@ need your own data.
 ## Setup (once)
 
 ```bash
-pip install -e ".[dev]"   # if running from source
-# OR
 pip install rosbag-resurrector
-
-# Then verify your install:
 resurrector doctor
 ```
+
+From a checkout, the first line is `pip install -e ".[dev]"`.
 
 ## Run any script
 

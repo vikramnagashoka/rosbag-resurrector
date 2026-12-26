@@ -121,6 +121,7 @@ class Contract:
     __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
+        """The contract as plain values, as :func:`save_contract` writes them."""
         return {
             "version": self.version,
             "topics": {name: tc.to_dict() for name, tc in self.topics.items()},
@@ -408,6 +409,8 @@ def _no_yaml(doing: str) -> RuntimeError:
 
 
 def save_contract(contract: Contract, path: str | Path) -> Path:
+    """Write a contract: YAML for ``.yaml`` and ``.yml``, JSON for any other
+    name. A file that is there is replaced. Returns the path."""
     path = user_path(path)
     data = contract.to_dict()
     if _is_yaml(path):

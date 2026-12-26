@@ -380,11 +380,12 @@ def test_rebuilding_a_package_replaces_the_old_one(checkout, env, target, uname)
 
 
 def _readme_build_steps() -> list[str]:
-    """The commands in README's build-from-a-checkout block, comments dropped."""
+    """The commands in README's build-from-a-checkout block."""
     text = (REPO_ROOT / "README.md").read_text()
-    match = re.search(r"Then run these from the repo root, in a venv:\n\n```bash\n(.*?)```", text, re.DOTALL)
+    match = re.search(r"Then run these from the repo root, in a venv\.[^\n]*\n\n```bash\n(.*?)```", text, re.DOTALL)
     assert match, "no build-from-a-checkout block in README.md"
-    return [cmd for line in match.group(1).splitlines() if (cmd := line.split("#")[0].strip())]
+    assert "the last one is `make -C packaging ubuntu`" in match.group(0)
+    return match.group(1).splitlines()
 
 
 @needs_make
@@ -399,9 +400,8 @@ def test_readme_build_steps_work_in_one_shell(checkout, env, stub_log, tmp_path,
     (checkout / "resurrector" / "dashboard" / "static" / "index.html").unlink()
     _write_exe(tmp_path / "os" / "uname", f"#!/bin/sh\necho {uname}\n")
     env = {**env, "PATH": f"{tmp_path / 'os'}{os.pathsep}{env['PATH']}"}
-    other = {"macos": "ubuntu", "ubuntu": "macos"}[package]
-    steps = [s for s in _readme_build_steps() if not (s.startswith("make ") and s.endswith(f" {other}"))]
-    assert any(s.startswith("make ") for s in steps), steps
+    steps = [re.sub(r"^(make .*) macos$", rf"\1 {package}", s) for s in _readme_build_steps()]
+    assert steps[-1] == f"make -C packaging {package}"
 
     result = subprocess.run([BASH, "-ec", "\n".join(steps)], cwd=checkout, env=env,
                             capture_output=True, text=True, timeout=120)

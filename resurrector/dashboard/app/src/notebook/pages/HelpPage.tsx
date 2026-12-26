@@ -52,20 +52,21 @@ export default function HelpPage() {
 
         <section className="nb-panel nb-doc-card" id="tour">
           <h2 className="nb-doc-h2">Notebook tour</h2>
-          <p>Every capability is a cell you add from the command bar or the suggestion chips:</p>
+          <p>Add cells from the buttons under the last one, or by typing in the command bar:</p>
           <table className="nb-dtable nb-doc-table">
             <thead><tr><th>Cell</th><th>What it does</th></tr></thead>
             <tbody>
               {[
-                ['Plot signal', 'Multi-series line chart with linked time-cursor + brush-to-Explain / Export range'],
-                ['Transform', 'Derived signals — derivative, integral, moving average, low-pass, or a Polars expression'],
-                ['Statistics', 'min / mean / max / σ per numeric column'],
-                ['Health report', 'Score ring + per-check breakdown + summary'],
-                ['Synchronize', 'Time-align two topics'],
-                ['Compare bags', 'Overlay one topic across multiple bags on a shared time axis'],
-                ['Camera frames', 'Scrub image / compressed-image topics'],
-                ['3D scene', 'Live point cloud + TF triads'],
-                ['Semantic search', 'CLIP natural-language frame search (needs the [vision] extra)'],
+                ['Plot signal', 'A topic’s numeric fields over time. Drag to select a window, then explain it or save a report of it'],
+                ['Transform', 'A signal derived from one field: derivative, integral, moving average, low-pass, or a Polars expression'],
+                ['Statistics', 'min / mean / max / σ of every numeric field, from every message'],
+                ['Health report', 'The score, each check and the issues found'],
+                ['Synchronize', 'Two or more topics aligned in time, one row per message of the fastest'],
+                ['Compare bags', 'One topic from several bags on one chart, each from its own start'],
+                ['Camera frames', 'A camera topic, frame by frame or following the cursor'],
+                ['3D scene', 'A point cloud with TF frames'],
+                ['Semantic search', 'Camera frames that match a description (needs the [vision] extra)'],
+                ['Query', 'A Polars expression over a topic, as a chart and a table'],
               ].map(([c, d]) => (
                 <tr key={c}><td className="nb-td-accent">{c}</td><td>{d}</td></tr>
               ))}
@@ -74,8 +75,8 @@ export default function HelpPage() {
           <p className="nb-doc-muted">
             Management surfaces live as pages: <Link className="nb-doc-link" to="/n/datasets">Datasets</Link>{' '}
             (versioned ML dataset collections) and <Link className="nb-doc-link" to="/n/bridge">Bridge</Link>{' '}
-            (PlotJuggler WebSocket relay). Header <b>Export</b> writes the active bag to Parquet / HDF5 /
-            CSV / LeRobot / RLDS.
+            (PlotJuggler WebSocket relay). <b>Export</b> at the top right writes the bag to Parquet, HDF5,
+            CSV, NumPy, Zarr, LeRobot or RLDS.
           </p>
           <p className="nb-doc-muted">
             The <Link className="nb-doc-link" to="/classic">Classic pages</Link> have what the notebook doesn’t: an
@@ -110,7 +111,7 @@ bf.info()                                      # rich summary
 df = bf["/imu/data"].to_polars()               # any topic → Polars
 
 # Stream a large topic without OOM
-for chunk in bf["/camera/rgb"].iter_chunks(chunk_size=10_000):
+for chunk in bf["/imu/data"].iter_chunks(chunk_size=10_000):
     print(chunk.height, "messages")
 
 # Multi-stream sync

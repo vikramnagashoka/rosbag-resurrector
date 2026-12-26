@@ -1118,7 +1118,7 @@ def prune(
 def export(
     ctx: typer.Context,
     path: Annotated[Optional[Path], typer.Argument(
-        help="Path to a bag file (.mcap). Not needed with --list-presets. "
+        help="Path to a bag file (.mcap, .bag, or .db3). Not needed with --list-presets. "
              "e.g. resurrector export experiment.mcap --preset lerobot",
     )] = None,
     topics: Annotated[Optional[list[str]], typer.Option("--topics", "-t",
@@ -1217,7 +1217,7 @@ def export(
         "--list-presets, the presets. e.g. --json export.json",
     )] = None,
 ):
-    """Export bag data to ML-ready formats — Parquet, HDF5, NumPy, Zarr, LeRobot, RLDS.
+    """Export bag data to ML-ready formats — Parquet, HDF5, CSV, NumPy, Zarr, LeRobot, RLDS.
 
     Exports to Parquet, HDF5, CSV, Zarr, and RLDS are memory-bounded by
     chunk size, not topic size — open a 100 GB bag without OOMing. With
@@ -1812,8 +1812,8 @@ def diff(
     **--fail-on-change** the command becomes a CI gate. It then reads both
     bags whole, about a second per GB, and one with a damaged part fails.
 
-    For visual / numeric trace overlays, use the dashboard's Compare or
-    Cross-bag Overlay pages instead.
+    To draw one topic of several bags in one chart, use the dashboard's
+    Compare cell or its Compare runs page.
 
     Examples:
       Human-readable table:
@@ -2206,8 +2206,12 @@ def tag(
 
     Examples:
       resurrector tag bag.mcap --add task:pick_and_place --add robot:digit
-      resurrector tag bag.mcap --remove task          # remove all task tags
-      resurrector tag bag.mcap                        # show current tags
+
+      Remove every task tag:
+          resurrector tag bag.mcap --remove task
+
+      Show the bag's tags:
+          resurrector tag bag.mcap
     """
     for tag_str in add or []:
         key, _, value = tag_str.partition(":")
@@ -2746,7 +2750,7 @@ def dataset_export(
 
     Reads each bag listed in the version, applies the version's sync /
     downsample / format settings, and writes the result to --output. A
-    `manifest.json` records SHA256 hashes of every file written so the
+    `manifest.json` records SHA256 hashes of every data file so the
     export is verifiable.
 
     Example:
@@ -2937,7 +2941,7 @@ VIDEO_ENDINGS = ("", ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".mpg", ".mpeg")
 def export_frames_cmd(
     ctx: typer.Context,
     path: Annotated[Path, typer.Argument(
-        help="Path to a bag file (.mcap). "
+        help="Path to a bag file (.mcap, .bag, or .db3). "
              "e.g. resurrector export-frames experiment.mcap -t /camera/rgb",
     )],
     topic: Annotated[str, typer.Option("--topic", "-t",
@@ -3058,7 +3062,7 @@ def export_frames_cmd(
 @app.command(name="index-frames")
 def index_frames_cmd(
     path: Annotated[Path, typer.Argument(
-        help="Bag file (.mcap) or a directory of bags. Directories are "
+        help="Bag file (.mcap, .bag, or .db3) or a directory of bags. Directories are "
              "indexed recursively; topics already in the search index are "
              "left as they are; pass --force to index them again. "
              "e.g. resurrector index-frames experiment.mcap"
@@ -3515,7 +3519,8 @@ def _run_bridge(bridge, host: str, port: int) -> None:
 def bridge_playback(
     ctx: typer.Context,
     bag: Annotated[Path, typer.Argument(
-        help="Path to MCAP bag file. e.g. resurrector bridge playback experiment.mcap",
+        help="Path to a bag file (.mcap, .bag, or .db3). "
+             "e.g. resurrector bridge playback experiment.mcap",
     )],
     port: Annotated[int, typer.Option("--port", "-p", help=_BRIDGE_PORT_HELP)] = 9090,
     host: Annotated[str, typer.Option("--host", help=_HOST_HELP)] = "127.0.0.1",
@@ -3716,9 +3721,11 @@ def dashboard(
 ):
     """Launch the local web dashboard at http://localhost:8080.
 
-    Pages: Library (browse / scan), Explorer (Plotly per-topic plots
-    with brush-zoom and click-to-annotate), Health, Compare, Cross-bag
-    Overlay, Search (semantic frame search), Datasets, Bridge.
+    It opens on the notebook: pick a bag, and add plots, statistics,
+    camera frames, synced tables, a 3D view, a health report and more as
+    cells. Its Classic pages are one each for the library, one bag
+    (with trim and bookmarks), its health, comparing bags, comparing
+    runs, search, datasets and the bridge.
 
     It scans, reads and writes under the home folder, the temp folder,
     the folder you start it from and RESURRECTOR_HOME.
@@ -3773,8 +3780,8 @@ def doctor():
     "Command line" (whether typing `resurrector` in a new terminal runs
     this install, with the fix for how it was installed; not counted in
     the summary); and "Optional extras" (MP4 video export, CLIP
-    semantic search, live ROS 2 bridge, Zarr / LeRobot / RLDS export, mcap
-    CLI, ros2 CLI).
+    semantic search, live ROS 2 bridge, Zarr / LeRobot / RLDS export, the
+    AI summary, publishing, mcap CLI, ros2 CLI).
     Each row tells you exactly what to install if missing, with the command
     for the way this copy was installed.
 
@@ -3838,10 +3845,14 @@ def demo(
     case it is regenerated.
 
     Examples:
-      resurrector demo --full                          # synthetic + walkthrough
-      resurrector demo --download                      # fetch real-data sample
-      resurrector demo --download --full               # download + walkthrough
-      resurrector demo --download -o /data/sample.mcap # custom path
+      Synthetic bag, and the walkthrough:
+          resurrector demo --full
+
+      Real recording, and the walkthrough:
+          resurrector demo --download --full
+
+      Another place for the file:
+          resurrector demo --download -o /data/sample.mcap
     """
     if download_url and not download:
         raise typer.BadParameter("it needs --download.", param_hint="--download-url")
@@ -4238,6 +4249,10 @@ def mcp_cmd(
     started from the Dock or an editor may not have your shell's PATH.
     Logs go to stderr; stdout carries only the protocol. With `--http`, point
     the host at `http://127.0.0.1:<port>/mcp` (printed at start).
+
+    Examples:
+      resurrector mcp
+      resurrector mcp --http --port 8765
     """
     import sys as _sys
 

@@ -37,9 +37,11 @@ Memory is bounded by a chunk size, not by the size of a bag, topic or export; an
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/ --ignore=tests/test_vision.py     # add -m slow for the memory tests
+pytest tests/ --ignore=tests/test_vision.py
 cd resurrector/dashboard/app && npm ci && npm test && npm run build
-npx playwright install chromium && npm run e2e  # the dashboard in a browser
+npx playwright install chromium && npm run e2e
 ```
+
+`pytest -m slow` runs the memory tests; the last line runs the dashboard in a browser.
 
 Pull requests follow `.github/pull_request_template.md`.
