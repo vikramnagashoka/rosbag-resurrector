@@ -52,7 +52,7 @@ const answers: Record<string, () => unknown> = {
   compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()], totals: [2, 2], downsampled: [false, false] }),
   getCameraFrameTime: () => ({ t_sec: Number(file), frames: 5 }),
   getCameraFrameAt: () => ({ frame_index: Number(file), dt_ns: 0 }),
-  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: [] }),
+  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: [] }),
   getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, n_recorded: 0, points: [] }),
   getSceneMarkers: () => ({ markers: [] }),
   getUrdfFromBag: () => ({ urdf: '<robot/>', topic: '/robot_description' }),

@@ -459,7 +459,21 @@ class TestSceneMarkersEndpoint:
         bag_id = index_bag(bag_path, db_path)
         async with make_client(db_path, tmp_dir, monkeypatch) as client:
             r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/marker"})
-        assert (r.status_code, "is damaged" in r.text) == (422, True)
+        assert (r.status_code, "is damaged: the message ends before its fields do, after 20 bytes" in r.text) == (422, True)
+
+    async def test_the_markers_before_the_cut_are_drawn(self, tmp_dir, monkeypatch):
+        """Would catch: "it isn't a marker" for an array without its last 5
+        bytes, whose first marker is whole."""
+        whole = build_marker_array([{"marker_id": 1}, {"marker_id": 2}])
+        bag_path = tmp_dir / "cut.mcap"
+        _generate_bag_with_marker(bag_path, whole[:-5], topic="/markers", msg_type="visualization_msgs/msg/MarkerArray")
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/markers"})
+        assert r.status_code == 200, r.text
+        assert "cut short" in r.json()["warning"]
+        assert [m["id"] for m in r.json()["markers"]][:1] == [1]
 
     async def test_markers_made_of_points(self, tmp_dir, monkeypatch):
         """Would catch: a path or a voxel map given without its points, one with

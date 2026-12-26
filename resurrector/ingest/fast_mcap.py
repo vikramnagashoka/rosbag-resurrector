@@ -646,6 +646,37 @@ def sampled_timing(
     return out
 
 
+def topic_times(
+    f: IO[bytes], summary, topics, start_time: int = 1, end_time: int = TIME_LIMIT, limit: int | None = None,
+) -> dict:
+    """The log times of each of ``topics``, sorted, from the message indexes: no
+    chunk is read, or decompressed. With ``limit``, no further than the chunk in
+    which a topic reaches it. Raises ValueError, KeyError or struct.error for a
+    damaged index."""
+    import numpy as np
+
+    wanted = {cid: ch.topic for cid, ch in summary.channels.items() if ch.topic in topics}
+    parts: dict[str, list] = {topic: [np.empty(0, np.int64)] for topic in topics}
+    found = dict.fromkeys(topics, 0)
+    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= start_time and ci.message_start_time < end_time]
+    for ci in sorted(chunks, key=lambda ci: ci.message_start_time):
+        at = {cid: pos for cid, pos in ci.message_index_offsets.items()
+              if cid in wanted and (limit is None or found[wanted[cid]] < limit)}
+        if not at:
+            continue
+        first, last = min(at.values()), max(at.values())
+        stop = min((pos for pos in ci.message_index_offsets.values() if pos > last),
+                   default=ci.chunk_start_offset + ci.chunk_length + ci.message_index_length)
+        index = os.pread(f.fileno(), stop - first, first)
+        for cid, pos in at.items():
+            begin, nbytes = _index_entries(index, pos - first, cid)
+            t = np.frombuffer(index, "<i8", nbytes // 8, begin)[::2]
+            t = t[(t >= start_time) & (t < end_time)]
+            parts[wanted[cid]].append(t)
+            found[wanted[cid]] += len(t)
+    return {topic: np.sort(np.concatenate(p)) for topic, p in parts.items()}
+
+
 def _chunk_index(fd: int, summary, ci) -> list[tuple]:
     """``(topic, log times, payload sizes)`` per channel, from a chunk's message indexes."""
     import numpy as np

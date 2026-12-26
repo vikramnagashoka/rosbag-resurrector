@@ -30,19 +30,19 @@ export function useDatasets() {
   const [failed, setFailed] = useState<FailedExport | null>(null)
   const [exported, setExported] = useState<({ output: string } & ExportLeftovers) | null>(null)
 
-  async function refresh() {
+  async function refresh(quiet = false) {
     try {
       setDatasets((await api.listDatasets()).datasets)
       setLoadError(null)
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e))
+      if (!quiet) setLoadError(e instanceof Error ? e.message : String(e))
     }
   }
   // Versions can be added in a terminal too, so the list is read again when the
   // page is back in front, and when a dataset is picked. Nobody asked for the
   // first of these, so it fails quietly.
   useEffect(() => { refresh() }, [])
-  useOnReturn(() => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) })
+  useOnReturn(() => { refresh(true) })
 
   function select(name: string) {
     setSelectedName(name)

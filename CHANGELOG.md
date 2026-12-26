@@ -186,7 +186,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   drawn (lines, triangles, dots, cubes, spheres, arrows), up to Max points.
   It says what it can't place or draw, and why, and names transforms on topics
   other than `/tf` and `/tf_static`, which it doesn't read. The last of 300 clouds of
-  2 MB shows in 0.3 s, was 7.7 s.
+  2 MB shows in 0.3 s, was 7.7 s. Of a cloud, marker or transform message
+  that was cut short it draws what is there, and says so.
 - Explorer has Reset zoom, a topic filter and keyboard selection, and adds
   a bookmark at the pointer (press B) or at a time you type. Sync tables
   show every column, exact timestamps and where a value is held.

@@ -4,7 +4,7 @@ import type { ScanError } from '../api'
 // classic Library say it. The reason a bag couldn't be read comes from the
 // server, in the CLI's words; components/ScanErrors.tsx lists them.
 
-export interface DamagedBag { file: string; damage: string }
+export interface DamagedBag { file: string; name: string; damage: string }
 
 export interface ScanResult {
   scanned: number

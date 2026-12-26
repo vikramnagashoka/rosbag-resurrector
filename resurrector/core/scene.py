@@ -94,11 +94,13 @@ class TFTree:
         self._max_history = max_history
         # child_frame → how many of its transforms were left out, being NaN or infinite
         self.ignored: dict[str, int] = {}
+        # how many messages with transforms didn't decode: what is there of them is in the tree
+        self.failed = 0
 
     def copy(self) -> TFTree:
         """A tree with the same transforms, to add others to."""
         new = TFTree(self._max_history)
-        new._static, new.ignored = dict(self._static), dict(self.ignored)
+        new._static, new.ignored, new.failed = dict(self._static), dict(self.ignored), self.failed
         new._dynamic = {child: list(history) for child, history in self._dynamic.items()}
         return new
 
@@ -261,6 +263,7 @@ class TFTree:
             "static_count": len(self._static),
             "dynamic_count": sum(len(h) for h in self._dynamic.values()),
             "ignored": dict(self.ignored),
+            "failed": self.failed,
         }
 
 
@@ -311,7 +314,11 @@ class TransformLog:
     @staticmethod
     def _add(tree: TFTree, topic: str, msg) -> None:
         # From the decoded message: the raw bytes follow the bag's own definition.
-        for t in msg.data.get("transforms", ()):
+        found = msg.data.get("transforms", ())
+        if "_parse_error" in msg.data:
+            tree.failed += 1
+            found = [t.to_dict() for t in parse_tf_message(msg.raw_data)] if "_cut_short" in msg.data else ()
+        for t in found:
             if "translation" not in t:
                 raise ValueError(f"The transforms on {topic!r} can't be placed: the bag's own definition of "
                                  "them lacks a field that a ROS 2 transform has")

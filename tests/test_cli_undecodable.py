@@ -218,5 +218,5 @@ def test_an_export_fails_when_no_message_decodes(bag, tmp_path):
     out = tmp_path / "out"
     r = runner.invoke(app, ["export", str(bag), "-t", "/gizmo", "-o", str(out), "--decoders", str(tmp_path / "ws")])
     assert r.exit_code == 1 and _files(out) == []
-    assert "No message on /gizmo could be decoded as acme_msgs/msg/Gizmo" in r.output.replace("\n", " ")
+    assert f"No message on /gizmo in {bag.name} could be decoded as acme_msgs/msg/Gizmo" in r.output.replace("\n", " ")
     assert "Traceback" not in r.output

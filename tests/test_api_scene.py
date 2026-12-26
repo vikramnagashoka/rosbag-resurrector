@@ -290,6 +290,37 @@ def test_transforms_in_a_namespace_are_named(tmp_path, monkeypatch, topics, left
     assert {e["child_frame"] for e in tree["edges"]} == set(topics) - set(left_out)
 
 
+def test_what_is_there_of_a_cut_transform_message_is_used_and_said(tmp_path, monkeypatch):
+    """Would catch: a tree without map -> base, and not a word, for a /tf whose
+    messages end 5 bytes early: their first transform is whole."""
+    from fastapi.testclient import TestClient
+    from mcap.writer import Writer
+
+    from resurrector.dashboard import api
+    from tests.test_scene import _build_tf_message
+
+    edge = 0, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0)
+    whole = _build_tf_message([("map", "base", *edge), ("base", "arm", *edge)])
+    path = tmp_path / "b.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="test")
+        channel = w.register_channel("/tf", "cdr", w.register_schema("tf2_msgs/msg/TFMessage", "", b""))
+        for i in range(10):
+            w.add_message(channel, i * 10**8, whole[:-5] if i < 3 else whole[:8] if i == 3 else whole, i * 10**8)
+        w.finish()
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "i.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    client = TestClient(api.app, base_url="http://localhost")
+    assert client.post("/api/scan", params={"path": str(path)}).json()["indexed"] == 1
+
+    def at(t_sec):
+        r = client.get("/api/bags/1/scene/tf-tree", params={"t_sec": t_sec}).json()
+        return sorted(e["child_frame"] for e in r["edges"]), r["failed"]
+
+    assert (at(.1), at(.35), at(.9)) == ((["base"], 2), (["base"], 4), (["arm", "base"], 4))
+
+
 def _without(definition: str, *names: str) -> str:
     return "\n".join(line for line in definition.split("\n") if line.split()[-1:] not in [[n] for n in names])
 

@@ -396,6 +396,7 @@ export interface SceneTfTree {
   static_count: number
   dynamic_count: number
   ignored: Record<string, number>   // child frame → its transforms with NaN or infinite numbers
+  failed: number       // messages that didn't decode; what is there of them is used
   left_out: string[]   // topics with transforms that aren't read, like /robot1/tf
 }
 
@@ -445,6 +446,7 @@ export interface SceneMarkers extends SceneRecorded {
   time_ns: number
   n_markers: number
   markers: SceneMarker[]
+  warning?: string
 }
 
 export interface ExportPreset {
@@ -581,6 +583,7 @@ export interface SearchIndexStatus {
 
 export interface ScanError {
   file: string
+  name: string   // no other bag of the scan has it
   error: string
   kind: 'ros1_convert_unavailable' | 'ros2_convert_unavailable' | 'unknown'
 }

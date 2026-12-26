@@ -41,7 +41,7 @@ from resurrector.core.units import whole_number
 # How many of its usual intervals a topic may go without a message before a
 # line stops: drawn across, the silence looks like a slow, steady change.
 GAP_INTERVALS = 5
-_SHORTEST_GAP_NS = 100_000_000
+SHORTEST_GAP_NS = 100_000_000
 
 
 def silence_ns(view) -> float | None:
@@ -51,7 +51,12 @@ def silence_ns(view) -> float | None:
     from resurrector.ingest.parser import parse_bag
 
     usual = parse_bag(view._bag_path).usual_interval_ns(view.name)  # noqa: SLF001
-    return max(_SHORTEST_GAP_NS, GAP_INTERVALS * usual) if usual else None
+    return silence_from(usual) if usual else None
+
+
+def silence_from(usual_ns: float) -> float:
+    """The shortest silence of a topic with this usual interval, in ns."""
+    return max(SHORTEST_GAP_NS, GAP_INTERVALS * usual_ns)
 
 
 def _broken(
@@ -308,6 +313,7 @@ def stream_series(
         gap_ns: The longest silence a line is drawn across. In a longer one
             every column gets one more point, a NaN. None: draw across all.
     """
+    max_points = whole_number("max_points", max_points)
     if message_count <= max_points:
         rows = [c for c in chunks if c.height]
         if not rows:

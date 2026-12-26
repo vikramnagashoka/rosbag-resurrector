@@ -121,6 +121,16 @@ test('the Explorer is set up as before after a reload', async ({ page, request }
     await page.reload()
     await expect(page.getByText(/15,000 of 30,000 pts/)).toBeVisible({ timeout: 15_000 })
     await expect(points).toHaveValue('25000')
+
+    // The first thing changed on a page, with no tab picked before it.
+    await page.goto(`/classic/bag/${id}?topic=/wide`)
+    const lines = page.getByRole('group', { name: 'Lines shown' }), on = lines.locator('[aria-pressed=true]')
+    await expect(on).toHaveCount(12)
+    await on.first().click()
+    await expect(on).toHaveCount(11)
+    await written(page, 'shown')
+    await page.reload()
+    await expect(on).toHaveCount(11)
   })
   await page.goto(`/classic/bag/${bag.id}?topic=/ramp`)
   await page.getByRole('button', { name: /^sync$/i }).click()

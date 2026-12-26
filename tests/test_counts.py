@@ -17,7 +17,7 @@ from resurrector.core.concatenated import ConcatenatedBagFrame
 from resurrector.core.cross_bag import align_bags_by_offset, difference_of_bags, series_of_bags
 from resurrector.core.downsample import downsample_dataframe, lttb
 from resurrector.core.export import Exporter
-from resurrector.core.streaming import stream_bucketed_minmax
+from resurrector.core.streaming import series_of_view, stream_bucketed_minmax
 from resurrector.core.sync import iter_synchronize
 from resurrector.core.units import whole_number
 from resurrector.core.vision import FrameSearchEngine
@@ -52,6 +52,8 @@ SITES = {
     "series_of_bags": ("max_points_per_bag", 1, False, lambda bf, x: series_of_bags([bf.path], IMU, max_points_per_bag=x)),
     "difference_of_bags": ("max_points", 1, False, lambda bf, x: difference_of_bags(
         bf.path, bf.path, IMU, "orientation.w", max_points=x)),
+    "series_of_view": ("max_points", 1, False, lambda bf, x: series_of_view(
+        bf[IMU], max_points=x, bag_start_ns=0, bag_end_ns=1)),
     "lttb": ("max_points", 3, False, lambda bf, x: lttb(range(9), range(9), x)),
     "downsample_dataframe": ("max_points", 1, False, lambda bf, x: downsample_dataframe(bf[IMU].to_polars(), x)),
     "stream_bucketed_minmax": (

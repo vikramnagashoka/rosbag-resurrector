@@ -57,7 +57,7 @@ describe.each([
     const cancel = vi.spyOn(api, 'cancelJob').mockImplementation(async () => {
       status = job({
         status: 'cancelled',
-        result: { scanned: 2, indexed: 1, total: 4, errors: [{ file: '/d/bad.mcap', error: 'the file is empty', kind: 'unknown' }] },
+        result: { scanned: 2, indexed: 1, total: 4, errors: [{ file: '/d/bad.mcap', name: 'bad.mcap', error: 'the file is empty', kind: 'unknown' }] },
       })
       return { cancelled: true }
     })

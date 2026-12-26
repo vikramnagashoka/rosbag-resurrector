@@ -31,7 +31,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import topic_list
+from resurrector.core.topic_names import comma_note, topic_list
 from resurrector.core.units import FOREVER_NS, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
@@ -876,7 +876,7 @@ class BagFrame:
             if t.name == name:
                 return t
         available = ", ".join(self.topic_names)
-        raise KeyError(f"Topic '{name}' not found. Available: {available}")
+        raise KeyError(f"Topic '{name}' not found. Available: {available}.{comma_note([name], self.topic_names)}")
 
     def info(self) -> str:
         """Print and return a human-readable summary of the bag.

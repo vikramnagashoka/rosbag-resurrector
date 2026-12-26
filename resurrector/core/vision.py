@@ -24,10 +24,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from resurrector.core.bag_text import sec_text
+from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import comma_note
 from resurrector.core.units import number, sec_to_ns, whole_number
 from resurrector.ingest.images import to_display
 
@@ -589,7 +590,7 @@ def no_image_topic(bf: "BagFrame", topic: str, cameras: list[str]) -> str:
     """Why ``topic`` can't be used as an image topic of ``bf``, and what can."""
     why = "is not an image topic" if topic in bf.topic_names else f"is not in {bf.path.name}"
     have = f"Image topics in it: {', '.join(cameras)}." if cameras else "It has no image topics."
-    return f"Topic '{topic}' {why}. {have}"
+    return f"Topic '{topic}' {why}. {have}{comma_note([topic], bf.topic_names)}"
 
 
 class _EmbeddingFile:
@@ -661,7 +662,7 @@ def save_search_results(
     earlier = [e["saved_file"] for e in before.get("results", []) if isinstance(e, dict) and e.get("saved_file")]
     writes = ["results.json", *(_saved_name(rank, r) for rank, r in enumerate(results, 1))]
     about = {"format": "mp4" if extract_clips else "jpeg", "topics": sorted({r.topic for r in results}),
-             "bags": sorted({Path(r.bag_path).name for r in results})}
+             "bags": sorted(short_names(str(r.bag_path) for r in results).values())}
     with output_folder(save_dir, writes, overwrite=overwrite, about=about,
                        # From before 0.10.0, which kept no listing.
                        earlier=["results.json", *earlier] if before and overwrite else ()) as folder:

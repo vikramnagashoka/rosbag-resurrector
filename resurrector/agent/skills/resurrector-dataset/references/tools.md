@@ -104,7 +104,8 @@ Bools get how many were true and false, strings how many distinct
 values and the most common ones; both say how often the value changed
 (read_series lists each change, find_events the times a value held).
 Streams the topic in chunks, so memory stays flat on any bag size. A gap
-is an interval longer than twice the topic's typical (median) one; the
+is an interval longer than twice the topic's typical (median) one, or
+than twice the usual pause where messages come a few at once; the
 five largest are listed. ``start``/``end`` are seconds from the bag's
 first message; one at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;

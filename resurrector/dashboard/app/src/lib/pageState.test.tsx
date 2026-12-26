@@ -5,7 +5,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { api, type Bag } from '../api'
+import { ErrorToastProvider } from '../ErrorToast'
 import { useBags } from './useBags'
+import { useDatasets } from './useDatasets'
 import { HeldView, useAddress, useKept } from './useKept'
 import { useOnReturn } from './useOnReturn'
 
@@ -48,6 +50,22 @@ it('reads the library again on return, and draws nothing anew when it is the sam
   list.mockImplementation(async () => bags(1, 2))
   await act(async () => { fireEvent.focus(window) })
   expect(screen.getByText('2')).toBeTruthy()
+})
+
+it('datasets that could not be read are there on return, and the error is gone', async () => {
+  // Would catch: "The index is open in another program" above the list that was read since.
+  const list = vi.spyOn(api, 'listDatasets').mockRejectedValue(new Error('index busy'))
+  vi.spyOn(api, 'listBags').mockResolvedValue([])
+  vi.spyOn(api, 'getSystemPaths').mockResolvedValue({} as never)
+  function Page() { const { datasets, loadError } = useDatasets(); return <p>{datasets?.length ?? 0} {loadError ?? 'fine'}</p> }
+  render(<MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
+  expect(await screen.findByText('0 index busy')).toBeTruthy()
+  list.mockResolvedValue({ datasets: [{ name: 'd' }] } as never)
+  await act(async () => { fireEvent.focus(window) })
+  expect(screen.getByText('1 fine')).toBeTruthy()
+  list.mockRejectedValue(new Error('index busy'))   // nobody asked for this one
+  await act(async () => { fireEvent.focus(window) })
+  expect(screen.getByText('1 fine')).toBeTruthy()
 })
 
 it('the address is the state, and Back still leaves the page', () => {

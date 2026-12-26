@@ -716,7 +716,8 @@ _warned: contextvars.ContextVar[_CoreWarnings] = contextvars.ContextVar("resurre
 
 class CoreNotes(_CoreWarnings):
     """The same for a person, on a page: what failed to decode is one line with its count and
-    first error, where the log has two and a tool ``decode_failures``."""
+    first error, where the log has two and a tool ``decode_failures``. The fields a table
+    leaves out aren't in it: each page has its own line for them."""
 
     def __enter__(self) -> CoreNotes:
         from resurrector.ingest.parser import DECODE_FAILURES
@@ -746,7 +747,7 @@ class CoreNotes(_CoreWarnings):
             *(f"{n:,} {'message' if n == 1 else 'messages'} of type {msg_type} failed to decode, so "
               f"{'it has' if n == 1 else 'they have'} no values here. The first error: {budget.clip(error)}"
               for msg_type, (n, error) in self.failures.items()),
-            *super().notes({**result, "decode_failures": self.failures}),
+            *super().notes({**result, "decode_failures": self.failures, "fields_left_out": ...}),
         ]
 
 
@@ -1368,14 +1369,20 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
                                   for t, (n, error) in seen.items()}
 
 
-def _typical_interval_ns(bf: BagFrame, info) -> float | None:
-    """The topic's median interval over the whole bag, which health_check judges gaps by too."""
+def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None]:
+    """The topic's median interval over the whole bag, which health_check judges gaps by too, and
+    the rate to expect. Of messages that come a few at once: that between two sends, and the average."""
     import statistics
 
-    middle = float(statistics.median(bf._parser.intervals_ns(info.name).tolist() or [0]))
+    from resurrector.ingest.parser import between_sends
+
+    intervals = bf._parser.intervals_ns(info.name)
+    sends = between_sends(intervals)
+    middle = float(statistics.median(sends.tolist() or [0]))
+    average = info.frequency_hz or None
     if middle > 0:
-        return middle
-    return 1e9 / info.frequency_hz if info.frequency_hz else None
+        return middle, 1e9 / middle if len(sends) == len(intervals) else average
+    return 1e9 / average if average else None, average
 
 
 def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
@@ -1971,7 +1978,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     values and the most common ones; both say how often the value changed
     (read_series lists each change, find_events the times a value held).
     Streams the topic in chunks, so memory stays flat on any bag size. A gap
-    is an interval longer than twice the topic's typical (median) one; the
+    is an interval longer than twice the topic's typical (median) one, or
+    than twice the usual pause where messages come a few at once; the
     five largest are listed. ``start``/``end`` are seconds from the bag's
     first message; one at ``start`` is in the window, one at ``end`` isn't
     (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
@@ -1989,7 +1997,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
-    interval = _typical_interval_ns(bf, info)
+    interval, expected_hz = _typical_interval_ns(bf, info)
     gap_ns = int(interval * 2.0) if interval else None
 
     count = 0
@@ -2045,7 +2053,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         "window": {"start_sec": s, "end_sec": e},
         "count": count,
         "rate_hz": budget.round_sig((count - 1) * 1e9 / span) if span > 0 else None,
-        "expected_rate_hz": budget.round_sig(1e9 / interval) if interval else None,
+        "expected_rate_hz": budget.round_sig(expected_hz) if expected_hz else None,
         "first_sec": _sec(first_ts - t0) if count else None, "last_sec": _sec(prev_ts - t0) if count else None,
         "precision_note": "min, max and times are exact; mean and std are rounded to 15 significant digits, rates to 10.",
     }

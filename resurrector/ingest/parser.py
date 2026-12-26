@@ -288,8 +288,6 @@ class MCAPParser:
             raise BagNotFoundError(self.path, "MCAP file")
         self._bodies: dict[str, str] | None = None
         self._topics: dict[str, TopicInfo] | None = None
-        self._intervals: dict[str, np.ndarray] = {}
-        self._sampled: dict[str, tuple] | None = None
 
     def _bag_bodies(self) -> dict[str, str]:
         """``{"pkg/Type": fields}`` from every ``ros2msg`` definition the bag
@@ -693,50 +691,81 @@ class MCAPParser:
 
     def intervals_ns(self, topic: str) -> np.ndarray:
         """The intervals between messages of ``topic`` over the whole bag: all of
-        a small topic's, else a sample from the message index, or without one
-        the first of them. Empty where the times don't read."""
+        a small topic's, else a sample. From the message index, or without one
+        its first messages. Empty where the times don't read."""
+        with open(self.path, "rb") as f:
+            summary = _summary(f, _reader(f))
+            # Kept with the summary, for as long as the file is the same.
+            kept = summary.__dict__.setdefault("intervals", {})
+            if topic not in kept:
+                indexed = summary.chunk_indexes and fast_mcap.can_read(summary)
+                try:
+                    found = self._indexed_intervals(f, summary, topic) if indexed else {}
+                except (ValueError, KeyError, struct.error):  # a damaged index
+                    found = {}
+                kept.update(found if topic in found else self._first_intervals())
+        return kept[topic]
+
+    def _indexed_intervals(self, f, summary, topic: str) -> dict[str, np.ndarray]:
+        """:meth:`intervals_ns` of ``topic``, and of the others that cost no more."""
         from resurrector.ingest.health_check import EXACT_MESSAGES
 
-        if topic in self._intervals:
-            return self._intervals[topic]
+        info = self._infos()[topic]
+        if info.message_count <= EXACT_MESSAGES:
+            # A read per chunk: the other small topics' times are beside this one's.
+            few = len(summary.chunk_indexes) <= 4 * EXACT_MESSAGES
+            small = [t for t, i in self._infos().items() if t == topic or few and i.message_count <= EXACT_MESSAGES]
+            return {t: np.diff(at) for t, at in fast_mcap.topic_times(f, summary, small).items() if len(at)}
+        if "sampled" not in summary.__dict__:
+            summary.sampled = {t: d for t, (d, _) in fast_mcap.sampled_timing(f, summary).items()}
+        found = summary.sampled.get(topic)
+        if found is not None and found.mean() * 1.5 >= 1e9 / (info.frequency_hz or np.inf):
+            return {topic: found}
+        # Each piece of the sample lay within a burst, or none in an outage.
+        # So eight windows as long as 512 messages take on average.
+        width = int(512e9 / info.frequency_hz) if info.frequency_hz else 1
+        starts = np.linspace(info.first_time_ns, max(info.first_time_ns, info.last_time_ns - width), 8).astype(np.int64)
+        return {topic: np.concatenate([
+            np.diff(fast_mcap.topic_times(f, summary, [topic], int(t), int(t) + width, limit=EXACT_MESSAGES)[topic])
+            for t in starts])}
 
-        def first(end_ns: int | None = None) -> np.ndarray:
-            times = (t for _, t, _ in self.iter_sizes([topic], end_time_ns=end_ns))
-            return np.diff(np.sort(np.fromiter(islice(times, EXACT_MESSAGES), np.int64)))
+    def _first_intervals(self) -> dict[str, np.ndarray]:
+        """The intervals between the first messages of each topic, in one pass that
+        ends when each has enough, or where the bag is damaged."""
+        from resurrector.ingest.health_check import EXACT_MESSAGES
 
-        found = None
-        if self._whole(topic).message_count > EXACT_MESSAGES:
-            if self._sampled is None:
-                with open(self.path, "rb") as f:
-                    summary = _summary(f, _reader(f))
-                    self._sampled = fast_mcap.sampled_timing(f, summary) if fast_mcap.can_read(summary) else {}
-            found = self._sampled.get(topic, (None,))[0]
-        if found is None:
-            try:
-                found = first()
-            except ImpossibleTimeError as e:  # the times before it still say
-                found = first(self.get_metadata().start_time_ns + sec_to_ns(e.before_sec or 0))
-            except DamagedBagError:
-                found = np.empty(0, np.int64)
-        self._intervals[topic] = found
-        return found
+        wanting = {t: min(i.message_count, EXACT_MESSAGES) for t, i in self._infos().items()}
+        times: dict[str, list[int]] = {t: [] for t in wanting}
+        wanting = {t: n for t, n in wanting.items() if n}
+
+        def read(end_ns: int | None = None) -> None:
+            for topic, t, _ in self.iter_sizes(list(wanting), end_time_ns=end_ns) if wanting else ():
+                if topic in wanting:
+                    times[topic].append(t)
+                    if len(times[topic]) == wanting[topic]:
+                        del wanting[topic]
+                        if not wanting:
+                            return
+
+        try:
+            read()
+        except ImpossibleTimeError as e:  # the times before it still say
+            if not any(times.values()):
+                read(self.get_metadata().start_time_ns + sec_to_ns(e.before_sec or 0))
+        except DamagedBagError:
+            pass
+        return {t: np.diff(np.sort(np.array(at, np.int64))) for t, at in times.items()}
 
     def usual_interval_ns(self, topic: str) -> float | None:
-        """How long ``topic`` usually takes to its next message: nine in ten of
-        its intervals are no longer. What a silence is measured in. The average
-        rate has the topic's outages in it, and on a topic of several nodes
-        the median is the time from one node's message to the next one's.
-        From the average rate for under ten intervals; None without a rate."""
-        d = np.sort(self.intervals_ns(topic))
-        if len(d) >= 10 and (usual := float(d[int(0.9 * (len(d) - 1))])) > 0:
-            return usual
-        rate = self._whole(topic).frequency_hz
-        return 1e9 / rate if rate else None
+        """How long ``topic`` usually takes from one send to the next
+        (:func:`usual_interval`): what a silence is measured in. None without a rate."""
+        rate = self._infos()[topic].frequency_hz
+        return usual_interval(self.intervals_ns(topic)) or (1e9 / rate if rate else None)
 
-    def _whole(self, topic: str) -> TopicInfo:
+    def _infos(self) -> dict[str, TopicInfo]:
         if self._topics is None:
             self._topics = {t.name: t for t in self.get_metadata().topics}
-        return self._topics[topic]
+        return self._topics
 
     def iter_rows(
         self,
@@ -795,7 +824,7 @@ class MCAPParser:
                     describe(data)
                 yield channel.topic, row
             for topic, msg_type in none_yet.values():
-                raise DecodeFailedError(topic, msg_type, failures.errors[msg_type])
+                raise DecodeFailedError(topic, msg_type, failures.errors[msg_type], self.path)
         finally:
             failures.close()
             if fd >= 0:
@@ -1189,7 +1218,7 @@ def _decode_failure(
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
     return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
-            "_error": str(exc) or type(exc).__name__}
+            "_error": str(exc) or type(exc).__name__, **({"_cut_short": True} if isinstance(exc, _CutShort) else {})}
 
 
 class _FailureLog:
@@ -1283,6 +1312,36 @@ def _ros1_header_stamp_ns(data: bytes) -> int:
     return sec * 1_000_000_000 + nanosec
 
 
+# Messages closer than this were sent together: a receiver's packets, or the
+# nodes that share a topic.
+_TOGETHER_NS = 10_000_000
+
+
+def between_sends(intervals: np.ndarray) -> np.ndarray:
+    """``intervals`` (ns), or of messages that come a few at once only those
+    from one send to the next: else each pause between two would be a silence."""
+    from resurrector.core.streaming import SHORTEST_GAP_NS
+
+    apart = intervals[intervals >= _TOGETHER_NS]
+    # Under ten are a fast topic's outages, and what lasts longer isn't one send.
+    if len(apart) >= 10 and (intervals.sum() - apart.sum()) / len(apart) < SHORTEST_GAP_NS:
+        return apart
+    return intervals
+
+
+def usual_interval(intervals: np.ndarray) -> float:
+    """The mean time between sends, without the silences among ``intervals``
+    (ns); 0 for none. The plain mean has the outages in it, so after a long
+    one it calls the others normal."""
+    from resurrector.core.streaming import GAP_INTERVALS
+
+    d, before = between_sends(intervals), -1
+    while len(d) and len(d) != before:
+        before = len(d)
+        d = d[d <= GAP_INTERVALS * d.mean()]
+    return float(d.mean()) if len(d) else 0.0
+
+
 def _row_prefix(channel, schema) -> int | None:
     """How much of a channel's payload :meth:`MCAPParser.iter_rows` needs."""
     if _to_cdr(channel) is not None:
@@ -1353,8 +1412,10 @@ def _row_maker(
             _warn_unparsed(topic, msg_type, reason)
             warned.add(msg_type)
         row = {"timestamp_ns": ts}
+        if "_parse_error" in parsed or "_unparsed" in parsed:
+            return row
         fn = flat[0]
-        if fn is None and parsed and "_parse_error" not in parsed and "_unparsed" not in parsed:
+        if fn is None and parsed:
             fn = flat[0] = _compile_flattener(parsed)
         if fn is None or not fn(parsed, row, seen):
             row = {"timestamp_ns": ts}
@@ -1372,10 +1433,10 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict, dict], bool]:
     A decoder returns the same shape for every valid message of a type, so
     the dict walk, the type checks and the key strings can be fixed once.
     The function checks the shape as it goes and returns False at the
-    first difference (an error placeholder, a list that became something
-    else), and the caller falls back to ``flatten_into``.
+    first difference (another field, a list that became something else),
+    and the caller falls back to ``flatten_into``.
     """
-    lines = ["def flat(d, row, seen):"]
+    lines = ["def flat(d, row, seen):", "  try:"]
     env: dict[str, Any] = {"_num": (int, float), "_size": _size}
     counter = [0]
 
@@ -1421,7 +1482,8 @@ def _compile_flattener(sample: dict) -> Callable[[dict, dict, dict], bool]:
                 env["_special"] = (dict, list, np.ndarray, bytes, bytearray, memoryview)
 
     emit(sample, "d", "", 0)
-    lines.append("    return True")
+    # As many fields, but others: a decoder of the user's own can do that.
+    lines += ["    return True", "  except KeyError:", "    return False"]
     exec(compile("\n".join(lines) + "\n", "<flattener>", "exec"), env)
     return env["flat"]
 
@@ -1648,6 +1710,8 @@ def _parse_imu(buf: bytes, covariances: bool = True) -> dict[str, Any]:
         raise CDRParseError(mt, off, 0, 0, detail="truncated before linear_acceleration")
     # linear_acceleration: 3 x float64
     ax, ay, az = _safe_unpack("<3d", buf, off, mt)
+    if start + 296 > len(buf):
+        raise CDRParseError(mt, off, 0, 0, detail="truncated in linear_acceleration_covariance")
 
     out = {
         "header": {"stamp_sec": sec, "stamp_nsec": nsec, "frame_id": frame_id},
@@ -1657,8 +1721,7 @@ def _parse_imu(buf: bytes, covariances: bool = True) -> dict[str, Any]:
     }
     if covariances:
         for name, at in (("orientation", 32), ("angular_velocity", 128), ("linear_acceleration", 224)):
-            if start + at + 72 <= len(buf):
-                out[f"{name}_covariance"] = np.frombuffer(buf, "<f8", 9, start + at)
+            out[f"{name}_covariance"] = np.frombuffer(buf, "<f8", 9, start + at)
     return out
 
 
@@ -1858,13 +1921,20 @@ def _parse_tf_message(raw_data: bytes) -> dict[str, Any]:
     return _counted("transforms", [t.to_dict() for t in _read_whole(parse_tf_message, raw_data)])
 
 
+class _CutShort(CDRDecodeError):
+    """A message of a layout Resurrector knows that ends early. In a table it is
+    one that failed to decode; the 3D scene draws what is there of it
+    (``_cut_short`` in its placeholder)."""
+
+    def __init__(self, raw_data: bytes):
+        super().__init__(f"the message ends before its fields do, after {len(raw_data)} bytes")
+
+
 def _read_whole(parse: Callable[..., Any], raw_data: bytes) -> Any:
-    """``parse(raw_data)``. A viewer can draw what is there of a message that
-    ends early; in a table it is one that failed to decode."""
     try:
         return parse(raw_data, strict=True)
     except (struct.error, IndexError, ValueError) as e:
-        raise CDRDecodeError(f"the message ends before its fields do, after {len(raw_data)} bytes") from e
+        raise _CutShort(raw_data) from e
 
 
 def _parse_marker(raw_data: bytes) -> dict[str, Any]:
@@ -1891,7 +1961,7 @@ def _parse_pointcloud2(raw_data: bytes) -> dict[str, Any]:
 
     meta = parse_pointcloud2_meta(raw_data)
     if meta is None:
-        raise CDRDecodeError(f"the message ends before its fields do, after {len(raw_data)} bytes")
+        raise _CutShort(raw_data)
     if meta.is_dense is None and isinstance(raw_data, _Head):  # it comes after the points
         dense = raw_data.byte(meta.data_offset + meta.data_length)
         meta.is_dense = bool(dense[0]) if dense else None

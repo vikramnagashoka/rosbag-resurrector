@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from resurrector import BagFrame
-from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+from tests.fixtures.typed_bag import FLOAT, T0, write_typed_bag
 
 S = 10**9
 
@@ -150,3 +150,106 @@ def test_damage_in_the_last_part_leaves_the_interval_known(tmp_path):
     data[middle:middle + 200] = bytes(b ^ 0x5A for b in data[middle:middle + 200])
     p.write_bytes(data)
     assert parse_bag(p).usual_interval_ns("/x") == pytest.approx(1e6, rel=.01)
+
+
+def bursts(path, sizes, every_ns, apart_ns=S // 10, topic="/x"):
+    """``sizes`` messages at a time, ``apart_ns`` apart, a burst every ``every_ns``; /ref at 10 Hz."""
+    end = len(sizes) * every_ns
+    return write_typed_bag(path, {topic: FLOAT, "/ref": FLOAT}, [
+        *((b * every_ns + i * apart_ns, topic, {"data": 1.0}) for b, n in enumerate(sizes) for i in range(n)),
+        *((t, "/ref", {"data": 0.0}) for t in range(0, end, S // 10))])
+
+
+def lines_breaks(path, topic="/x"):
+    from resurrector.core.cross_bag import series_of_bags
+
+    lines, start, *_ = series_of_bags([path], topic)[0]
+    t, v = lines["data"]
+    return len(breaks((t - start) / 1e9, v))
+
+
+@pytest.mark.parametrize("sizes, every_sec, apart_sec, silences", [
+    ([5, 6, 7, 8, 9] * 4, 11, .1, 19),   # 10 Hz for half a second, then ten silent
+    ([4] * 3, 104, 1, 2),                # 12 messages at 1 Hz with two outages
+    ([5, 5, 5, 6], 50, 1, 3),            # 21 with three
+    ([100] * 3, 600, .1, 2),             # hundreds
+    ([3] * 60, 1, .001, 0),              # three nodes that send together, once a second
+    ([20] * 60, 1, .001, 0),             # a lidar's packets
+])
+def test_a_line_stops_at_each_silence_however_many_there_are(tmp_path, sizes, every_sec, apart_sec, silences):
+    """Would catch: the silence taken for the usual interval as soon as more
+    than one interval in ten was one, and none of them drawn or named."""
+    p = bursts(tmp_path / "b.mcap", sizes, every_sec * S, int(apart_sec * S))
+    assert lines_breaks(p) == silences
+
+
+@pytest.mark.parametrize("n_bursts", [40, 400])  # all of the intervals known, and a sample
+def test_the_rate_of_a_topic_that_sends_a_few_at_once_is_its_average(tmp_path, monkeypatch, n_bursts):
+    """Would catch: "has silences, 4829.6 Hz without them" of a 28 Hz GPS
+    receiver, a contract that let 5,795 Hz pass, and 6,237 gaps in it."""
+    from resurrector.agent import tools
+    from resurrector.core.contract import check_contract, infer_contract
+
+    good = bursts(tmp_path / "good.mcap", [20] * n_bursts, S, S // 1000)
+    contract = infer_contract([good])
+    assert contract.notes == [] and check_contract(good, contract).passed
+    fast = bursts(tmp_path / "fast.mcap", [500] * 40, S, S // 500)
+    assert "/x" in str(check_contract(fast, contract).violations)
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    answer = tools.call("topic_stats", {"bag": str(good), "topic": "/x"})
+    assert answer["gaps"]["count"] == 0 and answer["expected_rate_hz"] == pytest.approx(20, rel=.05), answer
+    # A pause of three seconds in it is one.
+    late = bursts(tmp_path / "late.mcap", [20] * n_bursts + [0, 0] + [20] * n_bursts, S, S // 1000)
+    assert tools.call("topic_stats", {"bag": str(late), "topic": "/x"})["gaps"]["count"] == 1
+
+
+def _many_topics(path, **writer):
+    """Ten topics at 5 Hz beside one at 200 Hz that fills the chunks."""
+    from mcap_ros2.writer import Writer
+
+    with open(path, "wb") as f:
+        w = Writer(f, **writer)
+        schema = w.register_msgdef(*FLOAT)
+        for i in range(8000):
+            for topic in ["/fast", *(f"/slow{k}" for k in range(10) if i % 40 == k)]:
+                w.write_message(topic, schema, {"data": 1.0}, log_time=T0 + i * S // 200, publish_time=T0)
+        w.finish()
+    return path
+
+
+def test_the_intervals_of_all_small_topics_come_from_one_read(tmp_path, monkeypatch):
+    """Would catch: a pass over the whole bag for each of its topics, again for
+    each request (explain took 23 s on a bag where it had taken 2)."""
+    from resurrector.ingest import fast_mcap, parser
+
+    passes, index_reads = [], []
+    sizes, times = parser.MCAPParser.iter_sizes, fast_mcap.topic_times
+    monkeypatch.setattr(parser.MCAPParser, "iter_sizes", lambda self, *a, **k: passes.append(1) or sizes(self, *a, **k))
+    monkeypatch.setattr(fast_mcap, "topic_times", lambda *a, **k: index_reads.append(1) or times(*a, **k))
+    for name, n_passes, writer in (("indexed", 0, {"chunk_size": 4096}), ("unchunked", 1, {"chunk_size": 1 << 30})):
+        passes.clear(), index_reads.clear()
+        path = _many_topics(tmp_path / f"{name}.mcap", **writer)
+        if name == "unchunked":
+            path = _without_chunks(path)
+        for _ in range(2):  # another request opens the bag again
+            for k in range(10):
+                assert parser.parse_bag(path).usual_interval_ns(f"/slow{k}") == pytest.approx(S / 5, rel=.01)
+        assert (len(passes), len(index_reads)) == (n_passes, 1 - n_passes), name
+
+
+def _without_chunks(path):
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    out = path.with_name("plain.mcap")
+    with open(path, "rb") as f, open(out, "wb") as g:
+        w = Writer(g, use_chunking=False)
+        w.start(profile="ros2", library="test")
+        channels = {}
+        for schema, channel, m in make_reader(f).iter_messages():
+            if channel.topic not in channels:
+                channels[channel.topic] = w.register_channel(
+                    channel.topic, "cdr", w.register_schema(schema.name, schema.encoding, schema.data))
+            w.add_message(channels[channel.topic], m.log_time, m.data, m.publish_time)
+        w.finish()
+    return out

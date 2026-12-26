@@ -447,6 +447,7 @@ def scan(
     index.close()
     unchanged = f", {len(files) - len(new)} unchanged" if len(new) < len(files) else ""
     reading = {f.path for f in new}
+    names = short_names(f.path for f in files)
     for f in files:
         if f.path not in reading:
             say_missing(f.path)  # as opening it does
@@ -463,7 +464,7 @@ def scan(
                     if isinstance(health, DamagedBagError):
                         note = (f"{health.what} The rest of it is indexed, without a health score. "
                                 "Copy the bag again from where it was recorded if you can.")
-                        err_console.print(f"[yellow]{rich_escape(scanned_file.path.name)}: {rich_escape(note)}[/yellow]",
+                        err_console.print(f"[yellow]{rich_escape(names[str(scanned_file.path)])}: {rich_escape(note)}[/yellow]",
                                           soft_wrap=True)
                         _log_to_file(logging.WARNING, f"{scanned_file.path}: {note}")
                 except Exception as e:
@@ -474,7 +475,7 @@ def scan(
                         raise typer.Exit(1)
                     failed += 1
                     show_traceback(e)
-                    err_console.print(f"[red]Error indexing {rich_escape(scanned_file.path.name)}: "
+                    err_console.print(f"[red]Error indexing {rich_escape(names[str(scanned_file.path)])}: "
                                       f"{rich_escape(bag_problem(e))}[/red]")
                     _log_to_file(logging.WARNING, f"Can't index {scanned_file.path}: {bag_problem(e)}")
                 progress.advance(task)
@@ -1557,6 +1558,7 @@ def publish(
         bag_paths, not_graded = bags_to_grade(dataset_dir)
         if bag_paths:
             report = _run_qc(bag_paths)
+            names = short_names(b.bag_path for b in report.bags)
             qc_summary = report.to_dict()
             console.print(
                 f"[dim]QC: {report.n_errors} error(s), "
@@ -1566,7 +1568,7 @@ def publish(
                             key=lambda i: i.severity)
 
             def said(issue) -> str:
-                where = " ".join(filter(None, (issue.bag and Path(issue.bag).name, issue.topic)))
+                where = " ".join(filter(None, (issue.bag and names.get(issue.bag, issue.bag), issue.topic)))
                 return f"[dim]{rich_escape(': '.join(filter(None, (issue.severity, where, issue.message))))}[/dim]"
 
             _print_first(5, issues, said, f"{_command('qc', _holding(bag_paths))} lists them all", indent="  ")
@@ -2519,6 +2521,12 @@ def watch(
             show_traceback(e)
             console.print(f"  [red]Error: {rich_escape(bag_problem(e))}[/red]", soft_wrap=True)
 
+    def name_of(scanned) -> str:
+        """The bag's path in the folder: two folders in it can each hold a run.mcap."""
+        folder = Path(os.path.realpath(path))
+        inside = scanned.path.is_relative_to(folder)  # a link in it can lead out
+        return rich_escape(str(scanned.path.relative_to(folder) if inside else scanned.path))
+
     def signature(scanned) -> tuple:
         return scanned.fingerprint, scanned.mtime, scanned.size_bytes, scanned.ctime_ns
 
@@ -2535,7 +2543,7 @@ def watch(
 
     try:
         for i, scanned in enumerate(todo, 1):
-            console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {rich_escape(scanned.path.name)}")
+            console.print(f"[cyan]Indexing existing bag {i} of {len(todo)}:[/cyan] {name_of(scanned)}")
             index_bag(scanned)
 
         console.print(f"[bold]Watching[/bold] {rich_escape(str(path))} (poll every {interval}s, {len(tried)} bag(s) in it)",
@@ -2568,9 +2576,9 @@ def watch(
                     continue
                 del settling[key]
                 if key in tried:
-                    console.print(f"[cyan]Bag changed, indexing it again:[/cyan] {rich_escape(scanned.path.name)}")
+                    console.print(f"[cyan]Bag changed, indexing it again:[/cyan] {name_of(scanned)}")
                 else:
-                    console.print(f"[cyan]New bag detected:[/cyan] {rich_escape(scanned.path.name)}")
+                    console.print(f"[cyan]New bag detected:[/cyan] {name_of(scanned)}")
                 tried[key] = sig
                 index_bag(scanned)
     except KeyboardInterrupt:
@@ -3197,19 +3205,20 @@ def index_frames_cmd(
     # wait is long because a camera's embeddings may have taken minutes.
     engine = FrameSearchEngine(OnDemandIndex(lambda: BagIndex(db, wait_sec=120)))
     total_frames = indexed_bags = failed = 0
+    names = short_names(bag_paths)
     scan_cmd = _command("scan", path, db=db)
 
     try:
         with create_progress() as progress:
             task = progress.add_task("Indexing frames...", total=len(bags))
             for done, (bag_path, bag) in enumerate(bags):
-                name = rich_escape(bag_path.name)
+                name = rich_escape(names[str(bag_path)])
                 progress.update(task, completed=done)
                 if bag is None:
                     failed += 1
                     readable, why = _try_bag(bag_path)
                     if readable:  # else scan can't index it either
-                        why = f"Bag not indexed: {bag_path.name}. Run {scan_cmd} first."
+                        why = f"Bag not indexed: {names[str(bag_path)]}. Run {scan_cmd} first."
                     err_console.print(f"[yellow]{rich_escape(why)}[/yellow]")
                     continue
 

@@ -188,8 +188,9 @@ it('a column the new recording hasn’t is not the one shown', async () => {
 
 it('both pages open on what their address says', async () => {
   // Would catch: a reload or a copied address that starts over, and an old
-  // address, with a bag that's gone from the library, breaking the page.
-  open(CompareRuns, '/compare-runs?bags=2,1,99,x&topic=%2Fsignal&column=data&offsets=0,1.5')
+  // address, with a bag that's gone from the library, breaking the page or
+  // giving its offset to the next one.
+  open(CompareRuns, '/compare-runs?bags=2,99,1,x&topic=%2Fsignal&column=data&offsets=0,3,1.5')
   await screen.findByTestId('chart')
   expect(compare).toHaveBeenCalledWith(expect.objectContaining({ bag_ids: [2, 1], topic: '/signal', offsets_sec: [0, 1.5] }))
   expect(screen.getByLabelText('Topic')).toHaveProperty('value', '/signal')

@@ -166,7 +166,8 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
     ['Transforms', tf.problem ?? (tree && treeNote(tree, poses))],
     [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning
       ?? (tree && pointCloud && (unplaced(seen.poses, [pointCloud.frame_id]) ?? seen.late))],
-    [selectedMarkerTopic, marked.problem ?? notDrawn],
+    [selectedMarkerTopic, marked.problem ?? marked.data?.warning],
+    [selectedMarkerTopic, notDrawn],
     [selectedMarkerTopic, tree && unplaced(put.poses, drawn.map(m => m.frame_id))],
     [selectedMarkerTopic, tree && put.late],
     [selectedCameraTopic, frame.problem ?? picture.error],

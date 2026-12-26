@@ -221,6 +221,19 @@ def test_a_client_of_a_live_bridge_gets_what_was_latched_before_it(ros, recorded
                 assert "/static/orientation/w" in first and abs(first["timestamp"] - time.time()) < 5
 
 
+def test_each_latched_message_that_fails_live_counts(ros, recorded):  # noqa: F811
+    """They have no publish time and no number to tell one from another."""
+    ros.advertise("/static", "sensor_msgs/msg/Imu", QoS(durability=Durability.TRANSIENT_LOCAL))
+    ros.publish("/static", recorded["/imu/data"][0][:40], latched=True)
+    with TestClient(create_bridge_app(mode="live")) as client:
+        for n in (40, 41):
+            _wait(lambda: not ros.pending)
+            ros.publish("/static", recorded["/imu/data"][0][:n])
+        _wait(lambda: not ros.pending)
+        time.sleep(0.05)
+        assert client.get("/api/status").json()["failed_to_decode"]["/static"]["messages"] == 3
+
+
 def test_damage_before_the_position_does_not_stop_playback(tmp_path, caplog):
     """Would catch: a seek past a damaged part of the bag that can't play on."""
     from mcap.reader import make_reader

@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from math import ceil
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -33,7 +34,7 @@ from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
-from resurrector.core.units import whole_number
+from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
@@ -909,7 +910,7 @@ class BagIndex:
     ) -> tuple[str, list[Any]]:
         """The filters as a SQL condition on ``bags b`` and its parameters."""
         given = {"after": after, "before": before, "topic": has_topic, "tag": tag_filter,
-                 "health": None if min_health is None else f">={min_health}"}
+                 "health": None if min_health is None else f">={ceil(number('min_health', min_health, finite=True))}"}
         return _all_of([_bag_filter(name, value) for name, value in given.items() if value is not None])
 
     def _select_bags(

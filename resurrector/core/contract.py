@@ -29,7 +29,7 @@ from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
-from resurrector.core.streaming import GAP_INTERVALS
+from resurrector.core.streaming import silence_from
 from resurrector.core.units import at_most
 from resurrector.ingest.health_check import HealthConfig, _is_latched
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
@@ -243,9 +243,8 @@ def typical_rate_hz(topic: TopicInfo) -> float | None:
 
 def _rate_while_sending(parser: MCAPParser, topic: TopicInfo) -> float:
     """The topic's rate without its silences: what a recording without one has."""
-    usual = parser.usual_interval_ns(topic.name) or 0
     d = parser.intervals_ns(topic.name)
-    d = d[d <= GAP_INTERVALS * usual]
+    d = d[d <= silence_from(parser.usual_interval_ns(topic.name) or 0)]
     return 1e9 / float(d.mean()) if len(d) and d.mean() > 0 else 0.0
 
 

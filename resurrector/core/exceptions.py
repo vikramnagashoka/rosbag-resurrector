@@ -438,12 +438,13 @@ class DecodeFailedError(ResurrectorError, ValueError):
     doesn't describe the data.
     """
 
-    def __init__(self, topic: str, message_type: str, error: str):
+    def __init__(self, topic: str, message_type: str, error: str, bag: str | os.PathLike):
         self.topic = topic
         self.message_type = message_type
         self.error = error
+        self.bag = bag
         super().__init__(
-            f"No message on {topic} could be decoded as {message_type} (the first: {error}). "
+            f"No message on {topic} in {os.path.basename(os.fspath(bag))} could be decoded as {message_type} (the first: {error}). "
             f"If its definition was loaded from .msg files, load the version it was recorded with, "
             f"or leave the topic out."
         )

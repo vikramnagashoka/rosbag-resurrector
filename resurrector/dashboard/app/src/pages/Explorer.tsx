@@ -150,7 +150,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   // Safari lets a page write its address 100 times in 30 s, and a slider moves
   // more often: at once, then again after a pause.
   useEffect(() => {
-    const timer = window.setTimeout(() => write.current(), writtenAt.current + 350 - Date.now())
+    const timer = window.setTimeout(() => write.current(), Math.max(0, writtenAt.current + 350 - Date.now()))
     return () => window.clearTimeout(timer)
   }, [frame, view])
 

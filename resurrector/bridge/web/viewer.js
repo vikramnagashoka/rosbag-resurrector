@@ -477,9 +477,10 @@ class ResurrectorViewer {
             + `${(status.skipped_by_max_rate || 0).toLocaleString('en-US')} messages so far, evenly spread.`;
         const failed = Object.entries(status.failed_to_decode || {});
         $('failed').hidden = !failed.length;
-        $('failed').textContent = failed.slice(0, 5).map(([topic, { messages: n, first_error: error }]) => `${topic}: ${n.toLocaleString('en-US')} `
-            + `${n === 1 ? 'message' : 'messages'} so far failed to decode, so nothing is drawn there.${error ? ` The first error: ${error}` : ''}`).join(' ')
-            + (failed.length > 5 ? ` And ${failed.length - 5} more topics.` : '');
+        const lines = failed.slice(0, 5).map(([topic, { messages: n, first_error: error }]) => `${topic}: ${n.toLocaleString('en-US')} `
+            + `${n === 1 ? 'message' : 'messages'} so far failed to decode, so nothing is drawn there.${error ? ` The first error: ${error}` : ''}`);
+        if (failed.length > 5) lines.push(`And ${failed.length - 5} more topics.`);
+        $('failed').replaceChildren(...lines.map(text => Object.assign(document.createElement('div'), { textContent: text })));
         if (status.mode === 'live') {
             const waiting = status.waiting || [];
             $('state-text').textContent = waiting.length ? `Live. Nobody publishes ${waiting.join(', ')} yet.` : 'Live';

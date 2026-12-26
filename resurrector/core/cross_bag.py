@@ -38,6 +38,7 @@ from resurrector.core.streaming import (
     as_floats, concat_chunks, first_whole, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
     view_range,
 )
+from resurrector.core.topic_names import comma_note
 from resurrector.core.units import number, sec_to_ns, whole_number
 from resurrector.ingest.ros2msg import field_column
 from resurrector.ingest.scanner import BAG_EXTENSIONS
@@ -91,7 +92,7 @@ def _open_topic(path: Path, topic: str):
         view = bf[topic]
     except KeyError:
         raise ValueError(
-            f"Bag {path.name!r} does not contain topic {topic!r}"
+            f"Bag {path.name!r} does not contain topic {topic!r}.{comma_note([topic], bf.topic_names)}"
         )
     start = int(bf.metadata.start_time_ns or 0)
     return view, start, int(bf.metadata.end_time_ns or start + 1)

@@ -1351,7 +1351,7 @@ def get_synced_data(
     left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
     table = SyncedTable(df, {
         # The core logs what it left out once per process: that's no answer to the second request.
-        "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({"fields_left_out": left_out}),
+        "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({}),
         "left_out": left_out,
     })
     if table.stored and key is not None:
@@ -1831,7 +1831,8 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     """Index every bag under ``root``, one by one, telling what happens:
     ``start``, ``reading`` before and ``indexed`` or ``error`` after each bag,
     ``complete`` with the counts, every error and the bags indexed for the
-    part of them that isn't ``damaged``. A bag that hasn't changed
+    part of them that isn't ``damaged``. A bag's ``name`` is its file name, with
+    the folders before it that tell it from another one. A bag that hasn't changed
     since its last scan isn't read again, only counted as ``unchanged``. Stop
     asking and it stops after the bag it's on.
 
@@ -1840,8 +1841,12 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     """
     from resurrector.ingest.indexer import index_bag
 
+    from resurrector.core.bag_text import short_names
+
     files, errors = _scan_files(root)
     total = len(files) + len(errors)
+    names = short_names([*(str(f.path) for f in files), *(e["file"] for e in errors)])
+    errors = [{**e, "name": names[e["file"]]} for e in errors]
     index = _get_index()
     try:
         new = index.to_read(files)
@@ -1854,18 +1859,19 @@ def _scan_events(root: Path) -> Iterator[dict[str, Any]]:
     for i, err in enumerate(list(errors), start=unchanged + 1):
         yield {"event": "error", **err, "progress": i, "total": total}
     for i, scanned in enumerate(new, start=unchanged + len(errors) + 1):
-        at = {"file": str(scanned.path), "progress": i, "total": total}
+        bag = {"file": str(scanned.path), "name": names[str(scanned.path)]}
+        at = {**bag, "progress": i, "total": total}
         yield {"event": "reading", **at}
         try:
             _, report = index_bag(_get_index, scanned)
         except Exception as e:  # noqa: BLE001 - one bad bag doesn't end the scan
-            errors.append(_classify_scan_error(scanned.path, e))
+            errors.append({**_classify_scan_error(scanned.path, e), **bag})
             yield {"event": "error", **errors[-1], "progress": i, "total": total}
         else:
             indexed += 1
             hurt = isinstance(report, DamagedBagError)
             if hurt:
-                damaged.append({"file": str(scanned.path), "damage": report.what})
+                damaged.append({**bag, "damage": report.what})
             yield {"event": "indexed", "health": None if hurt else report.score, "damage": report.what if hurt else None, **at}
     yield {"event": "complete", "scanned": total, "indexed": indexed, "unchanged": unchanged, "damaged": damaged, "errors": errors}
 
@@ -1877,12 +1883,13 @@ def _scan_blocking(root: Path) -> dict[str, Any]:
 
 
 def _scan_stream(root: Path) -> Iterator[str]:
-    """The scan's events as Server-Sent Events, with file names, not paths."""
+    """The scan's events as Server-Sent Events, with each bag's name, not its path."""
     for event in _scan_events(root):
         if event["event"] == "reading":
             continue
         if "file" in event:
-            event = {**event, "file": Path(event["file"]).name}
+            event = {**event, "file": event["name"]}
+            del event["name"]
         yield f"data: {json.dumps(event)}\n\n"
 
 
@@ -1992,16 +1999,16 @@ def _scan_job_worker(root: Path):
                 return {**{k: event[k] for k in ("scanned", "indexed", "unchanged", "damaged", "errors")}, "total": done["total"]}
             if kind == "reading":
                 i, total = event["progress"], event["total"]
-                if not progress((i - 1) / total, f"Reading {i} of {total}: {Path(event['file']).name}"):
+                if not progress((i - 1) / total, f"Reading {i} of {total}: {event['name']}"):
                     break
             elif kind != "start":
                 done["scanned"] = event["progress"]
                 if kind == "indexed":
                     done["indexed"] += 1
                     if event["damage"]:
-                        done["damaged"].append({"file": event["file"], "damage": event["damage"]})
+                        done["damaged"].append({k: event[k] for k in ("file", "name", "damage")})
                 else:
-                    done["errors"].append({k: event[k] for k in ("file", "error", "kind")})
+                    done["errors"].append({k: event[k] for k in ("file", "name", "error", "kind")})
         return done
 
     return worker
@@ -3519,6 +3526,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     ``diff``: the second bag minus the first in that column, ``null`` where
     either has no data.
     """
+    from resurrector.core.bag_frame import BagFrame
     from resurrector.core.cross_bag import (
         align_bags_by_offset, difference_of_bags, series_of_bags, unique_labels,
     )
@@ -3572,19 +3580,29 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
 
     notes = []
 
-    def of_each_bag(read) -> list[Any]:
-        """``read([path], [offset], [label])`` of each, its notes under its name."""
-        got = []
+    def of_each_bag(read, without) -> list[Any]:
+        """``read([path], [offset], [label])`` of each, its notes under its name.
+        ``without(path, offset)`` for one where no message decodes, if another has some."""
+        got, failed = [], []
         for path, offset, label in zip(paths, offsets_sec or [0.0] * len(paths), resolved_labels):
             with _core_notes() as said:
-                got.append(read([path], [offset], [label]))
-            notes.extend(n if n.startswith(label) else f"{label}: {n}" for n in said.notes({}))
+                try:
+                    got.append(read([path], [offset], [label]))
+                    said_here = said.notes({})
+                except DecodeFailedError as e:
+                    failed.append(e)
+                    if len(failed) == len(paths):
+                        raise
+                    got.append(without(path, offset))
+                    said_here = [str(e)]
+            notes.extend(n if n.startswith(label) else f"{label}: {n}" for n in said_here)
         return got
 
     try:
         if layout == "series":
             bags = [line for [line] in of_each_bag(
-                lambda path, offset, _: series_of_bags(path, topic, offset, max_points_per_bag))]
+                lambda path, offset, _: series_of_bags(path, topic, offset, max_points_per_bag),
+                lambda path, offset: [({}, 0, offset, BagFrame(path)[topic].message_count)])]
             extra = {}
             if diff:
                 with peeking():  # the same messages again
@@ -3604,8 +3622,8 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
                 "notes": notes,
             })
         tables = of_each_bag(lambda path, offset, label: align_bags_by_offset(
-            path, topic, offset, label, max_points_per_bag))
-        df = concat_chunks([t for t in tables if t.height] or tables[:1])
+            path, topic, offset, label, max_points_per_bag), lambda *_: pl.DataFrame())
+        df = concat_chunks([t for t in tables if t.height] or [t for t in tables if t.width][:1])
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers say which topic or bag, and why
     except ValueError as e:
@@ -3696,7 +3714,9 @@ def get_scene_tf_tree(
 
     Returns frames, root frames, and one resolved transform per known
     edge: the latest recorded by then. ``ignored`` counts, for each child
-    frame, the ones left out for NaN or infinite numbers, and ``left_out``
+    frame, the ones left out for NaN or infinite numbers, ``failed`` the
+    messages that didn't decode (what is there of one that was cut short is
+    used), and ``left_out``
     names the topics that aren't read, like ``/robot1/tf``. The time defaults
     to the bag's end. Pass ``t_sec`` (seconds from the bag's start) or
     ``time_ns`` for time-anchored scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
@@ -3745,7 +3765,8 @@ def get_scene_pointcloud(
     try:
         meta = pointcloud2_meta_from_fields(msg.data)
     except KeyError:
-        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a PointCloud2")
+        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: "
+                                 f"{msg.data.get('_error') or 'it has no points'}")
     cloud = decode_pointcloud2_xyz(msg.raw_data, meta)
     if cloud is None:
         return {
@@ -3907,7 +3928,8 @@ def get_scene_markers(
     ``time_ns``, or the first message if unspecified. Auto-detects whether the topic is `Marker` (returns
     a single-element list) or `MarkerArray` (returns the full list). When their
     points are more than ``max_points``, whole lines, triangles or cubes are
-    left out evenly; ``n_points`` is what each marker had.
+    left out evenly; ``n_points`` is what each marker had. Of a message that was
+    cut short, the markers before that, with a ``warning``.
 
     Returns ``{topic, time_ns, t_sec, transforms, n_messages, n_markers, markers: [...]}``;
     ``transforms`` is what ``/scene/tf-tree`` gives for the message's own time
@@ -3929,11 +3951,17 @@ def get_scene_markers(
     if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
-    from resurrector.core.scene import marker_for_page
+    from resurrector.core.scene import marker_for_page, parse_marker, parse_marker_array
 
-    markers = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers")
+    markers, cut = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers"), {}
+    if "_cut_short" in msg.data:
+        array = topic_info.message_type.endswith("Array")
+        there = parse_marker_array(msg.raw_data) if array else [parse_marker(msg.raw_data)]
+        markers = [m.to_dict() for m in there if m is not None] or None
+        cut = {"warning": "This message was cut short: only what is there of its markers is drawn"}
     if markers is None:
-        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a marker")
+        raise HTTPException(422, f"The message on {topic!r} at this time is damaged: "
+                                 f"{msg.data.get('_error') or 'it has no markers'}")
     if not all("type_name" in m for m in markers):
         raise HTTPException(422, f"The markers on {topic!r} can't be drawn: the bag's own definition of them lacks a "
                                  "field that a ROS 2 marker has")
@@ -3945,6 +3973,7 @@ def get_scene_markers(
         "n_messages": topic_info.message_count,
         "n_markers": len(markers),
         "markers": [marker_for_page(m, every) for m in markers],
+        **cut,
     }
 
 

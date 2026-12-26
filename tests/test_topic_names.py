@@ -191,3 +191,20 @@ def test_topics_joined_with_commas(tmp_path, monkeypatch, command):
         r = CliRunner().invoke(app, [*words, topics], env={"COLUMNS": "2000"})
         assert r.exit_code == 1 and topics in r.output, r.output
         assert (note in r.output) is said
+
+
+def test_topics_joined_with_commas_in_python(tmp_path):
+    from resurrector import BagFrame
+    from resurrector.core.cross_bag import align_bags_by_offset
+    from resurrector.core.vision import no_image_topic
+    from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+    bag = BagFrame(generate_bag(tmp_path / "a.mcap", BagConfig(duration_sec=0.5)))
+    note = "Give each topic on its own, not joined with commas."
+    for topics, said in (("/imu/data,/joint_states", True), ("/imu/data,/nope", False)):
+        for read in (lambda: bag[topics], lambda: bag.sync([topics]), lambda: bag.export([topics], output=tmp_path / "o"),
+                     lambda: align_bags_by_offset([bag.path], topics)):
+            with pytest.raises((KeyError, ValueError)) as e:
+                read()
+            assert (note in str(e.value)) is said
+        assert (note in no_image_topic(bag, topics, [])) is said

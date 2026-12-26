@@ -20,7 +20,7 @@ import SceneViewer from './SceneViewer'
 const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], silent: [], ...over })
 beforeEach(() => {
   vi.spyOn(api, 'listSceneTopics').mockResolvedValue(topics())
-  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: [] })
+  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: [] })
   vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, n_recorded: 0, points: [], t_sec: 0, transforms: null })
   vi.spyOn(api, 'getCameraFrameAt').mockResolvedValue({ frame_index: 0, dt_ns: 0 } as never)
   vi.spyOn(api, 'getUrdfFromBag').mockResolvedValue({ urdf: '<robot/>', topic: '/robot_description' } as never)
@@ -49,7 +49,7 @@ it('keeps the part that was hidden and the one that was picked', async () => {
 
 it('says which transforms are not read, also where nothing is drawn', async () => {
   // Would catch: "No /tf ..." for a bag with /robot1/tf, and not a word about it.
-  const tree = { time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, left_out: ['/robot1/tf'] }
+  const tree = { time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: ['/robot1/tf'] }
   vi.mocked(api.getSceneTfTree).mockResolvedValue(tree)
   for (const t of [topics(), topics({ tf: [], pointclouds: [], images: [] })]) {
     vi.mocked(api.listSceneTopics).mockResolvedValue(t)
@@ -58,6 +58,20 @@ it('says which transforms are not read, also where nothing is drawn', async () =
     expect(container.textContent).toContain('/robot1/tf left out: only /tf and /tf_static are read.')
     unmount()
   }
+})
+
+it('says that a marker message was cut short, beside what of it is not drawn', async () => {
+  // Would catch: half a map's markers drawn without a word.
+  const warning = 'This message was cut short: only what is there of its markers is drawn'
+  vi.mocked(api.listSceneTopics).mockResolvedValue(topics({ markers: ['/marks'] }))
+  vi.spyOn(api, 'getSceneMarkers').mockResolvedValue({ time_ns: 0, t_sec: 0, transforms: null, n_markers: 0, markers: [], warning } as never)
+  const { container } = render(scene('1'))
+  await answered()
+  if (!container.textContent!.includes(warning)) {
+    fireEvent.change(screen.getByLabelText(/^Markers/), { target: { value: '/marks' } })
+    await answered()
+  }
+  expect(container.textContent).toContain(warning)
 })
 
 it('keeps the robot model hidden', async () => {

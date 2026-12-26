@@ -125,6 +125,7 @@ export function treeNote(tree: SceneTfTree, poses: Poses): string | null {
     missing.length && `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.`,
     bad.length && `${count(bad.reduce((sum, [, n]) => sum + n, 0), 'transform')} to ${list(bad.map(([frame]) => frame))} left out: `
       + 'NaN or infinite numbers. The one before holds on.',
+    tree.failed && `${count(tree.failed, 'message')} with transforms damaged: only what could be read of ${tree.failed === 1 ? 'it' : 'them'} is used.`,
     tree.left_out.length && `${list(tree.left_out)} left out: only /tf and /tf_static are read.`,
   ].filter(Boolean).join(' ') || null
 }

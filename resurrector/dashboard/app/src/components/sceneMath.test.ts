@@ -40,7 +40,7 @@ function tree(roots: string[], frames: string[], edges: SceneTfEdge[]): SceneTfT
     roots,
     static_count: edges.filter(e => e.is_static).length,
     dynamic_count: edges.filter(e => !e.is_static).length,
-    ignored: {}, left_out: [],
+    ignored: {}, failed: 0, left_out: [],
   }
 }
 
@@ -235,7 +235,7 @@ describe('posesCentroid', () => {
 const treeOf = (...edges: SceneTfEdge[]): SceneTfTree => {
   const frames = [...new Set(edges.flatMap(e => [e.parent_frame, e.child_frame]))]
   const children = new Set(edges.map(e => e.child_frame))
-  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length, ignored: {}, left_out: [] }
+  return { time_ns: 0, edges, frames, roots: frames.filter(f => !children.has(f)), static_count: 0, dynamic_count: edges.length, ignored: {}, failed: 0, left_out: [] }
 }
 
 describe('what has a frame of its own', () => {
@@ -265,6 +265,9 @@ describe('what has a frame of its own', () => {
       '/robot1/tf, /robot2/tf left out: only /tf and /tf_static are read.')
     expect(treeNote({ ...treeOf(edge('map', 'base')), ignored: { odom: 1200, arm: 1 } }, poses)).toBe(
       '1,201 transforms to odom, arm left out: NaN or infinite numbers. The one before holds on.')
+    expect(treeNote({ ...treeOf(edge('map', 'base')), failed: 1 }, poses)).toBe(
+      '1 message with transforms damaged: only what could be read of it is used.')
+    expect(treeNote({ ...treeOf(edge('map', 'base')), failed: 2 }, poses)).toContain('2 messages with transforms damaged: only what could be read of them')
   })
 
   it('is in the tree that the scene starts from', () => {

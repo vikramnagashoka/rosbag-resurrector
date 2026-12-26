@@ -221,14 +221,15 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   const column = address.get('column')   // null: the default
   const showDiff = address.get('diff') === '1'
   // Typed in the sliders, and asked for with "Apply offsets": not a request per tick.
+  // In the address in the order of its bags, of which some can be gone.
   const [offsets, setOffsets] = useState<number[]>(() => {
-    const kept = (address.get('offsets') ?? '').split(',').map(Number)
-    return bags.map((_, i) => (Number.isFinite(kept[i]) ? kept[i] : 0))
+    const ids = (address.get('bags') ?? '').split(','), kept = (address.get('offsets') ?? '').split(',').map(Number)
+    return bags.map(b => kept[ids.indexOf(String(b.id))] || 0)
   })
   const [applied, setApplied] = useState(offsets)
   function apply() {
     setApplied(offsets)
-    setAddress({ offsets: offsets.some(Boolean) ? offsets.join() : null })
+    setAddress({ bags: bags.map(b => b.id).join(), offsets: offsets.some(Boolean) ? offsets.join() : null })
   }
 
   // Signals first: a header stamp on the y axis is a straight line.

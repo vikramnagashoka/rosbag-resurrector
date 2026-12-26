@@ -6,7 +6,7 @@ import { useFirstFew } from './FirstFew'
 
 interface Look { className?: string; style?: React.CSSProperties }
 
-function BagList({ bags, label, className, style }: Look & { bags: { file: string; why: string }[]; label: string }) {
+function BagList({ bags, label, className, style }: Look & { bags: { file: string; name: string; why: string }[]; label: string }) {
   const [shown, more] = useFirstFew(bags, 5, label.toLowerCase())
   if (!bags.length) return null
   return (
@@ -14,7 +14,7 @@ function BagList({ bags, label, className, style }: Look & { bags: { file: strin
       <ul className={className} style={style} aria-label={label}>
         {shown.map(b => (
           <li key={b.file} title={b.file}>
-            <strong>{b.file.split(/[/\\]/).pop() || b.file}</strong>: {b.why}
+            <strong>{b.name}</strong>: {b.why}
           </li>
         ))}
       </ul>
@@ -31,13 +31,13 @@ export default function ScanErrors({ errors, damaged = [], ...look }: Look & {
 }) {
   return (
     <>
-      <BagList bags={errors.map(e => ({ file: e.file, why: e.error }))} label="Bags that couldn’t be read" {...look} />
+      <BagList bags={errors.map(e => ({ ...e, why: e.error }))} label="Bags that couldn’t be read" {...look} />
       {damaged.length > 0 && (
         <div className={look.className} style={look.style}>
           {count(damaged.length, 'bag')} {damaged.length === 1 ? 'is indexed, but part of it is damaged' : 'are indexed, but part of each is damaged'}:
         </div>
       )}
-      <BagList bags={damaged.map(d => ({ file: d.file, why: d.damage }))} label="Bags with a damaged part" {...look} />
+      <BagList bags={damaged.map(d => ({ ...d, why: d.damage }))} label="Bags with a damaged part" {...look} />
     </>
   )
 }

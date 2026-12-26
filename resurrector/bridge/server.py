@@ -202,6 +202,7 @@ class BridgeServer:
         self._notes: dict[str, str] = {}
         self._topics_version = 0
         self._failed: dict[str, list] = {}  # topic: [messages that didn't decode, the first one's error]
+        self._failed_latched: set[tuple] = set()  # which of them a bag has latched: each seek sends those again
         self._decoded: set[str] = set()  # topics with a message that did
         # What latched topics offer a client that subscribes now. A message
         # is either handed over from here or sent as it comes, not both.
@@ -277,8 +278,16 @@ class BridgeServer:
         a slow disk DOES backpressure the message callback — acceptable
         since recording is opt-in.
         """
+        latched = msg.topic in self._latched_topics
+        again = self._playback is not None and self._playback.replaying
         if failed := msg.data.get("_parse_error", False):
-            self._failed.setdefault(msg.topic, [0, msg.data.get("_error", "")])[0] += 1
+            counted = again
+            if latched and self._playback:
+                which = (msg.topic, msg.publish_time_ns, msg.sequence)
+                counted = which in self._failed_latched
+                self._failed_latched.add(which)
+            if not counted:
+                self._failed.setdefault(msg.topic, [0, msg.data.get("_error", "")])[0] += 1
         # By the first message, or the first that decodes.
         if msg.topic not in self._notes or not failed and msg.topic not in self._decoded:
             before, note = self._notes.get(msg.topic, ""), stream_note(msg.data)
@@ -290,7 +299,6 @@ class BridgeServer:
                 self._topics_version += 1
 
         now = self._playback.due(msg) if self._playback else time.monotonic()
-        latched = msg.topic in self._latched_topics
         with self._sending:
             if self._playback and msg.timestamp_ns < self._last_ns:
                 self._latched.clear()  # the bag starts again
@@ -299,7 +307,7 @@ class BridgeServer:
                 self._latched.add(msg.topic, msg.topic, msg, lambda: msg.data)
             self._send(msg, [c for c in list(self._clients) if c.wants(msg, None if latched else now)])
 
-        if self._recorder is not None and msg.raw_data and not (self._playback and self._playback.replaying):
+        if self._recorder is not None and msg.raw_data and not again:
             try:
                 self._recorder.record(
                     msg.topic, msg.timestamp_ns, msg.raw_data, msg.publish_time_ns, msg.sequence)

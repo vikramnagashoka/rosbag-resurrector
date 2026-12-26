@@ -32,6 +32,14 @@ def index(tmp_path, monkeypatch):
     index.close()
 
 
+def test_the_lowest_score_as_a_float(index):
+    """Would catch: "Can't read 'health:>=50.0'" from list_bags(min_health=50.0)."""
+    assert [len(index.list_bags(min_health=score)) for score in (50.0, 89.5, 90, 90.0, 90.5)] == [1, 1, 1, 1, 0]
+    for score in (-1, float("nan"), float("inf"), "50", 101):
+        with pytest.raises(ValueError):
+            index.list_bags(min_health=score)
+
+
 def the_index(index, query):
     try:
         return len(index.search(query))
