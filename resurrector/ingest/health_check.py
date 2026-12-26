@@ -237,7 +237,8 @@ class HealthConfig:
     the intervals that lost messages made longer.
     """
     # Message rate stability: flag a stretch whose intervals are all longer than
-    # the typical one by more than this drop in rate...
+    # the typical one by more than this drop in rate. Where several nodes publish, or
+    # one unevenly, how many messages come is judged, from 8% fewer on unless you set this...
     rate_drop_threshold: float = 0.25  # 25% drop
     rate_drop_window_ms: float = 500.0  # ...if the stretch lasts longer than this
 
@@ -357,7 +358,8 @@ _GAP_COST, _RATE_COST, _ORDER_COST, _SIZE_COST = 4, 2, 10, 5
 # point per percent of silence, and _STEP_COST for each step back.
 _PAUSE_COST, _STEP_COST = 20, 5
 
-# Of a topic judged by its count: from this share of messages more or fewer on, its rate changed.
+# Of a topic judged by its count: from this share of messages more or fewer on, its rate changed,
+# so that one node of twelve that stops is told. A rate_drop_threshold you set counts here too.
 _LEAST_CHANGE = 0.08
 # From this spread of a sender's intervals on, a few are 1.5 times as long by chance.
 _UNEVEN = 1 / 7
@@ -442,6 +444,8 @@ class TopicHealthState:
     each: float = 1.0
     together_ns: float = 0.0
     whole: bool = False
+    most: int = 0
+    vary: float = 0.0
     counted: bool = False
     in_turn: tuple[int, int] | None = None
     uneven: float = 0.0
@@ -701,9 +705,19 @@ def _sends(state: TopicHealthState, times: np.ndarray, final: bool) -> np.ndarra
         _end_send(state, int(t[begins[i]]), int(lasts[i + 1]), int(sizes[i + 1]))
     long = np.flatnonzero(np.diff(t[begins]) > 1.5 * state.interval_ns)
     state.ends.update(zip(t[begins[long]].tolist(), lasts[long + 1].tolist()))
+    # Many more messages at once than a send has are several sends that were held up, and came late.
+    before = state.send[2] - int(sizes[0]) if state.send else 0
     if len(begins):
         state.send = [int(t[begins[-1]]), int(t[-1]), int(sizes[-1])]
-    return t[begins]
+    first = np.concatenate([[-before], begins])  # of each send
+    several = np.concatenate([begins, [ready]]) - first >= 2 * state.most
+    if not several.any():
+        return t[begins]
+    nth = np.arange(1, ready + 1) - np.repeat(first, sizes)
+    sends = np.where(np.repeat(several, sizes), np.maximum(1, nth // state.each), 1)
+    more = np.diff(sends, prepend=max(1, before // state.each) if before >= 2 * state.most else 1)
+    more[begins] = 0
+    return np.sort(np.concatenate([t[begins], np.repeat(t, more.astype(np.int64))]))
 
 
 def _end_send(state: TopicHealthState, first: int, last: int, n: int) -> None:
@@ -756,7 +770,8 @@ def _judge_count(state: TopicHealthState, config: HealthConfig) -> None:
     if counts is None:
         return
     last = int(state.earlier[-1])
-    judged = counts.judge(last, _LEAST_CHANGE)
+    least = config.rate_drop_threshold
+    judged = counts.judge(last, _LEAST_CHANGE if least == HealthConfig.rate_drop_threshold else least)
     if not judged.rate:
         return
     state.each = judged.rate * state.interval_ns
@@ -766,7 +781,7 @@ def _judge_count(state: TopicHealthState, config: HealthConfig) -> None:
         length, start, end, missing, _ = gap
         if not counts.first <= start <= last or not (late := counts.late(start, judged.rate, missing)):
             continue
-        made_up.append((start, late))
+        made_up.append((start, end, late))
         state.gaps.remove(gap)
         state.missing -= late
         if missing > late or length > window:
@@ -777,9 +792,9 @@ def _judge_count(state: TopicHealthState, config: HealthConfig) -> None:
             state.slow_ns += s.sent_ns
             state.lacking += s.off
     for s in judged.more:
-        # Not faster, but late: what a silence just before it held up.
-        held_up = sum(late for at, late in made_up if s.start - 2 * counts.width <= at < s.end)
-        if s.sent_ns > window and s.off > 1.1 * held_up + 4:
+        # Not faster, but late: what a silence in it, or just before it, held up.
+        held_up = sum(late for start, end, late in made_up if start < s.end and end >= s.start - 2 * counts.width)
+        if s.sent_ns > window and s.off - 1.1 * held_up >= s.least:
             state.fast.add(s.sent_ns, s.start, s.end, s.messages)
             state.fast_ns += s.sent_ns
 
@@ -1056,10 +1071,18 @@ def _end_fast(state: TopicHealthState, run: _FastStretch, config: HealthConfig) 
     just before it, come late."""
     length = run.end - run.start
     early = run.n_at_end - length / state.interval_ns  # so many more than usual
+    late = run.before / state.interval_ns
+    late += _give_or_take(state, late)
     if (run.n_at_end >= 2 * _LOOK_BACK and length > ms_to_ns(config.rate_drop_window_ms)
-            and early > max(_FAST_BY, 1.02 * run.before / state.interval_ns + 1)):
+            and early > max(_FAST_BY, 1.02 * late + 1)):
         state.fast.add(length, run.start, run.end, run.n_at_end * state.each)
         state.fast_ns += length
+
+
+def _give_or_take(state: TopicHealthState, sends: float) -> float:
+    """How far off the number of sends is that messages are taken for, when they came at
+    once: some have more messages than others."""
+    return 3 * state.vary * sends ** 0.5
 
 
 def _find_rate_drops(
@@ -1200,7 +1223,7 @@ def _find_missing(
 
 def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthConfig) -> None:
     period, mult = state.interval_ns, config.gap_multiplier
-    if g.missing <= 0.02 * g.n:
+    if not g.nothing_late and g.missing <= 0.02 * g.n + _give_or_take(state, g.n):
         g.missing = 0  # of 500 that came late, the estimate is off by a few
     # What of the time stayed empty: messages that came late don't count.
     gone = g.length if g.nothing_late else (g.missing + 1) * period

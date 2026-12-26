@@ -403,7 +403,7 @@ _PROFILE = re.compile(r"^\s*-?\s*history:", re.MULTILINE)
 
 def _runs_of(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarray], np.ndarray]:
     """The intervals in each (times, sizes), whose messages are in the order they were written,
-    and all the sizes. Where the times step back, by a clock that was set or because the topic
+    and all the sizes that are known. Where the times step back, by a clock that was set or because the topic
     is stored in pieces, one run ends and another begins."""
     runs, most = [], _MOST if len(parts) == 1 else _MOST_OF_SEVERAL
     for t, _ in parts:
@@ -411,7 +411,8 @@ def _runs_of(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarra
         for piece in np.split(t, np.flatnonzero(np.diff(t) < -_STEP_NS) + 1):
             if len(piece) > 1:
                 runs.append(np.diff(np.sort(piece)))
-    return runs, np.concatenate([np.zeros(0, np.int64), *(size[:most] for _, size in parts)])
+    sizes = np.concatenate([np.zeros(0, np.int64), *(size[:most] for _, size in parts)])
+    return runs, sizes[sizes >= 0]
 
 
 class MCAPParser:

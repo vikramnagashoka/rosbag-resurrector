@@ -346,9 +346,12 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   now and then, with the rate and the share lost that it would be. It finds a
   rate that rose during the recording, slower stretches of topics with uneven
   intervals, and header stamps that stand still or are missing. Several nodes
-  on one topic, as on `/tf`, are judged together. It names the topics it can't
-  judge, and why, and says when a file has no checksums to find damage with.
-  A file without an index gets the same report as one with it.
+  on one topic, as on `/tf`, are judged together, and it tells when one of them
+  stops. Every third or fourth message missing is a warning, as two nodes can
+  look like that. Messages that only came late aren't counted as missing. It
+  names the topics it can't judge, and why, and says when a file has no
+  checksums to find damage with. A file without an index gets the same report
+  as one with it.
 - A bag recorded with the `noRepeatedSchemas` storage option is decoded
   like any other, and `trim` keeps its message definitions.
 - `diff` shows both rates of each topic, in its table and its JSON.

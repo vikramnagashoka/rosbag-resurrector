@@ -16,6 +16,7 @@ pattern cut in the middle is no pattern.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import NamedTuple
@@ -63,6 +64,9 @@ class Pace:
     together_ns: float = 0.0
     # Every send has ``each`` messages: one with fewer lost some.
     whole: bool = False
+    # The most messages that a send usually has, and how much their number varies: its spread as a share of ``each``.
+    most: int = 0
+    vary: float = 0.0
     # Judged by how many messages come, not by the interval between two.
     counted: bool = False
     # The same messages of every so many are missing: (missing, of how many). ``counted``: or two nodes look like that.
@@ -75,7 +79,8 @@ class Pace:
 
 def as_runs(intervals: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]:
     """Runs of intervals (ns) without those of a clock that was set. Of one long
-    array, RUNS pieces of it, spread evenly."""
+    array, RUNS pieces of it, spread evenly. No run is much longer than RUN_MESSAGES,
+    and none has messages that were held up: they came at the pace of a queue."""
     if isinstance(intervals, np.ndarray):
         d = intervals
         if len(d) <= RUNS * RUN_MESSAGES:
@@ -88,7 +93,53 @@ def as_runs(intervals: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]:
         d = np.asarray(run, dtype=np.float64)
         ok = (d >= 0) & (d <= FAR_NS)
         runs += [d] if ok.all() else [p[1:] if i else p for i, p in enumerate(np.split(d, np.flatnonzero(~ok)))]
-    return [r for r in runs if len(r)]
+    runs = [r for r in _not_held_up([r for r in runs if len(r)]) if len(r)]
+    return [piece for r in runs for piece in np.array_split(r, max(1, len(r) // RUN_MESSAGES))]
+
+
+def _not_held_up(runs: list[np.ndarray]) -> list[np.ndarray]:
+    """The parts of these runs without each silence that was made up for: after it, about
+    as many messages as didn't come came at more than twice the usual pace."""
+    usual = _pace_of_eight(runs, 0.5)
+    if not usual or sum(map(len, runs)) < 16:
+        return runs
+    # A run may begin in the middle of such a queue, without the silence before it.
+    begins = [_queue(d, 0.7 * usual) if len(runs) >= 4 else 0 for d in runs]
+    begins = [n if n >= RUN_MESSAGES // 4 else 0 for n in begins]
+    if np.count_nonzero(begins) > len(runs) // 4:
+        begins = [0] * len(runs)
+    parts = []
+    for k, (d, start) in enumerate(zip(runs, begins)):
+        for i in np.flatnonzero(d >= 10 * usual).tolist():
+            if i < start:
+                continue
+            n = _queue(d[i + 1:], usual)
+            cut_off = i + 1 + n == len(d) and n >= RUN_MESSAGES // 4
+            if not n or n * usual < 0.5 * d[i] and not cut_off or n * usual > 2 * d[i]:
+                continue
+            # Messages that always come in bursts, with silences between them, are no queue.
+            others = [*runs[:k], d[:i], d[i + 1 + n:], *runs[k + 1:]]
+            if d[i + 1:i + 1 + n].mean() < 0.6 * _pace_of_eight(others, 0.2):
+                parts.append(d[start:i])
+                start = i + 1 + n
+        parts.append(d[start:])
+    return parts
+
+
+def _pace_of_eight(runs: list[np.ndarray], share: float) -> float:
+    """The average interval of 8 messages in a row, of which ``share`` came faster."""
+    found = [np.convolve(d, np.ones(8), "valid") for d in runs if len(d) >= 8]
+    return float(np.quantile(np.concatenate(found), share)) / 8 if found else 0.0
+
+
+def _queue(d: np.ndarray, usual: float) -> int:
+    """How many messages at the start of ``d`` came at more than twice the usual pace."""
+    n, took = np.arange(1, len(d) + 1), np.cumsum(d)
+    fast = np.flatnonzero(took < 0.5 * usual * n)
+    if not len(fast):
+        return 0
+    end = int(fast[-1]) + 1
+    return int((usual * n[:end] - took[:end]).argmax()) + 1
 
 
 def pace_of(intervals: np.ndarray | Sequence[np.ndarray], nodes: int = 0) -> Pace:
@@ -101,7 +152,8 @@ def pace_of(intervals: np.ndarray | Sequence[np.ndarray], nodes: int = 0) -> Pac
     pace = _sent_together(runs)
     if pace is not None and (pace.whole or _spread_of_counts(runs) > _STEADY):
         return pace
-    return _one_by_one(runs, nodes)
+    one = _one_by_one(runs, nodes)
+    return one if pace is None or one.counted else pace
 
 
 def _one_by_one(runs: list[np.ndarray], nodes: int = 0) -> Pace:
@@ -125,7 +177,7 @@ def _one_by_one(runs: list[np.ndarray], nodes: int = 0) -> Pace:
     if few or (steps and not in_turn):
         return one
     mean = float(np.median([r.mean() for r in runs if len(r) >= 16] or [d.mean()]))
-    if in_turn and in_turn[0] == 1 and repeats >= 4 and nodes < 2:
+    if in_turn and in_turn[0] == 1 and repeats >= 4:
         return replace(one, in_turn=in_turn)  # that many of several nodes don't fall into step
     if not in_turn and near >= _MOST and room < 1 + _FEW:
         return one  # now and then a message is late
@@ -158,9 +210,8 @@ def _unevenness(d: np.ndarray) -> float:
 
 def _spread_of_counts(runs: list[np.ndarray]) -> float:
     """How uneven the time is that 16 messages take, or 64 where the runs are
-    long enough: 0 for a clock, 1 for events at random, more for bursts. A
-    long run is looked at in pieces: a rate that changed once isn't uneven."""
-    runs = [piece for d in runs for piece in np.array_split(d, max(1, len(d) // RUN_MESSAGES))]
+    long enough: 0 for a clock, 1 for events at random, more for bursts. The most
+    uneven quarter of the runs is left out: a silence and the queue after it are in one."""
     found = []
     for k in (16, 64):
         spreads = []
@@ -172,6 +223,7 @@ def _spread_of_counts(runs: list[np.ndarray]) -> float:
         if spreads:
             # From overlapping stretches of one run it is too low: a run has room for few apart.
             room = np.mean([len(d) / k for d in runs if len(d) >= 1.5 * k])
+            spreads = np.sort(spreads)[:max(1, (3 * len(spreads) + 3) // 4)]
             found.append(float(np.mean(spreads)) * room / max(room - 1, 0.5))
     return min(found, default=0.0)
 
@@ -290,7 +342,9 @@ def _sent_together(runs: list[np.ndarray]) -> Pace | None:
     usual = int(np.bincount(sizes).argmax())
     whole = usual > 1 and (sizes == usual).mean() >= 0.5 and (sizes > usual).mean() <= 0.02
     each = float(usual) if whole else float(sizes.mean())
-    return replace(pace, each=each, together_ns=0.4 * apart, whole=whole)
+    most = usual if whole else math.ceil(np.quantile(sizes, 0.99))
+    return replace(pace, each=each, together_ns=0.4 * apart, whole=whole, most=most,
+                   vary=0.0 if whole else float(sizes.std()) / each)
 
 
 def _take_turns(sizes: list[np.ndarray]) -> bool:
@@ -301,10 +355,7 @@ def _take_turns(sizes: list[np.ndarray]) -> bool:
         for s in sizes:
             if len(s) < 2 * k:
                 continue
-            fewer = s != usual
-            # Where a node was silent for a while there are many in a row: look where both kinds are.
-            both = np.convolve(fewer, np.ones(k), "valid")[:len(s) - k]
-            at = np.flatnonzero(fewer[:len(s) - k] & (both < k))
+            at = np.flatnonzero(s[:-k] != usual)
             same += int((s[at + k] == s[at]).sum())
             n += len(at)
         if n >= 10 and same >= 0.9 * n:
@@ -383,7 +434,8 @@ def _steps(d: np.ndarray, typical: float) -> float | None:
     # 50 Hz sensor read at 100 Hz leaves few of them, and a rate that rose
     # threefold leaves 1 and 3. Chance alone moves a share by 1 in sqrt(n).
     noise = len(fits) ** -0.5
-    return period if once >= 0.9 * (1 - lost) - noise and longer <= twice + noise else None
+    fewer = once >= 0.9 * (1 - lost) - noise and twice <= once + 2 * noise and longer <= twice + noise
+    return period if fewer else None
 
 
 def typical_interval(intervals: np.ndarray) -> float:
@@ -421,6 +473,7 @@ class Counts:
         self.first, self.width = first, max(1, int(8 * mean_interval_ns))
         self.n = np.zeros(self.MOST, dtype=np.int64)
         self.silent = np.zeros(self.MOST, dtype=np.float64)
+        self.noise = _noise_by_length(self.n[:0])  # judge() finds it
 
     def _place(self, times: np.ndarray) -> np.ndarray:
         at = (times - self.first) // self.width
@@ -457,7 +510,11 @@ class Counts:
         until = at + 2 + int((3 * at_most + 8) / rate / self.width)
         n, silent = self.n[at:until], self.silent[at:until]
         more = float(np.cumsum(n - rate * (self.width - silent)).max(initial=0.0))
-        return min(at_most, round(more)) if more >= max(3.0, 0.1 * at_most) else 0
+        noise = self.noise(len(n))
+        if more < max(3.0, 0.1 * at_most, 3 * noise):
+            return 0  # no more than chance adds
+        # The count of so many is a guess, too.
+        return at_most if at_most - more <= max(0.02 * at_most, min(0.1 * at_most, 2 * noise)) else round(more)
 
     def judge(self, last: int, least_change: float) -> "Judged":
         """The usual rate, and the stretches with fewer or more messages than that
@@ -480,10 +537,11 @@ class Counts:
         in_group, long = n[:whole].reshape(-1, by).sum(axis=1), time[:whole].reshape(-1, by).sum(axis=1)
         full = long > 0.3 * by * self.width
         rates = in_group[full] / long[full]
-        varies = 1.48 * float(np.median(np.abs(np.diff(rates)))) / 2 ** 0.5 * all_time / total if len(rates) > 1 else 0.0
+        varies = _varies(rates)
         rate = _most_have(rates, min(0.1, max(0.04, 4 * varies)))
+        rate = float(np.median(rates[np.abs(rates - rate) <= max(0.05, 2.5 * varies) * rate]))  # all that have it
         usual = rate * time
-        noise = _noise_by_length(n - usual)
+        self.noise = noise = _noise_by_length(n - usual)
         change = max(least_change, 4 * varies)
         fewer, more = (self._stretches(sign * (n - usual), usual, change, noise, n, time) for sign in (-1, 1))
         return Judged(rate, fewer, more)
@@ -496,12 +554,13 @@ class Counts:
 
         def end(first: int, last: int) -> None:
             total = off[first:last + 1].sum()
-            if total >= max(4.0, change * usual[first:last + 1].sum(), 6 * noise(last + 1 - first)):
+            least = max(4.0, change * usual[first:last + 1].sum(), 6 * noise(last + 1 - first))
+            if total >= least:
                 a = self.first + first * self.width
                 found.append(Stretch(
                     a, int(min(a + (last + 1 - first) * self.width, self.first + len(n) * self.width
                                - self.width + time[-1] + self.silent[len(n) - 1])),
-                    int(n[first:last + 1].sum()), float(total), int(time[first:last + 1].sum())))
+                    int(n[first:last + 1].sum()), float(total), float(least), int(time[first:last + 1].sum())))
 
         for i, g in enumerate(gain.tolist()):
             if run is None:
@@ -525,6 +584,7 @@ class Stretch(NamedTuple):
     end: int
     messages: int
     off: float  # how many fewer, or more
+    least: float  # that many would do for a stretch
     sent_ns: int  # how long it is without its silences
 
 
@@ -536,6 +596,17 @@ class Judged:
     more: list[Stretch]
 
 
+def _varies(rates: np.ndarray) -> float:
+    """How much a rate always varies, as a share of it. What is gone in the average of
+    two or four times in a row only comes from where they begin and end."""
+    found = []
+    for by in (1, 2, 4):
+        r = rates[:len(rates) // by * by].reshape(-1, by).mean(axis=1)
+        if by == 1 or len(r) >= 16:
+            found.append(1.48 * float(np.median(np.abs(np.diff(r)))) / 2 ** 0.5 / rates.mean() if len(r) > 1 else 0.0)
+    return min(found)
+
+
 def _most_have(rates: np.ndarray, within: float) -> float:
     """The rate that the most have, give or take half of ``within``. The higher one, if two
     have it about as often: a node that stops halfway was there for half the time."""
@@ -544,7 +615,7 @@ def _most_have(rates: np.ndarray, within: float) -> float:
         return 0.0
     n = np.searchsorted(at, (1 + within) * at, "right") - np.arange(len(at))
     most, best = n.max(), int(n.argmax())
-    while len(higher := np.flatnonzero((at > (1 + within) * at[best + n[best] - 1]) & (n >= max(4, 0.8 * most)))):
+    while len(higher := np.flatnonzero((at > at[best + n[best] - 1]) & (n >= max(4, 0.8 * most)))):
         best = int(higher[n[higher].argmax()])
     return float(np.median(at[best:best + n[best]]))
 
@@ -553,7 +624,7 @@ def _noise_by_length(off: np.ndarray):
     """A function: how far off the sum of so many pieces in a row usually is."""
     scales = {}
     by = 1
-    while len(off) // by >= 8:
+    while len(off) // by >= (16 if by > 1 else 8):  # of fewer sums, a stretch that is off is in too many
         sums = off[:len(off) // by * by].reshape(-1, by).sum(axis=1)
         scales[by] = 1.48 * float(np.median(np.abs(np.diff(sums)))) / 2 ** 0.5
         by *= 2

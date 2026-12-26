@@ -688,7 +688,7 @@ def topic_times(
 def _chunk_index(fd: int, summary, ci, topics) -> dict[str, tuple]:
     """``{topic: (log times, payload sizes)}`` of those of ``topics`` in a chunk, in the order the
     messages were written, from its message indexes. Two nodes' channels of a topic are one there,
-    as in the messages."""
+    as in the messages. A size is -1 where the index doesn't tell it."""
     import numpy as np
 
     base = ci.chunk_start_offset + ci.chunk_length
@@ -702,8 +702,10 @@ def _chunk_index(fd: int, summary, ci, topics) -> dict[str, tuple]:
         if (topic := summary.channels[cid].topic) in topics:
             parts.setdefault(topic, []).append(pairs)
     times, offsets = np.concatenate(every).T
-    # A record ends where the next one starts.
+    # A record ends where the next one starts. Before a channel's first message that one can be
+    # the channel's own record, or its schema's.
     ends = np.append(np.sort(offsets), ci.uncompressed_size)
+    firsts = np.array([pairs[:, 1].min() for pairs in every if len(pairs)])
     # As signed numbers, a time or offset past 2^63 is negative.
     if len(times) and (times.min() < ci.message_start_time or times.max() > ci.message_end_time
                        or ends[0] < 0 or ends[-2] >= ci.uncompressed_size):
@@ -714,7 +716,8 @@ def _chunk_index(fd: int, summary, ci, topics) -> dict[str, tuple]:
         if len(of) > 1:
             order = np.argsort(o)
             t, o = t[order], o[order]
-        out[topic] = t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD
+        end = ends[np.searchsorted(ends, o, "right")]
+        out[topic] = t, np.where(np.isin(end, firsts), -1, end - o - _MESSAGE_HEAD)
     return out
 
 

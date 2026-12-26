@@ -381,8 +381,8 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 
 - **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Mostly lost, or only now and then** — intervals that are multiples of a shorter one, such as 10, 30 and 20 ms. A 100 Hz topic that lost most of its messages leaves these, and so does a detector that runs at 100 Hz and publishes when it sees something. The report says it is one of the two, with the rate and the share lost that it would be. A warning, and the score stays as it is
-- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster
+- **Mostly lost, or only now and then** — intervals that are multiples of a shorter one, such as 10, 30 and 20 ms. A 100 Hz topic that lost most of its messages leaves these, and so does a detector that runs at 100 Hz and publishes when it sees something. The report says it is one of the two, with the rate and the share lost that it would be. A warning that costs one point
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster. On a topic of several nodes, 8% fewer or more messages than usual
 - **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
 - **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while messages keep coming, or that isn't set on some of them
@@ -400,23 +400,23 @@ for issue in report.issues:
 # Health score: 100/100
 # On a recording that lost lidar scans:
 # Health score: 95/100
+# /lidar/scan About 21 of 100 messages missing (21.0%), in 2 short drops, 3 gaps and 1 slower stretch. Typical interval: 100.0ms
 # /lidar/scan Message rate dropped to 3.3Hz (expected ~10.0Hz) for 900ms
 # /lidar/scan Gap of 500.0ms detected (~4 missing messages)
 # /lidar/scan Gap of 700.0ms detected (~6 missing messages)
 # /lidar/scan Gap of 400.0ms detected (~3 missing messages)
-# /lidar/scan About 15 of 94 messages missing (16.0%), in 2 short drops and 3 gaps. Typical interval: 100.0ms
 # /tf Recorded no messages
 ```
 
 "Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-Several nodes on one topic, as on `/tf`, are judged together. A silence of all of them is told, and so is one of two or three that stops. Of four or more, one that stops may not show, and the report says that. Two nodes at one rate can look like one node of which every third message is missing: then a warning names both, and the score stays as it is.
+Several nodes on one topic, as on `/tf`, are judged together, by how many messages come. A silence of all of them is told, and so is one that stops, if it sent a tenth of the messages or more. Two nodes with different rates can look like one node of which every third or fourth message is missing: then a warning names both, and costs one point.
 
 Some faults can't be told from a healthy topic by its times alone:
 
 - Every second message gone, all the way through, looks like half the rate.
-- Random loss of 60% or more, on a topic whose intervals vary by 15% or more or that has only a few dozen messages left, can look like a topic without a steady rate.
-- A rate that changes for some seconds may not show on a topic whose intervals vary by 20% or more.
+- Random loss all the way through, on a topic of several nodes or one whose intervals vary by 20% or more, is counted only in part or not at all. The report says so.
+- One of several nodes that stops, if it sent less than 8% of the messages.
 
 A contract knows the rate, and tells when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`): `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. `contract init` says so when the good run itself lost messages.
 
@@ -438,7 +438,7 @@ What is an **error**, and what a warning:
 from resurrector.ingest.health_check import HealthConfig
 
 config = HealthConfig(
-    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%)
+    rate_drop_threshold=0.4,      # 40% drop before flagging (default: 25%, 8% for several nodes)
     gap_multiplier=3.0,           # 3x typical interval for gap detection (default: 2x)
     completeness_threshold=0.1,   # 10% start/end delay tolerance (default: 5%)
     size_deviation_threshold=0.8, # 80% size deviation tolerance (default: 50%)
