@@ -485,6 +485,25 @@ test.describe('notebook: the command bar', () => {
     await expect(page.locator('.nb-cell-cmd')).toHaveText(picked)
   })
 
+  test('an argument is used or refused, never left out', async ({ page }) => {
+    // Would catch: .derivative(column="orientation.y") drawing the first
+    // field, and .plot(column="data") every field.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/spiky"].low_pass(alpha=0.25, column="data")')
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf["/spiky"].low_pass("data", alpha=0.25)')
+    const input = page.locator('.nb-cmd-input')
+    for (const [command, says] of [
+      ['bf["/spiky"].plot(column="data")', 'plot() takes no arguments here.'],
+      ['bf["/spiky"].low_pass("data", window=5)', 'This notebook supports column and alpha for low_pass.'],
+      ['bf["/spiky"].derivative("data", column="data")', 'Give each derivative argument only once.'],
+    ]) {
+      await input.fill(command)
+      await expect(page.locator('.nb-palette')).toContainText(says)
+      await input.press('Enter')
+      await expect(page.locator('.nb-cell')).toHaveCount(1)
+    }
+  })
+
   test('query: an aggregate is one value, a mistake is a sentence', async ({ page }) => {
     // Would catch: pl.col("data").mean() answered with a 500, and Polars
     // internals on screen.

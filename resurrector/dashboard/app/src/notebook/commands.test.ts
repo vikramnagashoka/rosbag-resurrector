@@ -56,6 +56,8 @@ describe('parseCommand', () => {
     { type: 'transform', topic: '/imu', op: 'abs', column: 'x' },
     { type: 'transform', topic: '/imu', expression: 'pl.col("a,b") * 2' },
     { type: 'query', topic: '/imu', expression: 'pl.col("x")' },
+    { type: 'query', topic: '/imu', expression: 'pl.col("x").clip(0, 1) == pl.lit("a, b=c")' },
+    { type: 'compare', topic: '/imu' },
   ])('reads back the header of $type $op', cell => {
     // Would catch: a header nobody can paste into the bar.
     expect(cellOf(cellCommand({ id: 'c', ...cell } as Cell))).toEqual(cell)
@@ -75,6 +77,34 @@ describe('parseCommand', () => {
     expect(problemOf('bf.sync(["/imu", "/odom"], anchor="/points")')).toMatch(/anchor from the selected topics/)
     expect(problemOf('bf.sync(["/imu", "/odom"], anchor=12)')).toMatch(/anchor from the selected topics/)
     expect(problemOf('bf.sync(["/imu", "/odom"], method="fast")')).toMatch(/"nearest", "interpolate"/)
+  })
+
+  it.each<[string, Omit<Cell, 'id'>]>([
+    ['bf["/imu"].derivative(column="x")', { type: 'transform', topic: '/imu', op: 'derivative', column: 'x' }],
+    ['bf["/imu"].low_pass(alpha=0.2, column="x")', { type: 'transform', topic: '/imu', op: 'low_pass', column: 'x', params: { alpha: 0.2 } }],
+    ['bf["/imu"].shift("x", 3)', { type: 'transform', topic: '/imu', op: 'shift', column: 'x', params: { periods: 3 } }],
+    ['bf["/imu"].transform(expression="pl.col(\'x\')")', { type: 'transform', topic: '/imu', expression: "pl.col('x')" }],
+    ['bf["/imu"].query(expression=pl.col("x"))', { type: 'query', topic: '/imu', expression: 'pl.col("x")' }],
+    ['bf["/imu"].select(end=5, start=2)', { type: 'plot', topic: '/imu', window: [2, 5] }],
+    ['bf["/cam"].frame(index=7)', { type: 'image', topic: '/cam', frame: 7 }],
+    ['search(query="a red cup")', { type: 'search', query: 'a red cup' }],
+  ])('takes arguments by name: %s', (text, cell) => {
+    // Would catch: column="x" left out, so the derivative of another field;
+    // index=7 left out, so frame 0.
+    expect(cellOf(text)).toEqual(cell)
+  })
+
+  it.each([
+    'bf["/imu"].plot(column="x")', 'bf["/imu"].stats("x")', 'bf["/imu"].select(1, 2, 3)', 'bf["/imu"].select(1, 2, step=2)',
+    'bf["/imu"].derivative("x", 5)', 'bf["/imu"].low_pass("x", window=5)', 'bf["/imu"].low_pass("x", alpha=0.1, alpha=0.2)',
+    'bf["/imu"].transform("pl.col(\'x\')", 5)', 'bf["/imu"].query(pl.col("x"), pl.col("y"))',
+    'bf["/cam"].frame(0, 5)', 'bf["/cam"].frame(0, width=320)', 'bf["/points"].scene(5)',
+    'compare(bf["/imu"], bags, offsets=[1])', 'compare(bf["/imu"], ["a.mcap", "b.mcap"])', 'compare(bf["/imu"], bf["/odom"])',
+    'search("a red cup", top_k=5)', 'search("a", "b")', '.health(topics=["/imu"])',
+    'bf.sync(["/imu", "/odom"], engine="streaming")',
+  ])('refuses an argument it can’t use: %s', text => {
+    // Would catch: a cell that ignores part of the command without a word.
+    expect(problemOf(text)).toMatch(/supports|takes no arguments|only once|choose the bags/)
   })
 
   it('leaves words, unfinished commands and free expressions alone', () => {

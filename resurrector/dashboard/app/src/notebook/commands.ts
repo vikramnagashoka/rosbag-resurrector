@@ -107,8 +107,14 @@ export function filterCatalog(catalog: CommandEntry[], query: string): CommandEn
 // The command bar runs what the cell headers and its own placeholder show:
 // bf["/topic"].plot(), .sync(["/a", "/b"]), .health(), search("…").
 
-const OPS = ['derivative', 'integral', 'moving_average', 'low_pass', 'scale', 'abs', 'shift']
-const TOPIC_METHODS = '.plot(), .stats(), .select(from, to), .query(…), .transform("…"), .derivative("field"), .frame(N) or .scene()'
+// What each method of a topic takes.
+const METHODS: Record<string, string[]> = {
+  plot: [], stats: [], scene: [], frame: ['index'], select: ['start', 'end'], time_slice: ['start', 'end'],
+  query: ['expression'], transform: ['expression'],
+  ...Object.fromEntries(['derivative', 'integral', 'moving_average', 'low_pass', 'scale', 'abs', 'shift']
+    .map(op => [op, ['column', OP_PARAM[op]?.name ?? []].flat()])),
+}
+const TOPIC_METHODS = '.plot(), .stats(), .select(start, end), .query(…), .transform("…"), .derivative("field"), .frame(N) or .scene()'
 
 export type Parsed = { cell: Cell } | { problem: string }
 
@@ -141,15 +147,25 @@ function readNumber(arg: string | undefined): number | null {
   return arg && Number.isFinite(Number(arg)) ? Number(arg) : null
 }
 
-// Positional arguments, and the name=value ones by name.
-function readArgs(args: string[]): { plain: string[]; named: Record<string, string> } {
-  const plain: string[] = [], named: Record<string, string> = {}
-  for (const arg of args) {
-    const m = /^([a-z_]+)\s*=(?!=)\s*(.+)$/s.exec(arg)
-    if (m) named[m[1]] = m[2]
-    else plain.push(arg)
+// A command's arguments by name, those without one in the order of `keys`; a
+// sentence about one it can't use, which would otherwise be left out without
+// a word; null when a quote or bracket is still open.
+function readArgs(text: string, command: string, keys: string[]): { args: Record<string, string> } | { problem: string } | null {
+  const parts = splitArgs(text)
+  if (!parts) return null
+  const args: Record<string, string> = {}
+  let next = 0
+  for (const part of parts) {
+    const m = /^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$/s.exec(part)
+    const key = m ? m[1] : keys[next++]
+    if (!keys.includes(key)) {
+      const known = keys.join(', ').replace(/, (?=[^,]*$)/, ' and ')
+      return { problem: keys.length ? `This notebook supports ${known} for ${command}.` : `${command}() takes no arguments here.` }
+    }
+    if (key in args) return { problem: `Give each ${command} argument only once.` }
+    args[key] = m ? m[2] : part
   }
-  return { plain, named }
+  return { args }
 }
 
 // The cell a typed command stands for, a sentence saying why it can't run,
@@ -168,26 +184,24 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
   const search = /^search\((.*)\)$/s.exec(typed)
   if (search) {
     if (!imageTopics(nb).length) return { problem: 'This bag has no camera topics to search.' }
-    const query = readString(search[1].trim())
+    const read = readArgs(search[1], 'search', ['query'])
+    if (!read || 'problem' in read) return read
+    const query = readString(read.args.query)
     return query === null ? { problem: 'Put what to look for in quotes: search("a red cup")' } : cell({ type: 'search', query })
   }
 
-  if (/^(bf)?\.health(_report)?\(\)(\.report\(\))?$/.test(typed)) return cell({ type: 'health' })
+  const health = /^(?:bf)?\.health(?:_report)?\((.*)\)$/s.exec(typed.replace(/\.report\(\)$/, ''))
+  if (health) {
+    const read = readArgs(health[1], 'health', [])
+    return !read || 'problem' in read ? read : cell({ type: 'health' })
+  }
 
   const sync = /^(?:bf)?\.sync\((.*)\)$/s.exec(typed.replace(/\.head\(\d*\)$/, ''))
   if (sync) {
-    const parts = splitArgs(sync[1])
+    const read = readArgs(sync[1], 'sync', ['topics', 'method', 'tolerance_ms', 'anchor'])
+    if (!read || 'problem' in read) return read
+    const named = read.args
     const example = `bf.sync([${plottableTopics(nb).slice(0, 2).map(t => `"${t}"`).join(', ')}])`
-    if (!parts) return null
-    const { plain, named } = readArgs(parts)
-    const keys = ['topics', 'method', 'tolerance_ms', 'anchor']
-    if (plain.length + Object.keys(named).length !== parts.length || plain.some((_, i) => keys[i] in named)) {
-      return { problem: 'Give each sync argument only once.' }
-    }
-    if (plain.length > keys.length || Object.keys(named).some(key => !keys.includes(key))) {
-      return { problem: 'This notebook supports topics, method, tolerance_ms and anchor for sync.' }
-    }
-    plain.forEach((value, i) => { named[keys[i]] = value })
     const list = /^\[(.*)\]$/s.exec(named.topics ?? '')
     const topics = (list && splitArgs(list[1]) || []).map(readString)
     if (topics.length < 2 || topics.includes(null)) return { problem: `Name two or more topics to align: ${example}` }
@@ -208,10 +222,17 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     return cell({ type: 'sync', topics: topics as string[], method, toleranceMs, anchor })
   }
 
-  const compare = /^compare\(\s*bf\[\s*(["'])(.+?)\1\s*\].*\)$/s.exec(typed)
+  const compare = /^compare\((.*)\)$/s.exec(typed)
   if (compare) {
-    const problem = topicProblem(compare[2], plottableTopics(nb), `${compare[2]} is a camera topic; compare draws number fields.`)
-    return problem ? { problem } : cell({ type: 'compare', topic: compare[2] })
+    const read = readArgs(compare[1], 'compare', ['topic', 'bags'])
+    if (!read || 'problem' in read) return read
+    const topic = /^bf\[\s*(["'])(.+?)\1\s*\]$/s.exec(read.args.topic ?? '')?.[2]
+    // A cell's header says how many bags it has.
+    if (!topic || !/^(bags|\d+ bags?)$/.test(read.args.bags ?? 'bags')) {
+      return { problem: `Name one topic, and choose the bags in the cell: compare(bf["${plottableTopics(nb)[0] ?? '/topic'}"], bags)` }
+    }
+    const problem = topicProblem(topic, plottableTopics(nb), `${topic} is a camera topic; compare draws number fields.`)
+    return problem ? { problem } : cell({ type: 'compare', topic })
   }
 
   const onTopic = /^bf\[\s*(["'])(.+?)\1\s*\]\s*(?:\.([a-z_]+)\((.*)\))?$/s.exec(typed)
@@ -222,54 +243,47 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     const problem = topicProblem(topic, [...plottableTopics(nb), ...imageTopics(nb)], '')
     return problem ? { problem } : null
   }
-  const args = splitArgs(argText)
-  if (!args) return null
-  const { plain, named } = readArgs(args)
-
-  if (method === 'frame' || method === 'scene') {
-    const problem = method === 'frame'
-      ? topicProblem(topic, imageTopics(nb), `${topic} isn't a camera topic, so it has no frames.`)
-      : topicProblem(topic, pointcloudTopics(nb), `${topic} isn't a point cloud.`)
-    if (problem) return { problem }
-    if (method === 'scene') return cell({ type: 'scene', topic })
-    const frame = plain.length ? readNumber(plain[0]) : 0
-    return frame === null || frame < 0 || !Number.isInteger(frame)
-      ? { problem: `Give a frame number, counted from 0: bf["${topic}"].frame(0)` }
-      : cell({ type: 'image', topic, frame })
-  }
-
-  const camera = topicProblem(topic, plottableTopics(nb), `${topic} is a camera topic. See its pictures with bf["${topic}"].frame(0)`)
-  if (camera && !['plot', 'stats', 'select', 'time_slice', 'query', 'transform', ...OPS].includes(method)) {
-    return { problem: `Say what to do with ${topic}: ${TOPIC_METHODS}.` }
-  }
-  if (camera) return { problem: camera }
+  if (!METHODS[method]) return { problem: `There is no .${method}() here. A topic has ${TOPIC_METHODS}.` }
+  const read = readArgs(argText, method, METHODS[method])
+  if (!read) return null
+  const problem = method === 'frame' ? topicProblem(topic, imageTopics(nb), `${topic} isn't a camera topic, so it has no frames.`)
+    : method === 'scene' ? topicProblem(topic, pointcloudTopics(nb), `${topic} isn't a point cloud.`)
+      : topicProblem(topic, plottableTopics(nb), `${topic} is a camera topic. See its pictures with bf["${topic}"].frame(0)`)
+  if (problem) return { problem }
+  if ('problem' in read) return read
+  const { args } = read
   switch (method) {
+    case 'scene': return cell({ type: 'scene', topic })
+    case 'frame': {
+      const frame = args.index === undefined ? 0 : readNumber(args.index)
+      return frame === null || frame < 0 || !Number.isInteger(frame)
+        ? { problem: `Give a frame number, counted from 0: bf["${topic}"].frame(0)` }
+        : cell({ type: 'image', topic, frame })
+    }
     case 'plot': return cell({ type: 'plot', topic })
     case 'stats': return cell({ type: 'stats', topic })
     case 'select':
     case 'time_slice': {
-      const [from, to] = plain.map(readNumber)
-      return from == null || to == null || from >= to
+      const from = readNumber(args.start), to = readNumber(args.end)
+      return from === null || to === null || from >= to
         ? { problem: `Give a start and a later end, in seconds from the bag's start: bf["${topic}"].select(1, 2.5)` }
         : cell({ type: 'plot', topic, window: [from, to] })
     }
     case 'query': {
-      const expression = readString(argText.trim()) ?? argText.trim()
+      const expression = readString(args.expression) ?? args.expression ?? ''
       return cell({ type: 'query', topic, expression: expression === '…' ? '' : expression })
     }
     case 'transform': {
-      const expression = readString(plain[0]) ?? argText.trim()
+      const expression = readString(args.expression) ?? args.expression
       return expression
         ? cell({ type: 'transform', topic, expression })
         : { problem: `Give a Polars expression: bf["${topic}"].transform("pl.col('x') * 2")` }
     }
   }
-  if (!OPS.includes(method)) return { problem: `There is no .${method}() here. A topic has ${TOPIC_METHODS}.` }
-  const column = plain.length ? readString(plain[0]) : undefined
+  const column = args.column === undefined ? undefined : readString(args.column)
   if (column === null) return { problem: `Put the field's name in quotes: bf["${topic}"].${method}("field")` }
   const param = OP_PARAM[method]
-  const given = param && (named[param.name] ?? plain[1])
-  const value = given === undefined ? undefined : readNumber(given)
+  const value = param && args[param.name] !== undefined ? readNumber(args[param.name]) : undefined
   if (value === null) return { problem: `${param!.name} is a number, such as ${param!.name}=${param!.initial}.` }
   return cell({ type: 'transform', topic, op: method, column, params: value === undefined ? undefined : { [param!.name]: value } })
 }
