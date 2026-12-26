@@ -79,7 +79,7 @@ export async function mockFrameSearch(page: Page, request: APIRequestContext): P
   } }))
   await page.route(new RegExp(`/api/bags/${BAG}/scene/camera-frame-at`), route =>
     route.fulfill({ json: { t_sec: Number(new URL(route.request().url()).searchParams.get('frame')) / HZ, frames: 200 } }))
-  await page.route(/\/api\/bags\/\d+\/topics\/camera\/front\/frame\/\d+/, route =>
+  await page.route(/\/api\/bags\/\d+\/topics\/\/camera\/front\/frame\/\d+/, route =>
     route.fulfill({ contentType: 'image/svg+xml', body: picture(Number(/frame\/(\d+)/.exec(route.request().url())![1])) }))
   return mock
 }

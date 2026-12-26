@@ -826,6 +826,11 @@ _FRAME_SUBROUTE = __import__("re").compile(r"^(?P<topic>.+)/frame/(?P<idx>\d+)$"
 _THUMB_SUBROUTE = "/thumbnail"
 
 
+def _topic_called(bag: dict[str, Any], name: str) -> str:
+    """The topic that ``/topics/{name}`` asks for: the one with this name, else the one with a / before it."""
+    return name if name.startswith("/") or any(t["name"] == name for t in bag["topics"]) else "/" + name
+
+
 @app.get("/api/bags/{bag_id}/topics/{topic_name:path}")
 def get_topic_data(
     bag_id: int,
@@ -876,26 +881,27 @@ def get_topic_data(
     With rows, ``exact`` has the integer columns a JavaScript number can't
     hold, as text.
 
-    The ``{topic_name:path}`` wildcard is greedy, so it also matches
+    The leading / of a topic can be left out, unless the bag has a topic
+    without one too. The ``{topic_name:path}`` wildcard is greedy, so it also matches
     sub-routes like ``.../frame/N`` and ``.../thumbnail``. We dispatch
     those inline here so FastAPI doesn't need two separate handlers to
     disambiguate. A topic of the bag that is called ``/camera/thumbnail``
     itself comes first.
     """
     bag = _indexed_bag(bag_id)
-    topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
+    asked, topic_name = topic_name, _topic_called(bag, topic_name)
     if all(t["name"] != topic_name for t in bag["topics"]):
-        if m := _FRAME_SUBROUTE.match(topic_name):
+        if m := _FRAME_SUBROUTE.match(asked):
             return get_frame_image(
                 bag_id=bag_id,
                 topic_name=m.group("topic"),
                 frame_index=int(m.group("idx")),
                 width=width,
             )
-        if topic_name.endswith(_THUMB_SUBROUTE):
+        if asked.endswith(_THUMB_SUBROUTE):
             return get_topic_thumbnail(
                 bag_id=bag_id,
-                topic_name=topic_name.removesuffix(_THUMB_SUBROUTE),
+                topic_name=asked.removesuffix(_THUMB_SUBROUTE),
             )
 
     from resurrector.dashboard.cache import (
@@ -2049,7 +2055,7 @@ def get_frame_image(
         if bag is None:
             raise _no_such_bag(bag_id)
 
-        topic_name = "/" + topic_name if not topic_name.startswith("/") else topic_name
+        topic_name = _topic_called(bag, topic_name)
 
         # Confirm topic exists and is image-typed before we try to build offsets.
         topic_info = next(
@@ -2190,12 +2196,13 @@ def search_frames_api(
         raise HTTPException(503, {"kind": "clip_model_unavailable", "message": str(e)})
 
     def where(r: Any, frame_index: int) -> dict[str, Any]:
+        from urllib.parse import quote
         return {
             "bag_id": r.bag_id,
             "bag_path": r.bag_path,
             "bag_name": Path(r.bag_path).name,
             "topic": r.topic,
-            "thumbnail_url": f"/api/bags/{r.bag_id}/topics/{r.topic.lstrip('/')}/frame/{frame_index}?width=320",
+            "thumbnail_url": f"/api/bags/{r.bag_id}/topics/{quote(r.topic)}/frame/{frame_index}?width=320",
         }
 
     if clips:

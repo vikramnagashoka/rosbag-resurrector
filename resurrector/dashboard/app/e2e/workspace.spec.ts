@@ -622,7 +622,7 @@ test.describe('classic Explorer', () => {
     await expect.poll(async () => Math.abs((await drawn())[0] - a)).toBeLessThan(0.05)
     expect(Math.abs((await drawn())[1] - b)).toBeLessThan(0.05)
 
-    const again = page.waitForResponse(r => /topics\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
+    const again = page.waitForResponse(r => /topics\/\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
     await dragOver(page, plotArea(page), 0.25, 0.75)
     const { series } = await (await again).json()
     // /ramp's value is its time: 10.5 to 11.5.
@@ -886,7 +886,7 @@ test.describe('classic Explorer', () => {
     const reason = 'Topic \'/gizmo\' has no decoder for acme_msgs/msg/Gizmo.'
     await page.route(/\/decoders$/, r => r.fulfill({ json: {
       undecodable: [{ topic: '/gizmo', message_type: 'acme_msgs/msg/Gizmo', reason: 'no .msg' }], loaded_paths: [] } }))
-    await page.route(/\/topics\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
+    await page.route(/\/topics\/\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
     await page.goto(`/classic/bag/${id}`)
     const rows = page.getByRole('button', { name: /msgs/ })
     await expect(rows.first()).toBeVisible()

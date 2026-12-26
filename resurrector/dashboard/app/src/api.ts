@@ -84,6 +84,10 @@ export async function send(url: string, init: RequestInit = {}): Promise<Respons
   }
 }
 
+// By its exact name: a bag can have both imu and /imu.
+const topicAddress = (bagId: number, topic: string) =>
+  `/api/bags/${bagId}/topics/${topic.split('/').map(encodeURIComponent).join('/')}`
+
 // An address the browser opens itself, which can't send the header.
 function addressOf(path: string, query: Record<string, string | number | undefined>): string {
   const given = Object.entries({ ...query, index: indexId ?? undefined }).filter(([, v]) => v !== undefined)
@@ -615,9 +619,8 @@ export const api = {
     bagId: number,
     topic: string,
     opts?: { startSec?: number; endSec?: number; maxPoints?: number; limit?: number; offset?: number },
-  ) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return request<TopicDataResponse>('GET', `/api/bags/${bagId}/topics/${t}`, {
+  ) =>
+    request<TopicDataResponse>('GET', topicAddress(bagId, topic), {
       query: {
         start_sec: opts?.startSec,
         end_sec: opts?.endSec,
@@ -625,23 +628,20 @@ export const api = {
         limit: opts?.limit,
         offset: opts?.offset,
       },
-    })
-  },
+    }),
   getTopicSeries: (
     bagId: number,
     topic: string,
     opts?: { startSec?: number; endSec?: number; maxPoints?: number },
-  ) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return request<TopicSeriesResponse>('GET', `/api/bags/${bagId}/topics/${t}`, {
+  ) =>
+    request<TopicSeriesResponse>('GET', topicAddress(bagId, topic), {
       query: {
         layout: 'series',
         start_sec: opts?.startSec,
         end_sec: opts?.endSec,
         max_points: opts?.maxPoints,
       },
-    })
-  },
+    }),
   getValueAt: (bagId: number, topic: string, tSec: number, signal?: AbortSignal) =>
     request<RecordedValue>('GET', `/api/bags/${bagId}/value`, { query: { topic, t_sec: tSec }, signal }),
   getTopicStats: (bagId: number, topic: string) =>
@@ -725,10 +725,8 @@ export const api = {
     ),
   getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
     request<{ t_sec: number; frames: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
-  frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width, file: states.get(bagId) })
-  },
+  frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) =>
+    addressOf(`${topicAddress(bagId, topic)}/frame/${frameIndex}`, { width, file: states.get(bagId) }),
   reportUrl: (bagId: number, startSec: number, endSec: number) =>
     addressOf(`/api/bags/${bagId}/report`, { start_sec: startSec, end_sec: endSec, fmt: 'html' }),
 

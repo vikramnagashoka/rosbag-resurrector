@@ -298,7 +298,7 @@ test.describe('Explorer', () => {
       await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
       const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
       await expect(said).toHaveCount(0)
-      const drawn = page.waitForRequest(r => r.url().includes('/topics/spiky?'))
+      const drawn = page.waitForRequest(r => r.url().includes('/topics//spiky?'))
       utimesSync(path, new Date(), new Date(Date.now() + 5000))
       await page.mouse.move(box.x + box.width * 0.6, box.y + 60)
       await drawn

@@ -7,18 +7,21 @@ and one frame request with a big width filled the computer's memory.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import struct
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from mcap.writer import Writer
 from PIL import Image
 
 from resurrector.dashboard.api import app
 from resurrector.ingest import indexer
 from tests.fixtures.ros2_definitions import DEFINITIONS
+from tests.fixtures.typed_bag import FLOAT, write_typed_bag
 from tests.test_images import raw_msg
 
 START = 1_700_000_000 * 10**9
@@ -217,3 +220,40 @@ def test_tables_have_other_numbers_as_numbers(client):
     assert list(rows["exact"]) == ["timestamp_ns"]
     query = {"bag_id": 1, "topic": "/ramp", "expression": 'pl.col("data").len()'}
     assert client.post("/api/transforms/preview", json=query).json()["exact"] == {}
+
+
+NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é"]
+
+
+def test_a_topic_is_found_by_its_exact_name(tmp_path, monkeypatch):
+    """Would catch: a bag that wasn't recorded by ROS, whose topic `imu` is "/imu not found"."""
+    from urllib.parse import quote
+
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    image = ("sensor_msgs/msg/CompressedImage", DEFINITIONS["sensor_msgs/msg/CompressedImage"])
+    picture = io.BytesIO()
+    Image.new("RGB", (32, 24), "red").save(picture, "JPEG")
+    frame = {"header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": ""}, "format": "jpeg",
+             "data": picture.getvalue()}
+    write_typed_bag(tmp_path / "named.mcap", {**dict.fromkeys(NAMES, FLOAT), "cam": image, "/cam%2F": image}, [
+        *((START + i, name, {"data": float(i)}) for i, name in enumerate(NAMES)),
+        (START, "cam", frame), (START, "/cam%2F", frame)])
+    assert TestClient(app).post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+
+    async def check():  # TestClient unquotes an address twice; a server does it once
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+            for i, name in enumerate(NAMES):
+                answer = await client.get(f"/api/bags/1/topics/{quote(name)}")
+                assert answer.status_code == 200, answer.text
+                assert answer.json()["data"][0]["data"] == i, name
+                stats = await client.get("/api/bags/1/stats", params={"topic": name})
+                assert stats.json()["topic"] == name
+            answer = await client.get("/api/bags/1/topics/a%20b")  # the / can be left out
+            assert answer.json()["data"][0]["data"] == 2
+            for name in ("cam", "/cam%2F"):
+                for route in ("frame/0", "thumbnail"):
+                    answer = await client.get(f"/api/bags/1/topics/{quote(name)}/{route}")
+                    assert answer.headers["content-type"] == "image/jpeg", answer.text
+
+    asyncio.run(check())
