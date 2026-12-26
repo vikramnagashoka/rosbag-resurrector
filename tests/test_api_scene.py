@@ -20,7 +20,9 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
+from tests.fixtures.ros2_definitions import DEFINITIONS
 from tests.fixtures.scene_bag import generate_scene_bag
+from tests.test_cdr_reference import _header, _write_bag
 
 
 @pytest.fixture
@@ -189,6 +191,49 @@ def test_a_transform_is_found_by_when_it_was_recorded(tmp_path, monkeypatch, sta
         return edge["translation"][0]
 
     assert [x(t_sec=0), x(t_sec=3), x(t_sec=6.5), x(t_sec=99), x()] == [0, 3, 6.5, 10, 10]
+
+
+def _without(definition: str, *names: str) -> str:
+    return "\n".join(line for line in definition.split("\n") if line.split()[-1:] not in [[n] for n in names])
+
+
+IRON = DEFINITIONS["visualization_msgs/msg/MarkerArray"]
+HUMBLE = _without(IRON, "texture_resource", "texture", "uv_coordinates", "mesh_file")
+MARKERS = [{"header": _header("base"), "ns": "n" * i, "id": i, "type": kind, "pose": {"position": {"x": i / 2}},
+            "text": f"text {i}", **more}
+           for i, (kind, more) in enumerate([
+               (2, {}), (5, {"points": [{"x": 1.0}] * 4, "colors": [{"r": 1.0}] * 4}), (8, {"points": [{"x": 2.0}] * 3})])]
+SHOWN = [("SPHERE", 0, 0, "text 0"), ("LINE_LIST", 1, 0.5, "text 1"), ("POINTS", 2, 1, "text 2")]
+
+
+def _markers(answer):
+    return [(m["type_name"], m["id"], m["position"][0], m["text"]) for m in answer["markers"]]
+
+
+@pytest.mark.parametrize("kind, definition, message, part, read, shown", [
+    ("visualization_msgs/msg/MarkerArray", HUMBLE, {"markers": MARKERS}, "markers?topic=/t", _markers, SHOWN),
+    ("visualization_msgs/msg/MarkerArray", IRON, {"markers": MARKERS}, "markers?topic=/t", _markers, SHOWN),
+    *(("visualization_msgs/msg/Marker", ros.split("MSG: visualization_msgs/Marker\n")[1], MARKERS[1],
+       "markers?topic=/t", _markers, SHOWN[1:2]) for ros in (HUMBLE, IRON)),
+    *(("std_msgs/msg/String", text, {"version": 3, "data": "<robot/>"}, "urdf-from-bag?topic=/t",
+       lambda answer: answer["urdf"], "<robot/>") for text in ("string data", "uint32 version\nstring data")),
+], ids=["markers, Humble", "markers, Iron", "marker, Humble", "marker, Iron", "robot model", "with a version"])
+def test_the_scene_follows_the_bags_own_definitions(
+    tmp_path, monkeypatch, kind, definition, message, part, read, shown,
+):
+    """Would catch: 2 of 3 markers from a ROS after Humble, the second at (2e-314, 0, 2e-313)."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setitem(DEFINITIONS, kind, definition)
+    _write_bag(tmp_path / "own.mcap", [("/t", kind, message)])
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+    r = client.get(f"/api/bags/1/scene/{part}")
+    assert r.status_code == 200, r.text
+    assert read(r.json()) == shown
 
 
 def test_only_the_cloud_shown_is_decoded(tmp_path, monkeypatch):

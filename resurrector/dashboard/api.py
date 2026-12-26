@@ -3551,7 +3551,7 @@ def _build_tf_tree(bag_path: str, time_ns: int | None = None):
     transforms are always loaded in full since they're typically tiny.
     """
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.scene import TFTree, parse_tf_message
+    from resurrector.core.scene import TFTree, Transform
 
     tree = TFTree()
     bf = BagFrame(bag_path)
@@ -3569,10 +3569,12 @@ def _build_tf_tree(bag_path: str, time_ns: int | None = None):
         for msg in parser.read_messages(
             topics=[topic], end_time_ns=end_time_ns,
         ):
-            if msg.raw_data is None:
-                continue
-            for tf in parse_tf_message(msg.raw_data, is_static=is_static):
-                tree.add(tf, msg.timestamp_ns)
+            # From the decoded message: the raw bytes follow the bag's own definition.
+            for t in msg.data.get("transforms", ()):
+                tree.add(Transform(
+                    t["parent_frame"], t["child_frame"], t["timestamp_ns"],
+                    tuple(t["translation"]), tuple(t["rotation"]), is_static,
+                ), msg.timestamp_ns)
     return tree
 
 
@@ -3618,9 +3620,7 @@ def get_scene_pointcloud(
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.scene import (
-        decode_pointcloud2_xyz, parse_pointcloud2_meta,
-    )
+    from resurrector.core.scene import decode_pointcloud2_xyz, pointcloud2_meta_from_fields
 
     bf = BagFrame(bag["path"])
     kind = next((ti.message_type for ti in bf.metadata.topics if ti.name == topic), None)
@@ -3632,8 +3632,9 @@ def get_scene_pointcloud(
     msg = _nearest_message(bf, topic, _scene_time(bf.metadata.start_time_ns, time_ns, t_sec))
     if msg is None:
         raise HTTPException(404, f"No PointCloud2 messages on {topic!r}")
-    meta = parse_pointcloud2_meta(msg.raw_data)
-    if meta is None:
+    try:
+        meta = pointcloud2_meta_from_fields(msg.data)
+    except KeyError:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a PointCloud2")
     pts = decode_pointcloud2_xyz(
         msg.raw_data, meta, max_points=max_points,
@@ -3790,7 +3791,6 @@ def get_scene_markers(
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.scene import parse_marker, parse_marker_array
 
     bf = BagFrame(bag["path"])
     topic_info = next(
@@ -3800,23 +3800,17 @@ def get_scene_markers(
         raise HTTPException(404, f"Topic {topic!r} not found")
     if not topic_info.message_type.endswith(_MARKER_TYPES):
         raise HTTPException(400, f"Topic {topic!r} has no markers (type: {topic_info.message_type})")
-    is_array = topic_info.message_type.endswith("/MarkerArray")
 
     msg = _nearest_message(bf, topic, _scene_time(bf.metadata.start_time_ns, time_ns, t_sec))
     if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
-    if is_array:
-        markers = parse_marker_array(msg.raw_data)
-    else:
-        single = parse_marker(msg.raw_data)
-        markers = [single] if single is not None else []
-
+    markers = msg.data.get("markers", [msg.data["marker"]] if "marker" in msg.data else [])
     return {
         "topic": topic,
         "time_ns": msg.timestamp_ns,
         "n_markers": len(markers),
-        "markers": [m.to_dict() for m in markers],
+        "markers": markers,
     }
 
 
@@ -3867,27 +3861,25 @@ def get_urdf_from_bag(bag_id: int, topic: str = "/robot_description") -> Any:
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.ingest.parser import _decode_with
+    from resurrector.ingest.ros2msg import compile_decoder
 
     bf = BagFrame(bag["path"])
-    if topic not in {ti.name for ti in bf.metadata.topics}:
+    kind = next((ti.message_type for ti in bf.metadata.topics if ti.name == topic), None)
+    if kind is None:
         raise HTTPException(
             404,
             f"Topic {topic!r} not found in bag (typical robot_description "
             f"location is /robot_description)",
         )
-    # Try to read the first message; std_msgs/String CDR is just a
-    # length-prefixed string after the 4-byte CDR header.
+    string = compile_decoder("std_msgs/msg/String", "string data")
     for msg in bf._parser.read_messages(topics=[topic]):
-        if msg.raw_data is None or len(msg.raw_data) < 8:
-            continue
-        import struct
-        try:
-            (n,) = struct.unpack_from("<I", msg.raw_data, 4)
-            payload = msg.raw_data[8:8 + n].decode("utf-8", errors="replace")
-        except (struct.error, UnicodeDecodeError):
-            continue
-        if "<robot" in payload:
-            return {"urdf": payload, "topic": topic}
+        fields = msg.data
+        if "_unparsed" in fields and kind == "std_msgs/msg/String":  # no definition in the bag
+            fields = _decode_with(string, kind, msg.raw_data)
+        urdf = fields.get("data")
+        if isinstance(urdf, str) and "<robot" in urdf:
+            return {"urdf": urdf, "topic": topic}
     raise HTTPException(
         404,
         f"No URDF-like message found on {topic!r} (no <robot tag in payloads)",

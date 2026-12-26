@@ -481,6 +481,18 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
         return None
 
 
+def pointcloud2_meta_from_fields(m: dict[str, Any]) -> PointCloud2Meta:
+    """:class:`PointCloud2Meta` from a decoded PointCloud2 (``Message.data``), which
+    follows the bag's own definition of the type. KeyError for a damaged message."""
+    return PointCloud2Meta(
+        frame_id=m["header"]["frame_id"],
+        **{k: m[k] for k in ("height", "width", "point_step", "row_step", "is_bigendian", "fields")},
+        is_dense=m.get("is_dense", True),
+        data_offset=m["_pointcloud_data_offset"],
+        data_length=m["_pointcloud_data_length"],
+    )
+
+
 def decode_pointcloud2_xyz(
     raw_data: bytes, meta: PointCloud2Meta, max_points: int | None = None,
 ) -> np.ndarray | None:
