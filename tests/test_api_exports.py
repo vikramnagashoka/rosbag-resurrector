@@ -247,3 +247,46 @@ def test_an_export_aligns_with_the_method_that_was_picked(client, tmp_path):
     assert at_40_ms(sync_method="interpolate") == pytest.approx(40)
     r = client.post(f"/api/bags/{bag}/export", params={"sync": True, "sync_method": "linear", "output_dir": str(tmp_path / "x")})
     assert r.status_code == 400 and "sample_and_hold" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("roots", ["not set", "set"])
+def test_the_pages_own_suggestions_can_be_written(client, tmp_path, monkeypatch, roots):
+    """RESURRECTOR_ALLOWED_ROOTS replaces the default folders. Would catch: "Open in Jupyter", the
+    export dialogs' ./export/<bag> and the Datasets page's ./datasets all refused once it is set."""
+    bags = tmp_path / "bags"
+    (tmp_path / "start").mkdir()
+    bags.mkdir()
+    monkeypatch.chdir(tmp_path / "start")
+    if roots == "set":
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(bags))
+    else:
+        monkeypatch.delenv("RESURRECTOR_ALLOWED_ROOTS")
+    bag_id, = _index(write_run(bags / "run.mcap", [(i / 10, float(i)) for i in range(20)]))
+    paths = client.get("/api/system/paths").json()
+    assert paths["output_base"] == ("." if roots == "not set" else str(bags.resolve()))
+
+    r = _trim(client, bag_id, f"{paths['jupyter_folder']}/{bag_id}_signal.parquet", format="parquet")
+    assert r.status_code == 200, r.text
+    assert pl.read_parquet(r.json()["output"]).height > 0
+    r = client.post(f"/api/bags/{bag_id}/export", params={"output_dir": f"{paths['output_base']}/export/run"})
+    assert r.status_code == 200, r.text
+    client.post("/api/datasets", json={"name": "d"})
+    client.post("/api/datasets/d/versions", json={"version": "1", "bag_refs": [{"path": str(bags / "run.mcap")}]})
+    r = client.post("/api/datasets/d/versions/1/export", json={"output_dir": f"{paths['output_base']}/datasets"})
+    assert r.status_code == 200, r.text
+
+
+def test_the_jupyter_folder_opens_nothing_else(client, tmp_path, monkeypatch):
+    bags = tmp_path / "bags"
+    bags.mkdir()
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(bags))
+    bag_id, = _index(write_run(bags / "run.mcap", [(i / 10, float(i)) for i in range(20)]))
+    jupyter = tmp_path / "state" / "jupyter"
+    jupyter.mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    (jupyter / "link").symlink_to(tmp_path / "outside")
+    for out in (jupyter.parent / "x.csv", jupyter / ".." / "x.csv", jupyter / "link" / "x.csv", f"{jupyter}2/x.csv"):
+        assert _trim(client, bag_id, out).status_code in (400, 403), out
+    # An export or a scan has no business there.
+    assert client.post(f"/api/bags/{bag_id}/export", params={"output_dir": str(jupyter)}).status_code == 403
+    assert not list((tmp_path / "outside").iterdir())

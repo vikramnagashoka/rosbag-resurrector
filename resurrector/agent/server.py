@@ -53,7 +53,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from resurrector.agent import budget, tools
-from resurrector.core.paths import ALLOWED_ROOTS_ENV
+from resurrector.core.paths import resolve_allowed_roots
 
 logger = logging.getLogger("resurrector.agent.server")
 
@@ -207,11 +207,11 @@ def _question(name: str, bag: Path, und: list) -> str:
         lines.append(f"  and {n - QUESTION_TOPIC_CAP} more")
     lines.append(
         f"Resurrector has no decoder for {'this message type' if n == 1 else 'these message types'}, so {name} "
-        f"can't read {its} fields. Point it at a folder of .msg files under your home folder (your ROS "
-        f"workspace's src/, e.g. ~/ros2_ws/src; a folder elsewhere must first be added to "
-        f"{ALLOWED_ROOTS_ENV}) to decode {it}, or keep going with health only: the health checks still "
-        f"cover {it}."
+        f"can't read {its} fields. Point it at a folder of .msg files (your ROS workspace's src/, e.g. "
+        f"~/ros2_ws/src) to decode {it}, or keep going with health only: the health checks still cover {it}."
     )
+    folders = ", ".join(dict.fromkeys(clip(str(r)) for r in resolve_allowed_roots())) or "none"
+    lines.append(f"The folder has to be in one this server may read: {folders}. For another: {tools._allow_hint()}")
     health_only = {"export": f"export the other topics without {it}",
                    "sync_topics": f"sync the other topics without {it}"}.get(name, f"skip {name}; get {its} health check")
     lines.append(f"load_definitions: load the folder in path, then go on. health_only: {health_only}. "

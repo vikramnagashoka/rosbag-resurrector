@@ -81,7 +81,8 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, default_index_path, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home,
+    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, default_index_path, lands_on_filesystem_root, resolve_allowed_roots,
+    resurrector_home,
     validate_definitions_path, validate_path,
     working_folder,
 )
@@ -373,7 +374,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError(
             "path_not_allowed",
             f"{e.path} is outside the folders {who} may read.",
-            hint=_allow_hint(),
+            hint=_allow_hint(e.path),
             allowed_roots=roots,
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
@@ -1076,19 +1077,18 @@ def _raise_timeout_hint(need: int) -> str:
     return by_hand[0].upper() + by_hand[1:]
 
 
-def _allow_hint() -> str:
+def _allow_hint(path: str | None = None) -> str:
+    """How to allow the folder ``path`` is in, or without one, any folder."""
     ctx = _current.get(None)
-    if ctx is not None and ctx.surface == "cli":
+    if ctx is not None and ctx.surface == "cli" and path is not None:
         # `agent install --allow` changes host configs, not this command's roots.
-        return (f"`resurrector tool` reads under your home folder, the temp folder, RESURRECTOR_HOME and the "
-                f"folder it runs from. Run it from that folder (cd there first), or set "
-                f"RESURRECTOR_ALLOWED_ROOTS=<dir> for the command; that replaces those defaults, so list every "
-                f"folder it needs, separated by '{os.pathsep}'.")
+        start = "Set" if os.environ.get(ALLOWED_ROOTS_ENV, "").strip() else "Run it from that folder (cd there first), or set"
+        return f"{start} {allowed_roots_with(path)} for the command: that allows the folder and the ones in allowed_roots."
     if _agent_installed() and agent_install_available():
         return f"Allow the folder with `{_install_again('--allow')} <dir>`, then restart the agent."
     # `agent install` would add a second server next to a plugin's or hand-written one.
     return (f"Set RESURRECTOR_ALLOWED_ROOTS in this server's environment to every folder it needs, separated "
-            f"by '{os.pathsep}' (it replaces the folders in allowed_roots), then restart the agent.")
+            f"by '{os.pathsep}' (it replaces the folders allowed now), then restart the agent.")
 
 
 # Settings a terminal run needs to see the bags, cache and decoders this server sees.

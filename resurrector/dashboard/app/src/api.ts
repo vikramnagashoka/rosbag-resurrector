@@ -956,6 +956,8 @@ export interface SystemPaths {
   tmp: string
   cwd: string
   resurrector_cache: string
+  jupyter_folder: string
+  output_base: string
   allowed_roots: string[]
   // Shell-ready start of a command that runs this install (full path to
   // the script or app binary, or `<python> -P -m resurrector`), and the

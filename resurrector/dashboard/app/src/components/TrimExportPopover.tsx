@@ -9,6 +9,7 @@ import AllOrNone from './AllOrNone'
 import { timeDigits } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
+import { useSystemPaths } from '../lib/useSystemPaths'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
 import { NumberField } from './NumberField'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
@@ -105,6 +106,7 @@ export default function TrimExportPopover({
   const oneFile = format === 'mcap' || format === 'mp4' || topics.length === 1
   const ending = oneFile ? ENDING[format] : null
   const folder = useExportFolder(bagId)
+  const allowed = useSystemPaths()?.allowed_roots.join(', ')
   const digits = timeDigits(end - start)
   const what = oneFile && format !== 'mcap' && topics.length === 1
     ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : 'trim'
@@ -243,12 +245,13 @@ export default function TrimExportPopover({
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            gap: 12,
             marginBottom: 12,
             fontSize: 11,
             color: '#8b949e',
           }}
         >
-          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', flexShrink: 0 }}>
             <input
               type="checkbox"
               checked={rememberDir}
@@ -266,9 +269,12 @@ export default function TrimExportPopover({
             />
             Remember this directory
           </label>
-          <span title="Backend allows writes under your home dir, the OS temp dir, and the dashboard's working directory. Set RESURRECTOR_ALLOWED_ROOTS to broaden.">
-            allowed: $HOME, $TMP, dashboard cwd
-          </span>
+          {allowed && (
+            <span title={`The dashboard may write in: ${allowed}`}
+              style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              allowed: {allowed}
+            </span>
+          )}
         </div>
 
         <div style={{ marginBottom: 16 }}>

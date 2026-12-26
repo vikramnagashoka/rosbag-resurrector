@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { api, ApiError, type Bag, type CapabilityMap } from './api'
+import { api, ApiError, type Bag, type CapabilityMap, type SystemPaths } from './api'
 import { ErrorToastProvider } from './ErrorToast'
 import ClassicExportDialog from './components/ExportDialog'
 import NotebookExportDialog from './notebook/ExportDialog'
@@ -143,6 +143,13 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     fireEvent.change(presets, { target: { value: 'training-tabular' } })
     screen.getAllByRole('checkbox', { name: /^\// }).forEach(c => fireEvent.click(c))
     expect(dialogBox()).toHaveTextContent('Choose at least one topic.')
+  })
+
+  it('suggests a folder the dashboard may write', async () => {
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags', allowed_roots: ['/data/bags'] } as SystemPaths)
+    renderDialog(Dialog)
+    await waitFor(() => expect(screen.getByLabelText('Output directory')).toHaveValue('/data/bags/export/run_7'))
   })
 
   it('writes to a folder of the bag’s own, and asks before it replaces another export', async () => {

@@ -214,6 +214,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   addresses lead to the new pages, and the pages fit a phone.
 - Compare keeps bags with the same file name apart, and works out the
   difference from the recorded messages.
+- With `RESURRECTOR_ALLOWED_ROOTS` set, "Open in Jupyter" works and the
+  suggested output folders are ones the dashboard may write. An error about a
+  folder that isn't allowed gives the value that allows it.
 - Offsets, times and limits can be typed key by key, a minus sign and a
   decimal point included. Search says which query its results answer.
 - When the AI summary can't be written, Explain and the report say why.

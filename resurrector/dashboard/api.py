@@ -51,8 +51,9 @@ from resurrector.core.exceptions import (
     UnreadableBagError,
 )
 from resurrector.core.paths import (
-    DB_PATH_ENV, HOME_ENV, default_index_path, is_within, resolve_allowed_roots,
-    resurrector_home, user_path, validate_definitions_path, validate_path,
+    DB_PATH_ENV, HOME_ENV, allowed_roots_with, default_index_path, is_within, output_base,
+    resolve_allowed_roots, resurrector_home, user_path, validate_definitions_path, validate_path,
+    working_folder,
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
@@ -91,8 +92,8 @@ app.add_middleware(OriginCheck)
 
 # Configurable allowed roots for path operations (scan, export). When the
 # RESURRECTOR_ALLOWED_ROOTS env var is unset we default to a SAFE set: the
-# user's home directory, the OS temp dir, RESURRECTOR_HOME (where the
-# Jupyter button writes), AND the cwd of the dashboard process. The cwd is
+# user's home directory, the OS temp dir, RESURRECTOR_HOME
+# AND the cwd of the dashboard process. The cwd is
 # included because if the user launched
 # `resurrector dashboard` from inside their data folder (e.g. on WSL where
 # bags often live under /mnt/c/...), they clearly trust that location and
@@ -117,18 +118,29 @@ def _resolved_export_paths() -> dict[str, str]:
     and the path validator then rejects).
 
     ``resurrector_cache`` is ``RESURRECTOR_HOME`` (default
-    ``~/.resurrector``), the state folder this process uses; the Jupyter
-    button writes its exports there.
+    ``~/.resurrector``), the state folder this process uses, and
+    ``jupyter_folder`` where the Jupyter button writes its exports.
+    ``output_base`` is where the pages suggest other outputs: ``.``, the
+    folder the dashboard runs in, or another one when that isn't allowed.
     """
     import tempfile
     home = Path.home().resolve()
+    base = output_base()
     return {
         "home": str(home),
         "tmp": str(Path(tempfile.gettempdir()).resolve()),
         "cwd": str(Path.cwd().resolve()),
         "resurrector_cache": str(resurrector_home().resolve()),
+        "jupyter_folder": str(_jupyter_folder()),
+        "output_base": "." if base is None or base == working_folder() else str(base),
         "allowed_roots": [str(r) for r in _resolve_allowed_roots()],
     }
+
+
+def _jupyter_folder() -> Path:
+    """Where "Open in Jupyter" writes. The dashboard's own, like its uploads,
+    so it can be written whatever folders are allowed."""
+    return resurrector_home().resolve() / "jupyter"
 
 
 def _cli_env() -> dict[str, str]:
@@ -198,9 +210,7 @@ def _validate_path(path_str: str, validate=validate_path) -> Path:
       - paths containing ``..`` traversal components, and
       - paths that resolve outside the configured allowed roots.
 
-    Allowed roots default to {home, OS temp, dashboard cwd}; override
-    via the ``RESURRECTOR_ALLOWED_ROOTS`` environment variable
-    (os.pathsep-separated).
+    See :func:`~resurrector.core.paths.resolve_allowed_roots` for the roots.
     """
     try:
         return validate(_typed_path(path_str))
@@ -234,11 +244,15 @@ def _file_name(name: str, what: str) -> str:
     return name
 
 
-def _output_path(raw: Any, what: str) -> Path:
+def _output_path(raw: Any, what: str, own: Path | None = None) -> Path:
     """Where a route writes ``what``, absolute. ``~`` is the home folder, and
-    it doesn't have to exist yet."""
-    if not _typed_path(raw or ""):
+    it doesn't have to exist yet. ``own``: a folder of the dashboard's that
+    is always allowed."""
+    typed = _typed_path(raw or "")
+    if not typed:
         raise HTTPException(400, f"Enter {what}.")
+    if own is not None and "\0" not in typed and is_within(Path(typed), own):
+        return Path(typed).resolve()
     return _validate_path(raw)
 
 
@@ -1777,7 +1791,7 @@ def _leads_outside(bag: Path) -> str | None:
         if not any(is_within(file, root) for root in roots):
             what = "it's a link" if file == bag else f"{file.name} is a link"
             return (f"{what} to {file.resolve()}, outside the folders the dashboard may read. Scan that folder "
-                    "in a terminal, or add it to RESURRECTOR_ALLOWED_ROOTS and start the dashboard again.")
+                    f"in a terminal, or start the dashboard again with {allowed_roots_with(file)}")
     return None
 
 
@@ -3233,7 +3247,8 @@ def trim_bag_api(bag_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
     format_str = str(payload["format"])
     one_file = format_str in ("mcap", "mp4")
-    output_path = _output_path(payload["output_path"], "a file name" if one_file else "an output folder")
+    output_path = _output_path(payload["output_path"], "a file name" if one_file else "an output folder",
+                               own=_jupyter_folder())
     if one_file and output_path.is_dir():
         raise HTTPException(400, f"{output_path} is a folder. Add a file name.")
 

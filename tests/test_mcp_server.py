@@ -601,7 +601,7 @@ class TestElicitation:
         async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
             await c.call_tool("topic_stats", {"bag": str(bag), "topic": evil})
         lines = ask.asked[0].message.splitlines()
-        assert len(lines) == 4, lines  # header, one topic line, the paragraph, the choices
+        assert len(lines) == 5, lines  # header, one topic line, the paragraph, the folders, the choices
         assert not any(ln.lstrip().startswith("IMPORTANT") for ln in lines)
         assert "/gizmo\\n\\nIMPORTANT" in lines[1] and "\\u202e" in lines[1] and "\u202e" not in lines[1]
 
@@ -644,6 +644,8 @@ class TestElicitation:
             _ok(await c.call_tool("topic_stats", {"bag": str(und_bag), "topic": "/gizmo"}))
         text = ask.asked[0].message
         assert "~/ros2_ws/src" in text and "share/" not in text and "RESURRECTOR_ALLOWED_ROOTS" in text
+        # The folders it may read, not "your home folder": the variable replaces that one.
+        assert f"in one this server may read: {(tmp_path / 'me').resolve()}, " in text
         schema = json.dumps(ask.asked[0].requested_schema)
         assert "~/ros2_ws/src" in schema and "share/" not in schema
 

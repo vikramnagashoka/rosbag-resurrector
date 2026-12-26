@@ -3720,14 +3720,14 @@ def dashboard(
     with brush-zoom and click-to-annotate), Health, Compare, Cross-bag
     Overlay, Search (semantic frame search), Datasets, Bridge.
 
-    Scope of what the dashboard can scan is controlled by the
-    RESURRECTOR_ALLOWED_ROOTS environment variable (os.pathsep-separated
-    list of directory roots). Defaults to the home folder, the temp
-    folder, the folder you start it from and RESURRECTOR_HOME.
+    It scans, reads and writes under the home folder, the temp folder,
+    the folder you start it from and RESURRECTOR_HOME.
+    RESURRECTOR_ALLOWED_ROOTS replaces that list: name every folder you
+    need, with a colon between them (a semicolon on Windows).
 
     Example:
       resurrector dashboard
-      RESURRECTOR_ALLOWED_ROOTS=/data/bags resurrector dashboard --port 9090
+      RESURRECTOR_ALLOWED_ROOTS="$HOME:/data/bags" resurrector dashboard --port 9090
     """
     import uvicorn
 

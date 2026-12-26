@@ -395,9 +395,8 @@ hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
             </a>
           </p>
           <p style={mutedStyle}>
-            All endpoints live under <Code>/api/...</Code>. Path validation via{' '}
-            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> applies to every route that touches the
-            filesystem.
+            All endpoints live under <Code>/api/...</Code>. Paths you send are checked against{' '}
+            <Code>RESURRECTOR_ALLOWED_ROOTS</Code>.
           </p>
         </section>
 
@@ -426,11 +425,12 @@ hits = search("topic:/imu/data health:>=80 after:2026-04-01")`}</CodeBlock>
 
           <h3 style={h3Style}>"403 from the dashboard scan input"</h3>
           <p style={pStyle}>
-            By default the dashboard only scans paths under{' '}
-            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> (defaults to your home directory). Set
-            the env var to broaden:
+            The dashboard scans, reads and writes under your home folder, the temp folder, the
+            folder you started it from and <Code>RESURRECTOR_HOME</Code>.{' '}
+            <Code>RESURRECTOR_ALLOWED_ROOTS</Code> replaces that list, so name every folder you
+            need. The error gives the value that adds the folder it refused.
           </p>
-          <CodeBlock>{`export RESURRECTOR_ALLOWED_ROOTS=/data/bags:/mnt/recordings
+          <CodeBlock>{`export RESURRECTOR_ALLOWED_ROOTS="$HOME:/data/bags"
 resurrector dashboard`}</CodeBlock>
 
           <h3 style={h3Style}>"resurrector doctor" fails on a check</h3>

@@ -1,10 +1,9 @@
 // JupyterButton — one-click "open this selection in Jupyter."
 //
 // On click:
-//   1. Trim the current selection to a Parquet file under the server's
-//      ~/.resurrector cache (path resolved server-side, not guessed by
-//      the browser — older versions sent ~/.resurrector verbatim and
-//      the validator rejected the literal "~" prefix)
+//   1. Trim the current selection to a Parquet file in the server's own
+//      folder for this (/api/system/paths names it), which can be written
+//      whatever folders RESURRECTOR_ALLOWED_ROOTS allows
 //   2. Copy a Python snippet to the user's clipboard that reads the
 //      Parquet via Polars
 //   3. Try to open localhost:8888 (default Jupyter URL); if Jupyter
@@ -16,10 +15,11 @@
 // already at the default port"; the 10% case can paste the snippet
 // into any Python REPL.
 
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { api } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import { copyText } from '../lib/copyText'
+import { useSystemPaths } from '../lib/useSystemPaths'
 
 interface Props {
   bagId: number
@@ -49,33 +49,14 @@ export default function JupyterButton({
 }: Props) {
   const toast = useErrorToast()
   const [busy, setBusy] = useState(false)
-  const [cacheDir, setCacheDir] = useState<string | null>(null)
-
-  // Resolve the server's ~/.resurrector path once on mount. Without
-  // this we'd be sending the literal string "~/.resurrector" which the
-  // path validator turns into "<cwd>/~/.resurrector" — exactly the
-  // 403 the user hit.
-  useEffect(() => {
-    let active = true
-    api
-      .getSystemPaths()
-      .then(p => {
-        if (active) setCacheDir(p.resurrector_cache)
-      })
-      .catch(() => {
-        // Non-fatal — handleClick will fall back to a clear error.
-      })
-    return () => {
-      active = false
-    }
-  }, [])
+  const folder = useSystemPaths()?.jupyter_folder
 
   async function handleClick() {
     if (topics.length === 0) {
       toast.push('error', 'No topics selected to export')
       return
     }
-    if (!cacheDir) {
+    if (!folder) {
       toast.push('error', 'Could not resolve the export directory; try again in a second')
       return
     }
@@ -89,9 +70,9 @@ export default function JupyterButton({
       // The same data goes to the same file: a new one per click filled the
       // folder.
       const one = topics.length === 1
-      const what = one ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : `${topics.length}_topics`
+      const what = topics.map(t => t.replace(/^\//, '').replace(/[^\w.-]+/g, '_')).join('+').slice(0, 120)
       const range = startSec == null ? '' : `_${startSec}-${endSec}s`
-      const path = joinPath(cacheDir, `jupyter_export_${bagId}_${what}${range}${one ? '.parquet' : ''}`)
+      const path = joinPath(folder, `${bagId}_${what}${range}${one ? '.parquet' : ''}`)
       const r = await runWithToast(
         toast,
         () =>
@@ -153,10 +134,10 @@ export default function JupyterButton({
   return (
     <button
       onClick={handleClick}
-      disabled={disabled || busy || !cacheDir}
+      disabled={disabled || busy || !folder}
       title={
-        cacheDir
-          ? `Export selection as Parquet to ${cacheDir}, copy Polars snippet, open Jupyter`
+        folder
+          ? `Export selection as Parquet to ${folder}, copy Polars snippet, open Jupyter`
           : 'Resolving export directory…'
       }
       style={{
@@ -164,8 +145,8 @@ export default function JupyterButton({
         border: '1px solid #30363d',
         borderRadius: 6,
         padding: '6px 12px',
-        color: disabled || busy || !cacheDir ? '#484f58' : '#e1e4e8',
-        cursor: disabled || busy || !cacheDir ? 'not-allowed' : 'pointer',
+        color: disabled || busy || !folder ? '#484f58' : '#e1e4e8',
+        cursor: disabled || busy || !folder ? 'not-allowed' : 'pointer',
         fontSize: 13,
         display: 'inline-flex',
         alignItems: 'center',

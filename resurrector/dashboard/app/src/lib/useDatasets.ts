@@ -3,6 +3,7 @@ import { api, Bag, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftove
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
 import type { ExportProblem } from './useExport'
+import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // What the two Datasets pages (classic and notebook) do; they differ in looks.
 
@@ -14,7 +15,10 @@ export function useDatasets() {
   const [bags, setBags] = useState<Bag[]>([])   // to name a version's bags as the Library does
   const [selectedName, setSelectedName] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [exportPath, setExportPath] = useState('./datasets')
+  const paths = useSystemPaths()
+  // Null until it's edited.
+  const [typedPath, setTypedPath] = useState<string | null>(null)
+  const exportPath = typedPath ?? suggestedFolder(paths, 'datasets')
   const [exporting, setExporting] = useState(false)
   // Kept on the page, whichever dataset is selected: a failed-columns error
   // lists each column and what to do.
@@ -105,7 +109,7 @@ export function useDatasets() {
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
     // Another folder: whether to overwrite the last one is no longer the question.
-    setExportPath: (path: string) => { setExportPath(path); setFailed(f => (f?.inUse ? null : f)) },
+    setExportPath: (path: string) => { setTypedPath(path); setFailed(f => (f?.inUse ? null : f)) },
     // Sends the export that was refused again, to replace what's there.
     overwrite: failed?.inUse ? () => exportVersion(failed.name, failed.version, true) : undefined,
   }

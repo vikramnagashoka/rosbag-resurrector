@@ -1725,6 +1725,24 @@ test.describe('Trim popover when columns fail to serialize', () => {
   })
 })
 
+test.describe('Folders the dashboard may write', () => {
+  test('the trim popover names them, and Open in Jupyter writes to its own', async ({ page, request }) => {
+    // Would catch: "allowed: $HOME, $TMP, dashboard cwd" whatever is allowed,
+    // and Open in Jupyter refused once RESURRECTOR_ALLOWED_ROOTS is set.
+    const paths = await (await request.get('/api/system/paths')).json()
+    await page.route('http://localhost:8888/', route => route.abort())
+    await page.goto('/classic')
+    await page.getByText(/scene_demo\.mcap/).first().click()
+    await page.waitForURL(/\/classic\/bag\/\d+/)
+    await page.getByText('sensor_msgs/msg/PointCloud2 | 80 msgs').click()
+    await page.getByRole('button', { name: 'Open in Jupyter' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: "Jupyter isn't running" })).toContainText(`${paths.jupyter_folder}/`)
+
+    await page.getByRole('button', { name: /^Trim (manually|current zoom)…$/ }).click()
+    await expect(page.getByText(`allowed: ${paths.allowed_roots.join(', ')}`)).toBeVisible()
+  })
+})
+
 test.describe('Trim popover when an optional extra is missing', () => {
   test('shows the install command from a 503 that names no capability', async ({ page }) => {
     // Would catch: trim to MP4 without OpenCV showing anything but the

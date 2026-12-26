@@ -133,7 +133,7 @@ bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out
             <a className="nb-doc-link" href="/openapi.json" target="_blank" rel="noreferrer">→ /openapi.json</a>
           </p>
           <p className="nb-doc-muted">
-            All endpoints under <C>/api/...</C>. Filesystem routes honor <C>RESURRECTOR_ALLOWED_ROOTS</C>.
+            All endpoints under <C>/api/...</C>. Paths you send are checked against <C>RESURRECTOR_ALLOWED_ROOTS</C>.
           </p>
         </section>
 
@@ -142,8 +142,12 @@ bf.export(topics=["/imu/data", "/joint_states"], format="parquet", output="./out
           <h3 className="nb-doc-h3">“zsh: no matches found: rosbag-resurrector[vision]”</h3>
           <p>zsh treats <C>[vision]</C> as a glob. Quote it: <C>pip install 'rosbag-resurrector[vision]'</C>.</p>
           <h3 className="nb-doc-h3">“403 from the scan input”</h3>
-          <p>The dashboard only scans paths under <C>RESURRECTOR_ALLOWED_ROOTS</C> (defaults to home). Broaden it:</p>
-          <Block>{`export RESURRECTOR_ALLOWED_ROOTS=/data/bags:/mnt/recordings
+          <p>
+            The dashboard scans, reads and writes under your home folder, the temp folder, the folder you started it
+            from and <C>RESURRECTOR_HOME</C>. <C>RESURRECTOR_ALLOWED_ROOTS</C> replaces that list, so name every folder
+            you need. The error gives the value that adds the folder it refused.
+          </p>
+          <Block>{`export RESURRECTOR_ALLOWED_ROOTS="$HOME:/data/bags"
 resurrector dashboard`}</Block>
           <h3 className="nb-doc-h3">“Search returns blank frames”</h3>
           <p>CLIP needs real camera footage, not the synthetic demo's frames, which are solid colors that change over time. Index a real bag and re-run.</p>

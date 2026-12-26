@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { api, ApiError, type Bag, type Dataset } from './api'
+import { api, ApiError, type Bag, type Dataset, type SystemPaths } from './api'
 import { ErrorToastProvider, runWithToast, useErrorToast } from './ErrorToast'
 import TrimExportPopover from './components/TrimExportPopover'
 import ClassicDatasets from './pages/Datasets'
@@ -97,6 +97,18 @@ describe('trim popover', () => {
     expect(await within(popover()).findByText('✓ /data/exports/trim_1')).toBeInTheDocument()
     expect(within(popover()).queryByTestId('export-failure')).toBeNull()
     expect(trim).toHaveBeenCalledTimes(3)
+  })
+
+  it('suggests a folder the dashboard may write, and says which those are', async () => {
+    // Would catch: RESURRECTOR_ALLOWED_ROOTS=/data/bags, and the popover
+    // suggesting ./export/… (refused) under "allowed: $HOME, $TMP, dashboard cwd".
+    vi.spyOn(api, 'getBag').mockResolvedValue({ id: 7, path: '/data/bags/run_7.mcap' } as Bag)
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue(
+      { output_base: '/data/bags', allowed_roots: ['/data/bags', '/mnt/more'] } as SystemPaths)
+    renderPopover(['/imu/data'], ['/imu/data'])
+    await waitFor(() => expect(within(popover()).getByLabelText(/^Output/))
+      .toHaveValue('/data/bags/export/run_7/trim_0.00-1.00s.mcap'))
+    expect(popover()).toHaveTextContent('allowed: /data/bags, /mnt/more')
   })
 
   it('names a file for one topic and a folder for several', async () => {
@@ -297,6 +309,14 @@ describe.each([
     expect(await screen.findByTestId('export-result')).toBeInTheDocument()
     expect(send.mock.calls).toEqual([
       ['pick-place', '1.0', './datasets', false], ['pick-place', '1.0', './datasets', true]])
+  })
+
+  it('suggests a folder the dashboard may write', async () => {
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    vi.spyOn(api, 'getSystemPaths').mockResolvedValue({ output_base: '/data/bags', allowed_roots: ['/data/bags'] } as SystemPaths)
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    expect(await screen.findByDisplayValue('/data/bags/datasets')).toBeInTheDocument()
   })
 
   it('shows a version added in a terminal when the page is back in front', async () => {

@@ -174,7 +174,7 @@ def _check_allowed_roots() -> CheckResult:
         return CheckResult(
             "Dashboard allowed roots", "pass",
             "default: home, temp, the folder the dashboard starts in, RESURRECTOR_HOME",
-            "Set RESURRECTOR_ALLOWED_ROOTS to choose the folders the dashboard may read and write",
+            "RESURRECTOR_ALLOWED_ROOTS replaces these folders with the ones it names",
         )
     roots = [str(r) for r in resolve_allowed_roots()]
     if not roots:
