@@ -124,6 +124,12 @@ _IgnoreTopic = Annotated[Optional[list[str]], typer.Option("--ignore-topic",
 )]
 
 
+def _say_unused(ctx: typer.Context, **why: str) -> None:
+    """Say of each option that does nothing in this run, if it was typed, ``why``."""
+    if unused := [text for name, text in why.items() if ctx.get_parameter_source(name).name == "COMMANDLINE"]:
+        err_console.print(f"[yellow]Not used: {'; '.join(unused)}.[/yellow]", highlight=False)
+
+
 def _say_not_ignored(asked: list[str] | None, found: Iterable[str]) -> None:
     """Name the ``--ignore-topic`` values that no bag has: a typo would go unseen."""
     if missing := [t for t in asked or [] if t not in set(found)]:
@@ -2935,7 +2941,7 @@ def export_frames_cmd(
     )] = Path("./frames"),
     format: Annotated[str, typer.Option("--format", "-f",
         help="Image format: 'png' (lossless, larger) or 'jpeg' (smaller, "
-             "lossy). Default png. Ignored when --video is set. "
+             "lossy). Default png. Not used with --video. "
              "e.g. -f jpeg",
     )] = "png",
     video: Annotated[bool, typer.Option("--video",
@@ -3006,6 +3012,8 @@ def export_frames_cmd(
     # OpenCV answers another ending with its own assertion failure on stderr.
     if video and output.suffix.lower() not in VIDEO_ENDINGS:
         raise _stop(f"Can't write a video as {output.suffix}: {output}. Give the file an .mp4 name.")
+    if video:
+        _say_unused(ctx, format="--format is for images, and --video writes an MP4")
 
     exporter = Exporter()
 
@@ -3211,6 +3219,7 @@ def _index_result(r) -> str:
 
 @app.command(name="search-frames")
 def search_frames_cmd(
+    ctx: typer.Context,
     query: Annotated[str, typer.Argument(
         help="Natural-language description of what to find. Plain English; "
              "no special syntax. e.g. resurrector search-frames "
@@ -3300,6 +3309,10 @@ def search_frames_cmd(
     if not query.strip():
         err_console.print("[red]Say what to look for, e.g. resurrector search-frames \"a red box\".[/red]")
         raise typer.Exit(1)
+    if not clips:
+        _say_unused(ctx, clip_duration="--clip-duration only applies with --clips")
+    if save is None:
+        _say_unused(ctx, overwrite="--overwrite only applies with --save")
 
     index = _open_index(db, reads=True)
     count = index.count_frame_embeddings()
@@ -4191,6 +4204,7 @@ def tool_cmd(
 
 @app.command("mcp")
 def mcp_cmd(
+    ctx: typer.Context,
     http: Annotated[bool, typer.Option("--http", help="Serve streamable HTTP at `http://127.0.0.1:<port>/mcp` instead of stdio.")] = False,
     port: Annotated[int, typer.Option("--port", min=1, max=65535, help="HTTP port (with --http).")] = 8765,
     out: Annotated[Optional[Path], typer.Option("--out", help="Output folder for exports, syncs and frames. Default ./resurrector_out.")] = None,
@@ -4223,6 +4237,8 @@ def mcp_cmd(
 
     if http and (problem := port_problem(port)):
         raise _stop(problem)
+    if not http:
+        _say_unused(ctx, port="--port only applies with --http")
 
     # A Python decoder file runs here, before the stdio transport exists: its prints go to stderr.
     with quiet_stdout():

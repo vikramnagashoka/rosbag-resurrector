@@ -1011,3 +1011,24 @@ def test_advice_names_the_command_that_has_the_option(tmp_path, monkeypatch, tro
         assert named <= there, (args, named - there, text)
         advised += bool(named)
     assert advised >= 2, text
+
+
+@pytest.mark.parametrize("args, unused", [
+    (["export-frames", "BAG", "-t", "/camera/rgb", "--video", "-o", "v.mp4", "-f", "png"], "--format is for images"),
+    (["search-frames", "a red cup", "--clip-duration", "5"], "--clip-duration only applies with --clips"),
+    (["search-frames", "a red cup", "--clips", "--overwrite"], "--overwrite only applies with --save"),
+    (["mcp", "--port", "9000"], "--port only applies with --http"),
+])
+def test_an_option_that_does_nothing_is_named(args, unused, good_bag, tmp_path, monkeypatch):
+    """Would catch: `export-frames --video -f png` answered with an MP4 and no word about -f."""
+    from resurrector.agent import server
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server, "run", lambda *a, **kw: None)
+    if args[0] == "export-frames":
+        pytest.importorskip("cv2")
+    args = [good_bag if a == "BAG" else a for a in args]
+    r = _run(*args)
+    assert unused in r.stderr and "Not used" in r.stderr, r.output
+    at = next(i for i, a in enumerate(args) if a in ("-f", "--clip-duration", "--overwrite", "--port"))
+    assert "Not used" not in _run(*args[:at], *(["-o", "2.mp4"] if args[0] == "export-frames" else [])).output
