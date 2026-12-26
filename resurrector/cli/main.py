@@ -1734,6 +1734,8 @@ def _regression(c) -> str:
 
 def _number(value: float) -> str:
     """A metric in the table: ``7,000`` and ``99.985``, not ``7e+03``."""
+    if isinstance(value, int):  # past 2**53, where two that differ would look the same
+        return f"{value:,}"
     if value == value // 1 and abs(value) < 1e15:
         return f"{value:,.0f}"
     return f"{value:,.1f}" if 1e5 <= abs(value) < 1e15 else f"{value:.6g}"

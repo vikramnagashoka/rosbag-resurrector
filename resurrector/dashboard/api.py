@@ -3275,10 +3275,6 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
             column = payload.get("column")
             if not column:
                 raise HTTPException(400, "'column' is required for menu transforms")
-            over = params.get("window")
-            if payload["op"] == "moving_average" and isinstance(over, (int, float)) and over < 1:
-                # apply_transform would average over 1 and the cell still say 0.
-                raise ValueError("A moving average needs a window of 1 message or more.")
             result = apply_transform(df, str(column), str(payload["op"]), **params)
             label = result.name
         elif "expression" in payload:

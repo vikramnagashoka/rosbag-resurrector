@@ -163,7 +163,7 @@ class _Client:
             from resurrector.core.transforms import filter_message
 
             told = (msg.topic, expr) in self.unfit
-            passes, problem = filter_message(msg.data, expr, explain=not told)
+            passes, problem = filter_message(msg.data, expr, explain=not told, timestamp_ns=msg.timestamp_ns)
             if problem:
                 self.unfit.add((msg.topic, expr))
                 self.problems.append({"topic": msg.topic, "reason": f"Messages that the filter {expr!r} can't be "

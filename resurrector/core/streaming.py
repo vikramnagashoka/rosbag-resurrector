@@ -112,6 +112,29 @@ def for_expression(df: pl.DataFrame) -> pl.DataFrame:
     return df.with_columns(pl.col(wide).cast(pl.Int128)) if wide and hasattr(pl, "Int128") else df
 
 
+def first_whole(values: pl.Series) -> int:
+    """The first value of a column of whole numbers, to take from them before
+    they become floats (:func:`as_floats`). 0 for any other column."""
+    there = values.drop_nulls().head(1) if values.dtype.is_integer() else values.head(0)
+    return int(there[0]) if len(there) else 0
+
+
+def as_floats(values: pl.Series, less: int = 0) -> pl.Series:
+    """A column of numbers or booleans as Float64 with null for NaN and
+    infinity. ``less`` is taken off before a whole number is rounded to a
+    float, which past 2**53 can't tell a counter's steps apart.
+
+    Raises:
+        ValueError: The column holds text, or anything else that isn't a number.
+    """
+    if not (_plottable(values.dtype) or values.dtype == pl.Null):
+        raise ValueError(f"{values.name!r} is {'text' if values.dtype == pl.String else values.dtype}, not numbers")
+    if less and values.dtype.is_integer():
+        return values.to_frame().select((pl.all().cast(pl.Int128) - less).cast(pl.Float64)).to_series()
+    values = values.cast(pl.Float64) - less
+    return values if values.is_finite().all() else pl.select(pl.when(values.is_finite()).then(values)).to_series()
+
+
 def _plottable(dtype: pl.DataType) -> bool:
     return dtype.is_numeric() or dtype == pl.Boolean
 

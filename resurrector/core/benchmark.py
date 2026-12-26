@@ -145,6 +145,8 @@ class UnknownMetricError(ValueError):
 def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
     """Stream a topic and compute mean/min/max of one numeric column.
 
+    NaN when a message holds NaN, for each of them: polars' min and max skip
+    it, and a field that is NaN in most messages would pass its gate.
     Bounded memory: accumulates running sum/count/min/max over chunks rather
     than materializing the topic.
     """
@@ -157,8 +159,7 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
 
     total = 0
     n = 0
-    cur_min = math.inf
-    cur_max = -math.inf
+    lows, highs = [], []
     seen_columns: list[str] = []
 
     for chunk in view.iter_chunks():
@@ -167,20 +168,20 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
             # and resume later. The peak can be in that later chunk.
             seen_columns = list(chunk.columns)
             continue
-        col = chunk[column]
+        col = chunk[column].drop_nulls()
+        if not len(col):
+            continue
+        if not (col.dtype.is_numeric() or col.dtype == pl.Boolean):
+            raise UnknownMetricError(f"column {column!r} of topic {topic!r} is "
+                                     f"{'text' if col.dtype == pl.String else col.dtype}, not numbers")
+        if col.dtype.is_float() and col.is_nan().any():
+            return math.nan
         # Cast before adding. Even six nanosecond timestamps can overflow
         # a signed 64-bit sum. Widen integers without losing low bits.
-        c_sum = col.cast(pl.Int128).sum() if col.dtype.is_integer() else col.sum()
-        c_len = col.len() - col.null_count()
-        if c_sum is not None and c_len:
-            total += c_sum
-            n += int(c_len)
-            cmn = col.min()
-            cmx = col.max()
-            if cmn is not None:
-                cur_min = min(cur_min, float(cmn))
-            if cmx is not None:
-                cur_max = max(cur_max, float(cmx))
+        total += col.cast(pl.Int128).sum() if col.dtype.is_integer() else col.sum()
+        n += len(col)
+        lows = [min([*lows, col.min()])]
+        highs = [max([*highs, col.max()])]
 
     if n == 0:
         if seen_columns:
@@ -194,11 +195,9 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
 
     if agg == "mean":
         return total / n
-    if agg == "min":
-        return cur_min
-    if agg == "max":
-        return cur_max
-    raise UnknownMetricError(f"unknown aggregate {agg!r}")
+    value = lows[0] if agg == "min" else highs[0]
+    # A whole number that a float would round stays one: a counter that moved on by 5 has changed.
+    return value if isinstance(value, int) and abs(value) > 2**53 else float(value)
 
 
 def compute_metric(bf, meta, report, metric_id: str) -> float:

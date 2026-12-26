@@ -2252,7 +2252,6 @@ _ROW_WISE_METHODS = {
 }
 
 
-_COMPARE_METHODS = {"eq", "ne", "lt", "le", "gt", "ge", "is_between", "is_in"}
 _WORDS = {"true": True, "false": False, "null": None, "none": None}
 _WHERE_HINT = 'Examples: twist.linear.x > 2.0 and data == true, or pl.col("position.0").abs() > 1.5.'
 
@@ -2343,13 +2342,8 @@ def _plain_fields(where: str):
 
 
 class _NoNaN:
-    """Makes NaN count as no value in comparisons, and counts the messages that had one.
-
-    Polars orders NaN above every number, so ``x > 0.9`` would hold for it.
-    :meth:`wrap` goes around each side of a comparison and turns NaN to
-    null, which matches nothing, whichever arithmetic it came from.
-    ``pl.col("x").is_nan()`` is not a comparison and still finds NaN.
-    """
+    """The ``_no_nan`` of :func:`~resurrector.core.transforms.nan_matches_nothing`
+    that also counts the messages that had a NaN."""
 
     def __init__(self) -> None:
         self.found: list = []  # one mask per compared value of the current chunk
@@ -2389,7 +2383,7 @@ def _compile_row_wise(where: str, nan: _NoNaN):
 
     import polars as pl
 
-    from resurrector.core.transforms import TOO_DEEP, validate_polars_expression
+    from resurrector.core.transforms import TOO_DEEP, nan_matches_nothing, validate_polars_expression
 
     if not where.strip():
         raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
@@ -2418,24 +2412,8 @@ def _compile_row_wise(where: str, nan: _NoNaN):
             names += [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
                       and not a.value.startswith("^") and a.value != "*"]
 
-    def wrapped(node):
-        return ast.Call(ast.Name("_no_nan", ast.Load()), [node], [])
-
-    class Wrap(ast.NodeTransformer):
-        def visit_Compare(self, node):
-            self.generic_visit(node)
-            return ast.Compare(wrapped(node.left), node.ops, [wrapped(c) for c in node.comparators])
-
-        def visit_Call(self, node):
-            self.generic_visit(node)
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _COMPARE_METHODS:
-                node.func.value = wrapped(node.func.value)
-                node.args = [wrapped(a) for a in node.args]
-            return node
-
-    tree = ast.fix_missing_locations(Wrap().visit(tree))
     try:
-        expr = eval(compile(tree, "<where>", "eval"),  # noqa: S307 - sandboxed AST
+        expr = eval(compile(nan_matches_nothing(tree), "<where>", "eval"),  # noqa: S307 - sandboxed AST
                     {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap}, {})
     except Exception as e:  # noqa: BLE001
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e

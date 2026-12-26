@@ -34,7 +34,7 @@ import polars as pl
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import (
-    concat_chunks, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
+    as_floats, concat_chunks, first_whole, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
 )
 from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest.ros2msg import field_column
@@ -155,14 +155,18 @@ def difference_of_bags(
         sides.reverse()
     (base, base_zero, _), (other, _, _) = sides
     has_column = set()
+    zero_value = None  # taken off both sides before they become floats
 
     def chunks(view, zero: int, name: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        nonlocal zero_value
         for chunk in view.iter_chunks(chunk_size=50_000):
             kind = chunk.schema.get(column)
             if chunk.height and kind is not None and (kind.is_numeric() or kind == pl.Boolean):
                 has_column.add(name)
-                v = chunk[column].cast(pl.Float64, strict=False).to_numpy()
-                yield chunk["timestamp_ns"].to_numpy() - zero, np.where(np.isfinite(v), v, np.nan)
+                if zero_value is None and chunk[column].null_count() < chunk.height:
+                    zero_value = first_whole(chunk[column])
+                v = as_floats(chunk[column], less=zero_value or 0).to_numpy()
+                yield chunk["timestamp_ns"].to_numpy() - zero, v
 
     # Interpolating across a silence would compare the other bag with values nobody recorded.
     gap = silence_ns(other) or np.inf

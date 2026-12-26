@@ -20,7 +20,8 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 import polars as pl
 
-from resurrector.core.streaming import concat_chunks, for_expression
+from resurrector.core.streaming import as_floats, concat_chunks, first_whole, for_expression
+from resurrector.ingest.parser import flatten_into
 
 
 def quaternion_to_euler(
@@ -244,23 +245,35 @@ def laser_scan_to_cartesian(
 # ---------------------------------------------------------------------------
 
 
-_TRANSFORM_OPS = {
-    "derivative",
-    "integral",
-    "moving_average",
-    "low_pass",
-    "scale",
-    "abs",
-    "shift",
+# Each with the parameter it takes and that parameter's default.
+_TRANSFORM_OPS: dict[str, tuple[str, float] | None] = {
+    "derivative": None,
+    "integral": None,
+    "moving_average": ("window", 5),
+    "low_pass": ("alpha", 0.1),
+    "scale": ("factor", 1.0),
+    "abs": None,
+    "shift": ("periods", 1),
 }
 
 
-def _param(params: dict[str, Any], name: str, default: float, whole: bool = False) -> Any:
+def _param(op: str, params: dict[str, Any]) -> Any:
+    """The value of the parameter ``op`` takes: whole where its default is."""
+    takes = _TRANSFORM_OPS[op]
+    if odd := [name for name in params if takes is None or name != takes[0]]:
+        raise TypeError(f"{op} takes {f'only {takes[0]!r}' if takes else 'no parameters'}, not {odd[0]!r}.")
+    if takes is None:
+        return None
+    name, default = takes
     value = params.get(name, default)
+    whole = isinstance(default, int)
     try:
-        return int(value) if whole else float(value)
+        x = float(value)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"{name} must be a {'whole ' if whole else ''}number, got {value!r}.") from None
+        x = math.nan
+    if not math.isfinite(x) or whole and x != int(x):
+        raise ValueError(f"{name} must be a {'whole ' if whole else ''}number, got {value!r}.")
+    return int(x) if whole else x
 
 
 def apply_transform(
@@ -287,7 +300,13 @@ def apply_transform(
 
     A message without a value (missing, NaN or infinite) has no result
     either. ``low_pass`` and ``integral`` go on after it as if it weren't
-    there.
+    there. Results are 64-bit floats, so they round whole numbers past 2**53;
+    ``derivative`` takes the differences first, which keeps a counter's steps.
+
+    Raises:
+        ValueError: The column isn't there or isn't numbers, or a parameter
+            can't be used.
+        TypeError: A parameter the operator doesn't take.
     """
     if op not in _TRANSFORM_OPS:
         raise ValueError(
@@ -296,21 +315,22 @@ def apply_transform(
     if column not in df.columns:
         raise ValueError(f"Column not in frame: {column!r}")
 
-    s = df.get_column(column).cast(pl.Float64, strict=False)
+    param = _param(op, params)
+    s = df.get_column(column)
+    s = as_floats(s, less=first_whole(s) if op == "derivative" else 0)
 
     if op == "abs":
         return s.abs().alias(f"abs({column})")
     if op == "scale":
-        factor = _param(params, "factor", 1.0)
-        return (s * factor).alias(f"{column}*{factor}")
+        return (s * param).alias(f"{column}*{param}")
     if op == "shift":
-        periods = _param(params, "periods", 1, whole=True)
-        return s.shift(max(-s.len(), min(periods, s.len()))).alias(f"shift({column},{periods})")
+        return s.shift(max(-s.len(), min(param, s.len()))).alias(f"shift({column},{param})")
     if op == "moving_average":
-        window = max(1, _param(params, "window", 5, whole=True))
-        return s.rolling_mean(min(window, s.len() + 1)).alias(f"ma({column},{window})")
+        if param < 1:
+            raise ValueError("A moving average needs a window of 1 message or more.")
+        return s.rolling_mean(min(param, s.len() + 1)).alias(f"ma({column},{param})")
     if op == "low_pass":
-        alpha = _param(params, "alpha", 0.1)
+        alpha = param
         if not 0.0 < alpha <= 1.0:
             raise ValueError(f"alpha must be in (0, 1]; got {alpha}")
         # Single-pole IIR: y[n] = alpha*x[n] + (1-alpha)*y[n-1]
@@ -335,8 +355,7 @@ def apply_transform(
             deriv = np.full_like(x, np.nan)
             dt = np.diff(t_ns)
             later = np.flatnonzero(dt > 0)
-            with np.errstate(invalid="ignore"):  # inf - inf
-                deriv[later + 1] = np.diff(x)[later] / (dt[later] / 1e9)
+            deriv[later + 1] = np.diff(x)[later] / (dt[later] / 1e9)
             return pl.Series(f"d({column})/dt", deriv)
         # integral: cumulative trapezoid over the values there are, so one NaN
         # doesn't make the rest of the sum NaN.
@@ -407,11 +426,52 @@ def _grouped(tree):
     return tree
 
 
+COMPARE_METHODS = {"eq", "ne", "lt", "le", "gt", "ge", "is_between", "is_in"}
+
+
+def nan_matches_nothing(tree):
+    """The expression ``tree`` with a call of ``_no_nan`` around each side of a comparison.
+
+    Polars orders NaN above every number, so ``x > 0.9`` would hold for it.
+    ``_no_nan`` makes it null, which matches nothing, whichever arithmetic it
+    came from. ``x.is_nan()`` is not a comparison and still finds it.
+    """
+    import ast
+
+    def wrapped(side):
+        name = ast.copy_location(ast.Name("_no_nan", ast.Load()), side)
+        return ast.copy_location(ast.Call(name, [side], []), side)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            node.left, node.comparators = wrapped(node.left), [wrapped(c) for c in node.comparators]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in COMPARE_METHODS:
+            node.func.value, node.args = wrapped(node.func.value), [wrapped(a) for a in node.args]
+    return tree
+
+
+def _made(code, schema, nan: bool = True) -> Any:
+    """What the compiled expression stands for on a table with these columns.
+    ``nan``: whether they can hold one; arithmetic can make one either way."""
+    columns = pl.LazyFrame(schema=schema)
+
+    def no_nan(side):
+        if not isinstance(side, pl.Expr):
+            return side
+        if not nan and any(side.meta.eq(pl.col(name)) for name in side.meta.root_names()):
+            return side  # a column as it is
+        # fill_nan takes numbers only, so the type decides.
+        floats = any(t.is_float() for t in columns.select(side).collect_schema().dtypes())
+        return side.fill_nan(None) if floats else side
+
+    return eval(code, {"__builtins__": {}, "pl": pl, "_no_nan": no_nan}, {})
+
+
 def _compiled(expr_str: str):
     """The code of an expression that passed the sandbox. ``ValueError`` if it doesn't."""
     tree = validate_polars_expression(expr_str)
     try:
-        return compile(_grouped(tree), "<expression>", "eval")
+        return compile(_grouped(nan_matches_nothing(tree)), "<expression>", "eval")
     except (MemoryError, RecursionError) as e:  # Python 3.10 goes down the tree with what is left of its stack
         raise ValueError(TOO_DEEP) from e
 
@@ -486,6 +546,9 @@ def apply_polars_expression(
         apply_polars_expression(df, 'pl.col("x").rolling_mean(10)')
         apply_polars_expression(df, '(pl.col("x").pow(2) + pl.col("y").pow(2)).sqrt()')
 
+    NaN matches no comparison: ``pl.col("x") > 0.9`` is null for it, and
+    ``pl.col("x").is_nan()`` finds it.
+
     Raises ``ValueError`` if the expression uses a forbidden name or the
     Polars evaluation fails. Never raises raw ``SyntaxError`` /
     ``AttributeError`` — those are wrapped so the API can return clean
@@ -493,11 +556,9 @@ def apply_polars_expression(
     """
     code = _compiled(expr_str)
 
-    # Evaluate in a namespace that exposes only ``pl``.
-    safe_globals = {"__builtins__": {}, "pl": pl}
     try:
-        expr = eval(code, safe_globals, {})
-        result_df = for_expression(df).select(expr)
+        table = for_expression(df)
+        result_df = table.select(_made(code, table.schema))
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"expression error: {_expression_problem(e, df)}") from e
 
@@ -532,40 +593,21 @@ def _expression_problem(e: Exception, df: pl.DataFrame) -> str:
     return text.strip().split("\n")[0] or type(e).__name__
 
 
-def _flatten_for_filter(d: dict, out: dict, prefix: str = "") -> None:
-    """Flatten a nested message dict for filter evaluation.
-
-    Matches the dot-notation convention used by ``BagFrame.iter_chunks()``
-    so a filter expression like ``pl.col("linear_acceleration.x")`` works
-    against both streamed DataFrames and per-message filter contexts.
-    """
-    for key, value in d.items():
-        if key.startswith("_"):
-            continue
-        full_key = f"{prefix}{key}" if not prefix else f"{prefix}.{key}"
-        if isinstance(value, dict):
-            _flatten_for_filter(value, out, full_key)
-        elif isinstance(value, (int, float, bool, str)) or value is None:
-            out[full_key] = value
-        # Lists / arrays are skipped at the per-message level — filters
-        # operating on them are rare and would need a different codepath.
-
-
-def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
+def evaluate_message_filter(msg_data: dict, expr_str: str, timestamp_ns: int | None = None) -> bool:
     """Apply a Polars-expression filter to a single message dict.
 
     Used by the bridge's per-message filtering path: the WS subscribe
     payload can include a per-topic filter expression; the server runs
     it for each message and drops messages where the result is False.
 
-    The expression evaluates in the same sandbox as
-    :func:`apply_polars_expression` (AST allowlist, no builtins). The
-    message dict is flattened with dot notation
-    (``linear_acceleration.x`` etc.) so column references match
-    what users see in the dashboard's transform editor.
+    The expression evaluates in the same sandbox, and NaN counts the same
+    way, as in :func:`apply_polars_expression`. The columns are those of the
+    topic's table (``linear_acceleration.x``, ``position.0``; ``timestamp_ns``
+    is the log time, a field with that name ``msg.timestamp_ns``).
 
     Args:
         msg_data: The decoded message body (``Message.data``).
+        timestamp_ns: Its log time (``Message.timestamp_ns``).
         expr_str: A Polars expression that produces a boolean. e.g.
             ``"pl.col('linear_acceleration.x').abs() > 5"``.
 
@@ -579,21 +621,23 @@ def evaluate_message_filter(msg_data: dict, expr_str: str) -> bool:
         ValueError: For sandbox violations or invalid syntax (caller
             should catch and turn into a 400 / WS error message).
     """
-    return filter_message(msg_data, expr_str, explain=False)[0]
+    return filter_message(msg_data, expr_str, explain=False, timestamp_ns=timestamp_ns)[0]
 
 
 _checked = functools.lru_cache(maxsize=256)(_compiled)
 
 
 @functools.lru_cache(maxsize=256)
-def _expression(expr_str: str) -> Any:
+def _expression(expr_str: str, columns: tuple, nan: bool) -> Any:
     """What a filter's text stands for. Kept: with an ``.is_in()`` of 2,000
     values, making it takes 80 times as long as using it, and the bridge uses
     it for every message."""
-    return eval(_checked(expr_str), {"__builtins__": {}, "pl": pl}, {})
+    return _made(_checked(expr_str), dict(columns), nan)
 
 
-def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple[bool, str | None]:
+def filter_message(
+    msg_data: dict, expr_str: str, explain: bool = True, timestamp_ns: int | None = None,
+) -> tuple[bool, str | None]:
     """:func:`evaluate_message_filter`, and why the filter can't be applied to
     this message (None when it can). Without ``explain`` always None: finding
     the reason takes ten times as long as the filter."""
@@ -608,15 +652,17 @@ def filter_message(msg_data: dict, expr_str: str, explain: bool = True) -> tuple
     # runtime errors.
     _checked(expr_str)
 
-    flat: dict = {}
-    _flatten_for_filter(msg_data, flat)
-    if not flat:  # fail closed
+    row = {} if timestamp_ns is None else {"timestamp_ns": timestamp_ns}
+    before = len(row)
+    flatten_into(msg_data, row)
+    if len(row) == before:  # fail closed
         return False, "its messages have no single values to filter by." if explain else None
 
     df = pl.DataFrame()
     try:
-        df = pl.DataFrame([flat])
-        result_df = df.select(_expression(expr_str))
+        df = for_expression(pl.DataFrame([row]))
+        nan = any(v != v for v in row.values())
+        result_df = df.select(_expression(expr_str, tuple(df.schema.items()), nan))
     except Exception as e:
         # Polars errors (column not found in this particular message,
         # type mismatch, malformed input) → fail-closed for THIS
