@@ -49,7 +49,7 @@
       }
     ],
     "recommendations": [
-      "Topics /camera/rgb, /lidar/scan have time gaps. Check the sensor's connection and its driver's log at those times. If a topic only publishes on events, leave it out with --ignore-topic."
+      "Topics /camera/rgb, /lidar/scan have time gaps. Check the sensor's connection and its driver's log at those times. If a topic only publishes on events, leave it out: --ignore-topic of health and qc, or HealthConfig(ignore_topics=[...]) in Python."
     ],
     "topic_scores": {
       "/camera/compressed": 100,

@@ -798,7 +798,7 @@ class TestNothingHalfWritten:
         BagFrame(bag).export(topics=[IMU], format="hdf5", output=str(tmp_path / "out"))
 
     @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
-    @pytest.mark.parametrize("command", ["export", "report", "demo", "export-frames"])
+    @pytest.mark.parametrize("command", ["export", "demo", "export-frames"])  # report: test_files_to_write.py
     def test_folder_you_cannot_write_to(self, bag, tmp_path, command):
         """Would catch: a PermissionError traceback."""
         from resurrector.cli.main import app
@@ -808,7 +808,6 @@ class TestNothingHalfWritten:
         locked.chmod(0o555)
         try:
             args = {"export": ["export", str(bag), "-t", IMU, "-o", str(locked / "out")],
-                    "report": ["report", str(bag), "-o", str(locked / "r.html")],
                     "demo": ["demo", "-o", str(locked / "d.mcap")],
                     "export-frames": ["export-frames", str(bag), "-t", "/camera/rgb", "-o", str(locked / "f")]}[command]
             r = CliRunner().invoke(app, args, env={"COLUMNS": "300"})
