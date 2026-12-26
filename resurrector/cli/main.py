@@ -447,8 +447,6 @@ def scan(
                         err_console.print(f"[yellow]{rich_escape(scanned_file.path.name)}: {rich_escape(note)}[/yellow]",
                                           soft_wrap=True)
                         _log_to_file(logging.WARNING, f"{scanned_file.path}: {note}")
-                except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
-                    raise KeyboardInterrupt from None
                 except Exception as e:
                     if about_the_index(e):  # the next bag couldn't be written either
                         err_console.print(f"[red]Can't write to the index: {rich_escape(index_trouble(db, e))}[/red]")
@@ -2465,8 +2463,6 @@ def watch(
                 return
             console.print(f"  Indexed: {len(report.topic_scores)} topics, health: ", end="")
             console.print(health_badge(report.score))
-        except duckdb.InterruptException:  # DuckDB's own way of taking Ctrl+C
-            raise KeyboardInterrupt from None
         except Exception as e:
             if who := index_holder(e):
                 tried.pop(str(scanned.path), None)  # nothing wrong with the bag: the next check takes it up again
@@ -3149,47 +3145,52 @@ def index_frames_cmd(
     total_frames = indexed_bags = failed = 0
     scan_cmd = _command("scan", path, db=db)
 
-    with create_progress() as progress:
-        task = progress.add_task("Indexing frames...", total=len(bags))
-        for done, (bag_path, bag) in enumerate(bags):
-            name = rich_escape(bag_path.name)
-            progress.update(task, completed=done)
-            if bag is None:
-                failed += 1
-                readable, why = _try_bag(bag_path)
-                if readable:  # else scan can't index it either
-                    why = f"Bag not indexed: {bag_path.name}. Run {scan_cmd} first."
-                err_console.print(f"[yellow]{rich_escape(why)}[/yellow]")
-                continue
+    try:
+        with create_progress() as progress:
+            task = progress.add_task("Indexing frames...", total=len(bags))
+            for done, (bag_path, bag) in enumerate(bags):
+                name = rich_escape(bag_path.name)
+                progress.update(task, completed=done)
+                if bag is None:
+                    failed += 1
+                    readable, why = _try_bag(bag_path)
+                    if readable:  # else scan can't index it either
+                        why = f"Bag not indexed: {bag_path.name}. Run {scan_cmd} first."
+                    err_console.print(f"[yellow]{rich_escape(why)}[/yellow]")
+                    continue
 
-            def show(topic_name: str, share: float) -> None:
-                progress.update(task, description=f"Indexing {name} {rich_escape(topic_name)}...",
-                                completed=done + share)
+                def show(topic_name: str, share: float) -> None:
+                    progress.update(task, description=f"Indexing {name} {rich_escape(topic_name)}...",
+                                    completed=done + share)
 
-            try:
-                results = engine.index_topics(
-                    bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
-                    batch_size=batch_size, force=force, on_progress=show,
-                )
-            except (ImportError, ClipModelError) as e:
-                # The same for every bag: say it once.
-                err_console.print(f"[red]{rich_escape(str(e))}[/red]")
-                raise typer.Exit(1)
-            except Exception as e:
-                failed += 1
-                show_traceback(e)
-                why = index_trouble(db, e) if isinstance(e, duckdb.Error) else str(e)
-                err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
-                continue
-            if not results:
-                console.print(f"{name}: no image topics, nothing to index", soft_wrap=True)
-            for r in results:
-                console.print(f"{name} {rich_escape(r.topic)}: {rich_escape(_index_result(r))}", soft_wrap=True)
-            total_frames += sum(r.indexed for r in results)
-            indexed_bags += any(r.indexed for r in results)
-            # Nothing searchable though the bag has cameras.
-            failed += bool(results) and not any(r.indexed or r.existing for r in results)
-        progress.update(task, description="Indexing frames...", completed=len(bags))
+                try:
+                    results = engine.index_topics(
+                        bag["id"], bag_path, topic=topic, sample_hz=sample_hz,
+                        batch_size=batch_size, force=force, on_progress=show,
+                    )
+                except (ImportError, ClipModelError) as e:
+                    # The same for every bag: say it once.
+                    err_console.print(f"[red]{rich_escape(str(e))}[/red]")
+                    raise typer.Exit(1)
+                except Exception as e:
+                    failed += 1
+                    show_traceback(e)
+                    why = index_trouble(db, e) if isinstance(e, duckdb.Error) else str(e)
+                    err_console.print(f"[red]Error: {name}: {rich_escape(why)}[/red]")
+                    continue
+                if not results:
+                    console.print(f"{name}: no image topics, nothing to index", soft_wrap=True)
+                for r in results:
+                    console.print(f"{name} {rich_escape(r.topic)}: {rich_escape(_index_result(r))}", soft_wrap=True)
+                total_frames += sum(r.indexed for r in results)
+                indexed_bags += any(r.indexed for r in results)
+                # Nothing searchable though the bag has cameras.
+                failed += bool(results) and not any(r.indexed or r.existing for r in results)
+            progress.update(task, description="Indexing frames...", completed=len(bags))
+    except KeyboardInterrupt:
+        console.print(f"[yellow]Stopped. Indexed {total_frames} frames from {indexed_bags} of {len(bags)} bag(s); "
+                      "run it again for the rest.[/yellow]")
+        raise typer.Exit(130)
 
     if failed == len(bag_paths):
         # No bag got frame embeddings: a script must not carry on to search-frames.
@@ -3900,7 +3901,9 @@ def _demo_scan(bag: Path) -> bool:
     console.print("[cyan]Indexing it, as resurrector scan does...[/cyan]")
     try:
         scan(bag)
-    except typer.Exit:
+    except typer.Exit as e:
+        if e.exit_code >= 128:  # Ctrl+C stops all of it
+            raise
         return False
     finally:
         console.print()

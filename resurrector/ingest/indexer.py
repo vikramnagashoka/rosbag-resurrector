@@ -21,7 +21,7 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -219,6 +219,17 @@ def _remove_index(path: Path) -> None:
             p.unlink()
 
 
+@contextlib.contextmanager
+def ctrl_c_stops() -> Iterator[None]:
+    """DuckDB answers a Ctrl+C that comes while it works with an error of its
+    own. A loop over bags takes that for something wrong with the bag, and goes on."""
+    try:
+        yield
+    except duckdb.InterruptException:
+        raise KeyboardInterrupt from None
+
+
+@ctrl_c_stops()
 def index_bag(
     index: "BagIndex | Callable[[], BagIndex]", scanned: ScannedFile, frame_offsets: bool = False,
 ) -> tuple[int, BagHealthReport | DamagedBagError]:
@@ -1390,7 +1401,8 @@ class OnDemandIndex:
         def call(*args: Any, **kwargs: Any) -> Any:
             index = self._open_index()
             try:
-                return getattr(index, name)(*args, **kwargs)
+                with ctrl_c_stops():
+                    return getattr(index, name)(*args, **kwargs)
             finally:
                 index.close()
         return call

@@ -107,6 +107,8 @@ class App(typer.Typer):
                         show_traceback(e)
                     raise
                 except Exception as e:
+                    if type(e).__name__ == "InterruptException":  # DuckDB's, for a Ctrl+C while it works
+                        raise KeyboardInterrupt from None
                     if debug() or (isinstance(e, OSError) and e.errno == errno.EPIPE):
                         raise  # EPIPE: `| head` closed the pipe, which Click ends quietly
                     _fail(e, kw)

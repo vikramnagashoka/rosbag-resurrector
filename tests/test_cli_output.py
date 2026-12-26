@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections import Counter
 
+import duckdb
 import pytest
 import typer.main
 from typer.testing import CliRunner
@@ -26,6 +27,7 @@ from resurrector.cli import console as cli_console
 from resurrector.cli.app import App
 from resurrector.cli.main import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.indexer import BagIndex
 
 LONG = "/robot_7/front_left_wheel/encoder/filtered/velocity_estimate"
 BRACKETS = "/t[/x][bold]"
@@ -553,6 +555,34 @@ class TestDemo:
         r = _run("demo", "--full")
         assert r.exit_code == 1 and "Can't open the index" in r.stderr and "Traceback" not in r.output
         assert "[OK] Exported" in r.stdout and "Index the bag" in r.stdout
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
+    def test_ctrl_c_in_the_scan_stops_the_rest(self, monkeypatch, interrupt):
+        """Would catch: `demo --full` going on to health and the export after Ctrl+C."""
+        def stop(*args, **kwargs):
+            raise interrupt("INTERRUPT Error: Interrupted!")
+
+        monkeypatch.setattr(BagIndex, "upsert_bag", stop)
+        r = _run("demo", "--full")
+        assert r.exit_code == 130 and "Stopped." in r.output, r.output
+        assert "Running health check" not in r.output and "Error" not in r.output
+
+
+@pytest.mark.parametrize("args", [("list",), ("search-frames", "a red cup"), ("dataset", "list")])
+def test_ctrl_c_while_duckdb_reads_is_130(tmp_path, monkeypatch, args):
+    """Would catch: "INTERRUPT Error: Interrupted!" and exit 1, as if the index were at fault."""
+    from resurrector.core.dataset import DatasetManager
+
+    db = tmp_path / "i.db"
+    assert _run("scan", _bag(tmp_path / "b.mcap"), "--db", db).exit_code == 0
+
+    def stop(*args, **kwargs):
+        raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+
+    for cls, name in ((BagIndex, "list_bags"), (BagIndex, "count_frame_embeddings"), (DatasetManager, "list_datasets")):
+        monkeypatch.setattr(cls, name, stop)
+    r = _run(*args, "--db", db)
+    assert r.exit_code == 130 and "INTERRUPT" not in r.output, r.output
 
 
 def test_a_cut_list_says_how_many_more(tmp_path, monkeypatch):

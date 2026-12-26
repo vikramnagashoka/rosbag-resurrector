@@ -17,6 +17,7 @@ import threading
 import time
 import types
 
+import duckdb
 import httpx
 import numpy as np
 import pytest
@@ -27,6 +28,7 @@ from resurrector.cli.main import app as cli
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import ClipModelError
 from resurrector.core.vision import FrameSampler, FrameSearchEngine
+from resurrector.ingest import indexer
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
@@ -382,6 +384,28 @@ class TestCommands:
         out = run("index-frames", bag).stdout
         assert out.count("already indexed (") == 2 and "Add --force to index it again" in out
         assert "Indexed 0" not in out
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
+    def test_ctrl_c_stops_and_says_what_is_done(self, run, tmp_path, monkeypatch, interrupt):
+        """Would catch: DuckDB's own exception for Ctrl+C taken for a fault in one bag, and
+        the command going on to the next."""
+        (tmp_path / "bags").mkdir()
+        for name in "abc":
+            write_images(tmp_path / "bags" / f"{name}.mcap",
+                         {"/cam": camera(0.1, 10)})
+        run("scan", tmp_path / "bags")
+        write, calls = indexer._insert_embeddings, []
+
+        def stop_at_b(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise interrupt("INTERRUPT Error: Interrupted!")
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(indexer, "_insert_embeddings", stop_at_b)
+        result = run("index-frames", tmp_path / "bags", exit_code=130)
+        assert "Stopped. Indexed 1 frames from 1 of 3 bag(s); run it again for the rest." in result.output
+        assert "Error" not in result.output and len(calls) == 2
 
     def test_bags_with_nothing_to_index(self, run, tmp_path):
         """Would catch: exit 0 and "Indexed 0 frames" for a camera that recorded nothing."""
