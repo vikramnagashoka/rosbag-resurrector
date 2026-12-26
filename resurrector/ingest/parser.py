@@ -31,12 +31,13 @@ from mcap.reader import make_reader
 from mcap.records import Channel
 
 from resurrector.core.exceptions import (
-    BagNotFoundError, DamagedBagError, DecodeFailedError, UndecodableTopic, UnreadableBagError,
+    BagNotFoundError, DamagedBagError, DecodeFailedError, UndecodableTopic, UnreadableBagError, bag_problem,
 )
 from resurrector.core.paths import user_path
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
+from resurrector.ingest.latched import LATCHED_QOS, LatchedMessages, is_latched
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, FIELD_LESS_MAX, UnsupportedSchema, compile_decoder, compile_row_decoder, normalize_type_name,
     parse_definitions, payload_column, row_list_max,
@@ -89,6 +90,7 @@ class Message:
     data: dict[str, Any]
     raw_data: bytes | None = None
     sequence: int = 0
+    publish_time_ns: int | None = None  # when the publisher sent it; None where that isn't known
 
     @property
     def timestamp_sec(self) -> float:
@@ -168,8 +170,9 @@ def _summary_intact(f) -> bool | None:
 def _ros1_to_ros2(summary) -> None:
     """Rewrite the summary's ROS 1 channels and schemas to what
     :meth:`MCAPParser.read_messages` yields for them: ``sensor_msgs/Imu`` is
-    ``sensor_msgs/msg/Imu``, with a ``ros2msg`` definition. One whose
-    definition can't be used stays as it is, without a ``to_cdr``."""
+    ``sensor_msgs/msg/Imu``, with a ``ros2msg`` definition, and a latched
+    topic has the QoS for that. One whose definition can't be used stays as
+    it is, without a ``to_cdr``."""
     schemas = {}
     for cid, channel in summary.channels.items():
         if channel.message_encoding != "ros1":
@@ -184,6 +187,8 @@ def _ros1_to_ros2(summary) -> None:
             else:
                 schemas[schema.id] = replace(schema, name=name, encoding="ros2msg", data=definition)
         summary.channels[cid] = _Ros1Channel(**vars(channel), to_cdr=to_cdr)
+        if to_cdr is not None and channel.metadata.get("latching") == "1":
+            summary.channels[cid].metadata = {**channel.metadata, "offered_qos_profiles": LATCHED_QOS}
     summary.schemas.update(schemas)
 
 
@@ -341,7 +346,7 @@ class MCAPParser:
                     schema_data=schema.data.decode("utf-8", errors="replace") if schema else "",
                     first_time_ns=first,
                     last_time_ns=last,
-                    message_encoding=channels[name][0].message_encoding,
+                    message_encoding="cdr" if _to_cdr(channels[name][0]) else channels[name][0].message_encoding,
                     channel_metadata=dict(channels[name][0].metadata),
                 ))
 
@@ -395,8 +400,8 @@ class MCAPParser:
         end_time_ns: int | None,
         prefix_for: Callable[[Any, Any], int | None] | None = None,
         together: Iterable[str] = (),
-    ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int]]:
-        """``(channel, schema, log_time, sequence, data, size, data_offset)``
+    ) -> Iterator[tuple[Any, Any, int, int, bytes, int, int, int]]:
+        """``(channel, schema, log_time, sequence, data, size, data_offset, publish_time)``
         per message, in log-time order: the fast indexed reader when the
         file allows it, else the mcap reader. Both yield the same messages
         in the same order.
@@ -430,7 +435,7 @@ class MCAPParser:
                         prefix or None, _channel_ids(summary, together),
                     ):
                         channel, schema = info[m.channel_id]
-                        yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset
+                        yield channel, schema, m.log_time, m.sequence, m.data, m.size, m.data_offset, m.publish_time
                 except KeyError:
                     raise _unknown_channel(f, summary, m.log_time) from None
                 return
@@ -438,7 +443,7 @@ class MCAPParser:
                 # The reader's schemas and channels are the file's own.
                 channel = summary.channels.get(channel.id, channel)
                 schema = summary.schemas.get(channel.schema_id, schema)
-                yield channel, schema, msg.log_time, msg.sequence, msg.data, len(msg.data), -1
+                yield channel, schema, msg.log_time, msg.sequence, msg.data, len(msg.data), -1, msg.publish_time
 
     def read_messages(
         self,
@@ -460,13 +465,15 @@ class MCAPParser:
         of these comes back as an ``_unparsed`` placeholder, raw bytes
         included; :meth:`undecodable_topics` lists those topics up front.
         """
+        return self._decoded(self._raw(topics, start_time_ns, end_time_ns))
+
+    def _decoded(self, raw: Iterable[tuple]) -> Iterator[Message]:
+        """What :meth:`_raw` yields, as :class:`Message` objects."""
         warned: set[str] = set()
         failures = _FailureLog()
         decoders: dict[int, tuple[str, DecoderFn | None, str | None, ros1msg.Transcoder | None]] = {}
         try:
-            for channel, schema, log_time, sequence, data, _, _ in self._raw(
-                topics, start_time_ns, end_time_ns,
-            ):
+            for channel, schema, log_time, sequence, data, _, _, publish_time in raw:
                 entry = decoders.get(channel.id)
                 if entry is None:
                     msg_type = schema.name if schema else "unknown"
@@ -479,6 +486,7 @@ class MCAPParser:
                         data = to_cdr(data)
                     except CDRDecodeError as exc:
                         yield Message(topic=channel.topic, timestamp_ns=log_time, sequence=sequence,
+                                      publish_time_ns=publish_time,
                                       data=_decode_failure(msg_type, data, exc, failures))
                         continue
                 parsed = _decode_with(decoder, msg_type, data, failures)
@@ -486,9 +494,41 @@ class MCAPParser:
                     _warn_unparsed(channel.topic, msg_type, reason)
                     warned.add(msg_type)
                 yield Message(topic=channel.topic, timestamp_ns=log_time, data=parsed,
-                              raw_data=data, sequence=sequence)
+                              raw_data=data, sequence=sequence, publish_time_ns=publish_time)
         finally:
             failures.close()
+
+    def latched_raw(self, before_ns: int, topics: list[str] | None = None) -> list[tuple]:
+        """The messages from before ``before_ns`` that latched topics still
+        offer then, oldest first, as :meth:`_raw` yields them."""
+        with open(self.path, "rb") as f:
+            channels = _summary(f, _reader(f)).channels.values()
+        ids = {c.id for c in channels if (topics is None or c.topic in topics) and is_latched(c.topic, c.metadata)}
+        if not ids:
+            return []
+
+        def cdr() -> bytes:
+            to_cdr = _to_cdr(channel)
+            try:
+                return data if to_cdr is None else to_cdr(data)
+            except CDRDecodeError:
+                return b""  # damaged: no child frames to tell
+
+        latched = LatchedMessages()
+        try:
+            for raw in self._raw(sorted({c.topic for c in channels if c.id in ids}), None, before_ns):
+                channel, _, _, _, data, *_ = raw
+                if channel.id in ids:
+                    latched.add(channel.topic, channel.id, raw, cdr)
+        except DamagedBagError as e:
+            logger.warning("The first messages of latched topics may be missing or old: %s", bag_problem(e))
+        return latched.messages()
+
+    def latched_at(self, time_ns: int, topics: list[str] | None = None) -> list[Message]:
+        """What a subscriber that starts at ``time_ns`` is handed first: the
+        messages latched topics published before and still offer. Timed at
+        ``time_ns``; ``publish_time_ns`` stays the original."""
+        return [replace(m, timestamp_ns=time_ns) for m in self._decoded(self.latched_raw(time_ns, topics))]
 
     def has_checksums(self) -> bool:
         """Whether the file stores a checksum of each chunk. Without them (rosbag2
@@ -507,7 +547,7 @@ class MCAPParser:
         Same messages and order as :meth:`read_messages`. The bytes are the
         file's own: CDR, or ROS 1's serialization on a ROS 1 topic.
         """
-        for channel, _schema, log_time, _seq, data, _, _ in self._raw(
+        for channel, _schema, log_time, _seq, data, *_ in self._raw(
             topics, start_time_ns, end_time_ns,
         ):
             yield channel.topic, log_time, data
@@ -524,7 +564,7 @@ class MCAPParser:
         indexed, uncompressed file only each message's record header is
         read, so a bag of camera frames costs a fraction of its size.
         """
-        for channel, _schema, log_time, _seq, _data, size, _ in self._raw(
+        for channel, _schema, log_time, _seq, _data, size, *_ in self._raw(
             topics, start_time_ns, end_time_ns, prefix_for=lambda ch, sc: 0,
         ):
             yield channel.topic, log_time, size
@@ -621,7 +661,7 @@ class MCAPParser:
         none_yet: dict[int, tuple[str, str]] = {}  # channels with no decoded message so far
         fd = -1
         try:
-            for channel, schema, log_time, _seq, data, size, offset in self._raw(
+            for channel, schema, log_time, _seq, data, size, offset, _ in self._raw(
                 topics, start_time_ns, end_time_ns, prefix_for=_row_prefix, together=together,
             ):
                 maker = makers.get(channel.id)

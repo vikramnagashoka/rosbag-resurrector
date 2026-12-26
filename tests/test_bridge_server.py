@@ -124,9 +124,21 @@ class TestWhatAClientGets:
         ("not JSON", "a command is a JSON object"),
         ("[" * 100_000, "a command is a JSON object"),
         ('{"type": "playback_control", "action": "seek", "timestamp": ' + "9" * 400 + "}", "too large"),
+        ('{"type": "playback_control", "action": "seek", "t": 1}', 'seek needs a \\"timestamp\\"'),
+        ('{"type": "playback_control", "action": "speed"}', 'speed needs a \\"value\\"'),
+        ('{"type": "playback_control", "action": "speed", "value": 50}', "50x is outside 0.1x to 20x"),
+        ('{"type": "playback_control", "action": "rewind"}', "there is no action 'rewind'"),
+        ('{"type": "playback_control", "action": ["seek"]}', "there is no action ['seek']"),
+        ('{"type": "playback_control"}', "there is no action None"),
+        ('{"type": "play"}', "no command of type 'play'"),
+        ("{}", "no command of type None"),
+        ('{"type": "subscribe", "topics": [{"name": "/imu/data"}]}', "topics is a list of names"),
+        ('{"type": "subscribe", "filters": {"/imu": "pl.col(\'x\') > 1"}}', "this bridge doesn't stream it"),
     ])
     def test_an_odd_command_is_answered_and_the_next_one_works(self, test_bag, odd, says):
-        # Would catch: the connection closed with 1011 and no reason given.
+        # Would catch: the connection closed with 1011 and no reason given; a
+        # seek without its time that went to 0 s, a misspelled command or a
+        # speed that wasn't applied without a word.
         with TestClient(create_bridge_app(bag_path=test_bag)) as client:
             with client.websocket_connect("/ws") as ws:
                 (ws.send_bytes if isinstance(odd, bytes) else ws.send_text)(odd)
@@ -135,6 +147,28 @@ class TestWhatAClientGets:
                 ws.send_text('{"command": "heartbeat", "id": "after"}')
                 while '"after"' not in ws.receive_text():
                     pass
+
+    def test_a_seek_without_a_time_stays_where_it_is(self, test_bag):
+        """Would catch: position 1.5 s -> 0 s."""
+        with TestClient(create_bridge_app(bag_path=test_bag)) as client:
+            client.post("/api/playback/seek?t=1.5")
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json({"type": "playback_control", "action": "seek", "t": 1.0})
+                ws.send_json({"type": "playback_control", "action": "speed", "value": "stop"})
+                while ws.receive_json().get("type") != "error":
+                    pass
+            assert client.get("/api/status").json()["position_sec"] == 1.5
+
+    def test_the_bag_being_played_is_never_recorded_over(self, test_bag, tmp_dir):
+        """Would catch: create_bridge_app(bag_path=x, record_path=x), without
+        the command line's own check, truncating the bag at the first message."""
+        before = test_bag.read_bytes()
+        (tmp_dir / "link.mcap").symlink_to(test_bag)
+        for record, says in ((test_bag, "the recording being read"), (tmp_dir / "link.mcap", "the recording being read"),
+                             (tmp_dir, "is a folder"), (tmp_dir / "run", "run.mcap")):
+            with pytest.raises(ValueError, match=says):
+                create_bridge_app(bag_path=test_bag, record_path=record, autoplay=True)
+        assert test_bag.read_bytes() == before
 
     def test_a_command_in_a_binary_frame_is_a_command(self, test_bag):
         # Would catch: json.dumps(...).encode(), or orjson, cut off with 1011.

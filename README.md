@@ -559,6 +559,8 @@ resurrector bridge live --topic /imu/data --topic /joint_states
 - **Playback**: replay a recorded bag at 0.1x to 20x, with play, pause and seek. Without `--play` it waits at the start of the bag until you press Play in the viewer, so a client that connects later misses nothing.
 - **Live**: subscribe to topics of a running ROS 2 system with rclpy. Without `--topic` it relays every topic, also ones that appear later. Each subscription takes its publisher's QoS, so latched topics like `/tf_static` arrive too.
 
+In both, a client that connects or subscribes later, and one that plays on after a seek, first gets the latest message of each latched topic, as from a ROS publisher.
+
 rclpy comes with ROS 2, not from PyPI, so live mode needs a shell where ROS 2 is sourced and a venv with the Python that ROS 2 uses:
 
 ```bash
@@ -578,7 +580,7 @@ python3 -m venv ~/resurrector-venv && ~/resurrector-venv/bin/pip install rosbag-
 
 PlotJuggler gets the messages as recorded and decodes them itself. When a bag loops or you seek back, its time axis runs on. Topics with a `wstring` field aren't offered, because they crash PlotJuggler 3.17.2.
 
-**What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS.
+**What clients get:** every message of the topics they subscribe to. `--max-rate 20` sends at most 20 messages a second of each topic, and latched topics whole. A client that can't keep up gets busy topics thinned evenly, and is told how many messages were left out. The JSON stream carries numbers, including lists of up to 128 values; the viewer says what a topic leaves out. `--record session.mcap` also writes every message to an MCAP file with each topic's QoS, once, also with `--loop`. A ROS 1 bag is recorded as ROS 2.
 
 **Who can connect:** only this machine, and in your browser only pages from this machine, so a web site you visit can't read the data. With `--host 0.0.0.0` anyone on your network can read the data and control playback, without a password. The dashboard works the same way.
 
@@ -1104,6 +1106,7 @@ npm install && npm run build
 | test_bridge_buffer | Per-client queue: even thinning, drop counts, bounds, rate cap |
 | test_bridge_playback | Playback engine: play, pause, resume, speed re-anchoring, topic filter, behind-schedule yielding, `--loop` with an empty filter, replay after a final-message pause |
 | test_bridge_server | REST API: topics, metadata, status, playback controls |
+| test_bridge_latched | Latched topics for late clients, after a seek and in recordings; each message recorded once |
 
 ## Contributing
 

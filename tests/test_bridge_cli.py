@@ -85,7 +85,7 @@ class TestPlayback:
         # Would catch: the recorder truncating the bag it is reading.
         size = bag.stat().st_size
         result, _ = run("playback", bag, "--record", bag)
-        assert "would erase it" in _refusal(result)
+        assert "is the recording being read" in _refusal(result)
         assert bag.stat().st_size == size
 
     def test_record_into_a_folder_is_refused(self, run, bag, tmp_path):

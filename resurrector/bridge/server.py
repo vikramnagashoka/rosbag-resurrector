@@ -15,8 +15,10 @@ import json
 import logging
 import math
 import socket
+import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +36,10 @@ from resurrector.bridge.protocol import (
     encode_topics_message,
     stream_note,
 )
-from resurrector.bridge.recorder import BridgeRecorder
+from resurrector.bridge.recorder import BridgeRecorder, check_recording
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.origin_check import OriginCheck
+from resurrector.ingest.latched import LatchedMessages, is_latched
 from resurrector.ingest.parser import Message, TopicInfo
 
 logger = logging.getLogger("resurrector.bridge.server")
@@ -48,6 +51,7 @@ _SEND_EVERY_SEC = 0.02
 # the queue, where it is thinned, and other clients get their turn.
 _SEND_CHUNK = 200
 _MAX_PORT = 65535
+_NOT_PLAYBACK = "This bridge relays live topics, so there is no playback to control."
 
 
 def port_problem(host: str, port: int, lowest: int = 1) -> str | None:
@@ -145,11 +149,14 @@ class _Client:
         self.topics_seen = -1
         self.rate_cap = rate_cap
 
-    def wants(self, msg: Message, now: float) -> bool:
-        """Whether ``msg`` goes to this client. Uses up a rate-cap slot if so."""
-        if self.paused or msg.topic in self.excluded:
-            return False
-        if self.topics is not None and msg.topic not in self.topics:
+    def takes(self, topic: str) -> bool:
+        """Whether this client is subscribed to ``topic``."""
+        return not (self.paused or topic in self.excluded) and (self.topics is None or topic in self.topics)
+
+    def wants(self, msg: Message, now: float | None = None) -> bool:
+        """Whether ``msg`` goes to this client. Uses up a rate-cap slot if so,
+        except for a latched message (``now`` is None): it isn't sent again."""
+        if not self.takes(msg.topic):
             return False
         expr = self.filters.get(msg.topic)
         if expr:
@@ -163,7 +170,7 @@ class _Client:
                                       f"applied to are held back: {problem}"})
             if not passes:
                 return False
-        return self.rate_cap.allows(msg.topic, now)
+        return now is None or self.rate_cap.allows(msg.topic, now)
 
 
 class BridgeServer:
@@ -192,6 +199,12 @@ class BridgeServer:
         # first message was seen. The version tells clients to look again.
         self._notes: dict[str, str] = {}
         self._topics_version = 0
+        # What latched topics offer a client that subscribes now. A message
+        # is either handed over from here or sent as it comes, not both.
+        self._latched_topics: set[str] = set()
+        self._latched = LatchedMessages()
+        self._sending = threading.Lock()  # live messages come on the ROS thread
+        self._last_ns = 0
         self._playback: PlaybackEngine | None = None
         self._live_topics = topics
         self._live_subscriber = None  # started with the server: needs rclpy
@@ -214,11 +227,14 @@ class BridgeServer:
             )
 
         self._rates = {t.name: t.frequency_hz or 0.0 for t in self.topic_infos()}
+        for topic in self.topic_infos():
+            self._note_latched(topic)
 
         # Optional record-while-streaming. In playback mode the source bag
         # gives every topic's schema and QoS up front; in live mode the
         # subscriber registers each topic as it finds it.
         if record_path is not None and (self._playback is not None or mode == "live"):
+            check_recording(record_path, *([bag_path, self._playback.metadata.path] if self._playback else []))
             self._recorder = BridgeRecorder(
                 output_path=record_path,
                 topic_info=self._playback.metadata.topics if self._playback else [],
@@ -263,27 +279,56 @@ class BridgeServer:
                 self._topics_version += 1
 
         now = self._playback.due(msg) if self._playback else time.monotonic()
-        text: str | None = None
-        for client in list(self._clients):
-            if not client.wants(msg, now):
-                continue
-            if client.plotjuggler:
-                payload = msg.raw_data
-            else:
-                if text is None:
-                    text = encode_message(msg.topic, msg.data, msg.timestamp_ns / 1e9)
-                payload = text
-            client.queue.put(Outgoing(msg.topic, msg.timestamp_ns, payload))
+        latched = msg.topic in self._latched_topics
+        with self._sending:
+            if self._playback and msg.timestamp_ns < self._last_ns:
+                self._latched.clear()  # the bag starts again
+            self._last_ns = msg.timestamp_ns
+            if latched:
+                self._latched.add(msg.topic, msg.topic, msg, lambda: msg.raw_data or b"")
+            self._send(msg, [c for c in list(self._clients) if c.wants(msg, None if latched else now)])
 
-        if self._recorder is not None and msg.raw_data:
+        if self._recorder is not None and msg.raw_data and not (self._playback and self._playback.replaying):
             try:
-                self._recorder.record(msg.topic, msg.timestamp_ns, msg.raw_data)
+                self._recorder.record(
+                    msg.topic, msg.timestamp_ns, msg.raw_data, msg.publish_time_ns, msg.sequence)
             except Exception as e:
                 # Never let a recorder error kill the streaming path. Said
                 # once: a full disk would fail every message after it too.
                 self._record_error = f"Recording to {self._recorder.output_path} stopped: {e}"
                 logger.error("%s", self._record_error)
                 self.close_recorder()
+
+    @staticmethod
+    def _send(msg: Message, clients: list[_Client]) -> None:
+        text: str | None = None
+        for client in clients:
+            if client.plotjuggler:
+                if (payload := msg.raw_data) is None:
+                    continue  # a damaged ROS 1 message, with no CDR form
+            else:
+                if text is None:
+                    text = encode_message(msg.topic, msg.data, msg.timestamp_ns / 1e9)
+                payload = text
+            client.queue.put(Outgoing(msg.topic, msg.timestamp_ns, payload))
+
+    def _note_latched(self, topic: TopicInfo) -> None:
+        if is_latched(topic.name, topic.channel_metadata):
+            with self._sending:
+                self._latched_topics.add(topic.name)
+
+    @contextlib.contextmanager
+    def _subscribing(self, client: _Client):
+        """While the block changes what ``client`` takes: then hand it the
+        latest messages of the latched topics it didn't take before, as a ROS
+        publisher does. Timed now, like any other message that arrives now."""
+        with self._sending:
+            before = {t for t in self._latched_topics if client in self._clients and client.takes(t)}
+            yield
+            now_ns = self._playback.current_timestamp_ns if self._playback else time.time_ns()
+            for msg in self._latched.messages():
+                if msg.topic not in before and client.wants(msg):
+                    self._send(replace(msg, timestamp_ns=now_ns), [client])
 
     def status(self) -> dict[str, Any]:
         """The ``/api/status`` body."""
@@ -312,9 +357,11 @@ class BridgeServer:
     async def seek(self, t: float) -> dict[str, Any]:
         """Go to ``t`` (see ``PlaybackEngine.resolve_time``) and say where
         playback now is. Raises ValueError when ``t`` is outside the bag."""
-        await self._playback.seek_ns(self._playback.resolve_time(t))
+        await self._playback.seek(t)
+        # From before the jump. Playback hands over what is latched there.
+        self._latched.clear()
         for client in list(self._clients):
-            client.queue.clear()  # from before the jump
+            client.queue.clear()
         return {"status": "seeked", "timestamp": self._playback.current_timestamp_sec,
                 "position_sec": self._playback.position_sec, "state": self._playback.state.value}
 
@@ -348,6 +395,7 @@ class BridgeServer:
 
     def _on_live_topic(self, info: TopicInfo) -> None:
         self._topics_version += 1
+        self._note_latched(info)
         if self._recorder is not None:
             self._recorder.register_topic_info(info)
 
@@ -475,7 +523,7 @@ class BridgeServer:
         async def get_status() -> dict[str, Any]:
             return bridge.status()
 
-        not_playback = {"error": "This bridge relays live topics, so there is no playback to control."}
+        not_playback = {"error": _NOT_PLAYBACK}
 
         @app.post("/api/playback/play")
         async def playback_play():
@@ -533,8 +581,10 @@ class BridgeServer:
             if not text:
                 return JSONResponse({"error": "'text' is required"}, 400)
             try:
-                ts_ns = int(payload.get("timestamp_ns", 0))
-            except (TypeError, ValueError):
+                ts_ns = int(payload["timestamp_ns"])
+            except KeyError:
+                return JSONResponse({"error": "'timestamp_ns' is required"}, 400)
+            except (TypeError, ValueError, OverflowError):
                 return JSONResponse({"error": "'timestamp_ns' must be integer"}, 400)
             topic = str(payload.get("topic", ""))
             kind = str(payload.get("kind", "annotation"))
@@ -569,7 +619,8 @@ class BridgeServer:
     async def _serve_client(self, ws: WebSocket) -> None:
         """Run one accepted WebSocket connection until it closes."""
         client = _Client(self._buffer_size, RateCap(self.max_rate_hz, self._expected_rate))
-        self._clients.append(client)
+        with self._subscribing(client):
+            self._clients.append(client)
         # Per-connection event queue; bounded so a slow consumer
         # doesn't pile up unbounded memory.
         event_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
@@ -672,9 +723,8 @@ class BridgeServer:
         """Handle a command in the bridge's own protocol. Returns a message
         for the client when something about it is wrong."""
         kind, topics, filters = cmd.get("type"), cmd.get("topics") or [], cmd.get("filters") or {}
-        if not isinstance(topics, list) or not isinstance(filters, dict):
+        if not isinstance(topics, list) or not isinstance(filters, dict) or not all(isinstance(t, str) for t in topics):
             return _invalid_command('topics is a list of names and filters an object of {"/topic": "expression"}')
-        topics = [t for t in topics if isinstance(t, str)]
         if kind == "subscribe":
             # Optional per-topic filter expressions.
             # Validate each filter at subscribe time; reject
@@ -684,14 +734,15 @@ class BridgeServer:
             if invalid:
                 return {"type": "error", "kind": "subscribe_invalid_filter",
                         "details": [{"topic": t, "reason": r} for t, r in invalid]}
-            client.topics = set(topics) or None
-            client.excluded.clear()
-            client.filters.update(filters)
-            client.unfit.clear()  # asked again, told again
+            with self._subscribing(client):
+                client.topics = set(topics) or None
+                client.excluded.clear()
+                client.filters.update(filters)
+                client.unfit.clear()  # asked again, told again
             logger.info("Client %s subscribed to %s (filters: %d)",
                         client.id, topics or "all", len(client.filters))
             if self._playback:  # in live mode a topic can still appear
-                unknown = client.topics and client.topics - {t.name for t in self.topic_infos()}
+                unknown = {*topics, *filters} - {t.name for t in self.topic_infos()}
                 if unknown:
                     return {"type": "error", "kind": "unknown_topic", "details": [
                         {"topic": t, "reason": "this bridge doesn't stream it"} for t in sorted(unknown)
@@ -705,20 +756,38 @@ class BridgeServer:
                 client.excluded.update(topics)
             else:
                 client.topics -= set(topics)
-        elif kind == "playback_control" and self._playback:
+        elif kind == "playback_control":
             action = cmd.get("action")
             try:
-                if action == "play":
-                    await self._playback.play()
-                elif action == "pause":
-                    await self._playback.pause()
-                elif action == "seek":
-                    await self.seek(float(cmd.get("timestamp", 0)))
-                elif action == "speed":
-                    await self.set_speed(float(cmd.get("value", 1.0)))
+                reason = await self._control(action, cmd)
             except (TypeError, ValueError, OverflowError) as e:
+                reason = str(e)
+            if reason:
                 return {"type": "error", "kind": "playback_control",
-                        "details": [{"action": action, "reason": str(e)}]}
+                        "details": [{"action": action, "reason": reason}]}
+        else:
+            return _invalid_command(f"the bridge has no command of type {kind!r}: it takes subscribe, unsubscribe "
+                                    "and playback_control")
+        return None
+
+    async def _control(self, action: Any, cmd: dict[str, Any]) -> str | None:
+        """Do what a ``playback_control`` command says. Returns what the
+        client has to know about it, where it isn't what it asked for."""
+        if not self._playback:
+            return _NOT_PLAYBACK
+        argument = {"seek": "timestamp", "speed": "value"}.get(action) if isinstance(action, str) else None
+        if argument and cmd.get(argument) is None:
+            return f'{action} needs a "{argument}"'
+        if action == "play":
+            await self._playback.play()
+        elif action == "pause":
+            await self._playback.pause()
+        elif action == "seek":
+            await self.seek(float(cmd["timestamp"]))
+        elif action == "speed":
+            return (await self.set_speed(float(cmd["value"]))).get("note")
+        else:
+            return f"there is no action {action!r}, only play, pause, seek and speed"
         return None
 
     def _plotjuggler_command(self, client: _Client, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -740,13 +809,15 @@ class BridgeServer:
             return plotjuggler.topics_reply(cmd, self.topic_infos())
         if name == "subscribe":
             reply, accepted = plotjuggler.subscribe_reply(cmd, self.topic_infos())
-            client.topics.update(accepted)
+            with self._subscribing(client):
+                client.topics.update(accepted)
             logger.info("Client %s subscribed to %s", client.id, accepted)
             return reply
         if name == "unsubscribe":
             client.topics -= {t for t in cmd.get("topics") or [] if isinstance(t, str)}
         elif name in ("pause", "resume"):
-            client.paused = name == "pause"
+            with self._subscribing(client):
+                client.paused = name == "pause"
         elif name != "heartbeat":
             return plotjuggler.reply(cmd, "error", message=f"This bridge has no command {name!r}.")
         return plotjuggler.reply(cmd)
@@ -790,8 +861,9 @@ def create_bridge_app(
             each client. None sends every message.
         buffer_size: Messages that may wait for a slow client before every
             other one is dropped.
-        record_path: Optional MCAP destination. Every message relayed by the
-            bridge is also written there, whatever clients ask for.
+        record_path: Optional MCAP destination, replaced if it exists. Every
+            message relayed by the bridge is also written there, once,
+            whatever clients ask for. ValueError if it is the bag being played.
         autoplay: Start playing with the server instead of waiting for
             ``POST /api/playback/play``.
     """

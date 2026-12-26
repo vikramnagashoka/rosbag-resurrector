@@ -23,16 +23,16 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Iterator
 
-from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
+from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
 from resurrector.ingest import fast_mcap
-from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
+from resurrector.ingest.latched import is_latched
+from resurrector.ingest.parser import _mcap_messages, _reader, parse_bag
 from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
@@ -45,23 +45,6 @@ _TABLE_ENDINGS = {
 _FILE_ENDINGS = {".mcap", ".mp4"}.union(*_TABLE_ENDINGS.values())
 
 
-# rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
-_TRANSIENT_LOCAL = re.compile(r"durability:\s*(?:1|transient_local)\b")
-
-
-def _is_latched(channel) -> bool:
-    """Whether a late subscriber gets this topic's latest message: ROS 2's
-    transient local durability, ROS 1's latching. The log topics have it too,
-    but an old log line isn't state."""
-    if channel.topic in ("/rosout", "/rosout_agg"):
-        return False
-    return (
-        channel.topic.endswith("/tf_static")
-        or channel.metadata.get("latching") == "1"
-        or _TRANSIENT_LOCAL.search(channel.metadata.get("offered_qos_profiles", "")) is not None
-    )
-
-
 def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
               end_ns: int | None) -> Iterator[fast_mcap.RawMessage]:
     """The channels' messages in log-time order, with the file's own bytes."""
@@ -71,30 +54,6 @@ def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
     topics = [summary.channels[c].topic for c in channel_ids]
     for _, channel, msg in _mcap_messages(f, reader, summary, topics, start_ns, end_ns):
         yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
-
-
-def _latched_before(f, reader, summary, channel_ids: list[int], start_ns: int) -> list[fast_mcap.RawMessage]:
-    """The messages that latched topics still offered at ``start_ns``, oldest first.
-
-    One per channel, except on ``/tf_static``: every node with a static
-    transform publishes there, so the latest message for each child frame.
-    """
-    from resurrector.core.scene import parse_tf_message
-
-    decoded = _summary(f, reader).channels  # where a ROS 1 channel knows its CDR form
-    latest: dict[Any, tuple[int, fast_mcap.RawMessage]] = {}  # and its position
-    try:
-        for n, m in enumerate(_messages(f, reader, summary, channel_ids, None, start_ns)):
-            keys: list[Any] = []
-            if summary.channels[m.channel_id].topic.endswith("/tf_static"):
-                to_cdr = _to_cdr(decoded[m.channel_id])
-                cdr = m.data if to_cdr is None else to_cdr(m.data)
-                keys = [(summary.channels[m.channel_id].topic, tf.child_frame)
-                        for tf in parse_tf_message(cdr, is_static=True)]
-            latest.update(dict.fromkeys(keys or [m.channel_id], (n, m)))
-    except DamagedBagError as e:
-        logger.warning("Latched messages from before the trim may be missing or old: %s", bag_problem(e))
-    return [m for _, m in sorted(dict(latest.values()).items())]
 
 
 def trim_to_mcap(
@@ -205,23 +164,21 @@ def trim_to_mcap(
                 )
                 src_channel_to_dst[ch.id] = dst_id
 
-            def copy(m: fast_mcap.RawMessage, log_time: int) -> None:
+            def copy(channel_id: int, log_time: int, publish_time: int, data: bytes, sequence: int) -> None:
                 nonlocal written
                 writer.add_message(
-                    channel_id=src_channel_to_dst[m.channel_id],
-                    log_time=log_time,
-                    publish_time=m.publish_time,
-                    data=m.data,
-                    sequence=m.sequence,
+                    channel_id=src_channel_to_dst[channel_id], log_time=log_time, publish_time=publish_time,
+                    data=data, sequence=sequence,
                 )
                 written += 1
 
-            latched = [c for c in src_channel_to_dst if _is_latched(summary.channels[c])]
-            carried = _latched_before(src_f, reader, summary, latched, target_start_ns) if latched else []
-            for m in carried:
-                copy(m, target_start_ns)
+            kept = [summary.channels[c] for c in src_channel_to_dst]
+            latched = [ch for ch in kept if is_latched(ch.topic, ch.metadata)]
+            carried = parser.latched_raw(target_start_ns, sorted({ch.topic for ch in latched}))
+            for channel, _, _, sequence, data, _, _, publish_time in carried:
+                copy(channel.id, target_start_ns, publish_time, data, sequence)
             for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
-                copy(m, m.log_time)
+                copy(m.channel_id, m.log_time, m.publish_time, m.data, m.sequence)
 
             writer.finish()
         # Messages carried over from before don't make an empty window a
@@ -233,7 +190,7 @@ def trim_to_mcap(
     if carried:
         logger.warning(
             "%s starts with the latest %s from before %.3f s, as a recording started there would.",
-            output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})), start_sec,
+            output.name, ", ".join(sorted({channel.topic for channel, *_ in carried})), start_sec,
         )
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",

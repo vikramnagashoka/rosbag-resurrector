@@ -3353,8 +3353,8 @@ _BRIDGE_PORT_HELP = (
 )
 _MAX_RATE_HELP = (
     "Send at most this many messages per second of each topic, evenly "
-    "spaced, e.g. 20 for a 1 kHz IMU on a slow network. Default: every "
-    "message. e.g. --max-rate 20"
+    "spaced, e.g. 20 for a 1 kHz IMU on a slow network. Latched topics "
+    "(/tf_static, /map) go whole. Default: every message. e.g. --max-rate 20"
 )
 
 
@@ -3377,17 +3377,12 @@ def _check_bridge_options(host: str, port: int, max_rate: Optional[float],
             _stop_with(str(e))
     if record is None:
         return
-    from resurrector.core.exceptions import BagEndingError
-    from resurrector.ingest.scanner import check_mcap_name
+    from resurrector.bridge.recorder import check_recording
 
-    if record.is_dir():
-        _stop_with(f"--record {record} is a folder. Give a file name, e.g. {record / 'session.mcap'}.")
     try:
-        check_mcap_name(record)
-    except BagEndingError as e:
-        _stop_with(str(e))
-    if source is not None and record.exists() and record.samefile(source):
-        _stop_with(f"--record {record} is the bag being played, so recording would erase it. Give another file name.")
+        check_recording(record, *([source] if source else []))
+    except ValueError as e:
+        _stop_with(f"--record: {e}")
     try:
         record.parent.mkdir(parents=True, exist_ok=True)
         with open(record, "ab"):  # permission, read-only drive
@@ -3489,9 +3484,10 @@ def bridge_playback(
     max_rate: Annotated[Optional[float], typer.Option("--max-rate", help=_MAX_RATE_HELP)] = None,
     record: Annotated[Optional[Path], typer.Option("--record",
         help="Also write every message played to an MCAP file at this path, "
-             "with each topic's QoS, so `ros2 bag play` treats it like the "
-             "original. --topic applies, --max-rate doesn't. A file already "
-             "there is replaced. e.g. --record session.mcap",
+             "once even with --loop, with each topic's QoS, so `ros2 bag play` "
+             "treats it like the original. --topic applies, --max-rate "
+             "doesn't. A file already there is replaced. e.g. --record "
+             "session.mcap",
     )] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP,

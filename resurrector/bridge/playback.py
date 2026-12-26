@@ -12,9 +12,11 @@ import enum
 import logging
 import math
 import time
+from bisect import bisect_left
 from pathlib import Path
 from typing import Callable
 
+from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import MCAPParser, Message, BagMetadata, TopicInfo, parse_bag, resolve_bag_path
 
 logger = logging.getLogger("resurrector.bridge.playback")
@@ -27,6 +29,13 @@ _MAX_HOLD_SEC = 0.005
 _MAX_SLEEP_SEC = 0.05
 
 MIN_SPEED, MAX_SPEED = 0.1, 20.0
+
+
+def _first_ns(epoch_sec: float) -> int:
+    """The first nanosecond whose time in seconds is ``epoch_sec``. That float
+    is the time of some 250 of them, and the message meant can be any."""
+    near = round(epoch_sec * 1e9) - 512
+    return near + bisect_left(range(near, near + 1024), epoch_sec, key=lambda ns: ns / 1e9)
 
 
 def check_speed(speed: float) -> float:
@@ -61,7 +70,7 @@ class PlaybackEngine:
         self._bag_path = resolve_bag_path(bag_path)
         self._parser = parse_bag(self._bag_path)  # converts a .bag or .db3, or finds its copy
         self._metadata: BagMetadata = self._parser.get_metadata()
-        self._speed = max(MIN_SPEED, min(speed, MAX_SPEED))
+        self._speed = check_speed(speed)
         self._topics = topics
         self._loop = loop
         self._callback = message_callback
@@ -69,6 +78,12 @@ class PlaybackEngine:
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # Not paused initially
         self._current_timestamp_ns: int = self._metadata.start_time_ns
+        # The message last given to the callback, as (time, how many came
+        # before it at that time), where this pass over the bag began, and
+        # what earlier ones covered: (from, up to) in the same terms.
+        self._at: tuple[int, int] = (self._current_timestamp_ns, -1)
+        self._pass_start = self._at
+        self._played: list[tuple[tuple[int, int], tuple[int, int]]] = []
         self._task: asyncio.Task | None = None
         self._stop_requested = False
         self.error: str | None = None  # why the last run ended early
@@ -100,6 +115,10 @@ class PlaybackEngine:
             return 0.0
         elapsed = self._current_timestamp_ns - self._metadata.start_time_ns
         return max(0.0, min(1.0, elapsed / duration))
+
+    @property
+    def current_timestamp_ns(self) -> int:
+        return self._current_timestamp_ns
 
     @property
     def current_timestamp_sec(self) -> float:
@@ -142,11 +161,18 @@ class PlaybackEngine:
         if 0 <= t <= meta.duration_sec:
             return meta.start_time_ns + round(t * 1e9)
         if meta.start_time_sec <= t <= meta.end_time_sec:
-            return round(t * 1e9)
+            return _first_ns(t)
         raise ValueError(
             f"{t:.10g} is outside the bag. Give seconds from its start, 0 to {meta.duration_sec:.3f}, "
             f"or a timestamp from {meta.start_time_sec:.3f} to {meta.end_time_sec:.3f}."
         )
+
+    @property
+    def replaying(self) -> bool:
+        """Whether the message now given to the callback was given to it
+        before, by an earlier pass over this part of the bag: a loop, a seek
+        back, or Play at the end."""
+        return any(start <= self._at < end for start, end in self._played)
 
     def due(self, msg: Message) -> float:
         """When ``msg`` should go out, on the ``time.monotonic()`` clock. The
@@ -194,9 +220,10 @@ class PlaybackEngine:
         self._state = PlaybackState.PAUSED
         logger.info("Paused at %.2f s", self.position_sec)
 
-    async def seek(self, timestamp_sec: float) -> None:
-        """:meth:`seek_ns` in epoch seconds."""
-        await self.seek_ns(int(timestamp_sec * 1e9))
+    async def seek(self, t: float) -> None:
+        """Go to ``t``, seconds from the bag's start or a timestamp inside it.
+        Raises ValueError for any other time (see :meth:`resolve_time`)."""
+        await self.seek_ns(self.resolve_time(t))
 
     async def seek_ns(self, target_ns: int) -> None:
         """Go to a bag time, clamped to the bag (see :meth:`resolve_time`).
@@ -214,8 +241,8 @@ class PlaybackEngine:
         logger.info("Moved to %.2f s", self.position_sec)
 
     async def set_speed(self, speed: float) -> None:
-        """Change playback speed."""
-        self._speed = max(MIN_SPEED, min(speed, MAX_SPEED))
+        """Change playback speed, as :func:`check_speed` allows it."""
+        self._speed = check_speed(speed)
         if self._state == PlaybackState.PLAYING:
             # Re-anchor pacing at the current position, as resume does.
             # Otherwise the loop measures the whole elapsed bag span against
@@ -249,6 +276,31 @@ class PlaybackEngine:
             self._state = PlaybackState.STOPPED
             logger.error("%s", self.error)
 
+    def _begin_pass(self) -> None:
+        """Note what the last pass covered, joined with what overlaps it."""
+        start, (at_ns, n) = self._pass_start, self._at
+        end = (at_ns, n + 1)
+        apart = []
+        for a, b in self._played:
+            if b < start or end < a:
+                apart.append((a, b))
+            else:
+                start, end = min(a, start), max(b, end)
+        self._played = [*apart, (start, end)]
+        self._pass_start = self._at = (self._current_timestamp_ns, -1)
+
+    async def _hand_over_latched(self, parser: MCAPParser) -> None:
+        """Before playing on from the middle of the bag, give out what latched
+        topics published earlier: a node started now would get the static
+        transforms and the map."""
+        latched = [t.name for t in self.topics if is_latched(t.name, t.channel_metadata)]
+        if not latched or not self._callback or self._current_timestamp_ns <= self._metadata.start_time_ns:
+            return
+        # In a thread: maps are megabytes each, and the bag may hold hundreds.
+        for msg in await asyncio.to_thread(parser.latched_at, self._current_timestamp_ns, latched):
+            await self._pause_event.wait()
+            self._callback(msg)
+
     async def _playback_loop(self) -> None:
         """Core playback loop: iterate messages with timing control.
 
@@ -259,15 +311,17 @@ class PlaybackEngine:
         bag ends: HTTP pause/stop are ignored, WebSocket sends stall, and
         other engines in a MultiBagPlayback can't start.
         """
-        last_yield = time.monotonic()
         while not self._stop_requested:
-            self._wall_start = time.monotonic()
-            self._bag_start_ns = self._current_timestamp_ns
             pass_start_ns = self._current_timestamp_ns
-            emitted = 0
+            self._begin_pass()
 
             # Create a fresh parser for each loop iteration (to support seek)
             parser = MCAPParser(self._parser.path)
+            await self._hand_over_latched(parser)
+
+            self._wall_start = last_yield = time.monotonic()
+            self._bag_start_ns = self._current_timestamp_ns
+            emitted = 0
 
             for msg in parser.read_messages(
                 topics=self._topics,
@@ -301,6 +355,8 @@ class PlaybackEngine:
                     last_yield = time.monotonic()
 
                 self._current_timestamp_ns = msg.timestamp_ns
+                at_ns, n = self._at
+                self._at = (msg.timestamp_ns, n + 1 if msg.timestamp_ns == at_ns else 0)
                 emitted += 1
 
                 if self._callback:
@@ -321,7 +377,6 @@ class PlaybackEngine:
                 self._current_timestamp_ns = self._metadata.start_time_ns
                 logger.info("Reached the end of the bag, starting again")
                 await asyncio.sleep(0)
-                last_yield = time.monotonic()
                 continue
             else:
                 # The end, not the last message's time: with a topic filter

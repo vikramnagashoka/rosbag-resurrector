@@ -9,7 +9,8 @@ Use cases:
   recorder captures everything to disk for later analysis. Without this,
   you'd need a separate ros2 bag record process running in parallel.
 - **Playback mode** (secondary): a copy of what was played, e.g. some
-  topics (``--topic``) from one time on.
+  topics (``--topic``) from one time on. Each message once, however often
+  the bag loops, with its own publish time and sequence number.
 
 Schema and QoS
 --------------
@@ -41,6 +42,20 @@ from resurrector.ingest.parser import TopicInfo
 logger = logging.getLogger("resurrector.bridge.recorder")
 
 
+def check_recording(path: str | Path, *sources: str | Path) -> None:
+    """Raise ValueError if a recording can't go to ``path``: it's a folder, no
+    command would open the file by that name, or it is one of the
+    ``sources``, the bag being played, which recording would erase."""
+    from resurrector.core.export import refuse_to_overwrite_source
+    from resurrector.ingest.scanner import check_mcap_name
+
+    path = user_path(path)
+    if path.is_dir():
+        raise ValueError(f"{path} is a folder. Give a file name, e.g. {path / 'session.mcap'}.")
+    check_mcap_name(path)
+    refuse_to_overwrite_source(path, *sources)
+
+
 class BridgeRecorder:
     """Append-mode MCAP writer for messages relayed by the bridge.
 
@@ -60,9 +75,9 @@ class BridgeRecorder:
             that will be recorded. Schema_encoding/schema_data must be
             populated; live-mode wiring is responsible for sourcing
             these from rclpy.
-        sequence_per_topic: When True, maintain a per-topic sequence
-            counter. False: every message gets sequence=0 (sufficient
-            for most readers; PlotJuggler doesn't use sequence at all).
+        sequence_per_topic: Count the messages of each topic that come
+            without a sequence number. False: those get 0, which MCAP
+            has for "not known".
     """
 
     def __init__(
@@ -169,18 +184,22 @@ class BridgeRecorder:
         self._channel_id_by_topic[topic] = channel_id
         return schema_id, channel_id
 
-    def record(self, topic: str, timestamp_ns: int, raw_data: bytes) -> None:
+    def record(
+        self, topic: str, timestamp_ns: int, raw_data: bytes,
+        publish_time_ns: int | None = None, sequence: int = 0,
+    ) -> None:
         """Append one message to the output MCAP.
 
         Args:
             topic: Topic name (use the un-namespaced name; if you're
                 recording a multi-bag stream, the namespacing convention
                 is the caller's choice).
-            timestamp_ns: Message timestamp (used as both ``log_time`` and
-                ``publish_time``).
+            timestamp_ns: When it arrived, its ``log_time``.
             raw_data: Serialized message bytes (CDR-encoded for ROS 2).
                 If the bridge layer doesn't have raw bytes available,
                 drop the message rather than re-serializing.
+            publish_time_ns: When it was sent; ``timestamp_ns`` if None.
+            sequence: Its number, where it has one.
 
         Silently drops messages on topics that weren't supplied at
         construction time, or when ``raw_data`` is empty. Both cases
@@ -197,18 +216,16 @@ class BridgeRecorder:
             return
         _, channel_id = ids
 
-        if self._sequence_per_topic:
-            seq = self._sequences.get(topic, 0)
-            self._sequences[topic] = seq + 1
-        else:
-            seq = 0
+        if self._sequence_per_topic and not sequence:
+            sequence = self._sequences.get(topic, 0)
+            self._sequences[topic] = sequence + 1
 
         self._writer.add_message(  # type: ignore[union-attr]
             channel_id=channel_id,
             log_time=timestamp_ns,
-            publish_time=timestamp_ns,
+            publish_time=timestamp_ns if publish_time_ns is None else publish_time_ns,
             data=raw_data,
-            sequence=seq,
+            sequence=sequence,
         )
         self._messages_written += 1
 
