@@ -34,8 +34,10 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Windows doesn't
 def put(path, data: bytes, like: os.stat_result) -> None:
     """``data`` at ``path`` as ``cp -p`` leaves it: a new file with the old size and time."""
     path.write_bytes(data)
-    os.utime(path, ns=(like.st_atime_ns, like.st_mtime_ns))
-    now = path.stat()
+    now = like
+    while now.st_ctime_ns == like.st_ctime_ns:  # Linux counts it in steps of up to 10 ms
+        os.utime(path, ns=(like.st_atime_ns, like.st_mtime_ns))
+        now = path.stat()
     assert (now.st_size, now.st_mtime_ns) == (like.st_size, like.st_mtime_ns)
 
 
