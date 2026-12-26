@@ -81,7 +81,7 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, HOME_ENV, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home,
+    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, default_index_path, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home,
     validate_definitions_path, validate_path,
     working_folder,
 )
@@ -91,7 +91,7 @@ from resurrector.ingest.convert import (
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
 from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -138,7 +138,6 @@ CHUNK_SIZE = 50_000
 _SEVERITY_ORDER = {"critical": 0, "error": 1, "warning": 2, "info": 3}
 _IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage",
                 "sensor_msgs/Image", "sensor_msgs/CompressedImage"}
-_BAG_SUFFIXES = {".mcap", ".bag", ".db3"}
 _SKIP_DIRS = {"node_modules", "__pycache__", ".git", "venv", ".venv", "site-packages", "resurrector_out"}
 
 
@@ -305,7 +304,9 @@ def _output_side(e: OSError, ctx: AgentContext | None) -> bool:
         return False
     if isinstance(e.filename, (str, os.PathLike)):
         target = Path(e.filename).resolve()
-        return target == ctx.out_dir or ctx.out_dir in target.parents
+        # A folder above it that isn't there: mkdir was refused on the way down.
+        return (target == ctx.out_dir or ctx.out_dir in target.parents
+                or target in ctx.out_dir.parents and not target.exists())
     return re.search(re.escape(str(ctx.out_dir)) + r"(?![^/\\'\"\s])", str(e)) is not None
 
 
@@ -1149,23 +1150,14 @@ def _declared_types(info, columns: list[str]) -> dict[str, str]:
     A column the definition doesn't name (a decoder of its own, a
     definition in another format) is left out.
     """
-    from resurrector.ingest.ros2msg import UnsupportedSchema, normalize_type_name, parse_definitions
+    from resurrector.ingest.ros2msg import UnsupportedSchema, column_type, normalize_type_name, parse_definitions
 
     try:
         defs = parse_definitions(info.message_type, info.schema_data)
         root = normalize_type_name(info.message_type)
     except UnsupportedSchema:
         return {}
-    found = {}
-    for column in columns:
-        base = root
-        for part in column.split("."):
-            if part.isdigit():  # an element of a list
-                continue
-            base = next((f.base for f in defs.get(base, ()) if f.name == part), "")
-        if base and base not in defs:
-            found[column] = base
-    return found
+    return {c: t for c in columns if (t := column_type(defs, root, c))}
 
 
 def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int, scan: bool = True) -> dict[str, str]:
@@ -1187,6 +1179,28 @@ _ALL_LEFT_OUT = "BagFrame(bag)[topic].left_out_fields() in Python names them all
 _LEFT_OUT_NOTE = f"Not in any table. Read them in Python: {_ITER_MESSAGES}"
 
 
+def _empty_here(bf: BagFrame, info, missing: list[str], s_ns: int, stop_ns: int) -> dict[str, Any]:
+    """Those of ``missing`` that are elements of a list no message in this window has filled, such as
+    ``velocity.0`` before the arm moves, with their Polars types. None over the whole bag: a name no
+    message there has is a wrong one."""
+    import polars as pl
+
+    meta = bf.metadata
+    if s_ns <= meta.start_time_ns and stop_ns > meta.end_time_ns:
+        return {}
+    declared = _declared_types(info, missing)
+    if declared:
+        left = _left_out(bf, info.name, s_ns, stop_ns, scan=False)  # there, but too long for a table
+        declared = {f: t for f, t in declared.items() if f.rpartition(".")[0] not in left}
+    return {f: {"bool": pl.Boolean, "string": pl.Utf8}.get(t, pl.Float64) for f, t in declared.items()}
+
+
+def _note_empty(out: dict[str, Any], empty: dict[str, Any]) -> None:
+    if empty:
+        out["no_value_in_window"] = list(empty)
+        out["no_value_note"] = "No message in this window has a value there. Others in the bag may."
+
+
 def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns: int) -> ToolError:
     """The error for names that aren't columns: the topic's fields with their types, and what
     no table holds. ``chunk`` is some of the topic's rows."""
@@ -1198,11 +1212,11 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
                     FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")
     if left:
         budget.put_list(data, "fields_left_out", left, LEFT_OUT_CAP, _ALL_LEFT_OUT)
-    held = [f for f in missing if f in left]
+    held = [name for f in missing for name in (f, f.rpartition(".")[0]) if name in left]
     names = ", ".join(repr(budget.clip(f)) for f in missing[:10])
     if held:
         return ToolError(
-            "not_found", f"{info.name} has {names}, but no table holds it: {budget.clip(left[held[0]])}.",
+            "not_found", f"{info.name} has {held[0]!r}, but no table holds it: {budget.clip(left[held[0]])}.",
             hint=f"Only numbers, strings, bools and numeric lists of up to 128 values are columns. "
                  f"Read it in Python: {_ITER_MESSAGES}", **data)
     if not columns:
@@ -1214,8 +1228,9 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
                           "list elements by number (position.0).", **data)
 
 
-def _field_chunks(bf, info, start_ns: int, stop_ns: int, fields: list[str]):
-    """Yield requested columns even when a whole chunk lacks a value.
+def _field_chunks(bf, info, start_ns: int, stop_ns: int, fields: list[str], empty: dict[str, Any]):
+    """Yield requested columns even when a whole chunk lacks a value. ``empty`` gets the ones
+    that no message in the window has (:func:`_empty_here`).
 
     A field can appear after the first chunk, e.g. a JointState array
     first populated in motion. In that case only, look ahead for its
@@ -1246,6 +1261,9 @@ def _field_chunks(bf, info, start_ns: int, stop_ns: int, fields: list[str]):
                     if not pending:
                         break
                 if missing := [f for f in fields if f not in types]:
+                    empty.update(_empty_here(bf, info, missing, start_ns, stop_ns))
+                    types.update(empty)
+                if missing := [f for f in missing if f not in types]:
                     raise _no_field(bf, info, missing, chunk, start_ns, stop_ns)
         pad = [pl.lit(None, dtype=t).alias(f) for f, t in types.items()
                if f not in schema or schema[f] == pl.Null]
@@ -1530,10 +1548,10 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     the working folder. ``query`` filters with ``topic:/imu/data``,
     ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
     plain text, which matches the path. ``topic:`` and plain text always work.
-    The others read the index that ``resurrector scan`` fills: ``not_in_index``
-    counts the bags it can't answer for (``unreadable`` names the ones no scan
-    can add, and why), and all filters are skipped (and reported) when the index is missing or held by another process. Walks at
-    most 5,000 files per call. Returns bag paths to pass to the other tools.
+    The others read the index that ``resurrector scan`` fills; without it they
+    are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
+    left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
+    ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
     Health scores appear once health_check has run on a bag.
     """
     ctx = _ctx()
@@ -1548,6 +1566,16 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     if not root.exists():
         raise ToolError("not_found", f"No such folder: {root}", hint=_NO_PATH_HINT)
     files: list[Path] = []
+    compressed: dict[Path, str] = {}  # of those, the ones to decompress first
+
+    def bag_found(f: Path, _scan) -> None:
+        if not is_converted_copy(f):
+            files.append(f)
+
+    def bag_compressed(f: Path, e: OSError) -> None:
+        files.append(f)
+        compressed[f] = str(e)
+
     scanned_all = True
     walked = 0  # files and folders under root seen (R11's cap), so a walk of / or $HOME stops
     if root.is_file():
@@ -1570,32 +1598,38 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
                     scanned_all = False
                     break
                 walked += 1
-                if Path(fn).suffix in _BAG_SUFFIXES and not is_converted_copy(Path(dirpath) / fn):
-                    files.append(Path(dirpath) / fn)
+                add_bag_file(Path(dirpath) / fn, bag_found, bag_compressed)
             if not scanned_all:
                 break
 
     index_paths: set[str] | None = None  # the bags that match the index filters
     indexed: set[str] = set()
-    not_in_index = 0
+    unscored: set[str] = set()  # bags that only their missing score keeps out
+    not_in_index = not_converted = 0
     unreadable: list[dict[str, Any]] = []  # of those, the ones no scan can add
-    skipped: list[str] = []
+    no_score: list[str] = []
+    skipped = ""  # why the index filters can't be used
     if index_terms:
-        try:
-            from resurrector.ingest.indexer import BagIndex
+        from resurrector.ingest.indexer import BagIndex, index_problem
 
+        others = [t for t in index_terms if not t.startswith("health:")]
+        try:
             idx = BagIndex(read_only=True, wait_sec=1.0)
             try:
                 index_paths = {str(Path(r["path"]).resolve())
                                for r in idx.search(" ".join(index_terms), limit=None)}
-                with idx._lock:
-                    indexed = {str(Path(r[0]).resolve())
-                               for r in idx.conn.execute("SELECT path FROM bags").fetchall()}
+                if len(others) < len(index_terms):
+                    unscored = {str(Path(r["path"]).resolve()) for r in idx.search(" ".join(others), limit=None)
+                                if r["health_score"] is None}
+                indexed = {str(Path(p).resolve()) for p in idx.bag_paths().values()}
             finally:
                 idx.close()
-        except Exception as e:  # noqa: BLE001 - locked, missing or old index
-            skipped = index_terms
+        except Exception as e:  # noqa: BLE001 - locked, damaged, missing or old index
             logger.info("find_bags: index filters skipped: %s", e)
+            db = default_index_path()
+            fill = f"`{command_line('scan', str(root))}` in a terminal fills it."
+            skipped = ". ".join(("there is none yet", fill) if not db.exists() else
+                                index_problem(db, e, option=DB_PATH_ENV) or (budget.clip(str(e)), fill))
 
     bags = []
     for i, f in enumerate(files):
@@ -1605,19 +1639,25 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         if refused := _leads_outside(f):
             bags.append({"path": str(f), "error": f"A link: {refused['message']}", "hint": refused["hint"]})
             continue
+        if f in compressed:
+            bags.append({"path": str(f), "error": compressed[f]})
+            continue
+        is_mcap = f.suffix.lower() == ".mcap"
         if index_paths is not None and (where := str(f.resolve())) not in index_paths:
-            if where not in indexed:
+            if where in unscored:
+                no_score.append(str(f))
+            elif where not in indexed:
                 try:
-                    if f.suffix == ".mcap" or converted_copy(f) is not None:
+                    if is_mcap or converted_copy(f) is not None:
                         _summary(_AgentBagFrame(f))
                     not_in_index += 1
                 except Exception as e:  # noqa: BLE001 - said in the result
                     unreadable.append({"path": str(f), "error": bag_problem(e)})
             continue
-        entry: dict[str, Any] = {"path": str(f), "format": "db3" if f.is_dir() else f.suffix.lstrip(".")}
+        entry: dict[str, Any] = {"path": str(f), "format": "db3" if f.is_dir() else f.suffix.lower().lstrip(".")}
         try:
             entry["size_bytes"] = recording_size(f)
-            readable = f.suffix == ".mcap" or converted_copy(f) is not None
+            readable = is_mcap or converted_copy(f) is not None
         except OSError:
             continue
         if readable:
@@ -1638,6 +1678,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             })
         else:
             if topic_terms:
+                not_converted += 1
                 continue
             if missing := missing_converter(f):
                 entry["note"] = "Not MCAP, and it can't be converted here yet."
@@ -1658,15 +1699,21 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         result["scan_hint"] = (f"Stopped after {FIND_BAGS_FILE_CAP} files and folders, so bags further down "
                                f"may be missing; pass a narrower path=.")
     if skipped:
-        result["filters_skipped"] = skipped
-        result["filters_note"] = (f"These filters need the bag index, which is missing or held by another process, "
-                                  f"so they were not applied. `{command_line('scan', str(root))}` in a terminal "
-                                  f"fills it.")
+        result["filters_skipped"] = index_terms
+        result["filters_note"] = f"These filters need the bag index, so they were not applied: {skipped}"
     if not_in_index:
         result["not_in_index"] = not_in_index
         result["not_in_index_hint"] = (
             f"The index has never seen {not_in_index} of the bags under this folder, so {' '.join(index_terms)} "
             f"left them out. `{command_line('scan', str(root))}` in a terminal adds them, or says why it can't.")
+    if no_score:
+        budget.put_list(result, "no_score", no_score, 20, "Pass a narrower path= for the rest.")
+        result["no_score_note"] = ("These bags are in the index without a score, as part of them can't be read, so "
+                                   "health: left them out. health_check says which part.")
+    if not_converted:
+        result["not_converted"] = not_converted
+        result["not_converted_hint"] = (f"{not_converted} .bag or .db3 recordings here haven't been converted to MCAP, "
+                                        f"so topic: can't be answered for them. A query without it lists them.")
     if unreadable:
         budget.put_list(result, "unreadable", unreadable, 20, "Pass a narrower path= for the rest.")
         result["unreadable_note"] = "These bags can't be read, so they are left out and a scan can't add them either."
@@ -1958,8 +2005,12 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                 if stats[c].kind == kind or chunk[c].null_count() == chunk.height:
                     stats[c].add(chunk[c])
 
+    empty: dict[str, Any] = {}
     if count and (missing := [f for f in fields if f not in stats]):
-        raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
+        empty = _empty_here(bf, info, missing, s_ns, stop_ns)
+        stats.update({f: _Numbers() if _kind(t) == "number" else _Values(_kind(t)) for f, t in empty.items()})
+        if missing := [f for f in missing if f not in empty]:
+            raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
     span = prev_ts - first_ts if count else 0
     out: dict[str, Any] = {
         "bag": str(bf.path), "topic": topic,
@@ -1978,6 +2029,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
     _note_failures(out, failures)
+    _note_empty(out, empty)
     _note_left_out(out, _left_out(bf, topic, s_ns, stop_ns))
     single = {c for c, t in _declared_types(info, list(stats)).items() if t == "float32"}
     if not stats:
@@ -2146,8 +2198,9 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         return _Summary([f for f in fields if kinds[f] == "number"], [f for f in fields if kinds[f] != "number"],
                         s_ns, min(stop_ns, bf.metadata.end_time_ns), max(1, max_points // 2))
 
+    empty: dict[str, Any] = {}
     with _count_failures() as failures:
-        for chunk in _field_chunks(bf, info, s_ns, stop_ns, fields):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, fields, empty):
             ctx.tick(message="read_series")
             last = chunk
             schema = chunk.schema
@@ -2167,6 +2220,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
                 summary = summary or summarize()
                 summary.add(chunk)
     _note_failures(out, failures)
+    _note_empty(out, empty)
     aliases = {"t_sec": "@t_sec"} if "t_sec" in fields else {}
     if not kinds:
         return {**out, "kind": "samples", "columns": {"t_sec": [], **{aliases.get(f, f): [] for f in fields}},
@@ -2485,8 +2539,9 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         open_count = 0
 
     seen = skipped = 0
+    empty: dict[str, Any] = {}
     with _count_failures() as failures:
-        for chunk in _field_chunks(bf, info, s_ns, stop_ns, names):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, names, empty):
             ctx.tick(seen, info.message_count, "find_events")
             seen += chunk.height
             chunk = for_expression(chunk)
@@ -2532,6 +2587,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         out["nan_messages_skipped"] = skipped
         out["nan_note"] = "NaN matches no comparison. pl.col(\"x\").is_nan() finds those messages."
     _note_failures(out, failures)
+    _note_empty(out, empty)
     budget.put_list(out, "events", events, None, lambda n: (
         _later_events(events[n - 1]["end_sec"]) if n else "Pass a shorter start=/end=."), reserve=600)
     if total > len(out["events"]):

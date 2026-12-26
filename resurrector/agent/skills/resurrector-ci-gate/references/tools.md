@@ -36,10 +36,10 @@ Start here when you don't know which bag to look at. ``path`` defaults to
 the working folder. ``query`` filters with ``topic:/imu/data``,
 ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
 plain text, which matches the path. ``topic:`` and plain text always work.
-The others read the index that ``resurrector scan`` fills: ``not_in_index``
-counts the bags it can't answer for (``unreadable`` names the ones no scan
-can add, and why), and all filters are skipped (and reported) when the index is missing or held by another process. Walks at
-most 5,000 files per call. Returns bag paths to pass to the other tools.
+The others read the index that ``resurrector scan`` fills; without it they
+are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
+left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
+``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
 Health scores appear once health_check has run on a bag.
 
 | Argument | Type | Default |

@@ -545,6 +545,23 @@ def payload_column(name: str, has_msg: bool) -> str:
     return "msg.timestamp_ns" if name == "timestamp_ns" and not has_msg else field_column(name, ("timestamp_ns",))
 
 
+def column_type(defs: dict[str, list[_Field]], type_name: str, column: str) -> str | None:
+    """The primitive type a definition gives a table column: ``float64`` for a
+    JointState's ``velocity.0``, whether or not a message has one. None for a
+    name no table of the type can have (``velocity``, ``velocity.200``)."""
+    base, parts = type_name, column.split(".")
+    while parts:
+        field = next((f for f in defs.get(base, ()) if f.name == parts[0]), None)
+        if field is None:
+            return None
+        base, parts = field.base, parts[1:]
+        if field.array:
+            most = min(row_list_max(field.name), field.size if field.array == "fixed" else ROW_LIST_MAX)
+            ok = (len(parts) == 1 and parts[0] in map(str, range(most)) and base in _PRIMITIVES and base not in _BLOB)
+            return base if ok else None
+    return base if base not in defs else None
+
+
 def _render_row(node: _Node, prefix: str, out: list[str], has_msg: bool = False) -> None:
     """Statements filling ``row`` the way ``_flatten_dict`` fills it."""
     kind = node[0]

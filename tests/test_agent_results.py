@@ -109,6 +109,41 @@ def test_sparse_field_spans_missing_chunks(tmp_path, ctx, monkeypatch):
         assert [e["messages"] for e in events] == expected
 
 
+ARM = ("robot_msgs/msg/Arm", "float64[] velocity\nbool[] limit\nfloat64[] scan\nfloat64[3] pose\n")
+
+
+@pytest.mark.parametrize("name, args", [
+    ("topic_stats", {"fields": ["velocity.0", "limit.1"]}),
+    ("read_series", {"fields": ["velocity.0", "limit.1"]}),
+    ("read_series", {"fields": ["velocity.0", "limit.1"], "max_points": 3}),
+    ("find_events", {"where": "velocity[0] > 1 and limit[1] == true"}),
+])
+def test_a_list_nothing_filled_in_this_window_is_a_known_field(tmp_path, ctx, name, args):
+    """Over the seconds before the arm moves, velocity.0 was "No field 'velocity.0' on /arm"."""
+    bag = write_typed_bag(tmp_path / "arm.mcap", {"/arm": ARM}, [
+        (i * MS, "/arm", {"velocity": [2.0] if i >= 10 else [], "limit": [True, True] if i >= 10 else [],
+                          "scan": [0.0] * 200, "pose": [0.0] * 3}) for i in range(20)])
+    args = {"bag": bag, "topic": "/arm", **args}
+    still = ok(name, {**args, "end": 0.01}, ctx)
+    assert still["no_value_in_window"] == ["velocity.0", "limit.1"]
+    if name == "topic_stats":
+        assert (still["fields"]["velocity.0"]["count"], still["fields"]["velocity.0"]["nulls"]) == (0, 10)
+        assert still["fields"]["limit.1"]["true"] == 0
+    elif name == "find_events":
+        assert still["events"] == []
+    elif "max_points" not in args:
+        assert still["columns"]["velocity.0"] == still["columns"]["limit.1"] == [None] * 10
+    assert "no_value_in_window" not in ok(name, args, ctx)
+    # A name no message can have, and a list too long for a table, are still errors there.
+    for field, said in [("velocity", "No field"), ("velocity.128", "No field"), ("pose.3", "No field"),
+                        ("speed.0", "No field"), ("scan.0", "no table holds it: 200 numbers")]:
+        wrong = {"where": f'pl.col("{field}") > 1'} if name == "find_events" else {"fields": [field]}
+        e = err(name, {**args, **wrong, "end": 0.01}, ctx)
+        assert e["code"] == "not_found" and said in e["message"], e
+    whole = {"where": "velocity[3] > 1"} if name == "find_events" else {"fields": ["velocity.3"]}
+    assert err(name, {**args, **whole}, ctx)["code"] == "not_found"
+
+
 class TestExactNumbers:
     FIELDS = ["latitude", "accuracy", "ticks", "sats"]
 
@@ -795,6 +830,58 @@ class TestFindBagsFilters:
         assert r["not_in_index"] == 1
         (cut,) = r["unreadable"]
         assert Path(cut["path"]).name == "cut.mcap" and "cut off" in cut["error"] and "scan" in r["unreadable_note"]
+
+    def test_says_which_bags_a_filter_cant_answer_for(self, tmp_path, ctx):
+        """A .bag was left out of topic:, a bag damaged in part out of health:<50, and RUN.MCAP out of
+        everything, each without a word. A bag compressed as a whole wasn't listed at all."""
+        from mcap.reader import make_reader
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        folder = tmp_path / "bags"
+        folder.mkdir()
+        for name in ("a.mcap", "RUN.MCAP", "damaged.mcap"):
+            write_typed_bag(folder / name, {"/x": FLOAT}, [(i * MS, "/x", {"data": 1.0}) for i in range(60_000)])
+        damaged = bytearray((folder / "damaged.mcap").read_bytes())
+        with open(folder / "damaged.mcap", "rb") as f:
+            chunk = make_reader(f).get_summary().chunk_indexes[0]
+        middle = chunk.chunk_start_offset + chunk.chunk_length // 2
+        damaged[middle:middle + 200] = bytes(200)
+        (folder / "damaged.mcap").write_bytes(damaged)
+        assert CliRunner().invoke(app, ["scan", str(folder)]).exit_code == 0
+        (folder / "old.bag").write_bytes(b"#ROSBAG V2.0\n" + bytes(99))
+        (folder / "flat.db3").write_bytes(b"SQLite format 3\0" + bytes(99))
+        (folder / "small.mcap.zstd").write_bytes(b"(\xb5/\xfd")
+
+        def find(query=""):
+            r = ok("find_bags", {"path": folder, "query": query}, ctx)
+            return r, {Path(b["path"]).name: b for b in r["bags"]}
+
+        r, bags = find()
+        assert set(bags) == {"a.mcap", "RUN.MCAP", "damaged.mcap", "old.bag", "flat.db3", "small.mcap.zstd"}
+        assert bags["RUN.MCAP"]["format"] == "mcap" and bags["RUN.MCAP"]["message_count"] == 60_000
+        assert "zstd -d" in bags["small.mcap.zstd"]["error"]
+        r, bags = find("topic:/x")
+        assert {"a.mcap", "RUN.MCAP"} < set(bags) and "old.bag" not in bags
+        assert r["not_converted"] == 2 and "topic:" in r["not_converted_hint"]
+        r, bags = find("health:<50 after:2020-01-01")
+        assert "a.mcap" not in bags and [Path(p).name for p in r["no_score"]] == ["damaged.mcap"]
+        assert "health_check" in r["no_score_note"]
+        assert "no_score" not in find("after:2020-01-01")[0] and not find("health:<50 before:2020-01-01")[0].get("no_score")
+
+    @pytest.mark.parametrize("index, says, not_says", [
+        (None, "there is none yet", "damaged"),
+        (b"DUCK" * 5000, "it's damaged. Build it again", "fills it"),
+        (b"text", "it isn't a resurrector index. Pass another path with RESURRECTOR_DB_PATH", "fills it")])
+    def test_says_what_is_wrong_with_the_index(self, tmp_path, ctx, index, says, not_says):
+        """A damaged one was "missing or held by another process", and `scan`, which it said to run, refuses it."""
+        write_typed_bag(tmp_path / "a.mcap", {"/x": FLOAT}, [(0, "/x", {"data": 1.0})])
+        if index:
+            (tmp_path / "index.db").write_bytes(index)
+        r = ok("find_bags", {"path": tmp_path, "query": "health:>80"}, ctx)
+        assert r["filters_skipped"] == ["health:>80"] and r["bags_total"] == 1
+        assert says in r["filters_note"] and not_says not in r["filters_note"] and "--db" not in r["filters_note"]
 
 
 # ---------------------------------------------------------------- GAP-19: one rule for a window's end

@@ -1582,6 +1582,10 @@ class TestOutputFailures:
         try:
             assert tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}/x.parquet'"), ctx)
             assert not tools._output_side(OSError(f"Failed to open local file '{ctx.out_dir}2/x.parquet'"), ctx)
+            # The folder above it couldn't be made; one that is there (a folder of bags) is another matter.
+            ctx.out_dir = (tmp_path / "home" / "out").resolve()
+            assert tools._output_side(PermissionError(1, "Operation not permitted", str(tmp_path / "home")), ctx)
+            assert not tools._output_side(PermissionError(13, "Permission denied", str(tmp_path)), ctx)
             # A full disk under another folder names that file, not the output folder.
             e = tools._os_error(OSError(28, "No space left on device", str(tmp_path / "cache" / "x")))
             assert "cache" in e.message and "output folder" not in e.message

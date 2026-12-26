@@ -313,7 +313,7 @@ def bags_at(path: Path, on_error: OnError | None = None) -> list[Path]:
 def _find(path: Path, add: Callable, report: OnError) -> None:
     try:
         if path.is_file():
-            _add_file(path, add, report)
+            add_bag_file(path, add, report)
         elif ros2_mcap_files(path):
             for m in ros2_mcap_files(path):
                 add(m, _scan_file)
@@ -326,7 +326,8 @@ def _find(path: Path, add: Callable, report: OnError) -> None:
         report(path, e)
 
 
-def _add_file(path: Path, add: Callable, report: OnError) -> None:
+def add_bag_file(path: Path, add: Callable, report: OnError) -> None:
+    """Hand the file to ``add`` if it's a bag, and to ``report`` if it's one compressed as a whole."""
     if path.suffix.lower() in BAG_EXTENSIONS:
         add(path, _scan_file)
     elif is_compressed_bag(path) and not path.with_suffix("").exists():
@@ -366,7 +367,7 @@ def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
                 continue
             if is_converted_copy(entry):
                 continue
-            _add_file(entry, add, report)
+            add_bag_file(entry, add, report)
         except OSError as e:
             # 3.10-3.12: is_file() raises on a folder this user can't
             # enter, which the walk already reported.

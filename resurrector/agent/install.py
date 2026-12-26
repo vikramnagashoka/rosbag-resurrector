@@ -1371,19 +1371,20 @@ def md_with_block(path: Path, block: str | None) -> str:
 
 def find_bag_files(roots: list[Path], cap: int = WALK_ENTRY_CAP) -> list[Path]:
     """Bag files (.mcap, .bag, .db3) under ``roots``, looking at no more than ``cap`` entries."""
-    from resurrector.agent.tools import _BAG_SUFFIXES, _SKIP_DIRS
+    from resurrector.agent.tools import _SKIP_DIRS
+    from resurrector.ingest.scanner import BAG_EXTENSIONS
 
     found: list[Path] = []
     seen = 0
     for root in roots:
         if root.is_file():
-            if root.suffix.lower() in _BAG_SUFFIXES:
+            if root.suffix.lower() in BAG_EXTENSIONS:
                 found.append(root)
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
             seen += len(dirnames) + len(filenames)
-            found += [Path(dirpath) / f for f in filenames if Path(f).suffix.lower() in _BAG_SUFFIXES]
+            found += [Path(dirpath) / f for f in filenames if Path(f).suffix.lower() in BAG_EXTENSIONS]
             if seen >= cap:
                 return found
     return found
