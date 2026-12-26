@@ -27,7 +27,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from resurrector.core.copilot import explain_time_range, issue_text
+from resurrector.core.exceptions import ResurrectorError
 from resurrector.core.paths import user_path
 
 
@@ -72,50 +75,43 @@ def _cause_text(evidence: dict[str, Any]) -> str | None:
     return None
 
 
-def _camera_thumbnail(bag_path: str | Path, mid_sec: float) -> str | None:
-    """Best-effort base64 PNG of the camera frame nearest ``mid_sec``.
+def _camera_frame(bag_path: str | Path, start_sec: float, end_sec: float) -> tuple[str, float, np.ndarray] | None:
+    """Topic, time and pixels of the frame nearest the middle of the window,
+    from whichever camera has it, or None when none in the window can be read."""
+    from resurrector.core.bag_frame import BagFrame
 
-    Returns a ``data:image/png;base64,...`` URI, or None if there's no image
-    topic, no decodable frame, or PIL isn't installed. Never raises — the
-    thumbnail is a nicety, not a requirement.
-    """
-    try:
-        from PIL import Image as PILImage  # noqa: F401
-    except ImportError:
-        return None
-    try:
-        from resurrector.core.bag_frame import BagFrame
-        bf = BagFrame(bag_path)
-        img_topic = next(
-            (t.name for t in bf.metadata.topics if bf[t.name].is_image_topic),
-            None,
-        )
-        if img_topic is None:
-            return None
-        bag_start_ns = bf.metadata.start_time_ns
-        target_ns = bag_start_ns + int(mid_sec * 1e9)
-        best = None
-        best_dt = None
-        # Scan frames, keep the one closest to the window midpoint. Bounded by
-        # iterating images (already downsampled by the reader path).
-        for ts, arr in bf[img_topic].iter_images():
-            dt = abs(ts - target_ns)
-            if best_dt is None or dt < best_dt:
-                best, best_dt = arr, dt
-            elif ts > target_ns and best_dt is not None:
-                break  # past the target and getting worse — stop
-        if best is None:
-            return None
-        from PIL import Image
-        from resurrector.ingest.images import to_display
-        im = Image.fromarray(to_display(best))
-        im.thumbnail((320, 240))
-        buf = io.BytesIO()
-        im.save(buf, format="PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return f"data:image/png;base64,{b64}"
-    except Exception:
-        return None
+    bf = BagFrame(bag_path)
+    cameras = [t.name for t in bf.metadata.topics if bf[t.name].is_image_topic]
+    mid = (start_sec + end_sec) / 2
+    reach = 0.1  # widened until a frame is found, so a long window isn't read for one picture
+    while cameras:
+        lo, hi = max(start_sec, mid - reach), min(end_sec, mid + reach)
+        part, best = bf.time_slice(lo, hi), None
+        for name in list(cameras):
+            try:
+                for t_ns, pixels in part[name].iter_images():
+                    at = (t_ns - bf.metadata.start_time_ns) / 1e9
+                    if best is None or abs(at - mid) < abs(best[1] - mid):
+                        best = name, at, pixels
+            except ResurrectorError:  # an encoding or a type that can't be read
+                cameras.remove(name)
+        if best or (lo, hi) == (start_sec, end_sec):
+            return best
+        reach *= 4
+    return None
+
+
+def _thumbnail(pixels: np.ndarray) -> str:
+    """A small PNG of a decoded frame as a ``data:`` URI."""
+    from PIL import Image
+
+    from resurrector.ingest.images import to_display
+
+    im = Image.fromarray(to_display(pixels))
+    im.thumbnail((320, 240))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def build_incident_report(
@@ -141,10 +137,7 @@ def build_incident_report(
         # Baseline = A (good), candidate = B (the incident bag).
         diff_data = diff_bags(baseline_bag, bag_path).to_dict()
 
-    thumbnail = None
-    if include_thumbnail:
-        mid = (explain.start_sec + explain.end_sec) / 2.0
-        thumbnail = _camera_thumbnail(bag_path, mid)
+    frame = _camera_frame(bag_path, explain.start_sec, explain.end_sec) if include_thumbnail else None
 
     return {
         "bag_path": str(bag_path),
@@ -161,7 +154,8 @@ def build_incident_report(
         "probable_cause_text": _cause_text(evidence),
         "probable_cause_reasons": reasons,
         "diff": diff_data,
-        "thumbnail": thumbnail,
+        "camera_frame": {"topic": frame[0], "time_sec": round(frame[1], 6)} if frame else None,
+        "thumbnail": _thumbnail(frame[2]) if frame else None,
     }
 
 
@@ -277,11 +271,12 @@ def render_html(data: dict[str, Any]) -> str:
 
     note_html = f"<p class='meta'>{e(data['narrative_note'])}</p>\n" if data.get("narrative_note") else ""
 
-    thumb_html = (
-        f"<h3>Camera frame</h3><img src='{data['thumbnail']}' "
-        f"style='max-width:320px;border:1px solid #30363d;border-radius:6px'/>"
-        if data.get("thumbnail") else ""
-    )
+    thumb_html = ""
+    if frame := data.get("camera_frame"):
+        thumb_html = (
+            f"<h3>Camera frame</h3><p class='meta'>{e(frame['topic'])} at {frame['time_sec']:.2f}s</p>"
+            f"<img src='{data['thumbnail']}' style='max-width:320px;border:1px solid #30363d;border-radius:6px'/>"
+        )
 
     diff_html = ""
     if data.get("diff"):
