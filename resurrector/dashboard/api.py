@@ -2867,7 +2867,9 @@ async def start_bridge_api(payload: dict[str, Any] | None = None) -> dict[str, A
     if type(port) is not int or not 1024 <= port <= 65535:
         raise HTTPException(400, "Give the bridge a port from 1024 to 65535, e.g. 9090.")
     try:
-        speed = check_speed(float(payload.get("speed", 1.0)))
+        speed = float(payload.get("speed", 1.0))
+        if check_speed(speed) != speed:  # it would play at the nearest one, without a word
+            raise ValueError
     except (TypeError, ValueError):
         raise HTTPException(400, "Give a playback speed from 0.1 to 20, e.g. 2.")
 

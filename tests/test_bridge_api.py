@@ -273,7 +273,7 @@ class TestBridgeStart:
             )
         assert r.status_code == 409 and f"Port {port} is already in use" in r.json()["detail"]
 
-    @pytest.mark.parametrize("speed", [0, -1, "fast", None])
+    @pytest.mark.parametrize("speed", [0, -1, "fast", None, 50, 0.01])
     def test_what_is_not_a_speed(self, bridge_env, speed):
         r = TestClient(dash_api.app).post("/api/bridge/start", json={
             "mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": _free_port(), "speed": speed,
