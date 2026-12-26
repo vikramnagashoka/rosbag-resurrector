@@ -223,8 +223,10 @@ def test_the_intervals_of_all_small_topics_come_from_one_read(tmp_path, monkeypa
     from resurrector.ingest import fast_mcap, parser
 
     passes, index_reads = [], []
-    sizes, times = parser.MCAPParser.iter_sizes, fast_mcap.topic_times
-    monkeypatch.setattr(parser.MCAPParser, "iter_sizes", lambda self, *a, **k: passes.append(1) or sizes(self, *a, **k))
+    times = fast_mcap.topic_times
+    for name in ("iter_sizes", "iter_timing"):
+        read = getattr(parser.MCAPParser, name)
+        monkeypatch.setattr(parser.MCAPParser, name, lambda self, *a, _read=read, **k: passes.append(1) or _read(self, *a, **k))
     monkeypatch.setattr(fast_mcap, "topic_times", lambda *a, **k: index_reads.append(1) or times(*a, **k))
     for name, n_passes, writer in (("indexed", 0, {"chunk_size": 4096}), ("unchunked", 1, {"chunk_size": 1 << 30})):
         passes.clear(), index_reads.clear()
