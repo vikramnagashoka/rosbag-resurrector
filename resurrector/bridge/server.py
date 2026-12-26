@@ -201,6 +201,8 @@ class BridgeServer:
         # first message was seen. The version tells clients to look again.
         self._notes: dict[str, str] = {}
         self._topics_version = 0
+        self._failed: dict[str, list] = {}  # topic: [messages that didn't decode, the first one's error]
+        self._decoded: set[str] = set()  # topics with a message that did
         # What latched topics offer a client that subscribes now. A message
         # is either handed over from here or sent as it comes, not both.
         self._latched_topics: set[str] = set()
@@ -275,10 +277,16 @@ class BridgeServer:
         a slow disk DOES backpressure the message callback — acceptable
         since recording is opt-in.
         """
-        if msg.topic not in self._notes:
-            note = self._notes[msg.topic] = stream_note(msg.data)
-            if note:
-                logger.info("%s: %s", msg.topic, note)
+        if failed := msg.data.get("_parse_error", False):
+            self._failed.setdefault(msg.topic, [0, msg.data.get("_error", "")])[0] += 1
+        # By the first message, or the first that decodes.
+        if msg.topic not in self._notes or not failed and msg.topic not in self._decoded:
+            before, note = self._notes.get(msg.topic, ""), stream_note(msg.data)
+            self._notes[msg.topic] = note
+            if not failed:
+                self._decoded.add(msg.topic)
+            if note != before:
+                logger.info("%s: %s", msg.topic, note or "messages decode now.")
                 self._topics_version += 1
 
         now = self._playback.due(msg) if self._playback else time.monotonic()
@@ -340,6 +348,7 @@ class BridgeServer:
             "dropped": sum(c.queue.dropped_total for c in self._clients),
             "max_rate_hz": self.max_rate_hz,
             "skipped_by_max_rate": sum(sum(c.rate_cap.skipped.values()) for c in self._clients),
+            "failed_to_decode": {t: {"messages": n, "first_error": e} for t, (n, e) in self._failed.copy().items()},
         }
         errors = [self._record_error]
         if self._playback is None:

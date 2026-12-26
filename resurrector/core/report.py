@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from resurrector.core.bag_text import length_text, rate_text, short_repr, time_text, window_text
+from resurrector.core.bag_text import length_text, rate_text, short_names, short_repr, time_text, window_text
 from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.exceptions import ResurrectorError
 from resurrector.core.small_file import write_whole
@@ -239,10 +239,18 @@ def _diff_lines(d: dict[str, Any]) -> list[tuple[str, str]]:
 _SOURCE = {"llm": "AI narrative", "rule_based": "rule-based"}
 
 
-def _cause(data: dict[str, Any]) -> str:
+def probable_cause(data: dict[str, Any]) -> str:
+    """The finding the report rests on, or why there is none, in words."""
     if data.get("probable_cause_text"):
         return data["probable_cause_text"]
     return "none found; " + ("health wasn't checked" if data.get("health_note") else "no health finding overlaps this window")
+
+
+def _bag_names(data: dict[str, Any]) -> tuple[str, str]:
+    """What to call the bag and its baseline, which often share a file name."""
+    bag, baseline = data["bag_path"], (data.get("diff") or {}).get("bag_a", data["bag_path"])
+    names = short_names((bag, baseline))
+    return names[bag], names[baseline]
 
 
 def _no_findings(data: dict[str, Any]) -> str:
@@ -252,6 +260,7 @@ def _no_findings(data: dict[str, Any]) -> str:
 def render_html(data: dict[str, Any]) -> str:
     e = _html.escape
     win = data["window"]
+    bag, baseline = _bag_names(data)
     color, label = _CAUSE_BADGE[data["probable_cause"]]
 
     topic_rows = "".join(
@@ -289,7 +298,7 @@ def render_html(data: dict[str, Any]) -> str:
         d = data["diff"]
         s = d["summary"]
         diff_html = (
-            f"<h3>Diff vs baseline {e(Path(d['bag_a']).name)}</h3>"
+            f"<h3>Diff vs baseline {e(baseline)}</h3>"
             f"<p>{s['topics_added']} topic(s) added, {s['topics_removed']} removed, "
             f"{s['topic_changes']} changed. "
             f"Duration {d['duration_delta_sec']:+.2f}s, "
@@ -299,7 +308,7 @@ def render_html(data: dict[str, Any]) -> str:
             diff_html += "<ul>" + "".join(f"<li><strong>{k}</strong> {e(v)}</li>" for k, v in named) + "</ul>"
 
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Incident Report — {e(Path(data['bag_path']).name)}</title>
+<html><head><meta charset="utf-8"><title>Incident Report — {e(bag)}</title>
 <style>
 body{{background:#0d1117;color:#e1e4e8;font-family:-apple-system,system-ui,sans-serif;max-width:780px;margin:32px auto;padding:0 16px;line-height:1.5}}
 h1{{font-size:22px}} h3{{font-size:15px;color:#e1e4e8;margin-top:24px}}
@@ -308,14 +317,15 @@ h1{{font-size:22px}} h3{{font-size:15px;color:#e1e4e8;margin-top:24px}}
 .card{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:16px;margin:12px 0}}
 table{{width:100%;border-collapse:collapse;font-size:13px}}
 th{{text-align:left;color:#8b949e;font-weight:500;padding:4px 8px}} td{{padding:4px 8px;border-top:1px solid #21262d}}
+.narrative,.meta,h3,p,li,td:first-child{{overflow-wrap:anywhere}}
 .narrative{{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:14px}}
 footer{{color:#6e7681;font-size:12px;margin-top:28px;border-top:1px solid #21262d;padding-top:12px}}
 a{{color:#58a6ff}}
 </style></head><body>
 <h1>Incident Report</h1>
-<p class="meta">{e(Path(data['bag_path']).name)} &middot; window {window_text(win)}
+<p class="meta">{e(bag)} &middot; window {window_text(win)}
 of {length_text(win['bag_duration_sec'])} &middot; health score {data.get('health_score') if data.get('health_score') is not None else '—'}</p>
-<p><strong>Probable cause:</strong> {e(_cause(data))} <span class="badge">{label}</span></p>
+<p><strong>Probable cause:</strong> {e(probable_cause(data))} <span class="badge">{label}</span></p>
 {reasons_html}
 <div class="card"><h3 style="margin-top:0">Summary <span class="meta">({_SOURCE[data['narrative_source']]})</span></h3>
 {note_html}<div class="narrative">{e(data['narrative'])}</div></div>
@@ -332,15 +342,16 @@ of {length_text(win['bag_duration_sec'])} &middot; health score {data.get('healt
 
 def render_markdown(data: dict[str, Any]) -> str:
     win = data["window"]
+    bag, baseline = _bag_names(data)
     _, label = _CAUSE_BADGE[data["probable_cause"]]
     lines = [
-        f"# Incident Report — {Path(data['bag_path']).name}",
+        f"# Incident Report — {bag}",
         "",
         f"**Window:** {window_text(win)} "
         f"of {length_text(win['bag_duration_sec'])}  |  "
         f"**Health score:** {data.get('health_score') if data.get('health_score') is not None else '—'}",
         "",
-        f"**Probable cause:** {_cause(data)} ({label.lower()})",
+        f"**Probable cause:** {probable_cause(data)} ({label.lower()})",
     ]
     for r in data["probable_cause_reasons"]:
         lines.append(f"- {r}")
@@ -360,7 +371,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append(f"- {_no_findings(data)}")
     if data.get("diff"):
         d = data["diff"]; s = d["summary"]
-        lines += ["", f"## Diff vs baseline {Path(d['bag_a']).name}", "",
+        lines += ["", f"## Diff vs baseline {baseline}", "",
                   f"{s['topics_added']} added, {s['topics_removed']} removed, "
                   f"{s['topic_changes']} changed; duration {d['duration_delta_sec']:+.2f}s, "
                   f"messages {d['message_count_delta']:+,}."]
@@ -381,7 +392,8 @@ def generate_incident_report(
     use_llm: bool | None = False,
     include_thumbnail: bool = True,
 ) -> IncidentReportResult:
-    """Build + render an incident report. Writes to ``output_path`` if given."""
+    """Build + render an incident report. Writes to ``output_path`` if given,
+    in place of a file that is there."""
     if fmt not in ("html", "md"):
         raise ValueError("fmt must be 'html' or 'md'")
     if output_path is not None:

@@ -38,7 +38,7 @@ from resurrector.core.streaming import (
     as_floats, concat_chunks, first_whole, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
     view_range,
 )
-from resurrector.core.units import number, sec_to_ns
+from resurrector.core.units import number, sec_to_ns, whole_number
 from resurrector.ingest.ros2msg import field_column
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
@@ -102,7 +102,7 @@ def series_of_bags(
     topic: str,
     offsets_sec: list[float] | None = None,
     max_points_per_bag: int = 2000,
-) -> list[tuple[dict[str, tuple[np.ndarray, np.ndarray]], int, float]]:
+) -> list[tuple[dict[str, tuple[np.ndarray, np.ndarray]], int, float, int]]:
     """The same topic from several bags as lines to draw, for an overlay.
 
     Like :func:`align_bags_by_offset`, but every column keeps the times its
@@ -110,17 +110,18 @@ def series_of_bags(
     bag.
 
     Returns:
-        Per bag, ``(series, start_ns, offset_sec)``: ``series`` as
-        :func:`resurrector.core.streaming.stream_series` returns it, and
-        what turns its times into the common axis,
-        ``(t - start_ns) / 1e9 + offset_sec``.
+        Per bag, ``(series, start_ns, offset_sec, messages)``: ``series`` as
+        :func:`resurrector.core.streaming.stream_series` returns it, what
+        turns its times into the common axis,
+        ``(t - start_ns) / 1e9 + offset_sec``, and how many messages it's of.
     """
     out = []
     for raw_path, offset in zip(bag_paths, _checked_offsets(bag_paths, offsets_sec)):
         view, start, end = _open_topic(user_path(raw_path), topic)
         series = series_of_view(
-            view, max_points=max(4, max_points_per_bag), bag_start_ns=start, bag_end_ns=end)
-        out.append((series, start, float(offset)))
+            view, max_points=max(4, whole_number("max_points_per_bag", max_points_per_bag)),
+            bag_start_ns=start, bag_end_ns=end)
+        out.append((series, start, float(offset), view.message_count))
     return out
 
 
@@ -180,7 +181,7 @@ def difference_of_bags(
             yield pl.DataFrame({"timestamp_ns": t, column: (v - at) if flip else (at - v)})
 
     t, v = stream_series(
-        frames(), max_points=max(4, max_points), message_count=base.message_count,
+        frames(), max_points=max(4, whole_number("max_points", max_points)), message_count=base.message_count,
         time_range=(first - base_zero, last - base_zero), gap_ns=silence_ns(base),
     ).get(column, (np.array([], dtype=np.int64), np.array([])))
     for _, _, name, _ in sides:
@@ -250,7 +251,7 @@ def align_bags_by_offset(
             ``offsets_sec[i] > 0`` shifts ``bag_paths[i]`` to the right.
         labels: Per-bag display labels. Defaults to the bags' file names, with
             their folders where two are the same (:func:`unique_labels`).
-        max_points_per_bag: Each bag's series is bucket-downsampled to
+        max_points_per_bag: Each bag's series is reduced to
             at most ``2 * (max_points_per_bag // 2)`` points before
             concatenation, so a 100-message bag and a 1M-message bag
             both render smoothly. Memory bounded per bag — never
@@ -282,7 +283,7 @@ def align_bags_by_offset(
         )
 
     labels = labels or unique_labels(bag_paths)
-    num_buckets = max(1, max_points_per_bag // 2)
+    num_buckets = max(1, whole_number("max_points_per_bag", max_points_per_bag) // 2)
 
     pieces: list[pl.DataFrame] = []
     for i, raw_path in enumerate(bag_paths):

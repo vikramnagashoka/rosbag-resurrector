@@ -316,3 +316,50 @@ class TestCameraFrame:
         assert ("Camera frame" in page) == bool(topic)
         assert topic is None or f"{topic} at {at:.2f}s" in page and data["thumbnail"] in page
         assert build_incident_report(bag, start, end, include_thumbnail=False)["camera_frame"] is None
+
+
+class TestInTheTerminal:
+    @staticmethod
+    def _run(*args):
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        return CliRunner().invoke(app, ["report", *map(str, args)], env={"COLUMNS": "300", "NO_COLOR": "1"})
+
+    def test_a_file_that_is_there_stays_until_told(self, clean_bag, tmp_dir):
+        """`report -o notes.md` wrote over the notes."""
+        mine = tmp_dir / "notes.md"
+        mine.write_text("my notes")
+        r = self._run(clean_bag, "-o", mine)
+        assert r.exit_code == 1 and f"{mine} already exists. Pass --overwrite to replace it" in r.stderr
+        assert mine.read_text() == "my notes"
+        r = self._run(clean_bag, "-o", mine, "--overwrite")
+        assert r.exit_code == 0 and "# Incident Report" in mine.read_text(), r.output
+
+    def test_overwrite_with_nothing_to_replace(self, clean_bag, tmp_dir, monkeypatch):
+        monkeypatch.chdir(tmp_dir)
+        for name in ("clean_incident.html", "clean_incident-2.html"):
+            r = self._run(clean_bag)
+            assert r.exit_code == 0 and (tmp_dir / name).is_file(), r.output
+        r = self._run(clean_bag, "--overwrite")
+        assert "--overwrite only applies with -o" in r.stderr and (tmp_dir / "clean_incident-3.html").is_file()
+
+    def test_health_that_wasnt_checked_is_no_clean_bill(self, tmp_dir):
+        """The terminal said "no health finding overlaps this window" of a damaged bag; the file said why."""
+        from mcap.reader import make_reader
+
+        from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+        bag = write_typed_bag(tmp_dir / "damaged.mcap", {"/x": FLOAT},
+                              [(i * 10**6, "/x", {"data": i * .37}) for i in range(60_000)])
+        with open(bag, "rb") as f:
+            chunk = make_reader(f).get_summary().chunk_indexes[-1]
+        data = bytearray(bag.read_bytes())
+        middle = chunk.chunk_start_offset + chunk.chunk_length // 2
+        data[middle:middle + 200] = bytes(b ^ 0x5A for b in data[middle:middle + 200])
+        bag.write_bytes(data)
+        out = tmp_dir / "r.md"
+        r = self._run(bag, "--start", 1, "--end", 2, "-o", out)
+        assert "health wasn't checked" in out.read_text() and "health wasn't checked" in r.stdout, r.output
+        assert "no health finding" not in r.stdout

@@ -53,6 +53,12 @@ def topic_list(topics: Iterable[str] | None, name: str = "topics", may_be_empty:
     return [str(t) for t in names]  # not NumPy's text, which json can't write
 
 
+def comma_note(missing: Iterable[str], available: Container[str]) -> str:
+    """What to add when a topic the bag doesn't have is several of its topics with commas between them."""
+    joined = any("," in t and all(name.strip() in available for name in t.split(",")) for t in missing)
+    return " Give each topic on its own, not joined with commas." if joined else ""
+
+
 def safe_name(topic: str) -> str:
     """``/imu/data`` -> ``imu_data``. For one topic on its own; use
     :func:`safe_names` when several topics share a table or a folder."""

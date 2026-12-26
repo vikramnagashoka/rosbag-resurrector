@@ -21,6 +21,7 @@ import bisect
 import contextlib
 import struct
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +31,16 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # TF tree
 # ---------------------------------------------------------------------------
+
+# What transforms are read from. Robots in namespaces have topics of their own
+# (/robot1/tf) with the same frame names on each, so those aren't mixed in.
+TF_TOPICS = ("/tf_static", "/tf")
+
+
+def tf_left_out(topics: Iterable[Any]) -> list[str]:
+    """The names of the :class:`TopicInfo` with transforms that aren't read."""
+    return [t.name for t in topics
+            if t.message_count and t.name not in TF_TOPICS and t.message_type.endswith("/TFMessage")]
 
 
 @dataclass(frozen=True)
@@ -268,8 +279,10 @@ class TransformLog:
     def __init__(self, parser) -> None:
         self._parser = parser
         self._lock = threading.Lock()  # a page asks for its cloud, markers and frames at once
-        counts = {t.name: t.message_count for t in parser.get_metadata().topics}
-        self._topics = counts.keys() & {"/tf", "/tf_static"}
+        topics = parser.get_metadata().topics
+        counts = {t.name: t.message_count for t in topics}
+        self.left_out = tf_left_out(topics)
+        self._topics = counts.keys() & set(TF_TOPICS)
         self._every = max(500, -(-counts.get("/tf", 0) // self.MARKS))
         self._marks: list[tuple[int, TFTree]] = []  # (time, the transforms of all messages before it)
 
@@ -360,19 +373,17 @@ def _bisect_nearest(sorted_keys: list[int], target: int) -> int:
 # ---------------------------------------------------------------------------
 
 
-def parse_tf_message(raw_data: bytes, is_static: bool = False) -> list[Transform]:
+def parse_tf_message(raw_data: bytes, is_static: bool = False, strict: bool = False) -> list[Transform]:
     """Decode a ``tf2_msgs/TFMessage`` CDR payload.
 
     A TFMessage is a length-prefixed sequence of TransformStamped:
     each is ``Header (sec, nsec, frame_id) + child_frame_id + Vector3
     translation + Quaternion rotation``.
 
-    Returns a list of ``Transform`` records. Empty list on malformed
-    payloads (logged but not raised — one bad TF message shouldn't
-    abort a whole bag scan).
+    Returns a list of ``Transform`` records: of a message that ends early
+    those before that, or with ``strict`` an error (struct.error, IndexError
+    or ValueError).
     """
-    if len(raw_data) < 4:
-        return []
     buf = raw_data[4:]  # skip CDR encapsulation header
     out: list[Transform] = []
     try:
@@ -384,7 +395,8 @@ def parse_tf_message(raw_data: bytes, is_static: bool = False) -> list[Transform
             if tf is not None:
                 out.append(tf)
     except Exception:
-        return out
+        if strict:
+            raise
     return out
 
 
@@ -600,7 +612,12 @@ def decode_pointcloud2_xyz(
     cloud = np.ndarray((height, width), point, payload, strides=(step, meta.point_step))
     out = np.stack([cloud[axis].ravel() for axis in "xyz"], axis=1).astype(np.float32, copy=False)
     out = out[np.isfinite(out).all(axis=1)]  # unstructured sweeps are full of NaN
-    return out[:: -(-len(out) // max_points)] if max_points and len(out) > max_points else out
+    return thinned(out, max_points)
+
+
+def thinned(points: np.ndarray, max_points: int | None) -> np.ndarray:
+    """At most ``max_points`` of ``points``, taken evenly."""
+    return points[:: -(-len(points) // max_points)] if max_points and len(points) > max_points else points
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +758,7 @@ def _read_rows(buf: bytes, off: int, dtype: str, width: int) -> tuple[np.ndarray
     return np.frombuffer(buf, dtype, n * width, off).reshape(n, width), off + n * width * size
 
 
-def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
+def _parse_marker_inline(buf: bytes, off: int, strict: bool = False) -> tuple[Marker | None, int]:
     """Parse a Marker body starting at ``off`` (no CDR header skip).
 
     Returns ``(marker, new_offset)`` or ``(None, off)`` on parse failure.
@@ -790,7 +807,7 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
         # start), so each uint32 / string-length field needs 4-byte alignment.
         points, colors, text, mesh_resource, embedded = _NO_POINTS, _NO_COLORS, "", "", 0
         # ValueError: a count of more points than the message has bytes for.
-        with contextlib.suppress(struct.error, IndexError, ValueError):  # what's before them is there
+        with contextlib.suppress(*(() if strict else (struct.error, IndexError, ValueError))):  # what's before is there
             points, off = _read_rows(buf, off, "<f8", 3)
             colors, off = _read_rows(buf, off, "<f4", 4)
             off = (off + 3) & ~3
@@ -821,39 +838,42 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
         )
         return marker, off
     except (struct.error, IndexError, UnicodeDecodeError):
+        if strict:
+            raise
         return None, off
 
 
-def parse_marker(raw_data: bytes) -> Marker | None:
+def parse_marker(raw_data: bytes, strict: bool = False) -> Marker | None:
     """Parse a single visualization_msgs/Marker CDR message.
 
-    Returns None on malformed input — never raises.
+    Returns None on malformed input, and a marker without the points, colors
+    and texts that a message ends before. With ``strict`` both are errors
+    (struct.error, IndexError or ValueError).
     """
-    if len(raw_data) < 4:
-        return None
-    marker, _ = _parse_marker_inline(raw_data[4:], 0)
+    marker, _ = _parse_marker_inline(raw_data[4:], 0, strict)
     return marker
 
 
-def parse_marker_array(raw_data: bytes) -> list[Marker]:
+def parse_marker_array(raw_data: bytes, strict: bool = False) -> list[Marker]:
     """Parse a visualization_msgs/MarkerArray CDR payload.
 
     Wire format: CDR encapsulation header (4 bytes) + uint32 sequence
     count + N inline Marker bodies (no per-marker CDR header). Returns
     the decoded list; if a marker mid-sequence fails to parse, we stop
-    rather than continue with potentially mis-aligned offsets.
+    rather than continue with potentially mis-aligned offsets. With
+    ``strict`` that is an error, as in :func:`parse_marker`.
     """
-    if len(raw_data) < 8:
-        return []
     buf = raw_data[4:]  # strip CDR encapsulation header
     try:
         (n,) = struct.unpack_from("<I", buf, 0)
     except struct.error:
+        if strict:
+            raise
         return []
     out: list[Marker] = []
     off = 4
     for _ in range(n):
-        marker, new_off = _parse_marker_inline(buf, off)
+        marker, new_off = _parse_marker_inline(buf, off, strict)
         if marker is None:
             break  # mis-aligned or truncated; stop rather than emit garbage
         out.append(marker)

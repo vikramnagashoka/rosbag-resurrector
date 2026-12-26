@@ -223,11 +223,12 @@ def test_a_recording_copied_again_is_converted_again(tmp_path, monkeypatch, kind
         (path / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n")
         file = path / "run_0.db3"
         name, body = "ros2", FAKE_ROS2
-    file.write_bytes(b"first")
+    starts = {"bag": b"#ROSBAG V2.0\n", "db3": b"SQLite format 3\0"}[kind]
+    file.write_bytes(starts + b"first")
     converter.install(name, body)
     assert BagFrame(path).duration_sec < 1.01
     time.sleep(0.01)
-    put(file, b"again", file.stat())
+    put(file, starts + b"again", file.stat())
     converter.sample = second
     converter.install(name, body)
     for _ in range(3):
@@ -237,7 +238,7 @@ def test_a_recording_copied_again_is_converted_again(tmp_path, monkeypatch, kind
 
     # Where it can't be converted again, the copy that is there still opens.
     time.sleep(0.01)
-    put(file, b"third", file.stat())
+    put(file, starts + b"third", file.stat())
     (converter.folder / name).unlink()
     monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)
     monkeypatch.setattr("resurrector.ingest.convert.importlib.util.find_spec", lambda name: None)

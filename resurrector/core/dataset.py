@@ -29,6 +29,7 @@ import duckdb
 
 # Defined in core.exceptions with the other typed errors; imported here so
 # ``from resurrector.core.dataset import DatasetExistsError`` keeps working.
+from resurrector.core.bag_text import short_names
 from resurrector.core.paths import check_name, default_index_path, is_folder_name, user_path
 from resurrector.core.topic_names import topic_list
 from resurrector.ingest.indexer import connect_index, index_lock, next_id
@@ -418,9 +419,10 @@ class DatasetManager:
             "downsample_hz": downsample_hz,
         }
         counts = _check_version_topics(config)
+        names = short_names(br.path for br in bag_refs)
         warn_unused(
             export_format, max(counts), sync=sync_config is not None, action_topics=action_topics,
-            version_bags=[Path(br.path).name for br, n in zip(bag_refs, counts) if n == 1],
+            version_bags=[names[br.path] for br, n in zip(bag_refs, counts) if n == 1],
         )
         self._reopen()
         dataset_id = self._check_new_version(dataset_name, version)  # as it is now
@@ -656,7 +658,7 @@ class DatasetManager:
         they have no messages on any topic. ``about`` as in
         :meth:`Exporter._write`."""
         from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import NO_MESSAGES, Exporter, skipped_by_bag
+        from resurrector.core.export import NO_MESSAGES, Exporter, episode_names, skipped_by_bag
 
         export_format = config.get("export_format", "parquet")
         action_topics = config.get("action_topics") or []
@@ -698,9 +700,10 @@ class DatasetManager:
         # wrote the same file names and only the last bag's data survived.
         empty: dict[int, EmptyExportError] = {}
         left_out: dict[int, dict[str, str]] = {}
+        names = episode_names(episodes)
         for i, (bf, topics) in enumerate(episodes):
             if on_bag:
-                on_bag(i + 1, len(episodes), bf.path.name)
+                on_bag(i + 1, len(episodes), names[i])
             folder = output_path / folders[i] if folders else output_path
             folder.mkdir(exist_ok=True)
             try:
@@ -852,8 +855,11 @@ def _contents(config: dict[str, Any]) -> dict[str, Any]:
     it names, for all bags or for one; None when a bag gives all it has."""
     refs = config["bag_refs"]
     per_bag = [ref.get("topics") or config.get("topics") for ref in refs]
+    states = {ref["path"]: _file_state(ref) for ref in refs}
     return {
         "bags": [ref["path"] for ref in refs],
+        # Those the version can't be exported with: moved or deleted, and another recording in its place.
+        **{state: [path for path, s in states.items() if s == state] for state in ("missing", "changed")},
         "topics": sorted(set().union(*per_bag)) if all(per_bag) else None,
         "sync": config.get("sync_config"),
         "downsample_hz": config.get("downsample_hz"),
@@ -906,6 +912,23 @@ def changed_since(ref: dict[str, Any], now: dict[str, Any] | None = None) -> str
     return None
 
 
+def _file_state(ref: dict[str, Any]) -> str | None:
+    """``"missing"``, ``"changed"`` (:func:`_check_unchanged` refuses it) or
+    None, for lists: a file with the recorded size and time isn't read."""
+    from resurrector.ingest.indexer import is_missing
+
+    path = Path(ref["path"])
+    if is_missing(path):
+        return "missing"
+    try:
+        now = path.stat()
+        if path.is_file() and (now.st_size, now.st_mtime_ns) == (ref.get("size"), ref.get("mtime_ns")):
+            return None
+        return "changed" if changed_since(ref) == "replaced" else None
+    except OSError:  # one this user may not read
+        return None
+
+
 def _check_unchanged(ref: dict[str, Any], dataset: str, version: str) -> None:
     """Raise if a version's bag isn't the file it was when the version was
     made. The fingerprint covers its size and first megabyte: hashing all of
@@ -950,7 +973,8 @@ def _check_lerobot_topics(config: dict[str, Any]) -> None:
         return
     chosen = {ref["path"]: ref.get("topics") or config.get("topics") for ref in config["bag_refs"]}
     if len({tuple(sorted(t)) if t else None for t in chosen.values()}) > 1:
-        shown = "; ".join(f"{Path(p).name}: {', '.join(t) if t else 'all'}" for p, t in chosen.items())
+        names = short_names(chosen)
+        shown = "; ".join(f"{names[p]}: {', '.join(t) if t else 'all'}" for p, t in chosen.items())
         raise ValueError(
             f"Every episode of a LeRobot dataset has the same features, so its bags can't take different "
             f"topics ({shown}). Give one list for the whole version: topics=[...] (--topic)."
@@ -1049,6 +1073,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
     sync_cfg = config.get("sync_config")
     anchor = sync_cfg.get("anchor") if sync_cfg else None
     episodes = []
+    names = short_names(ref["path"] for ref in config["bag_refs"])
     for ref in config["bag_refs"]:
         bf = _open_bag(ref)
         topics = _ref_topics(config, ref, bf)
@@ -1060,7 +1085,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
             if not topics:
                 raise UndecodableTopicError(undecodable)
             logger.warning("Left out %s of %s: the message type can't be decoded.",
-                           ", ".join(sorted(left_out)), Path(ref["path"]).name)
+                           ", ".join(sorted(left_out)), names[ref["path"]])
         topics = check_export(bf, topics, export_format, config.get("downsample_hz"), anchor=anchor)
         check_topics(bf, actions)
         topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
@@ -1122,8 +1147,9 @@ def _settings_used(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
             ignored.append(f"the anchor {sync['anchor']}")
         sync.update(tolerance_ms=None, anchor=None)
         sync["boundary"] = "hold"
+    names = short_names(ref["path"] for ref in config["bag_refs"])
     for ref in config["bag_refs"]:
-        name = Path(ref["path"]).name
+        name = names[ref["path"]]
         if ref.get("start_time") and ref.get("end_time"):
             ref["end_excluded"] = True
         elif any(ref.get(k) not in (None, "") for k in ("start_time", "end_time")):

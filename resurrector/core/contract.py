@@ -27,7 +27,9 @@ from typing import Any
 from resurrector.core.bag_text import rate_text, rates_apart, short_repr
 from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
+from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
+from resurrector.core.streaming import GAP_INTERVALS
 from resurrector.core.units import at_most
 from resurrector.ingest.health_check import HealthConfig, _is_latched
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
@@ -117,6 +119,8 @@ class Contract:
     version: int = 1
     topics: dict[str, TopicContract] = field(default_factory=dict)
     tf_frames: list[str] = field(default_factory=list)
+    # What infer_contract has to say about the ranges; not part of the file.
+    notes: list[str] = field(default_factory=list, compare=False)
 
     __repr__ = short_repr
 
@@ -203,11 +207,9 @@ def _discover_tf_frames(parser: MCAPParser, wanted: Iterable[str] = ()) -> set[s
     Reads every message, as a node that starts late brings its frames late;
     with ``wanted``, until it has seen all of those.
     """
-    from resurrector.core.scene import frame_names
-
     frames: set[str] = set()
     missing = set(wanted)
-    for topic in ("/tf_static", "/tf"):
+    for topic in TF_TOPICS:
         for msg in parser.read_messages(topics=[topic]):
             for transform in msg.data.get("transforms", ()):
                 frames.update(frame_names(transform))
@@ -239,6 +241,14 @@ def typical_rate_hz(topic: TopicInfo) -> float | None:
     return topic.frequency_hz or None
 
 
+def _rate_while_sending(parser: MCAPParser, topic: TopicInfo) -> float:
+    """The topic's rate without its silences: what a recording without one has."""
+    usual = parser.usual_interval_ns(topic.name) or 0
+    d = parser.intervals_ns(topic.name)
+    d = d[d <= GAP_INTERVALS * usual]
+    return 1e9 / float(d.mean()) if len(d) and d.mean() > 0 else 0.0
+
+
 def most_have_a_typical_rate(recordings: list[TopicInfo]) -> bool:
     """Whether to compare the rates of one topic across bags. More than half
     of ``recordings`` decide, so one bag where a camera sent four frames is
@@ -256,7 +266,9 @@ def infer_contract(
     (the strict, useful default: a topic missing from one good run isn't a
     guarantee, and a channel declared with no messages isn't either). Its
     rate range is the observed [min, max] across bags, widened by
-    ``rate_tolerance`` so normal jitter passes. A topic that has no typical
+    ``rate_tolerance`` so normal jitter passes. A topic that was silent for a
+    while in a good bag has a low rate there; its range goes up to the rate it
+    sent at, and ``notes`` says so. A topic that has no typical
     rate in one of the bags (:func:`typical_rate_hz`) gets no range. Required
     TF frames are those present in every bag.
 
@@ -272,15 +284,18 @@ def infer_contract(
         raise ValueError("infer_contract needs at least one good bag")
 
     # Per-bag topic→(type, rate); per-bag frame sets.
-    per_bag_topics: list[dict[str, tuple[str, float | None]]] = []
+    per_bag_topics: list[dict[str, tuple[str, float | None, float]]] = []
     per_bag_frames: list[set[str]] = []
+    left_out: dict[str, None] = {}
     for p in paths:
         parser = parse_bag(p)
         parser.read_through()
         per_bag_topics.append({
-            ti.name: (ti.types, typical_rate_hz(ti)) for ti in parser.get_metadata().topics if ti.message_count > 0
+            ti.name: (ti.types, hz := typical_rate_hz(ti), _rate_while_sending(parser, ti) if hz else 0.0)
+            for ti in parser.get_metadata().topics if ti.message_count > 0
         })
         per_bag_frames.append(_discover_tf_frames(parser))
+        left_out.update(dict.fromkeys(tf_left_out(parser.get_metadata().topics)))
 
     # Required topics = intersection across all bags.
     common = set(per_bag_topics[0])
@@ -288,6 +303,8 @@ def infer_contract(
         common &= set(d)
 
     topics: dict[str, TopicContract] = {}
+    notes = [f"The frames on {', '.join(left_out)} aren't in the contract: only /tf and /tf_static are read for them."
+             ] if left_out else []
     for name in sorted(common):
         types = {d[name][0] for d in per_bag_topics}
         rates = [d[name][1] for d in per_bag_topics]
@@ -296,11 +313,16 @@ def infer_contract(
         )
         if all(rates):
             lo, hi = min(rates), max(rates)
+            sending, slow, bag = max((d[name][2], d[name][1], p.name) for d, p in zip(per_bag_topics, paths))
+            if sending > hi * (1 + rate_tolerance):
+                hi = sending
+                notes.append(f"{name} has silences in {bag}: {rate_text(slow)} Hz over the bag, {rate_text(sending)} Hz "
+                             f"without them. Its range takes in both; raise its rate_hz min for such a bag to fail.")
             tc.min_rate_hz = max(0.0, lo * (1 - rate_tolerance))
             tc.max_rate_hz = hi * (1 + rate_tolerance)
         topics[name] = tc
 
-    return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)))
+    return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes)
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +401,13 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
 
     if contract.tf_frames:
         present = _discover_tf_frames(parser, contract.tf_frames)
+        other = tf_left_out(parser.get_metadata().topics)
+        where = f" on /tf or /tf_static, and {', '.join(other)} isn't read for frames" if other else ""
         for frame in contract.tf_frames:
             if frame not in present:
                 result.violations.append(ContractViolation(
                     code="missing_tf_frame", topic=None,
-                    message=f"Required TF frame {frame!r} not found",
+                    message=f"Required TF frame {frame!r} not found{where}",
                 ))
 
     return result

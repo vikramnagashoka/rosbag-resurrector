@@ -45,3 +45,18 @@ def number(name: str, value: Any, least: float | None = 0, finite: bool = False)
         raise ValueError(f"{name} must be a {'finite ' if finite else ''}number"
                          f"{'' if least is None else f', {least:g} or more'}, got {value!r}")
     return x
+
+
+def whole_number(name: str, value: Any, least: int = 1) -> int:
+    """``value`` as an int, for a setting called ``name`` that counts rows,
+    points or messages: ``1e5`` is one, ``2.5``, infinity and True aren't.
+
+    Raises:
+        ValueError: It isn't a whole number, or is under ``least``.
+    """
+    try:
+        if number(name, value, least, finite=True).is_integer():
+            return int(value)
+    except ValueError:
+        pass
+    raise ValueError(f"{name} must be a whole number, {least} or more, got {value!r}")

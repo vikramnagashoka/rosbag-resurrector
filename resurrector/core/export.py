@@ -77,7 +77,7 @@ from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
 from resurrector.core.topic_names import free_name, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
-from resurrector.core.units import number
+from resurrector.core.units import number, whole_number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -1224,11 +1224,9 @@ def frames_name(view) -> str:
 
 
 def _pick_frames(view, every_n: int, max_frames: int | None):
-    if every_n < 1:
-        raise ValueError(f"every_n must be 1 or more, not {every_n}")
-    if max_frames is not None and max_frames < 1:
-        raise ValueError(f"max_frames must be 1 or more, not {max_frames}")
-    return itertools.islice(view.iter_images(), 0, None if max_frames is None else max_frames * every_n, every_n)
+    every_n = whole_number("every_n", every_n)
+    stop = None if max_frames is None else whole_number("max_frames", max_frames) * every_n
+    return itertools.islice(view.iter_images(), 0, stop, every_n)
 
 
 def _range_of_all(view, every_n: int, max_frames: int | None) -> tuple[float, float]:
@@ -1509,12 +1507,18 @@ def skipped_topics(empty: Iterable[str] | Mapping[str, str], **where) -> list[di
     return [{"topic": t, "reason": reason, **where} for t, reason in reasons.items()]
 
 
+def episode_names(episodes: Sequence[tuple]) -> list[str]:
+    """What to call the bag of each ``(bag, topics)`` pair: no two the same,
+    as robots reuse file names (``run_a/run.mcap``, ``run_b/run.mcap``)."""
+    from resurrector.core.cross_bag import unique_labels
+
+    return unique_labels([bag_label(bf) for bf, _ in episodes], extension=True)
+
+
 def skipped_by_bag(episodes: Sequence[tuple], others: Mapping[int, Mapping[str, str]] = {}) -> list[dict[str, str]]:
     """:func:`skipped_topics` of an export of ``(bag, topics)`` pairs.
     ``others`` are topics left out though they have messages, by the pair's place."""
-    from resurrector.core.cross_bag import unique_labels
-
-    names = unique_labels([bag_label(bf) for bf, _ in episodes], extension=True)  # run_a/run.mcap, run_b/run.mcap
+    names = episode_names(episodes)
     return [
         entry for i, (bf, topics) in enumerate(episodes)
         for entry in skipped_topics({**topics_without_messages(bf, topics), **others.get(i, {})},

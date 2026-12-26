@@ -119,7 +119,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import safe_name, safe_names, topic_list, topic_of_column
-from resurrector.core.units import ms_to_ns, number
+from resurrector.core.units import ms_to_ns, number, whole_number
 from resurrector.ingest.parser import peeking
 
 log = logging.getLogger("resurrector.core.sync")
@@ -378,8 +378,8 @@ def _start(
     """Check the arguments and start an engine. Returns its chunks and, when
     it is the streaming one, the anchor (:func:`synchronize` needs it to
     fill a late field's gaps)."""
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    chunk_size = whole_number("chunk_size", chunk_size)
+    max_buffer_messages = whole_number("max_buffer_messages", max_buffer_messages)
     if method not in SYNC_METHODS:
         raise ValueError(
             f"Unknown sync method: {method}. "

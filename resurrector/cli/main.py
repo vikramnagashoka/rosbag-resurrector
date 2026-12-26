@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -17,11 +18,11 @@ from resurrector.cli.console import Console, Table
 from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, writing
-from resurrector.core.bag_text import sec_text, time_text
+from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, keep_file, writing
+from resurrector.core.bag_text import sec_text, short_names, time_text
 from resurrector.core.export import TENSORFLOW_WHERE
 from resurrector.core.export_listing import some
-from resurrector.core.small_file import is_open_already, same_file, write_whole
+from resurrector.core.small_file import same_file, write_whole
 
 app = App(
     name="resurrector",
@@ -146,7 +147,6 @@ def _say_which(i: int, n: int, bag: str) -> None:
 
 def _run_qc(bags: list, **options):
     """``run_qc`` that says which bag it is at."""
-    from resurrector.core.bag_text import short_names
     from resurrector.core.qc import bag_files, run_qc
 
     files = bag_files(bags)
@@ -362,7 +362,7 @@ def scan(
     )],
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v",
         help="Enable verbose logging. e.g. -v",
@@ -619,7 +619,7 @@ def health(
     )] = "rich",
     output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write, readable=False,
         help="Write the report as JSON to this .json file instead of "
-             "printing it. Another file name needs --format json. "
+             "printing it, over an earlier one. Another file name needs --format json. "
              "e.g. -o report.json",
     )] = None,
     json_output: Annotated[Optional[Path], json_option(
@@ -651,7 +651,6 @@ def health(
           resurrector health experiment.mcap --json -
     """
     from resurrector.cli.formatters import print_health_report
-    from resurrector.core.bag_text import short_names
     from resurrector.ingest.health_check import HealthConfig
 
     format = _one_of(format, ("rich", "json"), "--format")
@@ -801,7 +800,6 @@ def qc(
       Whole campaign with JSON for CI:
           resurrector qc /data/campaign --json campaign_qc.json --fail-on-error
     """
-    from resurrector.core.bag_text import short_names
 
     report = _run_qc(paths, detect_anomalies=anomalies, ignore_topics=ignore_topic or ())
     where = ", ".join(str(p) for p in paths)
@@ -944,7 +942,7 @@ def list_bags(
     )] = None,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
     json_output: Annotated[Optional[Path], json_option(
         "Write the list as JSON: per bag its path, duration, start, size, "
@@ -978,15 +976,18 @@ def list_bags(
           resurrector list --has-topic /imu/data --json -
     """
     from resurrector.cli.formatters import print_bag_list
-    from resurrector.ingest.indexer import _parse_date_to_ns, has_changed, is_missing
+    from resurrector.ingest.indexer import has_changed, is_missing, named_filter
     from resurrector.ingest.scanner import say_missing
 
-    for option, date in (("--after", after), ("--before", before)):
-        if date is not None:
-            try:
-                _parse_date_to_ns(date)
-            except ValueError as e:
-                raise typer.BadParameter(str(e), param_hint=option)
+    for option, name, value in (("--after", "after", after), ("--before", "before", before),
+                                ("--has-topic", "topic", has_topic), ("--tag", "tag", tag)):
+        try:
+            if value is not None and value.strip():
+                named_filter(f"{name}:{value}")
+        except ValueError as e:
+            raise typer.BadParameter(str(e), param_hint=option)
+        if value is not None and not value.strip():
+            raise typer.BadParameter("it's empty. A variable in the command may not be set.", param_hint=option)
 
     filters = {"after": after, "before": before, "has_topic": has_topic, "min_health": min_health, "tag_filter": tag}
     index = _open_index(db, reads=True)
@@ -1016,9 +1017,10 @@ def list_bags(
         console.print(f"{total} of {indexed} bags match.", highlight=False)
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
+    names = short_names(b["path"] for b in bags)
     damaged = [b for b in bags if b.get("damage") and not b["changed"]]
     _print_first(LIST_DAMAGED, damaged, lambda b: (
-        f"[yellow]Damaged: {rich_escape(Path(b['path']).name)}: {rich_escape(b['damage'])}[/yellow]"),
+        f"[yellow]Damaged: {rich_escape(names[b['path']])}: {rich_escape(b['damage'])}[/yellow]"),
         f"{_command('health', _holding(b['path'] for b in damaged))} names the damaged parts")
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
@@ -1073,7 +1075,7 @@ def prune(
     )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
 ):
     """Drop bags whose file is gone from the index.
@@ -1729,7 +1731,8 @@ def benchmark(
             undecodable.ask(e.topics, can_skip=False)
 
     if write_baseline:
-        write_whole(baseline, json.dumps(values, indent=2))
+        with writing(baseline, "Baseline", option="--baseline"):
+            write_whole(baseline, json.dumps(values, indent=2))
     if update_baseline:
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
                       highlight=False, soft_wrap=True)
@@ -1938,6 +1941,7 @@ def _report_window(dur: float, start: float, end: Optional[float]) -> float:
 
 @app.command()
 def report(
+    ctx: typer.Context,
     bag: Annotated[Path, typer.Argument(
         help="Bag file to report on. e.g. experiment.mcap",
     )],
@@ -1949,6 +1953,8 @@ def report(
     output: Annotated[Optional[Path], typer.Option("--output", "-o", callback=file_to_write, readable=False,
         help="Write the report here. Extension picks the format (.html / .md). "
              "e.g. -o incident.html")] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace the --output file if it exists. e.g. --overwrite")] = False,
     fmt: Annotated[Optional[str], typer.Option("--format",
         help="html or md, for an --output whose name doesn't say (default html). "
              "e.g. --format md")] = None,
@@ -1993,7 +1999,7 @@ def report(
           resurrector report run.mcap -s 1 -e 4 -o incident.html --json -
     """
     from resurrector.cli.undecodable import own_note
-    from resurrector.core.report import generate_incident_report
+    from resurrector.core.report import generate_incident_report, probable_cause
     from resurrector.ingest.scanner import recording_name
 
     bf = _open_bag(bag)
@@ -2013,6 +2019,10 @@ def report(
                           f"name, or leave out --format.[/red]")
         raise typer.Exit(2)
     resolved_fmt = named or fmt or "html"
+    if output is None:
+        _say_unused(ctx, overwrite="--overwrite only applies with -o. Without it, the report gets a name that is free")
+    else:
+        keep_file(output, overwrite)
     # Without -o, a name that is free: not the last report's, nor --json's.
     names = (Path(f"{recording_name(Path(os.path.abspath(bag)))}_incident{n}.{resolved_fmt}") for n in ("", *(f"-{n}" for n in range(2, 10_000))))
     out_path = output or next(p for p in names if not p.exists() and not (json_output and same_file(p, json_output)))
@@ -2025,7 +2035,7 @@ def report(
     cause_color = {"known": "red", "likely": "yellow", "unknown": "dim"}[result.probable_cause]
     console.print(
         f"[green]Report written to {rich_escape(str(out_path))}[/green]  "
-        f"probable cause: {rich_escape(result.sections['probable_cause_text'] or 'none found')} "
+        f"probable cause: {rich_escape(probable_cause(result.sections))} "
         f"(certainty: [{cause_color}]{result.probable_cause}[/{cause_color}])", soft_wrap=True
     )
     if note := result.sections["narrative_note"]:
@@ -2079,8 +2089,7 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
-    if output.is_file() and not is_open_already(output) and not overwrite:
-        raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
+    keep_file(output, overwrite)
     resolved: list[Path] = []
     unread = 0
     for b in bags:
@@ -2104,7 +2113,8 @@ def contract_init(
     if not c.topics and not c.tf_frames:
         err_console.print("[yellow]No topic recorded messages in every bag, so this contract requires "
                           "nothing; `contract check` refuses it until you add a topic.[/yellow]")
-    save_contract(c, output)
+    with writing(output, "Contract"):
+        save_contract(c, output)
     console.print(
         f"[green]Contract written to {rich_escape(str(output))}[/green] — "
         f"{len(c.topics)} topic(s), {len(c.tf_frames)} required TF frame(s), "
@@ -2113,6 +2123,8 @@ def contract_init(
     if unrated := [name for name, t in c.topics.items() if t.min_rate_hz is None]:
         console.print(f"No rate limit for {rich_escape(some(unrated))}: latched, or under "
                       f"10 messages in one of the bags.", highlight=False)
+    for note in c.notes:
+        err_console.print(f"[yellow]{rich_escape(note)}[/yellow]", highlight=False)
     if unread:
         raise _stop(f"{unread} of {unread + len(resolved)} bags couldn't be read, so the contract doesn't cover them.")
 
@@ -2202,7 +2214,7 @@ def tag(
     )] = None,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
 ):
     """Add or remove tags on an indexed bag for later filtering / organization.
@@ -2430,7 +2442,7 @@ def watch(
     )],
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
     interval: Annotated[float, typer.Option("--interval", "-i",
         help="How often (in seconds) to poll for new files, from 0.1. Default 5.0. "
@@ -2887,6 +2899,13 @@ def _utc(value):
     return value.astimezone(timezone.utc).isoformat() if isinstance(value, datetime) else value
 
 
+def _version_text(v: dict) -> str:
+    """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is."""
+    total = len(set(v["bags"]))
+    lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed") if v[state]]
+    return rich_escape(v["version"]) + (f" [yellow]({', '.join(lost)})[/yellow]" if lost else "")
+
+
 def _dataset_json(d: dict) -> dict:
     """``dataset list --json`` entry: the times in UTC, like ``list --json``'s ``start_utc``."""
     out = {k: _utc(v) for k, v in d.items() if k != "versions"}
@@ -2936,7 +2955,7 @@ def dataset_list(
         table.add_row(
             rich_escape(ds["name"]),
             rich_escape(ds.get("description", "") or ""),
-            rich_escape(", ".join(v["version"] for v in ds.get("versions", [])) or "none"),
+            ", ".join(_version_text(v) for v in ds.get("versions", [])) or "none",
             str(ds.get("updated_at", "")),
         )
 
@@ -3104,7 +3123,7 @@ def index_frames_cmd(
     )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. Use the same value here, in `scan`, "
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. Use the same value here, in `scan`, "
              "and in `search-frames`. e.g. --db /data/myindex.db",
     )] = None,
 ):
@@ -3287,7 +3306,7 @@ def search_frames_cmd(
     )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. Match the value used by `scan` and "
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. Match the value used by `scan` and "
              "`index-frames`. e.g. --db /data/myindex.db",
     )] = None,
 ):
@@ -3328,7 +3347,6 @@ def search_frames_cmd(
     """
     import duckdb
 
-    from resurrector.core.bag_text import short_names
     from resurrector.core.exceptions import ClipModelError
     from resurrector.core.vision import FrameSearchEngine, save_search_results
     from resurrector.ingest.indexer import BagIndex, OnDemandIndex, open_to_read
@@ -3342,7 +3360,7 @@ def search_frames_cmd(
         _say_unused(ctx, overwrite="--overwrite only applies with --save")
 
     index = _open_index(db, reads=True)
-    count = index.count_frame_embeddings()
+    count, paths = index.count_frame_embeddings(), index.bag_paths()
     index.close()
     # Checked before anything loads CLIP: embedding the query downloads a
     # ~600 MB model on first use, to search nothing. Exit 1, not the 0 of
@@ -3383,15 +3401,25 @@ def search_frames_cmd(
     table.add_column("Topic", style="dim")
     table.add_column("Time in bag", justify="right")
     table.add_column("Frames" if clips else "Frame", justify="right")
-    names = short_names(r.bag_path for r in results)
+    names = short_names([*paths.values(), *(r.bag_path for r in results)])  # as `list` calls them
+    with contextlib.closing(_open_index(db, reads=True)) as index:
+        states = {bag_id: index.file_state(bag_id) for bag_id in {r.bag_id for r in results}}
     for i, r in enumerate(results, 1):
         if clips:
             score = f"{r.avg_similarity:.3f} avg"
             when, frame = f"{sec_text(r.start_offset_sec, 1)}s - {sec_text(r.end_offset_sec, 1)}s", str(r.frame_count)
         else:
             score, when, frame = f"{r.similarity:.3f}", time_text(r.offset_sec), f"#{r.frame_index}"
-        table.add_row(str(i), score, rich_escape(names[r.bag_path]), rich_escape(r.topic), when, frame)
+        state = states[r.bag_id] and f" [yellow]({states[r.bag_id]})[/yellow]"
+        table.add_row(str(i), score, rich_escape(names[r.bag_path]) + (state or ""),
+                      rich_escape(r.topic), when, frame)
     console.print(table)
+    if "missing" in states.values():
+        console.print(f"[yellow]missing: moved or deleted since the scan. {rich_escape(_command('prune', db=db))} "
+                      f"drops such bags from the index.[/yellow]", highlight=False, soft_wrap=True)
+    if "changed" in states.values():
+        console.print("[yellow]changed: another file since the scan, and the frames found are the old one's. Run "
+                      "scan and index-frames on it again.[/yellow]", highlight=False, soft_wrap=True)
     if results.total > len(results):
         console.print(f"The best {len(results)} of {results.total:,} matching {what}s. "
                       f"--top-k {min(results.total, top_k * 5)} shows more, a higher --min-sim narrows them.",
@@ -3591,12 +3619,14 @@ def bridge_playback(
     from resurrector.bridge.server import create_bridge_app
     from resurrector.cli import undecodable
     from resurrector.core.paths import user_path
+    from resurrector.core.topic_names import comma_note
 
     bag, record = user_path(bag), user_path(record) if record else None
     bf = _open_bag(bag)
     missing = [t for t in topics or [] if t not in bf.topic_names]
     if missing:
-        _stop_with(f"Not in {bag.name}: {', '.join(missing)}. Topics in it: {', '.join(bf.topic_names) or 'none'}.")
+        _stop_with(f"Not in {bag.name}: {', '.join(missing)}. Topics in it: {', '.join(bf.topic_names) or 'none'}."
+                   f"{comma_note(missing, bf.topic_names)}")
     try:
         applied = check_speed(speed)
     except ValueError as e:
@@ -3724,7 +3754,7 @@ def dashboard(
     )] = "127.0.0.1",
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
-             "~/.resurrector/index.db. e.g. --db /data/myindex.db",
+             "~/.resurrector/index.db; RESURRECTOR_HOME or RESURRECTOR_DB_PATH moves it. e.g. --db /data/myindex.db",
     )] = None,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
         help=DECODERS_HELP + " The dashboard itself loads .msg folders only.",

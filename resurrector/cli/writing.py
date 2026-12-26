@@ -71,6 +71,18 @@ def check_writable(option: str, value: Optional[Path]) -> None:
         raise typer.BadParameter(f"{value} {why}. {_takes(option)}", param_hint=option)
 
 
+def keep_file(output: Path, overwrite: bool, option: str = "-o") -> None:
+    """End the command if ``output`` is there and wasn't asked to go: a
+    report or contract may have been edited, or be somebody's notes. Not for
+    ``--json``, which is written anew on each run."""
+    from resurrector.core.small_file import is_open_already
+
+    if user_path(output).is_file() and not is_open_already(output) and not overwrite:
+        err_console.print(f"[red]{rich_escape(str(output))} already exists. Pass --overwrite to replace it, or "
+                          f"write another file with {option}.[/red]", highlight=False)
+        raise typer.Exit(1)
+
+
 WRITERS = [file_to_replace, file_to_write]  # and the callback of --json, which calls it
 
 

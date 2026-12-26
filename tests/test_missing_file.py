@@ -32,7 +32,7 @@ def _folder(root, *files, listed, storage="mcap", layout="block"):
         f"rosbag2_bagfile_information:\n  version: 5\n  storage_identifier: {storage}\n"
         f"  relative_file_paths:{names}\n  files:\n    - path: {listed[0]}\n")
     for name in files:
-        (folder / name).touch()
+        (folder / name).write_bytes(b"SQLite format 3\0" if name.endswith(".db3") else b"")
     return folder
 
 

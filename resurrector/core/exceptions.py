@@ -18,6 +18,7 @@ from pathlib import Path
 
 from resurrector.core.bag_text import sec_text
 from resurrector.core.invocation import command_line
+from resurrector.core.topic_names import comma_note
 
 
 class ResurrectorError(Exception):
@@ -190,6 +191,7 @@ class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
         self.message = (
             f"{noun} {names} {verb} not in {os.path.basename(os.fspath(bag))}, "
             f"so nothing was exported. Topics in it: {', '.join(self.available) or 'none'}."
+            f"{comma_note(self.missing, self.available)}"
         )
         super().__init__(self.message)
 
@@ -879,7 +881,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
                          f"choose one of: {', '.join(SYNC_METHODS)}.")
         for bag, topics, available in self.unknown_topics:
             parts.append(f"{os.path.basename(bag)} has no {', '.join(topics)}. "
-                         f"Topics in it: {', '.join(available) or 'none'}.")
+                         f"Topics in it: {', '.join(available) or 'none'}.{comma_note(topics, available)}")
         self.message = " ".join(parts)
         super().__init__(self.message)
 

@@ -69,7 +69,7 @@ class TestConvertToMcap:
 
     def test_missing_converter_says_what_to_install(self, tmp_path, monkeypatch):
         bag = tmp_path / "legacy.bag"
-        bag.write_bytes(b"x")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
         monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # import raises ImportError
         with patch("resurrector.ingest.convert.shutil.which", return_value=None):
             with pytest.raises(ConversionError) as exc:
@@ -80,7 +80,7 @@ class TestConvertToMcap:
 
     def test_converter_failure_surfaced(self, tmp_path):
         bag = tmp_path / "legacy.bag"
-        bag.write_bytes(b"x")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
 
         class FakeResult:
             returncode = 1
@@ -387,6 +387,49 @@ class TestRos2:
         with pytest.raises(ConversionError, match=f"trip: trip_1.db3 {told}"):
             BagFrame(bag).metadata
         assert contents(bag) == before
+
+    @pytest.mark.parametrize(("name", "data", "told"), [
+        ("run.db3", b"", "is empty (0 bytes)."),
+        ("run.db3", b"hello", "isn't an SQLite database, as a .db3 recording is"),
+        ("other.bag", b"", "is empty (0 bytes)."),
+        ("other.bag", b"hello", "isn't a ROS 1 bag"),
+    ])
+    @pytest.mark.parametrize("has_tools", [False, True])
+    def test_a_file_that_is_no_recording_needs_no_converter(
+            self, folder, converter, tmp_path, monkeypatch, name, data, told, has_tools):
+        """Would have caught: "install ROS 2 or rosbags" for a file that neither can read."""
+        from typer.testing import CliRunner
+
+        from resurrector.bridge.server import create_bridge_app
+        from resurrector.cli.main import app
+
+        if has_tools:
+            converter.install("mcap", FAKE_MCAP)
+            converter.install("ros2", FAKE_ROS2)
+        bag = folder / name
+        bag.write_bytes(data)
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        before = contents(folder)
+
+        def said(*args):
+            return CliRunner().invoke(app, [*args, str(bag)], env={"COLUMNS": "400", "NO_COLOR": "1"}).output
+
+        with pytest.raises(ConversionError) as opened:
+            BagFrame(bag).metadata
+        with pytest.raises(ConversionError) as bridged:
+            create_bridge_app(BagFrame(bag))
+        tool = tools.call("health_check", {"bag": str(bag)}, tools.make_context(tmp_path / "out"))
+        answers = {"python": str(opened.value), "bridge": str(bridged.value), "agent": tool["error"]["message"],
+                   "info": said("info"), "health": said("health"), "scan": said("scan")}
+        assert {who: told in text and "nstall" not in text for who, text in answers.items()} == dict.fromkeys(answers, True), answers
+        assert contents(folder) == before
+
+    def test_a_folder_with_an_empty_part_names_the_part(self, folder, converter):
+        bag = db3_folder(folder, "trip_0.db3", "trip_1.db3")
+        (bag / "trip_1.db3").write_bytes(b"")
+        with pytest.raises(ConversionError, match=r"trip_1.db3 is empty \(0 bytes\)\.$"):
+            BagFrame(bag).metadata
 
     def test_a_ros2_that_crashes(self, folder, converter):
         """Would have caught: "failed: [INFO] Opened database", all it said before the crash."""

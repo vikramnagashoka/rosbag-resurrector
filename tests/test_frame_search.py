@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -318,6 +319,7 @@ class TestModel:
 
         monkeypatch.setitem(sys.modules, "sentence_transformers",
                             types.SimpleNamespace(SentenceTransformer=SentenceTransformer))
+        monkeypatch.setattr(vision, "_hub_answers", lambda: True)
         return asked, SentenceTransformer
 
     def test_a_cached_model_needs_no_internet(self, loads):
@@ -334,6 +336,32 @@ class TestModel:
         assert loads[0] == ["cache", "download"]
         assert "600 MB" in str(e.value) and "Connect to the internet" in str(e.value)
         assert "huggingface.co'" not in str(e.value) and "\n" not in str(e.value)
+
+    def test_a_hub_that_never_answers_is_asked_for_nothing(self, loads, monkeypatch):
+        """Would catch: 15 minutes of retries, file by file, behind a firewall that drops packets."""
+        loads[1].error = OSError("not in the cache")
+        monkeypatch.setattr(vision, "_hub_answers", lambda: False)
+        with pytest.raises(ClipModelError, match="Connect to the internet"):
+            vision.CLIPEmbedder()._ensure_loaded()
+        assert loads[0] == ["cache"]
+
+    @pytest.mark.parametrize("hub, answers", [("silent", False), ("an error", True), ("nobody there", True), ("offline", True)])
+    def test_whether_the_hub_says_anything(self, monkeypatch, hub, answers):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def refuse():
+                conn, _ = server.accept()
+                conn.recv(1000)
+                conn.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+                conn.close()
+
+            if hub == "an error":
+                threading.Thread(target=refuse, daemon=True).start()
+            port = server.getsockname()[1] if hub != "nobody there" else 1
+            monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(constants=types.SimpleNamespace(
+                HF_HUB_OFFLINE=hub == "offline", ENDPOINT=f"http://127.0.0.1:{port}")))
+            began = time.monotonic()
+            assert vision._hub_answers(within_sec=0.5) == answers
+            assert time.monotonic() - began < 5
 
     def test_one_model_is_kept_between_searches_then_let_go(self, monkeypatch):
         """Would catch: the model loaded again for every dashboard search (2 s and 600 MB

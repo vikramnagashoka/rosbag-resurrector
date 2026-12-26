@@ -16,6 +16,7 @@ from resurrector.core.cross_bag import (
 )
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 from tests.fixtures.run_bags import T0, write_run
+from tests.fixtures.typed_bag import write_typed_bag
 
 
 @pytest.fixture
@@ -95,6 +96,20 @@ class TestAlignBagsByOffset:
         for label in ("run_a", "run_b"):
             sub = df.filter(pl.col("bag_label") == label)
             assert sub.height <= 50
+
+    @pytest.mark.parametrize("n", [2000, 12_000])
+    def test_every_value_has_the_time_it_was_recorded_at(self, tmp_dir, n):
+        """Would have caught: a row with the lowest `s` and the lowest `c` of a stretch at one time, off by up to 0.29
+        of an amplitude of 1. Two fields a quarter turn apart never have their extremes together."""
+        bag = write_typed_bag(tmp_dir / "two.mcap", {"/wave": ("acme/msg/Two", "float64 s\nfloat64 c\n")}, [
+            (i * 10**9 // 200, "/wave", {"s": math.sin(math.pi * i / 20), "c": math.cos(math.pi * i / 20)})
+            for i in range(n)])
+        df = align_bags_by_offset([bag], topic="/wave")
+        t = df["relative_t_sec"].to_numpy()
+        assert len(t) == len(np.unique(t)) and 1000 <= len(t) <= 2000 and (n > 2000 or len(t) == n)
+        for name, wave in (("s", np.sin), ("c", np.cos)):
+            assert np.abs(df[name].to_numpy() - wave(10 * math.pi * t)).max() < 1e-6
+            assert df[name].max() == pytest.approx(1) and df[name].min() == pytest.approx(-1)
 
 
 class TestUniqueLabels:

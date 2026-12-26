@@ -7,8 +7,10 @@ Polars/Pandas DataFrames, and integrated health checking.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import html
+import itertools
 import logging
 import math
 import re
@@ -30,7 +32,7 @@ from resurrector.core.exceptions import (
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import topic_list
-from resurrector.core.units import FOREVER_NS, sec_to_ns
+from resurrector.core.units import FOREVER_NS, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -422,11 +424,26 @@ class TopicView:
             from resurrector.core.transforms import iter_downsample_temporal
             slow = concat_chunks(iter_downsample_temporal(bf["/imu/data"].iter_chunks(), 1))
         """
+        chunk_size = whole_number("chunk_size", chunk_size)
         parser = parse_bag(self._bag_path)
         undecodable = parser.undecodable_topics([self._topic_name])
         if undecodable:
             raise UndecodableTopicError(undecodable)
         return self._iter_chunks(parser, chunk_size)
+
+    def _page(self, offset: int, limit: int) -> pl.DataFrame:
+        """``limit`` rows of the table from row ``offset`` on. Reads the
+        messages before them too, but keeps none."""
+        parser = parse_bag(self._bag_path)
+        if undecodable := parser.undecodable_topics([self._topic_name]):
+            raise UndecodableTopicError(undecodable)
+        rows = parser.iter_rows(topics=[self._topic_name], start_time_ns=self._start_time_ns,
+                                end_time_ns=self._end_time_ns, together=self._together)
+        with contextlib.closing(rows):
+            with peeking():  # what fails to decode before the page isn't on it
+                next(itertools.islice(rows, offset, offset), None)
+            page = [row for _, row in itertools.islice(rows, limit)]
+        return _rows_to_frame(page) if page else pl.DataFrame(schema={"timestamp_ns": pl.Int64})
 
     def _iter_chunks(self, parser: MCAPParser, chunk_size: int) -> Iterator[pl.DataFrame]:
         # Rows come straight from the parser: the same rows as flattening

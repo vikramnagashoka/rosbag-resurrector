@@ -32,6 +32,8 @@ from typing import Iterable
 
 import numpy as np
 
+from resurrector.core.units import whole_number
+
 
 def compute_density(
     bag_path: str | Path,
@@ -65,8 +67,7 @@ def compute_density(
     """
     from resurrector.ingest.parser import parse_bag
 
-    if bins < 1:
-        raise ValueError(f"bins must be >= 1, got {bins}")
+    bins = whole_number("bins", bins)
 
     parser = parse_bag(bag_path)
     metadata = parser.get_metadata()

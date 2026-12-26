@@ -268,6 +268,8 @@ def _ros2_times(path: Path) -> tuple[int, int] | None:
 
 
 def _convert(path: Path, output: Path) -> Path:
+    if why := _no_recording(path):
+        raise ConversionError(path, why)
     try:
         scratch = Path(tempfile.mkdtemp(prefix=CONVERTING_PREFIX, dir=output.parent))
     except OSError as e:
@@ -470,6 +472,25 @@ def _no_ros2(path: Path) -> ConversionError:
     return ConversionError(path, "\n".join(lines), missing="ros2")
 
 
+def _no_recording(path: Path) -> str | None:
+    """Why ``path`` is no recording whatever would convert it, as its size and
+    first bytes tell: the first empty file, or one that something else wrote.
+    Asked before a converter is looked for, which can't help."""
+    for file in ros2_shards(path) if path.is_dir() else [path]:
+        start, what = {".db3": (b"SQLite format 3\0", "an SQLite database, as a .db3 recording is"),
+                       ".bag": (b"#ROSBAG V", "a ROS 1 bag")}.get(file.suffix.lower(), (None, None))
+        if start is None:
+            continue
+        name = "it" if file == path else file.name
+        with open(file, "rb") as f:
+            head = f.read(len(start))
+        if not head:
+            return f"{name} is empty (0 bytes)."
+        if head != start:
+            return f"{name} isn't {what}, or its start is damaged."
+    return None
+
+
 def _damaged_db3(path: Path) -> str | None:
     """What's wrong with the first of a recording's ``.db3`` files that SQLite
     can't read, or None. Reads the files whole, so ask only after a failure:
@@ -480,10 +501,6 @@ def _damaged_db3(path: Path) -> str | None:
         name, size = "it" if file == path else file.name, file.stat().st_size
         with open(file, "rb") as f:
             head = f.read(100)
-        if not size:
-            return f"{name} is empty (0 bytes)."
-        if not head.startswith(b"SQLite format 3\0"):
-            return f"{name} isn't an SQLite database, as a .db3 recording is, or its start is damaged."
         # The header holds the page size (1 stands for 64 KiB) and how many pages there are.
         page = int.from_bytes(head[16:18], "big")
         whole = (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big")

@@ -222,6 +222,27 @@ def test_tables_have_other_numbers_as_numbers(client):
     assert client.post("/api/transforms/preview", json=query).json()["exact"] == {}
 
 
+@pytest.mark.parametrize("op", ["integral", "low_pass", "derivative"])
+def test_the_way_round_the_size_limit_gives_the_same_numbers(client, monkeypatch, op):
+    """Would catch: "apply_transform per chunk", which starts an integral anew at each chunk."""
+    from resurrector import BagFrame
+    from resurrector.core import bag_frame
+    from resurrector.core.transforms import apply_transform
+
+    ask = {"bag_id": 1, "topic": "/ramp", "column": "data", "op": op}
+    path = client.get("/api/bags/1").json()["path"]
+    whole = client.post("/api/transforms/preview", json=ask).json()
+    monkeypatch.setattr(bag_frame, "LARGE_TOPIC_THRESHOLD", 50)
+    r = client.post("/api/transforms/preview", json=ask)
+    told = r.json()["detail"]
+    assert r.status_code == 413 and "per chunk" not in told
+    call = "apply_transform(bf['/ramp'].to_polars(force=True), ...)"
+    assert call in told, told
+    bf = BagFrame(path)
+    assert apply_transform(bf["/ramp"].to_polars(force=True), "data", op)[-1] == pytest.approx(
+        whole["data"][-1][whole["label"]])
+
+
 NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é", "/a,b", "/a"]
 
 

@@ -598,12 +598,13 @@ def export_rlds(
             once that dataset is written without them.
     """
     from resurrector.core.exceptions import EmptyExportError
-    from resurrector.core.export import ExportError, bag_label, synced_chunks, topic_chunks
+    from resurrector.core.export import ExportError, bag_label, episode_names, synced_chunks, topic_chunks
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
     split = re.sub(r"\W", "_", split)
     empty = set(range(len(bags)))
+    called = episode_names(bags)
 
     def write(where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], is_action, of: str = "") -> bool:
         where.mkdir(exist_ok=True)
@@ -611,7 +612,7 @@ def export_rlds(
         names = []
         tables = list(tables)  # each bag's chunks are read when its turn comes
         for i, (at, chunks) in enumerate(tables, 1):
-            bag = Path(bag_label(bags[at][0])).name
+            bag = called[at]
             if on_bag:
                 on_bag(i, len(tables), bag if where == folder else f"{bag}, {where.name}")
             if writer.episode(bag, chunks):

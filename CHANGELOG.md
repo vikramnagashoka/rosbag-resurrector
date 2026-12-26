@@ -123,8 +123,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Dataset and version names** that differ only in upper and lower case are
   refused: they are one folder on macOS and Windows.
 - **LeRobot rate**: a whole number of frames per second.
-- **`contract init`** needs `--overwrite` to replace a contract.
-- **`bridge --record`** needs `--overwrite` to replace a file.
+- **`contract init`, `report -o` and `bridge --record`** need `--overwrite` to
+  replace a file.
+- **Filters** without a value (`health:`, an empty `--has-topic`) and scores
+  over 100 are errors, in `list`, `search()` and the dashboard's search alike.
 - **Contracts, benchmarks and `diff --fail-on-change`** read the whole bag,
   about a second per GB, and fail on one with a damaged part.
 - **Limits**: a time or value exactly on a limit is within it, in sync,
@@ -182,7 +184,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   the one shown says when, and is placed where it was then; a transform with
   NaN in it is left out, and named. Markers made of points are
   drawn (lines, triangles, dots, cubes, spheres, arrows), up to Max points.
-  It says what it can't place or draw, and why. The last of 300 clouds of
+  It says what it can't place or draw, and why, and names transforms on topics
+  other than `/tf` and `/tf_static`, which it doesn't read. The last of 300 clouds of
   2 MB shows in 0.3 s, was 7.7 s.
 - Explorer has Reset zoom, a topic filter and keyboard selection, and adds
   a bookmark at the pointer (press B) or at a time you type. Sync tables
@@ -200,8 +203,17 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - Plot lines break where a topic was silent, and so does a line around a
   damaged part of a bag; the rest is drawn. A health finding's time opens a
   plot of that moment.
+- Every point is at the time it was recorded, in overlays and with many fields
+  too. What is drawn in part says so: 7,500 of 30,000 points of a cloud, or
+  2,000 points for 20,002 messages.
+- Charts, tables, overlays, the bridge and the agent tools count the messages
+  that didn't decode, ones that were cut short included.
+- After a reload or Back, the Library search, both Compare pages and the
+  Explorer's scene and sync table are as you left them. A bag scanned in a
+  terminal is there when you come back to the page.
 - Derived series follow the zoom and can be removed. The Explorer's address
-  keeps the topic and the zoom, and a drag on the message ribbon zooms.
+  keeps the topic and the zoom, and a drag on the message ribbon zooms. A
+  zoom in value stays when you add a bookmark.
 - The notebook's sync cell has method, tolerance and anchor controls, and
   the cursor moves its table. The Library search is on the notebook too.
 - A page that can't load says why: the file moved, another program has the
@@ -212,7 +224,7 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   reads only new and changed ones.
 - A bag that moved, was renamed and scanned again keeps its tags, notes,
   dataset place and notebook. One that changed since its scan, or whose
-  file is gone, is marked. Bags with the same file name show their folder
+  file is gone, is marked in lists, search results and datasets. Bags with the same file name show their folder
   too, and long lists have a filter.
 - A page left open while its bag was recorded again shows the new recording,
   all of it, and keeps what you had typed or opened. A notebook and the
@@ -350,7 +362,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   not write can still be listed and searched.
 - An output file that can't be written is refused before the work starts. An
   option that does nothing in a run is named, and an empty path (a variable
-  that isn't set) is an error, not the current folder.
+  that isn't set) is an error, not the current folder. Topics joined with
+  commas get a hint to give each on its own.
 - `doctor` and each feature say when an extra is installed but doesn't load,
   and why.
 - `watch` indexes the bags already in the folder, waits until a bag stops
@@ -387,8 +400,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   a `ValueError`. `ExplainResult.note` says why there's no AI summary.
 - `topics=` takes any collection of names: a list, a set, a NumPy array or
   a Polars column. An empty one is a `ValueError`; leave it out for every topic.
-- NaN or a negative number where a limit goes, a parameter an operation
-  doesn't take and a seek outside the bag are a `ValueError` too.
+- NaN or a negative number where a limit goes, a count (`chunk_size`,
+  `max_points`, `every_n`, `top_k`, `limit`) that isn't a whole number, a
+  parameter an operation doesn't take and a seek outside the bag are a
+  `ValueError` too.
   `time_slice(-5)` says that it's the whole bag: times count from its start.
 - The overlay of several bags keeps a field called `bag_label` or
   `relative_t_sec`, as `@bag_label` and `@relative_t_sec`.

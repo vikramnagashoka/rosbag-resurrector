@@ -24,6 +24,7 @@ from resurrector.ingest.scanner import scan_path
 from tests.fixtures import odd_bags
 from tests.fixtures.ros2_definitions import DEFINITIONS
 from tests.fixtures.scene_bag import generate_scene_bag
+from tests.fixtures.typed_bag import write_typed_bag
 from tests.test_cdr_reference import _header, _write_bag
 
 
@@ -75,6 +76,17 @@ class TestSceneTopicsEndpoint:
         assert body["pointclouds"] == ["/lidar/points"]
         assert body["images"] == []
         assert body["markers"] == []
+
+    async def test_names_the_topics_without_a_message(self, app_client, tmp_dir):
+        """Would catch: a 3D view that opens on a cloud nobody sent, next to one that has messages."""
+        cloud = ("sensor_msgs/msg/PointCloud2", DEFINITIONS["sensor_msgs/msg/PointCloud2"])
+        bag = write_typed_bag(tmp_dir / "clouds.mcap",
+                              {"/lidar/a": cloud, "/lidar/b": cloud, "/quiet": ("std_msgs/msg/String", "string data")},
+                              [(0, "/lidar/b", {"header": _header("m")})])
+        async with app_client as client:
+            assert (await client.post("/api/scan", params={"path": str(bag)})).status_code == 200
+            topics = (await client.get("/api/bags/2/scene/topics")).json()
+        assert topics["pointclouds"] == ["/lidar/a", "/lidar/b"] and topics["silent"] == ["/lidar/a"]
 
     async def test_unknown_bag_returns_404(self, app_client):
         async with app_client as client:
@@ -256,6 +268,26 @@ def test_a_cloud_is_shown_without_transforms_that_cant_be_read(tmp_path, monkeyp
     assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
     answer = client.get("/api/bags/1/scene/pointcloud?topic=/t").json()
     assert (answer["points"], answer["transforms"]) == ([[1, 2, 3]], None)
+
+
+@pytest.mark.parametrize("topics, left_out", [
+    (["/tf", "/tf_static"], []), (["/robot1/tf", "/tf"], ["/robot1/tf"]),
+    (["/robot2/tf_static", "/robot1/tf"], ["/robot1/tf", "/robot2/tf_static"])])
+def test_transforms_in_a_namespace_are_named(tmp_path, monkeypatch, topics, left_out):
+    """Would catch: a scene of a bag with /robot1/tf that says "0 frames" and nothing else."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    _write_bag(tmp_path / "own.mcap", [
+        (topic, "tf2_msgs/msg/TFMessage", {"transforms": [{"header": _header("map"), "child_frame_id": topic}]})
+        for topic in topics])
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+    tree = client.get("/api/bags/1/scene/tf-tree").json()
+    assert sorted(tree["left_out"]) == left_out
+    assert {e["child_frame"] for e in tree["edges"]} == set(topics) - set(left_out)
 
 
 def _without(definition: str, *names: str) -> str:

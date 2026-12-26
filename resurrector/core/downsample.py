@@ -15,6 +15,8 @@ from typing import Sequence
 import numpy as np
 import polars as pl
 
+from resurrector.core.units import whole_number
+
 
 def lttb(
     timestamps_ns: Sequence[int] | np.ndarray,
@@ -58,6 +60,7 @@ def downsample_dataframe(
     Without a numeric column, evenly spaced rows. If the frame has <=
     max_points rows it is returned unchanged.
     """
+    max_points = whole_number("max_points", max_points)
     if df.height <= max_points:
         return df
 
@@ -73,9 +76,7 @@ def downsample_dataframe(
 
 def _lttb_indices(ts: np.ndarray, ys: np.ndarray, max_points: int) -> list[int]:
     """The rows LTTB picks."""
-    n = len(ts)
-    if max_points < 3:
-        raise ValueError(f"max_points must be >= 3, got {max_points}")
+    n, max_points = len(ts), whole_number("max_points", max_points, 3)
     if n <= max_points:
         return list(range(n))
     there = np.isfinite(ys)

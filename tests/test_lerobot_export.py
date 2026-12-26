@@ -190,6 +190,13 @@ class TestColumnSelection:
         assert numeric_columns(schema) == ["data_length", "position.0", "ok"]
         assert other_columns(schema) == {"mode": "text"}
 
+    def test_px4_clocks_are_no_signal(self):
+        # Would catch: a robot state whose first two dimensions are microseconds
+        # since boot. A float called timestamp may be a reading.
+        schema = pl.Schema({"timestamp": pl.UInt64, "timestamp_sample": pl.UInt64, "q.0": pl.Float64})
+        assert numeric_columns(schema) == ["q.0"] and other_columns(schema) == {}
+        assert numeric_columns(pl.Schema({"timestamp": pl.Float64})) == ["timestamp"]
+
 
 class TestToRgb:
     def test_gray_to_three_channels(self):

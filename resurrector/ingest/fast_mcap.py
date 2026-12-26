@@ -575,14 +575,25 @@ _SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
 def typical_timing(
     f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
 ) -> dict[str, tuple[float, float]]:
-    """``{topic: (median interval in ns, median payload size)}``, from the
-    message indexes of up to 256 chunks spread over the recording, or over
-    its messages in ``[start_time, end_time)``.
+    """``{topic: (median interval in ns, median payload size)}`` of :func:`sampled_timing`.
 
     A topic's messages can be judged against its usual rate from the first
-    one on, without a pass over the messages to learn that rate. A topic
-    with too few messages in the sampled chunks is left out, and so is
-    every topic when the index can't be read.
+    one on, without a pass over the messages to learn that rate.
+    """
+    import numpy as np
+
+    return {topic: (float(np.median(d)), float(np.median(sizes)))
+            for topic, (d, sizes) in sampled_timing(f, summary, start_time, end_time).items()}
+
+
+def sampled_timing(
+    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
+) -> dict[str, tuple]:
+    """``{topic: (intervals in ns, payload sizes)}``, two arrays from the
+    message indexes of up to 256 chunks spread over the recording, or over
+    its messages in ``[start_time, end_time)``. A topic with too few messages
+    in the sampled chunks is left out, and so is every topic when the index
+    can't be read.
     """
     import numpy as np
 
@@ -631,7 +642,7 @@ def typical_timing(
     for topic, parts in intervals.items():
         d = np.concatenate(parts)
         if len(d) >= _SAMPLE_MIN:
-            out[topic] = (float(np.median(d)), float(np.median(np.concatenate(sizes[topic]))))
+            out[topic] = (d, np.concatenate(sizes[topic]))
     return out
 
 

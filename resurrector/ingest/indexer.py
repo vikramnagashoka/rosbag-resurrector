@@ -33,6 +33,7 @@ from resurrector import __version__
 from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
+from resurrector.core.units import whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
@@ -348,6 +349,55 @@ _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END 
 def search_terms(query: str) -> list[str]:
     """The terms of a search, split at spaces but not inside double quotes, which go."""
     return [t.replace('"', "") if t.count('"') % 2 == 0 else t for t in re.findall(r'(?:"[^"]*"|\S)+', query)]
+
+
+# The filters of a search, and what each looks like.
+BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:task:pick",
+               "after": "after:2026-01-01", "before": "before:2026-02-01"}
+
+
+def named_filter(term: str) -> tuple[str, str] | None:
+    """A search term as ``(filter, value)``, or None for plain text, which is part
+    of a path. ValueError for a filter there isn't, or a value it can't take."""
+    name, _, value = term.partition(":")
+    if name == term or not re.fullmatch(r"[A-Za-z_]{2,}", name):  # C:\bags, run_12:30.mcap
+        return None
+    name = "topic" if name == "has_topic" else name
+    if name not in BAG_FILTERS:
+        raise ValueError(f"Unknown filter {name!r} in {term!r}. Use topic, health, after, before or tag.")
+    _bag_filter(name, value)
+    return name, value
+
+
+def _bag_filter(name: str, value: str) -> tuple[str, list[Any]]:
+    """One of BAG_FILTERS as a SQL condition on ``bags b`` and its parameters."""
+    if name == "health":
+        score = re.fullmatch(r"(>=|<=|>|<|=?)(\d+)", value)
+        if score is None or int(score[2]) > 100:
+            raise ValueError(f"Can't read {f'health:{value}'!r}. Write a score from 0 to 100, "
+                             f"such as health:>80, health:<=50 or health:100.")
+        return f"b.health_score {score[1] or '='} ?", [int(score[2])]  # one of the five above
+    if not value.strip():
+        raise ValueError(f"{f'{name}:'!r} has no value. Write it as {BAG_FILTERS[name]}, without a space.")
+    if name == "topic":
+        return "EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)", [value]
+    if name == "tag":
+        key, _, tagged = value.partition(":")
+        if not key:
+            raise ValueError(f"{f'tag:{value}'!r} names no tag. Write it as {BAG_FILTERS['tag']}.")
+        return (f"EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?{' AND tg.value = ?' if tagged else ''})",
+                [key, tagged] if tagged else [key])
+    return f"b.start_time_ns {'>=' if name == 'after' else '<'} ?", [_parse_date_to_ns(value)]
+
+
+def _in_path(text: str) -> tuple[str, list[Any]]:
+    return "b.path ILIKE ? ESCAPE '\\'", ["%" + re.sub(r"([\\%_])", r"\\\1", text) + "%"]  # typed as they are
+
+
+def _all_of(filters: list[tuple[str, list[Any]]]) -> tuple[str, list[Any]]:
+    # SAFETY: every condition is a string written above; what the user typed is
+    # only ever a parameter. Treat the result as trusted-by-construction.
+    return " AND ".join(sql for sql, _ in filters) or "1=1", [p for _, params in filters for p in params]
 
 
 class BagIndex:
@@ -858,48 +908,24 @@ class BagIndex:
         min_health: int | None, tag_filter: str | None,
     ) -> tuple[str, list[Any]]:
         """The filters as a SQL condition on ``bags b`` and its parameters."""
-        conditions = []
-        params: list[Any] = []
-
-        if after:
-            conditions.append("b.start_time_ns >= ?")
-            params.append(_parse_date_to_ns(after))
-        if before:
-            conditions.append("b.start_time_ns < ?")
-            params.append(_parse_date_to_ns(before))
-        if has_topic:
-            conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
-            params.append(has_topic)
-        if min_health is not None:
-            conditions.append("b.health_score >= ?")
-            params.append(min_health)
-        if tag_filter:
-            key, _, value = tag_filter.partition(":")
-            if value:
-                conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ? AND tg.value = ?)")
-                params.extend([key, value])
-            else:
-                conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?)")
-                params.append(key)
-
-        # SAFETY: every entry in `conditions` is a string literal built
-        # from the parameterized branches above; no user input is ever
-        # interpolated into the SQL string itself. All values flow
-        # through the `params` list. Treat `where` as trusted-by-construction.
-        return " AND ".join(conditions) if conditions else "1=1", params
+        given = {"after": after, "before": before, "topic": has_topic, "tag": tag_filter,
+                 "health": None if min_health is None else f">={min_health}"}
+        return _all_of([_bag_filter(name, value) for name, value in given.items() if value is not None])
 
     def _select_bags(
         self, where: str, params: list[Any], limit: int | None, offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Bags matching ``where`` (built here, never user text), newest
         first, each with its topics and tags."""
+        limit = _NO_LIMIT if limit is None else whole_number("limit", limit, 0)
+        offset = whole_number("offset", offset, 0)
         with self._lock:
             rows = self.conn.execute(f"""
                 SELECT * FROM {self._bags} b
                 WHERE {where}
                 ORDER BY b.start_time_ns DESC, b.id
                 LIMIT ? OFFSET ?
-            """, [*params, _NO_LIMIT if limit is None else limit, offset]).fetchall()
+            """, [*params, limit, offset]).fetchall()
 
             cols = [desc[0] for desc in self.conn.description]
             results = []
@@ -925,47 +951,10 @@ class BagIndex:
         A term with a space in it goes in quotes: ``tag:"note:night run"``.
         ``query`` can also be the list of terms, without quotes.
         """
-        conditions = []
-        params: list[Any] = []
-
-        for token in search_terms(query) if isinstance(query, str) else query:
-            if token.startswith("topic:") or token.startswith("has_topic:"):
-                topic = token.split(":", 1)[1]
-                conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
-                params.append(topic)
-            elif token.startswith("health:"):
-                compare = re.fullmatch(r"(>=|<=|>|<|=?)(\d+)", token[7:])
-                if compare is None:
-                    raise ValueError(f"Can't read {token!r}. Write a score from 0 to 100, "
-                                     f"such as health:>80, health:<=50 or health:100.")
-                op, score = compare.groups()
-                conditions.append(f"b.health_score {op or '='} ?")  # one of the five above
-                params.append(int(score))
-            elif token.startswith("tag:"):
-                tag = token[4:]
-                key, _, value = tag.partition(":")
-                if value:
-                    conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ? AND tg.value = ?)")
-                    params.extend([key, value])
-                else:
-                    conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?)")
-                    params.append(key)
-            elif token.startswith("after:"):
-                conditions.append("b.start_time_ns >= ?")
-                params.append(_parse_date_to_ns(token[6:]))
-            elif token.startswith("before:"):
-                conditions.append("b.start_time_ns < ?")
-                params.append(_parse_date_to_ns(token[7:]))
-            elif unknown := re.match(r"([A-Za-z_]{2,}):", token):  # not C:\bags or run_12:30.mcap
-                raise ValueError(f"Unknown filter {unknown[1]!r} in {token!r}. "
-                                 f"Use topic, health, after, before or tag.")
-            else:
-                conditions.append("b.path ILIKE ? ESCAPE '\\'")
-                params.append("%" + re.sub(r"([\\%_])", r"\\\1", token) + "%")  # typed as they are
-
-        # SAFETY: see _list_filters — `conditions` is constructed from string
-        # literals and a whitelisted operator; user input flows through `params`.
-        return self._select_bags(" AND ".join(conditions) if conditions else "1=1", params, limit)
+        where, params = _all_of([
+            _bag_filter(*named) if (named := named_filter(term)) else _in_path(term)
+            for term in (search_terms(query) if isinstance(query, str) else query)])
+        return self._select_bags(where, params, limit)
 
     def count(self) -> int:
         """Return total number of indexed bags."""
@@ -976,6 +965,12 @@ class BagIndex:
         """Every indexed bag's path, by ID."""
         with self._lock:
             return dict(self.conn.execute("SELECT id, path FROM bags ORDER BY id").fetchall())
+
+    def file_state(self, bag_id: int) -> str | None:
+        """``"missing"`` if the bag's file is gone (:func:`is_missing`),
+        ``"changed"`` if it isn't the one that was scanned (:func:`has_changed`), else None."""
+        bag = self.get_bag(bag_id)
+        return None if bag is None else "missing" if is_missing(bag["path"]) else "changed" if has_changed(bag) else None
 
     def missing_bags(self) -> list[dict[str, Any]]:
         """Indexed bags whose file is gone (:func:`is_missing`), with what

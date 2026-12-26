@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from resurrector.core.contract import (
@@ -456,8 +457,8 @@ class TestFrames:
     """The TF frames a contract requires: every one a bag has."""
 
     @staticmethod
-    def _tf(path: Path, **frames: tuple[int, int]) -> Path:
-        """/tf at 100 Hz for 1000 messages; each frame, under ``odom``, in messages ``first <= i < stop``."""
+    def _tf(path: Path, topic: str = "/tf", **frames: tuple[int, int]) -> Path:
+        """``topic`` at 100 Hz for 1000 messages; each frame, under ``odom``, in messages ``first <= i < stop``."""
         from tests.fixtures.ros2_definitions import DEFINITIONS
         from tests.fixtures.typed_bag import write_typed_bag
 
@@ -467,8 +468,8 @@ class TestFrames:
                                   "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}}
 
         kind = ("tf2_msgs/msg/TFMessage", DEFINITIONS["tf2_msgs/msg/TFMessage"])
-        return write_typed_bag(path, {"/tf": kind}, [
-            (i * 10_000_000, "/tf", {"transforms": [transform(n, i) for n, (a, b) in frames.items() if a <= i < b]})
+        return write_typed_bag(path, {topic: kind}, [
+            (i * 10_000_000, topic, {"transforms": [transform(n, i) for n, (a, b) in frames.items() if a <= i < b]})
             for i in range(1000)])
 
     @pytest.mark.parametrize("window", [(0, 1), (499, 500), (500, 501), (520, 1000), (999, 1000)])
@@ -488,6 +489,20 @@ class TestFrames:
         said = [v.message for v in check_contract(bad, infer_contract([good])).violations]
         assert said == ["Required TF frame 'arm' not found", "Required TF frame 'map' not found"]
 
+    def test_transforms_in_a_namespace_are_named(self, tmp_path):
+        """Would catch: a robot's /robot1/tf left out of a contract, or a frame "not found" that is on it, without
+        a word that only /tf and /tf_static are read."""
+        both, alone = (self._tf(tmp_path / f"{topic[1:].replace('/', '_')}.mcap", topic, map=(0, 9))
+                       for topic in ("/tf", "/robot1/tf"))
+        good = infer_contract([both])
+        assert (good.tf_frames, good.notes) == (["map", "odom"], [])
+        other = infer_contract([alone])
+        assert (other.tf_frames, other.notes) == ([], [
+            "The frames on /robot1/tf aren't in the contract: only /tf and /tf_static are read for them."])
+        said = [v.message for v in check_contract(alone, good).violations if v.code == "missing_tf_frame"]
+        assert said == [f"Required TF frame {frame!r} not found on /tf or /tf_static, and /robot1/tf isn't read for frames"
+                        for frame in ("map", "odom")]
+
     def test_a_bag_meets_the_contract_made_of_it(self, tmp_dir):
         """Would catch: frames required that one of the good bags doesn't have,
         when that bag has no /tf at all."""
@@ -503,7 +518,9 @@ def test_a_written_contract_keeps_the_range_of_a_slow_topic(tmp_dir, hz, off, pa
     at 1.5 times its rate pass, and 0.0002 Hz as 0.0 to 0.01."""
     def topic(rate):
         meta = SimpleNamespace(topics=[TopicInfo("/x", "a/msg/B", 100, rate)])
-        return SimpleNamespace(get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [])
+        return SimpleNamespace(
+            get_metadata=lambda: meta, read_through=lambda: None, read_messages=lambda topics: [],
+            usual_interval_ns=lambda topic: 1e9 / rate, intervals_ns=lambda topic: np.full(99, 1e9 / rate))
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr("resurrector.core.contract.parse_bag", lambda p: topic(hz))

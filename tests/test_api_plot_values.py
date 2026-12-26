@@ -20,6 +20,7 @@ from resurrector.ingest.scanner import scan_path
 from resurrector.ingest.parser import parse_bag
 from tests.fixtures.known_values_bag import SPIKY_COUNT, T0, write_known_values_bag
 from tests.fixtures.odd_bags import write_odd_bags
+from tests.fixtures.typed_bag import T0 as TYPED_T0, write_typed_bag
 
 
 @pytest.fixture(scope="module")
@@ -52,6 +53,25 @@ async def _series(client, bag_id, topic, **params):
 
 @pytest.mark.asyncio
 class TestSeriesLayout:
+    async def test_rows_of_two_fields_have_the_times_they_were_recorded_at(self, client, tmp_path):
+        """Would catch: `layout=rows` with the lowest `s` and the lowest `c` of a stretch in one row, at one time."""
+        bag = write_typed_bag(tmp_path / "two.mcap", {"/wave": ("acme/msg/Two", "float64 s\nfloat64 c\n")}, [
+            (i * 10**9 // 200, "/wave", {"s": math.sin(math.pi * i / 20), "c": math.cos(math.pi * i / 20)})
+            for i in range(12_000)])
+        index = BagIndex(os.environ["RESURRECTOR_DB_PATH"])
+        bag_id = index.upsert_bag(next(iter(scan_path(bag))), parse_bag(bag).get_metadata())
+        try:
+            r = await client.get(f"/api/bags/{bag_id}/topics/wave", params={"max_points": 2000})
+        finally:
+            index.remove_bag(bag_id)
+            index.close()
+        rows = r.json()["data"]
+        assert r.json()["downsampled"] and 1000 <= len(rows) <= 2000
+        for row in rows:
+            i = round((row["timestamp_ns"] - TYPED_T0) / 5e6)
+            assert (row["s"], row["c"]) == pytest.approx((math.sin(math.pi * i / 20), math.cos(math.pi * i / 20)), abs=1e-9)
+        assert max(r["s"] for r in rows) == pytest.approx(1) and min(r["c"] for r in rows) == pytest.approx(-1)
+
     async def test_every_point_is_a_recorded_value_at_its_time(self, client, known):
         # Would catch: lows drawn at a bucket's start and highs at its end,
         # so a straight line became stairs and a falling one a sawtooth.

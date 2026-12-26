@@ -503,3 +503,30 @@ class TestPointCloud2:
         assert meta is not None
         out = decode_pointcloud2_xyz(cdr + body, meta)
         assert out is None
+
+
+def test_a_cloud_whose_points_were_cut_short_says_so(tmp_path, monkeypatch):
+    """Would catch: half of a cloud drawn as all of it."""
+    from fastapi.testclient import TestClient
+    from mcap.writer import Writer
+
+    from resurrector.dashboard import api
+
+    whole = _build_pointcloud2(np.ones((100, 3), np.float32))
+    path = tmp_path / "cloud.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="test")
+        channel = w.register_channel("/points", "cdr", w.register_schema("sensor_msgs/msg/PointCloud2", "", b""))
+        w.add_message(channel, 0, whole, 0)
+        w.add_message(channel, 10**9, whole[:-601], 10**9)
+        w.finish()
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    client = TestClient(api.app, base_url="http://localhost")
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).status_code == 200
+    first, second = (client.get("/api/bags/1/scene/pointcloud", params={
+        "topic": "/points", "t_sec": t, "max_points": 40}).json() for t in (0, 1))
+    assert "warning" not in first and (first["n_points"], first["n_recorded"]) == (34, 100)
+    assert (second["n_points"], second["n_recorded"]) == (25, 50)
+    assert second["warning"] == "This message was cut short: 600 of its 1,200 bytes of points are there"

@@ -58,12 +58,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
-from resurrector.core.bag_text import sec_text
+from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
     DAMAGED_PARTS_NAMED,
     ConversionError,
@@ -91,7 +91,7 @@ from resurrector.core.paths import (
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import renamed, safe_names, topic_of_column
+from resurrector.core.topic_names import comma_note, renamed, safe_names, topic_of_column
 from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import SAID, add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
@@ -714,6 +714,42 @@ class _CoreWarnings(logging.Handler):
 _warned: contextvars.ContextVar[_CoreWarnings] = contextvars.ContextVar("resurrector_agent_warnings")
 
 
+class CoreNotes(_CoreWarnings):
+    """The same for a person, on a page: what failed to decode is one line with its count and
+    first error, where the log has two and a tool ``decode_failures``."""
+
+    def __enter__(self) -> CoreNotes:
+        from resurrector.ingest.parser import DECODE_FAILURES
+
+        self.failures: dict[str, list] = {}
+        self._counted = DECODE_FAILURES.set(self.failures)
+        super().__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        from resurrector.ingest.parser import DECODE_FAILURES
+
+        super().__exit__(*exc)
+        DECODE_FAILURES.reset(self._counted)
+
+    def and_of(self, others: Iterable[CoreNotes]) -> CoreNotes:
+        """This one with the ``others``' too, for a result read in parts."""
+        for other in others:
+            for text, start in other._records.items():
+                self._records.setdefault(text, start)
+            for msg_type, (n, error) in other.failures.items():
+                self.failures.setdefault(msg_type, [0, error])[0] += n
+        return self
+
+    def notes(self, result: dict[str, Any]) -> list[str]:
+        return [
+            *(f"{n:,} {'message' if n == 1 else 'messages'} of type {msg_type} failed to decode, so "
+              f"{'it has' if n == 1 else 'they have'} no values here. The first error: {budget.clip(error)}"
+              for msg_type, (n, error) in self.failures.items()),
+            *super().notes({**result, "decode_failures": self.failures}),
+        ]
+
+
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
     """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
     they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed."""
@@ -968,7 +1004,8 @@ def _topic_info(bf: BagFrame, topic: str):
             return t
     data: dict[str, Any] = {}
     budget.put_list(data, "topics", bf.topic_names, 50, "bag_summary(offset=...) lists every topic.")
-    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.", hint="bag_summary lists the topics.", **data)
+    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.{comma_note([topic], bf.topic_names)}",
+                    hint="bag_summary lists the topics.", **data)
 
 
 def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
@@ -1332,26 +1369,10 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
 
 
 def _typical_interval_ns(bf: BagFrame, info) -> float | None:
-    """The topic's median interval over the whole bag, which health_check judges gaps by too:
-    from every message of a small topic, else from a sample of the message index."""
-    from resurrector.ingest.health_check import EXACT_MESSAGES
+    """The topic's median interval over the whole bag, which health_check judges gaps by too."""
+    import statistics
 
-    middle, exact = 0.0, info.message_count <= EXACT_MESSAGES
-    if 2 <= info.message_count and exact:
-        import statistics
-
-        def median(end_ns: int | None = None) -> float:
-            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name], end_time_ns=end_ns))
-            return float(statistics.median([b - a for a, b in zip(times, times[1:])] or [0]))
-
-        try:
-            middle = median()
-        except ImpossibleTimeError as e:  # the caller's window may end before it
-            middle = median(bf.metadata.start_time_ns + sec_to_ns(e.before_sec or 0))
-        except DamagedBagError:  # perhaps outside the caller's window, which then still reads
-            exact = False
-    if not exact:
-        middle = bf._parser.typical_timing().get(info.name, (0.0, 0.0))[0]
+    middle = float(statistics.median(bf._parser.intervals_ns(info.name).tolist() or [0]))
     if middle > 0:
         return middle
     return 1e9 / info.frequency_hz if info.frequency_hz else None
@@ -1527,39 +1548,22 @@ def _slug(text: str) -> str:
 # ---------------------------------------------------------------- tools
 
 
-# find_bags' filters: {key: what its value looks like}.
-_BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:task:pick",
-                "after": "after:2026-01-01", "before": "before:2026-02-01"}
-
-
 def _split_query(query: str) -> tuple[list[str], list[str], list[str]]:
     """find_bags' query as ``(topics, plain text, index filters)``; a filter that
     can't be read is an error, not a listing of every bag."""
-    from resurrector.ingest.indexer import _parse_date_to_ns, search_terms
+    from resurrector.ingest.indexer import BAG_FILTERS, named_filter, search_terms
 
     topics, text, index = [], [], []
     for term in search_terms(query):
-        key, colon, value = term.partition(":")
-        if not colon or "/" in key or "\\" in key or len(key) == 1:  # a path (C:\... too)
-            text.append(term)
-            continue
-        key = "topic" if key == "has_topic" else key
-        problem = None
-        if key not in _BAG_FILTERS:
-            problem = f"Unknown filter {key!r} in {term!r}."
-        elif not value:
-            problem = f"{term!r} has no value."
-        elif key == "health" and not re.fullmatch(r"(>=|<=|>|<|=?)\d+", value):
-            problem = f"Can't read {term!r}: a score is a whole number from 0 to 100."
-        elif key in ("after", "before"):
-            try:
-                _parse_date_to_ns(value)
-            except ValueError as e:
-                problem = str(e)
-        if problem:
-            raise ToolError("invalid_arguments", problem,
-                            hint=f"Filters: {', '.join(_BAG_FILTERS.values())}. Any other word matches the path.")
-        (topics if key == "topic" else index).append(value if key == "topic" else term)
+        try:
+            named = named_filter(term)
+        except ValueError as e:
+            raise ToolError("invalid_arguments", str(e),
+                            hint=f"Filters: {', '.join(BAG_FILTERS.values())}. Any other word matches the path.")
+        if named and named[0] == "topic":
+            topics.append(named[1])
+        else:
+            (index if named else text).append(term)
     return topics, text, index
 
 
@@ -2823,6 +2827,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     ctx = _ctx()
     bf = _open_bag(bag)
     topics = list(dict.fromkeys(topics))
+    for topic in topics:
+        _topic_info(bf, topic)
     if len(topics) < 2:
         raise ToolError("invalid_arguments", "Pass at least two different topics to sync.",
                         hint="bag_summary lists the topics; read_series reads one topic alone.")
@@ -3176,6 +3182,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         rows.append(entry)
     rows.sort(key=lambda r: r["passed"])  # stable: failing first, then as found
 
+    names = short_names(r["bag_path"] for r in rows)
     failed = [r for r in rows if not r["passed"]]
     with_errors = [r for r in rows if r["errors"]]
     broken = [r for r in rows if r.get("contract_violations")]
@@ -3183,7 +3190,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     drift = [i for i in fleet if i["severity"] == "error"]
 
     def some(bags: list[dict]) -> str:
-        return _some([Path(r["bag_path"]).name for r in bags])
+        return _some([names[r["bag_path"]] for r in bags])
 
     reasons = []
     if outside:

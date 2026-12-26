@@ -441,7 +441,7 @@ class TestWithTheRealSDK:
             assert r.exit_code == 0 and note in r.stderr
             assert mark in html.unescape(out.read_text(encoding="utf-8"))
         asked = len(api_stub.requests)
-        r = CliRunner().invoke(app, ["report", str(bag), "-s", "1", "-e", "2", "-o", str(tmp_path / "r.md")])
+        r = CliRunner().invoke(app, ["report", str(bag), "-s", "1", "-e", "2", "-o", str(tmp_path / "r.md"), "--overwrite"])
         assert r.exit_code == 0 and len(api_stub.requests) == asked, "without --llm nothing is sent"
         assert "No AI summary" not in r.stderr + (tmp_path / "r.md").read_text(encoding="utf-8")
 

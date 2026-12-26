@@ -20,6 +20,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -34,10 +35,11 @@ from mcap.records import Channel
 
 from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
-    BagNotFoundError, DamagedBagError, DecodeFailedError, NotABagError, UndecodableTopic, UnreadableBagError,
-    bag_problem,
+    BagNotFoundError, DamagedBagError, DecodeFailedError, ImpossibleTimeError, NotABagError, UndecodableTopic,
+    UnreadableBagError, bag_problem,
 )
 from resurrector.core.paths import user_path
+from resurrector.core.units import sec_to_ns
 from resurrector.ingest import custom_decoders, fast_mcap, ros1msg
 from resurrector.ingest.custom_decoders import load_decoders  # noqa: F401  (re-exported)
 from resurrector.ingest.images import decode_compressed, decode_raw
@@ -285,6 +287,9 @@ class MCAPParser:
         if not self.path.exists():
             raise BagNotFoundError(self.path, "MCAP file")
         self._bodies: dict[str, str] | None = None
+        self._topics: dict[str, TopicInfo] | None = None
+        self._intervals: dict[str, np.ndarray] = {}
+        self._sampled: dict[str, tuple] | None = None
 
     def _bag_bodies(self) -> dict[str, str]:
         """``{"pkg/Type": fields}`` from every ``ros2msg`` definition the bag
@@ -685,6 +690,53 @@ class MCAPParser:
             if not fast_mcap.can_read(summary):
                 return {}
             return fast_mcap.typical_timing(f, summary, start_time_ns, end_time_ns)
+
+    def intervals_ns(self, topic: str) -> np.ndarray:
+        """The intervals between messages of ``topic`` over the whole bag: all of
+        a small topic's, else a sample from the message index, or without one
+        the first of them. Empty where the times don't read."""
+        from resurrector.ingest.health_check import EXACT_MESSAGES
+
+        if topic in self._intervals:
+            return self._intervals[topic]
+
+        def first(end_ns: int | None = None) -> np.ndarray:
+            times = (t for _, t, _ in self.iter_sizes([topic], end_time_ns=end_ns))
+            return np.diff(np.sort(np.fromiter(islice(times, EXACT_MESSAGES), np.int64)))
+
+        found = None
+        if self._whole(topic).message_count > EXACT_MESSAGES:
+            if self._sampled is None:
+                with open(self.path, "rb") as f:
+                    summary = _summary(f, _reader(f))
+                    self._sampled = fast_mcap.sampled_timing(f, summary) if fast_mcap.can_read(summary) else {}
+            found = self._sampled.get(topic, (None,))[0]
+        if found is None:
+            try:
+                found = first()
+            except ImpossibleTimeError as e:  # the times before it still say
+                found = first(self.get_metadata().start_time_ns + sec_to_ns(e.before_sec or 0))
+            except DamagedBagError:
+                found = np.empty(0, np.int64)
+        self._intervals[topic] = found
+        return found
+
+    def usual_interval_ns(self, topic: str) -> float | None:
+        """How long ``topic`` usually takes to its next message: nine in ten of
+        its intervals are no longer. What a silence is measured in. The average
+        rate has the topic's outages in it, and on a topic of several nodes
+        the median is the time from one node's message to the next one's.
+        From the average rate for under ten intervals; None without a rate."""
+        d = np.sort(self.intervals_ns(topic))
+        if len(d) >= 10 and (usual := float(d[int(0.9 * (len(d) - 1))])) > 0:
+            return usual
+        rate = self._whole(topic).frequency_hz
+        return 1e9 / rate if rate else None
+
+    def _whole(self, topic: str) -> TopicInfo:
+        if self._topics is None:
+            self._topics = {t.name: t for t in self.get_metadata().topics}
+        return self._topics[topic]
 
     def iter_rows(
         self,
@@ -1093,17 +1145,20 @@ def _decode_with(
     decoder: DecoderFn | None, msg_type: str, data: bytes, failures: "_FailureLog | None" = None,
 ) -> dict[str, Any]:
     """Decode one message, turning failures into placeholders (see above)."""
-    if len(data) < 4:
-        return {}
-
     if decoder is None:
         logger.debug("No CDR parser for message type '%s' (%d bytes)", msg_type, len(data))
         return {"_unparsed": True, "_msg_type": msg_type, "_raw_size": len(data)}
 
     try:
+        _starts_whole(data)
         return decoder(data)
     except Exception as exc:
         return _decode_failure(msg_type, data, exc, failures)
+
+
+def _starts_whole(data: bytes) -> None:
+    if len(data) < 4:  # also of a type without fields
+        raise CDRDecodeError(f"the message is {len(data)} bytes, and the shortest there is has 4")
 
 
 # Set by a caller that has to report failures itself (an agent never sees the
@@ -1133,10 +1188,8 @@ def _decode_failure(
         seen.setdefault(msg_type, [0, str(exc) or type(exc).__name__])[0] += 1
     if failures is None or failures.first(msg_type, exc):
         logger.warning("CDR parse error for '%s' (%d bytes): %s", msg_type, len(data), exc)
-    if isinstance(exc, (CDRParseError, CDRDecodeError)):
-        return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
-                "_error": str(exc)}
-    return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data)}
+    return {"_parse_error": True, "_msg_type": msg_type, "_raw_size": len(data),
+            "_error": str(exc) or type(exc).__name__}
 
 
 class _FailureLog:
@@ -1284,9 +1337,8 @@ def _row_maker(
 
     if row_fn is not None:
         def make(data: bytes, ts: int) -> dict:
-            if len(data) < 4:
-                return {"timestamp_ns": ts}
             try:
+                _starts_whole(data)
                 return row_fn(data, ts, seen)
             except Exception as exc:
                 _decode_failure(msg_type, data, exc, failures)
@@ -1803,23 +1855,28 @@ def _parse_tf_message(raw_data: bytes) -> dict[str, Any]:
     """
     from resurrector.core.scene import parse_tf_message
 
-    transforms = parse_tf_message(raw_data, is_static=False)
-    return _counted("transforms", [t.to_dict() for t in transforms])
+    return _counted("transforms", [t.to_dict() for t in _read_whole(parse_tf_message, raw_data)])
+
+
+def _read_whole(parse: Callable[..., Any], raw_data: bytes) -> Any:
+    """``parse(raw_data)``. A viewer can draw what is there of a message that
+    ends early; in a table it is one that failed to decode."""
+    try:
+        return parse(raw_data, strict=True)
+    except (struct.error, IndexError, ValueError) as e:
+        raise CDRDecodeError(f"the message ends before its fields do, after {len(raw_data)} bytes") from e
 
 
 def _parse_marker(raw_data: bytes) -> dict[str, Any]:
     """Parse a single visualization_msgs/Marker into the message dict."""
     from resurrector.core.scene import parse_marker
-    m = parse_marker(raw_data)
-    if m is None:
-        return {"_parse_error": True, "_msg_type": "visualization_msgs/msg/Marker"}
-    return {"marker": m.to_dict()}
+    return {"marker": _read_whole(parse_marker, raw_data).to_dict()}
 
 
 def _parse_marker_array(raw_data: bytes) -> dict[str, Any]:
     """Parse a visualization_msgs/MarkerArray into the message dict."""
     from resurrector.core.scene import parse_marker_array
-    return _counted("markers", [m.to_dict() for m in parse_marker_array(raw_data)])
+    return _counted("markers", [m.to_dict() for m in _read_whole(parse_marker_array, raw_data)])
 
 
 def _parse_pointcloud2(raw_data: bytes) -> dict[str, Any]:
@@ -1834,7 +1891,7 @@ def _parse_pointcloud2(raw_data: bytes) -> dict[str, Any]:
 
     meta = parse_pointcloud2_meta(raw_data)
     if meta is None:
-        return {"_parse_error": True, "_msg_type": "sensor_msgs/msg/PointCloud2"}
+        raise CDRDecodeError(f"the message ends before its fields do, after {len(raw_data)} bytes")
     if meta.is_dense is None and isinstance(raw_data, _Head):  # it comes after the points
         dense = raw_data.byte(meta.data_offset + meta.data_length)
         meta.is_dense = bool(dense[0]) if dense else None

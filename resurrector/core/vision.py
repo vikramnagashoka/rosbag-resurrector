@@ -14,6 +14,7 @@ import json
 import logging
 import tempfile
 import threading
+import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ from resurrector.core.bag_text import sec_text
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
-from resurrector.core.units import number, sec_to_ns
+from resurrector.core.units import number, sec_to_ns, whole_number
 from resurrector.ingest.images import to_display
 
 if TYPE_CHECKING:
@@ -281,6 +282,8 @@ class CLIPEmbedder:
             return
         except (OSError, ValueError, TypeError) as e:  # TypeError: before sentence-transformers 2.7
             logger.info("CLIP model not loaded from the local cache: %s", e)
+        if not _hub_answers():
+            raise ClipModelError(self.model_name)
         try:
             self._model = SentenceTransformer(self.model_name, device=self.device)
         except Exception as e:
@@ -309,6 +312,31 @@ class CLIPEmbedder:
         """Embed a text query. Returns float32 array of shape (EMBEDDING_DIM,)."""
         self._ensure_loaded()
         return self._model.encode(text, convert_to_numpy=True).astype(np.float32).flatten()
+
+
+def _hub_answers(within_sec: float = 15.0) -> bool:
+    """Whether the Hugging Face hub says anything at all, be it an error.
+
+    Behind a firewall that drops packets the hub client waits and tries again
+    for every file of a model, which took over 15 minutes to end in "no".
+    """
+    from huggingface_hub import constants
+
+    if constants.HF_HUB_OFFLINE:
+        return True  # the client asks nothing, and says so itself
+    answered = threading.Event()
+
+    def ask() -> None:
+        try:
+            urllib.request.urlopen(constants.ENDPOINT, timeout=within_sec).close()
+        except Exception as e:
+            if isinstance(getattr(e, "reason", e), TimeoutError):
+                return
+        answered.set()
+
+    # A thread, as the timeout is for each of the hub's addresses and leaves out the name lookup.
+    threading.Thread(target=ask, daemon=True).start()
+    return answered.wait(within_sec)
 
 
 # One model for a server that searches now and then (the dashboard): loading it
@@ -422,8 +450,7 @@ class FrameSearchEngine:
         from resurrector.core.bag_frame import BagFrame
 
         sampler = FrameSampler(target_hz=sample_hz)  # refuses a bad rate before anything is read
-        if batch_size < 1:
-            raise ValueError(f"The batch size must be at least 1, not {batch_size}.")
+        batch_size = whole_number("batch_size", batch_size)
         bf = BagFrame(bag_path)
         times = {t.name: (t.first_time_ns, t.last_time_ns) for t in bf.topics if bf[t.name].is_image_topic}
         cameras = list(times)
@@ -493,6 +520,7 @@ class FrameSearchEngine:
         ``.total`` on the returned list is how many frames reached
         ``min_similarity``.
         """
+        top_k = whole_number("top_k", top_k)
         query_emb = self._get_embedder().embed_text(query)
         rows = self._index.search_embeddings(
             query_embedding=query_emb.tolist(),
@@ -533,7 +561,7 @@ class FrameSearchEngine:
         Sorted by average similarity. ``.total`` on the returned list is how
         many clips there were.
         """
-        max_gap_ns = sec_to_ns(number("clip_duration_sec", clip_duration_sec))
+        max_gap_ns, top_k = sec_to_ns(number("clip_duration_sec", clip_duration_sec)), whole_number("top_k", top_k)
         query_emb = self._get_embedder().embed_text(query)
         rows = self._index.search_clips(
             query_embedding=query_emb.tolist(), max_gap_ns=max_gap_ns, top_k=top_k,

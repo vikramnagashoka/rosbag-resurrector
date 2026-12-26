@@ -245,7 +245,7 @@ def window_activity(bf, start_sec: float, end_sec: float):
         if ti.name not in seen:
             continue
         count, latest, silence, since, earliest = seen[ti.name]
-        interval = 1e9 / ti.frequency_hz if ti.frequency_hz else 0.0
+        interval = bf._parser.usual_interval_ns(ti.name) or 0.0  # an outage elsewhere in the bag isn't part of it
         # Each message counts for the time up to the next one. Without that a
         # 1 Hz topic has two messages in the bag's last second. Half a step of
         # jitter at the window's edges is no silence.

@@ -794,7 +794,7 @@ class TestLibraryMessages:
         from resurrector.ingest import convert
         from resurrector.ingest.parser import parse_bag
         bag = tmp_path / "run 1.bag"
-        bag.write_bytes(b"")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
         monkeypatch.setattr(convert.shutil, "which", lambda name: None)
         monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # not importable
         with pytest.raises(NotImplementedError) as ei:

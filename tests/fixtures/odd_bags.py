@@ -107,12 +107,16 @@ def _marker(n: int, kind: int, frame: str, xyz: tuple, scale: tuple, **more) -> 
             "color": {"r": 1.0, "g": 0.6, "b": 0.1, "a": 1.0}, **more}
 
 
+def _cloud(points: bytes) -> dict:
+    return {"header": _in("lidar"), "height": 1, "width": len(points) // 12, "is_bigendian": False, "point_step": 12,
+            "row_step": len(points), "data": points, "is_dense": True,
+            "fields": [{"name": axis, "offset": 4 * i, "datatype": 7, "count": 1} for i, axis in enumerate("xyz")]}
+
+
 def _robot_scene() -> list[tuple]:
     turn = math.sqrt(0.5)
     wall = b"".join(struct.pack("<3f", 2.0, y / 10, z / 10) for y in range(-10, 11) for z in range(11))
-    cloud = {"header": _in("lidar"), "height": 1, "width": len(wall) // 12, "is_bigendian": False, "point_step": 12,
-             "row_step": len(wall), "data": wall, "is_dense": True,
-             "fields": [{"name": axis, "offset": 4 * i, "datatype": 7, "count": 1} for i, axis in enumerate("xyz")]}
+    cloud = _cloud(wall)
     line = [{"x": float(i), "y": 0.0, "z": 0.0} for i in range(4)]
     markers = {"markers": [
         _marker(0, 3, "map", (21.0, -1.0, 0.5), (0.2, 0.2, 1.0)),       # a post
@@ -133,9 +137,7 @@ def _robot_scene() -> list[tuple]:
 
 
 def _slow_scene() -> list[tuple]:
-    cloud = {"header": _in("lidar"), "height": 1, "width": 3, "is_bigendian": False, "point_step": 12, "row_step": 36,
-             "data": struct.pack("<9f", 1, 0, 0, 1, 0.5, 0, 1, 0, 0.5), "is_dense": True,
-             "fields": [{"name": axis, "offset": 4 * i, "datatype": 7, "count": 1} for i, axis in enumerate("xyz")]}
+    cloud = _cloud(struct.pack("<9f", 1, 0, 0, 1, 0.5, 0, 1, 0, 0.5))
     rows = [(0, "/tf_static", "tf", {"transforms": [_edge("base", "lidar", (0.0, 0.0, 1.0)),
                                                     _edge("an_island", "rock", (0.0, 1.0, 0.0))]})]
     for i in range(101):
@@ -211,6 +213,11 @@ def write_odd_bags(folder: Path) -> None:
         "robot_scene": _robot_scene(),
         "slow_scene": _slow_scene(),
         "marker_shapes": _marker_shapes(),
+        # /a_cam and /a_cloud, first in every list, have no message.
+        "quiet_first": sorted([(i * 1_000_000_000, "/b_cam", "image", _picture("red")) for i in range(3)]
+                              + [(i * 1_000_000_000, "/b_cloud", "cloud", _cloud(struct.pack("<3f", 1, 2, 3) * 30_000)) for i in range(3)]
+                              + [(i * 100_000_000, "/wide", "wide", {f"f{n:02}": float(i * n) for n in range(45)})
+                                 for i in range(21)], key=lambda row: row[0]),
         "many_fields": [row for i in range(101) for row in (
             (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),
             (i * 100_000_000, "/encoder", "i64", 2**53 + i),
@@ -223,6 +230,7 @@ def write_odd_bags(folder: Path) -> None:
                 "f64": w.register_msgdef("std_msgs/msg/Float64", "float64 data"),
                 "i64": w.register_msgdef("std_msgs/msg/Int64", "int64 data"),
                 "many": w.register_msgdef("acme_msgs/msg/Many", "\n".join(f"float64 q{n:02}" for n in range(14))),
+                "wide": w.register_msgdef("acme_msgs/msg/Wide", "\n".join(f"float64 f{n:02}" for n in range(45))),
                 "text": w.register_msgdef("std_msgs/msg/String", "string data"),
                 "fix": w.register_msgdef("acme_msgs/msg/Fix", _FIX),
                 "image": w.register_msgdef("sensor_msgs/msg/CompressedImage", _IMAGE),
@@ -233,9 +241,9 @@ def write_odd_bags(folder: Path) -> None:
             for t, topic, schema, data in rows:
                 message = data if isinstance(data, dict) else {"data": data}
                 w.write_message(topic, schemas[schema], message, log_time=T0 + t, publish_time=T0 + t)
-            if name == "hard_numbers":
-                for topic, schema in (("/quiet", "f64"), ("/quiet_too", "f64"), ("/dark", "image")):
-                    w._writer.register_channel(topic=topic, message_encoding="cdr", schema_id=schemas[schema].id)
+            for topic, schema in {"hard_numbers": (("/quiet", "f64"), ("/quiet_too", "f64"), ("/dark", "image")),
+                                  "quiet_first": (("/a_cam", "image"), ("/a_cloud", "cloud"))}.get(name, ()):
+                w._writer.register_channel(topic=topic, message_encoding="cdr", schema_id=schemas[schema].id)
             w.finish()
 
 

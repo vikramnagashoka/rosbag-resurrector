@@ -320,9 +320,9 @@ def _core_notes():
     """Collects what the core warns about in the block (rounded numbers, a
     bag modified since its version was made): ``notes(result)`` has what
     ``result`` doesn't say already. The page can't see the server's log."""
-    from resurrector.agent.tools import _CoreWarnings
+    from resurrector.agent.tools import CoreNotes
 
-    return _CoreWarnings()
+    return CoreNotes()
 
 
 def _export_leftovers(
@@ -603,7 +603,7 @@ def list_bags(
     after: str | None = None,
     before: str | None = None,
     has_topic: str | None = None,
-    min_health: int | None = None,
+    min_health: int | None = Query(default=None, ge=0, le=100),
     limit: int | None = Query(
         default=None, ge=1, le=10**9, description="Return at most this many. Default: every match."),
     offset: int = Query(default=0, ge=0, le=10**9),
@@ -985,14 +985,16 @@ def get_topic_data(
     if layout == "series":
         from resurrector.core.streaming import series_of_view
 
-        def read(start: float | None, end: float | None) -> tuple[int, dict, dict, list[str]]:
+        def read(start: float | None, end: float | None) -> tuple[int, dict, dict, list[str], Any]:
             view = _topic_view(bf, topic_name, start, end)
-            lines = series_json(
-                series_of_view(view, max_points=max_points, **bag_range), bag_range["bag_start_ns"])
+            with _core_notes() as said:
+                lines = series_json(
+                    series_of_view(view, max_points=max_points, **bag_range), bag_range["bag_start_ns"])
             left_out = view.left_out_fields()  # after the read that finds them
-            return view.message_count, lines, left_out, _text_fields(view)
+            return view.message_count, lines, left_out, _text_fields(view, scan=bool(said.failures)), said
 
         parts, damaged = _around_damage(read, start_sec, end_sec)
+        whole, *others = [said for *_, said in parts]
         response = {
             "topic": topic_name,
             "total": sum(n for n, *_ in parts),
@@ -1001,11 +1003,12 @@ def get_topic_data(
             **_topic_extent(bf, topic_name),
             "reach_sec": _reach_ns(bf[topic_name]) / 1e9,
             "series": joined_series([lines for _, lines, *_ in parts]),
-            "left_out": {name: holds for _, _, fields, _ in parts for name, holds in fields.items()},
-            "text": next((text for *_, text in parts if text), []),
+            "left_out": {name: holds for _, _, fields, *_ in parts for name, holds in fields.items()},
+            "text": next((text for *_, text, _ in parts if text), []),
             "damaged": damaged,
             "file": file,
         }
+        response["notes"] = whole.and_of(others).notes(response)
         set_topic_cache(cache_key, response)
         return JSONResponse(response)
 
@@ -1021,9 +1024,10 @@ def get_topic_data(
         from resurrector.core.streaming import (
             stream_bucketed_minmax_from_view,
         )
-        df = stream_bucketed_minmax_from_view(
-            view, num_buckets=max(1, max_points // 2), **bag_range,
-        )
+        with _core_notes() as said:
+            df = stream_bucketed_minmax_from_view(
+                view, num_buckets=max(1, max_points // 2), **bag_range,
+            )
         response = {
             "topic": topic_name,
             "total": total,
@@ -1032,36 +1036,21 @@ def get_topic_data(
             "columns": df.columns,
             "data": df.to_dicts(),
             "exact": exact_integers(df),
+            "notes": said.notes({}),
         }
         set_topic_cache(cache_key, response)
         return response
     else:
-        # Paginated mode — collect the requested page via iter_chunks
-        # so we never materialize beyond the page size. A plot whose
+        # Paginated mode: never more than the page in memory. A plot whose
         # messages all fit in max_points is one page.
         if max_points is not None:
             offset, limit = 0, max_points
-        collected: list[pl.DataFrame] = []
-        rows_collected = 0
-        rows_skipped = 0
-        for chunk in view.iter_chunks(chunk_size=max(1000, limit)):
-            if chunk.height == 0:
-                continue
-            if rows_skipped + chunk.height <= offset:
-                rows_skipped += chunk.height
-                continue
-            # The page intersects this chunk — slice into it.
-            start_in_chunk = max(0, offset - rows_skipped)
-            take = min(chunk.height - start_in_chunk, limit - rows_collected)
-            collected.append(chunk.slice(start_in_chunk, take))
-            rows_collected += take
-            rows_skipped += chunk.height
-            if rows_collected >= limit:
-                break
-        df = (
-            concat_chunks(collected)
-            if collected else pl.DataFrame({"timestamp_ns": []})
-        )
+        with _core_notes() as said:
+            df = view._page(offset, limit)  # noqa: SLF001
+        # The same columns on every page, also on one where nothing decodes.
+        columns = {**_first_columns(view, scan=bool(said.failures)), **df.schema}
+        df = pl.DataFrame([df[c] if c in df.columns else pl.Series(c, [None] * df.height, kind)
+                           for c, kind in columns.items()])
         return {
             "topic": topic_name,
             "total": total,
@@ -1072,6 +1061,7 @@ def get_topic_data(
             "data": df.to_dicts(),
             "exact": exact_integers(df),
             "t_sec": bag_seconds(df["timestamp_ns"], bag_range["bag_start_ns"]).tolist(),
+            "notes": said.notes({}),
         }
 
 
@@ -1103,13 +1093,30 @@ def _around_damage(
     return parts, damaged
 
 
-def _text_fields(view) -> list[str]:
-    """The topic's fields that hold text, by its first message. Not the frame
-    names, which nearly every topic has."""
-    first = next((chunk for chunk in view.iter_chunks(chunk_size=1) if chunk.height), None)
-    if first is None:
-        return []
-    return [name for name, kind in first.schema.items() if kind == pl.String and not name.endswith("frame_id")]
+def _first_columns(view, scan: bool = True) -> dict[str, pl.DataType]:
+    """The columns of the topic's first message, or with ``scan`` of its
+    first that decodes: ``timestamp_ns`` alone when none does."""
+    from resurrector.core.streaming import quietly
+
+    schema: dict[str, pl.DataType] = {"timestamp_ns": pl.Int64}
+    try:
+        for rows in (1, 1000) if scan else (1,):
+            for chunk in quietly(view.iter_chunks(chunk_size=rows)):
+                schema = dict(chunk.schema)
+                if len(schema) > 1 or rows == 1:
+                    break
+            if len(schema) > 1:
+                break
+    except (DecodeFailedError, DamagedBagError):
+        pass  # what was read already said so
+    return schema
+
+
+def _text_fields(view, scan: bool) -> list[str]:
+    """The topic's fields that hold text. Not the frame names, which nearly
+    every topic has."""
+    return [name for name, kind in _first_columns(view, scan).items()
+            if kind == pl.String and not name.endswith("frame_id")]
 
 
 def _topic_view(bf, topic: str, start_sec: float | None = None, end_sec: float | None = None):
@@ -1233,7 +1240,8 @@ def get_topic_stats(
 
     bf = BagFrame(bag["path"])
     view = _topic_view(bf, topic, start_sec, end_sec)
-    messages, stats = stream_field_stats(view.iter_chunks())
+    with _core_notes() as said:
+        messages, stats = stream_field_stats(view.iter_chunks())
     response = {
         "topic": topic,
         "messages": messages,
@@ -1255,6 +1263,7 @@ def get_topic_stats(
             }
             for name, s in stats.items()
         ],
+        "notes": said.notes({}),
     }
     set_topic_cache(cache_key, response)
     return response
@@ -2244,12 +2253,22 @@ def search_frames_api(
     except ClipModelError as e:
         raise HTTPException(503, {"kind": "clip_model_unavailable", "message": str(e)})
 
+    opened = _get_index()  # once, not for each bag
+    try:
+        bags = filter(None, map(opened.get_bag, {r.bag_id for r in results}))
+        listed = {bag["id"]: bag for bag in _for_page(opened, list(bags))}
+    finally:
+        opened.close()
+
     def where(r: Any, frame_index: int) -> dict[str, Any]:
         from urllib.parse import quote
+        bag = listed.get(r.bag_id, {})
         return {
             "bag_id": r.bag_id,
             "bag_path": r.bag_path,
-            "bag_name": Path(r.bag_path).name,
+            "bag_name": bag.get("label", Path(r.bag_path).name),
+            "missing": bag.get("missing", True),
+            "changed": bag.get("changed", False),
             "topic": r.topic,
             "thumbnail_url": f"/api/bags/{r.bag_id}/topics/{quote(r.topic)}/frame/{frame_index}?width=320",
         }
@@ -2311,22 +2330,21 @@ def get_search_index_status() -> dict[str, Any]:
         counts = index.frame_embedding_counts()
         indexed: list[dict[str, Any]] = []
         unindexed: list[dict[str, Any]] = []
-        rows = index.conn.execute("SELECT id, path FROM bags ORDER BY path").fetchall()
-        for bag_id, path in rows:
-            done = counts.get(bag_id, {})
-            cameras = _camera_topics(index._get_topics(bag_id))
+        for bag in sorted(_for_page(index, index.list_bags(limit=None)), key=lambda b: b["path"]):
+            done = counts.get(bag["id"], {})
+            cameras = _camera_topics(bag["topics"])
             missing = [t for t in cameras if t not in done]
             entry = {
-                "bag_id": bag_id,
-                "name": Path(path).name,
-                "path": path,
+                "bag_id": bag["id"],
+                "name": bag["label"],
+                "path": bag["path"],
                 "image_topics": cameras,
                 "missing_topics": missing,
                 "frame_count": sum(done.values()),
             }
             if done:
                 indexed.append(entry)
-            if missing:
+            if missing and not bag["missing"]:  # index-frames needs the file
                 unindexed.append(entry)
             # Bags with no image topics aren't surfaced — nothing to index.
 
@@ -3376,15 +3394,16 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
     # expressions need the whole column, so this can't stream; big topics
     # are refused with what to do instead.
     try:
-        df = view.to_polars()
+        with _core_notes() as said:
+            df = view.to_polars()
     except LargeTopicError as e:
         raise HTTPException(
             413,
             f"Transform preview is only supported for topics under "
             f"{e.threshold:,} messages. {e.topic_name!r} has "
-            f"{e.message_count:,}. For larger topics, use "
-            f"bf[{e.topic_name!r}].iter_chunks() and apply_transform "
-            f"per chunk in a notebook.",
+            f"{e.message_count:,}. In Python, "
+            f"apply_transform(bf[{e.topic_name!r}].to_polars(force=True), ...) gives the whole "
+            f"result, with all of the topic in memory. Chunk by chunk it would start again in each.",
         )
 
     label = "result"
@@ -3406,6 +3425,7 @@ def preview_transform_api(payload: dict[str, Any]) -> dict[str, Any]:
         "topic": topic, "label": label, "total": df.height,
         "recorded": any(df[c].equals(result) for c in df.columns
                         if df[c].dtype == result.dtype or df[c].dtype.is_integer() and result.dtype.is_integer()),
+        "notes": said.notes({}),
     }
     start_ns = int(bf.metadata.start_time_ns or 0)
     # An aggregate (a mean, a count) is one value for the topic, not a line.
@@ -3502,6 +3522,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     from resurrector.core.cross_bag import (
         align_bags_by_offset, difference_of_bags, series_of_bags, unique_labels,
     )
+    from resurrector.ingest.parser import peeking
 
     payload = fields(payload, "bag_ids", "topic", "offsets_sec", "labels", "max_points_per_bag", "layout", "diff")
     bag_ids = payload.get("bag_ids")
@@ -3549,13 +3570,26 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         resolved_labels = unique_labels(paths, extension=True)
 
+    notes = []
+
+    def of_each_bag(read) -> list[Any]:
+        """``read([path], [offset], [label])`` of each, its notes under its name."""
+        got = []
+        for path, offset, label in zip(paths, offsets_sec or [0.0] * len(paths), resolved_labels):
+            with _core_notes() as said:
+                got.append(read([path], [offset], [label]))
+            notes.extend(n if n.startswith(label) else f"{label}: {n}" for n in said.notes({}))
+        return got
+
     try:
         if layout == "series":
-            bags = series_of_bags(paths, str(topic), offsets_sec, max_points_per_bag)
+            bags = [line for [line] in of_each_bag(
+                lambda path, offset, _: series_of_bags(path, topic, offset, max_points_per_bag))]
             extra = {}
             if diff:
-                t, v = difference_of_bags(
-                    *paths, str(topic), str(diff), tuple(offsets_sec or (0.0, 0.0)), max_points_per_bag)
+                with peeking():  # the same messages again
+                    t, v = difference_of_bags(
+                        *paths, topic, diff, tuple(offsets_sec or (0.0, 0.0)), max_points_per_bag)
                 extra["diff"] = {"column": diff, "t": t.tolist(), "v": json_floats(v)}
             return JSONResponse({
                 **extra,
@@ -3563,16 +3597,15 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
                 "bag_ids": bag_ids,
                 "labels": resolved_labels,
                 "series": [
-                    series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset in bags
+                    series_json(lines, start_ns, shift_sec=offset) for lines, start_ns, offset, _ in bags
                 ],
+                "totals": [n for *_, n in bags],
+                "downsampled": [n > max(4, max_points_per_bag) for *_, n in bags],
+                "notes": notes,
             })
-        df = align_bags_by_offset(
-            paths,
-            topic=str(topic),
-            offsets_sec=offsets_sec,
-            labels=resolved_labels,
-            max_points_per_bag=max_points_per_bag,
-        )
+        tables = of_each_bag(lambda path, offset, label: align_bags_by_offset(
+            path, topic, offset, label, max_points_per_bag))
+        df = concat_chunks([t for t in tables if t.height] or tables[:1])
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers say which topic or bag, and why
     except ValueError as e:
@@ -3583,6 +3616,7 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
         "labels": resolved_labels,
         "columns": df.columns,
         "data": df.to_dicts(),
+        "notes": notes,
     }
 
 
@@ -3639,7 +3673,7 @@ def _transforms_at(bf, time_ns: int) -> dict[str, Any]:
         while len(_TRANSFORM_LOGS) > 4:
             _TRANSFORM_LOGS.popitem(last=False)
     try:
-        return log.at(time_ns).to_dict(time_ns)
+        return {**log.at(time_ns).to_dict(time_ns), "left_out": log.left_out}
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 
@@ -3662,7 +3696,8 @@ def get_scene_tf_tree(
 
     Returns frames, root frames, and one resolved transform per known
     edge: the latest recorded by then. ``ignored`` counts, for each child
-    frame, the ones left out for NaN or infinite numbers. The time defaults
+    frame, the ones left out for NaN or infinite numbers, and ``left_out``
+    names the topics that aren't read, like ``/robot1/tf``. The time defaults
     to the bag's end. Pass ``t_sec`` (seconds from the bag's start) or
     ``time_ns`` for time-anchored scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
     empty tree (200 OK).
@@ -3689,12 +3724,13 @@ def get_scene_pointcloud(
     ``time_ns``, or the first message if unspecified. Decimates to at most ``max_points`` to keep wire size
     bounded — a 200k-point sweep at ~12 bytes/point is already 2.4 MB.
 
-    Returns ``{frame_id, time_ns, t_sec, transforms, n_points, points: [[x,y,z],...]}``;
+    Returns ``{frame_id, time_ns, t_sec, transforms, n_points, n_recorded, points: [[x,y,z],...]}``;
+    ``n_recorded`` is how many the message has, ``n_points`` how many of them are here;
     ``transforms`` is what ``/scene/tf-tree`` gives for the message's own time.
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
-    from resurrector.core.scene import decode_pointcloud2_xyz, pointcloud2_meta_from_fields
+    from resurrector.core.scene import decode_pointcloud2_xyz, pointcloud2_meta_from_fields, thinned
 
     bf = BagFrame(bag["path"])
     kind = next((ti.message_type for ti in bf.metadata.topics if ti.name == topic), None)
@@ -3710,24 +3746,29 @@ def get_scene_pointcloud(
         meta = pointcloud2_meta_from_fields(msg.data)
     except KeyError:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a PointCloud2")
-    pts = decode_pointcloud2_xyz(
-        msg.raw_data, meta, max_points=max_points,
-    )
-    if pts is None:
+    cloud = decode_pointcloud2_xyz(msg.raw_data, meta)
+    if cloud is None:
         return {
             "frame_id": meta.frame_id,
             "time_ns": msg.timestamp_ns,
             **_transforms_then(bf, msg),
             "n_points": 0,
+            "n_recorded": 0,
             "points": [],
             "warning": "No xyz float32 fields found — non-standard layout",
         }
+    pts = thinned(cloud, max_points)
+    there = max(0, len(msg.raw_data) - meta.data_offset)
+    cut = {} if there >= meta.data_length else {
+        "warning": f"This message was cut short: {there:,} of its {meta.data_length:,} bytes of points are there"}
     return {
         "frame_id": meta.frame_id,
         "time_ns": msg.timestamp_ns,
         **_transforms_then(bf, msg),
-        "n_points": int(pts.shape[0]),
+        "n_points": len(pts),
+        "n_recorded": len(cloud),
         "points": pts.tolist(),
+        **cut,
     }
 
 
@@ -3737,7 +3778,7 @@ def list_scene_topics(bag_id: int) -> dict[str, Any]:
 
     Returns ``{tf, tf_static, pointclouds, images, markers}`` lists so
     the frontend can show only the topics the viewer can actually
-    consume.
+    consume, and ``silent``, those of them without a message.
     """
     from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES
 
@@ -3760,6 +3801,8 @@ def list_scene_topics(bag_id: int) -> dict[str, Any]:
             out["images"].append(name)
         elif mtype.endswith(_MARKER_TYPES):
             out["markers"].append(name)
+    listed = {name for names in out.values() for name in names}
+    out["silent"] = [t["name"] for t in topics if t["name"] in listed and not t["message_count"]]
     return out
 
 

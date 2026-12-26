@@ -113,6 +113,9 @@ DEFAULT_FPS = 30
 # the frame name is text. README says so, so nothing names it as left out.
 _HEADER = ("header.stamp_sec", "header.stamp_nsec", "header.frame_id")
 
+# PX4 messages have no header: their own times are fields of this name.
+_OWN_TIME = re.compile(r"(^|\.)timestamp(_\w+)?$")
+
 # What a stamp cut to whole nanoseconds or microseconds can be early by.
 _STAMP_ROUNDING_NS = 1_000
 
@@ -264,23 +267,25 @@ def build_grid(start_ns: int, end_ns: int, fps: int) -> np.ndarray:
     return start_ns + np.round(np.arange(n) * step).astype(np.int64)
 
 
+def _is_stamp(name: str, dtype: pl.DataType) -> bool:
+    return name.endswith(_HEADER) or dtype.is_integer() and bool(_OWN_TIME.search(name))
+
+
 def numeric_columns(schema: pl.Schema) -> list[str]:
     """Signal columns of a topic chunk: numeric, not timestamps/bookkeeping."""
     return [
         name for name, dtype in schema.items()
-        if name != "timestamp_ns"
-        and (dtype.is_numeric() or dtype == pl.Boolean)
-        and not name.endswith(_HEADER)
+        if (dtype.is_numeric() or dtype == pl.Boolean) and not _is_stamp(name, dtype)
     ]
 
 
 def other_columns(schema: pl.Schema) -> dict[str, str]:
     """``{column: what it holds}`` for the data in a topic chunk that a frame
     has no place for."""
-    known = {"timestamp_ns", *numeric_columns(schema)}
+    known = numeric_columns(schema)
     return {
         name: "text" if dtype == pl.String else str(dtype) for name, dtype in schema.items()
-        if name not in known and dtype != pl.Null and not name.endswith(_HEADER)
+        if name not in known and dtype != pl.Null and not _is_stamp(name, dtype)
     }
 
 
@@ -976,7 +981,7 @@ def write_lerobot(
     ``on_bag`` is called before each episode is encoded, with its number,
     how many there are, and the bag's name. A bag with no messages on its
     topics is left out, with a warning, if there are others."""
-    from resurrector.core.export import bag_label, check_fps
+    from resurrector.core.export import check_fps, episode_names
 
     LeRobotDataset = import_lerobot_dataset()
 
@@ -986,9 +991,7 @@ def write_lerobot(
 
     dataset = None
     total_frames = 0
-    names = [Path(bag_label(bf)).name for bf, _ in episodes]
-    if len(set(names)) < len(names):
-        names = [str(bag_label(bf)) for bf, _ in episodes]
+    names = episode_names(episodes)
     # Every bag is read and compared before the first is encoded: with
     # video, encoding takes minutes per bag.
     with tempfile.TemporaryDirectory(prefix="resurrector-lerobot-", ignore_cleanup_errors=True) as spill:

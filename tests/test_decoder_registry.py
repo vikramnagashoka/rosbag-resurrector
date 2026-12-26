@@ -171,12 +171,11 @@ class TestDecoderErrors:
         assert result["_msg_type"] == "never/registered/Type"
         assert result["_raw_size"] == 7
 
-    def test_too_short_payload_returns_empty(self):
-        # < 4 bytes can't have a CDR header
-        result = _parse_cdr_message("anything", b"")
-        assert result == {}
-        result = _parse_cdr_message("anything", b"\x00")
-        assert result == {}
+    @pytest.mark.parametrize("data", [b"", b"\x00"])
+    def test_too_short_a_payload_is_a_failure(self, data):
+        """Would catch: a message under 4 bytes, which can't have a CDR header, read as one without fields."""
+        assert _parse_cdr_message("sensor_msgs/msg/Imu", data)["_parse_error"]
+        assert "_unparsed" in _parse_cdr_message("anything", data)
 
 
 # ---------------------------------------------------------------------------

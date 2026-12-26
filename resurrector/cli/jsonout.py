@@ -89,7 +89,8 @@ def json_option(help: str):
     """The ``--json`` option every command shares (see :func:`emit_json`)."""
     return typer.Option(
         "--json", callback=_json_dest, readable=False,  # os.access says no to /dev/stdout on a pipe
-        help=f"{help} Pass - to print the JSON on stdout, with everything else on stderr. "
+        help=f"{help} An earlier file there is replaced. Pass - to print the JSON on stdout, "
+             "with everything else on stderr. "
              "e.g. --json -",
     )
 
