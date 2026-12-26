@@ -1394,7 +1394,7 @@ def warn_unused(
     if sync and format == "lerobot":
         unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
     elif sync and not synced:
-        unused += [f"{name} only applies with sync=True" for name in sync_settings]
+        unused += [f"{name} only applies with sync" for name in sync_settings]
     elif sync and n_topics == 1:  # with none, the export fails and says that
         unused.append("sync needs two topics or more")
     elif sync and version_bags:

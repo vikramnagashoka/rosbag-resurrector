@@ -410,7 +410,6 @@ def scan(
     the dashboard's search, run `resurrector index-frames <path>` after it.
     """
     _setup_logging(verbose, log_file)
-    import duckdb
 
     from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_bag
@@ -1171,6 +1170,15 @@ def export(
              "sync_method if --preset is set. Ignored for lerobot, which "
              "always resamples onto its fps grid. e.g. --sync nearest",
     )] = None,
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
+        help="With --sync or a preset that syncs: the largest time difference that counts as a match, in "
+             "milliseconds. Default: 50 for nearest, no limit for the others. "
+             "e.g. --sync-tolerance-ms 20",
+    )] = None,
+    sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
+        help="With --sync or a preset that syncs: the topic whose messages are the rows. Default: the one "
+             "with the most messages. e.g. --sync-anchor /camera/rgb",
+    )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this rate in Hz before writing. Overrides the "
              "preset's downsample_hz if --preset is set. For lerobot this is "
@@ -1264,7 +1272,7 @@ def export(
           resurrector export bag.mcap --preset lerobot --downsample 60 \\
               -o ./lerobot_60hz
     """
-    from resurrector.core.export import PRESETS, ExportError
+    from resurrector.core.export import PRESETS
 
     # --list-presets short-circuits to a table dump and exits
     if list_presets_flag and json_output is not None:
@@ -1371,6 +1379,8 @@ def export(
                             output=str(folder),
                             sync=do_sync,
                             sync_method=sync_method,
+                            sync_tolerance_ms=sync_tolerance_ms,
+                            sync_anchor=sync_anchor,
                             downsample_hz=downsample,
                             preset=preset,
                             split=split_dict,
@@ -2472,7 +2482,6 @@ def watch(
     import os
     import time
 
-    import duckdb
 
     from resurrector.core.exceptions import DamagedBagError, bag_problem
     from resurrector.ingest.indexer import BagIndex, index_holder
@@ -2644,6 +2653,7 @@ def dataset_create(
 
 @dataset_app.command("add-version")
 def dataset_add_version(
+    ctx: typer.Context,
     name: Annotated[str, typer.Argument(
         help="Dataset name (must already exist via `dataset create`). "
              "e.g. pick-place-experiments",
@@ -2670,6 +2680,15 @@ def dataset_add_version(
         help="Optional time-alignment method for the included topics: "
              "nearest (within 50 ms), interpolate, sample_and_hold. Ignored for lerobot "
              "(always resampled onto its fps grid). e.g. --sync nearest",
+    )] = None,
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
+        help="With --sync: the largest time difference that counts as a match, in "
+             "milliseconds. Default: 50 for nearest, no limit for the others. "
+             "e.g. --sync-tolerance-ms 20",
+    )] = None,
+    sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
+        help="With --sync: the topic whose messages are the rows. Default: the one "
+             "with the most messages. e.g. --sync-anchor /camera/rgb",
     )] = None,
     downsample: Annotated[Optional[float], typer.Option("--downsample",
         help="Resample to this Hz before export. For lerobot, the dataset "
@@ -2709,7 +2728,10 @@ def dataset_add_version(
     )
     mgr = _open_datasets(db)
     bag_refs = [BagRef(path=str(b.resolve())) for b in bags]
-    sync_cfg = SyncConfig(method=sync_method) if sync_method else None
+    sync_cfg = SyncConfig(sync_method, sync_tolerance_ms, sync_anchor) if sync_method else None
+    if sync_cfg is None:
+        _say_unused(ctx, sync_tolerance_ms="--sync-tolerance-ms only applies with --sync",
+                    sync_anchor="--sync-anchor only applies with --sync")
     listing = _command("dataset", "list", db=db)
     try:
         vid = mgr.create_version(

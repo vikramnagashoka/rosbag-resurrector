@@ -3012,7 +3012,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
 @_tool(read_only=False, long_running=True, trim_hint=lambda key, kept, result: (
     "The folder at path holds them all." if key == "files" else "Pass fewer topics=[...] to see the rest."))
 def export(bag: str, topics: list[str] | None = None, format: str | None = None,
-           preset: str | None = None, skip_undecodable: bool = False) -> dict[str, Any]:
+           preset: str | None = None, skip_undecodable: bool = False,
+           sync: dict[str, Any] | None = None) -> dict[str, Any]:
     """Export topics to ML-ready files: parquet, csv, hdf5, numpy, zarr, lerobot or rlds.
 
     Streams in chunks (memory stays flat). The output folder appears only
@@ -3020,8 +3021,11 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     complete. ``topics`` defaults to every topic. ``preset`` sets the format,
     sync, rate and topics together: lerobot, rlds, training-tabular (synced
     Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
-    ``format`` defaults to the preset's, else parquet. Topics that can't be
-    decoded stop the export unless ``skip_undecodable`` is true. Returns the
+    ``format`` defaults to the preset's, else parquet. ``sync`` aligns the
+    topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
+    ``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
+    or ``{}`` for the defaults. With a preset it changes the preset's sync.
+    Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
     folder, the files written with their sizes and the ``topic`` each holds
     (none when it holds several), and what they leave out:
     ``skipped_topics`` had nothing to write, with the reason,
@@ -3031,6 +3035,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     """
     from resurrector.core.export import (
         EXPORT_FORMATS,
+        check_anchor,
         check_format,
         dependency_error,
         listed_files,
@@ -3038,6 +3043,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         resolve_preset,
     )
     from resurrector.core.output_folder import read_listing
+    from resurrector.core.sync import SYNC_METHODS
 
     ctx = _ctx()
     if topics == []:
@@ -3060,6 +3066,20 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
                         hint="find_bags(path=...) shows each bag's message_count.")
     for t in topics or []:
         _topic_info(bf, t)
+    settings = {k: v for k, v in (sync or {}).items() if v is not None}
+    try:
+        if unknown := [k for k in settings if k not in ("method", "tolerance_ms", "anchor")]:
+            raise ValueError(f"sync has no {', '.join(map(repr, unknown))}.")
+        if "method" in settings and settings["method"] not in SYNC_METHODS:
+            raise ValueError(f"Unknown sync method: {settings['method']}.")
+        if "tolerance_ms" in settings:
+            number("tolerance_ms", settings["tolerance_ms"])
+        if "anchor" in settings:
+            _topic_info(bf, settings["anchor"])
+            check_anchor(settings["anchor"], topics or bf.topic_names, format, True)
+    except ValueError as e:
+        raise ToolError("invalid_arguments", str(e), hint="sync takes method (nearest, interpolate or "
+                        "sample_and_hold), tolerance_ms in milliseconds, and anchor, one of the topics.") from None
     if not skip_undecodable:
         _check_decodable(bf, topics or bf.topic_names)
     _preflight(bf, "decode", topics=topics)
@@ -3067,6 +3087,8 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     try:
         with _count_failures() as failures:
             bf.export(topics=topics, format=format, output=str(partial), preset=preset,
+                      sync=None if sync is None else True,
+                      **{f"sync_{name}": value for name, value in settings.items()},
                       skip_undecodable=skip_undecodable)
         ctx.tick(message="export written")  # a cancel here still leaves only the .partial folder
         final = _finish_partial(partial, f"export-{bf.path.stem}-{format}-{_stamp()}")

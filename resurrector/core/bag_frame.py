@@ -985,14 +985,15 @@ class BagFrame:
     ) -> BagHealthReport:
         """Compute a 0-100 quality score for the bag plus per-topic breakdowns.
 
-        Finds missing messages (single drops and time gaps), rate drops,
+        Finds missing messages (single drops and time gaps), rate changes,
         timestamps that step back (log times in the file, ``header.stamp``
-        on types that start with a Header), topics that start late, end
-        early or recorded nothing, and message-size anomalies. Each topic is
-        judged against its own typical (median) interval and size. Every
-        point off 100 has an issue that explains it. Topics with fewer than
-        10 messages, no steady rate, or latched ones like ``/tf_static``
-        aren't judged on rate, gaps, start or end.
+        on types that start with a Header) or stand still, topics that start
+        late, end early or recorded nothing, message-size anomalies, and a
+        missing file of a split recording. Each topic is judged against its
+        own typical interval and size. Every point off 100 has an issue that
+        explains it. Topics with fewer than 10 messages, no steady rate, or
+        latched ones like ``/tf_static`` aren't judged on rate, gaps, start
+        or end; an INFO issue names the first two kinds.
 
         One streaming pass over message headers: memory is bounded by
         ``num_topics x constant`` regardless of bag size. Cached per config.

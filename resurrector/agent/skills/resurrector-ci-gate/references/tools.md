@@ -291,8 +291,11 @@ when the export finishes, so a folder under its final name is always
 complete. ``topics`` defaults to every topic. ``preset`` sets the format,
 sync, rate and topics together: lerobot, rlds, training-tabular (synced
 Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
-``format`` defaults to the preset's, else parquet. Topics that can't be
-decoded stop the export unless ``skip_undecodable`` is true. Returns the
+``format`` defaults to the preset's, else parquet. ``sync`` aligns the
+topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
+``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
+or ``{}`` for the defaults. With a preset it changes the preset's sync.
+Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
 folder, the files written with their sizes and the ``topic`` each holds
 (none when it holds several), and what they leave out:
 ``skipped_topics`` had nothing to write, with the reason,
@@ -307,6 +310,7 @@ read.
 | `format` | `str \| None` | `null` |
 | `preset` | `str \| None` | `null` |
 | `skip_undecodable` | `bool` | `false` |
+| `sync` | `dict[str, Any] \| None` | `null` |
 
 Writes files under the output folder or remembers state; long-running (reports progress, stops within one chunk when cancelled).
 

@@ -127,8 +127,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   replace a file.
 - **Filters** without a value (`health:`, an empty `--has-topic`) and scores
   over 100 are errors, in `list`, `search()` and the dashboard's search alike.
-- **Contracts, benchmarks and `diff --fail-on-change`** read the whole bag,
-  about a second per GB, and fail on one with a damaged part.
+- **Contracts, benchmarks and `diff`** read the whole bag, about a second per
+  GB, and fail on one with a damaged part.
 - **Limits**: a time or value exactly on a limit is within it, in sync,
   trims, health, contracts and benchmarks. NaN matches no comparison, and a
   benchmark metric over a field with NaN in it fails.
@@ -254,6 +254,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 - RLDS exports hold one episode per bag and keep each field's type.
 - `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
+  `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
+  and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation.
@@ -314,8 +316,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - MCAP files written without chunks (ROS 2's `fastwrite`) are read in
   bounded memory.
 - A damaged bag is reported with the seconds it affects. `scan` indexes one
-  that reads in part, and `list` and the dashboard mark it. Exports and syncs
-  of all topics check an uncompressed bag's checksums too. A missing message
+  that reads in part, and `list` and the dashboard mark it. A read of some
+  topics of an uncompressed bag checks its checksums too. A missing message
   or a changed time is found in bags without checksums as well, and a cut or
   damaged `.db3` says so.
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
@@ -325,8 +327,13 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   exports and `iter_messages()`. A topic recorded with more than one type
   has each of them in `info`, `diff`, `contract` and `qc`.
 - `scan --full-hash` covers every file of a recording folder.
+- `health` finds messages lost at random also when most of a topic is gone, a
+  rate that rose during the recording, and header stamps that stand still. It
+  names the topics it can't judge, and why.
+- `diff` shows both rates of each topic, in its table and its JSON.
 - A recording in several files with one of them gone names it, in every
-  command, the health report and the agent tools. For `.db3` files the error
+  command and the agent tools. It is an error in the health report, so
+  `qc --fail-on-error` fails, and the library and `list` mark it. For `.db3` files the error
   has the `ros2 bag reindex` command that makes the rest readable.
 
 ### Bridge

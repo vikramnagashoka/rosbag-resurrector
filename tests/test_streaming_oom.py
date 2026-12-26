@@ -20,7 +20,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-import polars as pl
 import psutil
 import pytest
 
@@ -819,6 +818,7 @@ def many_topic_agent_bags(tmp_path_factory):
     ("bag_summary", {"bag": "{bag}"}),
     ("explain_window", {"bag": "{bag}", "start": 10.0, "end": 20.0}),
     ("run_qc", {"path": "{bag}"}),
+    ("compare_bags", {"a": "{bag}", "b": "{bag}"}),
 ])
 def test_agent_tool_bounded_many_topics(many_topic_agent_bags, tmp_path, name, template):
     child = _AGENT_TOOL_CHILD.replace('"/imu/data"', '"/vehicle/diagnostics/sensor_000/status"').replace(

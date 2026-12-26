@@ -3,10 +3,11 @@
 Gives a health score (0-100) per bag and per topic, and an issue for
 everything that lowers it:
 
-- Missing messages: single drops (counted) and time gaps (listed)
-- Rate drops: a stretch where a topic published more slowly
+- Missing messages: single drops (counted) and time gaps (listed), also when
+  random loss took most of a topic
+- Rate changes: a stretch where a topic published more slowly, or a rate that rose
 - Out-of-order timestamps: a log time that steps back in the file, and a
-  ``header.stamp`` that steps back on types that start with a Header
+  ``header.stamp`` that steps back or stands still on types that start with a Header
 - Log times that can't be right: 0, a month or more from the rest of the bag,
   or the same for every message
 - Topics that start late, end early or recorded nothing
@@ -20,7 +21,9 @@ worst events are kept. ``BagFrame.health_report()`` drives it; the bulk
 timestamps the caller collected.
 
 Topics without a steady rate (events, logs, ``/tf`` from many nodes) and
-latched topics have no rate to fall short of, so those checks skip them.
+latched topics have no rate to fall short of, so those checks skip them. What
+a score leaves out (such a topic, one with under 10 messages, stamps of
+another clock) is an INFO issue that names the topics.
 """
 
 from __future__ import annotations

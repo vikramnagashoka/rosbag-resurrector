@@ -90,12 +90,14 @@ installed it, and stop: retrying won't help.
    - Gaps and health errors across a folder:
      `resurrector qc recordings/ --fail-on-error --json qc.json`. It also
      fails when the folder holds no bags (an artifact step that fetched
-     nothing).
+     nothing), and for a split recording with one of its files missing.
    - The topic set, types, rates or message counts changed against a
      reference run:
      `resurrector diff reference.mcap candidate.mcap --fail-on-change`.
      Any change in a topic's message count fails it, so two healthy runs of
      different length fail: use it for fixed-length or replayed runs only.
+     A rate counts as changed from 10%; `shared_topics` in the JSON has both
+     rates of every topic, for a tighter limit of your own.
    - Numeric metrics against a committed baseline (capture it once with
      `--update-baseline`):
      `resurrector benchmark candidate.mcap --metrics metrics.json --baseline baseline.json --fail-on-regression`.

@@ -149,8 +149,8 @@ Then restart the agent (Claude Code: approve the `resurrector` server when it as
 | `explain_window` | Which topics were active or silent in a window, and the health issues that overlap it |
 | `get_frame` | The camera frame nearest a time, saved as a JPEG (attached as an image over MCP) |
 | `sync_topics` | Two or more topics time-aligned into one Parquet file, with match rates and a preview |
-| `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS |
-| `compare_bags` | Topics added or removed between two bags, and count, rate and duration changes |
+| `export` | Topics to Parquet, CSV, HDF5, NumPy, Zarr, LeRobot or RLDS, one table each or aligned into one |
+| `compare_bags` | Topics added or removed between two bags, both rates of each topic, and count, rate and duration changes |
 | `run_qc` | Pass or fail for one bag or a folder, with the reasons, optionally against a contract |
 | `load_definitions` | Loads a folder of `.msg` files so undecodable topics can be read |
 
@@ -379,11 +379,13 @@ Full index in [examples/README.md](https://github.com/vikramnagashoka/rosbag-res
 
 Every bag and every topic gets a quality score (0-100), and every point off has an issue that says why:
 
-- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. (With half or more gone, what is left sets the topic's usual interval, and fewer count as missing.) Catches the classic rosbag buffer overflow
+- **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Messages lost at random are found also when most of the topic is gone. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
-- **Rate drops** — a stretch where a topic published more slowly
+- **Rate changes** — a stretch where a topic published more slowly, or a rate that rose during the recording
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
+- **Stuck stamps** — a `header.stamp` that stands still while messages keep coming
 - **Partial topics** — topics that start late, end early or recorded no messages
+- **Missing files** — a file of a split recording that its `metadata.yaml` lists and that isn't in the folder
 - **Message size anomalies** — sudden changes indicating corruption or config changes
 
 ```python
@@ -403,9 +405,11 @@ for issue in report.issues:
 # /tf Recorded no messages
 ```
 
-"Expected" is the topic's own typical (median) interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps.
+"Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. A log time that can't be right is an error too: 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, or the same for every message. `resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
+Two losses can't be told from a healthy topic by its times alone: every second message gone, all the way through, looks like half the rate, and random loss on a topic whose intervals vary by about 20% looks like a topic without a steady rate. If you know the rate, a contract (`resurrector contract init`) finds both.
+
+Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. A log time that can't be right is an error too: 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, or the same for every message, and so is a missing file of a split recording; that one takes nothing off the score, which is that of the file alone. `resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
@@ -705,7 +709,7 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
-With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). The dashboard's export dialogs have the same three.
+With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). So are `--sync`, `--sync-tolerance-ms` and `--sync-anchor` of `resurrector export` and `dataset add-version`, and the fields in the dashboard's export dialogs.
 
 `resurrector export run.mcap -t /imu/data -f hdf5 -o out` does the same from a terminal, and `--start 10s --end 1min` (or `bf.time_slice("10s", "1min").export(...)`) exports a part of the bag.
 
@@ -970,7 +974,7 @@ Built ROS 2 first. MCAP is the modern ROS 2 default format (recommended since RO
 | Format | Extension | Status |
 |--------|-----------|--------|
 | **MCAP (ROS 2 default)** | `.mcap` | **Fully supported** — primary format |
-| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file. When a file that `metadata.yaml` lists is missing, opening another one, its health report and the agent tools name it |
+| ROS 2 MCAP (directory bag) | dir with `metadata.yaml` + `.mcap` | **Fully supported** — opened through the `.mcap` inside; a bag split into several files is one bag per file. When a file that `metadata.yaml` lists is missing, opening another one names it, its health report has it as an error (so `qc --fail-on-error` fails), and the library and `list` mark the bag as incomplete |
 | ROS 2 SQLite (directory bag) | dir with `metadata.yaml` + `.db3` | Converted on first open by `ros2 bag convert`, split and compressed ones included; one bag per folder |
 | ROS 2 SQLite (single file) | `.db3` | Converted on first open by `ros2 bag convert` |
 | ROS 1 bag | `.bag` | Converted on first open by the `[ros1]` extra or the `mcap` command-line tool |
