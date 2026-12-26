@@ -16,9 +16,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from rich.markup import escape
-from rich.table import Table
 
 
 @dataclass
@@ -610,8 +609,8 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
     core_table = Table(title="Core install", show_header=True, header_style="bold")
     core_table.add_column("Check", style="cyan", no_wrap=True)
     core_table.add_column("Status", width=6)
-    core_table.add_column("Detail", style="white", overflow="fold")
-    core_table.add_column("Fix hint", style="dim", overflow="fold")
+    core_table.add_column("Detail", style="white")
+    core_table.add_column("Fix hint", style="dim")
 
     passed = warned = failed = 0
     for r in core:
@@ -655,7 +654,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         )
         opt_table.add_column("Feature", style="cyan", no_wrap=True)
         opt_table.add_column("Status", width=14)
-        opt_table.add_column("Detail", style="dim", overflow="fold")
+        opt_table.add_column("Detail", style="dim")
         for r in optional:
             opt_table.add_row(r.name, _optional_style(r.status), escape(r.detail))
             if r.status == "pass":

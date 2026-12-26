@@ -13,7 +13,7 @@ import typer
 from rich.markup import escape as rich_escape
 
 from resurrector.cli.app import App
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
@@ -835,7 +835,6 @@ def _qc_failures(bags: list, names: dict[str, str]) -> list[str]:
 
 def _print_qc(report, names: dict[str, str]) -> None:
     """The QC report as text. ``names`` is what to call each bag (``short_names``)."""
-    from rich.table import Table
 
     def line(issue, indent: str, bag: str = "", topics: str = "") -> None:
         color = {"error": "red", "warning": "yellow", "info": "cyan"}[issue.severity]
@@ -852,7 +851,7 @@ def _print_qc(report, names: dict[str, str]) -> None:
     if report.ignored_topics:
         console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]\n", highlight=False)
     table = Table(title="Per-bag")
-    table.add_column("Bag", overflow="fold")
+    table.add_column("Bag")
     for column in ("Score", "Duration", "Messages", "Topics", "Issues"):
         table.add_column(column, justify="right", no_wrap=True)
     for b in report.bags:
@@ -1247,14 +1246,13 @@ def export(
         emit_json({"presets": [asdict(p) for p in PRESETS.values()]}, json_output, "Presets")
         raise typer.Exit()
     if list_presets_flag:
-        from rich.table import Table
         t = Table(title="Export presets", show_header=True, header_style="bold")
         t.add_column("Name", style="cyan", no_wrap=True)
         t.add_column("Format")
         t.add_column("Sync")
         t.add_column("Hz")
         t.add_column("Topics")
-        t.add_column("Description", style="dim", max_width=44)
+        t.add_column("Description", style="dim")
         for p in PRESETS.values():
             t.add_row(
                 p.name,
@@ -1658,7 +1656,6 @@ def benchmark(
         UnknownMetricError, as_baseline, capture_baseline, load_baseline, load_specs, run_benchmark,
     )
     from resurrector.core.exceptions import BenchmarkFileError
-    from rich.table import Table
 
     update = _command("benchmark", "GOOD.mcap", "--metrics", metrics,
                       "--baseline", baseline or "baseline.json", "--update-baseline")
@@ -1724,7 +1721,7 @@ def benchmark(
             _say_failed([f"{bag.name}: {_regression(c)}" for c in report.checks if c.regressed])
     else:
         table = Table(title=f"Benchmark: {rich_escape(bag.name)}")
-        table.add_column("Metric", overflow="fold")
+        table.add_column("Metric")
         for column in ("Current", "Baseline", "Δ%"):
             table.add_column(column, justify="right", no_wrap=True)
         table.add_column("Status", no_wrap=True)
@@ -2280,7 +2277,6 @@ def quicklook(
     """
     from resurrector.core.bag_text import rate_text
     from resurrector.core.topic_groups import classify_topics
-    from rich.table import Table
     from rich.text import Text
     from resurrector.cli.formatters import format_size, health_badge, panel, topic_health_icon
     from resurrector.cli.undecodable import info_note, load_paths
@@ -2316,8 +2312,8 @@ def quicklook(
     longest = max((len(t) for t in bf.topic_names), default=0)
     bar_width = min(15, console.width - 52 - min(longest, 30))
     table = Table(show_header=True, header_style="bold", show_lines=False, pad_edge=False)
-    table.add_column("Group", style="dim", overflow="fold")
-    table.add_column("Topic", style="cyan", overflow="fold")
+    table.add_column("Group", style="dim")
+    table.add_column("Topic", style="cyan")
     table.add_column("Hz", justify="right", no_wrap=True)
     table.add_column("Count", justify="right", no_wrap=True)
     if bar_width >= 5:
@@ -2887,7 +2883,6 @@ def dataset_list(
 
       resurrector dataset list --json -
     """
-    from rich.table import Table
 
     mgr = _open_datasets(db, reads=True)
     datasets = mgr.list_datasets()
@@ -3295,8 +3290,8 @@ def search_frames_cmd(
           resurrector search-frames "collision" --min-sim 0.30
     """
     import duckdb
-    from rich.table import Table
 
+    from resurrector.core.bag_text import short_names
     from resurrector.core.exceptions import ClipModelError
     from resurrector.core.vision import FrameSearchEngine, save_search_results
     from resurrector.ingest.indexer import BagIndex, OnDemandIndex, open_to_read
@@ -3343,17 +3338,18 @@ def search_frames_cmd(
     table = Table(title=f"{what.capitalize()} Search: \"{rich_escape(query)}\"", show_header=True, header_style="bold")
     table.add_column("Rank", justify="right", width=5)
     table.add_column("Similarity", justify="right", width=12)
-    table.add_column("Bag", style="cyan", max_width=30)
+    table.add_column("Bag", style="cyan")
     table.add_column("Topic", style="dim")
     table.add_column("Time in bag", justify="right")
     table.add_column("Frames" if clips else "Frame", justify="right")
+    names = short_names(r.bag_path for r in results)
     for i, r in enumerate(results, 1):
         if clips:
             score = f"{r.avg_similarity:.3f} avg"
             when, frame = f"{r.start_offset_sec:.1f}s - {r.end_offset_sec:.1f}s", str(r.frame_count)
         else:
             score, when, frame = f"{r.similarity:.3f}", f"{r.offset_sec:.2f}s", f"#{r.frame_index}"
-        table.add_row(str(i), score, rich_escape(Path(r.bag_path).name), rich_escape(r.topic), when, frame)
+        table.add_row(str(i), score, rich_escape(names[r.bag_path]), rich_escape(r.topic), when, frame)
     console.print(table)
     if results.total > len(results):
         console.print(f"The best {len(results)} of {results.total:,} matching {what}s. "

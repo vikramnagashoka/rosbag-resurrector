@@ -6,11 +6,10 @@ from typing import Any
 
 from rich.markup import escape
 from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from resurrector.core.bag_diff import RATE_CHANGE, BagDiff
 from resurrector.core.bag_text import rate_text, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
@@ -80,8 +79,8 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     # Topics table
     table = Table(title="Topics", show_header=True, header_style="bold")
     # A narrow terminal wraps the names; the numbers and the score never shrink.
-    table.add_column("Topic", style="cyan", overflow="fold")
-    table.add_column("Type", style="dim", overflow="fold")
+    table.add_column("Topic", style="cyan")
+    table.add_column("Type", style="dim")
     table.add_column("Count", justify="right", no_wrap=True)
     table.add_column("Freq (Hz)", justify="right", no_wrap=True)
     table.add_column("Health", justify="center", no_wrap=True)
@@ -138,7 +137,7 @@ def print_health_report(health: BagHealthReport, bag_name: str):
     # Per-topic breakdown
     console.print()
     topic_table = Table(title="Per-Topic Scores", show_header=True, header_style="bold")
-    topic_table.add_column("Topic", style="cyan", overflow="fold")
+    topic_table.add_column("Topic", style="cyan")
     topic_table.add_column("Score", justify="center", no_wrap=True)
     topic_table.add_column("Issues", justify="right", no_wrap=True)
 
@@ -156,8 +155,8 @@ def _print_issues(issues: list[HealthIssue]):
     """One row per topic and check. Times are from the bag's start."""
     table = Table(title="Issues", show_header=True, header_style="bold")
     table.add_column("Severity", justify="center", no_wrap=True)
-    table.add_column("Topic", style="cyan", overflow="fold", ratio=2)
-    table.add_column("What was found", overflow="fold", ratio=3)
+    table.add_column("Topic", style="cyan", ratio=2)
+    table.add_column("What was found", ratio=3)
 
     for issue in issues:
         table.add_row(
@@ -183,12 +182,12 @@ def print_bag_list(bags: list[dict[str, Any]]):
 
     table = Table(title="Indexed Bags", show_header=True, header_style="bold")
     table.add_column("ID", justify="right", style="dim", no_wrap=True)
-    table.add_column("Path", style="cyan", overflow="fold")
+    table.add_column("Path", style="cyan")
     table.add_column("Duration", justify="right", no_wrap=True)
     table.add_column("Size", justify="right", no_wrap=True)
     table.add_column("Topics", justify="right", no_wrap=True)
     table.add_column("Health", justify="center", no_wrap=True)
-    table.add_column("Tags", style="dim", overflow="fold")
+    table.add_column("Tags", style="dim")
 
     names = short_names(b["path"] for b in bags) if console.to_terminal else {}
     for bag in bags:
@@ -214,8 +213,8 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
     name1, name2 = (escape(names[str(m.path)]) for m in (meta1, meta2))
     table = Table(title="Bag Comparison", show_header=True, header_style="bold")
     table.add_column("Property", style="bold", no_wrap=True)
-    table.add_column(name1, style="cyan", overflow="fold")
-    table.add_column(name2, style="green", overflow="fold")
+    table.add_column(name1, style="cyan")
+    table.add_column(name2, style="green")
 
     table.add_row("Duration", f"{meta1.duration_sec:.1f}s", f"{meta2.duration_sec:.1f}s")
     table.add_row("Messages", f"{meta1.message_count:,}", f"{meta2.message_count:,}")
@@ -229,9 +228,9 @@ def print_diff(meta1: BagMetadata, meta2: BagMetadata, diff: BagDiff):
     if shared:
         console.print(f"\n[bold]Shared topics ({len(shared)}):[/bold]")
         topic_table = Table(show_header=True, header_style="bold")
-        topic_table.add_column("Topic", style="cyan", overflow="fold")
-        topic_table.add_column(f"Count ({name1})", justify="right", overflow="fold")
-        topic_table.add_column(f"Count ({name2})", justify="right", overflow="fold")
+        topic_table.add_column("Topic", style="cyan")
+        topic_table.add_column(f"Count ({name1})", justify="right")
+        topic_table.add_column(f"Count ({name2})", justify="right")
         for name in shared:
             topic_table.add_row(escape(name), f"{counts1[name]:,}", f"{counts2[name]:,}")
         console.print(topic_table)

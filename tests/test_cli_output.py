@@ -114,6 +114,45 @@ def test_an_80_column_terminal_cuts_nothing(bags, terminal, command):
         assert "a/run_0.mcap" in r.stdout and "b/run_0.mcap" in r.stdout
 
 
+@pytest.mark.parametrize("on", ["pipe", "terminal"])
+def test_names_that_differ_at_the_end_stay_apart(tmp_path, monkeypatch, terminal, on):
+    """Would catch: two hits both from "rosbag2_2026_12_25-10_00_00_1…" in `search-frames`, and
+    "pick-place-expe…" twice in `dataset list`."""
+    from resurrector.core.vision import FrameSearchEngine, FrameSearchResult, SearchResults
+    from resurrector.ingest.indexer import BagIndex
+
+    if on == "pipe":
+        monkeypatch.undo()
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    hits = [tmp_path / day / f"rosbag2_2026_12_25-10_00_00_{n}.mcap" for day in ("mon", "tue") for n in (10, 11)]
+    monkeypatch.setattr(BagIndex, "count_frame_embeddings", lambda self: 4)
+    monkeypatch.setattr(FrameSearchEngine, "search", lambda self, *a, **k: SearchResults(
+        [FrameSearchResult(1, str(h), "/robot_1/head_camera/image_raw", 10**9, 0.3, 7) for h in hits], 4))
+    names = ["pick-place-experiment-left-arm", "pick-place-experiment-left-arm-again"]
+    for name in names:
+        assert _run("dataset", "create", name, "--desc", "Grasping at the bench, both arms, December").exit_code == 0
+
+    def cells(out: str, column: int, one_line: int) -> list[str]:
+        """What a column says in each row, its wrapped lines together; ``one_line`` is one that never wraps."""
+        rows: list[str] = []
+        for line in out.splitlines():
+            if line.startswith("│"):
+                parts = [p.strip() for p in line.split("│")[1:-1]]
+                rows += [""] * bool(parts[one_line])
+                rows[-1] += parts[column]
+        return rows
+
+    searched, listed = _run("search-frames", "a red cup").stdout, _run("dataset", "list").stdout
+    assert "…" not in searched + listed
+    if on == "pipe":
+        assert all(f"{h.parent.name}/{h.name}" in searched for h in hits), searched
+        assert all(name in listed for name in names), listed
+    else:
+        assert max(map(len, (searched + listed).splitlines())) <= 80
+        assert cells(searched, 2, 0) == [f"{h.parent.name}/{h.name}" for h in hits], searched
+        assert sorted(cells(listed, 0, 2)) == names, listed
+
+
 def test_brackets_in_names_are_text(tmp_path):
     # Would catch: MarkupError for a topic with "[/x]" in it, and "[bold]"
     # vanishing from every name printed.

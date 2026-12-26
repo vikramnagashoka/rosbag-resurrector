@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
-from rich.console import Console
 from rich.markup import escape
 
 from resurrector.cli.app import App
+from resurrector.cli.console import Console
 from resurrector.cli.jsonout import emit_json, json_option
 
 agent_app = App(
