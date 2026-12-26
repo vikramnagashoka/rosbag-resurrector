@@ -179,6 +179,18 @@ def lerobot_available() -> bool:
 # never returns from save_episode(), whatever the height or frame count.
 MIN_VIDEO_WIDTH = 25
 MIN_VIDEO_HEIGHT = 4
+# The most frames per second it takes. Above, avcodec_open2 only says "Invalid argument".
+MAX_VIDEO_FPS = 240
+
+
+def check_video_rate(cameras: Sequence[str], fps: float) -> None:
+    """Raise ValueError if there is video to write and ``fps`` is more than the encoder takes."""
+    if cameras and fps > MAX_VIDEO_FPS:
+        raise ValueError(
+            f"LeRobot's AV1 video encoder takes at most {MAX_VIDEO_FPS} frames per second, not {fps:g}, and "
+            f"{some(list(cameras))} would be video. Lower the rate (--downsample, downsample_hz=...), or leave "
+            f"the camera topics out."
+        )
 
 
 def check_frame_shape(
@@ -674,7 +686,7 @@ def _spill(ep: _Episode, folder: Path) -> _Episode:
 
 
 def _plan_episode(
-    bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int,
+    bf: "BagFrame", topics: Sequence[str], action_topics: Sequence[str], fps: int, use_videos: bool,
 ) -> _Episode:
     from resurrector.core.export import bag_label, check_topics
 
@@ -689,6 +701,8 @@ def _plan_episode(
         elif t not in action_topics:
             state_topics.append(t)
     act_topics = list(action_topics)
+    if use_videos:
+        check_video_rate([v.name for v in image_views], fps)
 
     spans = {}
     for t in [*state_topics, *act_topics, *(v.name for v in image_views)]:
@@ -981,7 +995,7 @@ def write_lerobot(
         left_out: dict[str, dict[str, str]] = {}
         for i, (bag, (bf, topics)) in enumerate(zip(names, episodes)):
             try:
-                ep = _plan_episode(bf, topics, action_topics, fps)
+                ep = _plan_episode(bf, topics, action_topics, fps, use_videos)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise

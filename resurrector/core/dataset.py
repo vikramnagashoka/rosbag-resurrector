@@ -984,6 +984,7 @@ def _check_version_topics(config: dict[str, Any]) -> list[int]:
     can't be read, has no such time range, or lacks a topic or the anchor, or
     if the episodes would have no observation beside the action."""
     from resurrector.core.export import check_times, with_action_topics
+    from resurrector.core.lerobot_export import check_video_rate
 
     _check_lerobot_topics(config)
     unknown, counts = [], []
@@ -1000,6 +1001,8 @@ def _check_version_topics(config: dict[str, Any]) -> list[int]:
             chosen = with_action_topics(list(dict.fromkeys(chosen)), config["action_topics"], config["export_format"],
                                         config["sync_config"] is not None)
             _check_anchor(config, ref, chosen)
+            if config["export_format"] == "lerobot":
+                check_video_rate([t for t in chosen if bf[t].is_image_topic], config["downsample_hz"] or 0)
             counts.append(len(chosen))
     if unknown:
         raise InvalidDatasetVersionError(unknown_topics=unknown)

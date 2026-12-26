@@ -959,6 +959,38 @@ class TestGuardsRunBeforeLeRobot:
         assert fake_lerobot.create == []
         assert not (tmp_dir / "lr").exists()
 
+    @pytest.mark.parametrize("site", ["export", "split", "function", "version"])
+    def test_a_rate_the_video_encoder_does_not_take(self, tmp_dir, fake_lerobot, site, monkeypatch):
+        """Would catch: every frame of a bag read and written, then "Invalid argument: avcodec_open2"."""
+        from resurrector.core.dataset import BagRef, DatasetManager
+        from resurrector.core.lerobot_export import export_lerobot
+
+        monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
+        path = generate_bag(tmp_dir / "b.mcap", BagConfig(duration_sec=0.2))
+        bag, out, cam, imu = BagFrame(path), tmp_dir / "lr", "/camera/rgb", "/imu/data"
+
+        def export(topics, fps, version="1"):
+            if site == "function":
+                return export_lerobot([bag], topics, out, fps=fps)
+            if site != "version":
+                split = {"split": {"a": 0.5, "b": 0.5}} if site == "split" else {}
+                return bag.export(topics, format="lerobot", output=out, downsample_hz=fps, overwrite=True, **split)
+            mgr = DatasetManager(tmp_dir / "index.db")
+            try:
+                if mgr.get_dataset("ds") is None:
+                    mgr.create("ds")
+                mgr.create_version("ds", f"{version}-{fps}", [BagRef(str(path))], topics=topics, export_format="lerobot",
+                                   downsample_hz=fps)
+            finally:
+                mgr.close()
+
+        with pytest.raises(ValueError, match="at most 240 frames per second, not 241, and /camera/rgb would be video"):
+            export([imu, cam], 241)
+        assert fake_lerobot.create == [] and not out.exists()
+        export([cam], 240)
+        if site != "function":
+            export([imu], 1000, "2")
+
     def test_one_by_one_message_names_the_exported_bag(self, tmp_dir, fake_lerobot):
         from resurrector.core.lerobot_export import export_lerobot
 
