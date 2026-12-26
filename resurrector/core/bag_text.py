@@ -1,4 +1,4 @@
-"""How messages and tables name bags and give rates."""
+"""How messages and tables name bags and give rates, and what a result shows in a notebook."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import math
 import os
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import fields
 from pathlib import Path
+from typing import Any
 
 
 def short_names(paths: Iterable[str | os.PathLike]) -> dict[str, str]:
@@ -35,6 +37,27 @@ def rate_text(hz: float) -> str:
     if hz >= 0.95 or not hz > 0:
         return f"{hz:.1f}"
     return f"{hz:.{1 - math.floor(math.log10(hz))}f}".rstrip("0")
+
+
+def short_repr(self: Any) -> str:
+    """The ``__repr__`` of a dataclass of results. A notebook prints it for a
+    cell's last line, and a result can hold an image, a page of HTML or a
+    thousand topics: long text, lists and mappings give their size instead."""
+    return f"{type(self).__name__}({', '.join(f'{f.name}={_short(getattr(self, f.name))}' for f in fields(self) if f.repr)})"
+
+
+def _short(value: Any, most: int = 32) -> str:
+    """``value``, a mapping of up to ``most`` entries and a list of a quarter as
+    many in full. What is inside them has a quarter of that again."""
+    if isinstance(value, (str, bytes, bytearray)) and len(value) > 300:
+        return f"{value[:100]!r}... <{len(value):,} {'characters' if isinstance(value, str) else 'bytes'}>"
+    if isinstance(value, dict) and value:
+        return (f"<{len(value):,} entries>" if len(value) > most else
+                "{" + ", ".join(f"{k!r}: {_short(v, most // 4)}" for k, v in value.items()) + "}")
+    if isinstance(value, (list, tuple)) and value:
+        return (f"<{len(value):,} items>" if len(value) > most // 4 else
+                "[" + ", ".join(_short(v, most // 4) for v in value) + "]")
+    return repr(value)
 
 
 def rates_apart(a: float, b: float) -> tuple[str, str]:

@@ -66,6 +66,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from resurrector.core.bag_text import short_repr
 from resurrector.core.capabilities import load_extra
 from resurrector.core.dataset_readme import (
     cell,
@@ -125,6 +126,8 @@ class PublishResult:
     without_paths: list[str] = field(default_factory=list)  # of files: uploaded with names in place of local paths
     removed: list[str] = field(default_factory=list)  # an earlier publish's files, now gone from the repo
     left: list[str] = field(default_factory=list)  # data files in the repo that this publish didn't upload
+
+    __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
         return {

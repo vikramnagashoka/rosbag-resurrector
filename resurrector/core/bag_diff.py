@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rates_apart
+from resurrector.core.bag_text import rates_apart, short_repr
 from resurrector.core.exceptions import BagNotFoundError
 from resurrector.core.paths import user_path
 from resurrector.core.units import at_most
@@ -66,6 +66,8 @@ class BagDiff:
     duration_b_sec: float = 0.0
     message_count_a: int = 0
     message_count_b: int = 0
+
+    __repr__ = short_repr
 
     @property
     def duration_delta_sec(self) -> float:

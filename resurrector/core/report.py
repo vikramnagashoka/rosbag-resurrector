@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from resurrector.core.bag_text import rate_text
+from resurrector.core.bag_text import rate_text, short_repr
 from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.exceptions import ResurrectorError
 from resurrector.core.paths import user_path
@@ -43,6 +43,8 @@ class IncidentReportResult:
     probable_cause: str  # how sure: "known" | "likely" | "unknown" (sections["probable_cause_text"] is the cause)
     output_path: str | None = None
     sections: dict[str, Any] = field(default_factory=dict)
+
+    __repr__ = short_repr
 
 
 # ---------------------------------------------------------------------------

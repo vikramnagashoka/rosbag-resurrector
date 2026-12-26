@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rates_apart
+from resurrector.core.bag_text import rates_apart, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.qc import QCIssue, Severity
 
@@ -138,6 +138,8 @@ class AnomalyReport:
     """Fleet anomaly findings + a ranked list of suspicious bags."""
     issues: list[QCIssue] = field(default_factory=list)
     ranking: list[BagAnomalyScore] = field(default_factory=list)
+
+    __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
         return {

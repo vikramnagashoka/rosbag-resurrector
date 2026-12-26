@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rate_text, rates_apart
+from resurrector.core.bag_text import rate_text, rates_apart, short_repr
 from resurrector.core.capabilities import load_extra
 from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, bag_problem
 from resurrector.core.units import sec_to_ns
@@ -57,6 +57,8 @@ class ExplainResult:
     end_sec: float
     evidence: dict[str, Any] = field(default_factory=dict)
     note: str | None = None  # why there's no AI narrative although one was due, or that it's cut short
+
+    __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
         return {

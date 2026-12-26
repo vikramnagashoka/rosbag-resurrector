@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 from resurrector.core.bag_frame import BagFrame
-from resurrector.core.bag_text import rates_apart, short_names
+from resurrector.core.bag_text import rates_apart, short_names, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
 from resurrector.core.export_listing import some
@@ -73,7 +73,9 @@ class BagQCResult:
     issues: list[QCIssue] = field(default_factory=list)
     # The same with one line per topic and check, for the console: a topic
     # with 80 gaps has 80 issues.
-    lines: list[QCIssue] = field(default_factory=list)
+    lines: list[QCIssue] = field(default_factory=list, repr=False)
+
+    __repr__ = short_repr
 
     def __post_init__(self) -> None:
         self.lines = self.lines or list(self.issues)
@@ -98,6 +100,8 @@ class QCReport:
     # Populated only when run_qc(..., detect_anomalies=True). Holds the
     # ranked "most suspicious bag" list from the relative outlier pass.
     anomaly_ranking: list[dict[str, Any]] = field(default_factory=list)
+
+    __repr__ = short_repr
 
     @property
     def n_bags(self) -> int:

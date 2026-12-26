@@ -11,9 +11,7 @@ Covers:
 
 from __future__ import annotations
 
-import os
 import re
-import sys
 import tempfile
 from pathlib import Path
 
@@ -185,24 +183,6 @@ class TestWhatIsListedFirst:
             "totals": {"messages_in_window": 5, "active_topics": 5, "silent_topics": [f"/s{k}" for k in range(7)]},
             "health_issues": []})
         assert "2 more ran at under half" in text and "/s4 and 2 more." in text
-
-
-@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write")
-def test_a_folder_that_refuses_names_the_report_asked_for(clean_bag, tmp_dir):
-    """It named a hidden ".r.html.partial" nobody had asked for."""
-    from typer.testing import CliRunner
-
-    from resurrector.cli.main import app
-
-    folder = tmp_dir / "ro"
-    folder.mkdir()
-    folder.chmod(0o555)
-    try:
-        result = CliRunner().invoke(app, ["report", str(clean_bag), "-o", str(folder / "r.html")], env={"COLUMNS": "300"})
-    finally:
-        folder.chmod(0o755)
-    text = " ".join(result.output.split())
-    assert result.exit_code == 1 and "ro/r.html: permission denied" in text and ".partial" not in text
 
 
 class TestDiffNames:

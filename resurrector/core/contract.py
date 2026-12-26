@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rate_text, rates_apart
+from resurrector.core.bag_text import rate_text, rates_apart, short_repr
 from resurrector.core.exceptions import ContractError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.small_file import write_whole
@@ -118,6 +118,8 @@ class Contract:
     topics: dict[str, TopicContract] = field(default_factory=dict)
     tf_frames: list[str] = field(default_factory=list)
 
+    __repr__ = short_repr
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
@@ -170,6 +172,8 @@ class ContractViolation:
 class ContractResult:
     bag_path: str
     violations: list[ContractViolation] = field(default_factory=list)
+
+    __repr__ = short_repr
 
     @property
     def passed(self) -> bool:

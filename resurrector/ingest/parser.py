@@ -31,6 +31,7 @@ from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from mcap.records import Channel
 
+from resurrector.core.bag_text import short_repr
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, UndecodableTopic, UnreadableBagError, bag_problem,
 )
@@ -75,6 +76,8 @@ class TopicInfo:
         """The type; with commas when the topic was recorded with more than one."""
         return ", ".join(sorted({name for name, _ in self.definitions}))
 
+    __repr__ = short_repr
+
 
 @dataclass
 class BagMetadata:
@@ -87,6 +90,8 @@ class BagMetadata:
     message_count: int
     topics: list[TopicInfo] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    __repr__ = short_repr
 
     @property
     def start_time_sec(self) -> float:
@@ -106,6 +111,8 @@ class Message:
     raw_data: bytes | None = None
     sequence: int = 0
     publish_time_ns: int | None = None  # when the publisher sent it; None where that isn't known
+
+    __repr__ = short_repr
 
     @property
     def timestamp_sec(self) -> float:
