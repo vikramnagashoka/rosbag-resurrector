@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import numpy as np
 
@@ -124,7 +125,7 @@ def _one_by_one(runs: list[np.ndarray], nodes: int = 0) -> Pace:
     if few or (steps and not in_turn):
         return one
     mean = float(np.median([r.mean() for r in runs if len(r) >= 16] or [d.mean()]))
-    if in_turn and repeats >= 4 and nodes < 2:
+    if in_turn and in_turn[0] == 1 and repeats >= 4 and nodes < 2:
         return replace(one, in_turn=in_turn)  # that many of several nodes don't fall into step
     if not in_turn and near >= _MOST and room < 1 + _FEW:
         return one  # now and then a message is late
@@ -208,7 +209,28 @@ def _in_turn_of(runs: list[np.ndarray], n: int, typical: float) -> tuple[int, in
     if not found:
         return None
     most = max(set(found), key=found.count)
-    return most if found.count(most) >= 0.5 * len(found) else None
+    if most is None or found.count(most) < 0.5 * len(found):
+        return None
+    # Nodes that are nearly in step are a little off, and by as much in every round. What a sender's
+    # uneven times add is gone from the average of all rounds.
+    off, noise, rounds = [], [], []
+    for d in runs:
+        turns = d[:len(d) // n * n].reshape(-1, n)
+        if len(turns) < 4:
+            continue
+        places = np.median(turns, axis=0)
+        fits = np.maximum(1, np.round(places / (places.sum() / most[1])))
+        if fits.sum() != most[1]:
+            continue
+        unit = places.sum() / most[1]
+        first = max(range(n), key=lambda i: tuple(np.roll(fits, -i)))  # the runs begin anywhere in a round
+        off.append(np.roll(places / unit - fits, -first))
+        noise.append(float(np.median(np.abs(turns - places))) / unit)
+        rounds.append(len(turns))
+    if not off:
+        return None
+    apart = np.abs(np.average(off, axis=0, weights=rounds)).max()
+    return most if apart <= 0.02 + 5 * np.average(noise, weights=rounds) * sum(rounds) ** -0.5 else None
 
 
 def _in_turn(d: np.ndarray, n: int, typical: float) -> tuple[int, int] | None:
@@ -227,7 +249,7 @@ def _in_turn(d: np.ndarray, n: int, typical: float) -> tuple[int, int] | None:
     of = int(np.median(fits[whole].sum(axis=1)))
     # Any intervals are multiples of one that is short enough.
     most_come = (whole & ((fits == 1).mean(axis=1) >= 0.6)).mean() >= 0.5
-    return (of - n, of) if of > n and (most_come or of <= 1.5 * n) else None
+    return (of - n, of) if n < of <= 2 * n and (most_come or of <= 1.5 * n) else None
 
 
 def _sent_together(runs: list[np.ndarray]) -> Pace | None:
@@ -257,6 +279,8 @@ def _sent_together(runs: list[np.ndarray]) -> Pace | None:
         sizes.append(np.diff(starts))
     if too_long > 0.05 * len(d):
         return None  # another pace, not messages of one send
+    if _take_turns(sizes):
+        return None  # of two nodes at 10 and 5 Hz that are in step: two messages, one, two, one
     between, sizes = [b for b in between if len(b)], np.concatenate(sizes)
     if len(sizes) < 10:
         return None
@@ -267,6 +291,25 @@ def _sent_together(runs: list[np.ndarray]) -> Pace | None:
     whole = usual > 1 and (sizes == usual).mean() >= 0.5 and (sizes > usual).mean() <= 0.02
     each = float(usual) if whole else float(sizes.mean())
     return replace(pace, each=each, together_ns=0.4 * apart, whole=whole)
+
+
+def _take_turns(sizes: list[np.ndarray]) -> bool:
+    """Whether sends with fewer messages come after every so many, not by chance."""
+    usual = int(np.bincount(np.concatenate(sizes)).argmax()) if any(map(len, sizes)) else 0
+    for k in range(2, _LONGEST_PATTERN + 1):
+        same = n = 0
+        for s in sizes:
+            if len(s) < 2 * k:
+                continue
+            fewer = s != usual
+            # Where a node was silent for a while there are many in a row: look where both kinds are.
+            both = np.convolve(fewer, np.ones(k), "valid")[:len(s) - k]
+            at = np.flatnonzero(fewer[:len(s) - k] & (both < k))
+            same += int((s[at + k] == s[at]).sum())
+            n += len(at)
+        if n >= 10 and same >= 0.9 * n:
+            return True
+    return False
 
 
 def _multiples_of(d: np.ndarray, period: float, off_by: float = _OFF_BY) -> tuple[float, np.ndarray]:
@@ -445,8 +488,8 @@ class Counts:
         fewer, more = (self._stretches(sign * (n - usual), usual, change, noise, n, time) for sign in (-1, 1))
         return Judged(rate, fewer, more)
 
-    def _stretches(self, off, usual, change, noise, n, time) -> list[tuple[int, int, int, float]]:
-        """``(start, end, messages, how many off)`` where ``off`` adds up."""
+    def _stretches(self, off, usual, change, noise, n, time) -> list["Stretch"]:
+        """Where ``off`` adds up."""
         found = []
         run = None  # [first piece, sum, best sum, last piece of the best]
         gain = off - change / 2 * usual
@@ -455,9 +498,10 @@ class Counts:
             total = off[first:last + 1].sum()
             if total >= max(4.0, change * usual[first:last + 1].sum(), 6 * noise(last + 1 - first)):
                 a = self.first + first * self.width
-                found.append((a, int(min(a + (last + 1 - first) * self.width, self.first + len(n) * self.width
-                                         - self.width + time[-1] + self.silent[len(n) - 1])),
-                              int(n[first:last + 1].sum()), float(total)))
+                found.append(Stretch(
+                    a, int(min(a + (last + 1 - first) * self.width, self.first + len(n) * self.width
+                               - self.width + time[-1] + self.silent[len(n) - 1])),
+                    int(n[first:last + 1].sum()), float(total), int(time[first:last + 1].sum())))
 
         for i, g in enumerate(gain.tolist()):
             if run is None:
@@ -475,12 +519,21 @@ class Counts:
         return found
 
 
+class Stretch(NamedTuple):
+    """A time in which fewer or more messages came than usual."""
+    start: int
+    end: int
+    messages: int
+    off: float  # how many fewer, or more
+    sent_ns: int  # how long it is without its silences
+
+
 @dataclass(frozen=True)
 class Judged:
-    """What :meth:`Counts.judge` found. ``fewer``/``more``: (start, end, messages, how many off)."""
+    """What :meth:`Counts.judge` found."""
     rate: float  # messages per ns
-    fewer: list[tuple[int, int, int, float]]
-    more: list[tuple[int, int, int, float]]
+    fewer: list[Stretch]
+    more: list[Stretch]
 
 
 def _most_have(rates: np.ndarray, within: float) -> float:

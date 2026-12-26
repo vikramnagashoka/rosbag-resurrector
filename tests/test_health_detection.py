@@ -633,7 +633,19 @@ class TestTimeSlices:
     def test_a_topic_with_messages_elsewhere_did_record_some(self, sliceable):
         r = sliceable.time_slice(10, 15).health_report()
         assert [i.message for i in r.topic_scores["/once"].issues] == ["No messages in this time slice"]
-        assert r.topic_scores["/once"].empty and r.score == 100
+        assert r.topic_scores["/once"].empty and r.topic_scores["/once"].score == 100
+
+    @pytest.mark.parametrize("a, b, topic, severity, says", [
+        (30, 50, "/died", Severity.ERROR, "the topic stopped before it"),
+        (5, 20, "/late", Severity.WARNING, "the topic starts after it"),
+    ])
+    def test_a_topic_that_stopped_before_or_starts_after_it(self, sliceable, a, b, topic, severity, says):
+        """Would catch: score 100 and a note for a lidar that died a few seconds before the window
+        one looks at, though the whole recording calls it an error."""
+        r = sliceable.time_slice(a, b).health_report()
+        (issue,) = r.topic_scores[topic].issues
+        assert (issue.severity, issue.message) == (severity, f"No messages in this time slice: {says}")
+        assert r.topic_scores[topic].score == 85 and r.score < 100
 
     def test_a_silence_after_the_slices_first_message_is_an_outage(self, sliceable):
         """Would catch: a topic that runs into the slice taken for one still starting."""

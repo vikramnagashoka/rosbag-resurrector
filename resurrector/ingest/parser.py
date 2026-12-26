@@ -354,7 +354,7 @@ class _Windows:
         t, size = np.array(self.times, np.int64), np.array(self.sizes, np.int64)
         del self.times[:], self.sizes[:]
         for parts, (lo, hi) in zip(self.by_time, self.windows):
-            if sum(len(p[0]) for p in parts) < _MOST_IN_A_RUN and len(at := np.flatnonzero((t >= lo) & (t <= hi))):
+            if sum(len(p[0]) for p in parts) < _MOST and len(at := np.flatnonzero((t >= lo) & (t <= hi))):
                 parts.append((t[at], size[at]))
         for parts, (first, last) in zip(self.by_count, self.ranges):
             if first < self.n + len(t) and last > self.n:
@@ -363,8 +363,9 @@ class _Windows:
         self.n += len(t)
 
 
-# Of a window that holds a burst, no more messages than this.
-_MOST_IN_A_RUN = 8 * RUN_MESSAGES
+# How many messages at most a sample is made of, read from one window or taken from it:
+# a burst in one of several isn't how the topic sends.
+_MOST, _MOST_OF_SEVERAL = RUNS * RUN_MESSAGES, 8 * RUN_MESSAGES
 # Times that step back by less are messages stored slightly out of order.
 _STEP_NS = 100_000_000
 
@@ -404,13 +405,13 @@ def _runs_of(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarra
     """The intervals in each (times, sizes), whose messages are in the order they were written,
     and all the sizes. Where the times step back, by a clock that was set or because the topic
     is stored in pieces, one run ends and another begins."""
-    runs = []
+    runs, most = [], _MOST if len(parts) == 1 else _MOST_OF_SEVERAL
     for t, _ in parts:
-        t = t[:_MOST_IN_A_RUN]
+        t = t[:most]
         for piece in np.split(t, np.flatnonzero(np.diff(t) < -_STEP_NS) + 1):
             if len(piece) > 1:
                 runs.append(np.diff(np.sort(piece)))
-    return runs, np.concatenate([np.zeros(0, np.int64), *(size[:_MOST_IN_A_RUN] for _, size in parts)])
+    return runs, np.concatenate([np.zeros(0, np.int64), *(size[:most] for _, size in parts)])
 
 
 class MCAPParser:
@@ -823,10 +824,11 @@ class MCAPParser:
             summary = _summary(f, _reader(f))
             if summary.chunk_indexes and fast_mcap.can_read(summary):
                 with suppress(ValueError, KeyError, struct.error):  # a damaged index: read the messages
-                    found = fast_mcap.timing_in_windows(f, summary, windows, _MOST_IN_A_RUN)
-                    return {t: _runs_of(parts if _enough(parts) else fast_mcap.timing_by_count(
-                        f, summary, t, ranges[t], start_time_ns or 1, end_time_ns or fast_mcap.TIME_LIMIT))
-                        for t, parts in found.items()}
+                    found = fast_mcap.timing_in_windows(f, summary, windows, _MOST)
+                    if silent := {t: ranges[t] for t, parts in found.items() if not _enough(parts)}:
+                        found |= fast_mcap.timing_by_count(
+                            f, summary, silent, start_time_ns or 1, end_time_ns or fast_mcap.TIME_LIMIT)
+                    return {t: _runs_of(parts) for t, parts in found.items()}
         return self._timing_by_reading(windows, ranges, start_time_ns, end_time_ns, progress)
 
     def interval_runs(self, topic: str) -> list[np.ndarray]:

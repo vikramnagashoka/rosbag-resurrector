@@ -597,6 +597,7 @@ def timing_in_windows(
     for cid, ch in summary.channels.items():
         ids.setdefault(ch.topic, set()).add(cid)
     found = {topic: [[] for _ in spans] for topic, spans in windows.items()}
+    counted = {topic: [0] * len(spans) for topic, spans in windows.items()}
     wanted: dict[int, dict[str, list[int]]] = {}  # which windows a chunk is in: a chunk is read once for all topics
     for topic, spans in windows.items():
         for k, (lo, hi) in enumerate(spans):
@@ -605,44 +606,45 @@ def timing_in_windows(
                     wanted.setdefault(i, {}).setdefault(topic, []).append(k)
     for i, here in sorted(wanted.items()):
         here = {topic: left for topic, ks in here.items()
-                if (left := [k for k in ks if sum(len(t) for t, _ in found[topic][k]) < limit])}
+                if (left := [k for k in ks if counted[topic][k] < limit])}
         if not here:
             continue
-        index = _chunk_index(f.fileno(), summary, chunks[i])
+        index = _chunk_index(f.fileno(), summary, chunks[i], here)
         for topic, ks in here.items():
             t, size = index[topic]
             for k in ks:
                 lo, hi = windows[topic][k]
                 inside = np.flatnonzero((t >= lo) & (t <= hi))[:limit]
                 found[topic][k].append((t[inside], size[inside]))
+                counted[topic][k] += len(inside)
     return {topic: [joined(parts) for parts in runs if parts] for topic, runs in found.items()}
 
 
 def timing_by_count(
-    f: IO[bytes], summary, topic: str, ranges: list[tuple[int, int]], start_time: int, end_time: int,
-) -> list[tuple]:
-    """``(log times, payload sizes)`` of the topic's messages with these numbers, counted
-    from its first one in ``[start_time, end_time)`` in the order they were written: for one
-    that is silent most of the time. Raises what :func:`timing_in_windows` does."""
-
-    ids = {cid for cid, ch in summary.channels.items() if ch.topic == topic}
-    found: list[list] = [[] for _ in ranges]
-    n = 0
+    f: IO[bytes], summary, ranges: dict[str, list[tuple[int, int]]], start_time: int, end_time: int,
+) -> dict[str, list[tuple]]:
+    """``{topic: [(log times, payload sizes) of each range]}``: the messages with these numbers,
+    counted from the topic's first one in ``[start_time, end_time)`` in the order they were
+    written, for topics that are silent most of the time. Raises what :func:`timing_in_windows` does."""
+    ids = {cid: ch.topic for cid, ch in summary.channels.items() if ch.topic in ranges}
+    found: dict[str, list[list]] = {topic: [[] for _ in numbers] for topic, numbers in ranges.items()}
+    counted = dict.fromkeys(ranges, 0)
     for ci in sorted(summary.chunk_indexes, key=lambda ci: ci.chunk_start_offset):
-        if (ci.message_end_time < start_time or ci.message_start_time >= min(end_time, TIME_LIMIT)
-                or ids.isdisjoint(ci.message_index_offsets)):
+        if ci.message_end_time < start_time or ci.message_start_time >= min(end_time, TIME_LIMIT):
             continue
-        t, size = _chunk_index(f.fileno(), summary, ci)[topic]
-        inside = (t >= start_time) & (t < end_time)
-        t, size = t[inside], size[inside]
-        for k, (first, last) in enumerate(ranges):
-            if first < n + len(t) and last > n:
-                part = slice(max(0, first - n), last - n)
-                found[k].append((t[part], size[part]))
-        n += len(t)
-        if n >= ranges[-1][1]:
-            break
-    return [joined(parts) for parts in found if parts]
+        here = {topic for cid in ci.message_index_offsets
+                if (topic := ids.get(cid)) and counted[topic] < ranges[topic][-1][1]}
+        if not here:
+            continue
+        for topic, (t, size) in _chunk_index(f.fileno(), summary, ci, here).items():
+            inside, n = (t >= start_time) & (t < end_time), counted[topic]
+            t, size = t[inside], size[inside]
+            for parts, (first, last) in zip(found[topic], ranges[topic]):
+                if first < n + len(t) and last > n:
+                    part = slice(max(0, first - n), last - n)
+                    parts.append((t[part], size[part]))
+            counted[topic] += len(t)
+    return {topic: [joined(parts) for parts in runs if parts] for topic, runs in found.items()}
 
 
 def joined(parts: list[tuple]) -> tuple:
@@ -683,29 +685,33 @@ def topic_times(
     return {topic: np.sort(np.concatenate(p)) for topic, p in parts.items()}
 
 
-def _chunk_index(fd: int, summary, ci) -> dict[str, tuple]:
-    """``{topic: (log times, payload sizes)}`` in the order the messages were written, from a
-    chunk's message indexes. Two nodes' channels of a topic are one there, as in the messages."""
+def _chunk_index(fd: int, summary, ci, topics) -> dict[str, tuple]:
+    """``{topic: (log times, payload sizes)}`` of those of ``topics`` in a chunk, in the order the
+    messages were written, from its message indexes. Two nodes' channels of a topic are one there,
+    as in the messages."""
     import numpy as np
 
     base = ci.chunk_start_offset + ci.chunk_length
     index = os.pread(fd, ci.message_index_length, base)
     parts: dict[str, list] = {}
+    every = []
     for cid, at in ci.message_index_offsets.items():
         start, nbytes = _index_entries(index, at - base, cid)
-        pairs = np.frombuffer(index, "<i8", nbytes // 8, start)
-        parts.setdefault(summary.channels[cid].topic, []).append((pairs[::2], pairs[1::2]))
-    found = {topic: joined(p) for topic, p in parts.items()}
-    times = np.concatenate([t for t, _ in found.values()])
+        pairs = np.frombuffer(index, "<i8", nbytes // 8, start).reshape(-1, 2)
+        every.append(pairs)
+        if (topic := summary.channels[cid].topic) in topics:
+            parts.setdefault(topic, []).append(pairs)
+    times, offsets = np.concatenate(every).T
     # A record ends where the next one starts.
-    ends = np.sort(np.concatenate([o for _, o in found.values()] + [[ci.uncompressed_size]]))
+    ends = np.append(np.sort(offsets), ci.uncompressed_size)
     # As signed numbers, a time or offset past 2^63 is negative.
     if len(times) and (times.min() < ci.message_start_time or times.max() > ci.message_end_time
                        or ends[0] < 0 or ends[-2] >= ci.uncompressed_size):
         raise _Unreadable("its message index is damaged")
     out = {}
-    for topic, (t, o) in found.items():
-        if len(parts[topic]) > 1:
+    for topic, of in parts.items():
+        t, o = (of[0] if len(of) == 1 else np.concatenate(of)).T
+        if len(of) > 1:
             order = np.argsort(o)
             t, o = t[order], o[order]
         out[topic] = t, ends[np.searchsorted(ends, o, "right")] - o - _MESSAGE_HEAD
