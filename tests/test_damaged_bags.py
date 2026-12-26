@@ -368,7 +368,7 @@ def test_commands_answer_with_one_line(bag, tmp_path, args):
     assert result.exit_code == 1 and "Traceback" not in result.output
     assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
     assert str(bag) in text and "is damaged" in text and "time range" in text
-    assert "--start and --end, or time_slice(start, end) in Python" in text  # both ways to give one
+    assert "--start and --end of export and report, or time_slice(start, end) in Python" in text  # both ways to give one
 
 
 def test_a_folder_goes_on_past_a_damaged_bag(bag):

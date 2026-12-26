@@ -58,7 +58,8 @@ class LargeTopicError(ResurrectorError):
             text = (
                 f"A {name} export holds at most {threshold:,} rows of a topic, and "
                 f"{topic_name} has {message_count:,} messages. Use format=\"parquet\" "
-                f"(--format parquet), which takes any number, or export a shorter time range."
+                f"(--format parquet of export and dataset add-version), which takes any number, or export "
+                f"a shorter time range."
             )
         else:
             text = (
@@ -329,7 +330,8 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
             f"{what} doesn't fit in one RLDS episode: RLDS keeps an episode in one record, which can hold "
             f"{limit / 2**30:.3g} GB, and this one passed that by step {steps:,} ({columns} columns). "
             f"Nothing was written. Export fewer topics, a lower rate (downsample_hz, --downsample) or a shorter "
-            f"time range (--start, --end), or use format=\"parquet\" (--format parquet), which has no limit."
+            f"time range, or use format=\"parquet\" (--format parquet), which has no limit. The options are those "
+            f"of export and dataset add-version."
         )
 
 
@@ -1035,7 +1037,7 @@ class DamagedBagError(UnreadableBagError):
         self._explain(path)
 
     def _explain(self, path: str) -> None:
-        how, rest = "(--start and --end, or time_slice(start, end) in Python)", ""
+        how, rest = "(--start and --end of export and report, or time_slice(start, end) in Python)", ""
         if self.before or self.after:
             rest = (f" The rest of it still reads, with a time range that leaves {'those parts' if self.parts[1:] else 'that part'} "
                     f"out {how}." if self.all_parts else
@@ -1112,7 +1114,7 @@ class ImpossibleTimeError(UnreadableBagError):
             "No message comes before it, so the times have to be fixed where the bag was written."
             if before_sec is None else
             f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
-            f"(--end {before_sec:.3f}, or time_slice(0, {before_sec:.3f}) in Python)."
+            f"(--end {before_sec:.3f} of export and report, or time_slice(0, {before_sec:.3f}) in Python)."
         )
         super().__init__(path, ValueError(f"log time {log_time_ns}"), (
             f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "

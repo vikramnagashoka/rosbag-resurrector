@@ -1434,7 +1434,7 @@ def _recommendations(
                   or any(e and e[0][0] < real_span[0] for e in times))
         options = [f"--start {start:.3f}"] * before + [f"--end {end + 0.001:.3f}"] * after
         recs.append(f"{named(wrong)}: log times that can't be right. The recorder's clock was wrong or not set yet "
-                    "(with use_sim_time, before the first /clock). Leave those messages out: export or trim with "
+                    "(with use_sim_time, before the first /clock). Leave those messages out: `resurrector export` with "
                     f"{' '.join(options)}, or read a time_slice in Python.")
     if stopped := [t for t in topics if states[t].stopped]:
         recs.append(f"{named(stopped)}: one log time for every message. The clock stood still during the recording "
@@ -1443,7 +1443,8 @@ def _recommendations(
     if gapped := [t for t in lossy if states[t].gaps.count]:
         recs.append(f"{named(gapped)} {'has' if len(gapped) == 1 else 'have'} time gaps. "
                     "Check the sensor's connection and its driver's log at those times. "
-                    "If a topic only publishes on events, leave it out with --ignore-topic.")
+                    "If a topic only publishes on events, leave it out: --ignore-topic of health and qc, "
+                    "or HealthConfig(ignore_topics=[...]) in Python.")
     if dropped := [t for t in lossy if not states[t].gaps.count]:
         recs.append(f"{named(dropped)} lost messages one at a time. The recorder or the network can't keep up: "
                     "record with a larger --max-cache-size, to a faster disk, or with fewer topics.")

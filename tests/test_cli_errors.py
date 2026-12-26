@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 
 import pytest
+import typer.main
 from typer.testing import CliRunner
 
 from resurrector.cli.main import app
@@ -952,3 +954,60 @@ def test_a_value_can_look_like_an_option(good_bag, tmp_path, monkeypatch):
     assert _run("export", good_bag, "-t", "/imu/data", "--output=--overwrite").exit_code == 0
     assert {"-out", "--overwrite"} <= {p.name for p in tmp_path.iterdir()}
     assert "can't be negative" in _run("report", good_bag, "--start", "-1", "--end", "2", "-o", "x.html").output
+
+
+def _options(command: str) -> set[str]:
+    group = typer.main.get_command(app)
+    for name in command.split():
+        group = getattr(group, "commands", {}).get(name)
+        if group is None:
+            return set()
+    return {o for p in group.params for o in p.opts}
+
+
+NAMED = r"((?:dataset |contract |bridge )?[a-z][a-z-]*)"
+
+
+@pytest.mark.parametrize("trouble", ["a damaged part", "an impossible time", "too long for NumPy", "too big for RLDS", "gaps"])
+def test_advice_names_the_command_that_has_the_option(tmp_path, monkeypatch, trouble):
+    """Would catch: `quicklook` saying "leave it out with --ignore-topic", and `dataset export`
+    "--format parquet", "--start and --end", options they don't have."""
+    from resurrector.core import export
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.dataset import DatasetManager
+    from resurrector.core.exceptions import EpisodeTooLargeError
+    from tests.test_damaged_bags import damage, write_bag
+    from tests.test_health_detection import every, write_bag as write_topics
+
+    bag, db, out, metrics = (tmp_path / n for n in ("run.mcap", "i.db", "out", "metrics.json"))
+    metrics.write_text('[{"name": "mean:/a:x"}]')
+    write_bag(bag, last_time=2**63 + 5 if trouble == "an impossible time" else None)
+    fmt = {"too long for NumPy": "numpy", "too big for RLDS": "rlds"}.get(trouble, "parquet")
+    for args in (["create", "ds"], ["add-version", "ds", "1", "-b", bag, "-t", "/a", "-f", fmt]):
+        assert (r := _run("dataset", *args, "--db", db)).exit_code == 0, r.output
+    exports = [["export", bag, "-t", "/a", "-f", fmt, "-o", out], ["dataset", "export", "ds", "1", "--db", db, "-o", out]]
+    reads = [[c, bag] for c in ("info", "health", "quicklook", "qc")] + [["benchmark", bag, "--metrics", metrics]] + [["contract", "init", bag, "-o", out]]
+    if trouble == "a damaged part":
+        damage(bag)
+    elif trouble == "too long for NumPy":
+        monkeypatch.setattr(export, "NUMPY_HARD_CAP", 100)
+    elif trouble == "too big for RLDS":
+        def too_big(*args, **kwargs):  # without tensorflow the writer isn't reached
+            raise EpisodeTooLargeError("run.mcap", 5_000_000, 3, 2**31 - 1)
+        monkeypatch.setattr(BagFrame, "export", too_big)
+        monkeypatch.setattr(DatasetManager, "export_version", too_big)
+    elif trouble == "gaps":
+        bursts = [*every(10, 2, start=1), *every(10, 2, start=20)]
+        write_topics(bag, sorted([("/ref", t, None) for t in every(10, 30)] + [("/contact", t, None) for t in bursts],
+                                 key=lambda m: m[1]))
+    runs = {"a damaged part": reads + exports, "an impossible time": reads + exports, "gaps": reads[:3]}.get(trouble, exports)
+    advised = 0
+    for args in runs:
+        command = " ".join(args[:2]) if args[0] in ("dataset", "contract") else args[0]
+        text = _run(*args).output
+        there = set(_options(command)).union(*(
+            _options(name) for groups in re.findall(rf"(?: of|`resurrector) {NAMED}(?: and {NAMED})?", text) for name in groups if name))
+        named = set(re.findall(r"(?<![\w-])--[a-z][a-z-]+", text))
+        assert named <= there, (args, named - there, text)
+        advised += bool(named)
+    assert advised >= 2, text
