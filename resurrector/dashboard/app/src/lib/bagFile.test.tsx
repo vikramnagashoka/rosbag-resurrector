@@ -523,7 +523,7 @@ describe('a page', () => {
   it('the Explorer closes a topic that the new recording hasn’t', async () => {
     // Would catch: its window and its derived lines, on the next topic opened.
     vi.mocked(api.listAnnotations).mockResolvedValue({ annotations: [
-      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
+      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, in_recording: true, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
     at('/classic/bag/1?topic=%2Fa&start=0&end=2')
     await settle()
     fireEvent.click(screen.getByText('Transform…'))
@@ -543,7 +543,7 @@ describe('a page', () => {
     // Would catch: the Transform dialog or the explanation, back by itself on
     // the next topic that is opened.
     vi.mocked(api.listAnnotations).mockResolvedValue({ annotations: [
-      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
+      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, in_recording: true, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
     for (const open of ['Transform…', 'Explain ✨']) {
       file = '1'; topics = ['/a', '/b']
       at('/classic/bag/1?topic=%2Fa&start=0&end=2')

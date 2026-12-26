@@ -2367,6 +2367,13 @@ def _recorded(bag: dict[str, Any]) -> tuple[int, int]:
     return int(start or 0), int(end or 0)
 
 
+_ROUNDED_NS = 1_000_000  # a page writes the last second to 1 ms, so it can be past the end
+
+
+def _note_time(ns: int, start: int, end: int) -> dict[str, Any]:
+    return {"t_sec": bag_seconds(ns, start), "in_recording": start <= ns <= end + _ROUNDED_NS}
+
+
 @app.get("/api/bags/{bag_id}/annotations")
 def list_annotations_api(
     bag_id: int,
@@ -2376,16 +2383,18 @@ def list_annotations_api(
 
     Topic-scoped queries include bag-global annotations (topic IS NULL)
     so users see their general notes alongside per-topic notes. ``t_sec`` is
-    each note's time in seconds from the bag's start.
+    each note's time in seconds from the bag's start. ``in_recording`` is
+    false for one outside it, such as a note on what the file held before it
+    was recorded again.
     """
     index = _get_index()
     try:
         bag = index.get_bag(bag_id)
         if bag is None:
             raise _no_such_bag(bag_id)
-        start, _ = _recorded(bag)
+        recorded = _recorded(bag)
         return {"annotations": [
-            {**a, "t_sec": bag_seconds(a["timestamp_ns"], start)}
+            {**a, **_note_time(a["timestamp_ns"], *recorded)}
             for a in index.list_annotations(bag_id, topic=topic)
         ]}
     finally:
@@ -2426,7 +2435,7 @@ def create_annotation_api(
         start, end = _recorded(bag)
         if field == "t_sec":
             ts += start
-            if ts > end + 1_000_000:  # the last second as a page rounds it is inside
+            if ts > end + _ROUNDED_NS:
                 raise HTTPException(400, f"This recording ends at {bag_seconds(end, start):.3f} s.")
         if not 0 <= ts <= _INT64_MAX:
             raise HTTPException(400, f"'{field}' is outside any time a recording can have.")
@@ -2434,7 +2443,7 @@ def create_annotation_api(
             bag_id, ts, text, topic=payload.get("topic"),
         )
         return {"id": aid, "bag_id": bag_id, "timestamp_ns": ts,
-                "t_sec": bag_seconds(ts, start), "text": text,
+                **_note_time(ts, start, end), "text": text,
                 "topic": payload.get("topic")}
     finally:
         index.close()

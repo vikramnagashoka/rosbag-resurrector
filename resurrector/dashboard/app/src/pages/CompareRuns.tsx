@@ -17,7 +17,7 @@ import { api, Bag, bagLabel, bagState, CompareSeriesResponse, FieldStats } from 
 import BagPicker from '../components/BagPicker'
 import { NumberField } from '../components/NumberField'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { fmtValue } from '../lib/format'
+import { fmtValue, plotText } from '../lib/format'
 import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
 import { useBagNow } from '../lib/useBagNow'
 import { useLatest } from '../lib/useLatest'
@@ -272,12 +272,12 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   const traces = lines.map(({ t, v }, i) => ({
     type: 'scattergl' as const,
     mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,
-    name: resp.labels[i],
+    name: plotText(resp.labels[i]),
     x: t,
     y: v,   // a missing value is null, which is a gap
     line: { color: colorOf(i), width: 1.4 },
     customdata: hoverValues({ t, v }, ...lines),
-    hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
+    hovertemplate: `<b>%{fullData.name}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
   return (
@@ -319,7 +319,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
         data={diffLine ? [...traces, {
           type: 'scattergl' as const,
           mode: 'lines' as const,
-          name: `${resp.labels[1]} − ${resp.labels[0]}`,
+          name: plotText(`${resp.labels[1]} − ${resp.labels[0]}`),
           x: diffLine.t,
           y: diffLine.v,
           line: { color: DIFF_COLOR, width: 1.4, dash: 'dash' as const },
@@ -344,7 +344,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
             gridcolor: '#30363d',
           },
           yaxis: {
-            title: { text: valueCol, standoff: 12 },
+            title: { text: plotText(valueCol), standoff: 12 },
             color: '#8b949e',
             gridcolor: '#30363d',
             automargin: true,

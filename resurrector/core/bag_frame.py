@@ -376,12 +376,13 @@ class TopicView:
             if arr is not None:
                 yield msg.timestamp_ns, arr
             else:
-                damaged, first = damaged + 1, first or msg.timestamp_ns
+                damaged, first = damaged + 1, msg.timestamp_ns if first is None else first
                 why = (f"not a whole JPEG or PNG picture; their format says {msg.data.get('format', '')!r}"
                        if is_compressed else "fewer bytes than the image size needs")
         if damaged:
-            logger.warning("%d frame(s) on %s couldn't be decoded and were skipped (first at %d): %s.",
-                           damaged, self._topic_name, first, why)
+            start = parse_bag(self._bag_path).get_metadata().start_time_ns
+            logger.warning("%d frame(s) on %s couldn't be decoded and were skipped (first at %.3f s of the bag): %s.",
+                           damaged, self._topic_name, (first - start) / 1e9, why)
 
     def iter_chunks(self, chunk_size: int = 50_000) -> Iterator[pl.DataFrame]:
         """Yield the topic as Polars DataFrames in fixed-size chunks. Bounded memory.

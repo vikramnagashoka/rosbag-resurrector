@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformPreviewResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
-import { cellText, count, fmtSec, noMessages, scalarText } from '../../lib/format'
+import { cellText, count, fmtTimes, noMessages, scalarText } from '../../lib/format'
 import { drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
 import Messages from '../../components/Messages'
 import { isMac } from '../CopyCommand'
@@ -120,6 +120,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
   const lines = useMemo(() => (resp ? [{ ...resultLine(resp), color: QUERY_COLOR }] : []), [resp])
   const hasValues = lines.some(l => l.v.some(v => v !== null))
   const head = resp?.head ?? []
+  const headTimes = fmtTimes(head.map(row => row.t_sec), 4)
 
   if (bagId == null || !topic) return <div className="nb-cell-loading">No topic selected.</div>
 
@@ -186,7 +187,7 @@ export default function QueryCell({ bagId, topic, expression, onRuntime, onPatch
                 <tbody>
                   {head.map((row, i) => (
                     <tr key={i}>
-                      <td>{fmtSec(row.t_sec, 0.01)}</td>
+                      <td>{headTimes[i]}</td>
                       <td>{cellText(row[resp.label], resp.exact?.[resp.label]?.[i])}</td>
                     </tr>
                   ))}

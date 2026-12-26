@@ -296,7 +296,7 @@ test.describe('Explorer', () => {
       const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
       await page.mouse.move(box.x + box.width * 0.3, box.y + 60)
       await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
-      const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
+      const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
       await expect(said).toHaveCount(0)
       const drawn = page.waitForRequest(r => r.url().includes('/topics//spiky?'))
       utimesSync(path, new Date(), new Date(Date.now() + 5000))
@@ -322,7 +322,7 @@ test.describe('Explorer', () => {
       const [red, , blue] = pen.getImageData(0, 0, 1, 1).data
       return red > 200 ? 'red' : blue > 200 ? 'blue' : 'none'
     })
-    const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
+    const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
     await withBag(request, bag.root, 'first_take', 'take', async ({ id, path }) => {
       await page.goto(`/n/nb-bag-${id}`)
       const cells = []
@@ -372,7 +372,7 @@ test.describe('Explorer', () => {
     const writtenAgain = async (path: string, seconds: number) => {
       utimesSync(path, new Date(), new Date(Date.now() + seconds * 1000))
       await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-      await expect(page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })).toBeVisible()
+      await expect(page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })).toBeVisible()
       await page.waitForTimeout(500)
     }
     await withBag(request, bag.root, 'known_values', 'saved', async ({ id, path }) => {
@@ -405,6 +405,32 @@ test.describe('Explorer', () => {
       await expect(page.getByLabel('Derived series')).toContainText('d(data)/dt')
       await page.getByRole('button', { name: 'Save' }).click()
       await expect(page.getByText('the arm hit the table')).toBeVisible()
+    })
+  })
+
+  test('a bookmark of an earlier recording leaves the chart alone', async ({ page, request }) => {
+    // Would catch: the time axis from -1000 s to a 3 s recording at its right
+    // edge, for a bookmark made before the file was recorded again; a note
+    // with <b> in it drawn as bold text; and a zoom into another recording
+    // under the old one's header until the page got the focus again.
+    await withBag(request, bag.root, 'first_take', 'marked', async ({ id, path }) => {
+      const start = (await (await request.get(`/api/bags/${id}`)).json()).start_time_ns
+      const note = (data: object) => request.post(`/api/bags/${id}/annotations`, { data })
+      expect((await note({ timestamp_ns: start - 1e12, text: 'the old run', topic: '/level' })).ok()).toBe(true)
+      expect((await note({ t_sec: 0.5, text: '<b>bumped</b>', topic: '/level' })).ok()).toBe(true)
+      await page.goto(`/classic/bag/${id}?topic=/level`)
+      const chart = page.locator('.js-plotly-plot').filter({ has: page.locator('.annotation-text') })
+      await expect(chart.locator('.annotation-text')).toHaveText(['<b>bumped</b>'])
+      const from = await chart.evaluate(el => (el as unknown as { _fullLayout: { xaxis: { range: number[] } } })._fullLayout.xaxis.range[0])
+      expect(from).toBeGreaterThan(-1)
+      const marks = page.locator('.explorer-bookmarks')
+      await expect(marks.getByRole('button', { name: /^Not in this recording/ })).toBeDisabled()
+
+      const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
+      await expect(said).toHaveCount(0)
+      writeFileSync(path, readFileSync(join(bag.root, 'second_take.fixture')))
+      await marks.getByRole('button', { name: /^t=0.500s/ }).click()
+      await expect(said).toBeVisible()
     })
   })
 

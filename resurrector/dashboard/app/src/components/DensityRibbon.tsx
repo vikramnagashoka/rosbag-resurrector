@@ -11,7 +11,7 @@
 import React, { useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api } from '../api'
-import { count, shortNames } from '../lib/format'
+import { count, plotText, shortNames } from '../lib/format'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
 
@@ -79,7 +79,7 @@ export default function DensityRibbon({
       hoverTexts.push(
         row.map(
           (c, i) =>
-            `${t}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${count(c, 'msg')}`,
+            `${plotText(t)}<br>${(((i + 0.5) / row.length) * dur).toFixed(2)}s<br>${count(c, 'msg')}`,
         ),
       )
     }
@@ -187,7 +187,7 @@ export default function DensityRibbon({
             autorange: 'reversed',   // the first topic is the top row
             // Every row labelled, and the bars get most of the width.
             tickvals: topics,
-            ticktext: shortNames(topics, 30),
+            ticktext: shortNames(topics, 30).map(plotText),
             color: '#8b949e',
             tickfont: { size: 10 },
             automargin: true,

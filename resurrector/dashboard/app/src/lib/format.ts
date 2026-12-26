@@ -100,6 +100,16 @@ export function fmtSec(sec: number, spanSec = 1): string {
   return `${sec.toFixed(timeDigits(spanSec))}s`
 }
 
+// The times of a table's rows: with as many decimals as tell each from the next.
+export function fmtTimes(secs: number[], least = 3): string[] {
+  let digits = least
+  while (digits < 9 && secs.some((s, i) => i > 0 && s !== secs[i - 1] && s.toFixed(digits) === secs[i - 1].toFixed(digits))) digits++
+  return secs.map(s => `${s.toFixed(digits)}s`)
+}
+
+// A name for a Plotly label, which reads <b> and &amp; as HTML.
+export const plotText = (name: string) => name.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+
 interface Finding { check: string; message: string; start_sec?: number | null; end_sec?: number | null }
 
 // When a health finding happened, or null where its message says so: how late

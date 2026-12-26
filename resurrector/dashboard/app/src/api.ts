@@ -300,6 +300,7 @@ export interface Annotation {
   topic?: string | null
   timestamp_ns: number
   t_sec: number        // seconds from the bag's start; timestamp_ns is rounded by JSON.parse
+  in_recording: boolean   // false: outside it, e.g. of what the file held before
   text: string
   created_at?: string
   updated_at?: string

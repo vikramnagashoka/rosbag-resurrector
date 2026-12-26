@@ -28,6 +28,7 @@ import Plot from 'react-plotly.js'
 // @ts-ignore — the package exports ES modules but has no types.
 import Plotly from 'plotly.js-cartesian-dist-min'
 import { Annotation } from '../api'
+import { plotText, timeDigits } from '../lib/format'
 import { flatRange, hasLonePoint, hoverValues, Line, VALUE_AXIS } from '../lib/plotSeries'
 
 interface Props {
@@ -75,19 +76,20 @@ export default function TopicPlot({
   // parent never hears of.
   const [resets, setResets] = useState(0)
 
+  const digits = range ? Math.max(3, timeDigits(range.end - range.start)) : 3
   const plotData = useMemo(() => {
     const all = [
       ...series.map((s, i) => ({
         type: 'scattergl' as const,
         mode: drawMode(s),
         marker: { size: 4 },
-        name: s.label,
+        name: plotText(s.label),
         x: s.t,
         y: s.v,
         xaxis: 'x',
         yaxis: i === 0 ? 'y' : `y${i + 1}`,
         customdata: hoverValues(s),
-        hovertemplate: `<b>${s.label}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
+        hovertemplate: `<b>%{fullData.name}</b><br>t=%{x:.${digits}f}s<br>v=%{customdata}<extra></extra>`,
         line: { width: 1.2 },
       })),
       // Derived series live in their own subplot at the bottom so they
@@ -96,18 +98,18 @@ export default function TopicPlot({
         type: 'scattergl' as const,
         mode: drawMode(s),
         marker: { size: 4 },
-        name: s.label,
+        name: plotText(s.label),
         x: s.t,
         y: s.v,
         xaxis: 'x',
         yaxis: `y${series.length + i + 1}`,
         customdata: hoverValues(s),
-        hovertemplate: `<b>${s.label} (derived)</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
+        hovertemplate: `<b>%{fullData.name} (derived)</b><br>t=%{x:.${digits}f}s<br>v=%{customdata}<extra></extra>`,
         line: { width: 1.2, dash: 'dot' as const },
       })),
     ]
     return all
-  }, [series, derivedSeries])
+  }, [series, derivedSeries, digits])
 
   const plotLayout = useMemo(() => {
     const totalRows = series.length + (derivedSeries?.length ?? 0)
@@ -127,7 +129,7 @@ export default function TopicPlot({
       const domainBottom = 1 - (i + 1) * subplotHeight + verticalGap
       axes[`yaxis${i === 0 ? '' : i + 1}`] = {
         domain: [domainBottom, domainTop],
-        title: { text: series[i].label, font: { size: titleFontSize } },
+        title: { text: plotText(series[i].label), font: { size: titleFontSize } },
         tickfont: { size: tickFontSize },
         gridcolor: '#30363d',
         zerolinecolor: '#30363d',
@@ -143,7 +145,7 @@ export default function TopicPlot({
       const domainBottom = 1 - (slot + 1) * subplotHeight + verticalGap
       axes[`yaxis${slot + 1}`] = {
         domain: [domainBottom, domainTop],
-        title: { text: s.label.length > 28 ? `${s.label.slice(0, 27)}…` : s.label, font: { size: titleFontSize, color: '#a371f7' } },
+        title: { text: plotText(s.label.length > 28 ? `${s.label.slice(0, 27)}…` : s.label), font: { size: titleFontSize, color: '#a371f7' } },
         tickfont: { size: tickFontSize },
         gridcolor: '#30363d',
         zerolinecolor: '#30363d',
@@ -170,7 +172,7 @@ export default function TopicPlot({
         y: 1,
         xref: 'x' as const,
         yref: 'paper' as const,
-        text: a.text.length > 40 ? a.text.slice(0, 37) + '…' : a.text,
+        text: plotText(a.text.length > 40 ? a.text.slice(0, 37) + '…' : a.text),
         showarrow: true,
         arrowhead: 2,
         arrowsize: 0.7,

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, TopicDataResponse } from '../api'
 import { useBagFile } from '../lib/bagFile'
-import { cellText, count, fmtSec } from '../lib/format'
+import { cellText, count, fmtTimes } from '../lib/format'
 
 // A topic's messages as recorded, a page at a time: the only way to read
 // text, which has no line to plot. Nothing when its messages have no field
@@ -45,6 +45,7 @@ export default function Messages({ bagId, topic, range, classic = false }: {
   if (!columns.length || !resp.data.length) return null
 
   const last = offset + resp.data.length
+  const times = fmtTimes(resp.t_sec ?? [])
   const page = (to: number, label: string) => (
     <button type="button" className={classic ? undefined : 'nb-more'} style={classic ? CLASSIC_BUTTON : undefined}
             onClick={() => setOffset(to)}>
@@ -61,7 +62,7 @@ export default function Messages({ bagId, topic, range, classic = false }: {
           <tbody>
             {resp.data.map((row, i) => (
               <tr key={offset + i}>
-                <td>{resp.t_sec?.[i] === undefined ? '—' : fmtSec(resp.t_sec[i], 0.1)}</td>
+                <td>{times[i] ?? '—'}</td>
                 {columns.map(c => <td key={c}>{cellText(row[c], resp.exact?.[c]?.[i])}</td>)}
               </tr>
             ))}

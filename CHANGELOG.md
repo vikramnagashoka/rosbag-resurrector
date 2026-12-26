@@ -160,8 +160,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   `find_events`: a sum of clock times or a 64-bit counter times 16 is exact.
   The product of a whole column, and powers of 3 and more, are floats.
 - Values have as many digits as tell them apart: a latitude of 47.3977120
-  isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, and a
-  rate under 1 Hz isn't 0.
+  isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, rows
+  1 ms apart have different times, and a rate under 1 Hz isn't 0.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
   what you type, arguments by name too, or names the one it can't use.
@@ -205,7 +205,8 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   too, and long lists have a filter.
 - A page left open while its bag was recorded again shows the new recording,
   all of it, and keeps what you had typed or opened. A notebook and the
-  Explorer offer to scan it.
+  Explorer offer to scan it. A bookmark made in the earlier recording is
+  listed as such and stays off the new one's chart.
 - A page left open while the index was deleted and built again says so. It
   never shows another recording under your bag's name.
 - An export or trim asks before it replaces a file. A trim of one topic

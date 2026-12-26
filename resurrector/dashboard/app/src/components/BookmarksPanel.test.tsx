@@ -9,7 +9,8 @@ import BookmarksPanel from './BookmarksPanel'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
-const note = (id: number) => ({ id, bag_id: 1, t_sec: id, topic: '/ramp', text: `note ${id}` } as unknown as Annotation)
+const note = (id: number) => (
+  { id, bag_id: 1, t_sec: id, in_recording: true, topic: '/ramp', text: `note ${id}` } as unknown as Annotation)
 
 function Panel() {
   const [annotations, setAnnotations] = useState([note(1), note(2), note(3)])
@@ -50,4 +51,20 @@ it('leaves the focus where the same key deletes nothing more', async () => {
   await act(async () => answers[2]())
   expect(screen.getByText(/No bookmarks yet/)).toBeTruthy()
   expect(document.activeElement!.className).toContain('explorer-bookmarks')
+})
+
+it('says a bookmark is not in this recording, and does not jump to it', () => {
+  // Would catch: "t=-996.750s" for one made before the file was recorded
+  // again, and a click on it that did nothing.
+  const jump = vi.fn()
+  render(<ErrorToastProvider>
+    <BookmarksPanel bagId={1} annotations={[note(1), { ...note(2), t_sec: -996.75, in_recording: false }]}
+      onJump={jump} onAnnotationsChanged={() => {}} onAdd={() => {}} />
+  </ErrorToastProvider>)
+  const old = screen.getByRole('button', { name: 'Not in this recording note 2 /ramp' })
+  expect(old).toBeDisabled()
+  expect(screen.queryByText(/996/)).toBeNull()
+  expect(remove(2)).toBeEnabled()
+  fireEvent.click(screen.getByText('note 1'))
+  expect(jump).toHaveBeenCalledTimes(1)
 })

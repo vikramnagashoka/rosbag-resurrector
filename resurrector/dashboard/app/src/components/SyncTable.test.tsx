@@ -7,6 +7,15 @@ import SyncTable from './SyncTable'
 
 afterEach(cleanup)
 
+it('tells rows apart that are microseconds from each other', () => {
+  // Would catch: 1.000s on every row of a 100 kHz topic.
+  render(
+    <SyncTable resp={{
+      columns: ['x'], data: [{ x: 1 }, { x: 2 }, { x: 3 }], total: 3, downsampled: false, t_sec: [1, 1.00001, 1.00002],
+    } as unknown as React.ComponentProps<typeof SyncTable>['resp']} />)
+  expect(['1.00000s', '1.00001s', '1.00002s'].map(t => screen.getAllByText(t).length)).toEqual([1, 1, 1])
+})
+
 it('keeps column names and nanoseconds, and marks what is missing', () => {
   // Would catch: 1700000000123456789 shown as ...456800, ramp__data shown as
   // ramp..data, columns past the 12th left out, and no word about held rows.

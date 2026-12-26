@@ -314,13 +314,17 @@ def test_a_note_counts_from_the_start_of_the_recording_that_is_shown(client, tmp
     def listed():
         return {n["text"]: round(n["t_sec"], 3) for n in client.get(notes).json()["annotations"]}
 
+    def outside():
+        return [n["text"] for n in client.get(notes).json()["annotations"] if not n["in_recording"]]
+
     before = listed()
-    assert before == {"old": -499.9, "new": 0.4}
+    assert before == {"old": -499.9, "new": 0.4} and made["in_recording"] and outside() == ["old"]
     client.post("/api/scan", params={"path": str(run)})
-    assert listed() == before
+    assert listed() == before and outside() == ["old"]
     assert client.post(notes, json={"t_sec": 1.5, "text": "x"}).status_code == 400
     end = client.get(f"/api/bags/{bag}").json()["duration_sec"]  # a page shows it to the millisecond, rounded up or down
     assert client.post(notes, json={"t_sec": end + 0.0005, "text": "end"}).status_code == 200
+    assert outside() == ["old"]
     assert client.post(notes, json={"t_sec": end + 0.0015, "text": "x"}).status_code == 400
     before = listed()
     # A file that can't be read is no reason to lose the notes.

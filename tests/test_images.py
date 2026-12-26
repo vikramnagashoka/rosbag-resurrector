@@ -255,7 +255,7 @@ class TestWhatCantBeRead:
         good, cut = raw_msg("rgb8", data, step), raw_msg("rgb8", data[:-100], step)
         bag = write_images(tmp_path / "d.mcap", {"/cam": [good, cut, good, cut]})
         assert len(list(BagFrame(bag)["/cam"].iter_images())) == 2
-        assert f"2 frame(s) on /cam couldn't be decoded and were skipped (first at {T0 + 10**8})" in caplog.text
+        assert "2 frame(s) on /cam couldn't be decoded and were skipped (first at 0.100 s of the bag)" in caplog.text
         assert "fewer bytes than the image size needs" in caplog.text
 
     def test_a_compressed_frame_that_is_no_picture_says_so(self, tmp_path, caplog):
@@ -265,7 +265,7 @@ class TestWhatCantBeRead:
         bag = write_images(tmp_path / "d.mcap", {"/cam": msgs}, kind="sensor_msgs/msg/CompressedImage")
         [(_, frame)] = BagFrame(bag)["/cam"].iter_images()
         assert np.array_equal(frame, scene())
-        assert f"1 frame(s) on /cam couldn't be decoded and were skipped (first at {T0}): " in caplog.text
+        assert "1 frame(s) on /cam couldn't be decoded and were skipped (first at 0.000 s of the bag): " in caplog.text
         assert "not a whole JPEG or PNG picture; their format says 'jxl'" in caplog.text
 
     @pytest.mark.parametrize("fmt", ["h264", "H.265", "hevc", "av1", "libx264", "bgr8; hevc_nvenc", "libsvtav1"])

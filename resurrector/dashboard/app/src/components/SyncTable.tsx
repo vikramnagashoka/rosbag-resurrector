@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import type { SyncedDataResponse } from '../api'
-import { cellText, count, fmtSec } from '../lib/format'
+import { cellText, count, fmtTimes } from '../lib/format'
 import { leftOutLine } from '../lib/plotSeries'
 
 // Synced rows as a table, for the notebook's sync cell and the classic Sync
@@ -23,6 +23,7 @@ interface Props {
 export default function SyncTable({ resp, cursor, tableClass, scrollClass, footClass }: Props) {
   const rows = Math.min(resp.data.length, MAX_ROWS)
   const times = resp.t_sec ?? []
+  const written = fmtTimes(times.slice(0, rows))
 
   const first = resp.first_row ?? 0
   const box = useRef<HTMLDivElement>(null)
@@ -66,7 +67,7 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
           <tbody>
             {Array.from({ length: rows }, (_, i) => (
               <tr key={i} className={i === cursorRow ? 'nb-row-cursor' : undefined}>
-                <td>{times[i] === undefined ? '—' : fmtSec(times[i], 0.1)}</td>
+                <td>{written[i] ?? '—'}</td>
                 {resp.columns.map(c => <td key={c}>{cellText(resp.data[i][c], resp.exact?.[c]?.[i])}</td>)}
               </tr>
             ))}

@@ -118,6 +118,8 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   // showing "0 bookmarks" while the chart drew them just fine.
   const [annotations, setAnnotations] = useState<Annotation[]>([])
   const [annotationsLoading, setAnnotationsLoading] = useState(true)
+  // One from before the file was recorded again would stretch the time axis to it.
+  const marks = useMemo(() => annotations.filter(a => a.in_recording), [annotations])
 
   useEffect(() => {
     const next = new URLSearchParams(params)
@@ -160,7 +162,13 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
   // Fetch the lines on topic change OR zoom. An image topic has pictures to
   // show; its header fields are only read when its plot is asked for.
   const skipPlot = !!isImageTopic && activeTab !== 'plot'
+  const readOf = useRef(file)
   useEffect(() => {
+    // The file can be another one since the page last looked. It looks again
+    // then, but not for each read that causes: a bag being recorded is another
+    // file every time.
+    const sameFile = readOf.current === file
+    readOf.current = file
     if (!selectedTopic || skipPlot) return
     let cancelled = false
     api.getTopicSeries(bagId, selectedTopic, {
@@ -168,7 +176,11 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
       startSec: xRangeSec?.start,
       endSec: xRangeSec?.end,
     })
-      .then(resp => { if (!cancelled) setLoaded({ topic: selectedTopic, resp, error: null }) })
+      .then(resp => {
+        if (cancelled) return
+        setLoaded({ topic: selectedTopic, resp, error: null })
+        if (sameFile && resp.file !== bag.file) onScanned()
+      })
       .catch(e => { if (!cancelled) setLoaded({ topic: selectedTopic, resp: null, error: String(e?.message ?? e) }) })
     return () => { cancelled = true }
   }, [bagId, selectedTopic, xRangeSec, skipPlot, file])
@@ -556,7 +568,7 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
                             setSelectMode(false)
                           }}
                           selectMode={selectMode}
-                          annotations={annotations}
+                          annotations={marks}
                           onPoint={sec => { pointedAt.current = sec }}
                           onMark={setMarking}
                         />
