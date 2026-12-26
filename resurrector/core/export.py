@@ -72,7 +72,7 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import renamed, safe_names
+from resurrector.core.topic_names import free_name, renamed, safe_names
 from resurrector.core.transforms import check_rate
 
 if TYPE_CHECKING:
@@ -828,7 +828,7 @@ class Exporter:
                 before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
-            LargeTopicError: If ``format == "numpy"`` and a topic has
+            LargeTopicError: If ``format == "numpy"`` and a table would have
                 more than ``NUMPY_HARD_CAP`` rows. Raised before anything
                 is written.
             ImportError: The format's optional dependency is missing.
@@ -864,7 +864,8 @@ class Exporter:
     ) -> Path:
         from resurrector.core.output_folder import output_folder
 
-        topics = check_export(bag_frame, topics, format, settings["downsample_hz"])
+        topics = check_export(bag_frame, topics, format, settings["downsample_hz"],
+                              anchor=settings["sync_anchor"] if settings["sync"] else None)
         topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
@@ -1088,7 +1089,9 @@ class Exporter:
             output_path: MP4 file to write. Parent directory is created.
             fps: Output frame rate. Default: the rate the frames were
                 recorded at (divided by ``every_n``), so the video plays
-                in real time.
+                in real time. A video can't have a frame every 10 minutes,
+                or one every 10 microseconds: it gets the nearest rate it
+                can, with a warning.
             codec: FourCC string for the encoder. Default ``"mp4v"``;
                 use ``"avc1"`` for broader compatibility on some players.
             max_frames: Stop after this many frames. ``None`` for no limit.
@@ -1129,7 +1132,12 @@ class Exporter:
         refuse_to_overwrite_source(output, topic_view._bag_path)
         refuse_to_replace_file(output, overwrite)
         if fps is None:
-            fps = (_recorded_rate(topic_view) or 30.0) / every_n
+            recorded = (_recorded_rate(topic_view) or 30.0) / every_n
+            fps = min(max(recorded, VIDEO_RATES[0]), VIDEO_RATES[1])
+            if fps != recorded:
+                logger.warning("%s was recorded at %.3g frames per second, which no video can have, so this one plays "
+                               "at %g. To choose the rate: export-frames --video --fps, or export_video(fps=...).",
+                               topic_view.name, recorded, fps)
         limits = None
         if first[1].dtype not in (np.uint8, np.bool_):
             ranges = [r for _, a in _pick_frames(topic_view, every_n, max_frames) if (r := value_range(a))]
@@ -1142,9 +1150,7 @@ class Exporter:
             writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
             try:
                 if not writer.isOpened():
-                    raise ValueError(
-                        f"OpenCV can't write {output.name!r} with codec {codec!r}. Give the file an .mp4 name."
-                    )
+                    raise ValueError(_no_video(output, codec, fps, w, h))
                 for ts, arr in itertools.chain([first], frames):
                     arr = to_display(arr, limits)
                     bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
@@ -1158,6 +1164,22 @@ class Exporter:
 
         logger.info("Exported %d frames as video to %s", count, output)
         return output
+
+
+# What the default codec, mp4v, takes: frames per second, and pixels on a side.
+VIDEO_RATES = (0.002, 65_535.0)
+VIDEO_SIDES = (2, 8190)
+
+
+def _no_video(output: Path, codec: str, fps: float, w: int, h: int) -> str:
+    """Why OpenCV, which doesn't say, wouldn't start a video."""
+    if not VIDEO_RATES[0] <= fps <= VIDEO_RATES[1]:
+        why = "Set a rate from {:g} to {:g} with --fps (fps=...).".format(*VIDEO_RATES)
+    elif not (VIDEO_SIDES[0] <= min(w, h) and max(w, h) <= VIDEO_SIDES[1]):
+        why = "A side can have {} to {} pixels. Write the frames as images instead.".format(*VIDEO_SIDES)
+    else:
+        why = "Choose another codec." if output.suffix.lower() == ".mp4" else "Give the file an .mp4 name."
+    return f"OpenCV can't write {output.name!r}, {w}x{h} pixels at {fps:g} frames per second, with codec {codec!r}. {why}"
 
 
 def _check_video(path: Path, count: int) -> None:
@@ -1269,11 +1291,12 @@ def check_format(format: str) -> None:
 
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
-    parts: Sequence | None = None,
+    parts: Sequence | None = None, anchor: str | None = None,
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
     Returns the topics to export: each once, and every one if ``topics`` is None.
-    ``parts`` are the slices of the bag that each get files of their own."""
+    ``parts`` are the slices of the bag that each get files of their own.
+    ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
     require_export_dependencies(format)
     if topics is None:
@@ -1288,7 +1311,7 @@ def check_export(
             check_fps(downsample_hz, "--downsample (downsample_hz)")
     if format == "numpy":
         for part in parts or [bag_frame]:
-            check_numpy_cap(part, topics, downsample_hz)
+            check_numpy_cap(part, [anchor] if anchor in topics and len(set(topics)) > 1 else topics, downsample_hz)
     return list(dict.fromkeys(topics))
 
 
@@ -1509,8 +1532,8 @@ def check_numpy_cap(
     ``NUMPY_HARD_CAP`` rows, before anything is written.
 
     ``.npz`` can't be appended to, so all rows of a file are in memory at
-    once. A synced table has as many rows as its fastest topic, so the
-    same check covers it.
+    once. A synced table has as many rows as its fastest topic, or as its
+    anchor if it was given one, so the same check covers it.
     """
     for topic in topics:
         view = bag_frame[topic]
@@ -2516,6 +2539,10 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     or downsampled exports) are gathered up to that size first: Zarr
     rewrites the last chunk file on every append that doesn't fill it.
     Columns that fail to serialize are removed from the store and reported.
+    An array is called what its column is, unless another differs only in
+    case (``T`` and ``t`` in a ROS 1 message): it is a folder, and macOS and
+    Windows have one for both. The second is ``t_2`` then, with a warning and
+    the column's name in its ``column`` attribute.
     A store that takes the place of one that people added arrays to is
     written in that one's Zarr format, or theirs couldn't be read in it.
     """
@@ -2560,10 +2587,12 @@ def _write_zarr(
         root = zarr.group(store, overwrite=True)
 
     arrays: dict = {}
+    names: dict[str, str] = {}
 
     def append(col: str, arr: np.ndarray, text: bool) -> None:
         signals.check()
         if col not in arrays:
+            name = names[col] = free_name(col, {n.casefold() for n in names.values()})
             # Not the size of the chunk that types the column: a 3-row tail
             # typing a column held through 100k null rows would otherwise
             # store those rows as 33k 3-row chunk files.
@@ -2573,24 +2602,28 @@ def _write_zarr(
                 # dtype isn't in the v3 spec yet. Left visible: other v3
                 # readers of that era may not open these arrays.
                 arrays[col] = root.create_array(
-                    name=col, shape=(0,), chunks=chunk_shape,
+                    name=name, shape=(0,), chunks=chunk_shape,
                     dtype=str if text else arr.dtype,
                 )
             elif text:
                 import numcodecs
                 arrays[col] = root.create_dataset(  # type: ignore[attr-defined]
-                    col, shape=(0,), chunks=chunk_shape,
+                    name, shape=(0,), chunks=chunk_shape,
                     dtype=object, object_codec=numcodecs.VLenUTF8(),
                 )
             else:
                 arrays[col] = root.create_dataset(  # type: ignore[attr-defined]
-                    col, shape=(0,), chunks=chunk_shape, dtype=arr.dtype,
+                    name, shape=(0,), chunks=chunk_shape, dtype=arr.dtype,
                 )
+            if name != col:
+                arrays[col].attrs["column"] = col
+                logger.warning("%s: %s is in the array %s: names that differ only in case are one folder on macOS "
+                               "and Windows.", filepath.name, col, name)
         if len(arr):
             arrays[col].append(arr)
 
     rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
     for failure in failures:
         if failure.column in arrays:
-            del root[failure.column]
+            del root[names[failure.column]]
     return rows_written, failures

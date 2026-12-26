@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from contextvars import ContextVar
 from typing import Callable, Iterable
 
@@ -34,6 +34,16 @@ def safe_name(topic: str) -> str:
     """``/imu/data`` -> ``imu_data``. For one topic on its own; use
     :func:`safe_names` when several topics share a table or a folder."""
     return topic.lstrip("/").replace("/", "_")
+
+
+def free_name(name: str, taken: Container[str]) -> str:
+    """``name``, or ``name_2``, ``name_3``, ... if it is in ``taken``, which are
+    casefolded: names that differ only in case are one file on macOS and Windows."""
+    free, n = name, 1
+    while free.casefold() in taken:
+        n += 1
+        free = f"{name}_{n}"
+    return free
 
 
 def safe_names(
@@ -62,19 +72,14 @@ def safe_names(
     """
     topics = list(dict.fromkeys(topics))
     names = {t: n if (n := flatten(t)).strip(".") else "topic" for t in topics}
-    key = str.casefold
     wanted: dict[str, list[str]] = {}
     for topic in sorted(topics):
-        wanted.setdefault(key(names[topic]), []).append(topic)
+        wanted.setdefault(names[topic].casefold(), []).append(topic)
     taken = set(wanted)
     for clashing in wanted.values():
-        n = 1
         for topic in clashing[1:]:
-            n += 1
-            while key(f"{names[topic]}_{n}") in taken:  # a topic is called that
-                n += 1
-            names[topic] = f"{names[topic]}_{n}"
-            taken.add(key(names[topic]))
+            names[topic] = free_name(names[topic], taken)
+            taken.add(names[topic].casefold())
         if len(clashing) > 1 and not quiet:
             named, said = ", ".join(f"{t} -> {names[t]}" for t in clashing), _said.get()
             if said is not None:

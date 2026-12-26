@@ -289,6 +289,52 @@ class TestExportFrames:
         n, _, frame = probe(ex.export_video(bf["/depth"], tmp_path / "c.mp4"))
         assert n == 20 and frame[20, -1].mean() - frame[20, 0].mean() > 200
 
+    @pytest.mark.parametrize("hz, plays", [(1 / 1800, 0.002), (1e6, 65_535)], ids=["every-30-minutes", "burst"])
+    @pytest.mark.parametrize("site", ["python", "cli", "trim", "clip"])
+    def test_a_rate_no_video_can_have(self, tmp_path, caplog, site, hz, plays):
+        """Would catch: a camera that takes a picture now and then failing with
+        'Give the file an .mp4 name' for a file called .mp4."""
+        cv2 = pytest.importorskip("cv2")
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.trim import trim_to_format
+        from resurrector.core.vision import ClipSearchResult, _save_clip
+
+        bag, out = write_images(tmp_path / "slow.mcap", {"/cam": [raw_msg("bgr8", *pack("bgr8"))] * 3}, hz), tmp_path / "o.mp4"
+        bf = BagFrame(bag)
+        if site == "python":
+            Exporter().export_video(bf["/cam"], out)
+        elif site == "cli":
+            r = CliRunner().invoke(app, ["export-frames", str(bag), "-t", "/cam", "--video", "-o", str(out)])
+            assert r.exit_code == 0, r.output
+        elif site == "trim":
+            trim_to_format(bag, out, 0, bf.duration_sec, ["/cam"], format="mp4")
+        else:
+            last = T0 + int(bf.duration_sec * 1e9)
+            _save_clip(ClipSearchResult(1, str(bag), "/cam", T0, last, 1.0, 1.0, 3, bag_start_ns=T0), out)
+        v = cv2.VideoCapture(str(next(tmp_path.rglob("*.mp4"))))
+        assert v.get(cv2.CAP_PROP_FRAME_COUNT) == 3
+        assert v.get(cv2.CAP_PROP_FPS) == pytest.approx(plays, rel=0.01)
+        assert "which no video can have" in caplog.text
+
+    @pytest.mark.parametrize("size, fps, codec, name, why", [
+        ((48, 64), 70_000, "mp4v", "v.mp4", "Set a rate from 0.002 to 65535"),
+        ((2, 8192), 10, "mp4v", "v.mp4", "A side can have 2 to 8190 pixels"),
+        ((1, 64), 10, "mp4v", "v.mp4", "A side can have 2 to 8190 pixels"),
+        ((48, 64), 10, "zzzz", "v.mp4", "Choose another codec"),
+        ((48, 64), 10, "mp4v", "v.nope", "Give the file an .mp4 name"),
+    ], ids=["rate", "wide", "flat", "codec", "name"])
+    def test_why_a_video_cannot_be_written(self, tmp_path, size, fps, codec, name, why):
+        """Would catch: every refusal by OpenCV put down to the file's name."""
+        pytest.importorskip("cv2")
+        h, w = size
+        bag = write_images(tmp_path / "b.mcap", {"/cam": [raw_msg("mono8", bytes(h * w), w, h=h, w=w)] * 2})
+        with pytest.raises(ValueError) as e:
+            Exporter().export_video(BagFrame(bag)["/cam"], tmp_path / name, fps=fps, codec=codec)
+        assert f"{w}x{h} pixels at {fps:g} frames" in str(e.value) and str(e.value).endswith(".")
+        assert why in str(e.value) and not (tmp_path / name).exists()
+
     def test_failed_video_leaves_nothing(self, cameras, tmp_path):
         pytest.importorskip("cv2")
         view = BagFrame(cameras)["/cam"]

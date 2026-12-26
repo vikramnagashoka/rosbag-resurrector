@@ -1004,7 +1004,7 @@ def _open_episodes(config: dict[str, Any], skip_undecodable: bool) -> list[tuple
                 raise UndecodableTopicError(undecodable)
             logger.warning("Left out %s of %s: the message type can't be decoded.",
                            ", ".join(sorted(left_out)), Path(ref["path"]).name)
-        topics = check_export(bf, topics, export_format, config.get("downsample_hz"))
+        topics = check_export(bf, topics, export_format, config.get("downsample_hz"), anchor=anchor)
         check_topics(bf, actions)
         topics = with_action_topics(topics, actions, export_format, sync_cfg is not None)
         if anchor and export_format != "lerobot" and len(topics) > 1 and anchor not in topics:

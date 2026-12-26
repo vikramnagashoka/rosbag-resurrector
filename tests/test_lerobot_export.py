@@ -696,6 +696,7 @@ def mixed_bag(tmp_dir, fake_lerobot, monkeypatch):
     monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
     monkeypatch.setattr("resurrector.core.export.dependency_error", lambda f: None)
     monkeypatch.setattr("resurrector.core.export._WARNED", set())
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_dir / "agent"))
     kinds = {"/drive": ("my_msgs/msg/Drive", "float64 v\nstring mode\nuint32 data_length\nstring[] notes\n"),
              "/say": TEXT, "/arm": FLOAT, "arm": FLOAT}
     return write_typed_bag(tmp_dir / "mixed.mcap", kinds, [
