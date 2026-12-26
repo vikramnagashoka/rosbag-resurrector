@@ -527,40 +527,16 @@ def test_log_file_parent_folders_are_created(tmp_path, good_bag):
     assert log.is_file()
 
 
-def _log_folder(tmp_path):
-    (tmp_path / "logs").mkdir()
-    return tmp_path / "logs", "it's a folder"
+def test_log_file_that_cant_be_opened(monkeypatch, tmp_path, good_bag):
+    # Would catch: an OSError only opening the file shows (a sandbox that denies
+    # writes) ending in a traceback. test_files_to_write.py has what is seen before.
+    def refused(**kw):
+        raise PermissionError(1, "Operation not permitted", str(kw["log_file"]))
 
-
-def _log_under_file(tmp_path):
-    (tmp_path / "notes").write_text("a file, not a folder")
-    return tmp_path / "notes" / "scan.log", "part of that path is a file, not a folder"
-
-
-def _log_in_read_only_folder(tmp_path):
-    folder = tmp_path / "ro"
-    folder.mkdir()
-    folder.chmod(0o555)
-    return folder / "scan.log", "permission denied"
-
-
-@pytest.mark.parametrize("case", [
-    _log_folder,
-    _log_under_file,
-    pytest.param(_log_in_read_only_folder, marks=needs_posix_permissions),
-], ids=["is-a-folder", "under-a-file", "read-only-folder"])
-def test_log_file_that_cant_be_opened(case, tmp_path, good_bag):
-    # Would catch: IsADirectoryError / NotADirectoryError / PermissionError
-    # from opening the log file ending in a traceback.
-    log, reason = case(tmp_path)
-    try:
-        result = _run("scan", good_bag, "--db", tmp_path / "index.db", "--log-file", log)
-    finally:
-        for p in tmp_path.iterdir():
-            if p.is_dir():
-                p.chmod(0o755)
+    monkeypatch.setattr("resurrector.logging_config.setup_logging", refused)
+    result = _run("scan", good_bag, "--db", tmp_path / "index.db", "--log-file", tmp_path / "scan.log")
     line = _assert_one_line_error(result, "Can't write the log file")
-    assert reason in line and "--log-file" in line
+    assert "operation not permitted" in line and "--log-file" in line
     assert result.stdout == ""  # failed before scanning anything
 
 
@@ -792,7 +768,7 @@ def test_db_that_is_a_folder(command, tmp_path, good_bag):
     folder.mkdir()
     result = _run(*INDEX_COMMANDS[command](good_bag), "--db", folder)
     line = _assert_one_line_error(result, f"Can't open the index {folder}: it's a folder")
-    assert f"--db {folder / 'index.db'}" in line
+    assert f"with --db, such as {folder / 'index.db'}" in line
 
 
 def test_db_under_a_file(tmp_path):

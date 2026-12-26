@@ -346,9 +346,13 @@ def test_health_json_and_output_together_is_a_usage_error(bags, tmp_path):
     assert "not both" in r.stderr
 
 
-def test_file_that_cant_be_written_is_one_line(bags, tmp_path):
-    # Would catch: a traceback for a --json path in a folder that doesn't exist.
-    r = run("info", bags["a"], "--json", tmp_path / "no" / "such" / "dir" / "x.json")
+def test_file_that_cant_be_written_is_one_line(bags, tmp_path, monkeypatch):
+    # Would catch: a traceback for a disk that is full by the time the JSON is written.
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("resurrector.cli.jsonout.write_whole", full)
+    r = run("info", bags["a"], "--json", tmp_path / "x.json")
     assert r.exit_code == 1
     assert "Traceback" not in r.output
     assert len(r.stderr.strip().splitlines()) == 1 and "Can't write" in r.stderr

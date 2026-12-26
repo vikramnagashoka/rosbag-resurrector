@@ -17,7 +17,7 @@ from resurrector.cli.console import Console
 from resurrector.cli.errors import about_the_index, index_trouble, os_reason as _os_reason, show_traceback
 from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_stdout_to_stderr
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
-from resurrector.cli.writing import exporting, file_to_write, writing
+from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
 from resurrector.core.small_file import same_file, write_whole
 
@@ -1585,7 +1585,7 @@ def benchmark(
              "default); tolerance is a fraction (default 0.1 = 10%). "
              "e.g. --metrics metrics.json",
     )],
-    baseline: Annotated[Optional[Path], typer.Option("--baseline", callback=file_to_write,
+    baseline: Annotated[Optional[Path], typer.Option("--baseline", callback=file_to_replace,
         help="JSON baseline file mapping metric name -> value. Regressions "
              "are measured against this. If it doesn't exist it is written "
              "from this bag, except with --fail-on-regression, which needs "
@@ -1673,6 +1673,8 @@ def benchmark(
     undecodable.load_paths(decoders)
     # A baseline that isn't there yet is written from this bag, which is said below.
     write_baseline = baseline is not None and baseline_values is None
+    if write_baseline:
+        check_writable("--baseline", baseline)
     while True:
         try:
             if update_baseline:
@@ -2036,8 +2038,6 @@ def contract_init(
     if not tolerance < 1:  # NaN too
         raise typer.BadParameter(f"{tolerance} isn't below 1. 0.2 allows 20% above and below the rates found.",
                                  param_hint="--rate-tolerance")
-    if output.is_dir():
-        raise _stop(f"{output} is a folder. Give a file name, e.g. -o {output / 'contract.yaml'}.")
     if output.exists() and not overwrite:
         raise _stop(f"{output} already exists. Pass --overwrite to replace it, or write another file with -o.")
     resolved: list[Path] = []

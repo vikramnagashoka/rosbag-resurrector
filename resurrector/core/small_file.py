@@ -50,6 +50,21 @@ def why_not_replace(path: str | Path) -> str | None:
     return None
 
 
+def why_not_write(path: str | Path) -> str | None:
+    """Why no file can be put at ``path``, to follow its name in a sentence;
+    None if nothing tells before trying. A folder that isn't there is no
+    reason: :func:`write_whole` makes it."""
+    real = Path(os.path.realpath(user_path(path)))
+    if real.is_dir():
+        return "is a folder"
+    if os.path.exists(real):
+        return None if os.access(real, os.W_OK) else "can't be written: permission denied"
+    folder = next(p for p in real.parents if os.path.exists(p))
+    if not folder.is_dir():
+        return f"can't be written: {folder} is a file, not a folder"
+    return None if os.access(folder, os.W_OK | os.X_OK) else f"can't be written: permission denied in {folder}"
+
+
 def same_file(a: str | Path, b: str | Path) -> bool:
     """Whether two names are one file, there yet or not: through links, and
     where the file system doesn't tell ``A.json`` from ``a.json``."""
@@ -62,8 +77,8 @@ def same_file(a: str | Path, b: str | Path) -> bool:
 
 def write_whole(path: str | Path, text: str) -> Path:
     """Write ``text`` to ``path``, all of it or none: what was there stays
-    until the new text is on the disk. Follows a link and keeps the file's
-    rights. A pipe or ``/dev/stdout`` is written to as it is.
+    until the new text is on the disk. Makes the folder if it isn't there,
+    follows a link and keeps the file's rights. A pipe or ``/dev/stdout`` is written to as it is.
 
     Raises:
         ValueError: ``path`` is a recording or other data (:func:`why_not_replace`).
@@ -75,6 +90,7 @@ def write_whole(path: str | Path, text: str) -> Path:
     if dest.exists() and not dest.is_file():
         path.write_text(text, encoding="utf-8")  # a folder says so itself
         return path
+    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=dest.parent)
     except PermissionError:  # a file one may write in a folder one may not

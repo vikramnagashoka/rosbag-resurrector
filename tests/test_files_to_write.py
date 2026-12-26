@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,11 @@ from typer.testing import CliRunner
 from resurrector.cli.main import app
 from resurrector.core.small_file import write_whole
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+
+
+needs_posix_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions enforced for this user")
 
 
 def _commands(group=None, prefix=()):
@@ -81,6 +87,10 @@ def _run(folder: Path, name, option, target):
     return CliRunner().invoke(app, [*name, *(a.format(**fill) for a in _ARGS[name]), option, str(target), *extra])
 
 
+def _said(r) -> str:
+    return " ".join(r.output.replace("│", " ").split())  # without the box Typer draws
+
+
 def _contents(folder: Path) -> dict[str, bytes]:
     return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
@@ -124,10 +134,47 @@ def test_a_file_the_command_also_names_is_not_written(files, args):
     (files / "w").mkdir()
     before = _contents(files)
     r = CliRunner().invoke(app, args.split())
-    said = " ".join(r.output.replace("│", " ").split())  # without the box Typer draws
-    assert r.exit_code == 2 and "names too" in said, r.output
-    assert re.search("--(json|output|baseline|log-file) takes the file to write", said), r.output
+    assert r.exit_code == 2 and "names too" in _said(r), r.output
+    assert re.search("--(json|output|baseline|log-file) takes the file to write", _said(r)), r.output
     assert _contents(files) == before
+
+
+@pytest.mark.parametrize("where, why", [
+    ("folder", "is a folder"), ("Foo.msg/r.json", "is a file, not a folder"),
+    pytest.param("locked/r.json", "permission denied in", marks=needs_posix_permissions),
+    pytest.param("locked.json", "permission denied", marks=needs_posix_permissions)])
+@pytest.mark.parametrize("name, option", OPTIONS, ids=lambda v: " ".join(v) if isinstance(v, tuple) else v)
+def test_a_place_that_cant_be_written_is_said_before_the_work(files, name, option, where, why):
+    """Would catch: `export --json` naming a folder that can't be written once everything is exported,
+    and `contract check` exiting 1, a contract that failed, for it."""
+    for folder in ("folder", "locked"):
+        (files / folder).mkdir()
+    (files / "locked.json").write_text("{}")
+    (files / "locked").chmod(0o555)
+    (files / "locked.json").chmod(0o444)
+    before = _contents(files)
+    r = _run(files, name, option, files / where)
+    (files / "locked").chmod(0o755)
+    assert r.exit_code == 2 and why in _said(r) and option in _said(r), r.output
+    assert _contents(files) == before
+
+
+@pytest.mark.parametrize("name, option", OPTIONS, ids=lambda v: " ".join(v) if isinstance(v, tuple) else v)
+def test_the_folder_of_a_report_is_made(files, name, option):
+    """Would catch: `report -o new/r.html` making its folder and `--json new/r.json` failing for want of it."""
+    r = _run(files, name, option, files / "new/deeper/r.json")
+    assert r.exit_code in (0, 1) and (files / "new/deeper/r.json").stat().st_size, r.output
+
+
+@needs_posix_permissions
+def test_a_baseline_that_is_only_read_may_be_read_only(files):
+    """Would catch: a CI checkout nobody may write to refused as the file to write."""
+    (files / "base.json").write_text('{"count:/imu/data": 200}')
+    (files / "base.json").chmod(0o444)
+    args = ["benchmark", "a.mcap", "--metrics", "spec.json", "--baseline", "base.json"]
+    assert CliRunner().invoke(app, [*args, "--fail-on-regression"]).exit_code == 0
+    r = CliRunner().invoke(app, [*args, "--update-baseline"])
+    assert r.exit_code == 2 and "permission denied" in r.output, r.output
 
 
 @pytest.mark.parametrize("name, option", OPTIONS, ids=lambda v: " ".join(v) if isinstance(v, tuple) else v)

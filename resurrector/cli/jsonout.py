@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 import typer
 from resurrector.cli.console import Console
+from resurrector.cli.errors import os_reason
 from resurrector.cli.writing import WRITERS, file_to_write
 from resurrector.core.small_file import write_whole
 from rich.markup import escape
@@ -118,8 +119,6 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
     try:
         write_whole(dest, text)
     except OSError as e:
-        reason = "it's a folder" if isinstance(e, IsADirectoryError) else (
-            e.strerror.lower() if e.strerror else str(e))
-        _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(reason)}[/red]")
+        _err_console.print(f"[red]Can't write {escape(str(dest))}: {escape(os_reason(e))}[/red]")
         raise typer.Exit(1)
     _console.print(f"[green]{saved} saved to {escape(str(dest))}[/green]", soft_wrap=True)

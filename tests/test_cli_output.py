@@ -343,7 +343,7 @@ class TestErrors:
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write to")
 @pytest.mark.parametrize("args", [
-    ("demo", "-o", "{out}/d.mcap"), ("report", "{bag}", "-o", "{out}/r.html"),
+    ("demo", "-o", "{out}/d.mcap"),
     ("export-frames", "{bag}", "-t", "/camera/rgb", "--video", "-o", "{out}/v.mp4"),
     ("scan", "{bag}", "--db", "{out}/i.db"),
 ], ids=lambda a: a[0])

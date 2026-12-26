@@ -32,10 +32,10 @@ from resurrector.core.paths import user_path
 err_console = Console(stderr=True, soft_wrap=True)
 
 
-def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
-    """Callback of every option that names a report, a log or another small
-    file to write: refuses a recording, a table, the index and other data,
-    before the command reads anything.
+def file_to_replace(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+    """Callback of an option that names a small file the command reads, or
+    writes: refuses a recording, a table, the index and other data, before the
+    command reads anything.
 
     ``resurrector qc --json *.mcap`` is why: the shell makes the first bag of
     the folder the file to write.
@@ -47,7 +47,23 @@ def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional
     return value
 
 
-WRITERS = [file_to_write]  # and the callback of --json, which calls it
+def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+    """Callback of every option that names a report, a log or another small
+    file to write: :func:`file_to_replace`, and a place it can be written to.
+    Found out after an hour of exporting, it costs the hour."""
+    file_to_replace(param, value)
+    check_writable(param.opts[0], value)
+    return value
+
+
+def check_writable(option: str, value: Optional[Path]) -> None:
+    from resurrector.core.small_file import why_not_write
+
+    if value is not None and str(value) != "-" and (why := why_not_write(value)):
+        raise typer.BadParameter(f"{value} {why}. {_takes(option)}", param_hint=option)
+
+
+WRITERS = [file_to_replace, file_to_write]  # and the callback of --json, which calls it
 
 
 def _takes(option: str) -> str:
