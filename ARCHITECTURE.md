@@ -223,8 +223,8 @@ corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 
-- 6009 backend tests · 391 frontend unit tests · 213 Playwright e2e (205
-  behavioral, 8 visual), plus a 52-test memory-regression CI job
+- 8,100 backend tests · 498 frontend unit tests · 240 Playwright e2e (232
+  behavioral, 8 visual), plus a 54-test memory-regression CI job
 - CI matrix: Python 3.10–3.14 · 8 optional-extra installs (LeRobot
   exports round-tripped through the real library) · wheel-install
   smoke test · frontend build · e2e
@@ -240,7 +240,7 @@ corrupts the dashboard's index.
 - **Exports are still request-bound.** The dashboard scans in a background
   job (`POST /api/jobs/scan`) with progress and a stop button, but its exports
   run inside HTTP requests. Moving them to jobs is the next structural change.
-- **`dashboard/api.py` is a 3,600-line monolith.** Splitting it is cosmetic
+- **`dashboard/api.py` is a 4,100-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
 - **Expressions are per-topic.** They are Polars expressions limited to a list
