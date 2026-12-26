@@ -509,19 +509,17 @@ class MCAPParser:
         if not ids:
             return []
 
-        def cdr() -> bytes:
-            to_cdr = _to_cdr(channel)
-            try:
-                return data if to_cdr is None else to_cdr(data)
-            except CDRDecodeError:
-                return b""  # damaged: no child frames to tell
+        def decoded() -> dict[str, Any]:
+            with peeking():
+                [message] = self._decoded([raw])
+            return message.data
 
         latched = LatchedMessages()
         try:
             for raw in self._raw(sorted({c.topic for c in channels if c.id in ids}), None, before_ns):
-                channel, _, _, _, data, *_ = raw
+                channel = raw[0]
                 if channel.id in ids:
-                    latched.add(channel.topic, channel.id, raw, cdr)
+                    latched.add(channel.topic, channel.id, raw, decoded)
         except DamagedBagError as e:
             logger.warning("The first messages of latched topics may be missing or old: %s", bag_problem(e))
         return latched.messages()

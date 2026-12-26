@@ -46,13 +46,11 @@ class LatchedMessages:
         self._latest: dict[Hashable, tuple[int, Any]] = {}  # and its place in the order
         self._added = 0
 
-    def add(self, topic: str, publisher: Hashable, message: Any, cdr: Callable[[], bytes]) -> None:
-        """``message`` came on ``topic``. ``cdr`` gives its bytes, asked for on ``/tf_static`` only."""
+    def add(self, topic: str, publisher: Hashable, message: Any, decoded: Callable[[], dict]) -> None:
+        """``message`` came on ``topic``. ``decoded`` gives its fields, asked for on ``/tf_static`` only."""
         keys: list[Hashable] = []
         if topic.endswith("/tf_static"):
-            from resurrector.core.scene import parse_tf_message
-
-            keys = [(topic, tf.child_frame) for tf in parse_tf_message(cdr(), is_static=True)]
+            keys = [(topic, tf["child_frame"]) for tf in decoded().get("transforms", ()) if "child_frame" in tf]
         self._added += 1
         self._latest.update(dict.fromkeys(keys or [publisher], (self._added, message)))
 

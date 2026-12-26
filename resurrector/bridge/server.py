@@ -285,7 +285,7 @@ class BridgeServer:
                 self._latched.clear()  # the bag starts again
             self._last_ns = msg.timestamp_ns
             if latched:
-                self._latched.add(msg.topic, msg.topic, msg, lambda: msg.raw_data or b"")
+                self._latched.add(msg.topic, msg.topic, msg, lambda: msg.data)
             self._send(msg, [c for c in list(self._clients) if c.wants(msg, None if latched else now)])
 
         if self._recorder is not None and msg.raw_data and not (self._playback and self._playback.replaying):
