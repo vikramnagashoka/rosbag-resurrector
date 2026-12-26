@@ -9,6 +9,15 @@ import * as THREE from 'three'
 import { SceneTfTree } from '../api'
 
 /**
+ * A recorded quaternion (x, y, z, w) as a rotation. Three.js scales and skews
+ * what one of another length turns; all zeros, as a message that sets none
+ * has, is no rotation.
+ */
+export function rotation(q: number[]): THREE.Quaternion {
+  return new THREE.Quaternion(q[0], q[1], q[2], q[3]).normalize()
+}
+
+/**
  * Compute the 4x4 world-pose of every frame in the tree by walking
  * child→parent edges, starting from the root frame as the identity.
  *
@@ -40,10 +49,7 @@ export function resolveFramePoses(tree: SceneTfTree): Map<string, THREE.Matrix4>
 
       // Edge transform: translation + quaternion (x, y, z, w)
       const edge = new THREE.Matrix4()
-      const q = new THREE.Quaternion(
-        e.rotation[0], e.rotation[1], e.rotation[2], e.rotation[3],
-      ).normalize()
-      edge.makeRotationFromQuaternion(q)
+      edge.makeRotationFromQuaternion(rotation(e.rotation))
       edge.setPosition(e.translation[0], e.translation[1], e.translation[2])
 
       // Compose with parent's world pose

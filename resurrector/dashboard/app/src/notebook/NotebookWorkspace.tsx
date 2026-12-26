@@ -346,7 +346,7 @@ export default function NotebookWorkspace() {
     const id = newNotebookId()
     const blank: Notebook = {
       id, title: UNTITLED, folderId, bag: '—',
-      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
+      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0,
       topicCount: 0, messageCount: 0, bagTopics: [], cells: [],
     }
     setNotebooks(prev => [...prev, blank])
@@ -1046,7 +1046,7 @@ export default function NotebookWorkspace() {
                 imageTopics={imageTopics(active)}
                 pointcloudTopics={pointcloudTopics(active)}
                 messageCountFor={t => topicMessageCount(active, t)}
-                sceneTimeNs={active.startNs + Math.round(active.durationSec * 0.5 * 1e9)}
+                sceneAtSec={active.durationSec / 2}
                 runtime={runtime}
                 cursorFor={cursorFor}
                 onDelete={removeCell}

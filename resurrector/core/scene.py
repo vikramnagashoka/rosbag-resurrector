@@ -483,54 +483,37 @@ def decode_pointcloud2_xyz(
 ) -> np.ndarray | None:
     """Decode the (x, y, z) points of a PointCloud2 into an Nx3 float32 array.
 
-    Skips fields other than x/y/z. Stride-based reading so we don't
-    need to materialize the full struct array. Returns ``None`` if x/y/z
-    aren't present as float32 fields (the common case; uncommon
-    encodings are deferred to v0.6+ when we have real data to test on).
+    Follows the message's ``row_step`` (rows can end in padding) and
+    ``is_bigendian``. Skips fields other than x/y/z, and points where one of
+    them is NaN or infinite. Returns ``None`` if x/y/z aren't present as
+    float32 fields (the common case; uncommon encodings are deferred to
+    v0.6+ when we have real data to test on), or without one whole point.
 
-    ``max_points`` caps the returned array length — useful for the API
-    layer to enforce wire-size budgets.
+    ``max_points`` is the most points returned, taken evenly over the cloud:
+    useful for the API layer to enforce wire-size budgets.
     """
-    # Locate x/y/z field offsets, require float32
-    field_lookup = {f["name"]: f for f in meta.fields}
-    needed = ("x", "y", "z")
-    if not all(n in field_lookup for n in needed):
+    fields = {f["name"]: f for f in meta.fields}
+    offsets = [fields[axis]["offset"] for axis in "xyz" if axis in fields and fields[axis]["datatype"] == 7]
+    if len(offsets) < 3 or max(offsets) + 4 > meta.point_step:
         return None
-    if not all(field_lookup[n]["datatype"] == 7 for n in needed):
-        return None
-
-    n_points = meta.height * meta.width
-    if n_points == 0:
+    if meta.height * meta.width == 0:
         return np.zeros((0, 3), dtype=np.float32)
 
-    if max_points and n_points > max_points:
-        # Decimate: every Kth point
-        stride = max(1, n_points // max_points)
-    else:
-        stride = 1
+    payload = memoryview(raw_data)[meta.data_offset:meta.data_offset + meta.data_length]
+    # What is there of a message that was cut short: whole points of one row, or whole rows.
+    height, width = meta.height, meta.width if meta.height > 1 else min(meta.width, len(payload) // meta.point_step)
+    row = width * meta.point_step
+    step = max(meta.row_step, row)
+    height = min(height, (len(payload) - row) // step + 1) if row else 0
+    if height < 1:
+        return None
 
-    payload = raw_data[meta.data_offset:meta.data_offset + meta.data_length]
-    if len(payload) < n_points * meta.point_step:
-        n_points = len(payload) // meta.point_step
-        if n_points <= 0:
-            return None
-
-    x_off = field_lookup["x"]["offset"]
-    y_off = field_lookup["y"]["offset"]
-    z_off = field_lookup["z"]["offset"]
-    point_step = meta.point_step
-
-    indices = np.arange(0, n_points, stride, dtype=np.int64)
-    base = indices * point_step
-    out = np.empty((len(indices), 3), dtype=np.float32)
-    raw_arr = np.frombuffer(payload, dtype=np.uint8)
-    for i, b in enumerate(base):
-        out[i, 0] = raw_arr[b + x_off:b + x_off + 4].view(np.float32)[0]
-        out[i, 1] = raw_arr[b + y_off:b + y_off + 4].view(np.float32)[0]
-        out[i, 2] = raw_arr[b + z_off:b + z_off + 4].view(np.float32)[0]
-    # Filter out NaN/inf (common in unstructured sweeps)
-    mask = np.isfinite(out).all(axis=1)
-    return out[mask]
+    point = np.dtype({"names": list("xyz"), "formats": [">f4" if meta.is_bigendian else "<f4"] * 3,
+                      "offsets": offsets, "itemsize": meta.point_step})
+    cloud = np.ndarray((height, width), point, payload, strides=(step, meta.point_step))
+    out = np.stack([cloud[axis].ravel() for axis in "xyz"], axis=1).astype(np.float32, copy=False)
+    out = out[np.isfinite(out).all(axis=1)]  # unstructured sweeps are full of NaN
+    return out[:: -(-len(out) // max_points)] if max_points and len(out) > max_points else out
 
 
 # ---------------------------------------------------------------------------

@@ -72,12 +72,11 @@ import { count } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
-import { resolveFramePoses, posesCentroid } from './sceneMath'
+import { resolveFramePoses, posesCentroid, rotation } from './sceneMath'
 
 interface Props {
   bagId: number
   bagDurationSec: number
-  bagStartNs: number
 }
 
 const AXIS_LENGTH = 0.3 // meters — drawn for each frame's local x/y/z axes
@@ -203,10 +202,7 @@ function MarkerMesh({ marker }: { marker: SceneMarker }) {
   const scale = marker.scale
   const color = marker.color
 
-  const quaternion = useMemo(
-    () => new THREE.Quaternion(q[0], q[1], q[2], q[3]),
-    [q],
-  )
+  const quaternion = useMemo(() => rotation(q), [q])
 
   // CUBE / CUBE_LIST — single cube at marker pose
   if (marker.type === 1 || marker.type === 6) {
@@ -348,11 +344,11 @@ function CameraAutoFit({ poses }: { poses: Map<string, THREE.Matrix4> }) {
   return null
 }
 
-export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props) {
+export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   const [topics, setTopics] = useState<SceneTopics | null>(null)
   const [selectedPointCloudTopic, setSelectedPointCloudTopic] = useState<string | null>(null)
   const [askedSec, setTimeOffsetSec] = useState<number>(bagDurationSec)
-  const timeOffsetSec = Math.min(askedSec, bagDurationSec)   // the file can be a shorter one by now
+  const timeOffsetSec = Math.max(0, Math.min(askedSec, bagDurationSec))   // the file can be a shorter one by now
   const [maxPoints, setMaxPoints] = useState<number>(5000)
   const [error, setError] = useState<string | null>(null)
   const [urdfXml, setUrdfXml] = useState<string | null>(null)
@@ -360,11 +356,6 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
   const [urdfNote, setUrdfNote] = useState<string | null>(null)
   const [selectedMarkerTopic, setSelectedMarkerTopic] = useState<string | null>(null)
   const [selectedCameraTopic, setSelectedCameraTopic] = useState<string | null>(null)
-
-  const timeNs = useMemo(
-    () => bagStartNs + Math.max(0, timeOffsetSec) * 1e9,
-    [bagStartNs, timeOffsetSec],
-  )
 
   // The first of each kind. After another scan of the bag, what was picked
   // stays, hidden parts too, unless it isn't there any more.
@@ -390,13 +381,13 @@ export default function SceneViewer({ bagId, bagDurationSec, bagStartNs }: Props
 
   // Each part loads by itself, so a topic that can't be shown says why and
   // the rest of the scene stays.
-  const at = Math.round(timeNs)
+  const at = timeOffsetSec
   const tf = useLatest(() => api.getSceneTfTree(bagId, at), [bagId, at, file])
   const cloud = useLatest(selectedPointCloudTopic
-    ? () => api.getScenePointCloud(bagId, selectedPointCloudTopic, { timeNs: at, maxPoints })
+    ? () => api.getScenePointCloud(bagId, selectedPointCloudTopic, { tSec: at, maxPoints })
     : null, [bagId, selectedPointCloudTopic, at, maxPoints, file])
   const marked = useLatest(selectedMarkerTopic
-    ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { timeNs: at })
+    ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { tSec: at })
     : null, [bagId, selectedMarkerTopic, at, file])
   const frame = useLatest(selectedCameraTopic
     ? () => api.getCameraFrameAt(bagId, selectedCameraTopic, at)

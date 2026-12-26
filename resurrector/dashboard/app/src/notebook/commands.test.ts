@@ -7,7 +7,7 @@ import { Cell, Notebook, cellCommand } from './types'
 const topic = (name: string, messageType: string) => ({ name, messageType, messageCount: 10 })
 const NB: Notebook = {
   id: 'nb-1', title: 'run', bag: 'run.mcap', bagId: 1, health: { tier: 'good', label: '90', title: '' }, durationLabel: '20.0s',
-  durationSec: 20, startNs: 0, topicCount: 4, messageCount: 40, cells: [], undecodableTopics: ['/gizmo'],
+  durationSec: 20, topicCount: 4, messageCount: 40, cells: [], undecodableTopics: ['/gizmo'],
   bagTopics: [
     topic('/imu', 'sensor_msgs/msg/Imu'), topic('/odom', 'nav_msgs/msg/Odometry'),
     topic('/cam', 'sensor_msgs/msg/Image'), topic('/points', 'sensor_msgs/msg/PointCloud2'),

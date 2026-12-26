@@ -124,6 +124,50 @@ class TestSceneTFTreeEndpoint:
         assert r.status_code == 404
 
 
+ODD_START = 1_780_000_000_123_456_890  # a double rounds it to 90 ns earlier
+
+
+@pytest.mark.parametrize("t_sec", [0, 0.5, 1.9, 1e6])
+@pytest.mark.parametrize("part, params, holds", [
+    ("tf-tree", {}, "edges"), ("pointcloud", {"topic": "/lidar/points"}, "points"),
+])
+def test_a_scene_by_seconds_is_the_one_at_that_time(tmp_path, monkeypatch, part, params, holds, t_sec):
+    """Would catch: no transforms at 0 s for a bag whose start a browser rounds down."""
+    from fastapi.testclient import TestClient
+    from resurrector.dashboard.api import app
+    from tests.fixtures.make_scene_demo_bag import make_bag
+
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    bag = make_bag(tmp_path / "odd.mcap", 2.0, ODD_START)
+    client = TestClient(app)
+    assert client.post("/api/scan", params={"path": str(bag)}).status_code == 200
+    [row] = client.get("/api/bags").json()
+
+    def at(**time):
+        r = client.get(f"/api/bags/{row['id']}/scene/{part}", params={**params, **time})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    exact = at(time_ns=ODD_START + round(t_sec * 1e9))
+    assert at(t_sec=t_sec) == exact
+    assert exact[holds]
+    if part == "tf-tree":
+        assert exact["dynamic_count"] and len(exact["frames"]) == 6
+
+
+@pytest.mark.parametrize("query, status", [
+    ("t_sec=0&time_ns=5", 422), ("t_sec=nan", 422), ("t_sec=1e300", 422), ("t_sec=-3", 200)])
+@pytest.mark.parametrize("part", ["tf-tree?", "pointcloud?topic=/lidar/points&"])
+def test_scene_times_that_are_no_time(app_client, indexed_scene_bag, part, query, status):
+    import asyncio
+
+    async def get():
+        async with app_client as client:
+            return await client.get(f"/api/bags/{indexed_scene_bag[2]}/scene/{part}{query}")
+    assert asyncio.run(get()).status_code == status
+
+
 @pytest.mark.asyncio
 class TestScenePointCloudEndpoint:
     async def test_decodes_first_message(self, app_client, indexed_scene_bag):
@@ -148,8 +192,7 @@ class TestScenePointCloudEndpoint:
             )
         assert r.status_code == 200
         body = r.json()
-        # Decimation gives ~20 points (could be slightly more or fewer)
-        assert 10 <= body["n_points"] <= 25
+        assert body["n_points"] == 20
 
     async def test_specific_time_picks_nearest(self, app_client, indexed_scene_bag):
         bag_path, _, bag_id = indexed_scene_bag

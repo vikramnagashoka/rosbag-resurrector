@@ -669,19 +669,21 @@ export const api = {
   // v0.5.0 — 3D scene endpoints (Option 3.1+3.2)
   listSceneTopics: (bagId: number) =>
     request<SceneTopics>('GET', `/api/bags/${bagId}/scene/topics`),
-  getSceneTfTree: (bagId: number, timeNs?: number) =>
+  // Times are seconds from the bag's start: a recorded time in nanoseconds is
+  // longer than a JavaScript number, and half of them round to before the start.
+  getSceneTfTree: (bagId: number, tSec?: number) =>
     request<SceneTfTree>('GET', `/api/bags/${bagId}/scene/tf-tree`, {
-      query: { time_ns: timeNs },
+      query: { t_sec: tSec },
     }),
   getScenePointCloud: (
     bagId: number,
     topic: string,
-    opts?: { timeNs?: number; maxPoints?: number },
+    opts?: { tSec?: number; maxPoints?: number },
   ) =>
     request<ScenePointCloud>('GET', `/api/bags/${bagId}/scene/pointcloud`, {
       query: {
         topic,
-        time_ns: opts?.timeNs,
+        t_sec: opts?.tSec,
         max_points: opts?.maxPoints,
       },
     }),
@@ -696,25 +698,19 @@ export const api = {
     ),
   // v0.6.0 — Markers
   getSceneMarkers: (
-    bagId: number, topic: string, opts?: { timeNs?: number },
+    bagId: number, topic: string, opts?: { tSec?: number },
   ) =>
     request<SceneMarkers>('GET', `/api/bags/${bagId}/scene/markers`, {
-      query: { topic, time_ns: opts?.timeNs },
+      query: { topic, t_sec: opts?.tSec },
     }),
   // v0.6.0 — Camera frame at time
-  // The same, by seconds from the bag's start (exact, unlike a rounded ns).
-  getCameraFrameAtSec: (bagId: number, topic: string, tSec: number) =>
-    request<{ frame_index: number; t_sec: number }>(
+  getCameraFrameAt: (bagId: number, topic: string, tSec: number) =>
+    request<{ frame_index: number; t_sec: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
       { query: { topic, t_sec: tSec } },
     ),
   getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
     request<{ t_sec: number; frames: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
-  getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
-    request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
-      'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
-      { query: { topic, time_ns: timeNs } },
-    ),
   frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
     const t = topic.startsWith('/') ? topic.slice(1) : topic
     return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width, file: states.get(bagId) })

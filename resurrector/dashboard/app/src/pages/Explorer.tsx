@@ -648,7 +648,6 @@ function BagExplorer({ bag, onScanned }: { bag: Bag; onScanned: () => void }) {
                   <SceneViewer
                     bagId={bagId}
                     bagDurationSec={bag.duration_sec}
-                    bagStartNs={bag.start_time_ns ?? 0}
                   />
                 </ErrorBoundary>
               )}

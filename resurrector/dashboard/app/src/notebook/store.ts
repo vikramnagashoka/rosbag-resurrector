@@ -97,7 +97,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
 function blankNotebook(saved: SavedNotebook): Notebook {
   return {
     id: saved.id, title: saved.title, folderId: saved.folderId, bag: '—', bagPath: saved.bagPath, fingerprint: saved.fingerprint,
-    health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
+    health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0,
     topicCount: 0, messageCount: 0, bagTopics: [], cells: saved.cells,
   }
 }

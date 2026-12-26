@@ -8,12 +8,12 @@ import SceneCanvas from './SceneCanvas'
 // at the bag's mid-time; drag to orbit.
 
 export default function SceneCell({
-  bagId, topic, empty, timeNs, onRuntime,
+  bagId, topic, empty, atSec, onRuntime,
 }: {
   bagId?: number
   topic?: string
   empty: boolean
-  timeNs: number
+  atSec: number
   onRuntime?: (ms: number) => void
 }) {
   const [stats, setStats] = useState<{ nPoints: number; nFrames: number } | null>(null)
@@ -34,7 +34,7 @@ export default function SceneCell({
         <SceneCanvas
           bagId={bagId}
           topic={topic}
-          timeNs={timeNs}
+          atSec={atSec}
           onRuntime={onRuntime}
           onStats={setStats}
         />

@@ -8,7 +8,7 @@
 
 import { describe, it, expect } from 'vitest'
 import * as THREE from 'three'
-import { resolveFramePoses, posesCentroid } from './sceneMath'
+import { resolveFramePoses, posesCentroid, rotation } from './sceneMath'
 import { SceneTfTree, SceneTfEdge } from '../api'
 
 function edge(
@@ -42,6 +42,23 @@ function tree(roots: string[], frames: string[], edges: SceneTfEdge[]): SceneTfT
 function approx(a: number, b: number, eps = 1e-9): boolean {
   return Math.abs(a - b) < eps
 }
+
+describe('rotation', () => {
+  it('turns a marker without changing its size, whatever the length of its quaternion', () => {
+    // Would catch: a 1x2x3 m cube with the orientation (0, 0, 1.4, 1.4) drawn 10.8x9.8x3.
+    for (const q of [[0, 0, 1.4, 1.4], [0, 0, 0.1, 0.1], [0, 0, Math.SQRT1_2, Math.SQRT1_2]]) {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+      box.scale.set(1, 2, 3)
+      box.quaternion.copy(rotation(q))
+      const size = new THREE.Box3().setFromObject(box).getSize(new THREE.Vector3())
+      expect(size.toArray().map(x => +x.toFixed(6))).toEqual([2, 1, 3])
+    }
+  })
+
+  it('is none for a message that sets no orientation', () => {
+    expect(rotation([0, 0, 0, 0]).toArray()).toEqual([0, 0, 0, 1])
+  })
+})
 
 describe('resolveFramePoses — happy path', () => {
   it('returns identity for the root', () => {

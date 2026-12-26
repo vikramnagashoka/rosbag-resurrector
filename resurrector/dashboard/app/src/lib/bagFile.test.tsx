@@ -51,7 +51,6 @@ const answers: Record<string, () => unknown> = {
     data: [0, 1].map(i => ({ [`result ${file}`]: i })), t_sec: [0, 1] }),
   compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()] }),
   getCameraFrameTime: () => ({ t_sec: Number(file), frames: 5 }),
-  getCameraFrameAtSec: () => ({ frame_index: Number(file) }),
   getCameraFrameAt: () => ({ frame_index: Number(file), dt_ns: 0 }),
   getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0 }),
   getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, points: [] }),
@@ -101,7 +100,7 @@ const feed = (cell: Partial<Cell>) => (
   <CellFeed
     cells={[{ id: 'c', topic: '/a', ...cell } as Cell]} bagId={1} allBags={answers.listBags() as Bag[]}
     plottableTopics={['/a', '/b']} imageTopics={['/a']} pointcloudTopics={['/a']} messageCountFor={() => 5}
-    sceneTimeNs={0} runtime={{}} cursorFor={() => 1} onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}}
+    sceneAtSec={0} runtime={{}} cursorFor={() => 1} onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}}
     onCursor={() => {}} onToggleLink={() => {}} onOpenFrame={() => {}} onPlot={() => {}} onOtherFile={() => {}}
   />
 )
@@ -113,7 +112,7 @@ describe('another file', () => {
     ['plot cell', () => feed({ type: 'plot' }), ['getTopicSeries', 'getValueAt']],
     ['stats cell', () => feed({ type: 'stats' }), ['getTopicStats']],
     ['sync cell', () => feed({ type: 'sync', topics: ['/a', '/b'] }), ['getSyncedData']],
-    ['image cell', () => feed({ type: 'image' }), ['getCameraFrameAtSec', 'getCameraFrameTime']],
+    ['image cell', () => feed({ type: 'image' }), ['getCameraFrameAt', 'getCameraFrameTime']],
     ['scene cell', () => feed({ type: 'scene' }), ['getScenePointCloud', 'getSceneTfTree']],
     ['search cell', () => feed({ type: 'search', query: 'a cup' }), ['getFrameIndexStatus', 'searchFrames']],
     ['transform cell', () => feed({ type: 'transform', ...COLUMN }), ['getTopicSeries', 'previewTransform']],
@@ -123,7 +122,7 @@ describe('another file', () => {
     ['explanation', () => <ExplainPanel bagId={1} startSec={0} endSec={1} onClose={() => {}} />, ['explainTimeRange']],
     ['pictures', () => <ImageViewer bagId={1} topic="/a" totalFrames={5} />, ['getCameraFrameTime']],
     ['messages', () => <Messages bagId={1} topic="/a" />, ['getTopicData']],
-    ['scene', () => <SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} />,
+    ['scene', () => <SceneViewer bagId={1} bagDurationSec={2} />,
       ['getCameraFrameAt', 'getSceneMarkers', 'getScenePointCloud', 'getSceneTfTree', 'getUrdfFromBag', 'listSceneTopics']],
     ['transform dialog', () => (
       <TransformEditor bagId={1} topic="/a" numericColumns={['data']} onSave={() => {}} onClose={() => {}} />), ['previewTransform']],
@@ -253,7 +252,7 @@ it('an explanation goes with its file, and one still being written never comes',
 
 it('the 3D scene keeps what was hidden and picked', async () => {
   // Would catch: the cloud that was just hidden, back after another program wrote the file.
-  const scene = () => <SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} />
+  const scene = () => <SceneViewer bagId={1} bagDurationSec={2} />
   const { rerender } = render(on(scene()))
   await settle()
   const clouds = vi.mocked(api.getScenePointCloud)

@@ -3466,6 +3466,37 @@ def compare_topics_api(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_MARKER_TYPES = ("/Marker", "/MarkerArray")
+_SCENE_SEC = Query(
+    default=None, ge=-_MAX_OFFSET_SEC, le=_MAX_OFFSET_SEC,
+    description="Target time in seconds from the bag's start, instead of time_ns")
+
+
+def _scene_time(start_ns: int, time_ns: int | None, t_sec: float | None) -> int | None:
+    """The time a scene is asked for, or None. The page has seconds from the
+    bag's start: a browser's numbers round a recorded time in nanoseconds,
+    half of them to one before the bag began, where no transform is known."""
+    if t_sec is None:
+        return time_ns
+    if time_ns is not None:
+        raise HTTPException(422, "Give the time to look for as t_sec or time_ns, not both")
+    return start_ns + round(t_sec * 1e9)
+
+
+def _nearest_message(bf, topic: str, at: int | None):
+    """The topic's message nearest to ``at``, its first without a time, or None."""
+    nearest = None
+    for msg in bf._parser.read_messages(topics=[topic]):  # noqa: SLF001
+        if msg.raw_data is None:
+            continue
+        if at is None:
+            return msg
+        if nearest is not None and abs(msg.timestamp_ns - at) > abs(nearest.timestamp_ns - at):
+            break  # they are in time order: the ones after it are further away
+        nearest = msg
+    return nearest
+
+
 def _build_tf_tree(bag_path: str, time_ns: int | None = None):
     """Read /tf and /tf_static from a bag and return a populated TFTree.
 
@@ -3501,23 +3532,24 @@ def _build_tf_tree(bag_path: str, time_ns: int | None = None):
 
 @app.get("/api/bags/{bag_id}/scene/tf-tree")
 def get_scene_tf_tree(
-    bag_id: int, time_ns: int | None = None,
+    bag_id: int, time_ns: int | None = None, t_sec: float | None = _SCENE_SEC,
 ) -> dict[str, Any]:
     """Resolve the TF tree at a given timestamp.
 
     Returns frames, root frames, and one resolved transform per known
-    edge. ``time_ns`` defaults to the bag's end time so the response
+    edge. The time defaults to the bag's end so the response
     includes every TF sample (most-recent state, suitable for an
-    initial render). Pass an explicit ``time_ns`` for time-anchored
-    scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
+    initial render). Pass ``t_sec`` (seconds from the bag's start) or
+    ``time_ns`` for time-anchored scrubbing. Unknown bag → 404; bag with no /tf or /tf_static →
     empty tree (200 OK).
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
 
+    metadata = BagFrame(bag["path"]).metadata
+    time_ns = _scene_time(metadata.start_time_ns, time_ns, t_sec)
     if time_ns is None:
-        bf = BagFrame(bag["path"])
-        time_ns = bf.metadata.end_time_ns
+        time_ns = metadata.end_time_ns
     tree = _build_tf_tree(bag["path"], time_ns=time_ns)
     return tree.to_dict(int(time_ns))
 
@@ -3527,12 +3559,13 @@ def get_scene_pointcloud(
     bag_id: int,
     topic: str = Query(..., description="PointCloud2 topic name, e.g. /lidar/points"),
     time_ns: int | None = None,
+    t_sec: float | None = _SCENE_SEC,
     max_points: int = Query(default=20_000, ge=10, le=200_000),
 ) -> dict[str, Any]:
     """Return the decoded (x, y, z) points of one PointCloud2 message.
 
-    Picks the message nearest to ``time_ns`` (or the first message if
-    unspecified). Decimates to at most ``max_points`` to keep wire size
+    Picks the message nearest to ``t_sec`` (seconds from the bag's start) or
+    ``time_ns``, or the first message if unspecified. Decimates to at most ``max_points`` to keep wire size
     bounded — a 200k-point sweep at ~12 bytes/point is already 2.4 MB.
 
     Returns ``{frame_id, time_ns, n_points, points: [[x,y,z],...]}``.
@@ -3550,40 +3583,26 @@ def get_scene_pointcloud(
     if not kind.endswith("/PointCloud2"):
         raise HTTPException(400, f"Topic {topic!r} isn't a point cloud (type: {kind})")
 
-    chosen_msg = None
-    chosen_dt = None
-    for msg in bf._parser.read_messages(topics=[topic]):
-        if msg.raw_data is None:
-            continue
-        if time_ns is None:
-            chosen_msg = msg
-            break
-        dt = abs(msg.timestamp_ns - int(time_ns))
-        if chosen_dt is None or dt < chosen_dt:
-            chosen_msg = msg
-            chosen_dt = dt
-        if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
-            # Past target with a candidate already — stop scanning
-            break
-    if chosen_msg is None or chosen_msg.raw_data is None:
+    msg = _nearest_message(bf, topic, _scene_time(bf.metadata.start_time_ns, time_ns, t_sec))
+    if msg is None:
         raise HTTPException(404, f"No PointCloud2 messages on {topic!r}")
-    meta = parse_pointcloud2_meta(chosen_msg.raw_data)
+    meta = parse_pointcloud2_meta(msg.raw_data)
     if meta is None:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a PointCloud2")
     pts = decode_pointcloud2_xyz(
-        chosen_msg.raw_data, meta, max_points=max_points,
+        msg.raw_data, meta, max_points=max_points,
     )
     if pts is None:
         return {
             "frame_id": meta.frame_id,
-            "time_ns": chosen_msg.timestamp_ns,
+            "time_ns": msg.timestamp_ns,
             "n_points": 0,
             "points": [],
             "warning": "No xyz float32 fields found — non-standard layout",
         }
     return {
         "frame_id": meta.frame_id,
-        "time_ns": chosen_msg.timestamp_ns,
+        "time_ns": msg.timestamp_ns,
         "n_points": int(pts.shape[0]),
         "points": pts.tolist(),
     }
@@ -3597,6 +3616,8 @@ def list_scene_topics(bag_id: int) -> dict[str, Any]:
     the frontend can show only the topics the viewer can actually
     consume.
     """
+    from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES
+
     bag = _indexed_bag(bag_id)
     topics = bag.get("topics") or []
     out: dict[str, list[str]] = {
@@ -3610,11 +3631,11 @@ def list_scene_topics(bag_id: int) -> dict[str, Any]:
             out["tf"].append(name)
         elif name == "/tf_static":
             out["tf_static"].append(name)
-        elif "PointCloud2" in mtype:
+        elif mtype.endswith("/PointCloud2"):
             out["pointclouds"].append(name)
-        elif "Image" in mtype or "CompressedImage" in mtype:
+        elif mtype in IMAGE_TOPIC_TYPES:
             out["images"].append(name)
-        elif "Marker" in mtype:
+        elif mtype.endswith(_MARKER_TYPES):
             out["markers"].append(name)
     return out
 
@@ -3624,8 +3645,7 @@ def get_camera_frame_at(
     bag_id: int,
     topic: str = Query(..., description="Image topic name"),
     time_ns: int | None = Query(default=None, description="Target timestamp ns"),
-    t_sec: float | None = Query(
-        default=None, description="Target time in seconds from the bag's start, instead of time_ns"),
+    t_sec: float | None = _SCENE_SEC,
     frame: int | None = Query(
         default=None, ge=0, description="A frame's number, counted from 0, to get its time instead"),
 ) -> dict[str, Any]:
@@ -3679,11 +3699,7 @@ def get_camera_frame_at(
                 raise HTTPException(404, _no_such_frame(topic, frame, frames, topic_info["message_count"]))
             return {"frame_index": frame, "frame_time_ns": time_ns, "t_sec": bag_seconds(time_ns, bag_start),
                     "dt_ns": 0, "frames": frames}
-        if time_ns is None:
-            try:
-                time_ns = bag_start + round(t_sec * 1e9)
-            except (ValueError, OverflowError):
-                raise HTTPException(422, "t_sec must be a finite number of seconds")
+        time_ns = _scene_time(bag_start, time_ns, t_sec)
 
         # Direct DuckDB query: pick the row with smallest |timestamp - target|
         with index._lock:
@@ -3716,11 +3732,12 @@ def get_scene_markers(
     bag_id: int,
     topic: str = Query(..., description="Marker or MarkerArray topic name"),
     time_ns: int | None = None,
+    t_sec: float | None = _SCENE_SEC,
 ) -> dict[str, Any]:
     """Return the decoded markers from one Marker / MarkerArray message.
 
-    Picks the message nearest to ``time_ns`` (or the first message if
-    unspecified). Auto-detects whether the topic is `Marker` (returns
+    Picks the message nearest to ``t_sec`` (seconds from the bag's start) or
+    ``time_ns``, or the first message if unspecified. Auto-detects whether the topic is `Marker` (returns
     a single-element list) or `MarkerArray` (returns the full list).
 
     Returns ``{frame_id, time_ns, n_markers, markers: [...]}``.
@@ -3735,34 +3752,23 @@ def get_scene_markers(
     )
     if topic_info is None:
         raise HTTPException(404, f"Topic {topic!r} not found")
-    is_array = "MarkerArray" in topic_info.message_type
+    if not topic_info.message_type.endswith(_MARKER_TYPES):
+        raise HTTPException(400, f"Topic {topic!r} has no markers (type: {topic_info.message_type})")
+    is_array = topic_info.message_type.endswith("/MarkerArray")
 
-    chosen_msg = None
-    chosen_dt = None
-    for msg in bf._parser.read_messages(topics=[topic]):
-        if msg.raw_data is None:
-            continue
-        if time_ns is None:
-            chosen_msg = msg
-            break
-        dt = abs(msg.timestamp_ns - int(time_ns))
-        if chosen_dt is None or dt < chosen_dt:
-            chosen_msg = msg
-            chosen_dt = dt
-        if msg.timestamp_ns > int(time_ns) and chosen_dt is not None:
-            break
-    if chosen_msg is None or chosen_msg.raw_data is None:
+    msg = _nearest_message(bf, topic, _scene_time(bf.metadata.start_time_ns, time_ns, t_sec))
+    if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
     if is_array:
-        markers = parse_marker_array(chosen_msg.raw_data)
+        markers = parse_marker_array(msg.raw_data)
     else:
-        single = parse_marker(chosen_msg.raw_data)
+        single = parse_marker(msg.raw_data)
         markers = [single] if single is not None else []
 
     return {
         "topic": topic,
-        "time_ns": chosen_msg.timestamp_ns,
+        "time_ns": msg.timestamp_ns,
         "n_markers": len(markers),
         "markers": [m.to_dict() for m in markers],
     }
@@ -3798,10 +3804,7 @@ def get_urdf_file(path: str) -> Any:
         text = resolved.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         raise HTTPException(400, "URDF file is not valid UTF-8")
-    return JSONResponse(
-        content={"urdf": text, "path": str(resolved)},
-        headers={"Cache-Control": "public, max-age=300"},
-    )
+    return {"urdf": text, "path": str(resolved)}
 
 
 @app.get("/api/bags/{bag_id}/scene/urdf-from-bag")
@@ -3838,10 +3841,7 @@ def get_urdf_from_bag(bag_id: int, topic: str = "/robot_description") -> Any:
         except (struct.error, UnicodeDecodeError):
             continue
         if "<robot" in payload:
-            return JSONResponse(
-                content={"urdf": payload, "topic": topic},
-                headers={"Cache-Control": "public, max-age=300"},
-            )
+            return {"urdf": payload, "topic": topic}
     raise HTTPException(
         404,
         f"No URDF-like message found on {topic!r} (no <robot tag in payloads)",

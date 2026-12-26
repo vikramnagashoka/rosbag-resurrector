@@ -385,6 +385,36 @@ class TestSceneMarkersEndpoint:
         assert body["markers"][0]["type_name"] == "SPHERE"
         assert body["markers"][0]["position"] == [5.0, 0.0, 0.0]
 
+    async def test_the_message_at_a_time(self, tmp_dir, monkeypatch):
+        """Seconds from the bag's start find the same message as the recorded
+        time does; a topic without markers says so."""
+        from mcap.writer import Writer
+
+        start = 1_780_000_000_123_456_890
+        bag_path = tmp_dir / "markers.mcap"
+        with open(bag_path, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="marker-test")
+            for topic, kind in (("/marker", "Marker"), ("/feedback", "InteractiveMarkerFeedback")):
+                schema = w.register_schema(name=f"visualization_msgs/msg/{kind}", encoding="ros2msg", data=b"")
+                channel = w.register_channel(topic=topic, message_encoding="cdr", schema_id=schema)
+                for i in range(5):
+                    w.add_message(channel_id=channel, log_time=start + i * 10**9, publish_time=start,
+                                  data=build_marker(marker_id=i))
+            w.finish()
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            async def ids(topic="/marker", **time):
+                r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": topic, **time})
+                return [m["id"] for m in r.json()["markers"]] if r.status_code == 200 else r.status_code
+            for t_sec, i in ((0, 0), (0.4, 0), (0.6, 1), (3, 3), (99, 4)):
+                assert await ids(t_sec=t_sec) == await ids(time_ns=start + round(t_sec * 1e9)) == [i]
+            assert await ids() == [0]
+            assert await ids(topic="/feedback") == 400
+            topics = (await client.get(f"/api/bags/{bag_id}/scene/topics")).json()
+        assert topics["markers"] == ["/marker"]
+
     async def test_marker_array_topic_returns_all(self, tmp_dir, monkeypatch):
         bag_path = tmp_dir / "markers.mcap"
         _generate_bag_with_marker(

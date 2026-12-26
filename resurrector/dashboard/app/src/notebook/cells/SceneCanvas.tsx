@@ -105,20 +105,19 @@ function AutoFit({ poses }: { poses: Map<string, THREE.Matrix4> }) {
 }
 
 export default function SceneCanvas({
-  bagId, topic, timeNs, maxPoints = 8000, onRuntime, onStats,
+  bagId, topic, atSec, maxPoints = 8000, onRuntime, onStats,
 }: {
   bagId: number
   topic: string
-  timeNs: number
+  atSec: number
   maxPoints?: number
   onRuntime?: (ms: number) => void
   onStats?: (s: { nPoints: number; nFrames: number }) => void
 }) {
-  const at = Math.round(timeNs)
   const file = useBagFile()
   const started = useRef(0)
-  const tf = useLatest(() => { started.current = performance.now(); return api.getSceneTfTree(bagId, at) }, [bagId, at, file])
-  const points = useLatest(() => api.getScenePointCloud(bagId, topic, { timeNs: at, maxPoints }), [bagId, topic, at, maxPoints, file])
+  const tf = useLatest(() => { started.current = performance.now(); return api.getSceneTfTree(bagId, atSec) }, [bagId, atSec, file])
+  const points = useLatest(() => api.getScenePointCloud(bagId, topic, { tSec: atSec, maxPoints }), [bagId, topic, atSec, maxPoints, file])
   const tree = tf.data
   const cloud = points.data
   const settled = !tf.loading && !points.loading && (tree !== null || cloud !== null)

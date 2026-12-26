@@ -28,7 +28,7 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
-const scene = (file: string) => <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} /></BagFile.Provider>
+const scene = (file: string) => <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={2} /></BagFile.Provider>
 const answered = () => act(async () => { await new Promise(done => setTimeout(done)) })
 const cloud = () => (screen.getByLabelText(/^Cloud/) as HTMLSelectElement).value
 
@@ -82,12 +82,12 @@ it('keeps the robot model that was loaded', async () => {
 it('ends where a shorter recording ends', async () => {
   // Would catch: a time past the end, which shows a scene with nothing in it.
   const at = (sec: number, file: string) => (
-    <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={sec} bagStartNs={0} /></BagFile.Provider>)
+    <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={sec} /></BagFile.Provider>)
   const { rerender } = render(at(20, '1'))
   await answered()
   fireEvent.change(screen.getByLabelText(/^Time/), { target: { value: '12' } })
   rerender(at(5, '2'))
   await answered()
   expect(screen.getByText('5.00s')).toBeTruthy()
-  expect(vi.mocked(api.getScenePointCloud).mock.lastCall![2]!.timeNs).toBe(5e9)
+  expect(vi.mocked(api.getScenePointCloud).mock.lastCall![2]!.tSec).toBe(5)
 })

@@ -318,8 +318,56 @@ class TestPointCloud2:
         raw = _build_pointcloud2(pts)
         meta = parse_pointcloud2_meta(raw)
         out = decode_pointcloud2_xyz(raw, meta, max_points=10)
-        # Decimation produces ~10 points (could be 10, depending on stride)
-        assert 5 <= out.shape[0] <= 15
+        assert out.tolist() == pts[::10].tolist()
+
+    @pytest.mark.parametrize("n, most", [(199, 100), (101, 100), (100, 100), (99, 100), (1000, 999), (7, 3)])
+    def test_max_points_is_the_most_returned(self, n, most):
+        """Would catch: up to twice as many (199 points for 100)."""
+        raw = _build_pointcloud2(np.ones((n, 3), np.float32))
+        got = len(decode_pointcloud2_xyz(raw, parse_pointcloud2_meta(raw), max_points=most))
+        assert got == n if n <= most else most / 2 <= got <= most
+
+    def test_max_points_counts_the_points_that_are_there(self):
+        """Would catch: a depth camera's cloud, mostly NaN, thinned to a few points."""
+        pts = np.full((1000, 3), np.nan, np.float32)
+        pts[::10] = 1.0
+        raw = _build_pointcloud2(pts)
+        assert len(decode_pointcloud2_xyz(raw, parse_pointcloud2_meta(raw), max_points=100)) == 100
+
+    @pytest.mark.parametrize("most", [None, 5])
+    @pytest.mark.parametrize("big", [False, True])
+    @pytest.mark.parametrize("pad", [0, 4, 6])
+    def test_padded_rows_and_big_endian(self, pad, big, most):
+        """Would catch: points read from the padding, or with their bytes the wrong way round."""
+        points = np.arange(1, 25).reshape(2, 4, 3)
+        wire = np.concatenate([points, 99 * np.ones((2, 4, 1))], axis=2).astype(">f4" if big else "<f4")  # and an intensity
+        meta = PointCloud2Meta(
+            frame_id="lidar", height=2, width=4, point_step=16, row_step=64 + pad, is_bigendian=big, is_dense=True,
+            fields=[{"name": n, "offset": 4 * i, "datatype": 7, "count": 1} for i, n in enumerate("xyz")],
+            data_offset=8, data_length=2 * (64 + pad))
+        raw = bytes(8) + b"".join(row.tobytes() + bytes(pad) for row in wire)
+        assert decode_pointcloud2_xyz(raw, meta, max_points=most).tolist() == points.reshape(-1, 3)[::2 if most else 1].tolist()
+        # Cut short: the whole rows that are there.
+        cut = decode_pointcloud2_xyz(raw[:-pad - 1], meta)
+        assert cut.tolist() == points[0].tolist()
+
+    def test_one_row_that_was_cut_short(self):
+        """Its whole points, whatever ``row_step`` says: drivers leave it at 0."""
+        pts = np.arange(30, dtype=np.float32).reshape(10, 3)
+        raw = _build_pointcloud2(pts)
+        meta = parse_pointcloud2_meta(raw)
+        meta.row_step = 0
+        assert decode_pointcloud2_xyz(raw, meta).tolist() == pts.tolist()
+        end = meta.data_offset + 5 * 12 + 7
+        assert decode_pointcloud2_xyz(raw[:end], meta).tolist() == pts[:5].tolist()
+        assert decode_pointcloud2_xyz(raw[:meta.data_offset + 11], meta) is None
+
+    @pytest.mark.parametrize("step", [0, 8])
+    def test_a_point_too_short_for_its_fields(self, step):
+        raw = _build_pointcloud2(np.ones((4, 3), np.float32))
+        meta = parse_pointcloud2_meta(raw)
+        meta.point_step = step
+        assert decode_pointcloud2_xyz(raw, meta) is None
 
     def test_decode_filters_nan(self):
         pts = np.array([

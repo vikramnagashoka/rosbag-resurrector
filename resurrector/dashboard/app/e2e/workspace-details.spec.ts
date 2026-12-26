@@ -22,6 +22,24 @@ function damagedBytes(path: string): Buffer {
 const topicRow = (page: Page, name: string) => page.getByRole('button', { name: new RegExp(`^${name} `) })
 
 test.describe('Explorer', () => {
+  test('the scene at 0 s has the transforms recorded then', async ({ page, request }) => {
+    // Would catch: "0 dynamic" for a bag whose start, in nanoseconds, JavaScript rounds to an earlier one.
+    await withBag(request, bag.root, 'odd_start', 'odd_start', async ({ id }) => {
+      const asked: string[] = []
+      page.on('request', r => { if (/\/scene\/(tf-tree|pointcloud|markers|camera)/.test(r.url())) asked.push(new URL(r.url()).search) })
+      await page.goto(`/classic/bag/${id}`)
+      await topicRow(page, '/lidar/points').click()
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const time = page.locator('input[type=range]').first()
+      await expect(time).toBeVisible({ timeout: 15_000 })
+      asked.length = 0
+      await time.focus()
+      await time.press('Home')
+      await expect(page.getByText(/6 frames · 3 dynamic \+ 2 static/)).toBeVisible()
+      expect(asked.every(q => q.includes('t_sec=0') && !q.includes('time_ns'))).toBe(true)
+    })
+  })
+
   test('a bag damaged in one place shows the rest, and saves it', async ({ page, request }) => {
     // Would catch: every view replaced by "its data from 14 s to 20 s is
     // damaged", with the readable seconds reachable only from Python.
