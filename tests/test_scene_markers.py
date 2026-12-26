@@ -27,6 +27,8 @@ from resurrector.core.scene import (
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
+from tests.fixtures.odd_bags import write_odd_bags
+from tests.test_cdr_reference import _write_bag
 
 
 # ---------------------------------------------------------------------------
@@ -74,8 +76,8 @@ def build_marker_body(
     frame_locked: bool = False,
     text: str = "",
     mesh_resource: str = "",
-    n_points: int = 0,
-    n_colors: int = 0,
+    points: list[tuple] = (),
+    colors: list[tuple] = (),
     outer_offset: int = 0,
 ) -> bytes:
     """Build the inline body of a Marker, with CDR alignment relative to ``outer_offset``.
@@ -100,16 +102,13 @@ def build_marker_body(
     body += struct.pack("<B", 1 if frame_locked else 0)
     # points[] — pre-pad uint32 length to 4 bytes
     body = _pad_to(body, outer_offset, 4)
-    body += struct.pack("<I", n_points)
-    if n_points > 0:
+    body += struct.pack("<I", len(points))
+    if points:
         body = _pad_to(body, outer_offset, 8)
-        body += b"\x00" * (n_points * 24)
+        body += b"".join(struct.pack("<3d", *p) for p in points)
     # colors[] — pre-pad uint32 length
     body = _pad_to(body, outer_offset, 4)
-    body += struct.pack("<I", n_colors)
-    if n_colors > 0:
-        body = _pad_to(body, outer_offset, 4)
-        body += b"\x00" * (n_colors * 16)
+    body += struct.pack("<I", len(colors)) + b"".join(struct.pack("<4f", *c) for c in colors)
     # text + mesh_resource: strings have a 4-byte length prefix
     body = _pad_to(body, outer_offset, 4)
     body += _build_string(text)
@@ -232,10 +231,17 @@ class TestParseMarkerRainyDay:
     def test_zero_size_payload_returns_none(self):
         assert parse_marker(b"\x00\x01") is None  # too short
 
-    def test_marker_with_points_array(self):
-        # n_points > 0 should not crash; v0.6.0 skips the points themselves
-        m = parse_marker(build_marker(n_points=10, n_colors=10))
-        assert m is not None  # decoder doesn't crash on points/colors
+    def test_points_and_colors(self):
+        """Would catch: a path, a voxel map or a triangle mesh read as a marker without its points."""
+        points, colors = [(i, 0.5, -i) for i in range(3)], [(0.0, 0.25 * i, 1.0, 0.5) for i in range(3)]
+        m = parse_marker(build_marker(points=points, colors=colors, text="after them", mesh_resource="package://a.stl"))
+        assert m.points.tolist() == [list(p) for p in points] and m.colors.tolist() == [list(c) for c in colors]
+        assert (m.text, m.mesh_resource) == ("after them", "package://a.stl")
+
+    def test_fewer_points_than_it_says(self):
+        whole = build_marker(points=[(1.0, 2.0, 3.0)] * 5)
+        m = parse_marker(whole[:-60])
+        assert (m.id, len(m.points)) == (1, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -272,10 +278,15 @@ class TestParseMarkerArray:
         assert parse_marker_array(b"") == []
         assert parse_marker_array(b"\x00\x01\x00\x00") == []
 
-    def test_oversized_count_rejected(self):
-        # uint32 max = 4 billion; the sanity guard rejects > 100k
-        raw = b"\x00\x01\x00\x00" + struct.pack("<I", 200_000)
-        assert parse_marker_array(raw) == []
+    def test_a_count_without_markers(self):
+        for n in (200_000, 2**32 - 1):
+            assert parse_marker_array(b"\x00\x01\x00\x00" + struct.pack("<I", n)) == []
+
+    def test_more_than_100_000(self):
+        """Would catch: a large voxel map, a marker a cube, read as an empty message."""
+        body = build_marker_body(outer_offset=4)
+        body += b"\x00" * (-len(body) % 8)
+        assert len(parse_marker_array(b"\x00\x01\x00\x00" + struct.pack("<I", 100_001) + body * 100_001)) == 100_001
 
     def test_truncated_mid_sequence(self):
         # Header says 3, but only 2 markers' worth of body. Each marker
@@ -385,6 +396,36 @@ class TestSceneMarkersEndpoint:
         assert body["markers"][0]["type_name"] == "SPHERE"
         assert body["markers"][0]["position"] == [5.0, 0.0, 0.0]
 
+    async def test_the_message_at_a_time(self, tmp_dir, monkeypatch):
+        """Seconds from the bag's start find the same message as the recorded
+        time does; a topic without markers says so."""
+        from mcap.writer import Writer
+
+        start = 1_780_000_000_123_456_890
+        bag_path = tmp_dir / "markers.mcap"
+        with open(bag_path, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2", library="marker-test")
+            for topic, kind in (("/marker", "Marker"), ("/feedback", "InteractiveMarkerFeedback")):
+                schema = w.register_schema(name=f"visualization_msgs/msg/{kind}", encoding="ros2msg", data=b"")
+                channel = w.register_channel(topic=topic, message_encoding="cdr", schema_id=schema)
+                for i in range(5):
+                    w.add_message(channel_id=channel, log_time=start + i * 10**9, publish_time=start,
+                                  data=build_marker(marker_id=i))
+            w.finish()
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            async def ids(topic="/marker", **time):
+                r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": topic, **time})
+                return [m["id"] for m in r.json()["markers"]] if r.status_code == 200 else r.status_code
+            for t_sec, i in ((0, 0), (0.4, 0), (0.6, 1), (3, 3), (99, 4)):
+                assert await ids(t_sec=t_sec) == await ids(time_ns=start + round(t_sec * 1e9)) == [i]
+            assert await ids() == [0]
+            assert await ids(topic="/feedback") == 400
+            topics = (await client.get(f"/api/bags/{bag_id}/scene/topics")).json()
+        assert topics["markers"] == ["/marker"]
+
     async def test_marker_array_topic_returns_all(self, tmp_dir, monkeypatch):
         bag_path = tmp_dir / "markers.mcap"
         _generate_bag_with_marker(
@@ -408,6 +449,68 @@ class TestSceneMarkersEndpoint:
         assert r.status_code == 200
         body = r.json()
         assert body["n_markers"] == 3
+
+    async def test_a_damaged_marker_says_so(self, tmp_dir, monkeypatch):
+        """Would catch: a scene without its marker, and no word about it."""
+        bag_path = tmp_dir / "cut.mcap"
+        _generate_bag_with_marker(
+            bag_path, build_marker()[:20], topic="/marker", msg_type="visualization_msgs/msg/Marker")
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/marker"})
+        assert (r.status_code, "is damaged: the message ends before its fields do, after 20 bytes" in r.text) == (422, True)
+
+    async def test_the_markers_before_the_cut_are_drawn(self, tmp_dir, monkeypatch):
+        """Would catch: "it isn't a marker" for an array without its last 5
+        bytes, whose first marker is whole."""
+        whole = build_marker_array([{"marker_id": 1}, {"marker_id": 2}])
+        bag_path = tmp_dir / "cut.mcap"
+        _generate_bag_with_marker(bag_path, whole[:-5], topic="/markers", msg_type="visualization_msgs/msg/MarkerArray")
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/markers"})
+        assert r.status_code == 200, r.text
+        assert "cut short" in r.json()["warning"]
+        assert [m["id"] for m in r.json()["markers"]][:1] == [1]
+
+    async def test_markers_made_of_points(self, tmp_dir, monkeypatch):
+        """Would catch: a path or a voxel map given without its points, one with
+        a NaN failing, and one of 3,000 points sent whole when 1,000 were asked for."""
+        write_odd_bags(tmp_dir)
+        bag_path = (tmp_dir / "marker_shapes.fixture").rename(tmp_dir / "shapes.mcap")
+        db_path = tmp_dir / "test.db"
+        url = f"/api/bags/{index_bag(bag_path, db_path)}/scene/markers"
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            whole = (await client.get(url, params={"topic": "/shapes"})).json()["markers"]
+            some = (await client.get(url, params={"topic": "/shapes", "max_points": 1000})).json()["markers"]
+        row = [[0, 0, 0], [0.5, 0, 0], [1, 0, 0], [1.5, 0, 0]]
+        assert [m["n_points"] for m in whole] == [len(m["points"]) for m in whole] == [2, 4, 4, 4, 4, 3000, 6, 4, 0, 0, 0, 5, 0]
+        assert whole[1]["points"] == row and [len(c) for c in whole[1]["colors"]] == [4] * 4
+        assert whole[2]["points"] == row and whole[2]["colors"] == []
+        assert whole[10]["position"] == [60.0, None, 0.0] and whole[11]["points"][4] == [None, 0.0, 0.0]
+        # Every fourth: whole pairs and triples, a strip's end and both ends of an arrow.
+        assert [m["n_points"] for m in some] == [m["n_points"] for m in whole]
+        assert [some[i]["points"] for i in (0, 1, 2, 3)] == [whole[0]["points"], [row[0], row[3]], row[:2], row[:1]]
+        assert some[1]["colors"] == [whole[1]["colors"][0], whole[1]["colors"][3]]
+        assert some[5]["points"] == whole[5]["points"][::4] and some[6]["points"] == whole[6]["points"][:3]
+
+    async def test_a_marker_with_a_texture(self, tmp_dir, monkeypatch):
+        """Would catch: a 500 for the bytes of an embedded texture, which ROS 2 has since Iron."""
+        header = {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "map"}
+        point = {"x": 1.0, "y": 0.0, "z": 0.0}
+        red, blue = {"r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0}, {"r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0}
+        marker = {"header": header, "type": 11, "points": [point] * 6, "colors": [red, blue],
+                  "texture": {"header": header, "format": "png", "data": b"\x89PNG\xff"}}
+        bag_path = _write_bag(tmp_dir / "m.mcap", [("/m", "visualization_msgs/msg/MarkerArray", {"markers": [marker]})])
+        db_path = tmp_dir / "test.db"
+        bag_id = index_bag(bag_path, db_path)
+        async with make_client(db_path, tmp_dir, monkeypatch) as client:
+            r = await client.get(f"/api/bags/{bag_id}/scene/markers", params={"topic": "/m"})
+        [got] = r.json()["markers"]
+        assert got["points"] == [[1, 0, 0]] * 6 and "texture" not in got
+        assert got["colors"] == [[1, 0, 0, 1]] * 3 + [[0, 0, 1, 1]] * 3   # a color for each triangle
 
     async def test_unknown_topic_returns_404(self, tmp_dir, monkeypatch):
         bag_path = tmp_dir / "markers.mcap"

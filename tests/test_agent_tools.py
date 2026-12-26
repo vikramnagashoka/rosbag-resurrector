@@ -128,13 +128,16 @@ class TestSummaryAndHealth:
         assert r["duration_sec"] == pytest.approx(5.0, abs=0.05)
         assert r["health_score"] is None and "health_check" in r["health_hint"]
 
-    def test_health_is_one_pass_then_cached(self, ctx, demo_bag):
+    @pytest.mark.parametrize("change_time", [123, None])
+    def test_health_is_one_pass_then_cached(self, ctx, demo_bag, monkeypatch, change_time):
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: change_time)
         ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
         hits = ctx.cache.hits
         r = ok(tools.call("health_check", {"bag": str(demo_bag)}, ctx))
-        assert ctx.cache.hits == hits + 1
+        assert ctx.cache.hits == hits + int(change_time is not None)
         assert 0 <= r["score"] <= 100
-        assert ok(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx))["health_score"] == r["score"]
+        score = ok(tools.call("bag_summary", {"bag": str(demo_bag)}, ctx))["health_score"]
+        assert score == (r["score"] if change_time is not None else None)
 
     def test_issue_times_are_bag_relative_and_feed_explain_window(self, ctx, fault_bag):
         h = ok(tools.call("health_check", {"bag": str(fault_bag), "topics": ["/camera/rgb"]}, ctx))
@@ -244,7 +247,7 @@ class TestEvents:
     @pytest.mark.parametrize("where, says", [
         ('__import__("os").system("true")', "__import__() isn't something"),
         ("abs(linear_acceleration.x) > 1", "abs() isn't something"),
-        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements() isn't one of the methods"),
+        ('pl.col("linear_acceleration.x").map_elements(1) > 1', ".map_elements isn't allowed in an expression"),
         ("linear_acceleration.x >", "`where` is not a valid expression: invalid syntax."),
         ("not " * 20_000 + "linear_acceleration.x > 1", "`where` is nested too deep to be read"),
         ("linear_acceleration.x" + " + 1" * 20_000 + " > 1", "`where` is nested too deep to be read"),
@@ -284,6 +287,11 @@ class TestFramesSyncExport:
         e = err(tools.call("get_frame", {"bag": str(fault_bag), "topic": "/camera/rgb", "time_sec": 4.75,
                                          "window_sec": 0.1}, ctx), "not_found")
         assert "window_sec" in e["hint"]
+
+    def test_a_time_that_is_not_in_the_bag(self, ctx, fault_bag):
+        for sec in (99.0, -1.0, float("nan")):  # it said "start", which get_frame doesn't take
+            e = err(tools.call("get_frame", {"bag": str(fault_bag), "topic": "/camera/rgb", "time_sec": sec}, ctx), "invalid_arguments")
+            assert e["message"].startswith(f"time_sec ({sec} s) isn't in the bag"), e
 
     def test_non_image_topic_is_refused(self, ctx, demo_bag):
         err(tools.call("get_frame", {"bag": str(demo_bag), "topic": "/imu/data", "time_sec": 1.0}, ctx),
@@ -509,8 +517,9 @@ class TestCancelAndTimeout:
         # command's roots; the hint names the command's own fixes.
         cli = err(tools.call("bag_summary", {"bag": str(demo_bag)}, tools.make_context(allowed / "o")),
                   "path_not_allowed")
-        assert "agent install" not in cli["hint"] and "RESURRECTOR_ALLOWED_ROOTS=<dir>" in cli["hint"]
-        assert "cd there" in cli["hint"] and "this command may read" in cli["message"]
+        roots = os.pathsep.join(str(d.resolve()) for d in (allowed, demo_bag.parent))
+        assert "agent install" not in cli["hint"] and f"RESURRECTOR_ALLOWED_ROOTS={roots} " in cli["hint"]
+        assert "cd there" not in cli["hint"] and "this command may read" in cli["message"]
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX shell line")
     @pytest.mark.parametrize("started_by", ["python -m", "console script"])

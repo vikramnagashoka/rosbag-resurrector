@@ -15,6 +15,7 @@ Two discovery modes:
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import hashlib
 import logging
@@ -59,7 +60,7 @@ class ScannedFile:
     fingerprint: str
     mtime: float
     sha256_full: str | None = None
-    ctime_ns: int | None = None  # recording_ctime_ns(), of a file
+    ctime_ns: int | None = None  # recording_ctime_ns()
 
     @property
     def format(self) -> str:
@@ -102,16 +103,18 @@ def fingerprint_of(path: Path) -> str:
     return _fingerprint_fast(path / ROS2_BAG_MARKER if path.is_dir() else path)
 
 
-def _compute_sha256_full(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """Compute a real SHA256 over every byte of the file.
+def _compute_sha256_full(*files: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute a real SHA256 over every byte of the file, or of several one
+    after another (``cat a b | shasum -a 256``).
 
     Used when the user passes ``--full-hash`` to ``resurrector scan``,
     or when computing dataset manifests where reproducibility matters.
     """
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
-            h.update(chunk)
+    for path in files:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(chunk_size), b""):
+                h.update(chunk)
     return h.hexdigest()
 
 
@@ -149,12 +152,68 @@ def ros2_shards(path: Path) -> list[Path]:
                   if p.is_file())
 
 
+_LISTED = re.compile(r"^(\s*)relative_file_paths:.*\n(?:\1\s*-.*\n?)*", re.MULTILINE)
+
+
+def missing_files(path: Path) -> list[str]:
+    """The files that the ``metadata.yaml`` of a rosbag2 recording lists and
+    that aren't in its folder. ``path`` is the folder, or one of the
+    recording's files. A listed file that was compressed or decompressed since
+    is there."""
+    import yaml
+
+    def bare(name: str) -> str:
+        return name.removesuffix(".zstd")
+
+    folder = path if path.is_dir() else path.parent
+    try:
+        block = _LISTED.search((folder / ROS2_BAG_MARKER).read_text(errors="replace"))
+        # Foxy and earlier list trip/trip_0.db3, with the folder's name at the time.
+        listed = [Path(str(p)).name for p in yaml.safe_load(block[0])["relative_file_paths"] or ()] if block else []
+        there = {bare(name) for name in os.listdir(folder)}
+    except (OSError, yaml.YAMLError, TypeError):
+        return []
+    if path != folder and bare(path.name) not in map(bare, listed):
+        return []  # beside the recording, not of it
+    return [name for name in listed if bare(name) not in there]
+
+
+def missing_note(path: Path) -> str | None:
+    """A sentence that names :func:`missing_files`, or None when all are there."""
+    missing = missing_files(path)
+    if not missing:
+        return None
+    folder = path if path.is_dir() else path.parent
+    shown = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if len(missing) > 3 else "")
+    return (f"Part of this recording is missing: the {ROS2_BAG_MARKER} in {folder.resolve().name} lists "
+            f"{shown}, which {'is' if len(missing) == 1 else 'are'}n't in the folder.")
+
+
+# What say_missing has said: once a process, and once in each agent tool call.
+SAID: contextvars.ContextVar[set[str]] = contextvars.ContextVar("resurrector_said", default=set())
+
+
+def say_missing(path: Path) -> None:
+    """Log :func:`missing_note` for a bag that's being opened, the first time."""
+    note = missing_note(path)
+    if note and note not in SAID.get():
+        SAID.get().add(note)
+        logger.warning(note)
+
+
 def recording_size(path: Path) -> int:
     """A bag's size on disk: the file's, or a rosbag2 directory's recording
     files together."""
     if path.is_dir():
         return sum(p.stat().st_size for p in (*ros2_shards(path), path / ROS2_BAG_MARKER))
     return path.stat().st_size
+
+
+def recording_name(path: Path) -> str:
+    """What to call a recording in the name of a file made from it: without
+    ``.mcap``, ``.bag`` or ``.db3``. A recording folder has no such ending,
+    and what follows the last dot in ``run_12.30`` tells it from ``run_12.00``."""
+    return path.stem if path.suffix.lower() in BAG_EXTENSIONS else path.name
 
 
 def is_compressed_bag(path: Path) -> bool:
@@ -167,7 +226,7 @@ def check_mcap_name(path: Path) -> None:
     """Raise :class:`BagEndingError` unless a bag written to ``path`` opens
     again. A bag's format is told from its name."""
     if path.suffix.lower() != ".mcap":
-        stem = path.with_suffix("") if path.suffix.lower() in BAG_EXTENSIONS else path
+        stem = path.with_name(recording_name(path))
         raise BagEndingError(path, stem.with_name(stem.name + ".mcap"))
 
 
@@ -204,8 +263,8 @@ def recording_mtime_ns(path: Path) -> int:
 
 def recording_ctime_ns(path: Path) -> int | None:
     """When a bag was last written here, or its name or rights changed. The
-    system keeps this time itself, so it tells a damaged bag from a good copy
-    put in its place, also one that brings the file's own time and size along
+    system keeps this time itself, so it tells a bag from another file put in
+    its place, also one that brings the same size and modification time along
     (``cp -p``, ``scp -p``, Finder). None on Windows, which doesn't give it."""
     if os.name == "nt":
         return None
@@ -313,7 +372,7 @@ def bags_at(path: Path, on_error: OnError | None = None) -> list[Path]:
 def _find(path: Path, add: Callable, report: OnError) -> None:
     try:
         if path.is_file():
-            _add_file(path, add, report)
+            add_bag_file(path, add, report)
         elif ros2_mcap_files(path):
             for m in ros2_mcap_files(path):
                 add(m, _scan_file)
@@ -326,7 +385,8 @@ def _find(path: Path, add: Callable, report: OnError) -> None:
         report(path, e)
 
 
-def _add_file(path: Path, add: Callable, report: OnError) -> None:
+def add_bag_file(path: Path, add: Callable, report: OnError) -> None:
+    """Hand the file to ``add`` if it's a bag, and to ``report`` if it's one compressed as a whole."""
     if path.suffix.lower() in BAG_EXTENSIONS:
         add(path, _scan_file)
     elif is_compressed_bag(path) and not path.with_suffix("").exists():
@@ -366,7 +426,7 @@ def _scan_folder(path: Path, add: Callable, report: OnError) -> None:
                 continue
             if is_converted_copy(entry):
                 continue
-            _add_file(entry, add, report)
+            add_bag_file(entry, add, report)
         except OSError as e:
             # 3.10-3.12: is_file() raises on a folder this user can't
             # enter, which the walk already reported.
@@ -392,10 +452,10 @@ def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
     """Create a ScannedFile for a ROS 2 directory bag.
 
     Aggregates size across the metadata.yaml + every shard.
-    Fingerprint and (optional) full hash are computed over the
-    metadata.yaml only — bag contents live in the .db3 shards but
-    metadata.yaml changes whenever the bag is re-recorded, which is
-    the change-detection signal we need.
+    The fingerprint is of the metadata.yaml only — bag contents live in
+    the .db3 shards but metadata.yaml changes whenever the bag is
+    re-recorded, which is the change-detection signal we need. The
+    (optional) full hash is of metadata.yaml and then every shard by name.
     """
     metadata = path / ROS2_BAG_MARKER
     return ScannedFile(
@@ -404,7 +464,8 @@ def _scan_ros2_directory(path: Path, full_hash: bool = False) -> ScannedFile:
         size_bytes=recording_size(path),
         fingerprint=_fingerprint_fast(metadata),
         mtime=max(p.stat().st_mtime for p in (metadata, *ros2_shards(path))),
-        sha256_full=_compute_sha256_full(metadata) if full_hash else None,
+        sha256_full=_compute_sha256_full(metadata, *ros2_shards(path)) if full_hash else None,
+        ctime_ns=recording_ctime_ns(path),
     )
 
 

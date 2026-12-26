@@ -33,9 +33,9 @@ Python 3.12, memory added by the call:
 ### Coding agents
 
 Bag tools for Claude Code, Codex, Cursor and VS Code Copilot. Each
-result stays under 24 KB of JSON, and memory doesn't scale with the bag:
-8x the messages costs at most 50 MB more. A 100 s and an 800 s synthetic
-bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
+result stays under 24 KB of JSON, and memory stops growing once a topic
+fills a chunk of 50,000 messages. One IMU topic in a 100 s and an 800 s
+synthetic bag (100K and 800K messages), MacBook Air M5, Python 3.12:
 
 | Tool | Peak memory, 100 s to 800 s bag | Result size |
 |---|---|---|
@@ -46,6 +46,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 | `read_series` | 109 MB to 129 MB | 22 KB |
 | `sync_topics` (streaming engine) | 80 MB to 112 MB | 3.9 KB |
 | `export`, Parquet | 134 MB to 178 MB | 0.9 KB |
+
+A topic with more fields takes more: `export` of joint states, 18 numbers each,
+takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 
 - `resurrector agent install` adds the tools (an MCP server) and five
   skills to the project for each host it finds, or `--for
@@ -63,6 +66,7 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   `result.json` with every list in full beside its table.
 - Results carry `notes`: what was rounded, left out or guessed, in a
   sentence each. `find_bags` lists the bags it can't read and why.
+- `RESURRECTOR_AGENT_MAX_BYTES` changes the 24 KB. The least is 2,048.
 - `resurrector mcp` serves them over stdio, or streamable HTTP on
   127.0.0.1 with `--http`. Hosts that support it ask you what to do
   about a topic with no message definition; long calls report progress
@@ -86,8 +90,12 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - **Dashboard scans** skip a link that leads out of the folders the dashboard
   may read (`RESURRECTOR_ALLOWED_ROOTS`) and name it. Bags indexed from the
   command line can be read wherever they are.
-- **Sync**: a tolerance you pass limits every method, `hold` and
-  `interpolate` too. Without one, `nearest` uses 50 ms and the others have
+- **Expressions** take numbers, text, operators and Polars methods on
+  columns, in the Query cell, bridge filters, `find_events` and
+  `apply_polars_expression`. Anything else, such as `map_elements` with a
+  Python function, is refused.
+- **Sync**: a tolerance you pass limits every method,
+  `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
   recorded, and takes in text and list fields. Dataset versions made before
   0.10.0 keep the rules they were made with.
@@ -115,7 +123,17 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - **Dataset and version names** that differ only in upper and lower case are
   refused: they are one folder on macOS and Windows.
 - **LeRobot rate**: a whole number of frames per second.
-- **`contract init`** needs `--overwrite` to replace a contract.
+- **`contract init`, `report -o` and `bridge --record`** need `--overwrite` to
+  replace a file.
+- **Filters** without a value (`health:`, an empty `--has-topic`) and scores
+  over 100 are errors, in `list`, `search()` and the dashboard's search alike.
+- **Contracts, benchmarks and `diff --fail-on-change`** read the whole bag,
+  about a second per GB, and fail on one with a damaged part.
+- **Limits**: a time or value exactly on a limit is within it, in sync,
+  trims, health, contracts and benchmarks. NaN matches no comparison, and a
+  benchmark metric over a field with NaN in it fails.
+- **PointCloud2** tables have two more columns, `header.stamp` and
+  `is_dense`.
 - **RLDS and LeRobot**: an RLDS export is a dataset folder
   (`dataset_info.json`, `features.json`, `.tfrecord` shards) that
   `tensorflow_datasets` opens. Bags with different topics, fields or image
@@ -132,7 +150,7 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - **Time windows**: the start is included and the end isn't, except that a
   window ending where the bag ends keeps the last message. The dashboard
   shows seconds from the bag's start everywhere.
-- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.2.1 and
+- **Minimum versions**: polars 1.33, duckdb 1.2.2, pyarrow 16, mcap 1.4 and
   typer 0.18. pip updates them with the upgrade; a project that pins an older
   one has to move the pin. PyYAML is installed too.
 - **Extras**: `[watch]` and `[vision-openai]` still install, but aren't
@@ -148,26 +166,55 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   infinite values apart from missing ones. Small topics are drawn exactly
   as recorded, and a missing value is a gap in the line. The value at the
   cursor is the one the bag recorded there, on a topic of any length.
+- Expressions count in 128 bits, in the Query cell, bridge filters and
+  `find_events`: a sum of clock times or a 64-bit counter times 16 is exact.
+  Where 128 bits might not hold the result, as in the product of a whole
+  column or a power of 3 and more, it is a float.
 - Values have as many digits as tell them apart: a latitude of 47.3977120
-  isn't 47.40.
+  isn't 47.40. Tables keep every digit of a 64-bit counter or a clock, rows
+  1 ms apart have different times, a rate under 1 Hz isn't 0, and a
+  recording of 40 ms isn't 0.0 s long, on the command line too.
+- Times and lengths under 0.1 s have the digits they need: 0.0030s, not 0.00s.
 - Notebooks, cells and folders are kept in the browser, and can be renamed
   and filtered. The Share link holds the notebook, and the command bar runs
-  what you type.
+  what you type, arguments by name too, or names the one it can't use.
 - Small print in the notebook has a contrast of 4.5:1 or better.
+- The 3D view draws clouds, markers and the robot model where the bag's
+  transforms had them, z up. A cloud or marker recorded at another time than
+  the one shown says when, and is placed where it was then; a transform with
+  NaN in it is left out, and named. Markers made of points are
+  drawn (lines, triangles, dots, cubes, spheres, arrows), up to Max points.
+  It says what it can't place or draw, and why, and names transforms on topics
+  other than `/tf` and `/tf_static`, which it doesn't read. The last of 300 clouds of
+  2 MB shows in 0.3 s, was 7.7 s. Of a cloud, marker or transform message
+  that was cut short it draws what is there, and says so.
 - Explorer has Reset zoom, a topic filter and keyboard selection, and adds
   a bookmark at the pointer (press B) or at a time you type. Sync tables
   show every column, exact timestamps and where a value is held.
-- An export, a trim and a dataset export say which topics had no messages,
-  which fields a table can't hold and what to use for them, whether they
-  replaced an earlier export or went beside one, and what was rounded.
+- An export, a trim and a dataset export say which topics have no data and
+  why, which fields a table can't hold and what to use for them, whether
+  they replaced an earlier export or went beside one, and what was rounded.
+- Message definitions loaded or corrected on the page apply to the open
+  cells at once.
+- Search shows whole pictures, and a search cell keeps its lowest
+  similarity.
 - Datasets are made, filled and exported on the page: pick bags and topics
   for a new version, and see what each version holds.
 - A topic of text shows its messages, in the notebook and the Explorer.
 - Plot lines break where a topic was silent, and so does a line around a
   damaged part of a bag; the rest is drawn. A health finding's time opens a
   plot of that moment.
+- Every point is at the time it was recorded, in overlays and with many fields
+  too. What is drawn in part says so: 7,500 of 30,000 points of a cloud, or
+  2,000 points for 20,002 messages.
+- Charts, tables, overlays, the bridge and the agent tools count the messages
+  that didn't decode, ones that were cut short included.
+- After a reload or Back, the Library search, both Compare pages and the
+  Explorer's scene and sync table are as you left them. A bag scanned in a
+  terminal is there when you come back to the page.
 - Derived series follow the zoom and can be removed. The Explorer's address
-  keeps the topic and the zoom, and a drag on the message ribbon zooms.
+  keeps the topic and the zoom, and a drag on the message ribbon zooms. A
+  zoom in value stays when you add a bookmark.
 - The notebook's sync cell has method, tolerance and anchor controls, and
   the cursor moves its table. The Library search is on the notebook too.
 - A page that can't load says why: the file moved, another program has the
@@ -178,11 +225,12 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   reads only new and changed ones.
 - A bag that moved, was renamed and scanned again keeps its tags, notes,
   dataset place and notebook. One that changed since its scan, or whose
-  file is gone, is marked. Bags with the same file name show their folder
+  file is gone, is marked in lists, search results and datasets. Bags with the same file name show their folder
   too, and long lists have a filter.
 - A page left open while its bag was recorded again shows the new recording,
   all of it, and keeps what you had typed or opened. A notebook and the
-  Explorer offer to scan it.
+  Explorer offer to scan it. A bookmark made in the earlier recording is
+  listed as such and stays off the new one's chart.
 - A page left open while the index was deleted and built again says so. It
   never shows another recording under your bag's name.
 - An export or trim asks before it replaces a file. A trim of one topic
@@ -191,6 +239,11 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   addresses lead to the new pages, and the pages fit a phone.
 - Compare keeps bags with the same file name apart, and works out the
   difference from the recorded messages.
+- With `RESURRECTOR_ALLOWED_ROOTS` set, "Open in Jupyter" works and the
+  suggested output folders are ones the dashboard may write. An error about a
+  folder that isn't allowed gives the value that allows it.
+- Offsets, times and limits can be typed key by key, a minus sign and a
+  decimal point included. Search says which query its results answer.
 - When the AI summary can't be written, Explain and the report say why.
   Only the bag's file name and the findings are sent.
 - Works offline: the fonts and the bridge viewer ship with the app.
@@ -203,12 +256,19 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   has to be the observation.
 - A LeRobot dataset skips a bag with no messages and names it, and names the
   fields with NaN or infinity in them.
+- LeRobot lists text fields and topics without numbers as left out, and
+  refuses a rate over 240 with a camera before it reads the bag.
+- A dataset version without bags, with an anchor its bags don't have or with
+  metadata of the wrong type is refused when it's made. RLDS datasets carry
+  the description, license and citation.
+- 16-bit colour cameras keep their colours in JPEG, video, the dashboard and
+  reports.
 - A dataset version exports from any folder, also when its bags were added
   with relative paths or have moved since the last scan.
 - `dataset delete`, `dataset export --overwrite` and
   `--skip-undecodable`. Topics and bags are checked when you add a version.
   A bag whose size or first megabyte changed since is refused, and one that
-  was only modified gets a warning.
+  was only modified, or put there again, gets a warning.
 - Results, the dataset README and the Hub card say which topic each file
   holds. `export --json` counts the messages that didn't decode.
 - Topics without fields (`std_msgs/Empty`) export, sync and play back.
@@ -216,11 +276,16 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   which rounds them, says so.
 - Every field a table leaves out is named, covariances included. LeRobot
   names the fields whose whole numbers float32 rounds.
-- No command writes over the recording it reads, and options that write a
-  report, log or baseline refuse a recording's name.
+- No command writes over the recording it reads. Options that write a
+  report, log or baseline refuse a recording's name, an exported table, the
+  index and the command's own input, and write the file whole or not at all.
+- `report` without `-o` takes a free name. `search-frames --save` keeps an
+  earlier search's folder unless you pass `--overwrite`.
 - Camera presets pick topics by message type, so any camera name works.
 - `publish --dry-run` lists the files it would upload. The card has a
-  loading example for each table, and local paths become bag names.
+  loading example for each table. Local paths in it, and in any report saved
+  beside the data, become names. The quality grade is left out when a bag
+  isn't the one the dataset was made from.
   Publishing again removes the files an earlier publish put there that the
   dataset no longer has, and nothing else.
 - A full disk, Ctrl-C or `kill` ends an export with a message and leaves no
@@ -253,6 +318,13 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - Camera topics in a video codec (H.264, H.265) are refused with the reason.
 - Trimmed MCAP files start with the latest latched messages, so `/tf_static`
   and maps work in the clip.
+- A field that your bag's definition adds to a standard type is in tables,
+  exports and `iter_messages()`. A topic recorded with more than one type
+  has each of them in `info`, `diff`, `contract` and `qc`.
+- `scan --full-hash` covers every file of a recording folder.
+- A recording in several files with one of them gone names it, in every
+  command, the health report and the agent tools. For `.db3` files the error
+  has the `ros2 bag reindex` command that makes the rest readable.
 
 ### Bridge
 
@@ -262,8 +334,12 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   start, and play at the end starts over.
 - `bridge playback` plays `.bag` and `.db3` files too, and says when a bag
   has no messages.
-- `--record` keeps each topic's QoS. `--max-rate` is off unless you set it,
-  leaves slower topics whole and reports what it skips.
+- `--record` keeps each topic's QoS and publish times, and starts with the
+  latched messages. `--max-rate` is off unless you set it, leaves slower
+  topics whole and reports what it skips.
+- A client that connects late, or after a seek, gets the latched topics
+  (`/tf_static`, a map). ROS 1 topics show in PlotJuggler.
+- A filter names array values as the tables do (`position.0`).
 - Long filters are fast: one with 990 conditions takes 6 ms a message, was
   250 ms.
 
@@ -272,8 +348,9 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
 - One-line errors with what to do next. `RESURRECTOR_DEBUG=1` shows the
   traceback. Piped output is never cut to the terminal's width.
 - `resurrector prune` removes bags that were moved or deleted from the
-  index. `list` says how many bags there are, marks those that changed
-  since their scan, and takes `--tag` and `--limit`.
+  index. `list` says how many bags there are, marks those that are gone or
+  changed since their scan, says which ones a filter can't answer for, and
+  takes `--tag` and `--limit`. A bag's name is found in upper or lower case.
 - `scan`, `health`, `index-frames` and `watch` go on past a bag or folder
   they can't read and name it. Ctrl+C stops a scan.
 - `scan` and `watch` open the index only while they write a bag, so they
@@ -281,13 +358,21 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   2 s for it.
 - A full disk, a damaged index and one made by a newer DuckDB are each
   named, with what to do, in the CLI, `search()`, `doctor` and the
-  dashboard. A `--db` that doesn't exist is an error where one is needed.
+  dashboard. A `--db` that doesn't exist is an error where one is needed,
+  and a file that is something else is refused. An index you may read but
+  not write can still be listed and searched.
+- An output file that can't be written is refused before the work starts. An
+  option that does nothing in a run is named, and an empty path (a variable
+  that isn't set) is an error, not the current folder. Topics joined with
+  commas get a hint to give each on its own.
+- `doctor` and each feature say when an extra is installed but doesn't load,
+  and why.
 - `watch` indexes the bags already in the folder, waits until a bag stops
   changing, and tries again once a failed one changes.
 - `health` and `qc` print one line per topic and check, worst first, and
-  take `--ignore-topic`. `qc` reports true overlaps and gaps when one bag
-  lies inside another. Issues in `health --json` have `start_sec` and
-  `end_sec`.
+  take `--ignore-topic`. Over many bags they say which one they are at.
+  `qc` reports true overlaps and gaps when one bag lies inside another.
+  Issues in `health --json` have `start_sec` and `end_sec`, errors first.
 - `explain` and `report` say when a topic starts, stops or goes silent, and
   when a gap happened.
 - Paths and commands to copy print on one line.
@@ -314,6 +399,15 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   can't read.
 - A reversed time range, an unknown sync option or a negative tolerance is
   a `ValueError`. `ExplainResult.note` says why there's no AI summary.
+- `topics=` takes any collection of names: a list, a set, a NumPy array or
+  a Polars column. An empty one is a `ValueError`; leave it out for every topic.
+- NaN or a negative number where a limit goes, a count (`chunk_size`,
+  `max_points`, `every_n`, `top_k`, `limit`) that isn't a whole number, a
+  parameter an operation doesn't take and a seek outside the bag are a
+  `ValueError` too.
+  `time_slice(-5)` says that it's the whole bag: times count from its start.
+- The overlay of several bags keeps a field called `bag_label` or
+  `relative_t_sec`, as `@bag_label` and `@relative_t_sec`.
 - `resurrector.core.sync.SYNC_METHODS` lists the sync methods. The dataset
   errors live in `resurrector.core.exceptions` and still import from
   `core.dataset`.
@@ -357,7 +451,13 @@ bag (100K and 800K IMU messages), MacBook Air M5, Python 3.12:
   time.
 - Answers name the index they came from in `X-Index-Id`. A request that
   sends the ID of an earlier one gets a 409 with `kind: index_rebuilt`.
-- Bad input is a 400, 404 or 422 that names the value.
+- Bad input is a 400, 404 or 422 that names the value. So is a parameter,
+  a body field or a bridge command field that doesn't exist, with the name
+  it's closest to. A body field that is null counts as not given.
+- The scene routes take `t_sec`, seconds from the bag's start, and
+  `/scene/markers` takes `max_points`. Clouds and markers come with their
+  own `t_sec` and the `transforms` of that time. Exports take `sync_method`, and
+  `/api/bridge/start` takes `topics` and `loop`.
 
 ## [0.9.0] — 2026-11-25
 

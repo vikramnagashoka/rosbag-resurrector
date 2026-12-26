@@ -128,15 +128,21 @@ From the repo root, with the dev venv (`~/.venvs/resurrector`, which has
 
 ```bash
 PY=~/.venvs/resurrector/bin/python
-# From a worktree, add PYTHONPATH=$PWD so the harness imports this tree.
 
-$PY -m bench.agent_eval setup --crosscheck   # bags, both venvs (~1.3 GB each), expected answers
-$PY -m bench.agent_eval run --dry-run        # every pilot task x 3 arms with the fake agent, no model calls
-$PY -m bench.agent_eval run --tasks t01 --reps 1 --yes --label smoke          # 3 Claude runs
-$PY -m bench.agent_eval run --tasks t01 --arms 3 --reps 1 --hosts codex --yes # 1 Codex run
+# Bags, both venvs at about 1.3 GB each, and the expected answers
+$PY -m bench.agent_eval setup --crosscheck
+
+# Every pilot task in 3 arms with the fake agent: no model calls
+$PY -m bench.agent_eval run --dry-run
+
+# 3 Claude runs, then 1 Codex run
+$PY -m bench.agent_eval run --tasks t01 --reps 1 --yes --label smoke
+$PY -m bench.agent_eval run --tasks t01 --arms 3 --reps 1 --hosts codex --yes
+
 $PY -m bench.agent_eval estimate bench/results/agent_eval/<run id>
 ```
 
+From a worktree, add `PYTHONPATH=$PWD` so the harness imports this tree.
 Real runs refuse to start without `--yes`. Each `run` reinstalls Resurrector
 from `--src` (default: this checkout) into the arm venv first; `--no-build-envs`
 reuses it when its stamp matches `--src`.

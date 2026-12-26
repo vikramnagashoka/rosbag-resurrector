@@ -21,18 +21,20 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from math import ceil
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import duckdb
 import numpy as np
 import pyarrow as pa
 
 from resurrector import __version__
-from resurrector.core.exceptions import DamagedBagError
+from resurrector.core.exceptions import ConversionError, DamagedBagError, UnreadableBagError, bag_problem
 from resurrector.core.invocation import command_prefix
 from resurrector.core.paths import default_index_path, user_path
+from resurrector.core.units import number, whole_number
 from resurrector.ingest.health_check import BagHealthReport
 from resurrector.ingest.migrations import SCHEMA_VERSION, apply_pending, current_version
 from resurrector.ingest.parser import BagMetadata, TopicInfo
@@ -54,25 +56,31 @@ def index_holder(error: Exception) -> str | None:
     return f"another process (PID {pid[1]})" if pid else "another process"
 
 
-def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str, str] | None:
+_NOT_OURS = "is not a resurrector index"
+_REFUSED = re.compile(r"(?i)permission denied|operation not permitted|read-only file system|attached in read-only mode")
+
+
+def index_problem(path: Path, error: Exception, db_flag: str = "", option: str = "--db") -> tuple[str, str] | None:
     """Why the index at ``path`` can't be used and what to do about it, for an
     error that opening, reading or writing it raised. None when the error isn't
     about the file.
 
     Tags, notes and datasets live only in the index, so the advice never
     deletes it. ``db_flag`` is the option that names this index, for the
-    commands in the advice (empty for the default one).
+    commands in the advice (empty for the default one), and ``option`` how the
+    caller is told of another index (Python code has no ``--db``).
     """
     text = str(error)
     if who := index_holder(error):
         return (f"{who} has it open, such as a Python session or a dataset export",
-                "Try again when it's done, or pass another index with --db.")
+                f"Try again when it's done, or pass another index with {option}.")
     if re.search(r"(?i)no space left|not enough space on the disk|quota exceeded", text):
-        return "the disk is full", "Free some space, or pass an index on another disk with --db."
-    if refused := re.search(r"(?i)permission denied|read-only file system", text):
-        return refused[0].lower(), "Pass an index in a folder you can write to with --db."
+        return "the disk is full", f"Free some space, or pass an index on another disk with {option}."
+    if refused := _REFUSED.search(text):
+        why = "it's read-only" if "mode" in refused[0] else refused[0].lower()
+        return why, f"Pass an index in a folder you can write to with {option}."
     if path.is_dir():
-        return "it's a folder", f"Pass an index file with --db, e.g. --db {shlex.quote(str(path / 'index.db'))}."
+        return "it's a folder", f"Pass an index file with {option}, such as {shlex.quote(str(path / 'index.db'))}."
     if "version number" in text:
         from resurrector.core.invocation import frozen_name, install_kind, package_upgrade_command
 
@@ -83,16 +91,19 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
             fix = f"Upgrade DuckDB with: {upgrade}"
         else:
             whose = frozen_name() if install_kind() == "frozen" else "This temporary copy"
-            fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with --db."
+            fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with {option}."
         return f"a newer DuckDB than this install's {duckdb.__version__} wrote it", fix
     if not (isinstance(error, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
-            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)):
+            or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)
+            or _NOT_OURS in text):
         return None
     aside = {p: f"mv {shlex.quote(str(p))} {shlex.quote(str(p) + '.damaged')}" for p in (path, Path(f"{path}.wal"))
              if p.exists() or p == path}
     rebuild = " && ".join([*aside.values(), f"{command_prefix()} scan FOLDER{db_flag}"])
-    if "not a valid DuckDB" in text:
-        return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
+    if "not a valid DuckDB" in text or _NOT_OURS in text:
+        # It may be someone's data, or an index that lost its first bytes.
+        return "it isn't a resurrector index", (
+            f"Pass another path with {option}. If it was your index, start a new one: {rebuild}")
     if len(aside) == 2:  # what the .wal adds may be all that is damaged
         return "it's damaged", ("Put the changes made last aside, which may be all that is damaged, and try again: "
                                 f"{aside[Path(f'{path}.wal')]}")
@@ -108,6 +119,27 @@ index_lock = threading.Lock()
 # with its own BagIndex, both could take a bag for the same one that was moved,
 # and the first one's entry went to the second.
 _upsert_lock = threading.Lock()
+
+
+def _open_file(path: Path, read_only: bool) -> duckdb.DuckDBPyConnection:
+    """``duckdb.connect`` for an index, and for nothing else. DuckDB opens a
+    .json, .csv or .parquet as an empty database in memory, which kept nothing
+    of a scan that said "Indexed 1 of 1", a .db3 recording through SQLite, and
+    another program's database, which then had these tables too."""
+    if str(path) == ":memory:":
+        return duckdb.connect(":memory:")
+    with contextlib.suppress(OSError), open(path, "rb") as f:  # DuckDB says why it can't be read
+        if f.read(12)[8:] != b"DUCK":
+            raise duckdb.IOException(f'"{path}" {_NOT_OURS}')
+    conn = duckdb.connect(str(path), read_only=read_only)
+    try:
+        tables = {name for (name,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+        if tables and not tables & {"bags", "datasets"}:
+            raise duckdb.IOException(f'"{path}" {_NOT_OURS}')
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) -> duckdb.DuckDBPyConnection:
@@ -127,7 +159,7 @@ def connect_index(path: Path, read_only: bool = False, wait_sec: float = 0.0) ->
     while True:
         try:
             with index_lock:
-                return duckdb.connect(str(path), read_only=read_only)
+                return _open_file(path, read_only)
         except (duckdb.IOException, duckdb.ConnectionException) as e:
             holder, waited = index_holder(e), time.monotonic() - start
             if holder is None and is_new:
@@ -215,15 +247,27 @@ def _remove_index(path: Path) -> None:
             p.unlink()
 
 
+@contextlib.contextmanager
+def ctrl_c_stops() -> Iterator[None]:
+    """DuckDB answers a Ctrl+C that comes while it works with an error of its
+    own. A loop over bags takes that for something wrong with the bag, and goes on."""
+    try:
+        yield
+    except duckdb.InterruptException:
+        raise KeyboardInterrupt from None
+
+
+@ctrl_c_stops()
 def index_bag(
     index: "BagIndex | Callable[[], BagIndex]", scanned: ScannedFile, frame_offsets: bool = False,
 ) -> tuple[int, BagHealthReport | DamagedBagError]:
     """Read a scanned bag, health check included, and write it to ``index``.
 
-    The bag is read to its end before anything is written, so one that can't
-    be read raises and leaves the index as it was. One with a damaged part is
-    indexed without a score, for the rest of it. Its image topics' frame
-    offsets are cached too with ``frame_offsets``.
+    The bag is read to its end before anything is written. One with a damaged
+    part is indexed without a score, for the rest of it. One that can't be
+    read at all raises, and if the index knows it, the reason takes the place
+    of its score. Its image topics' frame offsets are cached too with
+    ``frame_offsets``.
 
     ``index`` may be a function that opens it: it's called once the bag is
     read, and the index closed right after the write. Another process can't
@@ -234,20 +278,27 @@ def index_bag(
     """
     from resurrector.core.bag_frame import BagFrame
 
-    bf = BagFrame(scanned.path)
+    unreadable = None
     try:
+        bf = BagFrame(scanned.path)
         report = bf.health_report()
     except DamagedBagError as e:
-        if not (e.before or e.after):
-            raise  # nothing in it reads
-        report = e
-    if isinstance(index, BagIndex):
-        return _write_bag(index, scanned, bf, report, frame_offsets), report
-    opened = index()
+        report, unreadable = e, None if e.before or e.after else e
+    except UnreadableBagError as e:
+        unreadable = e
+    except ConversionError as e:
+        if e.missing or isinstance(e.__cause__, OSError):
+            raise  # about this machine, not the bag
+        unreadable = e
+    opened = index if isinstance(index, BagIndex) else index()
     try:
+        if unreadable:
+            opened.set_unreadable(scanned, bag_problem(unreadable))
+            raise unreadable
         return _write_bag(opened, scanned, bf, report, frame_offsets), report
     finally:
-        opened.close()
+        if opened is not index:
+            opened.close()
 
 
 def _write_bag(
@@ -256,15 +307,17 @@ def _write_bag(
     from resurrector.ingest.frame_index import IMAGE_TOPIC_TYPES, build_frame_offsets
 
     bag_id = index.upsert_bag(scanned, bf.metadata)
+    damage = f"{report.what} The rest of it reads." if isinstance(report, DamagedBagError) else None
+    index.drop_other_copy(bag_id, scanned, damage)
     # The bag's own score last: a scan doesn't read a bag again that has one, or is known to be damaged.
     if isinstance(report, DamagedBagError):
         for topic in bf.topics:
             index.update_topic_health(bag_id, topic.name, None)
-        index.update_health_score(bag_id, None, report.what, scanned.ctime_ns)
+        index.update_health_score(bag_id, None, damage, scanned.ctime_ns)
     else:
         for topic, health in report.topic_scores.items():
             index.update_topic_health(bag_id, topic, None if health.empty else health.score)
-        index.update_health_score(bag_id, report.score)
+        index.update_health_score(bag_id, report.score, ctime_ns=scanned.ctime_ns)
     if frame_offsets:
         images = [t.name for t in bf.topics if t.message_type in IMAGE_TOPIC_TYPES]
         build_frame_offsets(index, bag_id, scanned.path, topics=images)
@@ -272,23 +325,80 @@ def _write_bag(
 
 
 def _scored_by(score: int | None, ctime_ns: int | None) -> str | None:
-    """What ``bag_scores.scored_by`` says of a bag: this version, and the
-    score it gave. 0.9 writes a new score and leaves this as it is, so with
-    the version alone its score would pass for ours.
+    """What ``bag_scores.scored_by`` says of a bag: this version, the score
+    it gave or "damaged", and which file that was, by its change time. Another
+    file can have the same name, size and modification time: a good copy of a
+    damaged bag, and a damaged copy of a good one.
 
-    For a damaged bag, which file it was: the one to copy again, and a good
-    copy can have the same size and time. None if the system can't tell."""
-    if score is not None:
-        return f"{__version__}:{score}"
-    return None if ctime_ns is None else f"{__version__}:damaged:{ctime_ns}"
+    0.9 writes a new score and leaves this as it is, so without the score in
+    it 0.9's would pass for ours. None for a damaged bag on a system without
+    change times (Windows): it is read again on every scan. A good bag isn't,
+    so there a damaged copy with the same size and time passes for it."""
+    if score is None and ctime_ns is None:
+        return None
+    return f"{__version__}:{'damaged' if score is None else score}:{ctime_ns or ''}"
 
 
 # The bags as get_bag, list_bags and search give them. A bag with a score reads
 # whole: 0.9 gave it one after the file was replaced, and left our word on it.
-# damaged_ctime_ns is which file `damage` is about (_scored_by).
+# scored_ctime_ns is which file the score or the damage is about (_scored_by).
 _BAGS = ("(SELECT bags.*, CASE WHEN bags.health_score IS NULL THEN s.damage END AS damage, "
-         "CASE WHEN bags.health_score IS NULL THEN try_cast(split_part(s.scored_by, ':damaged:', 2) AS BIGINT) END "
-         "AS damaged_ctime_ns FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
+         "try_cast(split_part(s.scored_by, ':', -1) AS BIGINT) AS scored_ctime_ns "
+         "FROM bags LEFT JOIN bag_scores s ON s.bag_id = bags.id)")
+
+
+def search_terms(query: str) -> list[str]:
+    """The terms of a search, split at spaces but not inside double quotes, which go."""
+    return [t.replace('"', "") if t.count('"') % 2 == 0 else t for t in re.findall(r'(?:"[^"]*"|\S)+', query)]
+
+
+# The filters of a search, and what each looks like.
+BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:task:pick",
+               "after": "after:2026-01-01", "before": "before:2026-02-01"}
+
+
+def named_filter(term: str) -> tuple[str, str] | None:
+    """A search term as ``(filter, value)``, or None for plain text, which is part
+    of a path. ValueError for a filter there isn't, or a value it can't take."""
+    name, _, value = term.partition(":")
+    if name == term or not re.fullmatch(r"[A-Za-z_]{2,}", name):  # C:\bags, run_12:30.mcap
+        return None
+    name = "topic" if name == "has_topic" else name
+    if name not in BAG_FILTERS:
+        raise ValueError(f"Unknown filter {name!r} in {term!r}. Use topic, health, after, before or tag.")
+    _bag_filter(name, value)
+    return name, value
+
+
+def _bag_filter(name: str, value: str) -> tuple[str, list[Any]]:
+    """One of BAG_FILTERS as a SQL condition on ``bags b`` and its parameters."""
+    if name == "health":
+        score = re.fullmatch(r"(>=|<=|>|<|=?)(\d+)", value)
+        if score is None or int(score[2]) > 100:
+            raise ValueError(f"Can't read {f'health:{value}'!r}. Write a score from 0 to 100, "
+                             f"such as health:>80, health:<=50 or health:100.")
+        return f"b.health_score {score[1] or '='} ?", [int(score[2])]  # one of the five above
+    if not value.strip():
+        raise ValueError(f"{f'{name}:'!r} has no value. Write it as {BAG_FILTERS[name]}, without a space.")
+    if name == "topic":
+        return "EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)", [value]
+    if name == "tag":
+        key, _, tagged = value.partition(":")
+        if not key:
+            raise ValueError(f"{f'tag:{value}'!r} names no tag. Write it as {BAG_FILTERS['tag']}.")
+        return (f"EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?{' AND tg.value = ?' if tagged else ''})",
+                [key, tagged] if tagged else [key])
+    return f"b.start_time_ns {'>=' if name == 'after' else '<'} ?", [_parse_date_to_ns(value)]
+
+
+def _in_path(text: str) -> tuple[str, list[Any]]:
+    return "b.path ILIKE ? ESCAPE '\\'", ["%" + re.sub(r"([\\%_])", r"\\\1", text) + "%"]  # typed as they are
+
+
+def _all_of(filters: list[tuple[str, list[Any]]]) -> tuple[str, list[Any]]:
+    # SAFETY: every condition is a string written above; what the user typed is
+    # only ever a parameter. Treat the result as trusted-by-construction.
+    return " AND ".join(sql for sql, _ in filters) or "1=1", [p for _, params in filters for p in params]
 
 
 class BagIndex:
@@ -548,8 +658,10 @@ class BagIndex:
         moved or renamed: the same recording at a path where there's no file
         any more, or another recording. One of the same name first, when
         copies of it are gone too."""
-        same = self.conn.execute("SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND size_bytes = ? "
-                                 "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
+        same = self.conn.execute(
+            "SELECT id, fingerprint, path FROM bags WHERE fingerprint = ? AND (size_bytes = ? OR id IN "
+            "(SELECT bag_id FROM bag_scores WHERE scored_by LIKE '%:unreadable:%')) "  # its size is of what is there now
+            "ORDER BY id", [scanned.fingerprint, scanned.size_bytes]).fetchall()
         gone = [row for row in same if not _is_at(row[2], scanned.fingerprint)]
         gone.sort(key=lambda row: Path(row[2]).name != scanned.path.name)
         return gone[0] if gone else None
@@ -579,11 +691,13 @@ class BagIndex:
 
     def _write_bag(self, bag_id: int, scanned: ScannedFile, metadata: BagMetadata, is_new: bool) -> None:
         # What was found in another file under this ID, or in a bag 0.9 removed
-        # (it knows no bag_scores), says nothing about this one.
+        # (it knows no bag_scores), says nothing about this one. The damage
+        # of a file that begins the same stays for drop_other_copy().
         self.conn.execute(
-            "UPDATE bag_scores SET scored_by = NULL, damage = NULL WHERE bag_id = ? AND NOT EXISTS "
-            "(SELECT 1 FROM bags WHERE id = ? AND fingerprint = ? AND mtime = ?)",
-            [bag_id, bag_id, scanned.fingerprint, scanned.mtime])
+            "UPDATE bag_scores SET scored_by = NULL, damage = CASE WHEN EXISTS "
+            "(SELECT 1 FROM bags WHERE id = $1 AND fingerprint = $2) THEN damage END WHERE bag_id = $1 AND NOT EXISTS "
+            "(SELECT 1 FROM bags WHERE id = $1 AND fingerprint = $2 AND mtime = $3)",
+            [bag_id, scanned.fingerprint, scanned.mtime])
         if is_new:
             self.conn.execute("""
                 INSERT INTO bags (id, path, format, fingerprint, sha256_full,
@@ -630,8 +744,8 @@ class BagIndex:
     def update_health_score(self, bag_id: int, score: int | None, damage: str | None = None,
                             ctime_ns: int | None = None):
         """Update the health score for a bag: None for one with a damaged
-        part. ``damage`` then says which, and ``ctime_ns`` in which file
-        (:attr:`ScannedFile.ctime_ns`).
+        part. ``damage`` then says which. ``ctime_ns`` is the file it is
+        about (:attr:`ScannedFile.ctime_ns`).
         """
         with self._lock:
             self.conn.execute("UPDATE bags SET health_score = ? WHERE id = ?", [score, bag_id])
@@ -639,6 +753,38 @@ class BagIndex:
                 "INSERT INTO bag_scores VALUES (?, ?, ?) "
                 "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
                 [bag_id, _scored_by(score, ctime_ns), damage])
+
+    def set_unreadable(self, scanned: ScannedFile, why: str) -> None:
+        """Replace the score of a bag in the index by the reason nothing in
+        its file reads now. A bag the index doesn't know stays out of it.
+
+        Its size and time are this file's, so :func:`has_changed` tells when
+        that changes. The rest is still the last good one's: a scan finds that
+        recording by its fingerprint if it was moved. No file is up to date
+        with this ``scored_by``, so each scan says again what is wrong."""
+        with self._lock:
+            row = self.conn.execute("SELECT id FROM bags WHERE path = ?", [str(scanned.path)]).fetchone()
+            if row is None:
+                return
+            self.conn.execute("UPDATE bags SET health_score = NULL, size_bytes = ?, mtime = ? WHERE id = ?",
+                              [scanned.size_bytes, scanned.mtime, row[0]])
+            self.conn.execute("UPDATE topics SET health_score = NULL WHERE bag_id = ?", [row[0]])
+            self.conn.execute(
+                "INSERT INTO bag_scores VALUES (?, ?, ?) "
+                "ON CONFLICT (bag_id) DO UPDATE SET scored_by = excluded.scored_by, damage = excluded.damage",
+                [row[0], f"{__version__}:unreadable:{scanned.ctime_ns or ''}", why])
+
+    def drop_other_copy(self, bag_id: int, scanned: ScannedFile, damage: str | None) -> None:
+        """Forget what holds for one copy of a recording only, once a copy
+        with other ``damage`` takes its place: the list of frames that can be
+        read, and the hash over all of the file. The two can have the same
+        fingerprint, which covers their first megabyte."""
+        with self._lock:
+            [[known]] = self.conn.execute(
+                "SELECT max(damage) FROM bag_scores WHERE bag_id = ?", [bag_id]).fetchall()
+            if known != damage:
+                self.conn.execute("DELETE FROM frame_offsets WHERE bag_id = ?", [bag_id])
+                self.conn.execute("UPDATE bags SET sha256_full = ? WHERE id = ?", [scanned.sha256_full, bag_id])
 
     def update_topic_health(self, bag_id: int, topic_name: str, score: int | None):
         """Update the health score for a specific topic (None: it recorded no messages)."""
@@ -763,48 +909,24 @@ class BagIndex:
         min_health: int | None, tag_filter: str | None,
     ) -> tuple[str, list[Any]]:
         """The filters as a SQL condition on ``bags b`` and its parameters."""
-        conditions = []
-        params: list[Any] = []
-
-        if after:
-            conditions.append("b.start_time_ns >= ?")
-            params.append(_parse_date_to_ns(after))
-        if before:
-            conditions.append("b.start_time_ns < ?")
-            params.append(_parse_date_to_ns(before))
-        if has_topic:
-            conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
-            params.append(has_topic)
-        if min_health is not None:
-            conditions.append("b.health_score >= ?")
-            params.append(min_health)
-        if tag_filter:
-            key, _, value = tag_filter.partition(":")
-            if value:
-                conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ? AND tg.value = ?)")
-                params.extend([key, value])
-            else:
-                conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?)")
-                params.append(key)
-
-        # SAFETY: every entry in `conditions` is a string literal built
-        # from the parameterized branches above; no user input is ever
-        # interpolated into the SQL string itself. All values flow
-        # through the `params` list. Treat `where` as trusted-by-construction.
-        return " AND ".join(conditions) if conditions else "1=1", params
+        given = {"after": after, "before": before, "topic": has_topic, "tag": tag_filter,
+                 "health": None if min_health is None else f">={ceil(number('min_health', min_health, finite=True))}"}
+        return _all_of([_bag_filter(name, value) for name, value in given.items() if value is not None])
 
     def _select_bags(
         self, where: str, params: list[Any], limit: int | None, offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Bags matching ``where`` (built here, never user text), newest
         first, each with its topics and tags."""
+        limit = _NO_LIMIT if limit is None else whole_number("limit", limit, 0)
+        offset = whole_number("offset", offset, 0)
         with self._lock:
             rows = self.conn.execute(f"""
                 SELECT * FROM {self._bags} b
                 WHERE {where}
                 ORDER BY b.start_time_ns DESC, b.id
                 LIMIT ? OFFSET ?
-            """, [*params, _NO_LIMIT if limit is None else limit, offset]).fetchall()
+            """, [*params, limit, offset]).fetchall()
 
             cols = [desc[0] for desc in self.conn.description]
             results = []
@@ -815,7 +937,7 @@ class BagIndex:
                 results.append(bag)
             return results
 
-    def search(self, query: str, limit: int | None = 100) -> list[dict[str, Any]]:
+    def search(self, query: str | list[str], limit: int | None = 100) -> list[dict[str, Any]]:
         """Search bags using a simple query language. Newest first, at most
         ``limit`` of them (None: all).
 
@@ -826,48 +948,14 @@ class BagIndex:
             - after:2025-01-01 — recorded after date
             - before:2025-06-01 — recorded before date
             - Free text — matches against path
+
+        A term with a space in it goes in quotes: ``tag:"note:night run"``.
+        ``query`` can also be the list of terms, without quotes.
         """
-        conditions = []
-        params: list[Any] = []
-
-        for token in query.split():
-            if token.startswith("topic:") or token.startswith("has_topic:"):
-                topic = token.split(":", 1)[1]
-                conditions.append("EXISTS (SELECT 1 FROM topics t WHERE t.bag_id = b.id AND t.name = ?)")
-                params.append(topic)
-            elif token.startswith("health:"):
-                compare = re.fullmatch(r"(>=|<=|>|<|=?)(\d+)", token[7:])
-                if compare is None:
-                    raise ValueError(f"Can't read {token!r}. Write a score from 0 to 100, "
-                                     f"such as health:>80, health:<=50 or health:100.")
-                op, score = compare.groups()
-                conditions.append(f"b.health_score {op or '='} ?")  # one of the five above
-                params.append(int(score))
-            elif token.startswith("tag:"):
-                tag = token[4:]
-                key, _, value = tag.partition(":")
-                if value:
-                    conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ? AND tg.value = ?)")
-                    params.extend([key, value])
-                else:
-                    conditions.append("EXISTS (SELECT 1 FROM tags tg WHERE tg.bag_id = b.id AND tg.key = ?)")
-                    params.append(key)
-            elif token.startswith("after:"):
-                conditions.append("b.start_time_ns >= ?")
-                params.append(_parse_date_to_ns(token[6:]))
-            elif token.startswith("before:"):
-                conditions.append("b.start_time_ns < ?")
-                params.append(_parse_date_to_ns(token[7:]))
-            elif unknown := re.match(r"([A-Za-z_]{2,}):", token):  # not C:\bags or run_12:30.mcap
-                raise ValueError(f"Unknown filter {unknown[1]!r} in {token!r}. "
-                                 f"Use topic, health, after, before or tag.")
-            else:
-                conditions.append("b.path LIKE ? ESCAPE '\\'")
-                params.append("%" + re.sub(r"([\\%_])", r"\\\1", token) + "%")  # typed as they are
-
-        # SAFETY: see _list_filters — `conditions` is constructed from string
-        # literals and a whitelisted operator; user input flows through `params`.
-        return self._select_bags(" AND ".join(conditions) if conditions else "1=1", params, limit)
+        where, params = _all_of([
+            _bag_filter(*named) if (named := named_filter(term)) else _in_path(term)
+            for term in (search_terms(query) if isinstance(query, str) else query)])
+        return self._select_bags(where, params, limit)
 
     def count(self) -> int:
         """Return total number of indexed bags."""
@@ -878,6 +966,12 @@ class BagIndex:
         """Every indexed bag's path, by ID."""
         with self._lock:
             return dict(self.conn.execute("SELECT id, path FROM bags ORDER BY id").fetchall())
+
+    def file_state(self, bag_id: int) -> str | None:
+        """``"missing"`` if the bag's file is gone (:func:`is_missing`),
+        ``"changed"`` if it isn't the one that was scanned (:func:`has_changed`), else None."""
+        bag = self.get_bag(bag_id)
+        return None if bag is None else "missing" if is_missing(bag["path"]) else "changed" if has_changed(bag) else None
 
     def missing_bags(self) -> list[dict[str, Any]]:
         """Indexed bags whose file is gone (:func:`is_missing`), with what
@@ -1285,21 +1379,39 @@ def is_missing(path: str | Path) -> bool:
 
 
 def has_changed(bag: dict[str, Any]) -> bool:
-    """Whether an indexed bag's file isn't the one that was scanned, by its
-    size and time, so that its score and counts may no longer be true. A
-    bag whose file is gone (:func:`is_missing`) or can't be read hasn't.
+    """Whether an indexed bag's file isn't the one that was scanned, so that
+    its score and counts may no longer be true. A bag whose file is gone
+    (:func:`is_missing`) or can't be opened hasn't.
 
-    A damaged bag has also changed once it is written again with the same
-    size and time, as a good copy is."""
+    A bag without a score has also changed once its change time has, as a good
+    copy with the same size and time shows. That time also moves when a file
+    is renamed, tagged or synced, so one with a score stays as it is here:
+    the next scan reads it again and says which it was."""
     path = Path(bag["path"])
     if bag.get("mtime") is None:
         return False
     try:
         return (recording_size(path) != bag["size_bytes"]
                 or abs(recording_mtime_ns(path) / 1e9 - bag["mtime"]) > 0.001
-                or bag.get("damaged_ctime_ns") not in (None, recording_ctime_ns(path)))
+                or bag.get("health_score") is None
+                and bag.get("scored_ctime_ns") not in (None, recording_ctime_ns(path)))
     except (OSError, ValueError):  # ValueError: a recording folder without its files
         return False
+
+
+_Index = TypeVar("_Index")
+
+
+def open_to_read(cls: Callable[..., _Index], db_path: str | Path | None = None, wait_sec: float = 0.0) -> _Index:
+    """A :class:`BagIndex` or DatasetManager to look things up in. Opened like
+    any other, which upgrades an older index, or read-only where this user or
+    a sandbox may not write to it (``codex exec`` runs shell commands so)."""
+    try:
+        return cls(db_path, wait_sec=wait_sec)
+    except (duckdb.Error, OSError) as e:
+        if not _REFUSED.search(str(e)):
+            raise
+        return cls(db_path, read_only=True, wait_sec=wait_sec)
 
 
 class OnDemandIndex:
@@ -1319,7 +1431,8 @@ class OnDemandIndex:
         def call(*args: Any, **kwargs: Any) -> Any:
             index = self._open_index()
             try:
-                return getattr(index, name)(*args, **kwargs)
+                with ctrl_c_stops():
+                    return getattr(index, name)(*args, **kwargs)
             finally:
                 index.close()
         return call

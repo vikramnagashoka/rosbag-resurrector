@@ -12,7 +12,7 @@ export function BagBadge({ bag, size }: { bag: Bag; size?: Props['size'] }) {
   if (bag.damage) {
     return (
       <span
-        title={`Not scored: ${bag.damage} The rest of it reads.`}
+        title={`Not scored: ${bag.damage}`}
         style={{ color: '#f85149', fontSize: size === 'small' ? '11px' : '13px', whiteSpace: 'nowrap' }}
       >
         DAMAGED

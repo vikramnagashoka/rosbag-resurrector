@@ -15,7 +15,9 @@ export interface Cell {
   topic?: string
   topics?: string[]
   frame?: number
+  // search cell; unset = the slider's own start
   query?: string
+  minSimilarity?: number
   // transform cell: derived-series op on one topic column
   op?: string
   column?: string
@@ -28,6 +30,7 @@ export interface Cell {
   // sync cell; unset = the defaults of bf.sync
   method?: string
   toleranceMs?: number
+  anchor?: string
   // plot cell: the lines shown, by field name (unset = signals only), and
   // the brushed time window, in seconds from the bag's start
   shown?: string[]
@@ -64,7 +67,6 @@ export interface Notebook {
   health: BagHealth
   durationLabel: string // e.g. "42.8s"
   durationSec: number
-  startNs: number       // bag start timestamp (for scene time queries)
   topicCount: number
   messageCount: number
   bagTopics: { name: string; messageType: string; messageCount: number }[]
@@ -101,6 +103,13 @@ export function nothingFor(type: CellType, nb: Pick<Notebook, 'bagTopics' | 'und
   if (!readable) return 'This bag has no topics with fields to read'
   return type === 'sync' && readable < 2 ? 'Synchronize needs two topics, and this bag has one to read' : null
 }
+// The topics a new cell of this type starts on: those with messages first, or
+// it would open on "no messages in this bag" beside a topic that has some.
+export function startingTopics(nb: Pick<Notebook, 'bagTopics' | 'undecodableTopics'>, type: CellType): string[] {
+  const names = type === 'image' ? imageTopics(nb) : type === 'scene' ? pointcloudTopics(nb) : plottableTopics(nb)
+  const silent = (name: string) => Number(topicMessageCount(nb, name) === 0)
+  return [...names].sort((a, b) => silent(a) - silent(b))
+}
 export function topicMessageCount(nb: Pick<Notebook, 'bagTopics'>, topic: string): number | undefined {
   return nb.bagTopics.find(t => t.name === topic)?.messageCount
 }
@@ -119,7 +128,7 @@ export function bagHealth(
   // The server stores 0 for a bag without messages, and -1 for a lost file.
   if (missing || (score != null && score < 0)) return { tier: 'none', label: 'NO FILE', title: 'The file isn’t where it was indexed any more' }
   if (changed) return { tier: 'none', label: 'CHANGED', title: 'The file changed since its last scan. Scan its folder again to score it.' }
-  if (damage) return { tier: 'bad', label: 'DAMAGED', title: `Not scored: ${damage} The rest of it reads.` }
+  if (damage) return { tier: 'bad', label: 'DAMAGED', title: `Not scored: ${damage}` }
   if (message_count === 0) return { tier: 'none', label: 'EMPTY', title: 'Empty: this bag has no messages to score' }
   if (score == null) return { tier: 'none', label: 'NOT SCORED', title: 'Not scored yet: a Health report shows its score' }
   return { tier: tierForScore(score), label: String(score), title: `Health score ${score} of 100` }
@@ -133,6 +142,10 @@ export const OP_PARAM: Record<string, OpParam | undefined> = {
   low_pass: { name: 'alpha', label: 'Alpha', initial: 0.1, step: 0.05, min: 0.01, max: 1 },
   shift: { name: 'periods', label: 'Periods', initial: 1, step: 1 },
 }
+
+// Where the search cell's similarity slider stands at first, and ends.
+export const LEAST_SIMILAR = 0.15
+export const MOST_SIMILAR = 0.5
 
 // What's typed for an op's number, or null: an empty field isn't a 0.
 export function typedNumber(typed: string): number | null {
@@ -156,11 +169,13 @@ export function cellCommand(cell: Cell): string {
       const options = [
         cell.method ? `, method="${cell.method}"` : '',
         cell.toleranceMs != null ? `, tolerance_ms=${cell.toleranceMs}` : '',
+        cell.anchor ? `, anchor=${JSON.stringify(cell.anchor)}` : '',
       ].join('')
       return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`
     }
     case 'image': return `bf["${cell.topic ?? '…'}"].frame(${cell.frame ?? 0})`
-    case 'search': return `search("${cell.query ?? ''}")`
+    case 'search':
+      return `search(${JSON.stringify(cell.query ?? '')}${cell.minSimilarity == null ? '' : `, min_similarity=${cell.minSimilarity}`})`
     case 'scene': return `bf["${cell.topic ?? '…'}"].scene()`
     case 'transform': {
       const t = cell.topic ?? '…'

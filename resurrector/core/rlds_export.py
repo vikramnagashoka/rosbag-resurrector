@@ -36,16 +36,17 @@ import logging
 import re
 import shutil
 import struct
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import polars as pl
 
 from resurrector.core.exceptions import EpisodeTooLargeError
+from resurrector.core.export_listing import some
 from resurrector.core.topic_names import safe_names, topic_of_column
 
 if TYPE_CHECKING:
@@ -223,8 +224,8 @@ class RldsWriter:
 
     # ---------------------------------------------- writing the dataset
 
-    def finish(self, description: str) -> None:
-        """Write the shards and the two JSON files."""
+    def finish(self, description: str, metadata: Mapping[str, Any] = {}) -> None:
+        """Write the shards and the two JSON files. ``metadata`` as in :func:`export_rlds`."""
         from resurrector.core.export import ExportColumnFailure
 
         dtypes: dict[str, str] = {}
@@ -258,7 +259,7 @@ class RldsWriter:
             numbytes += size
             shutil.rmtree(work)
         shutil.rmtree(self._work, ignore_errors=True)
-        self._write_metadata(dtypes, description, numbytes)
+        self._write_metadata(dtypes, description, metadata, numbytes)
         logger.info("Wrote an RLDS dataset: %d episode(s), %d steps", self.episodes, self.steps)
 
     def _column_list(self, column: _Column, dtype: str, episode: int, work: Path) -> tuple[str, Path]:
@@ -320,7 +321,9 @@ class RldsWriter:
                 "task", "bytes", _repeated(_delimited(0x0A, self._task.encode()), steps))
         return lists
 
-    def _write_metadata(self, dtypes: dict[str, str], description: str, numbytes: int) -> None:
+    def _write_metadata(
+        self, dtypes: dict[str, str], description: str, metadata: Mapping[str, Any], numbytes: int,
+    ) -> None:
         step: dict = {
             "is_first": _tensor("bool"), "is_last": _tensor("bool"), "is_terminal": _tensor("bool"),
             "reward": _tensor("float32"), "discount": _tensor("float32"),
@@ -342,7 +345,10 @@ class RldsWriter:
             "episode_metadata": _features_dict({"bag": _TEXT_FEATURE}),
         })
         info = {
-            "name": DATASET_NAME, "version": DATASET_VERSION, "description": description,
+            "name": DATASET_NAME, "version": DATASET_VERSION,
+            "description": "\n\n".join(filter(None, (metadata.get("description"), description))),
+            **({"citation": metadata["citation"]} if metadata.get("citation") else {}),
+            **({"redistributionInfo": {"license": metadata["license"]}} if metadata.get("license") else {}),
             "fileFormat": "tfrecord",
             "splits": [{
                 "name": self._split, "numBytes": str(numbytes), "shardLengths": ["1"] * self.episodes,
@@ -566,6 +572,7 @@ def export_rlds(
     task: str | None = None,
     action_topics: Sequence[str] = (),
     split: str = "train",
+    metadata: Mapping[str, Any] = {},
     on_bag: Callable[[int, int, str], None] | None = None,
 ) -> list[int]:
     """Write ``bags`` as RLDS, one episode per bag. Returns the places in
@@ -579,6 +586,8 @@ def export_rlds(
             having its own times, becomes a dataset in a folder named after it.
         split: The dataset's one split, named after the train/val/test
             folder it goes in.
+        metadata: The ``description``, ``license`` and ``citation`` that
+            ``dataset_info.json`` gives, where they aren't empty.
         on_bag: Called before each bag is written: its number, how many
             there are, and its name.
 
@@ -589,12 +598,13 @@ def export_rlds(
             once that dataset is written without them.
     """
     from resurrector.core.exceptions import EmptyExportError
-    from resurrector.core.export import ExportError, bag_label, synced_chunks, topic_chunks
+    from resurrector.core.export import ExportError, bag_label, episode_names, synced_chunks, topic_chunks
     from resurrector.core.sync import views_of
 
     topics = list(dict.fromkeys(t for _, chosen in bags for t in chosen))
     split = re.sub(r"\W", "_", split)
     empty = set(range(len(bags)))
+    called = episode_names(bags)
 
     def write(where: Path, tables: Iterable[tuple[int, Iterable[pl.DataFrame]]], is_action, of: str = "") -> bool:
         where.mkdir(exist_ok=True)
@@ -602,7 +612,7 @@ def export_rlds(
         names = []
         tables = list(tables)  # each bag's chunks are read when its turn comes
         for i, (at, chunks) in enumerate(tables, 1):
-            bag = Path(bag_label(bags[at][0])).name
+            bag = called[at]
             if on_bag:
                 on_bag(i, len(tables), bag if where == folder else f"{bag}, {where.name}")
             if writer.episode(bag, chunks):
@@ -613,8 +623,7 @@ def export_rlds(
         if not names:
             shutil.rmtree(where)
             return False
-        shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
-        writer.finish(f"Recorded in {shown}. Exported with RosBag Resurrector.")
+        writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
         if writer.failures:
             raise ExportError(writer.failures, where, "rlds")
         return True

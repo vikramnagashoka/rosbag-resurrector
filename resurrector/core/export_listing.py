@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -35,7 +36,8 @@ _CARD = "README.md"
 NOT_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 _KINDS = {"files": dict, "tables": dict, "fields_left_out": dict, "settings": dict, "beside": list, "bags": list,
-          "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list, "format": str}
+          "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list, "format": str,
+          "prefixes": dict}
 
 
 def read_json(path: Path) -> Any:
@@ -133,15 +135,20 @@ def stamp_of(path: Path) -> list:
     return [st.st_size, st.st_mtime_ns, sha.hexdigest()]
 
 
-def same_file(path: Path, stamp: list) -> list | None:
-    """The stamp of ``path`` today if what is in it is what ``stamp`` was
-    made of, else None. It is read only when its time is another one: a
-    folder that was copied, zipped or synced has the same files."""
+def same_file(path: Path, stamp: list, *, verify: bool = True) -> list | None:
+    """Return the current stamp for unchanged content.
+
+    A copy or sync can preserve the time of an edited file. Only preflight
+    and the recovery journal's explicit time-only comparisons may rely on
+    that shortcut. Check the digest before replacing or removing a file.
+    """
     try:
         st = os.lstat(path)
-        if [st.st_size, st.st_mtime_ns] == stamp[:2]:
+        if not stat.S_ISREG(st.st_mode) or st.st_size != stamp[0]:
+            return None
+        if not verify and st.st_mtime_ns == stamp[1]:
             return stamp
-        return now if st.st_size == stamp[0] and (now := stamp_of(path))[2] == stamp[2] else None
+        return now if (now := stamp_of(path))[2] == stamp[2] else None
     except (OSError, ValueError):  # a name no file can have
         return None
 

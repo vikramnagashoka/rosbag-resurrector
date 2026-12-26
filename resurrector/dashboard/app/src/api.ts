@@ -84,6 +84,10 @@ export async function send(url: string, init: RequestInit = {}): Promise<Respons
   }
 }
 
+// By its exact name: a bag can have both imu and /imu.
+const topicAddress = (bagId: number, topic: string) =>
+  `/api/bags/${bagId}/topics/${topic.split('/').map(encodeURIComponent).join('/')}`
+
 // An address the browser opens itself, which can't send the header.
 function addressOf(path: string, query: Record<string, string | number | undefined>): string {
   const given = Object.entries({ ...query, index: indexId ?? undefined }).filter(([, v]) => v !== undefined)
@@ -103,7 +107,7 @@ async function request<T>(
   const q = opts?.query
     ? '?' +
       Object.entries(opts.query)
-        .filter(([, v]) => v !== undefined && v !== null && v !== '')
+        .filter(([, v]) => v !== undefined && v !== null)
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
         .join('&')
     : ''
@@ -146,7 +150,7 @@ export interface Bag {
   start_time_ns?: number
   end_time_ns?: number
   health_score: number | null
-  damage?: string | null   // the part that can't be read, of a bag that reads in part: it has no score
+  damage?: string | null   // what of it can't be read, of a bag that has no score because of it
   topics: { name: string; message_type: string; message_count: number }[]
   tags: { key: string; value: string }[]
 }
@@ -168,6 +172,11 @@ function noted<T extends Bag | Bag[]>(got: T): T {
 
 export function bagLabel(bag: Pick<Bag, 'path' | 'label'>): string {
   return bag.label ?? (bag.path.split(/[/\\]/).pop() || bag.path)
+}
+
+// What stands after a bag's name in a list when its file isn't the one the list is about.
+export function fileNote(bag: Pick<Bag, 'missing' | 'changed'>): string {
+  return bag.missing ? ' (file missing)' : bag.changed ? ' (changed since its scan)' : ''
 }
 
 // GET /api/bags/{id}/decoders: topics whose message type has no decoder.
@@ -204,6 +213,8 @@ export interface TopicDataResponse {
   offset?: number
   limit?: number
   t_sec?: number[]     // of a page of rows: each one's time, seconds from the bag's start
+  exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
+  notes?: string[]     // what to know about the rows, such as messages that failed to decode
 }
 
 // One line to draw: seconds from the bag's start, and the recorded values.
@@ -227,6 +238,7 @@ export interface TopicSeriesResponse {
   damaged: { start_sec: number; end_sec: number }[]  // parts that can't be read; not in total or series
   file: string                // which version of the bag file this is from
   series: Record<string, SeriesLine>
+  notes?: string[]            // messages that failed to decode
 }
 
 // GET /api/bags/{id}/value: the message recorded nearest to a time, or nulls
@@ -257,6 +269,7 @@ export interface TopicStatsResponse {
   last_sec: number | null
   left_out: Record<string, string>
   fields: FieldStats[]
+  notes?: string[]
 }
 
 export interface SyncedDataResponse extends TopicDataResponse {
@@ -295,6 +308,7 @@ export interface Annotation {
   topic?: string | null
   timestamp_ns: number
   t_sec: number        // seconds from the bag's start; timestamp_ns is rounded by JSON.parse
+  in_recording: boolean   // false: outside it, e.g. of what the file held before
   text: string
   created_at?: string
   updated_at?: string
@@ -326,6 +340,8 @@ export interface DatasetVersion {
   created_at: string
   export_format: string
   bags: string[]              // paths
+  missing: string[]           // of them, those whose file is gone
+  changed: string[]           // and those with another recording in their place
   topics: string[] | null     // null: every topic of each bag
   sync: { method: string; tolerance_ms: number | null } | null
   downsample_hz: number | null
@@ -360,6 +376,7 @@ export interface SceneTopics {
   pointclouds: string[]
   images: string[]
   markers: string[]
+  silent: string[]   // those of the above without a message
 }
 
 export interface SceneTfEdge {
@@ -378,17 +395,29 @@ export interface SceneTfTree {
   roots: string[]
   static_count: number
   dynamic_count: number
+  ignored: Record<string, number>   // child frame → its transforms with NaN or infinite numbers
+  failed: number       // messages that didn't decode; what is there of them is used
+  left_out: string[]   // topics with transforms that aren't read, like /robot1/tf
 }
 
-export interface ScenePointCloud {
+// What a cloud or marker message is placed with: when it was recorded, and the
+// transforms of that time (null: they can't be read).
+export interface SceneRecorded {
+  t_sec: number
+  transforms: SceneTfTree | null
+}
+
+export interface ScenePointCloud extends SceneRecorded {
   frame_id: string
   time_ns: number
   n_points: number
+  n_recorded: number                           // `points` are some of these
   points: [number, number, number][]
   warning?: string
 }
 
 // v0.6.0 — Marker types
+// A number that is NaN or infinite in the bag is null here.
 export interface SceneMarker {
   frame_id: string
   timestamp_ns: number
@@ -406,13 +435,18 @@ export interface SceneMarker {
   frame_locked: boolean
   text: string
   mesh_resource: string
+  mesh_use_embedded_materials: boolean
+  n_points: number                             // in the bag; `points` can be some of them
+  points: [number, number, number][]
+  colors: [number, number, number, number][]   // one a point, or none
 }
 
-export interface SceneMarkers {
+export interface SceneMarkers extends SceneRecorded {
   topic: string
   time_ns: number
   n_markers: number
   markers: SceneMarker[]
+  warning?: string
 }
 
 export interface ExportPreset {
@@ -465,8 +499,10 @@ export interface ExportLeftovers {
 // `*timestamp_sec` is the recorded time in epoch seconds.
 interface SearchHit {
   bag_id: number
-  bag_name: string
+  bag_name: string   // the bag's label in the Library
   bag_path: string
+  missing: boolean   // its file is gone: there is no picture to show
+  changed: boolean   // its file isn't the one whose frames were searched
   topic: string
 }
 
@@ -547,6 +583,7 @@ export interface SearchIndexStatus {
 
 export interface ScanError {
   file: string
+  name: string   // no other bag of the scan has it
   error: string
   kind: 'ros1_convert_unavailable' | 'ros2_convert_unavailable' | 'unknown'
 }
@@ -601,9 +638,8 @@ export const api = {
     bagId: number,
     topic: string,
     opts?: { startSec?: number; endSec?: number; maxPoints?: number; limit?: number; offset?: number },
-  ) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return request<TopicDataResponse>('GET', `/api/bags/${bagId}/topics/${t}`, {
+  ) =>
+    request<TopicDataResponse>('GET', topicAddress(bagId, topic), {
       query: {
         start_sec: opts?.startSec,
         end_sec: opts?.endSec,
@@ -611,23 +647,20 @@ export const api = {
         limit: opts?.limit,
         offset: opts?.offset,
       },
-    })
-  },
+    }),
   getTopicSeries: (
     bagId: number,
     topic: string,
     opts?: { startSec?: number; endSec?: number; maxPoints?: number },
-  ) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return request<TopicSeriesResponse>('GET', `/api/bags/${bagId}/topics/${t}`, {
+  ) =>
+    request<TopicSeriesResponse>('GET', topicAddress(bagId, topic), {
       query: {
         layout: 'series',
         start_sec: opts?.startSec,
         end_sec: opts?.endSec,
         max_points: opts?.maxPoints,
       },
-    })
-  },
+    }),
   getValueAt: (bagId: number, topic: string, tSec: number, signal?: AbortSignal) =>
     request<RecordedValue>('GET', `/api/bags/${bagId}/value`, { query: { topic, t_sec: tSec }, signal }),
   getTopicStats: (bagId: number, topic: string) =>
@@ -635,10 +668,10 @@ export const api = {
   // aroundSec: the rows around that time, instead of the first ones.
   getSyncedData: (
     bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000, aroundSec?: number,
-    signal?: AbortSignal,
+    signal?: AbortSignal, anchor?: string,
   ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
-      query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec },
+      query: { topics: topics.join(','), method, tolerance_ms: toleranceMs, limit, around_sec: aroundSec, anchor },
       signal,
     }),
   exportBag: (
@@ -653,7 +686,7 @@ export const api = {
       preset?: string
       overwrite?: boolean
     },
-  ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { body, query: {
+  ) => request<ExportBagResponse>('POST', `/api/bags/${bagId}/export`, { query: {
     topics: body.topics.join(','),
     format: body.format,
     output_dir: body.output_dir,
@@ -669,19 +702,21 @@ export const api = {
   // v0.5.0 — 3D scene endpoints (Option 3.1+3.2)
   listSceneTopics: (bagId: number) =>
     request<SceneTopics>('GET', `/api/bags/${bagId}/scene/topics`),
-  getSceneTfTree: (bagId: number, timeNs?: number) =>
+  // Times are seconds from the bag's start: a recorded time in nanoseconds is
+  // longer than a JavaScript number, and half of them round to before the start.
+  getSceneTfTree: (bagId: number, tSec?: number) =>
     request<SceneTfTree>('GET', `/api/bags/${bagId}/scene/tf-tree`, {
-      query: { time_ns: timeNs },
+      query: { t_sec: tSec },
     }),
   getScenePointCloud: (
     bagId: number,
     topic: string,
-    opts?: { timeNs?: number; maxPoints?: number },
+    opts?: { tSec?: number; maxPoints?: number },
   ) =>
     request<ScenePointCloud>('GET', `/api/bags/${bagId}/scene/pointcloud`, {
       query: {
         topic,
-        time_ns: opts?.timeNs,
+        t_sec: opts?.tSec,
         max_points: opts?.maxPoints,
       },
     }),
@@ -696,29 +731,21 @@ export const api = {
     ),
   // v0.6.0 — Markers
   getSceneMarkers: (
-    bagId: number, topic: string, opts?: { timeNs?: number },
+    bagId: number, topic: string, opts?: { tSec?: number; maxPoints?: number },
   ) =>
     request<SceneMarkers>('GET', `/api/bags/${bagId}/scene/markers`, {
-      query: { topic, time_ns: opts?.timeNs },
+      query: { topic, t_sec: opts?.tSec, max_points: opts?.maxPoints },
     }),
   // v0.6.0 — Camera frame at time
-  // The same, by seconds from the bag's start (exact, unlike a rounded ns).
-  getCameraFrameAtSec: (bagId: number, topic: string, tSec: number) =>
-    request<{ frame_index: number; t_sec: number }>(
+  getCameraFrameAt: (bagId: number, topic: string, tSec: number) =>
+    request<{ frame_index: number; t_sec: number; dt_ns: number }>(
       'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
       { query: { topic, t_sec: tSec } },
     ),
   getCameraFrameTime: (bagId: number, topic: string, frame: number) =>
     request<{ t_sec: number; frames: number }>('GET', `/api/bags/${bagId}/scene/camera-frame-at`, { query: { topic, frame } }),
-  getCameraFrameAt: (bagId: number, topic: string, timeNs: number) =>
-    request<{ frame_index: number; frame_time_ns: number; dt_ns: number }>(
-      'GET', `/api/bags/${bagId}/scene/camera-frame-at`,
-      { query: { topic, time_ns: timeNs } },
-    ),
-  frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) => {
-    const t = topic.startsWith('/') ? topic.slice(1) : topic
-    return addressOf(`/api/bags/${bagId}/topics/${t}/frame/${frameIndex}`, { width, file: states.get(bagId) })
-  },
+  frameUrl: (bagId: number, topic: string, frameIndex: number, width?: number) =>
+    addressOf(`${topicAddress(bagId, topic)}/frame/${frameIndex}`, { width, file: states.get(bagId) }),
   reportUrl: (bagId: number, startSec: number, endSec: number) =>
     addressOf(`/api/bags/${bagId}/report`, { start_sec: startSec, end_sec: endSec, fmt: 'html' }),
 
@@ -920,6 +947,8 @@ export interface TransformPreviewResponse {
   t_sec?: number[]                               // each data row's time, seconds from the bag's start
   head?: Array<{ t_sec: number } & Record<string, unknown>>  // the first messages, as computed
   scalar?: number | string | boolean | null      // an aggregate's one value; data is empty then
+  exact?: Record<string, (string | null)[]>      // head or scalar, integers too long for a JS number, as text
+  notes?: string[]
 }
 
 export interface CompareTopicsRequest {
@@ -939,7 +968,10 @@ export interface CompareSeriesResponse {
   bag_ids: number[]
   labels: string[]
   series: Record<string, SeriesLine>[]
+  totals: number[]            // messages per bag
+  downsampled: boolean[]      // per bag, as in TopicSeriesResponse
   diff?: SeriesLine & { column: string }
+  notes?: string[]
 }
 
 export interface SystemPaths {
@@ -947,6 +979,8 @@ export interface SystemPaths {
   tmp: string
   cwd: string
   resurrector_cache: string
+  jupyter_folder: string
+  output_base: string
   allowed_roots: string[]
   // Shell-ready start of a command that runs this install (full path to
   // the script or app binary, or `<python> -P -m resurrector`), and the

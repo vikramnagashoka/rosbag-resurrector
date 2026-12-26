@@ -231,7 +231,8 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     match, and every number must match in type and to 1e-9.
 
     What 0.9.0 got wrong is corrected in the saved files. In 0.10.0: rates
-    counted one interval too many (21.1 Hz for 20.9), and health measured
+    counted one interval too many (21.1 Hz for 20.85) and were rounded twice
+    in a message (20.9), and health measured
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
     drop too), didn't say that a lidar lost 8 of 20 messages, an error, and
@@ -345,9 +346,13 @@ def test_health_json_and_output_together_is_a_usage_error(bags, tmp_path):
     assert "not both" in r.stderr
 
 
-def test_file_that_cant_be_written_is_one_line(bags, tmp_path):
-    # Would catch: a traceback for a --json path in a folder that doesn't exist.
-    r = run("info", bags["a"], "--json", tmp_path / "no" / "such" / "dir" / "x.json")
+def test_file_that_cant_be_written_is_one_line(bags, tmp_path, monkeypatch):
+    # Would catch: a traceback for a disk that is full by the time the JSON is written.
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("resurrector.cli.jsonout.write_whole", full)
+    r = run("info", bags["a"], "--json", tmp_path / "x.json")
     assert r.exit_code == 1
     assert "Traceback" not in r.output
     assert len(r.stderr.strip().splitlines()) == 1 and "Can't write" in r.stderr
@@ -601,6 +606,21 @@ def many(tmp_path_factory):
 
 
 @pytest.mark.parametrize("name", ["info", "quicklook"])
+def test_full_reports_do_not_depend_on_disk_cache(name, many, tmp_path, monkeypatch):
+    """A writable report destination does not imply a writable cache or a reliable file change time."""
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
+    monkeypatch.setattr(tools.AgentCache, "put", lambda *args: None)
+    report = tmp_path / "report.json"
+    r = run(name, many, "--json", report)
+    assert r.exit_code == 0, r.exception
+    data = json.loads(report.read_text())
+    assert len(data["topics"]) == data["topics_total"] == 240
+    assert all(t["health_score"] is not None for t in data["topics"])
+    if name == "quicklook":
+        assert len(data["issues"]) == data["issues_total"] == 240
+
+
+@pytest.mark.parametrize("name", ["info", "quicklook"])
 def test_tool_payloads_fit_the_budget_as_printed(name, many):
     # Would catch: the budget measured compact while --json - prints indent 2
     # (24-32% more), so a 240-topic quicklook printed past 24,576 bytes.
@@ -729,6 +749,38 @@ def test_report_and_explain_window_refuse_an_empty_window(bags, tmp_path):
     for start, end, says in ((dur, dur + 5, "holds no time"), (float("nan"), 1.0, "finite")):
         err = tools.call("explain_window", {"bag": str(bags["a"]), "start": start, "end": end}, ctx)["error"]
         assert err["code"] == "invalid_arguments" and says in err["message"]
+
+
+@pytest.mark.parametrize("filename", [
+    "train/imu_data.parquet", "split_manifest.json", ".resurrector-export.json",
+])
+def test_export_refuses_a_summary_over_its_own_files(filename, bags, tmp_path):
+    out = tmp_path / "tables"
+    result = run("export", bags["a"], "-t", "/imu/data", "-o", out, "--split", "train=1",
+                 "--json", out / filename, "--overwrite")
+    assert result.exit_code != 0 and "conflicts with the export" in result.output
+    assert not out.exists() or not list(out.iterdir())
+
+
+@pytest.mark.parametrize("target", ["table", "hardlink", "source"])
+def test_export_refuses_a_summary_over_an_earlier_table(bags, tmp_path, target):
+    out = tmp_path / "tables"
+    assert run("export", bags["a"], "-t", "/imu/data", "-o", out).exit_code == 0
+    imu = out / "imu_data.parquet"
+    before = imu.read_bytes()
+    source = Path(bags["a"])
+    original = source.read_bytes()
+    dest = imu
+    if target == "hardlink":
+        dest = tmp_path / "alias.json"
+        dest.hardlink_to(imu)
+    elif target == "source":
+        dest = source
+    result = run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", dest)
+    reason = {"source": "is a recording", "table": "is a file of an export", "hardlink": "holds data, not text"}[target]
+    assert result.exit_code != 0 and reason in result.output
+    assert source.read_bytes() == original
+    assert imu.read_bytes() == before and not (out / "joint_states.parquet").exists()
 
 
 def test_export_json_lists_only_this_runs_files(bags, tmp_path):

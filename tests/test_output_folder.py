@@ -293,6 +293,18 @@ class TestACopiedFolder:
         with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
             _put(tmp_path, {"a.csv": "1,2,3"})
 
+    def test_an_edit_that_keeps_size_and_mtime(self, tmp_path):
+        _put(tmp_path, {"a.csv": "1,2,3"})
+        path = tmp_path / "a.csv"
+        before = path.stat()
+        path.write_text("1,2,4")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(EarlierExportError, match="a.csv, which changed since"):
+            _put(tmp_path, {"a.csv": "1,2,3"})
+        assert path.read_text() == "1,2,4"
+        _put(tmp_path, {"a.csv": "1,2,3"}, overwrite=True)
+        assert path.read_text() == "1,2,3"
+
     def test_only_a_file_with_another_time_is_read(self, tmp_path, monkeypatch):
         """Reading a folder of recordings again takes a while."""
         _put(tmp_path, {"a.csv": "1", "b.csv": "1"})
@@ -786,7 +798,7 @@ class TestNothingHalfWritten:
         BagFrame(bag).export(topics=[IMU], format="hdf5", output=str(tmp_path / "out"))
 
     @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions")
-    @pytest.mark.parametrize("command", ["export", "report", "demo", "export-frames"])
+    @pytest.mark.parametrize("command", ["export", "demo", "export-frames"])  # report: test_files_to_write.py
     def test_folder_you_cannot_write_to(self, bag, tmp_path, command):
         """Would catch: a PermissionError traceback."""
         from resurrector.cli.main import app
@@ -796,7 +808,6 @@ class TestNothingHalfWritten:
         locked.chmod(0o555)
         try:
             args = {"export": ["export", str(bag), "-t", IMU, "-o", str(locked / "out")],
-                    "report": ["report", str(bag), "-o", str(locked / "r.html")],
                     "demo": ["demo", "-o", str(locked / "d.mcap")],
                     "export-frames": ["export-frames", str(bag), "-t", "/camera/rgb", "-o", str(locked / "f")]}[command]
             r = CliRunner().invoke(app, args, env={"COLUMNS": "300"})
@@ -1814,22 +1825,29 @@ def test_the_listing_says_what_was_exported(bag, tmp_path):
     assert list(listing["files"]) == ["imu_data.csv"]
 
 
-@pytest.mark.parametrize("command", ["report", "demo"])
+@pytest.mark.parametrize("command", ["report", "demo", "contract init", "benchmark"])
 def test_single_files_are_replaced_whole(bag, tmp_path, command, monkeypatch):
-    """report -o and demo: a failed write leaves the file that was there.
-    Would catch: a cut-off HTML or MCAP under its final name."""
+    """report, demo, contract init and benchmark: a failed write leaves the
+    file that was there, and the message names it. Would catch: a cut-off HTML
+    or MCAP under its final name, and ".c.json.x1y2.tmp" for the file asked for."""
     from resurrector.cli.main import app
 
-    out = tmp_path / ("r.html" if command == "report" else "d.mcap")
-    args = {"report": ["report", str(bag), "-o", str(out)],
-            "demo": ["demo", "--force", "-o", str(out)]}[command]
-    out.write_text("the old one")
+    metrics = tmp_path / "m.json"
+    metrics.write_text('[{"name": "message_count"}]')
+    out = tmp_path / {"report": "r.html", "demo": "d.mcap"}.get(command, "c.json")
+    args = {"report": ["report", str(bag), "-o", str(out), "--overwrite"],
+            "demo": ["demo", "--force", "-o", str(out)],
+            "contract init": ["contract", "init", str(bag), "-o", str(out), "--overwrite"],
+            "benchmark": ["benchmark", str(bag), "--metrics", str(metrics), "--baseline", str(out), "--update-baseline"]}[command]
+    old = '{"message_count": 1}'
+    out.write_text(old)
 
-    def full(*a, **k):
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(out))
+    def full(source, *a, **k):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(source))
 
     monkeypatch.setattr(os, "replace", full)
-    r = CliRunner().invoke(app, args, env={"COLUMNS": "300"})
+    r = CliRunner().invoke(app, args, env={"COLUMNS": "300", "NO_COLOR": "1"})
     assert r.exit_code == 1 and "the disk is full" in r.output and "Traceback" not in r.output, r.output
-    assert out.read_text() == "the old one"
-    assert [p.name for p in tmp_path.iterdir()] == [out.name]
+    assert str(out) in r.output and ".tmp" not in r.output, r.output
+    assert out.read_text() == old
+    assert _names(tmp_path) == sorted([out.name, metrics.name])

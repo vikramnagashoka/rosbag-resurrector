@@ -30,6 +30,8 @@ from typing import Iterator
 import polars as pl
 
 from resurrector.core.bag_frame import BagFrame, share_warnings
+from resurrector.core.bag_text import length_text
+from resurrector.core.cross_bag import unique_labels
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.ingest.parser import Message, TopicInfo
@@ -58,22 +60,23 @@ class ConcatenatedTopicView:
 
     @property
     def name(self) -> str:
+        """The topic's name."""
         return self._topic
 
     @property
     def message_count(self) -> int:
+        """The topic's messages in all the bags together."""
         return sum(v.message_count for v in self._views)
 
     @property
     def message_type(self) -> str:
-        # Pick the first view's type. Cross-bag schema drift is a real
-        # concern; if message_types differ across bags this returns the
-        # first one and the caller is responsible for handling it
-        # (use bag-side QC tool from Sub-feature B.3 to detect drift).
+        """The topic's type in the first bag that has it. Bags can differ:
+        ``resurrector qc FOLDER`` names a topic whose type does."""
         return self._views[0].message_type if self._views else "unknown"
 
     @property
     def n_bags_with_topic(self) -> int:
+        """How many of the bags have this topic."""
         return len(self._views)
 
     def iter_chunks(self, chunk_size: int = 50_000) -> Iterator[pl.DataFrame]:
@@ -136,9 +139,10 @@ class ConcatenatedBagFrame:
         self._bag_paths = [user_path(p) for p in bag_paths]
         self._bag_frames = [BagFrame(p) for p in self._bag_paths]
         self._bag_ids = list(bag_ids) if bag_ids else list(range(len(self._bag_paths)))
-        self._labels = (
-            list(labels) if labels else [p.stem for p in self._bag_paths]
-        )
+        self._labels = list(labels) if labels else unique_labels(self._bag_paths)
+        for name, given in (("labels", self._labels), ("bag_ids", self._bag_ids)):
+            if len(given) != len(self._bag_paths):
+                raise ValueError(f"{name} length {len(given)} != bags length {len(self._bag_paths)}")
 
         # Sort by mode
         if mode == "time":
@@ -154,10 +158,12 @@ class ConcatenatedBagFrame:
 
     @property
     def mode(self) -> str:
+        """How the bags were ordered: ``"time"`` or ``"index"``."""
         return self._mode
 
     @property
     def n_bags(self) -> int:
+        """How many bags there are."""
         return len(self._bag_frames)
 
     @property
@@ -205,10 +211,12 @@ class ConcatenatedBagFrame:
 
     @property
     def bag_paths(self) -> list[Path]:
+        """The bags' files, in the order they are read."""
         return list(self._bag_paths)
 
     @property
     def labels(self) -> list[str]:
+        """Each bag's name in :attr:`bag_paths` order, no two the same."""
         return list(self._labels)
 
     @property
@@ -255,7 +263,7 @@ class ConcatenatedBagFrame:
         return (
             f"<ConcatenatedBagFrame mode='{self._mode}' "
             f"bags={self.n_bags} topics={len(self.topics)} "
-            f"total_duration={self.total_duration_sec:.1f}s>"
+            f"total_duration={length_text(self.total_duration_sec)}>"
         )
 
 
@@ -271,14 +279,16 @@ def concatenate_bags(
         mode: ``"time"`` (sort by start_time_ns) or ``"index"`` (preserve
             user order). Default: ``"time"``.
         labels: Optional human-friendly labels per bag, paired by index.
-            Defaults to bag-file stems.
+            Defaults to the bags' file names, with their folders where two
+            are the same (:func:`~resurrector.core.cross_bag.unique_labels`).
 
     Returns:
         :class:`ConcatenatedBagFrame` — supports ``[topic]`` →
         :class:`ConcatenatedTopicView`, ``topics``, ``iter_messages``.
 
     Raises:
-        ValueError: If ``bags`` is empty or ``mode`` is invalid.
+        ValueError: If ``bags`` is empty, ``mode`` is invalid, or there
+            isn't one label per bag.
 
     Example::
 

@@ -10,6 +10,7 @@ import pytest
 
 from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 from resurrector.bridge.playback import PlaybackEngine, PlaybackState
+from resurrector.ingest.parser import parse_bag
 
 
 @pytest.fixture
@@ -339,6 +340,22 @@ class TestPlaybackEngine:
         await asyncio.sleep(0.2)
         assert engine.position_sec == paused_at
         await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_seek_to_a_messages_own_time_starts_with_it(self, test_bag):
+        """Would catch: the time in epoch seconds, a float, rounded to past
+        the message, so playback began with the next one (38 of 100)."""
+        times = [m.timestamp_ns for m in parse_bag(test_bag).read_messages(topics=["/imu/data"])][:100]
+        engine = PlaybackEngine(test_bag)
+        late = []
+        for ns in times:
+            for t in (ns / 1e9, (ns - times[0]) / 1e9):
+                await engine.seek(t)
+                late += [ns] if not ns - 512 <= engine._current_timestamp_ns <= ns else []
+        assert not late
+        for t in (float("nan"), -0.1, 1e6):
+            with pytest.raises(ValueError, match="is outside the bag"):
+                await engine.seek(t)
 
     @pytest.mark.asyncio
     async def test_a_bag_that_cannot_be_read_on_says_so(self, test_bag, monkeypatch):

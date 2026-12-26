@@ -33,16 +33,31 @@ it('names the index it started with, and says once when another one answers', as
   indexRebuilt.subscribe(told)
   const sent = () => (fetched.mock.lastCall![1]?.headers as Record<string, string>)?.['X-Index-Id']
 
-  expect(api.frameUrl(1, '/cam', 0, 480)).toBe('/api/bags/1/topics/cam/frame/0?width=480')
+  expect(api.frameUrl(1, '/cam', 0, 480)).toBe('/api/bags/1/topics//cam/frame/0?width=480')
   await api.getTopicStats(1, '/a')
   expect(sent()).toBeUndefined()
   await api.getTopicStats(1, '/a')
   expect([sent(), indexRebuilt.get(), told.mock.calls.length]).toEqual(['first', false, 0])
-  expect(api.frameUrl(1, '/cam', 0, 480)).toBe('/api/bags/1/topics/cam/frame/0?width=480&index=first')
+  expect(api.frameUrl(1, '/cam', 0, 480)).toBe('/api/bags/1/topics//cam/frame/0?width=480&index=first')
   expect(api.reportUrl(1, 2, 3.5)).toBe('/api/bags/1/report?start_sec=2&end_sec=3.5&fmt=html&index=first')
 
   Object.assign(from, { id: 'second', status: 409 })
   await expect(api.getTopicStats(1, '/a')).rejects.toThrow()
   await expect(api.getTopicStats(1, '/a')).rejects.toThrow()
   expect([sent(), indexRebuilt.get(), told.mock.calls.length]).toEqual(['first', true, 1])
+})
+
+it('asks for a topic by its exact name', async () => {
+  // Would catch: "Topic '/imu' not found" for the topic imu, and /q for /q?x=1#h.
+  const fetched = vi.fn(async (_url: string) => new Response('{}'))
+  vi.stubGlobal('fetch', fetched)
+  const { api } = await import('./api')
+  for (const topic of ['imu', '/imu', '/pct%20x', '/q?x=1#h', '/a b/c']) {
+    await api.getTopicSeries(1, topic)
+    await api.getTopicData(1, topic)
+    const asked = fetched.mock.calls.slice(-2).map(([url]) => new URL(url, 'http://x').pathname)
+    const shown = new URL(api.frameUrl(1, topic, 3), 'http://x').pathname
+    expect([...asked, shown].map(decodeURIComponent)).toEqual([
+      `/api/bags/1/topics/${topic}`, `/api/bags/1/topics/${topic}`, `/api/bags/1/topics/${topic}/frame/3`])
+  }
 })

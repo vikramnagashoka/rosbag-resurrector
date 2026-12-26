@@ -155,6 +155,8 @@
   border-color: #e3ddcf;
   box-shadow: inset 3px 0 0 var(--nb-accent);
 }
+/* The name of a bag or its folder can be one long word. */
+.nb-item-title, .nb-item-file, .nb-title, .nb-bag-chip, .nb-bagpick-name, .nb-cmp-bagchip { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .nb-item-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: #6b6457; }
 .nb-list-item.active .nb-item-title { color: var(--nb-text); }
 .nb-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
@@ -219,7 +221,7 @@
   padding: 7px 9px; font-size: 12.5px; color: var(--nb-text);
   cursor: pointer;
 }
-.nb-add-menu button:hover { background: #f1ebdf; }
+.nb-add-menu button:hover, .nb-add-menu button:focus-visible { background: #f1ebdf; }
 .nb-add-glyph { color: var(--nb-accent); font-size: 12px; }
 
 /* Rail "Scan folder" inline form */
@@ -285,7 +287,7 @@
   padding: 1px 5px; background: #fffdf9; min-width: 0; flex: 1;
 }
 .nb-folder-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.12s ease; }
-.nb-folder-head:hover .nb-folder-actions { opacity: 1; }
+.nb-folder-head:hover .nb-folder-actions, .nb-folder-actions:focus-within { opacity: 1; }
 .nb-folder-btn {
   width: 20px; height: 20px; border-radius: 5px;
   border: 1px solid transparent; background: transparent;
@@ -1050,7 +1052,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 }
 .nb-search-card { border: 1px solid var(--nb-border-hair); border-radius: 8px; overflow: hidden; background: var(--nb-card-bg); }
 .nb-search-thumb { position: relative; aspect-ratio: 4/3; background: #ece6da; }
-.nb-search-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.nb-search-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .nb-search-sim {
   position: absolute; top: 6px; right: 6px; background: rgba(20,17,12,0.85); color: #f6f3ea;
   font-family: var(--nb-font-mono); font-size: 10px; padding: 1px 6px; border-radius: 4px;
@@ -1242,7 +1244,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
 .nb-doc-code {
   font-family: var(--nb-font-mono); font-size: 12px;
   background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
-  border-radius: 4px; padding: 1px 6px; color: var(--nb-accent);
+  border-radius: 4px; padding: 1px 6px; color: var(--nb-accent); overflow-wrap: anywhere;
 }
 .nb-doc-block {
   background: var(--nb-field-bg); border: 1px solid var(--nb-border-control);
@@ -1250,7 +1252,7 @@ button.nb-legend-chip:focus-visible, .nb-legend-all button:focus-visible {
   font-family: var(--nb-font-mono); font-size: 12.5px; line-height: 1.55;
   color: var(--nb-text-2); white-space: pre; margin: 0 0 12px;
 }
-.nb-doc-table { margin-bottom: 4px; }
+.nb-doc-table { margin-bottom: 12px; }
 .nb-doc-cmd { font-size: 12px; }
 .nb-doc-link { color: var(--nb-accent); text-decoration: none; }
 .nb-doc-link:hover { text-decoration: underline; }

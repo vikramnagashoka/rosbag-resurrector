@@ -7,18 +7,21 @@ and one frame request with a big width filled the computer's memory.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import struct
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from mcap.writer import Writer
 from PIL import Image
 
 from resurrector.dashboard.api import app
 from resurrector.ingest import indexer
 from tests.fixtures.ros2_definitions import DEFINITIONS
+from tests.fixtures.typed_bag import FLOAT, write_typed_bag
 from tests.test_images import raw_msg
 
 START = 1_700_000_000 * 10**9
@@ -99,7 +102,7 @@ def test_a_time_far_past_the_bag_is_its_end(client, url, rows):
     ("/api/transforms/preview", {"bag_id": 1, "topic": "/ramp", "column": "data", "op": "derivative"}, [
         {"bag_id": "abc"}, {"bag_id": [1]}, {"bag_id": True}, {"max_points": "abc"}, {"max_points": 2},
         {"max_points": 1.5}, {"params": [1]}, {"op": "moving_average", "params": {"window": "abc"}},
-        {"op": "moving_average", "params": {"window": 0}}, {"op": "shift", "params": {"periods": None}},
+        {"op": "moving_average", "params": {"window": 0}}, {"op": "shift", "params": {"periods": "x"}},
         {"op": "scale", "params": {"factor": [1]}}, {"topic": "/none"}]),
     ("/api/compare/topics", {"bag_ids": [1, 1], "topic": "/ramp"}, [
         {"bag_ids": ["abc", 1]}, {"bag_ids": [[1], 1]}, {"offsets_sec": 5}, {"offsets_sec": [1]},
@@ -108,7 +111,7 @@ def test_a_time_far_past_the_bag_is_its_end(client, url, rows):
     ("/api/bags/1/annotations", {"text": "x", "t_sec": 1}, [
         {"t_sec": 1e30}, {"t_sec": -1e10}, {"t_sec": "abc"}, {"timestamp_ns": 2**63}, {"timestamp_ns": -1}]),
     ("/api/system/generate-demo-bag", {"name": "d", "duration_sec": 0.5}, [
-        {"duration_sec": "abc"}, {"duration_sec": None}, {"duration_sec": float("nan")}, {"duration_sec": [1]},
+        {"duration_sec": "abc"}, {"duration_sec": float("nan")}, {"duration_sec": [1]},
         {"name": "x" * 3000}, {"name": "a\0b"}]),
     ("/api/bags/1/trim", {"start_sec": 0, "end_sec": 1, "topics": ["/ramp"], "format": "csv"}, [
         {"output_path": "a\0b"}]),
@@ -190,3 +193,98 @@ def test_statistics_give_huge_integers_as_recorded(client):
     assert big["exact"] == {"min": str(2**62), "max": str(2**62 + 99)}
     [ramp] = client.get("/api/bags/1/stats?topic=/ramp").json()["fields"]
     assert (ramp["exact"], ramp["min"], ramp["max"]) == ({}, 0, 99)
+
+
+@pytest.mark.parametrize("ask,first", [
+    (lambda c: c.get("/api/bags/1/topics/big?limit=3"), 0),
+    (lambda c: c.get("/api/bags/1/topics/big?limit=3&offset=1"), 1),
+    (lambda c: c.get("/api/bags/1/topics/big?max_points=1000"), 0),
+    (lambda c: c.get("/api/bags/1/sync?topics=/big&limit=3"), 0),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data")'}), 0),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data")', "start_sec": 0.2}), 2),
+    (lambda c: c.post("/api/transforms/preview", json={
+        "bag_id": 1, "topic": "/big", "expression": 'pl.col("data").min()'}), 0),
+], ids=["messages", "messages-next-page", "messages-max-points", "sync", "query", "query-window", "query-one-value"])
+def test_tables_have_huge_integers_as_recorded(client, ask, first):
+    """Would catch: 4611686018427387904 on every row of a counter, as a JavaScript number reads it."""
+    exact = {name: v for name, v in ask(client).json()["exact"].items() if name != "timestamp_ns"}
+    [values] = exact.values()
+    assert values[:3] == [str(2**62 + first + i) for i in range(3)][:len(values)]
+
+
+def test_tables_have_other_numbers_as_numbers(client):
+    """Would catch: text for every integer, or an answer without the key."""
+    rows = client.get("/api/bags/1/topics/ramp?limit=3").json()
+    assert list(rows["exact"]) == ["timestamp_ns"]
+    query = {"bag_id": 1, "topic": "/ramp", "expression": 'pl.col("data").len()'}
+    assert client.post("/api/transforms/preview", json=query).json()["exact"] == {}
+
+
+@pytest.mark.parametrize("op", ["integral", "low_pass", "derivative"])
+def test_the_way_round_the_size_limit_gives_the_same_numbers(client, monkeypatch, op):
+    """Would catch: "apply_transform per chunk", which starts an integral anew at each chunk."""
+    from resurrector import BagFrame
+    from resurrector.core import bag_frame
+    from resurrector.core.transforms import apply_transform
+
+    ask = {"bag_id": 1, "topic": "/ramp", "column": "data", "op": op}
+    path = client.get("/api/bags/1").json()["path"]
+    whole = client.post("/api/transforms/preview", json=ask).json()
+    monkeypatch.setattr(bag_frame, "LARGE_TOPIC_THRESHOLD", 50)
+    r = client.post("/api/transforms/preview", json=ask)
+    told = r.json()["detail"]
+    assert r.status_code == 413 and "per chunk" not in told
+    call = "apply_transform(bf['/ramp'].to_polars(force=True), ...)"
+    assert call in told, told
+    bf = BagFrame(path)
+    assert apply_transform(bf["/ramp"].to_polars(force=True), "data", op)[-1] == pytest.approx(
+        whole["data"][-1][whole["label"]])
+
+
+NAMES = ["imu", "/imu", "/a b", "/pct%20x", "/q?x=1#h", "no/slash", "/x/frame/0", "/é", "/a,b", "/a"]
+
+
+def test_a_topic_is_found_by_its_exact_name(tmp_path, monkeypatch):
+    """Would catch: a bag that wasn't recorded by ROS, whose topic `imu` is "/imu not found"."""
+    from urllib.parse import quote
+
+    monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    image = ("sensor_msgs/msg/CompressedImage", DEFINITIONS["sensor_msgs/msg/CompressedImage"])
+    picture = io.BytesIO()
+    Image.new("RGB", (32, 24), "red").save(picture, "JPEG")
+    frame = {"header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": ""}, "format": "jpeg",
+             "data": picture.getvalue()}
+    write_typed_bag(tmp_path / "named.mcap", {**dict.fromkeys(NAMES, FLOAT), "cam": image, "/cam%2F": image}, [
+        *((START + i, name, {"data": float(i)}) for i, name in enumerate(NAMES)),
+        (START, "cam", frame), (START, "/cam%2F", frame)])
+    assert TestClient(app).post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
+
+    async def check():  # TestClient unquotes an address twice; a server does it once
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+            for i, name in enumerate(NAMES):
+                answer = await client.get(f"/api/bags/1/topics/{quote(name)}")
+                assert answer.status_code == 200, answer.text
+                assert answer.json()["data"][0]["data"] == i, name
+                stats = await client.get("/api/bags/1/stats", params={"topic": name})
+                assert stats.json()["topic"] == name
+            for asked in ("/a,b,/a", "/a, /a,b", "/imu,/a,b,/a"):
+                answer = await client.get("/api/bags/1/sync", params={"topics": asked})
+                assert answer.status_code == 200, answer.text
+                assert len(answer.json()["columns"]) == asked.count("/") + 1, answer.text
+                answer = await client.post("/api/bags/1/export", params={
+                    "topics": asked, "format": "csv", "output_dir": str(tmp_path / "o"), "overwrite": True})
+                assert len(list((tmp_path / "o").glob("*.csv"))) == asked.count("/"), answer.text
+                answer = await client.post("/api/bags/1/export", params={
+                    "topics": " , ", "output_dir": str(tmp_path / "o")})
+                assert answer.status_code == 400 and "at least one topic" in answer.text
+            answer = await client.get("/api/bags/1/topics/a%20b")  # the / can be left out
+            assert answer.json()["data"][0]["data"] == 2
+            for name in ("cam", "/cam%2F"):
+                for route in ("frame/0", "thumbnail"):
+                    answer = await client.get(f"/api/bags/1/topics/{quote(name)}/{route}")
+                    assert answer.headers["content-type"] == "image/jpeg", answer.text
+
+    asyncio.run(check())

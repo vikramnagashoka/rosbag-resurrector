@@ -558,6 +558,35 @@ def test_chunked_template_matches_topic_stats(window, demo, tmp_path):
             assert got[k] == pytest.approx(st[k], rel=1e-12, abs=1e-15), (field, k)
 
 
+@pytest.mark.parametrize("chunk", [7, 1000])
+@pytest.mark.parametrize("flags", [(), ("--start", 0.01, "--end", 0.055), ("--fields", "velocity.0", "ticks", "ticks")])
+def test_chunked_template_counts_fields_that_start_late_and_64_bit_integers(chunk, flags, tmp_path):
+    # Would catch: velocity dropped, or "No numeric field(s) ['velocity.0']",
+    # because the first chunk hasn't got it; nulls that depend on the chunk
+    # size; std 0.0 for a counter near 2**62; a field named twice counted twice.
+    from tests.fixtures.changing_columns import write_joint_state_bag
+    from tests.fixtures.typed_bag import FIX, write_typed_bag
+
+    joints = write_joint_state_bag(tmp_path / "late.mcap", 60, velocity=range(40, 60), effort_until=50)
+    odd = {3: float("nan"), 4: float("inf"), 5: float("-inf")}
+    fix = write_typed_bag(tmp_path / "fix.mcap", {"/fix": FIX}, [
+        (i * 1_000_000, "/fix", {"latitude": odd.get(i, 47.0 + i / 8), "accuracy": i / 4, "ticks": 2**62 + i, "sats": -i})
+        for i in range(60)])
+    ctx = tools.make_context(tmp_path / "out")
+    for bag, topic, mine in (joints, "/joint_states", "velocity.0"), (fix, "/fix", "ticks"):
+        args = [mine if f in ("velocity.0", "ticks") else f for f in flags]
+        window = {"start": 0.01, "end": 0.055} if "--start" in flags else {}
+        got = _template(bag, topic, "--chunk-size", chunk, *args)
+        want = tools.call("topic_stats", {"bag": str(bag), "topic": topic, **window,
+                                          **({"fields": [mine]} if "--fields" in flags else {})}, ctx)
+        want = {f: st for f, st in want["fields"].items() if "mean" in st}
+        assert set(got["fields"]) == set(want)
+        for field, st in want.items():
+            mean, std = got["fields"][field].pop("mean"), got["fields"][field].pop("std")
+            assert (mean, std) == (pytest.approx(st.pop("mean"), rel=1e-12), pytest.approx(st.pop("std"), rel=1e-12)), field
+            assert got["fields"][field] == st, field
+
+
 def test_chunked_template_has_no_rate_for_one_message(tmp_path):
     # Would catch: count / max(window, 1e-9) giving 1e9 Hz on a one-message bag.
     from tests.fixtures.sync_fixtures import write_sync_fixture

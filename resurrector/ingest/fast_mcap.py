@@ -544,6 +544,23 @@ def channel_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
     return {cid: (t, last[cid]) for cid, t in first.items()}
 
 
+def read_times(f: IO[bytes], summary) -> dict[int, tuple[int, int]]:
+    """What :func:`channel_times` gives, for a file without message indexes or
+    with a damaged one: from the header of every message, half a second to three
+    seconds per million. A part that doesn't read is passed over."""
+    fd, prefix = f.fileno(), dict.fromkeys(summary.channels, 0)
+    times: dict[int, tuple[int, int]] = {}
+    for ci in _chunks(f, summary):
+        try:
+            entries = _read_chunk(fd, ci, None, None, None, prefix if isinstance(ci, _Span) else None, sort=False)
+        except (_BadChunk, _BadTime):
+            continue
+        for t, _, cid, *_ in entries:
+            first, last = times.get(cid, (t, t))
+            times[cid] = (t if t < first else first, t if t > last else last)
+    return times
+
+
 # How much of the index :func:`typical_timing` reads: this many runs of
 # consecutive chunks, evenly spread over the recording (every chunk when
 # there are no more than that). And how much it keeps: this many intervals
@@ -558,14 +575,25 @@ _SAMPLE_MIN = 100  # intervals; fewer say too little about a topic
 def typical_timing(
     f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
 ) -> dict[str, tuple[float, float]]:
-    """``{topic: (median interval in ns, median payload size)}``, from the
-    message indexes of up to 256 chunks spread over the recording, or over
-    its messages in ``[start_time, end_time)``.
+    """``{topic: (median interval in ns, median payload size)}`` of :func:`sampled_timing`.
 
     A topic's messages can be judged against its usual rate from the first
-    one on, without a pass over the messages to learn that rate. A topic
-    with too few messages in the sampled chunks is left out, and so is
-    every topic when the index can't be read.
+    one on, without a pass over the messages to learn that rate.
+    """
+    import numpy as np
+
+    return {topic: (float(np.median(d)), float(np.median(sizes)))
+            for topic, (d, sizes) in sampled_timing(f, summary, start_time, end_time).items()}
+
+
+def sampled_timing(
+    f: IO[bytes], summary, start_time: int | None = None, end_time: int | None = None,
+) -> dict[str, tuple]:
+    """``{topic: (intervals in ns, payload sizes)}``, two arrays from the
+    message indexes of up to 256 chunks spread over the recording, or over
+    its messages in ``[start_time, end_time)``. A topic with too few messages
+    in the sampled chunks is left out, and so is every topic when the index
+    can't be read.
     """
     import numpy as np
 
@@ -614,8 +642,39 @@ def typical_timing(
     for topic, parts in intervals.items():
         d = np.concatenate(parts)
         if len(d) >= _SAMPLE_MIN:
-            out[topic] = (float(np.median(d)), float(np.median(np.concatenate(sizes[topic]))))
+            out[topic] = (d, np.concatenate(sizes[topic]))
     return out
+
+
+def topic_times(
+    f: IO[bytes], summary, topics, start_time: int = 1, end_time: int = TIME_LIMIT, limit: int | None = None,
+) -> dict:
+    """The log times of each of ``topics``, sorted, from the message indexes: no
+    chunk is read, or decompressed. With ``limit``, no further than the chunk in
+    which a topic reaches it. Raises ValueError, KeyError or struct.error for a
+    damaged index."""
+    import numpy as np
+
+    wanted = {cid: ch.topic for cid, ch in summary.channels.items() if ch.topic in topics}
+    parts: dict[str, list] = {topic: [np.empty(0, np.int64)] for topic in topics}
+    found = dict.fromkeys(topics, 0)
+    chunks = [ci for ci in summary.chunk_indexes if ci.message_end_time >= start_time and ci.message_start_time < end_time]
+    for ci in sorted(chunks, key=lambda ci: ci.message_start_time):
+        at = {cid: pos for cid, pos in ci.message_index_offsets.items()
+              if cid in wanted and (limit is None or found[wanted[cid]] < limit)}
+        if not at:
+            continue
+        first, last = min(at.values()), max(at.values())
+        stop = min((pos for pos in ci.message_index_offsets.values() if pos > last),
+                   default=ci.chunk_start_offset + ci.chunk_length + ci.message_index_length)
+        index = os.pread(f.fileno(), stop - first, first)
+        for cid, pos in at.items():
+            begin, nbytes = _index_entries(index, pos - first, cid)
+            t = np.frombuffer(index, "<i8", nbytes // 8, begin)[::2]
+            t = t[(t >= start_time) & (t < end_time)]
+            parts[wanted[cid]].append(t)
+            found[wanted[cid]] += len(t)
+    return {topic: np.sort(np.concatenate(p)) for topic, p in parts.items()}
 
 
 def _chunk_index(fd: int, summary, ci) -> list[tuple]:

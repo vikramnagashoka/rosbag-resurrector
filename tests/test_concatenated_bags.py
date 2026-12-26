@@ -77,10 +77,37 @@ class TestConstruction:
         bf = concatenate_bags([a, b])
         assert bf.labels == ["a", "b"]
 
+    def test_labels_of_recording_folders_differ(self, two_bags, tmp_path):
+        """Would catch: run_12.00 and run_12.30 both labelled run_12."""
+        for bag, name in zip(two_bags, ("run_12.00", "run_12.30")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / f"{name}_0.mcap").write_bytes(Path(bag).read_bytes())
+            (tmp_path / name / "metadata.yaml").write_text(
+                "rosbag2_bagfile_information:\n  storage_identifier: mcap\n")
+        bf = concatenate_bags([tmp_path / "run_12.00", tmp_path / "run_12.30"])
+        assert bf.labels == ["run_12.00", "run_12.30"]
+
     def test_custom_labels(self, two_bags):
         a, b = two_bags
         bf = concatenate_bags([a, b], labels=["session_one", "session_two"])
         assert bf.labels == ["session_one", "session_two"]
+
+    @pytest.mark.parametrize("mode", ["time", "index"])
+    def test_bags_of_one_name_are_told_apart(self, tmp_dir, mode):
+        """Would catch: labels ``["run", "run"]`` for run_a/run.mcap and run_b/run.mcap."""
+        bags = [tmp_dir / f"run_{x}" / "run.mcap" for x in "ab"]
+        for b in bags:
+            b.parent.mkdir()
+            generate_bag(b, BagConfig(duration_sec=0.2, imu_hz=100.0))
+        bf = concatenate_bags(bags, mode=mode)
+        assert dict(zip(bf.labels, bf.bag_paths)) == {"run_a/run": bags[0], "run_b/run": bags[1]}
+
+    @pytest.mark.parametrize("mode", ["time", "index"])
+    @pytest.mark.parametrize("labels", [["one"], ["one", "two", "three"]])
+    def test_a_label_for_each_bag(self, two_bags, mode, labels):
+        """Would catch: an IndexError, or labels that are silently one short."""
+        with pytest.raises(ValueError, match=f"labels length {len(labels)} != bags length 2"):
+            concatenate_bags(list(two_bags), mode=mode, labels=labels)
 
     def test_repr(self, two_bags):
         a, b = two_bags

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, bagLabel, Bag, isOutputInUse, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // Why an export didn't run. `inUse`: it would replace files that are there,
 // and the same request with overwrite goes ahead.
@@ -66,13 +67,14 @@ export function exportName(bag: Pick<Bag, 'path' | 'label'>): string {
 // A folder per bag: in one shared ./export, a second bag's joint_states file
 // took the place of the first one's.
 export function useExportFolder(bagId: number): string {
-  const [folder, setFolder] = useState('./export')
+  const paths = useSystemPaths()
+  const [folder, setFolder] = useState('export')
   useEffect(() => {
     let live = true
     api.getBag(bagId)
-      .then(bag => { if (live) setFolder(`./export/${exportName(bag)}`) })
+      .then(bag => { if (live) setFolder(`export/${exportName(bag)}`) })
       .catch(() => { /* the server still asks before it replaces another bag's files */ })
     return () => { live = false }
   }, [bagId])
-  return folder
+  return suggestedFolder(paths, folder)
 }

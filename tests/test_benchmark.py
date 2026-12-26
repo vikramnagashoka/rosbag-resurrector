@@ -81,6 +81,15 @@ class TestComputeMetrics:
         with pytest.raises(UnknownMetricError):
             compute_metrics(bag, ["mean:/imu/data:not_a_column"])
 
+    def test_the_columns_there_are_end_with_how_many_more(self, tmp_path):
+        """Would catch: 12 of 20 columns listed as if they were all."""
+        from tests.fixtures.typed_bag import write_typed_bag
+        names = [f"f{i:02d}" for i in range(20)]
+        wide = write_typed_bag(tmp_path / "w.mcap", {"/w": ("robot_msgs/msg/W", "".join(f"float64 {n}\n" for n in names))},
+                               [(i, "/w", dict.fromkeys(names, 1.0)) for i in range(3)])
+        with pytest.raises(UnknownMetricError, match=r"Available: timestamp_ns, f00.* and 9 more"):
+            compute_metrics(wide, ["mean:/w:nope"])
+
     def test_malformed_metric_id_raises(self, bag):
         with pytest.raises(UnknownMetricError):
             compute_metrics(bag, ["frobnicate"])

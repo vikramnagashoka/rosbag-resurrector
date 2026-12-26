@@ -10,7 +10,12 @@ Covers:
 
 from __future__ import annotations
 
+import math
+import random
 import struct
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -19,10 +24,12 @@ from resurrector.core.scene import (
     PointCloud2Meta,
     TFTree,
     Transform,
+    TransformLog,
     decode_pointcloud2_xyz,
     parse_pointcloud2_meta,
     parse_tf_message,
 )
+from resurrector.ingest.parser import MCAPParser
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +155,20 @@ class TestTFTreeBasics:
         assert tree.lookup_at("b", 0).translation == (5.0, 0, 0)
         assert tree.lookup_at("b", 9000).translation == (9.0, 0, 0)
 
+    @pytest.mark.parametrize("static", [False, True])
+    @pytest.mark.parametrize("field, n", [("translation", 3), ("rotation", 4)])
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+    def test_no_number_leaves_the_one_before(self, static, field, n, bad):
+        good = Transform("map", "odom", 10, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0), static)
+        for i in range(n):
+            tree = TFTree()
+            numbers = list(getattr(good, field))
+            numbers[i] = bad
+            tree.add(good)
+            tree.add(replace(good, timestamp_ns=20, **{field: tuple(numbers)}))
+            assert tree.lookup_at("odom", 20) == good
+            assert tree.ignored == {"odom": 1}
+
     def test_out_of_order_insert_keeps_sorted(self):
         tree = TFTree()
         tree.add(Transform("a", "b", 3000, (3.0, 0, 0), (0, 0, 0, 1)))
@@ -155,6 +176,71 @@ class TestTFTreeBasics:
         tree.add(Transform("a", "b", 2000, (2.0, 0, 0), (0, 0, 0, 1)))
         assert tree.lookup_at("b", 1500).translation == (1.0, 0, 0)
         assert tree.lookup_at("b", 2500).translation == (2.0, 0, 0)
+
+
+class TestTransformLog:
+    """Its answers are those of a pass from the start, at any time and in any order."""
+
+    @pytest.fixture(scope="class")
+    def bag(self, tmp_path_factory):
+        from mcap.writer import Writer
+        from resurrector.demo.scene_bag import encode_tf_message
+
+        rng, start = random.Random(4), 1_780_000_000_123_456_890
+        path, sent, t = tmp_path_factory.mktemp("tf") / "tf.mcap", [], start
+        with open(path, "wb") as f:
+            w = Writer(f, chunk_size=20_000)
+            w.start(profile="ros2", library="t")
+            schema = w.register_schema("tf2_msgs/msg/TFMessage", "ros2msg", b"")
+            channel = w.register_channel("/tf", "cdr", schema)
+            for i in range(6000):
+                t += rng.choice([0, 0, 1000, 10**6])  # some at the same time
+                parent, x = "map" if i < 3000 else "odom", math.nan if rng.random() < 0.05 else float(i)
+                sent.append((t, parent, f"f{rng.randrange(12)}", x))
+                w.add_message(channel, t, encode_tf_message([{
+                    "parent": parent, "child": sent[-1][2], "ts_sec": 0, "ts_nsec": 0,
+                    "translation": (x, 0.0, 0.0), "rotation": (0.0, 0.0, 0.0, 1.0)}]), t)
+            w.finish()
+        return path, sent
+
+    def test_at_any_time(self, bag, monkeypatch):
+        """Would catch: a frame where it was at a mark, or one that a mark lost."""
+        path, sent = bag
+        first, last = sent[0][0], sent[-1][0]
+        log = TransformLog(MCAPParser(path))
+        read, messages = MCAPParser.read_messages, []
+
+        def counted(self, *args):
+            for message in read(self, *args):
+                messages.append(message.timestamp_ns)
+                yield message
+        monkeypatch.setattr(MCAPParser, "read_messages", counted)
+        times = [last, first - 5, first, last + 10**9, *(t for t, *_ in random.Random(1).sample(sent, 60))]
+        for time_ns in times:
+            messages.clear()
+            tree = log.at(time_ns)
+            by_then = [s for s in sent if s[0] <= time_ns]
+            good = {child: (parent, x) for _, parent, child, x in by_then if not math.isnan(x)}
+            assert {e["child_frame"]: (e["parent_frame"], e["translation"][0]) for e in tree.to_dict(time_ns)["edges"]} == good
+            assert tree.ignored == Counter(child for _, _, child, x in by_then if math.isnan(x))
+            assert time_ns is times[0] or len(messages) <= 510  # not all 6000 again
+        assert len(log._marks) == 12
+
+    def test_at_most_so_many_marks(self, bag, monkeypatch):
+        """Would catch: memory that grows with the recording's length."""
+        monkeypatch.setattr(TransformLog, "MARKS", 4)
+        log = TransformLog(MCAPParser(bag[0]))
+        log.at(bag[1][-1][0])
+        assert len(log._marks) <= 4 and all(len(h) == 1 for _, tree in log._marks for h in tree._dynamic.values())
+
+    def test_asked_for_several_times_at_once(self, bag):
+        """Would catch: a page that asks for its cloud, markers and frames together and gets a half-read tree."""
+        path, sent = bag
+        times = [t for t, *_ in random.Random(2).sample(sent, 40)]
+        one_by_one = TransformLog(MCAPParser(path))
+        log = TransformLog(MCAPParser(path))
+        with ThreadPoolExecutor(8) as pool:
+            assert list(pool.map(lambda t: log.at(t).to_dict(t), times)) == [one_by_one.at(t).to_dict(t) for t in times]
 
 
 class TestTFTreeChain:
@@ -318,8 +404,56 @@ class TestPointCloud2:
         raw = _build_pointcloud2(pts)
         meta = parse_pointcloud2_meta(raw)
         out = decode_pointcloud2_xyz(raw, meta, max_points=10)
-        # Decimation produces ~10 points (could be 10, depending on stride)
-        assert 5 <= out.shape[0] <= 15
+        assert out.tolist() == pts[::10].tolist()
+
+    @pytest.mark.parametrize("n, most", [(199, 100), (101, 100), (100, 100), (99, 100), (1000, 999), (7, 3)])
+    def test_max_points_is_the_most_returned(self, n, most):
+        """Would catch: up to twice as many (199 points for 100)."""
+        raw = _build_pointcloud2(np.ones((n, 3), np.float32))
+        got = len(decode_pointcloud2_xyz(raw, parse_pointcloud2_meta(raw), max_points=most))
+        assert got == n if n <= most else most / 2 <= got <= most
+
+    def test_max_points_counts_the_points_that_are_there(self):
+        """Would catch: a depth camera's cloud, mostly NaN, thinned to a few points."""
+        pts = np.full((1000, 3), np.nan, np.float32)
+        pts[::10] = 1.0
+        raw = _build_pointcloud2(pts)
+        assert len(decode_pointcloud2_xyz(raw, parse_pointcloud2_meta(raw), max_points=100)) == 100
+
+    @pytest.mark.parametrize("most", [None, 5])
+    @pytest.mark.parametrize("big", [False, True])
+    @pytest.mark.parametrize("pad", [0, 4, 6])
+    def test_padded_rows_and_big_endian(self, pad, big, most):
+        """Would catch: points read from the padding, or with their bytes the wrong way round."""
+        points = np.arange(1, 25).reshape(2, 4, 3)
+        wire = np.concatenate([points, 99 * np.ones((2, 4, 1))], axis=2).astype(">f4" if big else "<f4")  # and an intensity
+        meta = PointCloud2Meta(
+            frame_id="lidar", height=2, width=4, point_step=16, row_step=64 + pad, is_bigendian=big, is_dense=True,
+            fields=[{"name": n, "offset": 4 * i, "datatype": 7, "count": 1} for i, n in enumerate("xyz")],
+            data_offset=8, data_length=2 * (64 + pad))
+        raw = bytes(8) + b"".join(row.tobytes() + bytes(pad) for row in wire)
+        assert decode_pointcloud2_xyz(raw, meta, max_points=most).tolist() == points.reshape(-1, 3)[::2 if most else 1].tolist()
+        # Cut short: the whole rows that are there.
+        cut = decode_pointcloud2_xyz(raw[:-pad - 1], meta)
+        assert cut.tolist() == points[0].tolist()
+
+    def test_one_row_that_was_cut_short(self):
+        """Its whole points, whatever ``row_step`` says: drivers leave it at 0."""
+        pts = np.arange(30, dtype=np.float32).reshape(10, 3)
+        raw = _build_pointcloud2(pts)
+        meta = parse_pointcloud2_meta(raw)
+        meta.row_step = 0
+        assert decode_pointcloud2_xyz(raw, meta).tolist() == pts.tolist()
+        end = meta.data_offset + 5 * 12 + 7
+        assert decode_pointcloud2_xyz(raw[:end], meta).tolist() == pts[:5].tolist()
+        assert decode_pointcloud2_xyz(raw[:meta.data_offset + 11], meta) is None
+
+    @pytest.mark.parametrize("step", [0, 8])
+    def test_a_point_too_short_for_its_fields(self, step):
+        raw = _build_pointcloud2(np.ones((4, 3), np.float32))
+        meta = parse_pointcloud2_meta(raw)
+        meta.point_step = step
+        assert decode_pointcloud2_xyz(raw, meta) is None
 
     def test_decode_filters_nan(self):
         pts = np.array([
@@ -369,3 +503,30 @@ class TestPointCloud2:
         assert meta is not None
         out = decode_pointcloud2_xyz(cdr + body, meta)
         assert out is None
+
+
+def test_a_cloud_whose_points_were_cut_short_says_so(tmp_path, monkeypatch):
+    """Would catch: half of a cloud drawn as all of it."""
+    from fastapi.testclient import TestClient
+    from mcap.writer import Writer
+
+    from resurrector.dashboard import api
+
+    whole = _build_pointcloud2(np.ones((100, 3), np.float32))
+    path = tmp_path / "cloud.mcap"
+    with open(path, "wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="test")
+        channel = w.register_channel("/points", "cdr", w.register_schema("sensor_msgs/msg/PointCloud2", "", b""))
+        w.add_message(channel, 0, whole, 0)
+        w.add_message(channel, 10**9, whole[:-601], 10**9)
+        w.finish()
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
+    monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+    client = TestClient(api.app, base_url="http://localhost")
+    assert client.post("/api/scan", params={"path": str(tmp_path)}).status_code == 200
+    first, second = (client.get("/api/bags/1/scene/pointcloud", params={
+        "topic": "/points", "t_sec": t, "max_points": 40}).json() for t in (0, 1))
+    assert "warning" not in first and (first["n_points"], first["n_recorded"]) == (34, 100)
+    assert (second["n_points"], second["n_recorded"]) == (25, 50)
+    assert second["warning"] == "This message was cut short: 600 of its 1,200 bytes of points are there"

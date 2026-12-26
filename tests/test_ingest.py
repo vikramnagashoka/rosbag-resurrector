@@ -50,6 +50,20 @@ class TestScanner:
                 h.update(chunk)
         assert results[0].sha256_full == h.hexdigest()
 
+    def test_full_hash_of_a_recording_folder_is_of_every_file(self, tmp_dir):
+        """Would catch: a hash of metadata.yaml alone, the same for two recordings that differ."""
+        import hashlib
+        run = tmp_dir / "run"
+        run.mkdir()
+        files = {"metadata.yaml": b"rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n",
+                 "run_0.db3": b"SQLite format 3\0" + b"a" * 100, "run_1.db3": b"SQLite format 3\0" + b"b" * 100}
+        for name, content in files.items():
+            (run / name).write_bytes(content)
+        [scanned] = scan_path(run, full_hash=True)
+        assert scanned.sha256_full == hashlib.sha256(b"".join(files.values())).hexdigest()
+        (run / "run_1.db3").write_bytes(files["run_1.db3"].replace(b"b", b"c"))
+        assert scan_path(run, full_hash=True)[0].sha256_full != scanned.sha256_full
+
     def test_scan_directory(self, tmp_dir, healthy_bag, short_bag):
         results = scan_path(tmp_dir)
         assert len(results) == 2

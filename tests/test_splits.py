@@ -386,7 +386,7 @@ class TestRandomSplitHonorsExportSettings:
         from resurrector.core.bag_frame import BagFrame
         monkeypatch.setattr("resurrector.core.export.require_export_dependencies", lambda f: None)
         out = tmp_dir / "lr"
-        with pytest.raises(ValueError, match="random split can't write LeRobot"):
+        with pytest.raises(ValueError, match="random split can't write LeRobot.*split_strategy=\"time\" \\(--split-strategy time\\)"):
             split_export(bag_frame=BagFrame(synth_bag), topics=["/camera/rgb"], output=out,
                          split={"a": 0.5, "b": 0.5}, strategy="random", format="lerobot")
         assert not out.exists()

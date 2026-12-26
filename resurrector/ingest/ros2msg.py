@@ -4,8 +4,8 @@ rosbag2 stores each topic's full message definition in the file (schema
 encoding ``ros2msg``: the type's fields, then every type it uses, each after
 a ``MSG: pkg/Type`` line). This module compiles that text into Python
 functions, once per type, so a type with no built-in decoder still comes out
-as typed fields instead of raw bytes. Built-in and user-registered decoders
-keep priority; this is the fallback.
+as typed fields instead of raw bytes. User-registered decoders keep priority,
+and built-in ones where the definition has the fields they read.
 
 Speed comes from code generation: fixed-size fields that sit next to each
 other are read with a single precompiled ``struct`` call, and alignment
@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -227,8 +228,9 @@ class _Gen:
     """
 
     def __init__(self, defs: dict[str, list[_Field]], env: dict, counter: list[int],
-                 mode: str = "nested"):
+                 mode: str = "nested", payload: "tuple[str, str, int] | None" = None):
         self.mode = mode
+        self.payload = payload
         self.path: list[str] = []    # the field being read, from the message down
         self.grows: list[str] = []   # the fields :meth:`note` covers
         self.defs = defs
@@ -359,7 +361,8 @@ class _Gen:
         nodes = []
         for f in fields:
             self.path.append(f.name)
-            nodes.append((f.name, self.field_node(f)))
+            node = self.field_node(f)
+            nodes += zip(self.payload, node[1]) if node[0] == "payload" else [(f.name, node)]
             self.path.pop()
         return ("struct", nodes)
 
@@ -413,6 +416,10 @@ class _Gen:
                 self.unknown()
                 return none
             out = self.fresh("v")
+            if self.payload and self.path == ["data"]:
+                self.lines += [f"{out} = o - {self.payload[2]}", f"o += {count}"]
+                self.unknown()
+                return ("payload", [("scalar", count), ("scalar", out)])
             self.lines.append(f"{out} = b[o:o + {count}]")
             self.lines.append(f"o += {count}")
             self.unknown()
@@ -527,17 +534,45 @@ def _render_nested(node: _Node) -> str:
     return node[1]
 
 
-def _render_row(node: _Node, prefix: str, out: list[str]) -> None:
+def field_column(name: str, own: Collection[str]) -> str:
+    """The column of a message field in a table that has ``own`` columns besides."""
+    # @ cannot occur in a ROS field name.
+    return f"@{name}" if name in own else name
+
+
+def payload_column(name: str, has_msg: bool) -> str:
+    """Reserve timestamp_ns for the log. A real msg field owns its own namespace."""
+    return "msg.timestamp_ns" if name == "timestamp_ns" and not has_msg else field_column(name, ("timestamp_ns",))
+
+
+def column_type(defs: dict[str, list[_Field]], type_name: str, column: str) -> str | None:
+    """The primitive type a definition gives a table column: ``float64`` for a
+    JointState's ``velocity.0``, whether or not a message has one. None for a
+    name no table of the type can have (``velocity``, ``velocity.200``)."""
+    base, parts = type_name, column.split(".")
+    while parts:
+        field = next((f for f in defs.get(base, ()) if f.name == parts[0]), None)
+        if field is None:
+            return None
+        base, parts = field.base, parts[1:]
+        if field.array:
+            most = min(row_list_max(field.name), field.size if field.array == "fixed" else ROW_LIST_MAX)
+            ok = (len(parts) == 1 and parts[0] in map(str, range(most)) and base in _PRIMITIVES and base not in _BLOB)
+            return base if ok else None
+    return base if base not in defs else None
+
+
+def _render_row(node: _Node, prefix: str, out: list[str], has_msg: bool = False) -> None:
     """Statements filling ``row`` the way ``_flatten_dict`` fills it."""
     kind = node[0]
     if kind == "struct":
+        has_msg = not prefix and any(key == "msg" for key, _ in node[1])
         for key, child in node[1]:
             if key.startswith("_"):
                 continue
-            _render_row(child, f"{prefix}.{key}" if prefix else key, out)
+            _render_row(child, f"{prefix}.{key}" if prefix else key, out, has_msg)
     elif kind == "scalar":
-        key = "msg.timestamp_ns" if prefix == "timestamp_ns" else prefix
-        out.append(f"row[{key!r}] = {node[1]}")
+        out.append(f"row[{payload_column(prefix, has_msg)!r}] = {node[1]}")
     elif kind == "list":
         expr, n = node[1], node[2]
         if n is not None:
@@ -609,8 +644,14 @@ _TAIL = (
 _cache: dict[tuple, Any] = {}
 
 
-def compile_decoder(type_name: str, definition: str | bytes) -> Callable[[bytes], dict]:
+def compile_decoder(
+    type_name: str, definition: str | bytes, payload: tuple[str, str, int] | None = None,
+) -> Callable[[bytes], dict]:
     """``f(cdr_bytes) -> dict`` for one message (encapsulation header included).
+
+    ``payload`` is ``(length_key, offset_key, base)``: instead of a copy of
+    the message's ``uint8[] data``, the dict has how long it is and how far
+    from byte ``base`` it starts, which is all a camera frame needs.
 
     Compiled once per (type, definition) and cached. Raises
     :class:`UnsupportedSchema` if the definition can't be decoded; the
@@ -618,7 +659,7 @@ def compile_decoder(type_name: str, definition: str | bytes) -> Callable[[bytes]
     on bytes that don't fit. ``has_fields`` on it is False for a definition
     without fields, whose messages hold nothing (``{}``).
     """
-    return _compiled(type_name, definition)[0]
+    return _compiled(type_name, definition, payload)[0]
 
 
 def compile_row_decoder(type_name: str, definition: str | bytes) -> Callable[..., dict]:
@@ -633,16 +674,16 @@ def compile_row_decoder(type_name: str, definition: str | bytes) -> Callable[...
     return _compiled(type_name, definition)[1]
 
 
-def _compiled(type_name: str, definition: str | bytes) -> tuple[Callable, Callable]:
+def _compiled(type_name: str, definition: str | bytes, payload=None) -> tuple[Callable, Callable]:
     raw = definition if isinstance(definition, bytes) else definition.encode()
-    key = (type_name, raw)
+    key = (type_name, raw, payload)
     hit = _cache.get(key)
     if isinstance(hit, UnsupportedSchema):
         raise hit
     if hit is not None:
         return hit
     try:
-        fns = _compile(type_name, raw.decode("utf-8", "replace"))
+        fns = _compile(type_name, raw.decode("utf-8", "replace"), payload)
     except UnsupportedSchema as exc:
         _cache[key] = exc
         raise
@@ -650,12 +691,12 @@ def _compiled(type_name: str, definition: str | bytes) -> tuple[Callable, Callab
     return fns
 
 
-def _compile(type_name: str, text: str) -> tuple[Callable, Callable]:
+def _compile(type_name: str, text: str, payload=None) -> tuple[Callable, Callable]:
     defs = parse_definitions(type_name, text)
     main = _normalize(type_name)
     env: dict[str, Any] = {"np": np, "unpack_from": struct.unpack_from, "E": CDRDecodeError}
     counter = [0]
-    g = _Gen(defs, env, counter)
+    g = _Gen(defs, env, counter, payload=payload)
     r = _Gen(defs, env, counter, mode="row")
     try:
         # Without fields there is nothing to read, not even the padding byte.

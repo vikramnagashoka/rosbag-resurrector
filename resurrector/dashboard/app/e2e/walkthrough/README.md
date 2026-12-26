@@ -73,7 +73,8 @@ walkthrough here, or says in its Evidence section:
 
 ```bash
 cd resurrector/dashboard/app
-bun --bun run e2e:walkthrough            # all walkthroughs, with video
+# All walkthroughs, with video, or one
+bun --bun run e2e:walkthrough
 bun --bun run e2e:walkthrough -- e2e/walkthrough/library-to-health.spec.ts
 ```
 

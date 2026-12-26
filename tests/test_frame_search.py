@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 import threading
 import time
 import types
 
+import duckdb
 import httpx
 import numpy as np
 import pytest
@@ -27,6 +29,7 @@ from resurrector.cli.main import app as cli
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import ClipModelError
 from resurrector.core.vision import FrameSampler, FrameSearchEngine
+from resurrector.ingest import indexer
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
@@ -267,9 +270,37 @@ class TestSearch:
         assert (out / first["saved_file"]).stat().st_size > 0 and "error" not in first
         assert (first["offset_sec"], first["timestamp_ns"]) == (frames[0].offset_sec, frames[0].timestamp_ns)
         bag.unlink()
-        vision.save_search_results(frames, "red", out)
+        vision.save_search_results(frames, "red", out, overwrite=True)
         for entry in json.loads((out / "results.json").read_text())["results"]:
             assert entry["saved_file"] is None and "bag.mcap" in entry["error"]
+
+    @pytest.mark.parametrize("listed", [True, False], ids=["this version's", "0.9.0's"])
+    def test_a_second_search_is_not_mixed_with_the_first(self, engine, tmp_path, listed):
+        """Would catch: the pictures of two searches in one folder, with a results.json that lists one."""
+        from resurrector.core.exceptions import EarlierExportError
+
+        many, one, out = engine.search("red", top_k=3), engine.search("red", top_k=1), tmp_path / "out"
+        vision.save_search_results(many, "a red box", out)
+        (out / "notes.txt").write_text("mine")
+        if not listed:
+            (out / ".resurrector-export.json").unlink()
+        files = {p.name: p.read_bytes() for p in out.iterdir()}
+        with pytest.raises(EarlierExportError, match="another search"):
+            vision.save_search_results(one, "a person", out)
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == files
+        vision.save_search_results(one, "a person", out, overwrite=True)
+        entries = json.loads((out / "results.json").read_text())["results"]
+        assert sorted(p.name for p in out.glob("*.jpg")) == [e["saved_file"] for e in entries] and len(entries) == 1
+        assert (out / "notes.txt").read_text() == "mine"
+
+    def test_a_results_json_of_yours_stays(self, engine, tmp_path):
+        """Would catch: --save into a project folder replacing its results.json."""
+        from resurrector.core.exceptions import EarlierExportError
+
+        (tmp_path / "results.json").write_text('{"accuracy": 0.9}')
+        with pytest.raises(EarlierExportError):
+            vision.save_search_results(engine.search("red", top_k=1), "red", tmp_path)
+        assert (tmp_path / "results.json").read_text() == '{"accuracy": 0.9}'
 
 
 class TestModel:
@@ -288,6 +319,7 @@ class TestModel:
 
         monkeypatch.setitem(sys.modules, "sentence_transformers",
                             types.SimpleNamespace(SentenceTransformer=SentenceTransformer))
+        monkeypatch.setattr(vision, "_hub_answers", lambda: True)
         return asked, SentenceTransformer
 
     def test_a_cached_model_needs_no_internet(self, loads):
@@ -304,6 +336,32 @@ class TestModel:
         assert loads[0] == ["cache", "download"]
         assert "600 MB" in str(e.value) and "Connect to the internet" in str(e.value)
         assert "huggingface.co'" not in str(e.value) and "\n" not in str(e.value)
+
+    def test_a_hub_that_never_answers_is_asked_for_nothing(self, loads, monkeypatch):
+        """Would catch: 15 minutes of retries, file by file, behind a firewall that drops packets."""
+        loads[1].error = OSError("not in the cache")
+        monkeypatch.setattr(vision, "_hub_answers", lambda: False)
+        with pytest.raises(ClipModelError, match="Connect to the internet"):
+            vision.CLIPEmbedder()._ensure_loaded()
+        assert loads[0] == ["cache"]
+
+    @pytest.mark.parametrize("hub, answers", [("silent", False), ("an error", True), ("nobody there", True), ("offline", True)])
+    def test_whether_the_hub_says_anything(self, monkeypatch, hub, answers):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def refuse():
+                conn, _ = server.accept()
+                conn.recv(1000)
+                conn.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+                conn.close()
+
+            if hub == "an error":
+                threading.Thread(target=refuse, daemon=True).start()
+            port = server.getsockname()[1] if hub != "nobody there" else 1
+            monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(constants=types.SimpleNamespace(
+                HF_HUB_OFFLINE=hub == "offline", ENDPOINT=f"http://127.0.0.1:{port}")))
+            began = time.monotonic()
+            assert vision._hub_answers(within_sec=0.5) == answers
+            assert time.monotonic() - began < 5
 
     def test_one_model_is_kept_between_searches_then_let_go(self, monkeypatch):
         """Would catch: the model loaded again for every dashboard search (2 s and 600 MB
@@ -354,6 +412,28 @@ class TestCommands:
         out = run("index-frames", bag).stdout
         assert out.count("already indexed (") == 2 and "Add --force to index it again" in out
         assert "Indexed 0" not in out
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
+    def test_ctrl_c_stops_and_says_what_is_done(self, run, tmp_path, monkeypatch, interrupt):
+        """Would catch: DuckDB's own exception for Ctrl+C taken for a fault in one bag, and
+        the command going on to the next."""
+        (tmp_path / "bags").mkdir()
+        for name in "abc":
+            write_images(tmp_path / "bags" / f"{name}.mcap",
+                         {"/cam": camera(0.1, 10)})
+        run("scan", tmp_path / "bags")
+        write, calls = indexer._insert_embeddings, []
+
+        def stop_at_b(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise interrupt("INTERRUPT Error: Interrupted!")
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(indexer, "_insert_embeddings", stop_at_b)
+        result = run("index-frames", tmp_path / "bags", exit_code=130)
+        assert "Stopped. Indexed 1 frames from 1 of 3 bag(s); run it again for the rest." in result.output
+        assert "Error" not in result.output and len(calls) == 2
 
     def test_bags_with_nothing_to_index(self, run, tmp_path):
         """Would catch: exit 0 and "Indexed 0 frames" for a camera that recorded nothing."""

@@ -30,7 +30,7 @@ from resurrector.core.bag_frame import BagFrame, _rows_to_frame
 from resurrector.core.exceptions import DamagedBagError, UnreadableBagError
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.parser import (
-    _DECODER_REGISTRY, flatten_into, get_image_array, parse_bag,
+    _DECODER_REGISTRY, flatten_into, get_compressed_image_array, get_image_array, parse_bag,
 )
 from resurrector.ingest.ros2msg import (
     CDRDecodeError, UnsupportedSchema, compile_decoder, compile_row_decoder,
@@ -165,6 +165,158 @@ class TestBuiltinDecoders:
         assert [(m["ns"], m["id"], m["type"]) for m in got] == [("contacts", 1, 2), ("b", 7, 1), ("", 9, 3)]
         assert got[0]["position"] == [1.0, 2.0, 3.0] and got[0]["text"] == "a"
         assert got[1]["frame_id"] == "world_frame" and got[1]["position"] == [-1.0, 0.5, 0.0]
+
+
+def _plain(value):
+    """A decoded message without its offsets into the raw bytes, and with lists for arrays."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items() if not k.endswith("_offset")}
+    if isinstance(value, (list, np.ndarray)):
+        return [_plain(v) for v in value]
+    return value
+
+
+_XYZ, _H = {"x": 1.5, "y": -2.5, "z": 3.5}, _header("camera_rgb1")
+
+
+class TestTheBagsOwnVersionOfAType:
+    """Would catch: a field that the bag's definition adds to a type with a
+    built-in decoder lost without a word, or, when it is not the last one,
+    every field after it misread."""
+
+    MESSAGES = {
+        "sensor_msgs/msg/Imu": {
+            "header": _H, "orientation": {**_XYZ, "w": 0.5}, "orientation_covariance": [0.25] * 9, "angular_velocity": _XYZ,
+            "angular_velocity_covariance": [0.5] * 9, "linear_acceleration": _XYZ, "linear_acceleration_covariance": [1.0] * 9},
+        "sensor_msgs/msg/JointState": {"header": _H, "name": ["a", "bcd"], "position": [1.0, 2.0], "velocity": [], "effort": [5.0]},
+        "sensor_msgs/msg/LaserScan": {
+            "header": _H, "angle_min": 0.0, "angle_max": 1.0, "angle_increment": 0.5, "time_increment": 0.25, "scan_time": 0.125,
+            "range_min": 0.5, "range_max": 9.0, "ranges": [1.0, 2.0, 3.0], "intensities": [4.0]},
+        "sensor_msgs/msg/Image": {"header": _H, "height": 2, "width": 3, "encoding": "mono8", "is_bigendian": 0, "step": 3,
+                                  "data": b"abcdef"},
+        "sensor_msgs/msg/CompressedImage": {"header": _H, "format": "png", "data": b""},  # a PNG, below
+        "sensor_msgs/msg/PointCloud2": {
+            "header": _H, "height": 1, "width": 2, "fields": [{"name": "x", "offset": 0, "datatype": 7, "count": 1}],
+            "is_bigendian": False, "point_step": 4, "row_step": 8, "data": b"01234567", "is_dense": False},
+        "tf2_msgs/msg/TFMessage": {"transforms": [
+            {"header": _H, "child_frame_id": child, "transform": {"translation": _XYZ, "rotation": {**_XYZ, "w": 0.5}}}
+            for child in ("lidar", "wheel_left")]},
+        "visualization_msgs/msg/MarkerArray": {"markers": [
+            {"header": _H, "ns": "n", "id": i, "type": 4, "pose": {"position": _XYZ}, "scale": _XYZ, "text": "t",
+             "points": [_XYZ, _XYZ][:i], "colors": [{"r": 1.0, "g": 0.5, "b": 0.0, "a": 0.25}] * i,
+             "mesh_use_embedded_materials": True} for i in (1, 2)]},
+    }
+    INSIDE = {"tf2_msgs/msg/TFMessage": "geometry_msgs/TransformStamped",
+              "visualization_msgs/msg/MarkerArray": "visualization_msgs/Marker"}
+    NOT_IN_HUMBLE = ("texture_resource", "texture", "uv_coordinates", "mesh_file")
+
+    def pair(self, path, type_name, where, headless=False, inner=True):
+        """A bag with one message on /ours, as ROS defines the type, and the
+        same with ``float32 extra`` added on /own: in the transform or the
+        marker, or beside their list if not ``inner``."""
+        from PIL import Image
+
+        text = DEFINITIONS[type_name]
+        text = "\n".join(line for line in text.splitlines() if line.split()[1:2] not in [[f] for f in self.NOT_IN_HUMBLE])
+        blocks = text.split("=" * 80 + "\n")
+        inside = self.INSIDE.get(type_name) if inner else None
+        k = next(i for i, b in enumerate(blocks) if b.startswith(f"MSG: {inside}")) if inside else 0
+        lines = blocks[k].splitlines()
+        fields = [i for i, line in enumerate(lines) if line and not line.startswith("MSG:") and "=" not in line]
+        at = {"first": fields[0], "middle": fields[len(fields) // 2], "last": fields[-1] + 1}[where]
+        own = [*blocks[:k], "\n".join([*lines[:at], "float32 extra", *lines[at:]]) + "\n", *blocks[k + 1:]]
+        message = dict(self.MESSAGES[type_name])
+        if type_name.endswith("CompressedImage"):
+            png = io.BytesIO()
+            Image.fromarray(np.arange(6, dtype=np.uint8).reshape(2, 3)).save(png, "PNG")
+            message["data"] = png.getvalue()
+        more = {**message, "extra": 7.5}
+        if inside:
+            [(items, each)] = message.items()
+            more = {items: [{**m, "extra": 7.5} for m in each]}
+        with open(path, "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            for topic, definition, m in (("/ours", text, message), ("/own", ("=" * 80 + "\n").join(own), more)):
+                payload = _cdr(type_name, m, definition)
+                if headless:
+                    definition = definition.split("=" * 80)[0]
+                schema = w.register_schema(type_name, "ros2msg", definition.encode())
+                w.add_message(w.register_channel(topic, "cdr", schema), T0, payload, T0)
+            w.finish()
+        return path
+
+    @pytest.mark.parametrize("where", ["first", "middle", "last"])
+    @pytest.mark.parametrize("type_name", MESSAGES)
+    def test_has_the_same_values_and_the_field_it_adds(self, tmp_path, type_name, where):
+        bag = self.pair(tmp_path / "b.mcap", type_name, where)
+        ours, own = (next(parse_bag(bag).read_messages([t])) for t in ("/ours", "/own"))
+        want = _plain(ours.data)
+        for m in want.get("transforms") or want.get("markers") or [want]:
+            m["extra"] = 7.5
+        assert _plain(own.data) == want
+        for pixels in (get_image_array, get_compressed_image_array):
+            if (a := pixels(ours)) is not None:
+                assert a.size == 6 and np.array_equal(a, pixels(own))
+        if type_name not in self.INSIDE:
+            tables = [BagFrame(bag)[t].to_polars() for t in ("/ours", "/own")]
+            assert tables[1]["extra"].to_list() == [7.5]
+            assert tables[1].select(tables[0].columns).rows() == tables[0].rows()
+
+    @pytest.mark.parametrize("where", ["first", "last"])
+    @pytest.mark.parametrize("type_name", INSIDE)
+    def test_has_the_field_it_adds_beside_the_list(self, tmp_path, type_name, where):
+        """Would catch: a TFMessage with ``uint32 session`` read without it, and never named."""
+        bag = self.pair(tmp_path / "b.mcap", type_name, where, inner=False)
+        ours, own = (next(parse_bag(bag).read_messages([t])).data for t in ("/ours", "/own"))
+        assert _plain(own) == {**_plain(ours), "extra": 7.5}
+        if "transforms" in own:  # a contract said a frame that every message has wasn't there
+            from resurrector.core.contract import _discover_tf_frames
+
+            parser = parse_bag(bag)
+            parser_tf = type("OneTopic", (), {"read_messages": lambda _, topics: parser.read_messages(["/own"])})()
+            assert _discover_tf_frames(parser_tf) == {_H["frame_id"], "lidar", "wheel_left"}
+        assert BagFrame(bag)["/own"].to_polars()["extra"].to_list() == [7.5]
+
+    def test_a_definition_that_lacks_a_field(self, tmp_path):
+        """Would catch: every message failing with ``'w'`` for a reason, though the bag's own definition decodes it."""
+        from resurrector.core.contract import _discover_tf_frames
+
+        lacks = {"tf2_msgs/msg/TFMessage": ("float64 w 1", "transforms"),
+                 "visualization_msgs/msg/MarkerArray": ("builtin_interfaces/Duration lifetime", "markers")}
+        with open(tmp_path / "b.mcap", "wb") as f:
+            w = Writer(f)
+            w.start(profile="ros2")
+            for topic, (name, (field, key)) in zip(("/tf", "/m"), lacks.items()):
+                definition = "\n".join(line for line in DEFINITIONS[name].splitlines() if not line.startswith(field))
+                assert definition != DEFINITIONS[name].rstrip("\n")
+                [items] = self.MESSAGES[name].values()
+                payload = _cdr(name, {key: [{k: v for k, v in m.items()} for m in items]}, definition)
+                w.add_message(w.register_channel(topic, "cdr", w.register_schema(name, "ros2msg", definition.encode())), T0, payload, T0)
+            w.finish()
+        parser = parse_bag(tmp_path / "b.mcap")
+        tf, m = (next(parser.read_messages([t])).data for t in ("/tf", "/m"))
+        assert [t["child_frame_id"] for t in tf["transforms"]] == ["lidar", "wheel_left"] and tf["_count"] == 2
+        assert tf["transforms"][0]["transform"]["rotation"] == _XYZ
+        assert [x["id"] for x in m["markers"]] == [1, 2] and "lifetime" not in m["markers"][0]
+        assert _discover_tf_frames(parser) == {_H["frame_id"], "lidar", "wheel_left"}
+
+    @pytest.mark.parametrize("type_name", list(MESSAGES)[:6])
+    def test_when_the_definitions_it_uses_are_left_out(self, tmp_path, type_name):
+        bag = self.pair(tmp_path / "b.mcap", type_name, "middle", headless=True)
+        assert next(parse_bag(bag).read_messages(["/own"])).data["extra"] == 7.5
+
+    def test_a_newer_marker_keeps_what_ros_added_to_it(self, tmp_path):
+        marker = {"header": _H, "id": 1, "texture_resource": "package://a.png", "uv_coordinates": [{"u": 0.5, "v": 1.0}]}
+        path = _write_bag(tmp_path / "m.mcap", [("/m", "visualization_msgs/msg/MarkerArray", {"markers": [marker]})])
+        [got] = next(parse_bag(path).read_messages()).data["markers"]
+        assert got["id"] == 1 and got["texture_resource"] == "package://a.png" and got["uv_coordinates"] == [{"u": 0.5, "v": 1.0}]
+
+    def test_a_time_before_1970(self):
+        """Would catch: header.stamp -1 s read as 4,294,967,295 by the built-in decoders."""
+        for type_name in ("sensor_msgs/msg/Imu", "sensor_msgs/msg/JointState", "sensor_msgs/msg/Image"):
+            message = {**self.MESSAGES[type_name], "header": _header("a", sec=-1)}
+            assert _DECODER_REGISTRY[type_name](_cdr(type_name, message))["header"]["stamp_sec"] == -1
 
 
 # A definition that exercises every construct the schema compiler handles.
@@ -612,6 +764,35 @@ class TestPrefixReads:
         path = self._camera_bag(tmp_path / "cam.mcap")
         (chunk,) = list(BagFrame(path)["/cam"].iter_chunks())
         assert chunk.equals(self._reference_frame(path, "/cam"))
+
+    @pytest.mark.parametrize("compression", [CompressionType.NONE, CompressionType.ZSTD])
+    def test_point_cloud_rows_have_the_stamp_and_is_dense(self, tmp_path, compression):
+        """Would catch: a table without either, though is_dense=False is what says points can be NaN."""
+        clouds = [("/points", "sensor_msgs/msg/PointCloud2", {
+            "header": _header("lidar", sec=i), "height": 1, "width": n, "fields": [
+                {"name": axis, "offset": 4 * k, "datatype": 7, "count": 1} for k, axis in enumerate("xyz")],
+            "is_bigendian": False, "point_step": 12, "row_step": 12 * n, "data": b"\1" * (12 * n), "is_dense": i % 2 == 0,
+        }) for i, n in enumerate([20_000, 20_000, 5, 5, 0, 0])]  # 240 KB is past the prefix, 60 bytes aren't
+        path = _write_bag(tmp_path / "pc.mcap", clouds, compression=compression)
+        (chunk,) = list(BagFrame(path)["/points"].iter_chunks())
+        assert chunk["is_dense"].to_list() == [True, False] * 3
+        assert chunk["header.stamp_sec"].to_list() == list(range(6)) and set(chunk["header.stamp_nsec"]) == {345}
+        assert chunk.equals(self._reference_frame(path, "/points"))
+
+    @pytest.mark.parametrize("n", [5, 20_000], ids=["read whole", "read to the prefix"])
+    def test_a_point_cloud_cut_short_has_no_is_dense(self, tmp_path, n):
+        """Would catch: the first byte of the next record read as is_dense."""
+        kind = "sensor_msgs/msg/PointCloud2"
+        whole = _cdr(kind, {**TestTheBagsOwnVersionOfAType.MESSAGES[kind], "data": b"\1" * 4 * n, "is_dense": True})
+        with open(tmp_path / "pc.mcap", "wb") as f:
+            w = Writer(f, compression=CompressionType.NONE)
+            w.start()
+            channel = w.register_channel("/pc", "cdr", w.register_schema(kind, "ros2msg", DEFINITIONS[kind].encode()))
+            for i, payload in enumerate((whole, whole[:-1], whole[:-9])):
+                w.add_message(channel, T0 + i, payload, T0 + i)
+            w.finish()
+        assert BagFrame(tmp_path / "pc.mcap")["/pc"].to_polars()["is_dense"].to_list() == [True, None, None]
+        assert [m.data["is_dense"] for m in BagFrame(tmp_path / "pc.mcap")["/pc"].iter_messages()] == [True, None, None]
 
     def test_sizes_without_reading_payloads(self, tmp_path):
         path = self._camera_bag(tmp_path / "cam.mcap")

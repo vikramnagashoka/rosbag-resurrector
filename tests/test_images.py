@@ -7,6 +7,7 @@ missing frame shows up as a wrong colour in a known place.
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import os
@@ -110,6 +111,60 @@ class TestColour:
         frame = one(tmp_path, encoding, *pack(encoding, big=big), big=int(big))
         assert frame.dtype == np.uint16 and np.array_equal(frame[..., :3], scene().astype(np.uint16) * 257)
 
+    @pytest.mark.parametrize("encoding", ["rgb16", "bgr16", "rgba16", "bgra16", "bayer_rggb16"])
+    @pytest.mark.parametrize("consumer", ["png", "jpeg", "video", "get_frame", "dashboard", "report", "search"])
+    @pytest.mark.parametrize("bits", [12, 16])
+    def test_sixteen_bit_colour_looks_as_recorded_everywhere(self, tmp_path, monkeypatch, encoding, consumer, bits):
+        """Would catch: (200, 30, 60) shown as (255, 1, 45), its range
+        stretched, and a 12-bit camera's PNG almost black."""
+        from PIL import Image
+
+        want = np.array([200, 30, 60])
+        colour = np.tile(want.astype("<u2") * (257 if bits == 16 else 16), (H, W, 1))
+        if encoding.startswith("bayer"):
+            data = np.empty((H, W), "<u2")
+            for i, channel in enumerate((0, 1, 1, 2)):
+                data[i // 2::2, i % 2::2] = colour[i // 2::2, i % 2::2, channel]
+        else:
+            data = colour if encoding.startswith("rgb") else colour[..., ::-1]
+            if "a" in encoding:
+                data = np.dstack([data, np.full((H, W), 2 ** bits - 1, "<u2")])
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "i.db"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        bag = write_images(tmp_path / "c.mcap", {"/cam": [raw_msg(encoding, data.tobytes(), data.nbytes // H)] * 5})
+        view, ex = BagFrame(bag)["/cam"], Exporter()
+        if consumer == "video":
+            cv2 = pytest.importorskip("cv2")
+            got = cv2.VideoCapture(str(ex.export_video(view, tmp_path / "v.mp4"))).read()[1][..., ::-1]
+        else:
+            if consumer in ("png", "jpeg"):
+                file = next(ex.export_frames(view, tmp_path / "o", format=consumer).glob("frame_000000.*"))
+            elif consumer == "get_frame":
+                from resurrector.agent import tools
+
+                file = tools.call("get_frame", {"bag": str(bag), "topic": "/cam", "time_sec": 0.1},
+                                  tools.make_context(tmp_path / "out"))["path"]
+            elif consumer == "dashboard":
+                from fastapi.testclient import TestClient
+
+                from resurrector.dashboard.api import app
+
+                client = TestClient(app)
+                client.post("/api/scan", params={"path": str(tmp_path)})
+                [listed] = client.get("/api/bags").json()
+                file = io.BytesIO(client.get(f"/api/bags/{listed['id']}/topics/cam/frame/1").content)
+            elif consumer == "report":
+                from resurrector.core.report import build_incident_report
+
+                file = io.BytesIO(base64.b64decode(
+                    build_incident_report(bag, 0.0, 0.4)["thumbnail"].partition("base64,")[2]))
+            else:
+                from resurrector.core.vision import FrameSearchResult, _save_frame
+
+                _save_frame(FrameSearchResult(1, str(bag), "/cam", T0, 1.0, 0), file := tmp_path / "s.jpg")
+            got = np.asarray(Image.open(file))
+        assert np.abs(got[H // 2, W // 2, :3].astype(int) - want).max() <= (12 if consumer == "video" else 3)
+
     @pytest.mark.parametrize("name, order", [("yuv422", "UYVY"), ("uyvy", "UYVY"), ("yuv422_yuy2", "YUY2"), ("yuyv", "YUY2")])
     def test_yuv422_matches_opencv(self, tmp_path, name, order):
         cv2 = pytest.importorskip("cv2")
@@ -167,6 +222,13 @@ class TestDepthAndGray:
         assert out[0].tolist() == [0, 0, 0] and out[1].tolist() == [1, 128, 255]
         assert images.to_display(np.zeros((2, 2), np.uint16)).max() == 0
 
+    @pytest.mark.parametrize("dtype, value", [(np.uint16, 1500), (np.float32, 0.4), (np.float64, -2.0)])
+    def test_a_flat_wall_is_gray_not_black(self, dtype, value):
+        """Would catch: every reading at 1 of 255, as black as a frame without one."""
+        frame = np.full((2, 3), value, dtype)
+        frame[0, 0] = 0  # no reading
+        assert images.to_display(frame).tolist() == [[0, 128, 128], [128, 128, 128]]
+
     def test_compressed_depth(self, tmp_path):
         from PIL import Image
         mm = (np.arange(H * W).reshape(H, W) + 500).astype(np.uint16)
@@ -200,7 +262,7 @@ class TestWhatCantBeRead:
         good, cut = raw_msg("rgb8", data, step), raw_msg("rgb8", data[:-100], step)
         bag = write_images(tmp_path / "d.mcap", {"/cam": [good, cut, good, cut]})
         assert len(list(BagFrame(bag)["/cam"].iter_images())) == 2
-        assert f"2 frame(s) on /cam couldn't be decoded and were skipped (first at {T0 + 10**8})" in caplog.text
+        assert "2 frame(s) on /cam couldn't be decoded and were skipped (first at 0.100 s of the bag)" in caplog.text
         assert "fewer bytes than the image size needs" in caplog.text
 
     def test_a_compressed_frame_that_is_no_picture_says_so(self, tmp_path, caplog):
@@ -210,7 +272,7 @@ class TestWhatCantBeRead:
         bag = write_images(tmp_path / "d.mcap", {"/cam": msgs}, kind="sensor_msgs/msg/CompressedImage")
         [(_, frame)] = BagFrame(bag)["/cam"].iter_images()
         assert np.array_equal(frame, scene())
-        assert f"1 frame(s) on /cam couldn't be decoded and were skipped (first at {T0}): " in caplog.text
+        assert "1 frame(s) on /cam couldn't be decoded and were skipped (first at 0.000 s of the bag): " in caplog.text
         assert "not a whole JPEG or PNG picture; their format says 'jxl'" in caplog.text
 
     @pytest.mark.parametrize("fmt", ["h264", "H.265", "hevc", "av1", "libx264", "bgr8; hevc_nvenc", "libsvtav1"])
@@ -289,6 +351,52 @@ class TestExportFrames:
         n, _, frame = probe(ex.export_video(bf["/depth"], tmp_path / "c.mp4"))
         assert n == 20 and frame[20, -1].mean() - frame[20, 0].mean() > 200
 
+    @pytest.mark.parametrize("hz, plays", [(1 / 1800, 0.002), (1e6, 65_535)], ids=["every-30-minutes", "burst"])
+    @pytest.mark.parametrize("site", ["python", "cli", "trim", "clip"])
+    def test_a_rate_no_video_can_have(self, tmp_path, caplog, site, hz, plays):
+        """Would catch: a camera that takes a picture now and then failing with
+        'Give the file an .mp4 name' for a file called .mp4."""
+        cv2 = pytest.importorskip("cv2")
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+        from resurrector.core.trim import trim_to_format
+        from resurrector.core.vision import ClipSearchResult, _save_clip
+
+        bag, out = write_images(tmp_path / "slow.mcap", {"/cam": [raw_msg("bgr8", *pack("bgr8"))] * 3}, hz), tmp_path / "o.mp4"
+        bf = BagFrame(bag)
+        if site == "python":
+            Exporter().export_video(bf["/cam"], out)
+        elif site == "cli":
+            r = CliRunner().invoke(app, ["export-frames", str(bag), "-t", "/cam", "--video", "-o", str(out)])
+            assert r.exit_code == 0, r.output
+        elif site == "trim":
+            trim_to_format(bag, out, 0, bf.duration_sec, ["/cam"], format="mp4")
+        else:
+            last = T0 + int(bf.duration_sec * 1e9)
+            _save_clip(ClipSearchResult(1, str(bag), "/cam", T0, last, 1.0, 1.0, 3, bag_start_ns=T0), out)
+        v = cv2.VideoCapture(str(next(tmp_path.rglob("*.mp4"))))
+        assert v.get(cv2.CAP_PROP_FRAME_COUNT) == 3
+        assert v.get(cv2.CAP_PROP_FPS) == pytest.approx(plays, rel=0.01)
+        assert "which no video can have" in caplog.text
+
+    @pytest.mark.parametrize("size, fps, codec, name, why", [
+        ((48, 64), 70_000, "mp4v", "v.mp4", "Set a rate from 0.002 to 65535"),
+        ((2, 8192), 10, "mp4v", "v.mp4", "A side can have 2 to 8190 pixels"),
+        ((1, 64), 10, "mp4v", "v.mp4", "A side can have 2 to 8190 pixels"),
+        ((48, 64), 10, "zzzz", "v.mp4", "Choose another codec"),
+        ((48, 64), 10, "mp4v", "v.nope", "Give the file an .mp4 name"),
+    ], ids=["rate", "wide", "flat", "codec", "name"])
+    def test_why_a_video_cannot_be_written(self, tmp_path, size, fps, codec, name, why):
+        """Would catch: every refusal by OpenCV put down to the file's name."""
+        pytest.importorskip("cv2")
+        h, w = size
+        bag = write_images(tmp_path / "b.mcap", {"/cam": [raw_msg("mono8", bytes(h * w), w, h=h, w=w)] * 2})
+        with pytest.raises(ValueError) as e:
+            Exporter().export_video(BagFrame(bag)["/cam"], tmp_path / name, fps=fps, codec=codec)
+        assert f"{w}x{h} pixels at {fps:g} frames" in str(e.value) and str(e.value).endswith(".")
+        assert why in str(e.value) and not (tmp_path / name).exists()
+
     def test_failed_video_leaves_nothing(self, cameras, tmp_path):
         pytest.importorskip("cv2")
         view = BagFrame(cameras)["/cam"]
@@ -332,6 +440,36 @@ class TestCli:
     def test_a_video_codec(self, tmp_path):
         r = self.run(video(tmp_path / "v.mcap"), "-t", "/cam", "-o", tmp_path / "g")
         assert r.exit_code == 1 and "encoded 'h264', a video codec" in r.output and not (tmp_path / "g").exists()
+
+
+@pytest.mark.parametrize("output", ["png", "jpeg", "video"])
+@pytest.mark.parametrize("encoding, shown, beside", [
+    ("rgba16", (1000, 2000, 3000), 65535), ("bgra16", (3000, 2000, 1000), 65535),
+    ("16UC2", (1000,), 60000), ("32FC2", (1.0,), 900.0),
+])
+def test_a_channel_the_picture_leaves_out_does_not_set_its_brightness(tmp_path, encoding, shown, beside, output):
+    """Would catch: a 12-bit camera with a 16-bit alpha exported almost black."""
+    kind = "<f4" if encoding == "32FC2" else "<u2"
+
+    def camera(name: str, last: float) -> list[bytes]:
+        frames = []
+        for brighter in (1, 1, 1.25, 1.25, 1.25):
+            pixel = np.array([*(v * brighter for v in shown), last], kind)
+            data = np.tile(pixel, (H, W, 1))
+            frames.append(raw_msg(encoding, data.tobytes(), data.nbytes // H))
+        return frames
+
+    bag = BagFrame(write_images(tmp_path / "c.mcap", {"/a": camera("/a", beside), "/b": camera("/b", shown[0])}))
+    pictures = []
+    for topic in ("/a", "/b"):  # the same picture, with an odd last channel and an ordinary one
+        if output == "video":
+            cv2 = pytest.importorskip("cv2")
+            film = cv2.VideoCapture(str(Exporter().export_video(bag[topic], tmp_path / f"{topic[1:]}.mp4")))
+            pictures.append([film.read()[1] for _ in range(5)][-1])
+        else:
+            out = Exporter().export_frames(bag[topic], tmp_path / topic[1:], format=output)
+            pictures.append(np.array(Image.open(next(out.glob("frame_000004.*")))))
+    assert np.array_equal(*pictures) and pictures[0].max() > 200  # the last frames are the bright ones
 
 
 def test_dashboard_and_agent_frames_show_the_right_colours(cameras, tmp_path, monkeypatch):

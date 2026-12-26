@@ -59,7 +59,7 @@ fpm \
     -t deb \
     -n rosbag-resurrector \
     -v "$DEB_VERSION" \
-    --description "RosBag Resurrector — pandas-like analysis for robotics bag files. Includes health checks, multi-stream sync, ML export, semantic search, and WebSocket bridge." \
+    --description "RosBag Resurrector — pandas-like analysis for robotics bag files. Includes health checks, multi-stream sync, export, and a WebSocket bridge that plays recordings. The optional extras (frame search, pictures and videos, LeRobot, Zarr) and the live bridge need the pip install." \
     --url "https://github.com/vikramnagashoka/rosbag-resurrector" \
     --maintainer "RosBag Resurrector Contributors" \
     --license "MIT" \

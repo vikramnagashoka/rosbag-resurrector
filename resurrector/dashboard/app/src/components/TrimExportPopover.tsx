@@ -6,10 +6,13 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 import AllOrNone from './AllOrNone'
-import { timeDigits } from '../lib/format'
+import { hoverDigits, timeDigits } from '../lib/format'
+import { NO_FOLDER } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
 import { useExport, useExportFolder } from '../lib/useExport'
+import { useSystemPaths } from '../lib/useSystemPaths'
 import ExportFailure, { CLASSIC_EXPORT_FAILURE_STYLE } from './ExportFailure'
+import { NumberField } from './NumberField'
 import ExportLeftovers, { CLASSIC_LEFTOVERS_STYLE } from './ExportLeftovers'
 
 interface Props {
@@ -51,7 +54,7 @@ function fitPath(path: string, ending: string | null): string {
 }
 
 function pathProblem(path: string, format: FormatStr, oneFile: boolean): string | null {
-  if (!path.trim()) return oneFile ? 'Enter a file name.' : 'Enter an output folder.'
+  if (!path.trim()) return oneFile ? 'Enter a file name.' : NO_FOLDER
   const isFolder = /[/\\]\s*$/.test(path)
   return isFolder && (format === 'mcap' || format === 'mp4') ? 'That’s a folder. Add a file name.' : null
 }
@@ -104,6 +107,7 @@ export default function TrimExportPopover({
   const oneFile = format === 'mcap' || format === 'mp4' || topics.length === 1
   const ending = oneFile ? ENDING[format] : null
   const folder = useExportFolder(bagId)
+  const allowed = useSystemPaths()?.allowed_roots.join(', ')
   const digits = timeDigits(end - start)
   const what = oneFile && format !== 'mcap' && topics.length === 1
     ? topics[0].replace(/^\//, '').replace(/[^\w.-]+/g, '_') : 'trim'
@@ -181,7 +185,7 @@ export default function TrimExportPopover({
         <p style={{ color: '#8b949e', fontSize: 13, marginBottom: 12 }}>
           Window:{' '}
           <strong style={{ color: '#e1e4e8' }}>
-            {(end - start).toFixed(3)}s
+            {(end - start).toFixed(hoverDigits(end - start))}s
           </strong>
           , in seconds from the bag's start
         </p>
@@ -189,23 +193,21 @@ export default function TrimExportPopover({
         <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
           <label style={{ flex: 1 }}>
             <span style={{ fontSize: 13, color: '#8b949e' }}>Start (sec)</span>
-            <input
-              type="number"
+            <NumberField
               value={start}
               step={0.05}
               min={0}
-              onChange={e => setStart(Number(e.target.value))}
+              onValue={setStart}
               style={{ ...inputStyle, width: '100%', marginTop: 4 }}
             />
           </label>
           <label style={{ flex: 1 }}>
             <span style={{ fontSize: 13, color: '#8b949e' }}>End (sec)</span>
-            <input
-              type="number"
+            <NumberField
               value={end}
               step={0.05}
               min={0}
-              onChange={e => setEnd(Number(e.target.value))}
+              onValue={setEnd}
               style={{ ...inputStyle, width: '100%', marginTop: 4 }}
             />
           </label>
@@ -244,12 +246,13 @@ export default function TrimExportPopover({
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            gap: 12,
             marginBottom: 12,
             fontSize: 11,
             color: '#8b949e',
           }}
         >
-          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', flexShrink: 0 }}>
             <input
               type="checkbox"
               checked={rememberDir}
@@ -267,9 +270,12 @@ export default function TrimExportPopover({
             />
             Remember this directory
           </label>
-          <span title="Backend allows writes under your home dir, the OS temp dir, and the dashboard's working directory. Set RESURRECTOR_ALLOWED_ROOTS to broaden.">
-            allowed: $HOME, $TMP, dashboard cwd
-          </span>
+          {allowed && (
+            <span title={`The dashboard may write in: ${allowed}`}
+              style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              allowed: {allowed}
+            </span>
+          )}
         </div>
 
         <div style={{ marginBottom: 16 }}>

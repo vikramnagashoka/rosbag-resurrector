@@ -180,6 +180,7 @@ def split_export(
             manifest, skipped = _split_export_time(
                 bag_frame, topics, folder, split, windows, format=format, name=output.name, sync=sync,
                 sync_method=sync_method, downsample_hz=downsample_hz, task=task, action_topics=action_topics,
+                about=about,
             )
         else:
             manifest, skipped = _split_export_random(
@@ -187,7 +188,7 @@ def split_export(
                 format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
             )
         about["skipped_topics"] = skipped
-        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
+        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         _write_manifest(folder, manifest)
     logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
     return output
@@ -206,7 +207,7 @@ def check_strategy(strategy: str, format: str) -> None:
         raise ValueError(
             f"A random split can't write {label} datasets: each episode is a "
             f"contiguous run of frames, and a random split scatters them. "
-            f"Use --split-strategy time."
+            f"Use split_strategy=\"time\" (--split-strategy time)."
         )
 
 
@@ -360,12 +361,17 @@ def _time_windows(
     bag_frame: "BagFrame", split: dict[str, float],
 ) -> list[tuple[str, float, float, "BagFrame"]]:
     """``(split, start_sec, end_sec, its slice of the bag)`` in order."""
+    from resurrector.core.bag_frame import TimeslicedBagFrame
+
     boundaries = _cumulative_time_boundaries(split, bag_frame.duration_sec)
     windows, start_sec = [], 0.0
     for i, (name, end_sec) in enumerate(boundaries):
-        # A slice leaves out the message at its end, so the last split is open.
+        # time_slice treats a cut at the bag's duration as inclusive. An
+        # intermediate cut can round to that same nanosecond (or every cut
+        # can be zero). Keep it strictly exclusive until the final split.
         last = i == len(boundaries) - 1
-        windows.append((name, start_sec, end_sec, bag_frame.time_slice(start_sec, None if last else end_sec)))
+        part = TimeslicedBagFrame(bag_frame, start_sec, None if last else end_sec)
+        windows.append((name, start_sec, end_sec, part))
         start_sec = end_sec
     return windows
 

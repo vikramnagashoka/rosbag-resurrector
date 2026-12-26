@@ -10,6 +10,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { api, Annotation, ApiError } from '../api'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { secText } from '../lib/format'
 
 interface Props {
   bagId: number
@@ -159,6 +160,8 @@ export default function BookmarksPanel({
             <div
               key={a.id}
               data-bookmark={a.id}
+              title={a.in_recording ? undefined
+                : 'Its time is outside what this file holds now, so there is nothing to show. The file was probably recorded again.'}
               tabIndex={-1}
               style={{
                 borderLeft: '3px solid #f85149',
@@ -172,6 +175,7 @@ export default function BookmarksPanel({
             >
               <button
                 onClick={() => onJump?.(a)}
+                disabled={!a.in_recording}
                 style={{
                   display: 'block',
                   width: '100%',
@@ -179,13 +183,17 @@ export default function BookmarksPanel({
                   border: 'none',
                   padding: '6px 8px',
                   textAlign: 'left',
-                  cursor: 'pointer',
+                  cursor: a.in_recording ? 'pointer' : 'default',
                   overflowWrap: 'anywhere',
                 }}
               >
-                <div style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
-                  t={a.t_sec.toFixed(3)}s
-                </div>
+                {a.in_recording ? (
+                  <div style={{ color: '#f85149', fontSize: 11, fontFamily: 'monospace' }}>
+                    t={secText(a.t_sec, 3)}s
+                  </div>
+                ) : (
+                  <div style={{ color: '#8b949e', fontSize: 11 }}>Not in this recording</div>
+                )}
                 <div style={{ fontSize: 12, color: '#e1e4e8', marginTop: 2 }}>
                   {a.text}
                 </div>

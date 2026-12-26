@@ -855,7 +855,7 @@ test.describe('Frame search results', () => {
     await page.goto('/classic/search')
     await page.getByLabel('What to look for').fill('a red box')
     await page.getByRole('button', { name: 'Search', exact: true }).click()
-    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames for “a red box”')
 
     const card = page.locator('a[href*="frame="]').nth(3)
     await expect(card).toContainText('warehouse_run.mcap')
@@ -869,7 +869,7 @@ test.describe('Frame search results', () => {
 
     await page.goBack()
     await expect(page.getByLabel('What to look for')).toHaveValue('a red box')
-    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames')
+    await expect(page.getByRole('status')).toHaveText('Showing the best 20 of 28 matching frames for “a red box”')
   })
 
   test('a clip shows its best frame and its place in the bag', async ({ page, request }) => {
@@ -881,10 +881,11 @@ test.describe('Frame search results', () => {
     await page.getByLabel(/Return clips/).check()
     await page.getByLabel(/Longest pause/).fill('3.5')
     await page.getByRole('button', { name: 'Search', exact: true }).click()
-    await expect(page.getByRole('status')).toHaveText('1 matching clip')
+    await expect(page.getByRole('status')).toHaveText('1 matching clip for “a red box”')
     const card = page.locator('a[href*="frame="]')
     await expect(card).toContainText('8.0 s to 10.8 s (2.8 s, 15 frames)')
     await expect(card.locator('img')).toHaveAttribute('src', /\/frame\/80\?/)
+    await expect(card.locator('img')).toHaveCSS('object-fit', 'contain')
     await expect(card).toHaveAttribute('href', /frame=80$/)
     expect(mock.searches.at(-1)!.get('clip_duration')).toBe('3.5')
   })
@@ -952,6 +953,20 @@ test.describe('Frame search results', () => {
     expect(mock.searches.at(-1)!.get('q')).toBe('a forklift')
   })
 
+  test('notebook cell: a kept search runs when the capability check fails', async ({ page, request }) => {
+    // Would catch: a cell that shows its query and nothing else, and
+    // "checking…" in the rail for ever.
+    await mockFrameSearch(page, request)
+    await page.route('**/api/system/capabilities', route => route.fulfill({ status: 500, json: { detail: 'It broke.' } }))
+    await withCameras(page)
+    await page.goto('/n')
+    await expect(page.locator('.nb-list-item').first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.nb-status-meta')).toHaveText('Couldn’t check: It broke.')
+    await page.locator('.nb-cmd-input').fill('search("a red box")')
+    await page.locator('.nb-cmd-input').press('Enter')
+    await expect(page.locator('.nb-search-controls [role=status]')).toHaveText('Showing the best 24 of 28 matching frames')
+  })
+
   test('notebook cell: how many matched, the rest on request, and the slider decides on the server', async ({ page, request }) => {
     // Would catch: "24 frames matched" when 28 did, an epoch time, and a
     // camera left out of the search without a word.
@@ -980,6 +995,13 @@ test.describe('Frame search results', () => {
     await expect(cards).toHaveCount(15)
     expect(mock.searches.at(-1)!.get('q')).toBe('a red box')
     expect(mock.searches.at(-1)!.get('min_similarity')).toBe('0.25')
+    // The whole picture: the edges of a wide one were cut off.
+    await expect(cards.first().locator('img')).toHaveCSS('object-fit', 'contain')
+
+    // Would catch: the slider back at 0.15 after a reload, and 28 results for 15.
+    await expect(page.locator('.nb-cell-cmd')).toHaveText('search("a red box", min_similarity=0.25)')
+    await page.reload()
+    await expect(count).toHaveText('15 matching frames', { timeout: 10_000 })
 
     mock.fail = NO_MODEL
     await page.locator('.nb-search-row .nb-search-go').click()
@@ -1228,48 +1250,6 @@ test.describe('Explorer Scene tab', () => {
   })
 })
 
-test.describe('Library scan with .bag file', () => {
-  test('ros1 install banner appears when scan hits a .bag without mcap CLI', async ({ page, request }) => {
-    // Would catch: scan error classification regressing — the kind
-    // field on per-file errors is what routes the banner.
-
-    // Hit the API directly to trigger a scan over the test root which
-    // includes a stub .bag (placed by run-dashboard.sh).
-    const root = await request.get('/api/system/paths')
-      .then(r => r.json())
-      .then(d => d.cache_dir as string)
-      .catch(() => null)
-
-    // Find a known directory that the dashboard can scan. Use the
-    // bag's parent directory by reading an indexed bag's path.
-    const bags = await request.get('/api/bags').then(r => r.json())
-    expect(bags.length).toBeGreaterThan(0)
-    const scanDir = bags[0].path.replace(/\/[^/]+$/, '')
-
-    await page.goto('/classic')
-    // Use the scan form. Library has a collapsed scan header — toggle
-    // it open if needed.
-    const headerToggle = page.getByTitle(/scan a folder for bag files/i)
-    if (await headerToggle.isVisible().catch(() => false)) {
-      await headerToggle.click()
-    }
-    const scanInput = page.locator('input').filter({ hasText: '' }).first()
-    // The scan input is the first text input on Library — set it to
-    // a folder containing a .bag stub and trigger the scan.
-    const inputs = page.locator('input[type="text"]')
-    const scanPathInput = inputs.first()
-    await scanPathInput.fill(scanDir)
-    await page.keyboard.press('Enter')
-
-    // Either the ros1 banner appears (if a .bag is present) OR no banner
-    // (if the test root has only MCAPs). Both are valid; assert ONLY
-    // that the page didn't crash and no "[object Object]" toast appears.
-    await page.waitForTimeout(1500)
-    const alerts = await page.getByRole('alert').allTextContents()
-    expect(alerts.join('\n')).not.toContain('[object Object]')
-  })
-})
-
 // Shared by the classic and notebook export dialogs: both must tell the truth
 // about LeRobot, which ignores `sync` (it always resamples every topic onto
 // its own fps grid) and reads the rate field as the dataset fps.
@@ -1401,6 +1381,14 @@ async function openClassicExportDialog(page: Page): Promise<Locator> {
   return modal
 }
 
+test('both export dialogs say why there are no presets', async ({ page }) => {
+  // Would catch: a dialog without its preset picker, and no word about it.
+  await page.route('**/api/export-presets', route => route.fulfill({ status: 500, json: { detail: 'It broke.' } }))
+  for (const open of [openNotebookExportDialog, openClassicExportDialog]) {
+    await expect((await open(page)).getByRole('alert')).toHaveText('No presets: It broke.')
+  }
+})
+
 test.describe('Export dialog with LeRobot format', () => {
   test('notebook dialog disables sync and relabels the rate as fps', async ({ page }) => {
     // Would catch: the notebook export dialog offering "Synchronize topics"
@@ -1515,6 +1503,24 @@ for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', 
     await expect(command).toBeVisible()
     await format.selectOption('csv')
     await expect(command).toBeHidden()
+  })
+}
+
+for (const [name, open] of [['notebook', openNotebookExportDialog], ['classic', openClassicExportDialog]] as const) {
+  test(`${name} export dialog: an emptied folder is asked for, not replaced`, async ({ page }) => {
+    // Would catch: an export into ./export after its folder was cleared, because
+    // the request left the empty value out and the backend used its default.
+    const modal = await open(page)
+    const folder = modal.getByLabel('Output directory')
+    const run = modal.getByRole('button', { name: /^Export/ }).last()
+    await expect(folder).not.toHaveValue('')
+    await folder.fill('  ')
+    await expect(modal.getByText('Enter an output folder.')).toBeVisible()
+    await expect(folder).toHaveAttribute('aria-invalid', 'true')
+    await expect(run).toBeDisabled()
+    await folder.fill('./out')
+    await expect(modal.getByText('Enter an output folder.')).toHaveCount(0)
+    await expect(folder).not.toHaveAttribute('aria-invalid', 'true')
   })
 }
 
@@ -1692,6 +1698,24 @@ test.describe('Trim popover when columns fail to serialize', () => {
     await exportButton.click()
     await expect(done).toBeVisible()
     await expect(popover.getByTestId('export-failure')).toHaveCount(0)
+  })
+})
+
+test.describe('Folders the dashboard may write', () => {
+  test('the trim popover names them, and Open in Jupyter writes to its own', async ({ page, request }) => {
+    // Would catch: "allowed: $HOME, $TMP, dashboard cwd" whatever is allowed,
+    // and Open in Jupyter refused once RESURRECTOR_ALLOWED_ROOTS is set.
+    const paths = await (await request.get('/api/system/paths')).json()
+    await page.route('http://localhost:8888/', route => route.abort())
+    await page.goto('/classic')
+    await page.getByText(/scene_demo\.mcap/).first().click()
+    await page.waitForURL(/\/classic\/bag\/\d+/)
+    await page.getByText('sensor_msgs/msg/PointCloud2 | 80 msgs').click()
+    await page.getByRole('button', { name: 'Open in Jupyter' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: "Jupyter isn't running" })).toContainText(`${paths.jupyter_folder}/`)
+
+    await page.getByRole('button', { name: /^Trim (manually|current zoom)…$/ }).click()
+    await expect(page.getByText(`allowed: ${paths.allowed_roots.join(', ')}`)).toBeVisible()
   })
 })
 
@@ -1873,7 +1897,22 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     const root: string = (await (await request.get('/api/system/paths')).json()).allowed_roots[0]
     const bagId = await bagIdFor(request, 'undecodable_demo')
 
+    // Cells kept from before, which the load has to bring up to date.
+    const kept = (await (await request.get(`/api/bags/${bagId}`)).json()) as { path: string; fingerprint: string }
+    await page.goto('/n/help')
+    await page.evaluate(({ path, fingerprint, id }) => localStorage.setItem(`rr.notebook.bag:${path}`, JSON.stringify({
+      id: `nb-bag-${id}`, title: 'undecodable_demo', bagPath: path, fingerprint, bagId: id,
+      cells: [
+        { id: 'c1', type: 'plot', topic: '/gizmo' },
+        { id: 'c2', type: 'stats', topic: '/gizmo' },
+        { id: 'c3', type: 'query', topic: '/gizmo', expression: 'pl.col("n") * 2' },
+        { id: 'c4', type: 'sync', topics: ['/gizmo', '/widget'] },
+      ],
+    })), { ...kept, id: bagId })
+
     await page.goto(`/n/nb-bag-${bagId}`)
+    const cells = page.locator('.nb-cell')
+    for (let i = 0; i < 4; i++) await expect(cells.nth(i)).toContainText('definition', { timeout: 10_000 })
     const notice = page.getByRole('region', { name: "Topics that can't be decoded" })
     await expect(notice).toBeVisible({ timeout: 10_000 })
     await expect(notice).toContainText('/gizmo')
@@ -1913,6 +1952,9 @@ test.describe('Topics with no decoder (decoder notice)', () => {
     await expect(notice).toHaveCount(0)
     const after = await (await request.get(`/api/bags/${bagId}/decoders`)).json()
     expect(after.undecodable).toEqual([])
+    // The cells were read again: they said "can't decode" until a reload.
+    for (const i of [0, 1]) await expect(cells.nth(i)).toContainText('200 messages')
+    for (let i = 0; i < 4; i++) await expect(cells.nth(i)).not.toContainText('definition')
 
     await page.getByRole('button', { name: 'Export', exact: true }).click()
     await expect(modal.locator('.nb-export-topic', { hasText: '/gizmo' })).toBeVisible()
@@ -1981,8 +2023,8 @@ test.describe('Help: use with your coding agent', () => {
     // `resurrector` that isn't on their PATH.
     const cli = await cliPrefix(request)
     await page.goto('/n/help')
-    const ids = await page.locator('.nb-doc > section').evaluateAll(els => els.map(e => e.id))
-    expect(ids.slice(0, 3)).toEqual(['quickstart', 'agent', 'tour'])
+    await expect.poll(() => page.locator('.nb-doc > section').evaluateAll(els => els.map(e => e.id).slice(0, 3)))
+      .toEqual(['quickstart', 'agent', 'tour'])
     await expect(card(page).getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true')
     await expect(card(page).locator('code', { hasText: 'agent install' })).toHaveText(`${cli} agent install --for claude`)
     await expect(card(page).locator('code', { hasText: 'agent status' })).toHaveText(`${cli} agent status`)

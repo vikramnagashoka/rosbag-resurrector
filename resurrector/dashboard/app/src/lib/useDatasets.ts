@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react'
-import { api, Bag, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
+import { api, Dataset, isOutputInUse, NewDatasetVersion, type ExportLeftovers } from '../api'
 import { exportedMessage } from '../components/ExportLeftovers'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useBags } from './useBags'
 import type { ExportProblem } from './useExport'
+import { useAddress } from './useKept'
+import { useOnReturn } from './useOnReturn'
+import { suggestedFolder, useSystemPaths } from './useSystemPaths'
 
 // What the two Datasets pages (classic and notebook) do; they differ in looks.
 
@@ -11,36 +15,34 @@ type FailedExport = ExportProblem & { name: string; version: string }
 export function useDatasets() {
   const toast = useErrorToast()
   const [datasets, setDatasets] = useState<Dataset[]>([])
-  const [bags, setBags] = useState<Bag[]>([])   // to name a version's bags as the Library does
-  const [selectedName, setSelectedName] = useState<string | null>(null)
+  const bags = useBags().data ?? []   // to name a version's bags as the Library does
+  const [address, setAddress] = useAddress()
+  const selectedName = address.get('dataset')
+  const setSelectedName = (name: string) => setAddress({ dataset: name })
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [exportPath, setExportPath] = useState('./datasets')
+  const paths = useSystemPaths()
+  // Null until it's edited.
+  const [typedPath, setTypedPath] = useState<string | null>(null)
+  const exportPath = typedPath ?? suggestedFolder(paths, 'datasets')
   const [exporting, setExporting] = useState(false)
   // Kept on the page, whichever dataset is selected: a failed-columns error
   // lists each column and what to do.
   const [failed, setFailed] = useState<FailedExport | null>(null)
   const [exported, setExported] = useState<({ output: string } & ExportLeftovers) | null>(null)
 
-  async function refresh() {
+  async function refresh(quiet = false) {
     try {
       setDatasets((await api.listDatasets()).datasets)
       setLoadError(null)
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e))
+      if (!quiet) setLoadError(e instanceof Error ? e.message : String(e))
     }
   }
-  // Nobody asked for this one, so it fails quietly.
-  const refreshOnFocus = () => { api.listDatasets().then(r => setDatasets(r.datasets), () => {}) }
-
   // Versions can be added in a terminal too, so the list is read again when the
-  // page is back in front, and when a dataset is picked.
-  useEffect(() => {
-    refresh()
-    api.listBags().then(setBags, () => {})
-    window.addEventListener('focus', refreshOnFocus)
-    return () => window.removeEventListener('focus', refreshOnFocus)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  // page is back in front, and when a dataset is picked. Nobody asked for the
+  // first of these, so it fails quietly.
+  useEffect(() => { refresh() }, [])
+  useOnReturn(() => { refresh(true) })
 
   function select(name: string) {
     setSelectedName(name)
@@ -105,7 +107,7 @@ export function useDatasets() {
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
     // Another folder: whether to overwrite the last one is no longer the question.
-    setExportPath: (path: string) => { setExportPath(path); setFailed(f => (f?.inUse ? null : f)) },
+    setExportPath: (path: string) => { setTypedPath(path); setFailed(f => (f?.inUse ? null : f)) },
     // Sends the export that was refused again, to replace what's there.
     overwrite: failed?.inUse ? () => exportVersion(failed.name, failed.version, true) : undefined,
   }

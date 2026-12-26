@@ -19,9 +19,10 @@ import {
 } from '../api'
 import { useErrorToast } from '../ErrorToast'
 import { useBagFile } from '../lib/bagFile'
-import { count, fmtValue } from '../lib/format'
-import { flatRange, resultLine, VALUE_AXIS } from '../lib/plotSeries'
+import { count, scalarText } from '../lib/format'
+import { flatRange, resultLine, trace, VALUE_AXIS } from '../lib/plotSeries'
 import type { Derived } from '../lib/useDerived'
+import Notes from './Notes'
 import { useDialog } from '../lib/useDialog'
 import { enterNumber, OP_PARAM, typedNumber } from '../notebook/types'
 
@@ -284,7 +285,7 @@ export default function TransformEditor({
             </div>
           ) : preview && scalar ? (
             <div style={{ color: '#e1e4e8', fontSize: 13, padding: 8 }}>
-              {preview.label} = {typeof preview.scalar === 'number' ? fmtValue(preview.scalar) : String(preview.scalar ?? 'no value')}
+              {preview.label} = {scalarText(preview)}
               <div style={{ color: '#8b949e', fontSize: 12, marginTop: 4 }}>
                 One value for {preview.total === 1 ? 'the one message' : `all ${count(preview.total, 'message')}`}, so there is no line to add.
               </div>
@@ -297,10 +298,7 @@ export default function TransformEditor({
             <Plot
               data={[
                 {
-                  type: 'scattergl',
-                  mode: 'lines',
-                  x: line.t,
-                  y: line.v,
+                  ...trace(line),
                   line: { color: '#58a6ff', width: 1.2 },
                   hoverinfo: 'skip',
                 },
@@ -328,6 +326,7 @@ export default function TransformEditor({
               {loading ? '' : 'Adjust inputs above to preview the transform.'}
             </div>
           )}
+          {!missing && !error && <Notes classic notes={preview?.notes} />}
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

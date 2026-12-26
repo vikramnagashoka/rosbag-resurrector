@@ -368,7 +368,7 @@ def test_commands_answer_with_one_line(bag, tmp_path, args):
     assert result.exit_code == 1 and "Traceback" not in result.output
     assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
     assert str(bag) in text and "is damaged" in text and "time range" in text
-    assert "--start and --end, or time_slice(start, end) in Python" in text  # both ways to give one
+    assert "--start and --end of export and report, or time_slice(start, end) in Python" in text  # both ways to give one
 
 
 def test_a_folder_goes_on_past_a_damaged_bag(bag):
@@ -425,9 +425,9 @@ def test_every_damaged_part_is_named(tmp_path, client):
         said = f"its data {', '.join(said[:-1])} and {said[-1]} is damaged (its checksum doesn't match)."
         result = cli("scan", path)
         assert result.exit_code == 0 and f"{name}: {said} The rest of it is indexed" in result.stderr, (said, result.stderr)
-        assert f"{name} is damaged in part: {said} The rest of it reads." in cli("list").stdout
+        assert f"Damaged: {name}: {said} The rest of it reads." in cli("list").stdout
         [listed] = [b for b in client.get("/api/bags").json() if b["path"] == str(path)]
-        assert listed["damage"] == said
+        assert listed["damage"] == f"{said} The rest of it reads."
         # Would catch: only the first part from everything that isn't a scan, and "start=2.001"
         # as the way out, which ran into the next one.
         with pytest.raises(DamagedBagError) as raised:
@@ -490,6 +490,7 @@ def test_the_hint_counts_the_ways_out_it_leaves_out(tmp_path):
 def test_a_damaged_bag_is_read_through_once(tmp_path, monkeypatch):
     """Would catch: 1.5 s for each question about a damaged 57 MB bag, and minutes for a big
     one, where a good bag's second answer is instant."""
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: 123)
     path = write_bag(tmp_path / "bag.mcap")
     damage(path, chunk=1), damage(path, chunk=3)
     ctx = tools.make_context(tmp_path / "out")
@@ -553,9 +554,30 @@ def test_a_good_copy_with_the_same_size_and_time_is_a_good_bag(tmp_path, client,
     assert listed["health_score"] == 100 and listed["damage"] is None
 
 
+@pytest.mark.parametrize("change_time", [True, False])
+def test_qc_rechecks_a_clean_bag_replaced_with_a_damaged_copy(tmp_path, monkeypatch, change_time):
+    """A cached clean verdict must not hide a bad CRC after a same-size copy with preserved mtime."""
+    if not change_time:
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE)
+    before = path.stat()
+    args = {"path": str(path)}
+    ctx = tools.make_context(tmp_path / "out")
+    assert tools.call("run_qc", args, ctx)["passed"]
+    damage(path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    # Read the on-disk cache from a new context, as a CLI process would.
+    again = tools.make_context(tmp_path / "out")
+    assert tools.call("bag_summary", {"bag": str(path)}, again)["health_score"] is None
+    result = tools.call("run_qc", args, again)
+    assert not result["passed"] and result["summary"]["n_errors"] == 1
+    assert "damaged" in result["reasons"][0]
+
+
 def test_damage_is_not_kept_where_nothing_tells_the_files_apart(tmp_path, monkeypatch):
     """Would catch: on Windows, "is damaged" for good after a good copy."""
-    monkeypatch.setattr(tools, "recording_ctime_ns", lambda path: None)
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: None)
     path = write_bag(tmp_path / "bag.mcap")
     good, before = path.read_bytes(), path.stat()
     damage(path)
@@ -726,7 +748,7 @@ def test_watch_indexes_a_bag_that_reads_in_part(bag, monkeypatch):
     result = cli("watch", bag.parent)
     assert "Indexed without a health score: its data from" in result.stdout, result.output
     result = cli("list")
-    assert "1 bag." in result.stdout and "run.mcap is damaged in part: its data from" in result.stdout
+    assert "1 bag." in result.stdout and "Damaged: run.mcap: its data from" in result.stdout
 
 
 def test_a_bag_damaged_all_through_is_not_indexed(tmp_path):

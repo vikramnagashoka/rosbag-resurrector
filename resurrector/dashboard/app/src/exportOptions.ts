@@ -35,6 +35,9 @@ export function noTopicsReason(filter: string | null | undefined, images: string
     : 'Choose at least one topic.'
 }
 
+/** Under an empty folder field, which would be a folder beside the dashboard. */
+export const NO_FOLDER = 'Enter an output folder.'
+
 function parseRate(rate: string): number | undefined {
   return rate.trim() ? Number(rate) : undefined
 }

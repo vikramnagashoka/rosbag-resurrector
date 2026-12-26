@@ -903,3 +903,26 @@ class TestIgnoredTopics:
         assert health["ignored_topics"] == ["/contact"] and health["issues"] == [] and health["score"] == 100
         (plain,) = json.loads(cli("health", bag, "--json", "-").stdout).values()
         assert "ignored_topics" not in plain
+
+
+def test_errors_come_before_warnings(tmp_path):
+    """Would catch: `health --json`, `qc --json` and `report.issues` in the
+    order of the topics, with an error after 40 warnings."""
+    from typer.testing import CliRunner
+
+    from resurrector.cli.main import app
+    from tests.fixtures.typed_bag import FLOAT, write_typed_bag
+
+    ms = 1_000_000
+    times = {"/a_short_gap": [t for t in range(0, 30_000 * ms, 10 * ms) if not 5_000 * ms < t < 5_100 * ms],
+             "/b_silent": [t for t in range(0, 30_000 * ms, 10 * ms) if not 10_000 * ms < t < 22_000 * ms],
+             "/c_short_gap": [t for t in range(0, 30_000 * ms, 10 * ms) if not 7_000 * ms < t < 7_100 * ms]}
+    path = write_typed_bag(tmp_path / "b.mcap", {t: FLOAT for t in times},
+                           [(at, topic, {"data": 1.0}) for topic, ats in times.items() for at in ats])
+    report = BagFrame(path).health_report()
+    said = [(i.severity.value, i.topic) for i in report.issues]
+    assert said == sorted(said) and {s for s, _ in said} == {"error", "warning"}  # topics in order, too
+    for args in (["health", path, "--json", "-"], ["qc", path, "--json", "-"]):
+        out = json.loads(CliRunner().invoke(app, [str(a) for a in args]).stdout)
+        (one,) = out["bags"] if "bags" in out else out.values()
+        assert [(i["severity"], i["topic"]) for i in one["issues"]] == said

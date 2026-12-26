@@ -70,7 +70,7 @@ class TestSandboxRejectsBadExpressions:
             evaluate_message_filter({"x": 1}, "__import__('os').system('rm -rf /')")
 
     def test_rejects_unknown_module(self):
-        with pytest.raises(ValueError, match="Attribute access not allowed"):
+        with pytest.raises(ValueError, match="Disallowed name in expression: 'os'"):
             evaluate_message_filter({"x": 1}, "os.system('whoami')")
 
     def test_rejects_top_level_call_outside_allowlist(self):
@@ -104,7 +104,8 @@ class TestBridgeWSFilterIntegration:
 @pytest.mark.parametrize("msg, expr, says", [
     ({"data": 1.0}, "pl.col('nope') > 1", "there's no column 'nope' here. It has data."),
     ({"data": 1.0}, "pl.col('data') > 'a'", "string"),
-    ({"points": [1, 2]}, "pl.col('points') > 1", "no single values"),
+    ({"points": [1, 2]}, "pl.col('points') > 1", "Did you mean points.1 or points.0?"),
+    ({"points": b"ab"}, "pl.col('points') > 1", "no single values"),
 ])
 def test_why_a_filter_does_not_fit(msg, expr, says):
     passes, why = filter_message(msg, expr)
@@ -232,4 +233,6 @@ def test_many_values_are_compared_fast(monkeypatch):
     monkeypatch.setattr(transforms, "validate_polars_expression", lambda text: made.append(text) or real(text))
     expr = f"pl.col('x').is_in({list(range(2003))})"
     assert [filter_message({"x": x}, expr)[0] for x in (1, 5000, 2002)] == [True, False, True]
-    assert made == [expr] and transforms._expression(expr) is transforms._expression(expr)
+    assert made == [expr]
+    first, again = (transforms._expression(expr, (("x", pl.Int64),), False) for _ in range(2))
+    assert first is again

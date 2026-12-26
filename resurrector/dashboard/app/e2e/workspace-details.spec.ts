@@ -22,6 +22,132 @@ function damagedBytes(path: string): Buffer {
 const topicRow = (page: Page, name: string) => page.getByRole('button', { name: new RegExp(`^${name} `) })
 
 test.describe('Explorer', () => {
+  test('the scene at 0 s has the transforms recorded then', async ({ page, request }) => {
+    // Would catch: "0 dynamic" for a bag whose start, in nanoseconds, JavaScript rounds to an earlier one.
+    await withBag(request, bag.root, 'odd_start', 'odd_start', async ({ id }) => {
+      const asked: string[] = []
+      page.on('request', r => { if (/\/scene\/(tf-tree|pointcloud|markers|camera)/.test(r.url())) asked.push(new URL(r.url()).search) })
+      await page.goto(`/classic/bag/${id}`)
+      await topicRow(page, '/lidar/points').click()
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const time = page.locator('input[type=range]').first()
+      await expect(time).toBeVisible({ timeout: 15_000 })
+      asked.length = 0
+      await time.focus()
+      await time.press('Home')
+      await expect(page.getByText(/6 frames · 3 dynamic \+ 2 static/)).toBeVisible()
+      expect(asked.every(q => q.includes('t_sec=0') && !q.includes('time_ns'))).toBe(true)
+    })
+  })
+
+  test('markers made of points are drawn, and the rest say why not', async ({ page, request }) => {
+    // Would catch: a path, a voxel map or a triangle mesh missing from the
+    // scene, one with a NaN blanking it, and a bag whose only 3D topic is
+    // markers said to have nothing to draw.
+    await withBag(request, bag.root, 'marker_shapes', 'marker_shapes', async ({ id }) => {
+      await page.goto(`/classic/bag/${id}?topic=/shapes`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const said = page.getByRole('alert')
+      const rest = '1 of 13 not drawn (CUBE): an alpha of 0. 1 of 13 not drawn (SPHERE): NaN or infinite numbers. '
+        + '1 of 13 not drawn (POINTS): no points.'
+      const parts = '1 shape not drawn: NaN or infinite numbers. 1 of 13 drawn as an outline (MESH_RESOURCE).'
+      await expect(said).toHaveText([`/shapes: ${rest} ${parts}`], { timeout: 15_000 })
+      const canvas = page.locator('canvas:visible')
+      const drawn = await canvas.screenshot()
+      await page.getByTitle('Hide markers').click()
+      await expect(said).toHaveCount(0)
+      expect((await canvas.screenshot()).equals(drawn)).toBe(false)
+
+      await page.getByLabel('Markers:').selectOption('/shapes')
+      await page.getByLabel('Max points:').selectOption('1000')
+      await expect(said).toHaveText([`/shapes: ${rest} 765 of 3,033 points drawn. ${parts}`])
+    })
+  })
+
+  test('the scene has a cloud, a marker and a robot where their frames were', async ({ page, request }) => {
+    // Would catch: the lidar's points and the markers at the map's origin, 25 m
+    // from the robot, and a scene lying on its side (z drawn as a horizontal axis).
+    await withBag(request, bag.root, 'robot_scene', 'robot_scene', async ({ id }) => {
+      const middle = async (at: Locator) => {
+        const box = (await at.boundingBox({ timeout: 1000 }))!
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+      }
+      const near = (a: number, b: number, off: number) => expect(Math.abs(a - b)).toBeLessThan(off)
+      const canvas = page.locator('canvas:visible')
+      const label = (name: string) => page.getByText(name, { exact: true }).last()
+
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      await expect(page.getByText('5 markers in the message of 5.00 s')).toBeVisible({ timeout: 15_000 })
+      expect(await page.getByRole('alert').allTextContents()).toEqual([
+        '/markers: No transform from map to elsewhere at this time: drawn at the origin.',
+      ])
+      await expect(async () => {   // the parts arrive one by one
+        const [center, lidar, base, text] = [
+          await middle(canvas), await middle(label('lidar')), await middle(label('base')), await middle(label('robot 7'))]
+        near(lidar.x, center.x, 3)
+        near(lidar.y, center.y, 20)
+        near(base.x, lidar.x, 3)
+        near(text.x, lidar.x, 3)
+        expect(base.y - lidar.y).toBeGreaterThan(50)
+        expect(lidar.y - text.y).toBeGreaterThan(50)
+      }).toPass({ timeout: 10_000 })
+
+      await page.goto(`/n/nb-bag-${id}`)
+      await page.getByRole('button', { name: '3D scene' }).click()
+      await expect(async () => {
+        const [center, lidar] = [await middle(canvas), await middle(label('lidar'))]
+        near(lidar.x, center.x, 3)
+        near(lidar.y, center.y, 20)
+      }).toPass({ timeout: 15_000 })
+    })
+  })
+
+  test('the scene has what was recorded at another time where it was then, and leaves out NaN', async ({ page, request }) => {
+    // Would catch: a page that a NaN in /tf takes away for good, with the
+    // notebook on it; a cloud from 4.5 s ago that moves with the robot; the
+    // tree whose name sorts first drawn in place of the robot's.
+    await withBag(request, bag.root, 'slow_scene', 'slow_scene', async ({ id }) => {
+      const canvas = page.locator('canvas:visible')
+      const x = async (at: Locator) => { const box = (await at.boundingBox({ timeout: 1000 }))!; return box.x + box.width / 2 }
+      const label = (name: string) => x(page.getByText(name, { exact: true }).last())
+      const near = (a: number, b: number) => expect(Math.abs(a - b)).toBeLessThan(3)
+      const why = '36 transforms to arm, odom left out: NaN or infinite numbers. The one before holds on.'
+
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const time = page.getByLabel(/^Time/)
+      await expect(time).toBeVisible({ timeout: 15_000 })
+      await time.fill('4.5')
+      await expect(page.getByText('recorded at 0.00 s')).toBeVisible()
+      await expect(page.getByText('2 markers in the message of 0.00 s')).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveText([
+        `Transforms: Nothing connects an_island, rock to map: not drawn. ${why.replace('36', '82')}`])
+      await expect(async () => {
+        near(await label('put'), await label('odom'))
+        near(await label('carried'), await label('base'))
+        near(await x(canvas), await label('odom'))   // it looks at where the cloud was seen from
+        expect(await label('base') - await label('odom')).toBeGreaterThan(50)
+      }).toPass({ timeout: 10_000 })
+      await time.fill('10')
+      await expect(page.getByText('recorded at 10.00 s')).toBeVisible()
+      await expect(async () => { near(await label('put'), await label('base')) }).toPass({ timeout: 10_000 })
+
+      await page.goto(`/n/nb-bag-${id}`)
+      await page.getByRole('button', { name: '3D scene' }).click()
+      await expect(page.locator('.nb-scene-caption')).toContainText(/3 pts · recorded at (0|10)\.00 s · TF 6 frames/, { timeout: 15_000 })
+      await expect(page.locator('.nb-scene-live').getByRole('alert')).toContainText('The one before holds on.')
+      await page.reload()
+      await expect(canvas).toBeVisible({ timeout: 15_000 })
+
+      await page.setViewportSize({ width: 375, height: 800 })
+      await page.goto(`/classic/bag/${id}?topic=/points`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      await expect(page.getByPlaceholder(/robot\.urdf/)).toBeVisible({ timeout: 15_000 })
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    })
+  })
+
   test('a bag damaged in one place shows the rest, and saves it', async ({ page, request }) => {
     // Would catch: every view replaced by "its data from 14 s to 20 s is
     // damaged", with the readable seconds reachable only from Python.
@@ -85,7 +211,7 @@ test.describe('Explorer', () => {
       const row = page.getByRole('link', { name: /crash_run\.mcap/ })
       await expect(row).toContainText('DAMAGED')
       await row.click()
-      await expect(page.getByText(`Damaged in part: ${what}`)).toBeVisible()
+      await expect(page.getByText(`Damaged: ${what}`)).toBeVisible()
       await topicRow(page, '/ramp').click()
       await expect(page.getByRole('alert').filter({ hasText: 'is damaged and not shown' })).toBeVisible({ timeout: 15_000 })
     } finally {
@@ -170,9 +296,9 @@ test.describe('Explorer', () => {
       const box = (await cell.locator('.nb-chart-wrap').boundingBox())!
       await page.mouse.move(box.x + box.width * 0.3, box.y + 60)
       await expect(cell.locator('.nb-legend-val')).toHaveText(/^(0|100)/)
-      const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
+      const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
       await expect(said).toHaveCount(0)
-      const drawn = page.waitForRequest(r => r.url().includes('/topics/spiky?'))
+      const drawn = page.waitForRequest(r => r.url().includes('/topics//spiky?'))
       utimesSync(path, new Date(), new Date(Date.now() + 5000))
       await page.mouse.move(box.x + box.width * 0.6, box.y + 60)
       await drawn
@@ -196,7 +322,7 @@ test.describe('Explorer', () => {
       const [red, , blue] = pen.getImageData(0, 0, 1, 1).data
       return red > 200 ? 'red' : blue > 200 ? 'blue' : 'none'
     })
-    const said = page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })
+    const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
     await withBag(request, bag.root, 'first_take', 'take', async ({ id, path }) => {
       await page.goto(`/n/nb-bag-${id}`)
       const cells = []
@@ -246,7 +372,7 @@ test.describe('Explorer', () => {
     const writtenAgain = async (path: string, seconds: number) => {
       utimesSync(path, new Date(), new Date(Date.now() + seconds * 1000))
       await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-      await expect(page.getByRole('alert').filter({ hasText: 'This file changed since its last scan' })).toBeVisible()
+      await expect(page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })).toBeVisible()
       await page.waitForTimeout(500)
     }
     await withBag(request, bag.root, 'known_values', 'saved', async ({ id, path }) => {
@@ -282,6 +408,32 @@ test.describe('Explorer', () => {
     })
   })
 
+  test('a bookmark of an earlier recording leaves the chart alone', async ({ page, request }) => {
+    // Would catch: the time axis from -1000 s to a 3 s recording at its right
+    // edge, for a bookmark made before the file was recorded again; a note
+    // with <b> in it drawn as bold text; and a zoom into another recording
+    // under the old one's header until the page got the focus again.
+    await withBag(request, bag.root, 'first_take', 'marked', async ({ id, path }) => {
+      const start = (await (await request.get(`/api/bags/${id}`)).json()).start_time_ns
+      const note = (data: object) => request.post(`/api/bags/${id}/annotations`, { data })
+      expect((await note({ timestamp_ns: start - 1e12, text: 'the old run', topic: '/level' })).ok()).toBe(true)
+      expect((await note({ t_sec: 0.5, text: '<b>bumped</b>', topic: '/level' })).ok()).toBe(true)
+      await page.goto(`/classic/bag/${id}?topic=/level`)
+      const chart = page.locator('.js-plotly-plot').filter({ has: page.locator('.annotation-text') })
+      await expect(chart.locator('.annotation-text')).toHaveText(['<b>bumped</b>'])
+      const from = await chart.evaluate(el => (el as unknown as { _fullLayout: { xaxis: { range: number[] } } })._fullLayout.xaxis.range[0])
+      expect(from).toBeGreaterThan(-1)
+      const marks = page.locator('.explorer-bookmarks')
+      await expect(marks.getByRole('button', { name: /^Not in this recording/ })).toBeDisabled()
+
+      const said = page.getByRole('alert').filter({ hasText: 'since its last scan. Its values' })
+      await expect(said).toHaveCount(0)
+      writeFileSync(path, readFileSync(join(bag.root, 'second_take.fixture')))
+      await marks.getByRole('button', { name: /^t=0.500s/ }).click()
+      await expect(said).toBeVisible()
+    })
+  })
+
   test('a damaged bag that is copied again is whole again', async ({ page, request }) => {
     // Would catch: "damaged, copy it again" after it was, for good, since
     // cp -p and Finder keep a file's time and the damage kept its size; and the
@@ -293,15 +445,15 @@ test.describe('Explorer', () => {
       put(damagedBytes(path))
       expect((await request.post('/api/scan', { params: { path } })).ok()).toBe(true)
       await page.goto(`/classic/bag/${id}?topic=/ramp`)
-      await expect(page.getByText(/^Damaged in part: /)).toBeVisible()
+      await expect(page.getByText(/^Damaged: /)).toBeVisible()
       await expect(page.getByText(/is damaged and not shown/)).toBeVisible()
       put(good)
       await inFront()
       await expect(page.getByText(/is damaged and not shown/)).toHaveCount(0)
-      await expect(page.getByText(/^Damaged in part: /)).toHaveCount(0)
+      await expect(page.getByText(/^Damaged: /)).toHaveCount(0)
       await page.getByRole('button', { name: 'Scan it again' }).click()
       await expect(page.getByRole('button', { name: 'Scan it again' })).toHaveCount(0)
-      await expect(page.getByText(/^Damaged in part: /)).toHaveCount(0)
+      await expect(page.getByText(/^Damaged: /)).toHaveCount(0)
 
       await page.goto(`/classic/bag/${id}/health`)
       await expect(page.getByRole('heading', { name: 'Health Report' })).toBeVisible()
@@ -408,6 +560,40 @@ test.describe('Notebook', () => {
     const why = page.locator('.nb-cell').getByRole('alert')
     await expect(why).toHaveText('its data from 14 s to 20 s is damaged')
     await expect(why).toHaveCSS('border-top-color', 'rgb(176, 74, 58)')
+  })
+
+  test('a bag’s name of one long word stays in its place', async ({ page }) => {
+    // Would catch: an uploaded bag, in a folder named with 32 letters, running
+    // out of the rail, the header, the bag picker and the bridge page.
+    const long = 'a9f3'.repeat(20)
+    await page.route(/\/api\/bags(\?.*)?$/, async route => {
+      const bags = await (await route.fetch()).json() as { id: number }[]
+      await route.fulfill({ json: bags.map(b => b.id === bag.id ? { ...b, label: `${long}/run.mcap` } : b) })
+    })
+    const names = page.getByText(long).locator('visible=true')
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      for (const path of [`/n/nb-bag-${bag.id}`, '/n/bridge', 'the bag picker']) {
+        if (path.startsWith('/')) await page.goto(path)
+        else {
+          await page.goto('/n')
+          await page.locator('.nb-new-btn').click()
+          await page.getByRole('menuitem', { name: /New notebook/ }).click()
+          await expect(page.locator('.nb-bagpick-name', { hasText: long })).toBeVisible()
+        }
+        await expect(names.first()).toBeVisible()
+        const cut = await names.evaluateAll(all => all.filter(el => {
+          const text = document.createRange()
+          text.selectNodeContents(el)
+          let edge = innerWidth
+          for (let e: Element | null = el; e; e = e.parentElement) {
+            if (getComputedStyle(e).overflowX !== 'visible') edge = Math.min(edge, e.getBoundingClientRect().right)
+          }
+          return text.getBoundingClientRect().right > edge + 1
+        }).map(el => el.className))
+        expect(cut, `${path} at ${width}`).toEqual([])
+      }
+    }
   })
 
   test('an uploaded bag gets one notebook, in view, and says which file was refused', async ({ page, request }) => {
@@ -564,7 +750,7 @@ test.describe('Every page', () => {
     await dialog.locator('summary', { hasText: 'can’t run yet' }).click()
     const [left, right] = await dialog.boundingBox().then(b => [b!.x, b!.x + b!.width])
     const copies = dialog.getByRole('button', { name: /^Copy: / })
-    expect(await copies.count()).toBeGreaterThanOrEqual(1)
+    await expect(copies.first()).toBeVisible()
     for (const copy of await copies.all()) {
       const box = await copy.boundingBox()
       expect(box!.x).toBeGreaterThanOrEqual(left)

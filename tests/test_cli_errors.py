@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 
 import pytest
+import typer.main
 from typer.testing import CliRunner
 
 from resurrector.cli.main import app
@@ -527,40 +529,16 @@ def test_log_file_parent_folders_are_created(tmp_path, good_bag):
     assert log.is_file()
 
 
-def _log_folder(tmp_path):
-    (tmp_path / "logs").mkdir()
-    return tmp_path / "logs", "it's a folder"
+def test_log_file_that_cant_be_opened(monkeypatch, tmp_path, good_bag):
+    # Would catch: an OSError only opening the file shows (a sandbox that denies
+    # writes) ending in a traceback. test_files_to_write.py has what is seen before.
+    def refused(**kw):
+        raise PermissionError(1, "Operation not permitted", str(kw["log_file"]))
 
-
-def _log_under_file(tmp_path):
-    (tmp_path / "notes").write_text("a file, not a folder")
-    return tmp_path / "notes" / "scan.log", "part of that path is a file, not a folder"
-
-
-def _log_in_read_only_folder(tmp_path):
-    folder = tmp_path / "ro"
-    folder.mkdir()
-    folder.chmod(0o555)
-    return folder / "scan.log", "permission denied"
-
-
-@pytest.mark.parametrize("case", [
-    _log_folder,
-    _log_under_file,
-    pytest.param(_log_in_read_only_folder, marks=needs_posix_permissions),
-], ids=["is-a-folder", "under-a-file", "read-only-folder"])
-def test_log_file_that_cant_be_opened(case, tmp_path, good_bag):
-    # Would catch: IsADirectoryError / NotADirectoryError / PermissionError
-    # from opening the log file ending in a traceback.
-    log, reason = case(tmp_path)
-    try:
-        result = _run("scan", good_bag, "--db", tmp_path / "index.db", "--log-file", log)
-    finally:
-        for p in tmp_path.iterdir():
-            if p.is_dir():
-                p.chmod(0o755)
+    monkeypatch.setattr("resurrector.logging_config.setup_logging", refused)
+    result = _run("scan", good_bag, "--db", tmp_path / "index.db", "--log-file", tmp_path / "scan.log")
     line = _assert_one_line_error(result, "Can't write the log file")
-    assert reason in line and "--log-file" in line
+    assert "operation not permitted" in line and "--log-file" in line
     assert result.stdout == ""  # failed before scanning anything
 
 
@@ -792,7 +770,7 @@ def test_db_that_is_a_folder(command, tmp_path, good_bag):
     folder.mkdir()
     result = _run(*INDEX_COMMANDS[command](good_bag), "--db", folder)
     line = _assert_one_line_error(result, f"Can't open the index {folder}: it's a folder")
-    assert f"--db {folder / 'index.db'}" in line
+    assert f"with --db, such as {folder / 'index.db'}" in line
 
 
 def test_db_under_a_file(tmp_path):
@@ -976,3 +954,81 @@ def test_a_value_can_look_like_an_option(good_bag, tmp_path, monkeypatch):
     assert _run("export", good_bag, "-t", "/imu/data", "--output=--overwrite").exit_code == 0
     assert {"-out", "--overwrite"} <= {p.name for p in tmp_path.iterdir()}
     assert "can't be negative" in _run("report", good_bag, "--start", "-1", "--end", "2", "-o", "x.html").output
+
+
+def _options(command: str) -> set[str]:
+    group = typer.main.get_command(app)
+    for name in command.split():
+        group = getattr(group, "commands", {}).get(name)
+        if group is None:
+            return set()
+    return {o for p in group.params for o in p.opts}
+
+
+NAMED = r"((?:dataset |contract |bridge )?[a-z][a-z-]*)"
+
+
+@pytest.mark.parametrize("trouble", ["a damaged part", "an impossible time", "too long for NumPy", "too big for RLDS", "gaps"])
+def test_advice_names_the_command_that_has_the_option(tmp_path, monkeypatch, trouble):
+    """Would catch: `quicklook` saying "leave it out with --ignore-topic", and `dataset export`
+    "--format parquet", "--start and --end", options they don't have."""
+    from resurrector.core import export
+    from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.dataset import DatasetManager
+    from resurrector.core.exceptions import EpisodeTooLargeError
+    from tests.test_damaged_bags import damage, write_bag
+    from tests.test_health_detection import every, write_bag as write_topics
+
+    bag, db, out, metrics = (tmp_path / n for n in ("run.mcap", "i.db", "out", "metrics.json"))
+    metrics.write_text('[{"name": "mean:/a:x"}]')
+    write_bag(bag, last_time=2**63 + 5 if trouble == "an impossible time" else None)
+    fmt = {"too long for NumPy": "numpy", "too big for RLDS": "rlds"}.get(trouble, "parquet")
+    for args in (["create", "ds"], ["add-version", "ds", "1", "-b", bag, "-t", "/a", "-f", fmt]):
+        assert (r := _run("dataset", *args, "--db", db)).exit_code == 0, r.output
+    exports = [["export", bag, "-t", "/a", "-f", fmt, "-o", out], ["dataset", "export", "ds", "1", "--db", db, "-o", out]]
+    reads = [[c, bag] for c in ("info", "health", "quicklook", "qc")] + [["benchmark", bag, "--metrics", metrics]] + [["contract", "init", bag, "-o", out]]
+    if trouble == "a damaged part":
+        damage(bag)
+    elif trouble == "too long for NumPy":
+        monkeypatch.setattr(export, "NUMPY_HARD_CAP", 100)
+    elif trouble == "too big for RLDS":
+        def too_big(*args, **kwargs):  # without tensorflow the writer isn't reached
+            raise EpisodeTooLargeError("run.mcap", 5_000_000, 3, 2**31 - 1)
+        monkeypatch.setattr(BagFrame, "export", too_big)
+        monkeypatch.setattr(DatasetManager, "export_version", too_big)
+    elif trouble == "gaps":
+        bursts = [*every(10, 2, start=1), *every(10, 2, start=20)]
+        write_topics(bag, sorted([("/ref", t, None) for t in every(10, 30)] + [("/contact", t, None) for t in bursts],
+                                 key=lambda m: m[1]))
+    runs = {"a damaged part": reads + exports, "an impossible time": reads + exports, "gaps": reads[:3]}.get(trouble, exports)
+    advised = 0
+    for args in runs:
+        command = " ".join(args[:2]) if args[0] in ("dataset", "contract") else args[0]
+        text = _run(*args).output
+        there = set(_options(command)).union(*(
+            _options(name) for groups in re.findall(rf"(?: of|:|resurrector) {NAMED}(?: and {NAMED})?", text) for name in groups if name))
+        named = set(re.findall(r"(?<![\w-])--[a-z][a-z-]+", text))
+        assert named <= there, (args, named - there, text)
+        advised += bool(named)
+    assert advised >= 2, text
+
+
+@pytest.mark.parametrize("args, unused", [
+    (["export-frames", "BAG", "-t", "/camera/rgb", "--video", "-o", "v.mp4", "-f", "png"], "--format is for images"),
+    (["search-frames", "a red cup", "--clip-duration", "5"], "--clip-duration only applies with --clips"),
+    (["search-frames", "a red cup", "--clips", "--overwrite"], "--overwrite only applies with --save"),
+    (["mcp", "--port", "9000"], "--port only applies with --http"),
+])
+def test_an_option_that_does_nothing_is_named(args, unused, good_bag, tmp_path, monkeypatch):
+    """Would catch: `export-frames --video -f png` answered with an MP4 and no word about -f."""
+    from resurrector.agent import server
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server, "run", lambda *a, **kw: None)
+    if args[0] == "export-frames":
+        pytest.importorskip("cv2")
+    args = [good_bag if a == "BAG" else a for a in args]
+    r = _run(*args)
+    assert unused in r.stderr and "Not used" in r.stderr, r.output
+    at = next(i for i, a in enumerate(args) if a in ("-f", "--clip-duration", "--overwrite", "--port"))
+    assert "Not used" not in _run(*args[:at], *(["-o", "2.mp4"] if args[0] == "export-frames" else [])).output

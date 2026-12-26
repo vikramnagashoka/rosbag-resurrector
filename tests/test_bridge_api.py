@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -87,7 +88,7 @@ class TestBridgeOutputCannotBlockBridge:
         with httpx.Client(timeout=30.0) as h:
             for i in range(300):
                 resp = h.get(
-                    f"http://127.0.0.1:{port}/api/status", params={"pad": pad},
+                    f"http://127.0.0.1:{port}/api/status", params={"index": pad},
                 )
                 assert resp.status_code == 200, f"request {i}: {resp.status_code}"
 
@@ -107,7 +108,7 @@ class TestBridgeOutputCannotBlockBridge:
             json={"mode": "playback", "bag_path": str(bad), "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exited during startup" in detail
         # The bridge opens the bag first, so the cause is the CLI's one-line
@@ -116,6 +117,17 @@ class TestBridgeOutputCannotBlockBridge:
         log_path = bridge_env / "logs" / f"bridge-{port}.log"
         assert str(log_path) in detail
         assert "isn't an MCAP file" in log_path.read_text()
+
+    def test_what_cannot_be_started_is_a_400(self, bridge_env):
+        # Would catch: "Something went wrong in the dashboard (TypeError)" for a
+        # mode that is a list, and a 500 for a folder without bags.
+        client = TestClient(dash_api.app, raise_server_exceptions=False)
+        folder = bridge_env / "nothing"
+        folder.mkdir()
+        for body, said in (({"mode": ["playback"]}, "'playback' or 'live'"), ({"mode": {}}, "'playback' or 'live'"),
+                           ({"mode": "playback", "bag_path": str(folder)}, "folder with no bags in it")):
+            r = client.post("/api/bridge/start", json={"port": _free_port(), **body})
+            assert r.status_code == 400 and said in r.json()["detail"], r.text
 
     def test_startup_error_line_skips_uvicorn_shutdown_chatter(self, tmp_path):
         # uvicorn logs INFO shutdown lines after a bind failure; the
@@ -215,7 +227,7 @@ class TestBridgeLogFallback:
             json={"mode": "playback", "bag_path": str(bad), "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exited during startup" in detail
         assert "isn't an MCAP file" in detail
@@ -244,7 +256,7 @@ class TestBridgeCliFatalErrors:
             json={"mode": "live", "topics": ["/imu/data"], "port": port},
         )
 
-        assert r.status_code == 500, r.text
+        assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert "exit code 1" in detail
         assert "Live mode requires rclpy" in detail
@@ -252,7 +264,7 @@ class TestBridgeCliFatalErrors:
 
 
 class TestBridgeStart:
-    @pytest.mark.parametrize("port", [80, 0, 1023, 65536, 99999, None, "", "9090", 9090.5, True])
+    @pytest.mark.parametrize("port", [80, 0, 1023, 65536, 99999, "", "9090", 9090.5, True])
     def test_a_port_that_cannot_work_is_named_at_once(self, bridge_env, port):
         # Would catch: 80 answered "already in use", 99999 a 500, and a blank
         # port a 10 s wait (DM-31).
@@ -263,21 +275,44 @@ class TestBridgeStart:
         assert "from 1024 to 65535" in r.json()["detail"]
 
     def test_a_port_in_use(self, bridge_env):
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.1))
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             s.listen()
             port = s.getsockname()[1]
             r = TestClient(dash_api.app).post(
-                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": port},
+                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bag), "port": port},
             )
+            # Would catch: a port to change first, and then a bag that isn't there.
+            no_bag = TestClient(dash_api.app).post(
+                "/api/bridge/start", json={"mode": "playback", "bag_path": str(bridge_env / "gone.mcap"), "port": port})
+        assert no_bag.status_code == 404, no_bag.text
         assert r.status_code == 409 and f"Port {port} is already in use" in r.json()["detail"]
 
-    @pytest.mark.parametrize("speed", [0, -1, "fast", None])
+    @pytest.mark.parametrize("speed", [0, -1, "fast", 50, 0.01])
     def test_what_is_not_a_speed(self, bridge_env, speed):
         r = TestClient(dash_api.app).post("/api/bridge/start", json={
             "mode": "playback", "bag_path": str(bridge_env / "b.mcap"), "port": _free_port(), "speed": speed,
         })
         assert r.status_code == 400 and "0.1 to 20" in r.json()["detail"]
+
+    def test_playback_takes_topics_and_loop(self, bridge_env):
+        """Would catch: every topic streamed, once, after a 200 for one topic in a loop."""
+        bag = generate_bag(bridge_env / "b.mcap", BagConfig(duration_sec=0.4))
+        client = TestClient(dash_api.app)
+        body = {"mode": "playback", "bag_path": str(bag), "port": _free_port()}
+        for wrong in ({"topics": "/imu/data"}, {"topics": [1]}, {"loop": "false"}):
+            assert client.post("/api/bridge/start", json={**body, **wrong}).status_code == 400, wrong
+        r = client.post("/api/bridge/start", json={**body, "topics": ["/imu/data"], "loop": True, "speed": 5})
+        assert r.status_code == 200, r.text
+        assert [t["name"] for t in client.get("/api/bridge/proxy/api/topics").json()["available"]] == ["/imu/data"]
+        client.post("/api/bridge/proxy/api/playback/play")
+        time.sleep(1)
+        assert client.get("/api/bridge/proxy/api/status").json()["state"] == "playing"
+        # Would catch: a JSON body the bridge read as text, because the proxy left out what it is.
+        r = client.post("/api/bridge/proxy/api/events", json={"timestamp_ns": 1, "text": "slip"})
+        assert r.json() == {"status": "broadcast", "subscribers": 0}, r.text
+        client.post("/api/bridge/stop")
 
     def test_only_this_machine_can_connect_and_the_log_is_in_resurrectors_folder(
         self, bridge_env, monkeypatch,

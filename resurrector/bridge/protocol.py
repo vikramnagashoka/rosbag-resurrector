@@ -87,8 +87,10 @@ def stream_note(data: dict[str, Any]) -> str:
     under the topic's name. ``data`` is one message, so a list that is empty
     in it isn't named.
     """
-    if data.get("_unparsed") or data.get("_parse_error"):
+    if data.get("_unparsed"):
         return "Can't be decoded, so there is nothing to plot."
+    if data.get("_parse_error"):
+        return "No message has decoded so far, so there is nothing to plot."
     body = {k: v for k, v in data.items() if k != "header"}
     missing = [f"{name} ({what.split(':')[0].split(' with ')[0]})"
                for name, (_, what) in left_out(body).items()]

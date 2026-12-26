@@ -49,15 +49,14 @@ const answers: Record<string, () => unknown> = {
   getTopicData: () => ({ topic: '/a', total: 2, downsampled: false, columns: ['timestamp_ns', 'data'], data: rows(), t_sec: [0, 1] }),
   previewTransform: () => ({ topic: '/a', label: `result ${file}`, total: 2, recorded: false, downsampled: false,
     data: [0, 1].map(i => ({ [`result ${file}`]: i })), t_sec: [0, 1] }),
-  compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()] }),
+  compareTopicSeries: () => ({ labels: ['a', 'b'], series: [lines(), lines()], totals: [2, 2], downsampled: [false, false] }),
   getCameraFrameTime: () => ({ t_sec: Number(file), frames: 5 }),
-  getCameraFrameAtSec: () => ({ frame_index: Number(file) }),
   getCameraFrameAt: () => ({ frame_index: Number(file), dt_ns: 0 }),
-  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0 }),
-  getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, points: [] }),
+  getSceneTfTree: () => ({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: [] }),
+  getScenePointCloud: () => ({ frame_id: 'm', time_ns: 0, n_points: 0, n_recorded: 0, points: [] }),
   getSceneMarkers: () => ({ markers: [] }),
   getUrdfFromBag: () => ({ urdf: '<robot/>', topic: '/robot_description' }),
-  listSceneTopics: () => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/a'], images: ['/a'], markers: ['/a'] }),
+  listSceneTopics: () => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/a'], images: ['/a'], markers: ['/a'], silent: [] }),
   getFrameIndexStatus: () => ({ bag_id: 1, indexed: true, frame_count: 5, topics_indexed: ['/a'], topics_missing: [] }),
   searchFrames: () => ({ results: [], total: 0 }),
   explainTimeRange: () => ({
@@ -101,7 +100,7 @@ const feed = (cell: Partial<Cell>) => (
   <CellFeed
     cells={[{ id: 'c', topic: '/a', ...cell } as Cell]} bagId={1} allBags={answers.listBags() as Bag[]}
     plottableTopics={['/a', '/b']} imageTopics={['/a']} pointcloudTopics={['/a']} messageCountFor={() => 5}
-    sceneTimeNs={0} runtime={{}} cursorFor={() => 1} onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}}
+    sceneAtSec={0} runtime={{}} cursorFor={() => 1} onDelete={() => {}} onRuntime={() => {}} onPatchCell={() => {}}
     onCursor={() => {}} onToggleLink={() => {}} onOpenFrame={() => {}} onPlot={() => {}} onOtherFile={() => {}}
   />
 )
@@ -113,7 +112,7 @@ describe('another file', () => {
     ['plot cell', () => feed({ type: 'plot' }), ['getTopicSeries', 'getValueAt']],
     ['stats cell', () => feed({ type: 'stats' }), ['getTopicStats']],
     ['sync cell', () => feed({ type: 'sync', topics: ['/a', '/b'] }), ['getSyncedData']],
-    ['image cell', () => feed({ type: 'image' }), ['getCameraFrameAtSec', 'getCameraFrameTime']],
+    ['image cell', () => feed({ type: 'image' }), ['getCameraFrameAt', 'getCameraFrameTime']],
     ['scene cell', () => feed({ type: 'scene' }), ['getScenePointCloud', 'getSceneTfTree']],
     ['search cell', () => feed({ type: 'search', query: 'a cup' }), ['getFrameIndexStatus', 'searchFrames']],
     ['transform cell', () => feed({ type: 'transform', ...COLUMN }), ['getTopicSeries', 'previewTransform']],
@@ -123,7 +122,7 @@ describe('another file', () => {
     ['explanation', () => <ExplainPanel bagId={1} startSec={0} endSec={1} onClose={() => {}} />, ['explainTimeRange']],
     ['pictures', () => <ImageViewer bagId={1} topic="/a" totalFrames={5} />, ['getCameraFrameTime']],
     ['messages', () => <Messages bagId={1} topic="/a" />, ['getTopicData']],
-    ['scene', () => <SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} />,
+    ['scene', () => <SceneViewer bagId={1} bagDurationSec={2} />,
       ['getCameraFrameAt', 'getSceneMarkers', 'getScenePointCloud', 'getSceneTfTree', 'getUrdfFromBag', 'listSceneTopics']],
     ['transform dialog', () => (
       <TransformEditor bagId={1} topic="/a" numericColumns={['data']} onSave={() => {}} onClose={() => {}} />), ['previewTransform']],
@@ -253,12 +252,12 @@ it('an explanation goes with its file, and one still being written never comes',
 
 it('the 3D scene keeps what was hidden and picked', async () => {
   // Would catch: the cloud that was just hidden, back after another program wrote the file.
-  const scene = () => <SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} />
+  const scene = () => <SceneViewer bagId={1} bagDurationSec={2} />
   const { rerender } = render(on(scene()))
   await settle()
   const clouds = vi.mocked(api.getScenePointCloud)
   expect(clouds.mock.lastCall![1]).toBe('/a')
-  vi.mocked(api.listSceneTopics).mockResolvedValue({ tf: ['/tf'], tf_static: [], pointclouds: ['/first', '/a'], images: ['/new'], markers: ['/a'] })
+  vi.mocked(api.listSceneTopics).mockResolvedValue({ tf: ['/tf'], tf_static: [], pointclouds: ['/first', '/a'], images: ['/new'], markers: ['/a'], silent: [] })
   file = '2'
   rerender(on(scene()))
   await settle()
@@ -524,7 +523,7 @@ describe('a page', () => {
   it('the Explorer closes a topic that the new recording hasn’t', async () => {
     // Would catch: its window and its derived lines, on the next topic opened.
     vi.mocked(api.listAnnotations).mockResolvedValue({ annotations: [
-      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
+      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, in_recording: true, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
     at('/classic/bag/1?topic=%2Fa&start=0&end=2')
     await settle()
     fireEvent.click(screen.getByText('Transform…'))
@@ -544,7 +543,7 @@ describe('a page', () => {
     // Would catch: the Transform dialog or the explanation, back by itself on
     // the next topic that is opened.
     vi.mocked(api.listAnnotations).mockResolvedValue({ annotations: [
-      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
+      { id: 1, bag_id: 1, timestamp_ns: 1e9, t_sec: 1, in_recording: true, topic: null, text: 'look here', created_at: '', updated_at: '' }] } as never)
     for (const open of ['Transform…', 'Explain ✨']) {
       file = '1'; topics = ['/a', '/b']
       at('/classic/bag/1?topic=%2Fa&start=0&end=2')

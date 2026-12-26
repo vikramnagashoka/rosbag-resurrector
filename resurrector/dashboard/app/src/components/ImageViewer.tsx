@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { useFrameError } from '../lib/useFrameError'
 import { useFrameLine } from '../lib/useFrameLine'
@@ -9,14 +9,16 @@ interface Props {
   topic: string
   totalFrames: number
   initialFrame?: number
+  onFrame?: (frame: number) => void
 }
 
 // Camera frames of one topic. The parent keys it by topic, so another topic
 // starts at its own first frame.
-export default function ImageViewer({ bagId, topic, totalFrames: recorded, initialFrame = 0 }: Props) {
+export default function ImageViewer({ bagId, topic, totalFrames: recorded, initialFrame = 0, onFrame }: Props) {
   const { frames: totalFrames, missing } = useFrames(bagId, topic, recorded)
   const [asked, setCurrentFrame] = useState(() => Math.max(0, Math.trunc(initialFrame) || 0))
   const currentFrame = Math.min(asked, Math.max(0, totalFrames - 1))
+  useEffect(() => onFrame?.(currentFrame), [currentFrame])   // eslint-disable-line react-hooks/exhaustive-deps
   const [loading, setLoading] = useState(false)
 
   const url = api.frameUrl(bagId, topic, currentFrame, 640)

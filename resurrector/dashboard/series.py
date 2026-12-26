@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.topic_names import safe_names, topic_of_column
 
 # Integers past this are rounded when JavaScript parses them.
@@ -85,7 +86,9 @@ def held_value_notes(
     looks just like a measured one. A value within the match tolerance of
     the topic's own time is a match, not a held one.
     """
-    near = int(min((50.0 if tolerance_ms is None else tolerance_ms) * 1e6, 2.0**62))  # inf: any time matches
+    from resurrector.core.sync import _tolerance_ns
+
+    near = _tolerance_ns("nearest", tolerance_ms)
     start_ns = int(bf.metadata.start_time_ns or 0)
     names = safe_names(topics, quiet=True)
     notes = []
@@ -95,12 +98,12 @@ def held_value_notes(
         columns = [c for c in df.columns if topic_of_column(c, names) == info.name]
         for rows, when, says in (
             (df.filter(pl.col("timestamp_ns") < info.first_time_ns - near), info.first_time_ns,
-             "Rows before {topic} starts ({sec:.2f} s) show its first value."),
+             "Rows before {topic} starts ({sec} s) show its first value."),
             (df.filter(pl.col("timestamp_ns") > info.last_time_ns + near), info.last_time_ns,
-             "Rows after {topic} ends ({sec:.2f} s) show its last value."),
+             "Rows after {topic} ends ({sec} s) show its last value."),
         ):
             if rows.height and any(rows[c].fill_nan(None).null_count() < rows.height
                                    if rows.schema[c].is_float() else rows[c].null_count() < rows.height
                                    for c in columns):
-                notes.append(says.format(topic=info.name, sec=bag_seconds(int(when), start_ns)))
+                notes.append(says.format(topic=info.name, sec=sec_text(bag_seconds(int(when), start_ns))))
     return notes

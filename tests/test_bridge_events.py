@@ -126,6 +126,15 @@ class TestEventsEndpoint:
         assert "text" in r.text.lower()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", ['{"text": "spike"}', '{"text": "spike", "timestamp_ns": Infinity}'])
+    async def test_an_event_without_a_time_returns_400(self, synth_bag, body):
+        """Would catch: an event put at 1970, and a 500."""
+        transport = ASGITransport(app=create_bridge_app(mode="playback", bag_path=synth_bag))
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r = await client.post("/api/events", content=body, headers={"content-type": "application/json"})
+        assert r.status_code == 400 and "timestamp_ns" in r.json()["error"]
+
+    @pytest.mark.asyncio
     async def test_non_integer_timestamp_returns_400(self, synth_bag):
         app = create_bridge_app(mode="playback", bag_path=synth_bag)
         transport = ASGITransport(app=app)

@@ -98,6 +98,12 @@ class TestServeUrdfByPath:
         assert "<robot" in body["urdf"]
         assert body["urdf"].count("<link") == 2
 
+    async def test_a_browser_asks_again(self, app_client, urdf_file):
+        """Would catch: Load showing the URDF from before the last edit, for five minutes."""
+        async with app_client as client:
+            r = await client.get("/api/scene/urdf", params={"path": str(urdf_file)})
+        assert "max-age" not in r.headers.get("cache-control", "")
+
     async def test_returns_resolved_path(self, app_client, urdf_file):
         async with app_client as client:
             r = await client.get("/api/scene/urdf", params={"path": str(urdf_file)})
@@ -325,12 +331,12 @@ class TestUrdfFromBag:
         assert r.status_code == 200
         assert r.json()["topic"] == "/my_robot/urdf"
 
-    async def test_response_is_cached(
+    async def test_a_browser_asks_again(
         self, indexed_bag_with_urdf, tmp_dir, monkeypatch,
     ):
-        # Cache-Control header lets the browser skip re-fetching during scrub
+        """Would catch: the robot of the file before, for five minutes after a bag is replaced."""
         _, db_path, bag_id = indexed_bag_with_urdf
         client = make_client(db_path, tmp_dir, monkeypatch)
         async with client:
             r = await client.get(f"/api/bags/{bag_id}/scene/urdf-from-bag")
-        assert "cache-control" in {k.lower() for k in r.headers.keys()}
+        assert r.status_code == 200 and "max-age" not in r.headers.get("cache-control", "")

@@ -4,8 +4,8 @@
 import { describe, expect, it } from 'vitest'
 import type { TopicSeriesResponse } from '../api'
 import {
-  damagedLine, defaultColumn, defaultShown, drawnLine, flatRange, hasLonePoint, leftOutLine, nearestIndex, readablePart,
-  resultLine, shownLines, signalsFirst, toLines,
+  damagedLine, defaultColumn, defaultShown, drawnLine, flatRange, hasLonePoint, leftOutLine, nearestIndex, overlayLine,
+  readablePart, resultLine, shownLines, signalsFirst, toLines, trace,
 } from './plotSeries'
 
 const at = (v: (number | null)[]) => ({ t: v.map((_, i) => i), v })
@@ -33,6 +33,22 @@ describe('which lines show', () => {
     // drawn by default, or a rising position mistaken for a clock.
     const lines = toLines({ t: at([1.7e9, 1.7e9 + 1]), x: at([1, 2]) })
     expect(defaultShown(lines)).toEqual(['x'])
+  })
+
+  it('knows PX4’s clocks', () => {
+    // Would catch: a drone's attitude opening on two lines of 1.2e8 with the
+    // quaternion flat at the bottom.
+    const lines = toLines({ timestamp: at([1.2e8, 1.21e8]), timestamp_sample: at([1.19e8, 1.2e8]), 'q.0': at([1, 0.9]) })
+    expect([defaultShown(lines), defaultColumn(lines)]).toEqual([['q.0'], 'q.0'])
+  })
+
+  it('knows the bytes of an image from a measured offset', () => {
+    // Would catch: steering_offset and latency_ns left out of the plot, and
+    // last in every picker.
+    const lines = toLines(Object.fromEntries([
+      'steering_offset', 'latency_ns', 'height', 'exposure_time_ns', 'data_length', '_pixel_data_offset', '_pointcloud_data_length',
+    ].map(name => [name, at([1, 2])])))
+    expect(defaultShown(lines)).toEqual(['steering_offset', 'latency_ns', 'height', 'exposure_time_ns'])
   })
 
   it('shows the clock of a topic that has nothing else', () => {
@@ -119,4 +135,18 @@ it('says how many messages the points stand for', () => {
   // Would catch: "1,000 messages · downsampled to 2000".
   expect(drawnLine(1000, false, IMU)).toBe('1,000 messages')
   expect(drawnLine(10001, true, IMU)).toBe('10,001 messages, drawn as 3 points (lows and highs)')
+})
+
+it('draws a value that stands alone as a dot', () => {
+  // Would catch: a transform or overlay of a topic with a value now and then
+  // that shows an empty chart.
+  expect(trace(at([1, null, 2, 3]))).toMatchObject({ mode: 'lines+markers', x: [0, 1, 2, 3], y: [1, null, 2, 3] })
+  expect(trace(at([1, 2, null, 3, 4])).mode).toBe('lines')
+})
+
+it('says of an overlay how many messages its lines stand for', () => {
+  const answer = { totals: [300_000, 100], downsampled: [true, false] } as any
+  expect(overlayLine(answer, [at([1, 2]), at([3, 4, 5])])).toBe(drawnLine(300_100, true, [{ label: '', ...at([0, 1, 0, 1, 2]) }]))
+  expect(overlayLine(answer, [at([1, 2])])).toContain('300,100')
+  expect(overlayLine({ ...answer, downsampled: [false, false] }, [at([1, 2])])).toBe('300,100 messages')
 })

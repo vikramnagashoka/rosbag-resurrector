@@ -87,6 +87,40 @@ class TestNumpyHardCap:
         for name, rows in (("slice", 100), ("slow", 20)):
             assert len(np.load(tmp_dir / name / "imu_data.npz")["timestamp_ns"]) == rows
 
+    @pytest.mark.parametrize("site", ["exporter", "dataset"])
+    def test_a_synced_table_has_the_rows_of_its_anchor(self, monkeypatch, tmp_dir, small_bag, site):
+        """Would catch: a table of 20 rows refused for the 400 messages of a
+        topic that isn't its anchor."""
+        from resurrector.core.dataset import BagRef, DatasetManager, SyncConfig
+
+        lidar, imu = "/lidar/scan", "/imu/data"
+
+        def export(out, anchor, topics=(lidar, imu)):
+            if site == "exporter":
+                Exporter().export(BagFrame(small_bag), list(topics), "numpy", tmp_dir / out,
+                                  sync=True, sync_anchor=anchor)
+                return tmp_dir / out
+            mgr = DatasetManager(tmp_dir / "index.db")
+            try:
+                mgr.create(out)
+                mgr.create_version(out, "1", bag_refs=[BagRef(path=str(small_bag), topics=list(topics))],
+                                   sync_config=SyncConfig(anchor=anchor), export_format="numpy")
+                return mgr.export_version(out, "1", tmp_dir)
+            finally:
+                mgr.close()
+
+        rows = BagFrame(small_bag)[lidar].message_count
+        monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", rows)
+        table = np.load(next(export("anchored", lidar).glob("*.npz")))
+        assert len(table["timestamp_ns"]) == rows
+        for out, anchor, topics in (("fastest", None, (lidar, imu)), ("imu", imu, (lidar, imu)), ("one", imu, (imu,))):
+            with pytest.raises(LargeTopicError):
+                export(out, anchor, topics)
+        monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", rows - 1)
+        with pytest.raises(LargeTopicError) as exc:
+            export("over", lidar)
+        assert exc.value.topic_name == lidar
+
     def test_over_cap_other_formats_still_work(self, monkeypatch, tmp_dir, small_bag):
         """The cap is NumPy-specific. Parquet must still succeed past it."""
         monkeypatch.setattr(export_module, "NUMPY_HARD_CAP", 100)

@@ -17,7 +17,11 @@ them up, but the core math is unit-testable without a bag file.
 
 from __future__ import annotations
 
+import bisect
+import contextlib
 import struct
+import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +31,16 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # TF tree
 # ---------------------------------------------------------------------------
+
+# What transforms are read from. Robots in namespaces have topics of their own
+# (/robot1/tf) with the same frame names on each, so those aren't mixed in.
+TF_TOPICS = ("/tf_static", "/tf")
+
+
+def tf_left_out(topics: Iterable[Any]) -> list[str]:
+    """The names of the :class:`TopicInfo` with transforms that aren't read."""
+    return [t.name for t in topics
+            if t.message_count and t.name not in TF_TOPICS and t.message_type.endswith("/TFMessage")]
 
 
 @dataclass(frozen=True)
@@ -78,25 +92,42 @@ class TFTree:
         # child_frame → static Transform (only one allowed per child)
         self._static: dict[str, Transform] = {}
         self._max_history = max_history
+        # child_frame → how many of its transforms were left out, being NaN or infinite
+        self.ignored: dict[str, int] = {}
+        # how many messages with transforms didn't decode: what is there of them is in the tree
+        self.failed = 0
 
-    def add(self, tf: Transform) -> None:
+    def copy(self) -> TFTree:
+        """A tree with the same transforms, to add others to."""
+        new = TFTree(self._max_history)
+        new._static, new.ignored, new.failed = dict(self._static), dict(self.ignored), self.failed
+        new._dynamic = {child: list(history) for child, history in self._dynamic.items()}
+        return new
+
+    def add(self, tf: Transform, at_ns: int | None = None) -> None:
         """Insert a transform. Static and dynamic stored separately.
 
-        For dynamic edges we keep at most ``max_history`` samples per
-        child frame to bound memory on long bags.
+        Lookups find it by ``at_ns``, or by its own stamp. A bag's messages
+        are found by when they were recorded, which a stamp of another
+        computer or of a simulation doesn't say. For dynamic edges we keep at most ``max_history`` samples per
+        child frame to bound memory on long bags. One with NaN or infinite
+        numbers is only counted in ``ignored``, as tf2 ignores it: the one before it holds on.
         """
+        if not np.isfinite((*tf.translation, *tf.rotation)).all():
+            self.ignored[tf.child_frame] = self.ignored.get(tf.child_frame, 0) + 1
+            return
         if tf.is_static:
             self._static[tf.child_frame] = tf
             return
         history = self._dynamic.setdefault(tf.child_frame, [])
+        at_ns = tf.timestamp_ns if at_ns is None else at_ns
         # Common case: incoming is newer than the tail → just append.
         # Out-of-order: keep the list sorted (rare; cheap to bisect-insert).
-        if not history or tf.timestamp_ns >= history[-1][0]:
-            history.append((tf.timestamp_ns, tf))
+        if not history or at_ns >= history[-1][0]:
+            history.append((at_ns, tf))
         else:
-            import bisect
-            idx = bisect.bisect_left([h[0] for h in history], tf.timestamp_ns)
-            history.insert(idx, (tf.timestamp_ns, tf))
+            idx = bisect.bisect_left([h[0] for h in history], at_ns)
+            history.insert(idx, (at_ns, tf))
         # Evict oldest if over capacity
         if len(history) > self._max_history:
             del history[0:len(history) - self._max_history]
@@ -231,7 +262,68 @@ class TFTree:
             "roots": self.root_frames(),
             "static_count": len(self._static),
             "dynamic_count": sum(len(h) for h in self._dynamic.values()),
+            "ignored": dict(self.ignored),
+            "failed": self.failed,
         }
+
+
+class TransformLog:
+    """A recording's transforms as they were at any time: the latest of each
+    child frame by then, and every static one.
+
+    A time needs all of ``/tf`` before it, a second per 50,000 messages. So
+    what holds is kept at up to :data:`MARKS` places on the way, and a time
+    is answered from the last one before it. Memory goes with the number of
+    frames, not of messages.
+    """
+
+    MARKS = 256
+
+    def __init__(self, parser) -> None:
+        self._parser = parser
+        self._lock = threading.Lock()  # a page asks for its cloud, markers and frames at once
+        topics = parser.get_metadata().topics
+        counts = {t.name: t.message_count for t in topics}
+        self.left_out = tf_left_out(topics)
+        self._topics = counts.keys() & set(TF_TOPICS)
+        self._every = max(500, -(-counts.get("/tf", 0) // self.MARKS))
+        self._marks: list[tuple[int, TFTree]] = []  # (time, the transforms of all messages before it)
+
+    def at(self, time_ns: int) -> TFTree:
+        """Raises ValueError when the bag's own definition of a transform lacks what placing one takes."""
+        with self._lock:
+            if not self._marks:
+                tree = TFTree(max_history=1)
+                for msg in self._messages("/tf_static"):
+                    self._add(tree, "/tf_static", msg)
+                self._marks.append((0, tree))
+            i = max(bisect.bisect_right(self._marks, time_ns, key=lambda mark: mark[0]) - 1, 0)
+            since, tree = self._marks[i]
+            tree, new, before, count = tree.copy(), i == len(self._marks) - 1, since, 0
+            for msg in self._messages("/tf", since, int(time_ns) + 1):
+                if new and count >= self._every and msg.timestamp_ns > before:
+                    self._marks.append((msg.timestamp_ns, tree.copy()))
+                    count = 0
+                self._add(tree, "/tf", msg)
+                before, count = msg.timestamp_ns, count + 1
+            return tree
+
+    def _messages(self, topic: str, start_ns: int | None = None, end_ns: int | None = None):
+        return self._parser.read_messages([topic], start_ns, end_ns) if topic in self._topics else ()
+
+    @staticmethod
+    def _add(tree: TFTree, topic: str, msg) -> None:
+        # From the decoded message: the raw bytes follow the bag's own definition.
+        found = msg.data.get("transforms", ())
+        if "_parse_error" in msg.data:
+            tree.failed += 1
+            found = [t.to_dict() for t in parse_tf_message(msg.raw_data)] if "_cut_short" in msg.data else ()
+        for t in found:
+            if "translation" not in t:
+                raise ValueError(f"The transforms on {topic!r} can't be placed: the bag's own definition of "
+                                 "them lacks a field that a ROS 2 transform has")
+            tree.add(Transform(t["parent_frame"], t["child_frame"], t["timestamp_ns"], tuple(t["translation"]),
+                               tuple(t["rotation"]), topic == "/tf_static"), msg.timestamp_ns)
 
 
 def _tf_to_matrix(
@@ -288,33 +380,30 @@ def _bisect_nearest(sorted_keys: list[int], target: int) -> int:
 # ---------------------------------------------------------------------------
 
 
-def parse_tf_message(raw_data: bytes, is_static: bool = False) -> list[Transform]:
+def parse_tf_message(raw_data: bytes, is_static: bool = False, strict: bool = False) -> list[Transform]:
     """Decode a ``tf2_msgs/TFMessage`` CDR payload.
 
     A TFMessage is a length-prefixed sequence of TransformStamped:
     each is ``Header (sec, nsec, frame_id) + child_frame_id + Vector3
     translation + Quaternion rotation``.
 
-    Returns a list of ``Transform`` records. Empty list on malformed
-    payloads (logged but not raised — one bad TF message shouldn't
-    abort a whole bag scan).
+    Returns a list of ``Transform`` records: of a message that ends early
+    those before that, or with ``strict`` an error (struct.error, IndexError
+    or ValueError).
     """
-    if len(raw_data) < 4:
-        return []
     buf = raw_data[4:]  # skip CDR encapsulation header
     out: list[Transform] = []
     try:
         # Sequence count (uint32, 4-byte aligned)
         (n,) = struct.unpack_from("<I", buf, 0)
         off = 4
-        if n > 100_000:  # sanity
-            return []
         for _ in range(n):
             tf, off = _parse_transform_stamped(buf, off, is_static)
             if tf is not None:
                 out.append(tf)
     except Exception:
-        return out
+        if strict:
+            raise
     return out
 
 
@@ -347,6 +436,25 @@ def _parse_transform_stamped(
         rotation=(qx, qy, qz, qw),
         is_static=is_static,
     ), off
+
+
+def transform_from_fields(t: dict[str, Any]) -> Transform:
+    """A :class:`Transform` from a schema-decoded TransformStamped dict."""
+    header, move, turn = t["header"], t["transform"]["translation"], t["transform"]["rotation"]
+    return Transform(
+        parent_frame=header["frame_id"],
+        child_frame=t["child_frame_id"],
+        timestamp_ns=header["stamp_sec"] * 1_000_000_000 + header["stamp_nsec"],
+        translation=(move["x"], move["y"], move["z"]),
+        rotation=(turn["x"], turn["y"], turn["z"], turn["w"]),
+    )
+
+
+def frame_names(transform: dict[str, Any]) -> tuple[str, str]:
+    """The parent and the child of a decoded transform, also of one whose
+    definition lacks something a :class:`Transform` needs."""
+    return (transform["parent_frame"], transform["child_frame"]) if "parent_frame" in transform else (
+        (transform.get("header") or {}).get("frame_id", ""), transform.get("child_frame_id", ""))
 
 
 def _read_cdr_string(buf: bytes, off: int) -> tuple[str, int]:
@@ -385,10 +493,12 @@ class PointCloud2Meta:
     point_step: int
     row_step: int
     is_bigendian: bool
-    is_dense: bool
+    is_dense: bool | None  # False: some points can be NaN. None when the message ends before it
     fields: list[dict[str, Any]] = field(default_factory=list)
     data_offset: int = 0  # offset (within raw_data, AFTER CDR header) where points start
     data_length: int = 0
+    stamp_sec: int = 0
+    stamp_nsec: int = 0
 
 
 def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
@@ -415,8 +525,6 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
         # Fields[]
         (n_fields,) = struct.unpack_from("<I", buf, off)
         off += 4
-        if n_fields > 100:  # sanity
-            return None
         fields = []
         for _ in range(n_fields):
             name, off = _read_cdr_string(buf, off)
@@ -445,7 +553,7 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
         (data_len,) = struct.unpack_from("<I", buf, off)
         off += 4
         data_offset = off + 4  # +4 for the CDR encapsulation header we skipped
-        # is_dense follows the data array; we don't read it (not on the hot path)
+        dense = raw_data[data_offset + data_len:data_offset + data_len + 1]
         return PointCloud2Meta(
             frame_id=frame_id,
             height=height,
@@ -453,13 +561,27 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
             point_step=point_step,
             row_step=row_step,
             is_bigendian=bool(is_bigendian),
-            is_dense=True,
+            is_dense=bool(dense[0]) if dense else None,
             fields=fields,
             data_offset=data_offset,
             data_length=data_len,
+            stamp_sec=sec,
+            stamp_nsec=nsec,
         )
     except Exception:
         return None
+
+
+def pointcloud2_meta_from_fields(m: dict[str, Any]) -> PointCloud2Meta:
+    """:class:`PointCloud2Meta` from a decoded PointCloud2 (``Message.data``), which
+    follows the bag's own definition of the type. KeyError for a damaged message."""
+    return PointCloud2Meta(
+        frame_id=m["header"]["frame_id"],
+        **{k: m[k] for k in ("height", "width", "point_step", "row_step", "is_bigendian", "fields")},
+        is_dense=m.get("is_dense", True),
+        data_offset=m["_pointcloud_data_offset"],
+        data_length=m["_pointcloud_data_length"],
+    )
 
 
 def decode_pointcloud2_xyz(
@@ -467,54 +589,42 @@ def decode_pointcloud2_xyz(
 ) -> np.ndarray | None:
     """Decode the (x, y, z) points of a PointCloud2 into an Nx3 float32 array.
 
-    Skips fields other than x/y/z. Stride-based reading so we don't
-    need to materialize the full struct array. Returns ``None`` if x/y/z
-    aren't present as float32 fields (the common case; uncommon
-    encodings are deferred to v0.6+ when we have real data to test on).
+    Follows the message's ``row_step`` (rows can end in padding) and
+    ``is_bigendian``. Skips fields other than x/y/z, and points where one of
+    them is NaN or infinite. Returns ``None`` if x/y/z aren't present as
+    float32 fields (the common case; uncommon encodings are deferred to
+    v0.6+ when we have real data to test on), or without one whole point.
 
-    ``max_points`` caps the returned array length — useful for the API
-    layer to enforce wire-size budgets.
+    ``max_points`` is the most points returned, taken evenly over the cloud:
+    useful for the API layer to enforce wire-size budgets.
     """
-    # Locate x/y/z field offsets, require float32
-    field_lookup = {f["name"]: f for f in meta.fields}
-    needed = ("x", "y", "z")
-    if not all(n in field_lookup for n in needed):
+    fields = {f["name"]: f for f in meta.fields}
+    offsets = [fields[axis]["offset"] for axis in "xyz" if axis in fields and fields[axis]["datatype"] == 7]
+    if len(offsets) < 3 or max(offsets) + 4 > meta.point_step:
         return None
-    if not all(field_lookup[n]["datatype"] == 7 for n in needed):
-        return None
-
-    n_points = meta.height * meta.width
-    if n_points == 0:
+    if meta.height * meta.width == 0:
         return np.zeros((0, 3), dtype=np.float32)
 
-    if max_points and n_points > max_points:
-        # Decimate: every Kth point
-        stride = max(1, n_points // max_points)
-    else:
-        stride = 1
+    payload = memoryview(raw_data)[meta.data_offset:meta.data_offset + meta.data_length]
+    # What is there of a message that was cut short: whole points of one row, or whole rows.
+    height, width = meta.height, meta.width if meta.height > 1 else min(meta.width, len(payload) // meta.point_step)
+    row = width * meta.point_step
+    step = max(meta.row_step, row)
+    height = min(height, (len(payload) - row) // step + 1) if row else 0
+    if height < 1:
+        return None
 
-    payload = raw_data[meta.data_offset:meta.data_offset + meta.data_length]
-    if len(payload) < n_points * meta.point_step:
-        n_points = len(payload) // meta.point_step
-        if n_points <= 0:
-            return None
+    point = np.dtype({"names": list("xyz"), "formats": [">f4" if meta.is_bigendian else "<f4"] * 3,
+                      "offsets": offsets, "itemsize": meta.point_step})
+    cloud = np.ndarray((height, width), point, payload, strides=(step, meta.point_step))
+    out = np.stack([cloud[axis].ravel() for axis in "xyz"], axis=1).astype(np.float32, copy=False)
+    out = out[np.isfinite(out).all(axis=1)]  # unstructured sweeps are full of NaN
+    return thinned(out, max_points)
 
-    x_off = field_lookup["x"]["offset"]
-    y_off = field_lookup["y"]["offset"]
-    z_off = field_lookup["z"]["offset"]
-    point_step = meta.point_step
 
-    indices = np.arange(0, n_points, stride, dtype=np.int64)
-    base = indices * point_step
-    out = np.empty((len(indices), 3), dtype=np.float32)
-    raw_arr = np.frombuffer(payload, dtype=np.uint8)
-    for i, b in enumerate(base):
-        out[i, 0] = raw_arr[b + x_off:b + x_off + 4].view(np.float32)[0]
-        out[i, 1] = raw_arr[b + y_off:b + y_off + 4].view(np.float32)[0]
-        out[i, 2] = raw_arr[b + z_off:b + z_off + 4].view(np.float32)[0]
-    # Filter out NaN/inf (common in unstructured sweeps)
-    mask = np.isfinite(out).all(axis=1)
-    return out[mask]
+def thinned(points: np.ndarray, max_points: int | None) -> np.ndarray:
+    """At most ``max_points`` of ``points``, taken evenly."""
+    return points[:: -(-len(points) // max_points)] if max_points and len(points) > max_points else points
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +646,7 @@ MARKER_TYPES = {
     9: "TEXT_VIEW_FACING",
     10: "MESH_RESOURCE",
     11: "TRIANGLE_LIST",
+    12: "ARROW_STRIP",
 }
 
 # Marker.action enum
@@ -547,14 +658,13 @@ MARKER_ACTIONS = {
 }
 
 
-@dataclass
-class Marker:
-    """Decoded visualization_msgs/Marker.
+_NO_POINTS, _NO_COLORS = np.zeros((0, 3)), np.zeros((0, 4), np.float32)
+_NO_POINTS.flags.writeable = _NO_COLORS.flags.writeable = False  # every marker without any has these
 
-    Subset of the full Marker message — covers the fields the SceneViewer
-    actually needs to render. Less-used fields (mesh_resource, mesh_use_embedded_materials,
-    text content for TEXT_VIEW_FACING) are present but not rendered in v0.6.0.
-    """
+
+@dataclass(eq=False)  # arrays have no one answer to ==
+class Marker:
+    """Decoded visualization_msgs/Marker, as ROS 2 Humble defines it."""
     frame_id: str
     timestamp_ns: int
     ns: str
@@ -569,6 +679,9 @@ class Marker:
     frame_locked: bool
     text: str = ""
     mesh_resource: str = ""
+    points: np.ndarray = field(default_factory=lambda: _NO_POINTS)  # Nx3
+    colors: np.ndarray = field(default_factory=lambda: _NO_COLORS)  # Nx4, one a point, or none
+    mesh_use_embedded_materials: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -588,17 +701,10 @@ class Marker:
             "frame_locked": self.frame_locked,
             "text": self.text,
             "mesh_resource": self.mesh_resource,
+            "points": self.points,
+            "colors": self.colors,
+            "mesh_use_embedded_materials": self.mesh_use_embedded_materials,
         }
-
-
-# The field order the hand-written parser below reads (ROS 2 Humble).
-# Iron and later insert texture_resource, texture and uv_coordinates
-# before text, and mesh_file before mesh_use_embedded_materials.
-HUMBLE_MARKER_FIELDS = (
-    "header", "ns", "id", "type", "action", "pose", "scale", "color", "lifetime",
-    "frame_locked", "points", "colors", "text", "mesh_resource",
-    "mesh_use_embedded_materials",
-)
 
 
 def marker_from_fields(m: dict[str, Any]) -> Marker:
@@ -620,10 +726,46 @@ def marker_from_fields(m: dict[str, Any]) -> Marker:
         frame_locked=bool(m["frame_locked"]),
         text=m.get("text", ""),
         mesh_resource=m.get("mesh_resource", ""),
+        points=np.array([(p["x"], p["y"], p["z"]) for p in m.get("points", ())]).reshape(-1, 3),
+        colors=np.array([(c["r"], c["g"], c["b"], c["a"]) for c in m.get("colors", ())], np.float32).reshape(-1, 4),
+        mesh_use_embedded_materials=bool(m.get("mesh_use_embedded_materials", False)),
     )
 
 
-def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
+# How many points one line, triangle or cube of a marker takes; one, but for these.
+_TOGETHER = {5: 2, 11: 3}
+_FOR_PAGE = (*(f for f in Marker.__dataclass_fields__ if f not in ("points", "colors")), "type_name", "action_name")
+
+
+def marker_for_page(marker: dict[str, Any], every: int = 1) -> dict[str, Any]:
+    """A decoded marker as JSON has it: without a texture's or a mesh's bytes, and
+    with one in ``every`` of the lines, triangles or cubes that its points make.
+    ``n_points`` is how many points were recorded."""
+    points, colors = marker["points"], marker["colors"]
+    n, together = len(points), _TOGETHER.get(marker["type"], 1)
+    if together == 3 and len(colors) * 3 == n:  # RViz takes one a triangle too
+        colors = np.repeat(colors, 3, axis=0)
+    keep = slice(None)
+    if every > 1 and marker["type"]:  # an arrow's two points are its ends
+        keep = (np.arange(0, n // together, every)[:, None] * together + np.arange(together)).ravel()
+        if marker["type"] in (4, 12) and n and keep[-1] != n - 1:  # a strip ends where it ended
+            keep = np.append(keep, n - 1)
+    return {**{k: marker[k] for k in _FOR_PAGE}, "n_points": n, "points": points[keep].tolist(),
+            "colors": colors[keep].tolist() if len(colors) == n else []}
+
+
+def _read_rows(buf: bytes, off: int, dtype: str, width: int) -> tuple[np.ndarray, int]:
+    """A CDR sequence of messages that are ``width`` numbers each."""
+    off = (off + 3) & ~3
+    (n,) = struct.unpack_from("<I", buf, off)
+    off += 4
+    size = np.dtype(dtype).itemsize
+    if n:
+        off = (off + size - 1) & -size
+    return np.frombuffer(buf, dtype, n * width, off).reshape(n, width), off + n * width * size
+
+
+def _parse_marker_inline(buf: bytes, off: int, strict: bool = False) -> tuple[Marker | None, int]:
     """Parse a Marker body starting at ``off`` (no CDR header skip).
 
     Returns ``(marker, new_offset)`` or ``(None, off)`` on parse failure.
@@ -670,38 +812,17 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
         # Tail: points[], colors[], text, mesh_resource, mesh_use_embedded_materials.
         # CDR alignment is relative to the buf start (= encapsulation body
         # start), so each uint32 / string-length field needs 4-byte alignment.
-        text = ""
-        mesh_resource = ""
-        try:
-            # Align to 4 for the points[] length prefix
-            off = (off + 3) & ~3
-            (n_points,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            if n_points > 1_000_000:  # sanity
-                return None, off
-            if n_points > 0:
-                off = (off + 7) & ~7
-                off += n_points * 24
-            # colors[] length — align to 4
-            off = (off + 3) & ~3
-            (n_colors,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            if n_colors > 1_000_000:
-                return None, off
-            if n_colors > 0:
-                off = (off + 3) & ~3
-                off += n_colors * 16
-            # text (string) — length prefix needs 4-byte alignment
+        points, colors, text, mesh_resource, embedded = _NO_POINTS, _NO_COLORS, "", "", 0
+        # ValueError: a count of more points than the message has bytes for.
+        with contextlib.suppress(*(() if strict else (struct.error, IndexError, ValueError))):  # what's before is there
+            points, off = _read_rows(buf, off, "<f8", 3)
+            colors, off = _read_rows(buf, off, "<f4", 4)
             off = (off + 3) & ~3
             text, off = _read_cdr_string(buf, off)
-            # mesh_resource (string)
             off = (off + 3) & ~3
             mesh_resource, off = _read_cdr_string(buf, off)
-            # mesh_use_embedded_materials (bool) — skip
+            (embedded,) = struct.unpack_from("<B", buf, off)
             off += 1
-        except (struct.error, IndexError):
-            # Tail fields unreadable — caller-relevant fields already captured
-            pass
 
         marker = Marker(
             frame_id=frame_id,
@@ -718,48 +839,48 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
             frame_locked=bool(frame_locked),
             text=text,
             mesh_resource=mesh_resource,
+            points=points,
+            colors=colors,
+            mesh_use_embedded_materials=bool(embedded),
         )
         return marker, off
     except (struct.error, IndexError, UnicodeDecodeError):
+        if strict:
+            raise
         return None, off
 
 
-def parse_marker(raw_data: bytes) -> Marker | None:
+def parse_marker(raw_data: bytes, strict: bool = False) -> Marker | None:
     """Parse a single visualization_msgs/Marker CDR message.
 
-    Returns None on malformed input — never raises. Decodes the fields
-    needed for rendering primitives (CUBE / SPHERE / CYLINDER / ARROW)
-    plus text and mesh_resource for completeness.
+    Returns None on malformed input, and a marker without the points, colors
+    and texts that a message ends before. With ``strict`` both are errors
+    (struct.error, IndexError or ValueError).
     """
-    if len(raw_data) < 4:
-        return None
-    marker, _ = _parse_marker_inline(raw_data[4:], 0)
+    marker, _ = _parse_marker_inline(raw_data[4:], 0, strict)
     return marker
 
 
-def parse_marker_array(raw_data: bytes) -> list[Marker]:
+def parse_marker_array(raw_data: bytes, strict: bool = False) -> list[Marker]:
     """Parse a visualization_msgs/MarkerArray CDR payload.
 
     Wire format: CDR encapsulation header (4 bytes) + uint32 sequence
     count + N inline Marker bodies (no per-marker CDR header). Returns
     the decoded list; if a marker mid-sequence fails to parse, we stop
-    rather than continue with potentially mis-aligned offsets.
+    rather than continue with potentially mis-aligned offsets. With
+    ``strict`` that is an error, as in :func:`parse_marker`.
     """
-    if len(raw_data) < 8:
-        return []
     buf = raw_data[4:]  # strip CDR encapsulation header
     try:
         (n,) = struct.unpack_from("<I", buf, 0)
     except struct.error:
-        return []
-    if n > 100_000:  # sanity guard
-        return []
-    if n == 0:
+        if strict:
+            raise
         return []
     out: list[Marker] = []
     off = 4
     for _ in range(n):
-        marker, new_off = _parse_marker_inline(buf, off)
+        marker, new_off = _parse_marker_inline(buf, off, strict)
         if marker is None:
             break  # mis-aligned or truncated; stop rather than emit garbage
         out.append(marker)

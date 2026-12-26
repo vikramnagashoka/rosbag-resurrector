@@ -728,6 +728,31 @@ class TestLibraryMessages:
                 "LeRobot export needs the [lerobot] extra, which needs Python 3.12+ (this is 3.11). "
                 "Install with: uv tool install --python 3.12 'rosbag-resurrector[lerobot,watch]'")
 
+    @pytest.mark.parametrize("error,says", [
+        (OSError("libtorch.so: cannot open shared object file"), "LeRobot export can't run: lerobot is installed, but "
+                                                                 "fails to load: libtorch.so: cannot open"),
+        (ImportError("cannot import name 'x' from 'torch'", name="torch"), "fails to load: cannot import name 'x'"),
+        (ImportError("'datasets' is required but not installed. Install it with: pip install 'lerobot[dataset]'"),
+         "needs the [lerobot] extra"),
+    ])
+    def test_a_lerobot_that_fails_to_load_is_not_called_missing(self, uv_tool, monkeypatch, error, says):
+        """Would catch: a missing system library answered with a command that installs LeRobot again."""
+        from resurrector.core import export
+        from resurrector.core.lerobot_export import import_lerobot_dataset
+
+        class Fails:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                if name.partition(".")[0] == "lerobot":
+                    raise error
+        monkeypatch.setattr(export, "_running_platform", lambda: ((3, 12), "Linux", "x86_64"))
+        for name in [m for m in sys.modules if m.partition(".")[0] == "lerobot"]:
+            monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(sys, "meta_path", [Fails, *sys.meta_path])
+        with pytest.raises(ImportError) as ei:
+            import_lerobot_dataset()
+        assert says in str(ei.value) and ("Install with" in str(ei.value)) == ("extra" in says)
+
     def test_capabilities(self, uv_tool):
         from resurrector.core.capabilities import get_capabilities
         caps = {name: cap.to_dict() for name, cap in get_capabilities().items()}
@@ -769,7 +794,7 @@ class TestLibraryMessages:
         from resurrector.ingest import convert
         from resurrector.ingest.parser import parse_bag
         bag = tmp_path / "run 1.bag"
-        bag.write_bytes(b"")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
         monkeypatch.setattr(convert.shutil, "which", lambda name: None)
         monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # not importable
         with pytest.raises(NotImplementedError) as ei:

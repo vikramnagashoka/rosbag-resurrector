@@ -15,12 +15,15 @@ import React, { useEffect, useMemo, useState } from 'react'
 import Plot from 'react-plotly.js'
 import { api, Bag, bagLabel, bagState, CompareSeriesResponse, FieldStats } from '../api'
 import BagPicker from '../components/BagPicker'
+import Notes from '../components/Notes'
+import { NumberField } from '../components/NumberField'
 import { runWithToast, useErrorToast } from '../ErrorToast'
-import { fmtValue } from '../lib/format'
-import { defaultColumn, hasLonePoint, hoverValues, isClockName, isRounding, Line, VALUE_AXIS } from '../lib/plotSeries'
+import { fmtValue, hoverDigits, plotText } from '../lib/format'
+import { defaultColumn, hoverValues, isClockName, isRounding, Line, overlayLine, trace, VALUE_AXIS } from '../lib/plotSeries'
 import { useBagNow } from '../lib/useBagNow'
+import { useBags } from '../lib/useBags'
+import { useAddress } from '../lib/useKept'
 import { useLatest } from '../lib/useLatest'
-import { useLoad } from '../lib/useLoad'
 import { useTitle } from '../lib/useTitle'
 
 const TRACE_COLORS = [
@@ -68,15 +71,17 @@ const plain: React.CSSProperties = { ...primary, background: '#21262d', color: '
 
 export default function CompareRuns() {
   useTitle('Compare runs')
-  const { data: allBags, problem, retry, refresh } = useLoad(() => api.listBags(), [])
+  const { data: allBags, problem, retry, refresh } = useBags()
   // In the order they were picked: the difference is the second minus the first.
-  const [selectedBagIds, setSelectedBagIds] = useState<number[]>([])
-  const [topic, setTopic] = useState<string | null>(null)
-
+  const [address, setAddress] = useAddress()
+  const picked = address.get('bags') ?? '', topic = address.get('topic')
   const chosen = useMemo(
-    () => selectedBagIds.flatMap(id => allBags?.find(b => b.id === id) ?? []),
-    [selectedBagIds, allBags],
+    () => [...new Set(picked.split(','))].flatMap(id => allBags?.find(b => String(b.id) === id) ?? []),
+    [picked, allBags],
   )
+  const selectedBagIds = chosen.map(b => b.id)
+  // Another set of bags or topic starts over: its own columns, offsets, statistics and errors.
+  const start = (change: Record<string, string>) => setAddress({ ...change, column: null, diff: null, offsets: null })
   useBagNow(chosen, refresh)
   // Every topic of the chosen bags. Only those they all recorded can be
   // overlaid; they come first.
@@ -87,8 +92,9 @@ export default function CompareRuns() {
   }, [chosen])
   const without = topic ? chosen.filter(b => !b.topics.some(t => t.name === topic)) : []
 
-  const toggleBag = (id: number) =>
-    setSelectedBagIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
+  const toggleBag = (id: number) => start({
+    bags: (selectedBagIds.includes(id) ? selectedBagIds.filter(x => x !== id) : [...selectedBagIds, id]).join(),
+  })
 
   return (
     <div>
@@ -133,7 +139,7 @@ export default function CompareRuns() {
           <select
             aria-label="Topic"
             value={topic ?? ''}
-            onChange={e => setTopic(e.target.value || null)}
+            onChange={e => start({ topic: e.target.value })}
             disabled={chosen.length < 2 || topics.length === 0}
             style={{ ...select, minWidth: 'min(320px, 100%)' }}
           >
@@ -157,7 +163,6 @@ export default function CompareRuns() {
               Pick another topic, or take {without.length === 1 ? 'that bag' : 'those bags'} out.
             </Message>
           ) : (
-            // Another set of bags or topic starts over: its own columns, statistics and errors.
             <Overlay key={`${selectedBagIds.join()} ${topic}`} bags={chosen} topic={topic} />
           )}
         </div>
@@ -212,11 +217,20 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [attempt, setAttempt] = useState(0)
-  const [column, setColumn] = useState<string | null>(null)   // null: the default
-  const [showDiff, setShowDiff] = useState(false)
+  const [address, setAddress] = useAddress()
+  const column = address.get('column')   // null: the default
+  const showDiff = address.get('diff') === '1'
   // Typed in the sliders, and asked for with "Apply offsets": not a request per tick.
-  const [offsets, setOffsets] = useState<number[]>(() => bags.map(() => 0))
+  // In the address in the order of its bags, of which some can be gone.
+  const [offsets, setOffsets] = useState<number[]>(() => {
+    const ids = (address.get('bags') ?? '').split(','), kept = (address.get('offsets') ?? '').split(',').map(Number)
+    return bags.map(b => kept[ids.indexOf(String(b.id))] || 0)
+  })
   const [applied, setApplied] = useState(offsets)
+  function apply() {
+    setApplied(offsets)
+    setAddress({ bags: bags.map(b => b.id).join(), offsets: offsets.some(Boolean) ? offsets.join() : null })
+  }
 
   // Signals first: a header stamp on the y axis is a straight line.
   const { columns, clocks, valueCol } = useMemo(() => {
@@ -268,15 +282,13 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
   // isn't a difference: zoomed in on, two equal runs looked wildly different.
   const size = largest(lines.flatMap(l => l.v))
   const equal = !!diffLine && isRounding(largest(diffLine.v), size)
+  const digits = hoverDigits(largest(lines.flatMap(({ t }) => t.slice(-1))))
   const traces = lines.map(({ t, v }, i) => ({
-    type: 'scattergl' as const,
-    mode: hasLonePoint({ t, v }) ? 'lines+markers' as const : 'lines' as const,
-    name: resp.labels[i],
-    x: t,
-    y: v,   // a missing value is null, which is a gap
+    ...trace({ t, v }),
+    name: plotText(resp.labels[i]),
     line: { color: colorOf(i), width: 1.4 },
     customdata: hoverValues({ t, v }, ...lines),
-    hovertemplate: `<b>${resp.labels[i]}</b><br>t=%{x:.3f}s<br>v=%{customdata}<extra></extra>`,
+    hovertemplate: `<b>%{fullData.name}</b><br>t=%{x:.${digits}f}s<br>v=%{customdata}<extra></extra>`,
   }))
 
   return (
@@ -287,7 +299,7 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
           Column:
           <select
             value={valueCol}
-            onChange={e => setColumn(e.target.value)}
+            onChange={e => setAddress({ column: e.target.value })}
             style={{ ...select, padding: '4px 10px', fontSize: 12, minWidth: 0 }}
           >
             {columns.length > 0 && (
@@ -307,24 +319,23 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
             title={inBoth ? undefined : `Only one of the two has ${valueCol}`}
             style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: inBoth ? 'pointer' : 'not-allowed' }}
           >
-            <input type="checkbox" checked={!!diff} disabled={!inBoth} onChange={e => setShowDiff(e.target.checked)} />
+            <input type="checkbox" checked={!!diff} disabled={!inBoth} onChange={e => setAddress({ diff: e.target.checked ? '1' : null })} />
             Show diff (B − A)
           </label>
         )}
+        <span>{overlayLine(resp, lines)}</span>
         {loading && <span role="status">Loading…</span>}
       </div>
+      <Notes classic notes={resp.notes} />
 
       <Plot
         data={diffLine ? [...traces, {
-          type: 'scattergl' as const,
-          mode: 'lines' as const,
-          name: `${resp.labels[1]} − ${resp.labels[0]}`,
-          x: diffLine.t,
-          y: diffLine.v,
+          ...trace(diffLine),
+          name: plotText(`${resp.labels[1]} − ${resp.labels[0]}`),
           line: { color: DIFF_COLOR, width: 1.4, dash: 'dash' as const },
           yaxis: 'y2',
           customdata: hoverValues(diffLine),
-          hovertemplate: '<b>diff</b><br>t=%{x:.3f}s<br>Δv=%{customdata}<extra></extra>',
+          hovertemplate: `<b>diff</b><br>t=%{x:.${digits}f}s<br>Δv=%{customdata}<extra></extra>`,
         }] : traces}
         layout={{
           autosize: true,
@@ -337,13 +348,16 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
           // seen on header.stamp_nsec columns.
           margin: { l: 90, r: diffLine ? 80 : 12, t: 12, b: 40 },
           showlegend: true,
+          // The zoom stays when an offset moves the lines; another column has its own values.
+          uirevision: valueCol,
           xaxis: {
+            uirevision: 'time',
             title: { text: 'seconds (relative to each bag start + offset)' },
             color: '#8b949e',
             gridcolor: '#30363d',
           },
           yaxis: {
-            title: { text: valueCol, standoff: 12 },
+            title: { text: plotText(valueCol), standoff: 12 },
             color: '#8b949e',
             gridcolor: '#30363d',
             automargin: true,
@@ -399,18 +413,17 @@ function Overlay({ bags, topic }: { bags: Bag[]; topic: string }) {
                 onChange={e => set(Number(e.target.value))}
                 style={{ flex: 1, minWidth: 0 }}
               />
-              <input
-                type="number"
+              <NumberField
                 aria-label={`Offset of ${resp.labels[i]} in seconds`}
                 value={offsets[i]}
                 step={0.05}
-                onChange={e => set(Number(e.target.value))}
+                onValue={set}
                 style={{ ...select, width: 72, borderRadius: 4, padding: '2px 6px', fontSize: 12 }}
               />
             </div>
           )
         })}
-        <button onClick={() => setApplied(offsets)} style={{ ...primary, fontSize: 12, marginTop: 8 }}>
+        <button onClick={apply} style={{ ...primary, fontSize: 12, marginTop: 8 }}>
           Apply offsets
         </button>
       </div>

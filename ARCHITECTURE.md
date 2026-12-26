@@ -44,7 +44,7 @@ flowchart LR
     subgraph surfaces["surfaces"]
         CLI[Typer CLI]
         API[FastAPI dashboard]
-        NB[React notebook UI<br/>every capability = a cell]
+        NB[React notebook UI<br/>ten cell types]
         BR[PlotJuggler WS bridge]
         AG[agent tools<br/>MCP server · resurrector tool<br/>skills]
     end
@@ -147,11 +147,13 @@ types a query.
 told me exactly what to install" is most of the difference between a dropped
 and a retained first-time user.
 
-### 5. The notebook UI: every capability is a cell
+### 5. The notebook UI: a new view of the data is a cell
 
-The v0.8 frontend rebuilt the dashboard around one rule: a capability ships as
-a **cell type** (plot, health, transform, free-form Polars query, cross-bag
-compare, 3D scene, semantic search, export), not as a page. Cells share
+The v0.8 frontend rebuilt the dashboard around one rule: a new view of the data
+ships as a **cell type**, not as a page. There are ten (plot, transform,
+statistics, health, sync, cross-bag compare, camera, 3D scene, semantic search,
+free-form Polars query). The classic pages remain for what has no cell yet:
+trim, bookmarks, the density ribbon, search across all bags. Cells share
 infrastructure — a linked time cursor, collapse/guide/delete chrome, a command
 palette that falls back to "run as query" for unrecognized input. The claim
 this makes about scaling: the surface grows by adding cell renderers, and the
@@ -221,8 +223,8 @@ corrupts the dashboard's index.
 
 ## Numbers that keep it honest
 
-- 6009 backend tests · 391 frontend unit tests · 213 Playwright e2e (205
-  behavioral, 8 visual), plus a 52-test memory-regression CI job
+- 8,103 backend tests · 498 frontend unit tests · 240 Playwright e2e (232
+  behavioral, 8 visual), plus a 54-test memory-regression CI job
 - CI matrix: Python 3.10–3.14 · 8 optional-extra installs (LeRobot
   exports round-tripped through the real library) · wheel-install
   smoke test · frontend build · e2e
@@ -238,11 +240,12 @@ corrupts the dashboard's index.
 - **Exports are still request-bound.** The dashboard scans in a background
   job (`POST /api/jobs/scan`) with progress and a stop button, but its exports
   run inside HTTP requests. Moving them to jobs is the next structural change.
-- **`dashboard/api.py` is a 3,600-line monolith.** Splitting it is cosmetic
+- **`dashboard/api.py` is a 4,100-line monolith.** Splitting it is cosmetic
   next to the streaming work, which is exactly why it hasn't happened — but it
   taxes every new endpoint now.
-- **The query sandbox is per-topic.** Free-form Polars expressions operate on
-  one topic's frame; cross-topic joins still route through `sync()`. A
+- **Expressions are per-topic.** They are Polars expressions limited to a list
+  (numbers, text, operators, methods on columns; `validate_polars_expression`)
+  and operate on one topic's frame; cross-topic joins still route through `sync()`. A
   multi-topic query surface is the natural next extension.
 - **Visual baselines are macOS-only.** The e2e visual suite runs locally, not
   in CI, until Linux baselines land — so the maintainer is the gate for pixel

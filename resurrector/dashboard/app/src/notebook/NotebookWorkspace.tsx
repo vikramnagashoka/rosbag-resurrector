@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import '../styles/notebook.css'
-import { api, CapabilityMap, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
+import { api, Bag, ApiError, bagLabel, bagState, UndecodableTopicInfo } from '../api'
 import {
   Notebook, Folder, HealthTier, CellType, Cell, NO_BAG_HEALTH, bagHealth, nextCellId, nextFolderId,
-  plottableTopics, imageTopics, pointcloudTopics, nothingFor, topicMessageCount,
+  plottableTopics, imageTopics, pointcloudTopics, nothingFor, startingTopics, topicMessageCount,
 } from './types'
 import { UNTITLED, attachBagToNotebook, defaultTitle } from './build'
 import {
@@ -20,9 +20,12 @@ import { SHOW_ALL } from '../components/BagPicker'
 import ChangedBag from '../components/ChangedBag'
 import { BagFile } from '../lib/bagFile'
 import { useBagNow } from '../lib/useBagNow'
+import { kept } from '../lib/useLoad'
+import { useOnReturn } from '../lib/useOnReturn'
 import { useRemoveBag } from '../lib/useRemoveBag'
 import { useScan } from '../lib/useScan'
 import { useTitle } from '../lib/useTitle'
+import { useCapabilityCheck } from '../components/InstallBanner'
 import ScanErrors from '../components/ScanErrors'
 import ScanProgress from '../components/ScanProgress'
 import AddBag from './AddBag'
@@ -104,7 +107,7 @@ export default function NotebookWorkspace() {
   // False once the browser refuses to keep notebooks (blocked or full).
   const [storageOk, setStorageOk] = useState(true)
   // Real system status for the rail footer (replaces the old fake bars).
-  const [caps, setCaps] = useState<CapabilityMap | null>(null)
+  const { caps, problem: capsProblem } = useCapabilityCheck()   // for the rail's footer
   const [copied, setCopied] = useState(false)
   // The link, on the page, when it couldn't be put on the clipboard.
   const [shareText, setShareText] = useState<string | null>(null)
@@ -136,14 +139,14 @@ export default function NotebookWorkspace() {
     api.listBags()
       .then(loaded => {
         if (cancelled) return
-        const kept = loadNotebooks(loaded)
-        saved.current = { notebooks: new Map(kept.notebooks.map(n => [n.id, n])), folders: kept.folders }
+        const stored = loadNotebooks(loaded)
+        saved.current = { notebooks: new Map(stored.notebooks.map(n => [n.id, n])), folders: stored.folders }
         setBags(loaded)
-        setNotebooks(kept.notebooks)
-        setFolders(kept.folders)
-        setStorageOk(kept.storage)
+        setNotebooks(stored.notebooks)
+        setFolders(stored.folders)
+        setStorageOk(stored.storage)
         const last = lastOpened()
-        setStartId((kept.notebooks.find(n => n.id === last) ?? kept.notebooks[0])?.id ?? null)
+        setStartId((stored.notebooks.find(n => n.id === last) ?? stored.notebooks[0])?.id ?? null)
       })
       .catch(e => { if (!cancelled) setLoadError(String(e?.message ?? e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
@@ -204,15 +207,6 @@ export default function NotebookWorkspace() {
     navigate(`/n/${opened.openId}`, { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hash, loading, loadError])
-
-  // Real capability status for the rail footer.
-  useEffect(() => {
-    let cancelled = false
-    api.getCapabilities()
-      .then(c => { if (!cancelled) setCaps(c) })
-      .catch(() => { /* footer degrades to "status unavailable" */ })
-    return () => { cancelled = true }
-  }, [])
 
   // ⌘K / Ctrl+K focuses the command bar from anywhere in the workspace.
   useEffect(() => {
@@ -289,6 +283,8 @@ export default function NotebookWorkspace() {
         `${before.join(', ')} ${before.length === 1 ? 'decodes' : 'decode'} now.`
       setDecodedNote(prev => ({ ...prev, [bagId]: { text, path } }))
     }
+    // The bags' versions have the definitions in them, and the cells read again on another one.
+    await refreshBags().catch(() => {})
   }
 
   // A cell appended to the ACTIVE notebook scrolls into view — otherwise
@@ -344,7 +340,7 @@ export default function NotebookWorkspace() {
     const id = newNotebookId()
     const blank: Notebook = {
       id, title: UNTITLED, folderId, bag: '—',
-      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
+      health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0,
       topicCount: 0, messageCount: 0, bagTopics: [], cells: [],
     }
     setNotebooks(prev => [...prev, blank])
@@ -395,11 +391,18 @@ export default function NotebookWorkspace() {
   // The library changed: bring its bags and their notebooks up to date.
   async function refreshBags(): Promise<Bag[]> {
     const loaded = await api.listBags()
+    if (kept(bags, loaded) === bags) return bags
     setBags(loaded)
     setNotebooks(prev => mergeBags(prev, loaded))
     setStartId(id => id ?? (loaded.length ? `nb-bag-${loaded[0].id}` : null))
     return loaded
   }
+
+  // It changes in a terminal too.
+  useOnReturn(() => {
+    if (saved.current) refreshBags().catch(() => { /* what is here stays */ })
+    else if (loadError) setLoads(n => n + 1)
+  })
 
   // The bags that this notebook reads: its own, and those of its compare cells.
   const compared = active?.cells.flatMap(c => (c.type === 'compare' && c.bagPaths) || []) ?? []
@@ -451,6 +454,23 @@ export default function NotebookWorkspace() {
     }
   }
 
+  // The + menu by keyboard: it opens on its first item, arrows move, Escape
+  // goes back to the button.
+  const addButton = useRef<HTMLButtonElement>(null)
+  const firstItem = useCallback((menu: HTMLDivElement | null) => { menu?.querySelector('button')?.focus() }, [])
+  function onMenuKey(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      setAddMenuOpen(false)
+      if (e.key === 'Escape') addButton.current?.focus()
+      return
+    }
+    const items = [...e.currentTarget.querySelectorAll('button')], at = items.indexOf(document.activeElement as HTMLButtonElement)
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    items[(to + items.length) % items.length].focus()
+  }
+
   function newFolder() {
     const id = nextFolderId()
     setFolders(prev => [...prev, { id, name: 'New folder' }])
@@ -482,12 +502,10 @@ export default function NotebookWorkspace() {
     if (!active) return
     const cell: Cell = { id: nextCellId(), type }
     // Seed each cell type with a sensible default topic / topics.
-    if (type === 'plot' || type === 'stats' || type === 'transform') cell.topic = plottableTopics(active)[0]
-    else if (type === 'image') { cell.topic = imageTopics(active)[0]; cell.frame = 0 }
-    else if (type === 'scene') cell.topic = pointcloudTopics(active)[0]
-    else if (type === 'sync') cell.topics = plottableTopics(active).slice(0, 2)
-    else if (type === 'compare') cell.topic = plottableTopics(active)[0]
-    else if (type === 'query') cell.topic = plottableTopics(active)[0]
+    const [first, second] = startingTopics(active, type)
+    if (type === 'image') cell.frame = 0
+    if (type === 'sync') cell.topics = [first, second]
+    else if (type !== 'health' && type !== 'search') cell.topic = first
     setNotebooks(prev => prev.map(n =>
       n.id === active.id ? { ...n, cells: [...n.cells, cell] } : n,
     ))
@@ -637,6 +655,7 @@ export default function NotebookWorkspace() {
           <span>INVESTIGATIONS</span>
           <div className="nb-add-wrap">
             <button
+              ref={addButton}
               className="nb-new-btn"
               title="Add notebook or folder"
               aria-haspopup="menu"
@@ -647,7 +666,7 @@ export default function NotebookWorkspace() {
             {addMenuOpen && (
               <>
                 <div className="nb-add-backdrop" onClick={() => setAddMenuOpen(false)} />
-                <div className="nb-add-menu" role="menu">
+                <div className="nb-add-menu" role="menu" ref={firstItem} onKeyDown={onMenuKey}>
                   <button role="menuitem" onClick={() => newNotebook(null)}>
                     <span className="nb-add-glyph">▧</span> New notebook
                   </button>
@@ -736,6 +755,7 @@ export default function NotebookWorkspace() {
                     <button
                       className="nb-folder-toggle"
                       onClick={() => toggleFolder(f.id)}
+                      onKeyDown={e => { if (e.key === 'F2') setRenamingFolderId(f.id) }}
                       aria-expanded={!isCollapsed}
                       title={isCollapsed ? 'Expand' : 'Collapse'}
                     >
@@ -750,6 +770,7 @@ export default function NotebookWorkspace() {
                   )}
                   <span className="nb-folder-actions">
                     <button className="nb-folder-btn" title="New notebook in folder" onClick={() => newNotebook(f.id)}>+</button>
+                    <button className="nb-folder-btn" title="Rename folder" aria-label={`Rename folder ${f.name}`} onClick={() => setRenamingFolderId(f.id)}>✎</button>
                     <button className="nb-folder-btn" title="Delete folder (keeps notebooks)" onClick={() => deleteFolder(f.id)}>×</button>
                   </span>
                 </div>
@@ -787,7 +808,7 @@ export default function NotebookWorkspace() {
             <span className="nb-status-doctor">capabilities</span>
           </div>
           {capList.length === 0 ? (
-            <div className="nb-status-meta">{caps ? 'no capabilities reported' : 'checking…'}</div>
+            <div className="nb-status-meta">{capsProblem ? `Couldn’t check: ${capsProblem}` : 'checking…'}</div>
           ) : (
             <>
               <div className="nb-status-bar">
@@ -1044,7 +1065,7 @@ export default function NotebookWorkspace() {
                 imageTopics={imageTopics(active)}
                 pointcloudTopics={pointcloudTopics(active)}
                 messageCountFor={t => topicMessageCount(active, t)}
-                sceneTimeNs={active.startNs + Math.round(active.durationSec * 0.5 * 1e9)}
+                sceneAtSec={active.durationSec / 2}
                 runtime={runtime}
                 cursorFor={cursorFor}
                 onDelete={removeCell}

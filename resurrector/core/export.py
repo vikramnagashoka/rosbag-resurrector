@@ -59,6 +59,8 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import sec_text
+from resurrector.core.capabilities import load_extra
 from resurrector.core.invocation import command_prefix, quote_arg
 from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
@@ -71,9 +73,11 @@ from resurrector.core.exceptions import (
     TopicNotFoundError,
     UndecodableTopicError,
 )
+from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import renamed, safe_names
+from resurrector.core.topic_names import free_name, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
+from resurrector.core.units import number, whole_number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -814,8 +818,8 @@ class Exporter:
         Returns:
             ``Path`` to ``output_dir``. Its ``.resurrector-export.json``
             (:func:`~resurrector.core.output_folder.read_listing`) lists the
-            files written and, as ``skipped_topics``, the topics with no
-            messages to write.
+            files written and, as ``skipped_topics``, the topics with
+            nothing to write and why.
 
         Raises:
             EarlierExportError: ``output_dir`` holds an export of another
@@ -828,7 +832,7 @@ class Exporter:
                 before anything is written.
             EpisodeTooLargeError: ``rlds``: the bag's rows don't fit in one
                 2 GB record. Nothing is written.
-            LargeTopicError: If ``format == "numpy"`` and a topic has
+            LargeTopicError: If ``format == "numpy"`` and a table would have
                 more than ``NUMPY_HARD_CAP`` rows. Raised before anything
                 is written.
             ImportError: The format's optional dependency is missing.
@@ -864,7 +868,8 @@ class Exporter:
     ) -> Path:
         from resurrector.core.output_folder import output_folder
 
-        topics = check_export(bag_frame, topics, format, settings["downsample_hz"])
+        topics = check_export(bag_frame, topics, format, settings["downsample_hz"],
+                              anchor=settings["sync_anchor"] if settings["sync"] else None)
         topics = with_action_topics(topics, settings.get("action_topics"), format, settings["sync"])
         output_path = user_path(output_dir)
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
@@ -874,9 +879,9 @@ class Exporter:
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
             about=about, alone=format == "lerobot",
         ) as folder:
-            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
+            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, about=about, **settings)
             about["skipped_topics"] = skipped_topics(empty)
-            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
+            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         return output_path
 
     def _write(
@@ -896,23 +901,27 @@ class Exporter:
         sync_anchor: str | None = None,
         sync_boundary: str = "null",
         split: str = "train",
-    ) -> list[str]:
+        about: dict | None = None,
+    ) -> dict[str, str]:
         """Write one export's files into ``folder``, which exists and is
         empty. The caller has checked the arguments (:func:`check_export`)
         and moves the files to the folder called ``name``. Returns the
-        topics left out because they have no messages."""
+        topics left out, each with the reason. ``about``, the export's
+        listing, gets the fields the format has no place for."""
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
             # writes through its own API, so it can't use the per-topic
             # chunk dispatch below. ``sync`` is implied by the grid.
             from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
-            write_lerobot(
+            written = write_lerobot(
                 [(bag_frame, topics)], folder, name=name,
                 fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
                 action_topics=action_topics,
             )
-            return topics_without_messages(bag_frame, topics)
+            if about is not None:
+                written.list_in(about)
+            return {**topics_without_messages(bag_frame, topics), **written.no_numbers.get(0, {})}
         sync = sync and len(topics) > 1
         if format == "rlds":
             from resurrector.core.rlds_export import export_rlds
@@ -933,7 +942,7 @@ class Exporter:
 
         from resurrector.core.sync import views_of
 
-        empty = []
+        empty = {}
         names = safe_names(topics, files=True)
         for topic, view in views_of(bag_frame, topics).items():
             chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
@@ -944,7 +953,7 @@ class Exporter:
                     "Topic '%s' has no messages in the exported range; "
                     "no file written for it", topic,
                 )
-                empty.append(topic)
+                empty[topic] = NO_MESSAGES
                 continue
             self._stream_dataframe_chunks(chunks, format, folder, names[topic])
         if len(empty) == len(topics):
@@ -994,9 +1003,10 @@ class Exporter:
         ``timestamps.csv`` beside them pairs each file with its
         ``timestamp_ns``. PNG keeps 16-bit gray and depth as recorded, and
         saves float depth (``32FC1``, metres) as 16-bit millimetres. JPEG
-        holds 8 bits, so depth is scaled per frame for viewing. The files
-        appear once all are written, in place of the frames an earlier
-        export of this recording wrote there.
+        holds 8 bits, and so does a colour PNG here: depth and 16-bit colour
+        are scaled over the range of all the frames, which reads the topic
+        twice. The files appear once all are written, in place of the frames
+        an earlier export of this recording wrote there.
 
         Args:
             topic_view: A :class:`~resurrector.core.bag_frame.TopicView`
@@ -1046,7 +1056,7 @@ class Exporter:
         from resurrector.core.output_folder import output_folder
 
         frames_dir = user_path(output_dir) / frames_name(topic_view)
-        count = 0
+        count, limits = 0, None
         with output_folder(
             frames_dir, ["timestamps.csv", "frame_*"], overwrite=overwrite,
             # Frames from before 0.10.0: nothing says which recording they are of.
@@ -1058,7 +1068,10 @@ class Exporter:
             for ts, arr in itertools.chain([first], frames):
                 name = f"frame_{count:06d}.{ext}"
                 f.write(f"{name},{ts}\n")
-                PILImage.fromarray(to_png(arr) if ext == "png" else to_display(arr)).save(folder / name)
+                as_it_is = arr.dtype in (np.uint8, np.bool_) or ext == "png" and arr.ndim == 2 and arr.dtype.kind in "uf"
+                if limits is None and not as_it_is:
+                    limits = _range_of_all(topic_view, every_n, max_frames)
+                PILImage.fromarray((to_png if ext == "png" else to_display)(arr, limits)).save(folder / name)
                 count += 1
 
         logger.info("Exported %d frames to %s", count, frames_dir)
@@ -1084,7 +1097,9 @@ class Exporter:
             output_path: MP4 file to write. Parent directory is created.
             fps: Output frame rate. Default: the rate the frames were
                 recorded at (divided by ``every_n``), so the video plays
-                in real time.
+                in real time. A video can't have a frame every 10 minutes,
+                or one every 10 microseconds: it gets the nearest rate it
+                can, with a warning.
             codec: FourCC string for the encoder. Default ``"mp4v"``;
                 use ``"avc1"`` for broader compatibility on some players.
             max_frames: Stop after this many frames. ``None`` for no limit.
@@ -1109,10 +1124,7 @@ class Exporter:
 
             Exporter().export_video(bf["/camera/rgb"], "preview.mp4", fps=10)
         """
-        try:
-            import cv2
-        except ImportError:
-            raise MissingExtraError("vision-lite", "Video export", "OpenCV")
+        cv2 = load_extra("cv2", "vision-lite", "Video export", "OpenCV")
         from resurrector.core.output_folder import output_file, refuse_to_replace_file
 
         if fps is not None and not fps > 0:
@@ -1125,12 +1137,14 @@ class Exporter:
         refuse_to_overwrite_source(output, topic_view._bag_path)
         refuse_to_replace_file(output, overwrite)
         if fps is None:
-            fps = (_recorded_rate(topic_view) or 30.0) / every_n
-        limits = None
-        if first[1].dtype not in (np.uint8, np.bool_):
-            ranges = [r for _, a in _pick_frames(topic_view, every_n, max_frames) if (r := value_range(a))]
-            limits = (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else None
+            recorded = (_recorded_rate(topic_view) or 30.0) / every_n
+            fps = min(max(recorded, VIDEO_RATES[0]), VIDEO_RATES[1])
+            if fps != recorded:
+                logger.warning("%s was recorded at %.3g frames per second, which no video can have, so this one plays "
+                               "at %g. To choose the rate: export-frames --video --fps, or export_video(fps=...).",
+                               topic_view.name, recorded, fps)
 
+        limits = None
         h, w = first[1].shape[:2]
         count = 0
         with output_file(output, overwrite, suffix=True) as partial:
@@ -1138,10 +1152,10 @@ class Exporter:
             writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
             try:
                 if not writer.isOpened():
-                    raise ValueError(
-                        f"OpenCV can't write {output.name!r} with codec {codec!r}. Give the file an .mp4 name."
-                    )
+                    raise ValueError(_no_video(output, codec, fps, w, h))
                 for ts, arr in itertools.chain([first], frames):
+                    if limits is None and arr.dtype not in (np.uint8, np.bool_):
+                        limits = _range_of_all(topic_view, every_n, max_frames)
                     arr = to_display(arr, limits)
                     bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR if arr.ndim == 2 else cv2.COLOR_RGB2BGR)
                     if bgr.shape[:2] != (h, w):
@@ -1154,6 +1168,22 @@ class Exporter:
 
         logger.info("Exported %d frames as video to %s", count, output)
         return output
+
+
+# What the default codec, mp4v, takes: frames per second, and pixels on a side.
+VIDEO_RATES = (0.002, 65_535.0)
+VIDEO_SIDES = (2, 8190)
+
+
+def _no_video(output: Path, codec: str, fps: float, w: int, h: int) -> str:
+    """Why OpenCV, which doesn't say, wouldn't start a video."""
+    if not VIDEO_RATES[0] <= fps <= VIDEO_RATES[1]:
+        why = "Set a rate from {:g} to {:g} with --fps (fps=...).".format(*VIDEO_RATES)
+    elif not (VIDEO_SIDES[0] <= min(w, h) and max(w, h) <= VIDEO_SIDES[1]):
+        why = "A side can have {} to {} pixels. Write the frames as images instead.".format(*VIDEO_SIDES)
+    else:
+        why = "Choose another codec." if output.suffix.lower() == ".mp4" else "Give the file an .mp4 name."
+    return f"OpenCV can't write {output.name!r}, {w}x{h} pixels at {fps:g} frames per second, with codec {codec!r}. {why}"
 
 
 def _check_video(path: Path, count: int) -> None:
@@ -1194,11 +1224,16 @@ def frames_name(view) -> str:
 
 
 def _pick_frames(view, every_n: int, max_frames: int | None):
-    if every_n < 1:
-        raise ValueError(f"every_n must be 1 or more, not {every_n}")
-    if max_frames is not None and max_frames < 1:
-        raise ValueError(f"max_frames must be 1 or more, not {max_frames}")
-    return itertools.islice(view.iter_images(), 0, None if max_frames is None else max_frames * every_n, every_n)
+    every_n = whole_number("every_n", every_n)
+    stop = None if max_frames is None else whole_number("max_frames", max_frames) * every_n
+    return itertools.islice(view.iter_images(), 0, stop, every_n)
+
+
+def _range_of_all(view, every_n: int, max_frames: int | None) -> tuple[float, float]:
+    """The lowest and highest reading in all the frames an export writes: with
+    each frame's own, one with a lamp in it would make the room dark."""
+    ranges = [r for _, a in _pick_frames(view, every_n, max_frames) if (r := value_range(a))]
+    return (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else (0.0, 0.0)
 
 
 def _no_frames(view) -> str:
@@ -1265,13 +1300,15 @@ def check_format(format: str) -> None:
 
 def check_export(
     bag_frame, topics: Sequence[str] | None, format: str, downsample_hz: float | None,
-    parts: Sequence | None = None,
+    parts: Sequence | None = None, anchor: str | None = None,
 ) -> list[str]:
     """Raise what an export would fail on, before anything is written.
     Returns the topics to export: each once, and every one if ``topics`` is None.
-    ``parts`` are the slices of the bag that each get files of their own."""
+    ``parts`` are the slices of the bag that each get files of their own.
+    ``anchor`` is the topic whose messages are the rows of a synced table."""
     check_format(format)
     require_export_dependencies(format)
+    topics = topic_list(topics, may_be_empty=True)
     if topics is None:
         topics = bag_topic_names(bag_frame)
     check_topics(bag_frame, topics)
@@ -1284,7 +1321,7 @@ def check_export(
             check_fps(downsample_hz, "--downsample (downsample_hz)")
     if format == "numpy":
         for part in parts or [bag_frame]:
-            check_numpy_cap(part, topics, downsample_hz)
+            check_numpy_cap(part, [anchor] if anchor in topics and len(set(topics)) > 1 else topics, downsample_hz)
     return list(dict.fromkeys(topics))
 
 
@@ -1295,13 +1332,13 @@ def check_times(start, end, duration_sec: float) -> None:
 
     if any((_parse_time(t) or 0) < 0 for t in (start, end)):
         raise ValueError(f"start and end are seconds from the bag's first message and can't be negative. "
-                         f"This bag runs from 0 to {duration_sec:.3f} s.")
+                         f"This bag runs from 0 to {sec_text(duration_sec, 3)} s.")
 
 
 def check_fps(fps: float, name: str = "fps") -> int:
     """``fps`` as the whole number LeRobot needs, or ValueError. ``name`` is
     what the user set it with."""
-    if fps != int(fps) or fps < 1:
+    if number(name, fps, None, finite=True) != int(fps) or fps < 1:
         raise ValueError(
             f"{name} sets a LeRobot dataset's frames per second, which is a whole number of 1 or more, not {fps:g}."
         )
@@ -1329,6 +1366,32 @@ def with_action_topics(
             f"the action ({', '.join(dict.fromkeys(action_topics))}). Sync the topics (--sync nearest, sync=True)."
         )
     return topics
+
+
+def warn_unused(
+    format: str, n_topics: int, *, sync: bool, synced: bool = True, split_strategy: str = "time",
+    task: str | None = None, action_topics: Sequence[str] | None = None, version_bags: Sequence[str] | None = None,
+) -> None:
+    """One warning for the export options given that an export of ``n_topics``
+    topics doesn't use. For a dataset version, ``version_bags`` are its bags
+    with fewer than two topics, and ``n_topics`` is the most a bag has."""
+    unused = []
+    if format not in ("lerobot", "rlds"):
+        unused += [f"{name} only applies to the lerobot and rlds formats"
+                   for name, value in (("task", task), ("action_topics", action_topics)) if value]
+    if sync and format == "lerobot":
+        unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
+    elif sync and not synced:
+        unused.append("sync_method only applies with sync=True")
+    elif sync and n_topics == 1:  # with none, the export fails and says that
+        unused.append("sync needs two topics or more")
+    elif sync and version_bags:
+        unused.append(f"sync needs two topics or more, and there is one from {some(version_bags)}")
+    if split_strategy != "time":
+        unused.append("split_strategy only applies with a split")
+    if unused:
+        logger.warning("Not used in this %s: %s.", "export" if version_bags is None else "version",
+                       "; ".join(unused))
 
 
 def export_names(topics: Sequence[str], format: str, sync: bool) -> list[str]:
@@ -1375,14 +1438,14 @@ def listed_prefixes(listing: dict) -> dict[str, str]:
     """``{topic: the start of its columns}`` for an export whose topics share
     a table, if two of them would have had the same."""
     if listing.get("tables") or listing.get("format") == "lerobot":
-        return {}
+        return listing.get("prefixes", {})
     return {t: f"{name}__" for t, name in renamed(listing.get("topics", [])).items()}
 
 
-def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]:
+def left_out_of(bags: Iterable[tuple], format: str, about: dict) -> dict[str, dict[str, str]]:
     """``{topic: its fields_left_out}`` over ``(bag, topics)`` pairs, for an
-    export's listing."""
-    found: dict[str, dict[str, str]] = {}
+    export's listing, and those the format's own writer put into ``about``."""
+    found: dict[str, dict[str, str]] = about.get("fields_left_out", {})
     for bf, topics in bags:
         for topic in topics:
             if fields := fields_left_out(bf[topic], format):
@@ -1429,14 +1492,38 @@ def _about(format: str, topics: Sequence[str], parts: list[tuple[str | Path, int
     return about
 
 
-def topics_without_messages(bag_frame, topics: Sequence[str]) -> list[str]:
-    return [t for t in topics if not bag_frame[t].message_count]
+NO_MESSAGES = "no messages"
 
 
-def skipped_topics(empty: Iterable[str], **where) -> list[dict[str, str]]:
+def topics_without_messages(bag_frame, topics: Sequence[str]) -> dict[str, str]:
+    return {t: NO_MESSAGES for t in topics if not bag_frame[t].message_count}
+
+
+def skipped_topics(empty: Iterable[str] | Mapping[str, str], **where) -> list[dict[str, str]]:
     """How an export's listing and results name the topics it has no data
-    for; ``where`` is the bag or split of an export with several."""
-    return [{"topic": t, "reason": "no messages", **where} for t in empty]
+    for, given with the reasons or as those without messages; ``where`` is the
+    bag or split of an export with several."""
+    reasons = empty if isinstance(empty, Mapping) else dict.fromkeys(empty, NO_MESSAGES)
+    return [{"topic": t, "reason": reason, **where} for t, reason in reasons.items()]
+
+
+def episode_names(episodes: Sequence[tuple]) -> list[str]:
+    """What to call the bag of each ``(bag, topics)`` pair: no two the same,
+    as robots reuse file names (``run_a/run.mcap``, ``run_b/run.mcap``)."""
+    from resurrector.core.cross_bag import unique_labels
+
+    return unique_labels([bag_label(bf) for bf, _ in episodes], extension=True)
+
+
+def skipped_by_bag(episodes: Sequence[tuple], others: Mapping[int, Mapping[str, str]] = {}) -> list[dict[str, str]]:
+    """:func:`skipped_topics` of an export of ``(bag, topics)`` pairs.
+    ``others`` are topics left out though they have messages, by the pair's place."""
+    names = episode_names(episodes)
+    return [
+        entry for i, (bf, topics) in enumerate(episodes)
+        for entry in skipped_topics({**topics_without_messages(bf, topics), **others.get(i, {})},
+                                    **({"bag": names[i]} if len(episodes) > 1 else {}))
+    ]
 
 
 def bag_topic_names(bag_frame) -> list[str]:
@@ -1458,17 +1545,10 @@ def bag_label(bag_frame) -> str | Path:
     return f"the {getattr(bag_frame, 'n_bags', 'several')} concatenated bags"
 
 
-def check_topic_list(topics: Sequence[str] | None) -> None:
-    """Raise TypeError for one name where a list of them belongs, which
-    would otherwise be read as its letters."""
-    if isinstance(topics, str):
-        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
-
-
 def check_topics(bag_frame: "BagFrame", topics: Sequence[str]) -> None:
     """Raise :class:`TopicNotFoundError` if any of ``topics`` isn't in the
     bag, or :class:`UndecodableTopicError` if one's fields can't be read."""
-    check_topic_list(topics)
+    topic_list(topics, may_be_empty=True)
     available = bag_topic_names(bag_frame)
     known = set(available)
     missing = [t for t in topics if t not in known]
@@ -1487,8 +1567,8 @@ def check_numpy_cap(
     ``NUMPY_HARD_CAP`` rows, before anything is written.
 
     ``.npz`` can't be appended to, so all rows of a file are in memory at
-    once. A synced table has as many rows as its fastest topic, so the
-    same check covers it.
+    once. A synced table has as many rows as its fastest topic, or as its
+    anchor if it was given one, so the same check covers it.
     """
     for topic in topics:
         view = bag_frame[topic]
@@ -1504,16 +1584,18 @@ def check_numpy_cap(
             )
 
 
-def topic_chunks(view, downsample_hz: float | None) -> Iterator:
+def topic_chunks(view, downsample_hz: float | None, others: Mapping[str, str] = {}) -> Iterator:
     """One topic's export rows in chunks of up to ``CHUNK_SIZE``,
-    downsampled as one stream when ``downsample_hz`` is set."""
+    downsampled as one stream when ``downsample_hz`` is set. ``others`` are
+    the table's columns that the format has no place for, as the caller finds
+    them, for the warning about what is left out."""
     from resurrector.core.transforms import iter_downsample_temporal
 
-    chunks = _then_warn(view.iter_chunks(CHUNK_SIZE), [view])
+    chunks = _then_warn(view.iter_chunks(CHUNK_SIZE), [view], others)
     return iter_downsample_temporal(chunks, downsample_hz) if downsample_hz else chunks
 
 
-def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
+def _then_warn(chunks: Iterable, views: Iterable, others: Mapping[str, str] = {}) -> Iterator:
     """``chunks``, then :func:`warn_left_out_of_export`: any message can hold
     a list too long for the table, so it's known once they are read."""
     from resurrector.core.bag_frame import _WARNED_LEFT_OUT
@@ -1524,7 +1606,7 @@ def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
     try:
         yield from chunks
     finally:
-        warn_left_out_of_export(views)
+        warn_left_out_of_export(views, others)
 
 
 def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> dict[str, str]:
@@ -1545,12 +1627,12 @@ def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> di
 _WARNED: set[tuple] = set()  # (topic, its fields left out) warn_left_out_of_export has named
 
 
-def warn_left_out_of_export(views: Iterable) -> None:
-    """Log one warning per topic naming its :func:`fields_left_out` and
-    what gets them. Once for all the bags of a dataset that leave out the
-    same fields, or 100 bags would say it 100 times."""
+def warn_left_out_of_export(views: Iterable, others: Mapping[str, str] = {}) -> None:
+    """Log one warning per topic naming its :func:`fields_left_out`, and
+    ``others``, and what gets them. Once for all the bags of a dataset that
+    leave out the same fields, or 100 bags would say it 100 times."""
     for view in views:
-        fields = fields_left_out(view, scan=False)
+        fields = {**others, **fields_left_out(view, scan=False)}
         key = (view.name, view.message_type, *fields)
         if not fields or key in _WARNED:
             continue
@@ -2492,14 +2574,14 @@ def _stream_zarr(chunks: Iterable, output_path: Path, name: str) -> ExportResult
     or downsampled exports) are gathered up to that size first: Zarr
     rewrites the last chunk file on every append that doesn't fill it.
     Columns that fail to serialize are removed from the store and reported.
+    An array is called what its column is, unless another differs only in
+    case (``T`` and ``t`` in a ROS 1 message): it is a folder, and macOS and
+    Windows have one for both. The second is ``t_2`` then, with a warning and
+    the column's name in its ``column`` attribute.
     A store that takes the place of one that people added arrays to is
     written in that one's Zarr format, or theirs couldn't be read in it.
     """
-    try:
-        import zarr
-    except ImportError:
-        raise _zarr_error()
-
+    zarr = load_extra("zarr", "all-exports", "Zarr export", "the zarr package")
     filepath = output_path / f"{name}.zarr"
     filepath.parent.mkdir(parents=True, exist_ok=True)
     # Zarr 3 writes from a thread of its own. After a Ctrl-C it would go on
@@ -2536,10 +2618,12 @@ def _write_zarr(
         root = zarr.group(store, overwrite=True)
 
     arrays: dict = {}
+    names: dict[str, str] = {}
 
     def append(col: str, arr: np.ndarray, text: bool) -> None:
         signals.check()
         if col not in arrays:
+            name = names[col] = free_name(col, {n.casefold() for n in names.values()})
             # Not the size of the chunk that types the column: a 3-row tail
             # typing a column held through 100k null rows would otherwise
             # store those rows as 33k 3-row chunk files.
@@ -2549,24 +2633,28 @@ def _write_zarr(
                 # dtype isn't in the v3 spec yet. Left visible: other v3
                 # readers of that era may not open these arrays.
                 arrays[col] = root.create_array(
-                    name=col, shape=(0,), chunks=chunk_shape,
+                    name=name, shape=(0,), chunks=chunk_shape,
                     dtype=str if text else arr.dtype,
                 )
             elif text:
                 import numcodecs
                 arrays[col] = root.create_dataset(  # type: ignore[attr-defined]
-                    col, shape=(0,), chunks=chunk_shape,
+                    name, shape=(0,), chunks=chunk_shape,
                     dtype=object, object_codec=numcodecs.VLenUTF8(),
                 )
             else:
                 arrays[col] = root.create_dataset(  # type: ignore[attr-defined]
-                    col, shape=(0,), chunks=chunk_shape, dtype=arr.dtype,
+                    name, shape=(0,), chunks=chunk_shape, dtype=arr.dtype,
                 )
+            if name != col:
+                arrays[col].attrs["column"] = col
+                logger.warning("%s: %s is in the array %s: names that differ only in case are one folder on macOS "
+                               "and Windows.", filepath.name, col, name)
         if len(arr):
             arrays[col].append(arr)
 
     rows_written, failures = _write_numpy_columns(signals.between(chunks), append)
     for failure in failures:
         if failure.column in arrays:
-            del root[failure.column]
+            del root[names[failure.column]]
     return rows_written, failures

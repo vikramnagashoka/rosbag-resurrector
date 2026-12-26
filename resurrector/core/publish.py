@@ -15,9 +15,9 @@ robot and task from the version's metadata, format and topics from its config
 or, for a plain export, from the listing the export left. A license nobody
 gave isn't made up.
 
-Only the data goes up: local paths stay here. Every ``dataset_config.json``
-is uploaded with bag names in place of their paths, and so is any other text
-file that names one of those bags by its path.
+Only the data goes up: local paths stay here. Every text file but a table is
+uploaded with bag names in place of their paths, ``.`` for the dataset's
+folder and ``~`` for the home folder. The files on disk stay as they are.
 
 The card is the folder's ``README.md``. One that neither publish nor a
 dataset export wrote, or that someone changed since, is their own and is
@@ -53,8 +53,11 @@ of resurrector — never require it.
 
 from __future__ import annotations
 
+import codecs
+import contextlib
 import fnmatch
 import glob
+import html
 import json
 import logging
 import re
@@ -64,10 +67,21 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from resurrector.core.dataset_readme import has_checksum, loading_code, was_edited, with_checksum
+from resurrector.core.bag_text import short_repr
+from resurrector.core.capabilities import load_extra
+from resurrector.core.dataset_readme import (
+    cell,
+    citation_section,
+    has_checksum,
+    loading_code,
+    read_metadata,
+    was_edited,
+    with_checksum,
+)
 from resurrector.core.exceptions import InvalidRepoIdError, NotADatasetError, PublishError
 from resurrector.core.output_folder import exports_in, note_written, read_listing, settled, some
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import safe_names
 from resurrector.core.zarr_stores import store_of
 
 logger = logging.getLogger("resurrector.core.publish")
@@ -76,8 +90,8 @@ _CONFIG_FILE = "dataset_config.json"
 _LEROBOT_INFO = "meta/info.json"
 # In the Hub repo: which files publish put there (see the module's docstring).
 _RECORD = ".resurrector-publish.json"
-# Files about the data, not data: they may name a bag by its path.
-_ABOUT_SUFFIXES = {".json", ".jsonl", ".md", ".txt", ".html", ".yaml", ".yml"}
+# Text that is recorded data. A path in it was in the bag, and stays.
+_TABLE_SUFFIXES = {".csv", ".tsv"}
 # Our own hidden files (an export's listing) and the system's. Not every
 # dotfile: a Zarr 2 store's metadata is .zarray and .zgroup.
 _NOT_UPLOADED = [f"{prefix}{name}" for prefix in ("", "*/") for name in (".resurrector-*", ".DS_Store", ".git/*")]
@@ -110,9 +124,11 @@ class PublishResult:
     dry_run: bool
     files: list[str] = field(default_factory=list)  # what goes up, relative to the folder
     license: str = ""  # "" when none was given
-    without_paths: list[str] = field(default_factory=list)  # of files: uploaded with bag names in place of paths
+    without_paths: list[str] = field(default_factory=list)  # of files: uploaded with names in place of local paths
     removed: list[str] = field(default_factory=list)  # an earlier publish's files, now gone from the repo
     left: list[str] = field(default_factory=list)  # data files in the repo that this publish didn't upload
+
+    __repr__ = short_repr
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,11 +175,39 @@ def read_dataset_config(dataset_dir: str | Path) -> tuple[dict[str, Any], dict[s
     """
     raw = _load_json(user_path(dataset_dir) / "dataset_config.json")
     config = raw.get("config")
-    metadata = raw.get("metadata")
     return (
         config if isinstance(config, dict) else raw,
-        metadata if isinstance(metadata, dict) else {},
+        read_metadata(raw.get("metadata")),
     )
+
+
+def bags_to_grade(dataset_dir: str | Path) -> tuple[list[str], str]:
+    """The bags a dataset was made from, for its card's quality grade, or no
+    bags and why. Only all of them, as they were then: a grade for another
+    recording that is at the path now, or for the bags that are left, would
+    be on a public page as this dataset's."""
+    from resurrector.core.dataset import changed_since
+
+    config, _ = read_dataset_config(dataset_dir)
+    refs = [{"path": r} if isinstance(r, str) else r for r in config.get("bag_refs") or []]
+    refs = [r for r in refs if isinstance(r, dict) and isinstance(r.get("path"), str)]
+    if not refs:
+        return [], "the folder has no dataset_config.json that names its bags."
+    said = {"gone": "is not there any more", "replaced": "is another recording now",
+            "modified": "was modified since", "touched": "was copied there, renamed or tagged since"}
+    changed = []
+    for ref in refs:
+        try:
+            how = changed_since(ref)
+        except OSError:
+            how = "gone"
+        if how:
+            changed.append(f"{ref['path']} {said[how]}")
+    if changed:
+        more = f" (and {len(changed) - 1} more)" if len(changed) > 1 else ""
+        return [], (f"{changed[0]}{more}, so it may not be what this dataset was made from. "
+                    "Export a new version of the dataset to have it graded.")
+    return [r["path"] for r in refs], ""
 
 
 def _lerobot_codebase_version(dataset_dir: Path) -> str | None:
@@ -342,7 +386,8 @@ def _all_exports(dataset_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]
     topics = list(dict.fromkeys(t for part in parts for t in part.get("topics", [])))
     where = {t: ", ".join([*([some([f"`{f}`" for f in files_of[t]], 3)] if t in files_of else []),
                            *([f"columns `{columns[t]}…`"] if t in columns else [])]) for t in topics}
-    return {**parts[0], "topics": topics} if parts else {}, formats, where
+    tables = {f: topic for part in parts for f, topic in part.get("tables", {}).items()}
+    return {**parts[0], "topics": topics, "tables": tables} if parts else {}, formats, where
 
 
 def _format_of(files: Iterable[str]) -> str | None:
@@ -374,7 +419,7 @@ def _table_columns(path: Path, export_format: str) -> tuple | None:
 
 
 def _table_configs(dataset_dir: Path, files: list[str], export_format: str,
-                   splits: Iterable[str]) -> dict[str, dict[str, list[str]]]:
+                   splits: Iterable[str], tables: dict[str, str]) -> dict[str, dict[str, list[str]]]:
     """``{config name: {split: files}}``, one config per table a reader can
     load whole.
 
@@ -383,24 +428,37 @@ def _table_configs(dataset_dir: Path, files: list[str], export_format: str,
     when their columns are the same; otherwise each file is its own config.
     """
     suffix = f".{export_format}"
-    splits = set(splits)
-    by_name: dict[str, list[str]] = {}
+    split_names = safe_names(splits, flatten=lambda s: re.sub(r"\W", "_", s), quiet=True)
+    # Different topics in separate bags can have the same file name
+    # and schema. Use the original ROS topic wherever we recorded one.
+    by_topic: dict[tuple[str, str], list[str]] = {}
     for name in files:
         if name.endswith(suffix):
-            by_name.setdefault(PurePosixPath(name).stem, []).append(name)
+            key = ("topic", tables[name]) if name in tables else ("file", PurePosixPath(name).stem)
+            by_topic.setdefault(key, []).append(name)
 
-    def split_of(name: str) -> str:
-        top = name.split("/")[0]
-        return re.sub(r"\W", "_", top) if top in splits else "train"
-
-    configs: dict[str, dict[str, list[str]]] = {}
-    for stem, names in by_name.items():
+    # Key each group by its first path until the display names have been
+    # disambiguated across the whole dataset.
+    groups: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
+    for names in by_topic.values():
         columns = [_table_columns(dataset_dir / n, export_format) for n in names] if len(names) > 1 else []
         # A CSV has no types: two files can read as int and as float.
         together = len(names) == 1 or None not in columns and len(set(columns)) == 1 and export_format == "parquet"
+        if together:
+            groups[names[0]] = names
+            labels[names[0]] = PurePosixPath(names[0]).stem
+        else:
+            for name in names:
+                groups[name] = [name]
+                labels[name] = name.removesuffix(suffix).replace("/", "_")
+    config_names = safe_names(groups, flatten=labels.__getitem__, quiet=True)
+    configs: dict[str, dict[str, list[str]]] = {}
+    for first, names in groups.items():
+        files_by_split = configs[config_names[first]] = {}
         for name in names:
-            key = stem if together else name.removesuffix(suffix).replace("/", "_")
-            configs.setdefault(key, {}).setdefault(split_of(name), []).append(name)
+            split = split_names.get(name.partition("/")[0], "train")
+            files_by_split.setdefault(split, []).append(name)
     return configs
 
 
@@ -479,7 +537,7 @@ def build_dataset_card(
 
     # --- YAML frontmatter (what HF renders into the dataset header) ------
     # JSON strings are YAML strings: a tag such as "a: b" stays one.
-    tags = list(dict.fromkeys(["robotics", "ros2", "rosbag", *map(str, metadata.get("tags") or [])]))
+    tags = list(dict.fromkeys(["robotics", "ros2", "rosbag", *metadata.get("tags", [])]))
     fm = [
         "---",
         *(_license_lines(license) if license else []),
@@ -491,14 +549,14 @@ def build_dataset_card(
         fm.append(f"- {tc}")
     configs = {}
     if export_format in ("parquet", "csv"):
-        configs = _table_configs(dataset_dir, _uploaded_files(dataset_dir), export_format,
-                                 listing.get("splits") or _load_json(dataset_dir / "split_manifest.json").get("splits") or ())
+        splits = listing.get("splits") or _load_json(dataset_dir / "split_manifest.json").get("splits") or ()
+        configs = _table_configs(dataset_dir, _uploaded_files(dataset_dir), export_format, splits, listing.get("tables", {}))
         if configs:
             fm.append("configs:")
         for config_name, by_split in configs.items():
             fm += [f"- config_name: {json.dumps(config_name)}", "  data_files:"]
             for split, names in by_split.items():
-                fm += [f"  - split: {split}", "    path:", *[f"    - {json.dumps(n)}" for n in names]]
+                fm += [f"  - split: {json.dumps(split)}", "    path:", *[f"    - {json.dumps(n)}" for n in names]]
     fm += ["---", ""]
 
     # --- Body -----------------------------------------------------------
@@ -517,7 +575,7 @@ def build_dataset_card(
     overview = [("Format", ", ".join(f"`{f}`" for f in (formats if len(formats) > 1 and not config else [export_format])))]
     for label, key in (("Robot", "robot_type"), ("Task", "task"), ("Environment", "environment")):
         if metadata.get(key):
-            overview.append((label, str(metadata[key]).replace("|", "\\|")))
+            overview.append((label, cell(metadata[key])))
     overview.append(("License", license or "none given: ask the author before you use this data"))
     # An export from before 0.10.0 left no record of its bags and topics;
     # what it holds is counted below instead of "0".
@@ -610,8 +668,7 @@ def build_dataset_card(
                 "",
             ]
 
-    if metadata.get("citation"):
-        body += ["## Citation", "", "```", str(metadata["citation"]).strip(), "```", ""]
+    body += citation_section(metadata)
 
     # Load snippet. A LeRobot v3 dataset (episode metadata, MP4 cameras)
     # isn't a plain HF table; LeRobot's own loader is the way in.
@@ -660,7 +717,7 @@ def publish_dataset(
 
     Builds the dataset card, writes it as ``README.md`` into the directory
     (in place of an earlier card or a dataset export's, never of your own),
-    and uploads the folder, with bag names in place of their local paths.
+    and uploads the folder, with names in place of local paths.
     Files an earlier publish put in the repo and this one doesn't have are
     removed from it; nothing else there is. A LeRobot dataset's repo is then tagged
     with its codebase version (e.g. ``v3.0``), which ``LeRobotDataset``
@@ -725,11 +782,7 @@ def publish_dataset(
     if dry_run:
         return result
 
-    try:
-        from huggingface_hub import HfApi
-    except ImportError:
-        from resurrector.core.exceptions import MissingExtraError
-        raise MissingExtraError("publish", "Publishing", "the huggingface_hub package")
+    HfApi = load_extra("huggingface_hub", "publish", "Publishing", "the huggingface_hub package").HfApi
 
     try:
         api = HfApi(token=token)
@@ -784,45 +837,141 @@ def _published_before(api: Any, repo_id: str) -> dict[str, str]:
 
 
 def _without_paths(dataset_dir: Path, files: Iterable[str]) -> dict[str, bytes]:
-    """The files that name a bag by its local path, as they go up: with its
-    name there instead."""
-    about = [f for f in files if PurePosixPath(f).suffix in _ABOUT_SUFFIXES]
+    """The files that name something by its path on this machine, as they go
+    up: a recording by its name, the dataset's folder as ``.`` and what else
+    is in the home folder from ``~``.
+
+    Any text file that isn't a table counts, whoever wrote it and whatever its
+    name: ``health --json`` or ``report -o`` can put one next to the data."""
+    # Read twice, not kept: together they can be large.
     names: dict[str, str] = {}
+    texts = []
+    here = {dataset_dir.absolute(), dataset_dir.resolve()}
+    for file in files:
+        text, _ = _text_of(dataset_dir / file)
+        if text is None:
+            continue
+        texts.append(file)
+        for path in _local_paths(text):
+            if here.isdisjoint((Path(path), *Path(path).parents)):
+                names[path] = _bag_name(path)
+    for folders, name in ((here, "."), ({Path.home().absolute(), Path.home().resolve()}, "~")):
+        names |= {str(f): name for f in folders if len(f.parts) > 1}
+    # The longest first: one path may start with another.
+    written = {form: name for path, name in names.items() for form in _as_written(path)}
+    if not written:
+        return {}
+    a_path = re.compile(r"(?<![\w.~-])(?:" + "|".join(map(re.escape, sorted(written, key=len, reverse=True))) + r")(?![\w-])")
     cleaned = {}
-    for name in about:
-        if PurePosixPath(name).name == _CONFIG_FILE:
-            config, paths = _config_without_paths(dataset_dir / name)
-            names |= {p: _bag_name(p) for p in paths}
-            cleaned[name] = config
-    # The longest first: one bag's path may start with another's.
-    paths = sorted(names, key=len, reverse=True)
-    for name in about:
-        # A Windows path has its backslashes doubled in JSON.
-        old = cleaned.get(name) or (dataset_dir / name).read_bytes()
-        new = old
-        for path in paths:
-            for written in {path, json.dumps(path)[1:-1], json.dumps(path, ensure_ascii=False)[1:-1]}:
-                new = new.replace(written.encode(), names[path].encode())
-        if new != old:
-            cleaned[name] = new
+    for file in texts:
+        text, (mark, *encoding) = _text_of(dataset_dir / file)
+        new = a_path.sub(lambda m: written[m[0]], text or "")
+        if new != text:
+            cleaned[file] = mark + new.encode(*encoding)
     return cleaned
 
 
-def _config_without_paths(path: Path) -> tuple[bytes, list[str]]:
-    """A ``dataset_config.json`` with each bag's name in place of its path,
-    and the paths."""
-    raw = _load_json(path)
-    config = raw["config"] if isinstance(raw.get("config"), dict) else raw
-    refs, paths = [], []
-    for ref in config.get("bag_refs") or []:
-        named = ref.get("path") if isinstance(ref, dict) else ref
-        if isinstance(named, str):
-            paths.append(named)
-            ref = {**ref, "path": _bag_name(named)} if isinstance(ref, dict) else _bag_name(named)
-        refs.append(ref)
-    if refs:
-        config["bag_refs"] = refs
-    return json.dumps(raw, indent=2).encode(), [p for p in paths if _bag_name(p) != p]
+# The mark a text file starts with, and its encoding: PowerShell's ">" writes UTF-16.
+_MARKS = ((codecs.BOM_UTF8, "utf-8", "surrogateescape"),
+          (codecs.BOM_UTF32_LE, "utf-32-le", "surrogatepass"), (codecs.BOM_UTF32_BE, "utf-32-be", "surrogatepass"),
+          (codecs.BOM_UTF16_LE, "utf-16-le", "surrogatepass"), (codecs.BOM_UTF16_BE, "utf-16-be", "surrogatepass"),
+          (b"", "utf-8", "surrogateescape"))
+
+
+def _text_of(path: Path) -> tuple[str | None, tuple[bytes, str, str]]:
+    """What is in a text file about the data, and its entry in :data:`_MARKS`.
+    None in place of the text for a table and for a file that isn't text."""
+    if path.suffix.lower() in _TABLE_SUFFIXES:
+        return None, _MARKS[-1]
+    with open(path, "rb") as f:
+        head = f.read(8192)
+        mark, encoding, errors = how = next(m for m in _MARKS if head.startswith(m[0]))
+        if encoding == "utf-8":
+            if b"\0" in head:
+                return None, how
+            try:
+                head.decode("utf-8")
+            except UnicodeDecodeError as e:
+                if e.start < len(head) - 4:  # not a character cut in two
+                    return None, how
+        try:
+            return (head + f.read())[len(mark):].decode(encoding, errors), how
+        except UnicodeDecodeError:  # data that happens to start like a mark
+            return None, how
+
+
+_ABSOLUTE = r"(?:/|[A-Za-z]:[\\/]|\\\\)"
+_IS_ABSOLUTE = re.compile(_ABSOLUTE)
+_IS_RECORDING = re.compile(rf"{_ABSOLUTE}.*\.(?i:mcap|bag|db3)")
+# A recording's path inside other text. The lookahead finds one that starts within another: "/imu in /data/a b.mcap".
+_RECORDING = re.compile(rf"""(?:(?<![\w.~/\\-])(?!//)|(?<=file://))(?=({_ABSOLUTE}[^\n"`<>|]*?\.(?i:mcap|bag|db3))(?![\w-]))""")
+# What our reports, tools and a dataset's config give a path under. A folder has no ending to tell it by.
+_PATH_KEYS = {"bag", "bag_path", "bag_refs", "bag_a", "bag_b", "path", "root", "allowed_roots", "file", "baseline",
+              "output", "output_path"}
+_ONE_OF_TWO = {"a", "b"}  # compare_bags
+_TOPIC_KEYS = {"topic", "topics", "topic_name"}
+
+
+def _local_paths(text: str) -> set[str]:
+    """What ``text`` names by an absolute path: recordings, there still or
+    not, and whatever else is there. A topic's name begins like a path."""
+    try:
+        documents = [json.loads(text)]
+    except (ValueError, RecursionError):
+        documents = text.splitlines()
+        for i, line in enumerate(documents):
+            if line.startswith("{"):  # JSON Lines
+                with contextlib.suppress(ValueError, RecursionError):
+                    documents[i] = json.loads(line)
+    known, topics, values, prose = set(), set(), set(), {}
+    left = [("", d) for d in documents]
+    while left:
+        key, value = left.pop()
+        if isinstance(value, dict):
+            left += [(str(k), v) for k, v in value.items()] + [("", str(k)) for k in value]
+        elif isinstance(value, list):
+            left += [(key, v) for v in value]
+        elif isinstance(value, str) and ("/" in value or "\\" in value):
+            if key in _TOPIC_KEYS:
+                topics.add(value)
+            elif _IS_ABSOLUTE.match(value) and "\n" not in value and (
+                    key in _PATH_KEYS or key in _ONE_OF_TWO and _begins_here(value) or _IS_RECORDING.fullmatch(value)):
+                known.add(value)
+            else:
+                values.add(value)
+    for value in values:
+        if _IS_ABSOLUTE.match(value) and "\n" not in value and (_is_there(value) or " " not in value and _begins_here(value)):
+            known.add(value)
+            continue
+        for found in _RECORDING.finditer(value):
+            prose.setdefault((value, found.end(1)), []).append(found[1])
+    for same_end in prose.values():
+        # "/imu in /data/day 1/run.mcap": the first that is there, else the shortest that could be.
+        could_be = [p for p in same_end if " " not in p or _begins_here(p)]
+        known.update([p for p in same_end if _is_there(p)][:1] or could_be[-1:])
+    return {p for p in known - topics if len(Path(p).parts) > 2 or _IS_RECORDING.fullmatch(p)}
+
+
+def _is_there(path: str) -> bool:
+    try:
+        return Path(path).exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _begins_here(path: str) -> bool:
+    """Whether its first folder is one on this machine, as /home or /data is and a topic's /imu isn't."""
+    parts = Path(path).parts
+    return len(parts) > 2 and _is_there(str(Path(*parts[:2])))
+
+
+def _as_written(path: str) -> set[str]:
+    """A path as text, HTML and JSON have it, and JSON that a string in JSON quotes: each doubles a
+    Windows path's backslashes."""
+    forms = {path, html.escape(path)}
+    for _ in range(2):
+        forms |= {json.dumps(f, ensure_ascii=ascii)[1:-1] for f in forms for ascii in (True, False)}
+    return forms
 
 
 def _bag_name(path: str) -> str:

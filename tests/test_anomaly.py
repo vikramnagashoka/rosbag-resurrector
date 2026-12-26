@@ -222,3 +222,22 @@ class TestWhatCountsAsAnOutlier:
     def test_an_outlier_from_zero(self):
         # Control: a relative difference from a median of 0 doesn't divide by it.
         assert _outliers([0.0, 0.0, 0.0, 4.0]) == {3: ("an outlier", "others 0")}
+
+    @pytest.mark.parametrize("counts, said", [
+        ([1000, 1000, 1000, 1000, 0], "0 messages is an outlier (fewer) vs fleet median 1,000"),
+        ([1000, 1010, 990, 1005, 0], "outlier (fewer) vs fleet median 1,000"),
+        ([0, 0, 0, 0, 40], "40 messages is an outlier (more) vs fleet median 0"),
+        ([0, 0, 0, 0, 0], None),
+    ])
+    def test_a_topic_without_messages_is_one(self, counts, said):
+        """Would catch: the one run of five whose IMU recorded nothing left out
+        of the comparison, and called like the others."""
+        def meta(n):
+            topics = [TopicInfo("/imu", "sensor_msgs/msg/Imu", n, n / 10 or None),
+                      TopicInfo("/log", "std_msgs/msg/String", 5000, 500.0)]
+            return BagMetadata(Path("b"), "mcap", 10.0, 0, 10**10, 5000 + n, topics)
+
+        report = detect_fleet_anomalies([(f"/{i}.mcap", meta(n)) for i, n in enumerate(counts)])
+        found = [(i.bag, i.message) for i in report.issues if i.topic == "/imu"]
+        assert [bag for bag, _ in found] == (["/4.mcap"] if said else [])
+        assert not said or said in found[0][1] and report.ranking[0].bag_path == "/4.mcap"

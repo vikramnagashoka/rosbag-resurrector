@@ -5,7 +5,8 @@ clean up after any exception. This turns what ended them into one line and
 an exit code, and makes ``kill`` and a closed terminal go the same way as
 Ctrl-C instead of ending the process with the temporary files still there.
 
-:func:`file_to_write` keeps an option that names a file from naming a bag.
+:func:`file_to_write` keeps an option that names a file from naming a bag or
+other data, and :func:`check_outputs` from naming what the command reads.
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ import signal
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Optional, TypeVar
+from typing import Annotated, Any, Optional, TypeVar, get_args, get_origin, get_type_hints
 
 import typer
+import typer.models
 from rich.markup import escape as rich_escape
 
 from resurrector.cli.console import Console
@@ -30,22 +32,100 @@ from resurrector.core.paths import user_path
 err_console = Console(stderr=True, soft_wrap=True)
 
 
-def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
-    """Callback of every option that names a report, a log or another small
-    file to write: refuses a recording, before the command reads anything.
+def file_to_replace(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+    """Callback of an option that names a small file the command reads, or
+    writes: refuses a recording, a table, the index and other data, before the
+    command reads anything.
 
     ``resurrector qc --json *.mcap`` is why: the shell makes the first bag of
     the folder the file to write.
     """
-    from resurrector.ingest.scanner import is_recording
+    from resurrector.core.small_file import why_not_replace
 
-    if value is not None and str(value) != "-" and is_recording(path := user_path(value)):
-        option = param.opts[0]
-        what = ("is a recording, and writing there would destroy it" if path.exists()
-                else "is the name of a recording")
-        or_stdout = ", or - for the terminal" if option == "--json" else ""
-        raise typer.BadParameter(f"{value} {what}. {option} takes the file to write{or_stdout}.")
+    if value is not None and str(value) != "-" and (why := why_not_replace(value)):
+        raise typer.BadParameter(f"{value} {why}. {_takes(param.opts[0])}")
     return value
+
+
+# Stdout by a name of its own. With one of these, as with --json -, everything else goes to stderr.
+STDOUT_NAMES = {"/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"}
+
+
+def file_to_write(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+    """Callback of every option that names a report, a log or another small
+    file to write: :func:`file_to_replace`, and a place it can be written to.
+    Found out after an hour of exporting, it costs the hour."""
+    file_to_replace(param, value)
+    check_writable(param.opts[0], value)
+    if str(value) in STDOUT_NAMES:
+        from resurrector.cli.jsonout import route_stdout_to_stderr
+
+        route_stdout_to_stderr(ctx)
+    return value
+
+
+def check_writable(option: str, value: Optional[Path]) -> None:
+    from resurrector.core.small_file import why_not_write
+
+    if value is not None and str(value) != "-" and (why := why_not_write(value)):
+        raise typer.BadParameter(f"{value} {why}. {_takes(option)}", param_hint=option)
+
+
+def keep_file(output: Path, overwrite: bool, option: str = "-o") -> None:
+    """End the command if ``output`` is there and wasn't asked to go: a
+    report or contract may have been edited, or be somebody's notes. Not for
+    ``--json``, which is written anew on each run."""
+    from resurrector.core.small_file import is_open_already
+
+    if user_path(output).is_file() and not is_open_already(output) and not overwrite:
+        err_console.print(f"[red]{rich_escape(str(output))} already exists. Pass --overwrite to replace it, or "
+                          f"write another file with {option}.[/red]", highlight=False)
+        raise typer.Exit(1)
+
+
+WRITERS = [file_to_replace, file_to_write]  # and the callback of --json, which calls it
+
+
+def _takes(option: str) -> str:
+    return f"{option} takes the file to write{', or - for the terminal' if option == '--json' else ''}."
+
+
+def _takes_path(hint: Any) -> bool:
+    return hint is Path or any(map(_takes_path, get_args(hint)))
+
+
+def files_named(command: Callable) -> dict[str, tuple[str, bool]]:
+    """The parameters of ``command`` that take a path: what each is called on
+    the command line, and whether it is a file to write. From the function's
+    annotations, not from Click's parameters, which differ between Typer's versions."""
+    named = {}
+    for name, hint in get_type_hints(command, include_extras=True).items():
+        # Python 3.10 has Optional[Annotated[...]] for one whose default is None.
+        hint = next((h for h in (hint, *get_args(hint)) if get_origin(h) is Annotated), hint)
+        if get_origin(hint) is Annotated and _takes_path(hint.__origin__):
+            info = hint.__metadata__[0]
+            # In Annotated the first name given to typer.Option is still in ``default``.
+            names = [d for d in (info.default, *(info.param_decls or ())) if str(d).startswith("--")]
+            is_option = isinstance(info, typer.models.OptionInfo)
+            label = names[0] if names else f"--{name.replace('_', '-')}" if is_option else name.upper()
+            named[name] = (label, info.callback in WRITERS)
+    return named
+
+
+def check_outputs(command: Callable, values: dict[str, Any]) -> None:
+    """Refuse a file to write that is also a file the command reads or
+    writes under another option: ``benchmark --metrics m.json --json m.json``
+    would put the report in place of the metrics."""
+    from resurrector.core.small_file import same_file
+
+    given = {name: v if isinstance(v, (list, tuple)) else [v] for name, v in values.items()}
+    named = files_named(command)
+    for name, (option, writes) in named.items():
+        for out in given.get(name, ()) if writes else ():
+            for other, (label, _) in named.items():
+                if other != name and any(p is not None and "-" not in (str(p), str(out)) and same_file(out, p)
+                                         for p in given.get(other, ()) if out is not None):
+                    raise typer.BadParameter(f"{out} is what {label} names too. {_takes(option)}", param_hint=option)
 
 
 class _Stopped(KeyboardInterrupt):

@@ -16,6 +16,7 @@ import {
   hasGap,
   installWontFix,
   isLerobot,
+  NO_FOLDER,
   noTopicsReason,
   presetOptionLabel,
   presetTopics,
@@ -46,6 +47,7 @@ function allExportsTitle(fixable: number, stuck: number): string {
 export default function ExportDialog({ bagId, availableTopics, undecodableTopics = [], imageTopics, onClose }: Props) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -62,6 +64,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const folder = useExportFolder(bagId)
   const [typedDir, setTypedDir] = useState<string | null>(null)
   const outputDir = typedDir ?? folder
+  const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
@@ -78,6 +81,7 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const presetId = useId()
   const formatId = useId()
   const outputDirId = useId()
+  const folderNoteId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
   const rateNoteId = useId()
@@ -85,14 +89,14 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
   const lerobot = isLerobot(format)
   const rateErr = rateError(format, downsampleHz)
   const rateNote = rateErr ?? fpsRoundingHint(format, downsampleHz)
-  const canExport = !exporting && selectedTopics.length > 0 && rateErr === null
+  const canExport = !exporting && selectedTopics.length > 0 && rateErr === null && !noFolder
 
   // Fetch available presets once on mount
   useEffect(() => {
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* silent — presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -151,7 +155,9 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
       <div {...dialog} aria-label="Export data" style={dialogStyle} onClick={e => e.stopPropagation()}>
         <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 16 }}>Export Data</h2>
 
-        {/* Preset dropdown — appears only if presets loaded successfully */}
+        {presetsProblem && (
+          <div role="alert" style={{ fontSize: 12, color: '#f85149', marginBottom: 16 }}>No presets: {presetsProblem}</div>
+        )}
         {presets.length > 0 && (
           <div style={{ marginBottom: 16 }}>
             <label htmlFor={presetId} style={labelStyle}>Preset</label>
@@ -243,8 +249,11 @@ export default function ExportDialog({ bagId, availableTopics, undecodableTopics
             type="text"
             value={outputDir}
             onChange={e => setTypedDir(e.target.value)}
-            style={fieldStyle}
+            aria-invalid={noFolder || undefined}
+            aria-describedby={noFolder ? folderNoteId : undefined}
+            style={noFolder ? { ...fieldStyle, border: '1px solid #f85149' } : fieldStyle}
           />
+          {noFolder && <div id={folderNoteId} style={{ fontSize: 12, color: '#f85149', marginTop: 6 }}>{NO_FOLDER}</div>}
         </div>
 
         <div style={{ marginBottom: 16, display: 'flex', gap: 12 }}>

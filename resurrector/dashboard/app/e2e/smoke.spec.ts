@@ -66,13 +66,6 @@ test.describe('Bridge page', () => {
 
     await page.goto('/classic/bridge')
 
-    // Stop any pre-existing bridge from a previous test run.
-    const stopButton = page.getByRole('button', { name: /^stop$/i })
-    if (await stopButton.isVisible().catch(() => false)) {
-      await stopButton.click()
-      await expect(stopButton).toBeHidden({ timeout: 10_000 })
-    }
-
     // Fetch an indexed bag to play back.
     const bagsResp = await request.get('/api/bags')
     const bags = await bagsResp.json()

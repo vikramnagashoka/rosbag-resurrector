@@ -59,6 +59,7 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
     """Would catch: eight rests of the cursor reading two topics of 500,000
     messages eight times, with 1.5 GB of memory."""
     syncs = []
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda _: 123)
     whole = BagFrame.sync
     monkeypatch.setattr(BagFrame, "sync", lambda self, *a, **kw: syncs.append(kw) or whole(self, *a, **kw))
     url, start = f"/api/bags/{known[1]}/sync", BagFrame(known[2]).metadata.start_time_ns
@@ -72,6 +73,32 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
             for got, row in zip(body["data"], df.slice(first, 50).to_dicts(), strict=True):
                 assert got == {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in row.items()}
     assert [s["method"] for s in syncs] == ["nearest", "interpolate", "sample_and_hold"]
+
+
+def test_sync_cache_needs_a_change_time(tmp_path, monkeypatch):
+    # Windows reports a creation time instead. A preserved mtime can hide a rewrite.
+    path = tmp_path / "run.mcap"
+    path.touch()
+    monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda _: None)
+    assert synced_table.table_key(str(path), TOPICS, "nearest", None) is None
+    from resurrector.dashboard.cache import density_cache, topic_cache_key
+
+    assert topic_cache_key(1, "/ramp", None, None, 500, path, "series") is None
+    density_cache.set(None, {"count": 5})
+    assert density_cache.get(None) is None
+
+
+@pytest.mark.asyncio
+async def test_sync_uses_the_selected_anchor_even_with_a_cached_table(client, known):  # noqa: F811
+    url = f"/api/bags/{known[1]}/sync"
+    params = {"topics": "/ramp,/late_ramp", "limit": 1}
+    for options, rows, start in (({}, 2001, 0), ({"anchor": "/late_ramp"}, 1201, 8), ({"anchor": "/ramp"}, 2001, 0)):
+        response = await client.get(url, params={**params, **options})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["total"], body["t_sec"]) == (rows, [start])
+    bad = await client.get(url, params={**params, "anchor": "/fall"})
+    assert bad.status_code == 400 and "anchor" in bad.text
 
 
 @pytest.mark.asyncio

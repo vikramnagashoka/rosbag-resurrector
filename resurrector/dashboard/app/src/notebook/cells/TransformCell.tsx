@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, TransformOp, TransformPreviewResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
 import { defaultColumn, drawnLine, resultLine, signalsFirst, toLines } from '../../lib/plotSeries'
-import { fmtValue, noMessages } from '../../lib/format'
+import { noMessages, scalarText } from '../../lib/format'
 import { enterNumber, OP_PARAM, typedNumber } from '../types'
 import LineChart from './LineChart'
+import Notes from '../../components/Notes'
 import { Tabs, type TabItem } from '../Tabs'
 
 // `transform` cell body — the notebook home for the classic Transform editor.
@@ -209,7 +210,7 @@ export default function TransformCell({
         ) : missing || error || colErr || unknown ? (
           <div className="nb-cell-loading" role="alert">{missing ?? error ?? colErr ?? unknown}</div>
         ) : preview && preview.scalar !== undefined ? (
-          <div className="nb-query-scalar">{preview.label} = {typeof preview.scalar === 'number' ? fmtValue(preview.scalar) : String(preview.scalar ?? 'no value')}</div>
+          <div className="nb-query-scalar">{preview.label} = {scalarText(preview)}</div>
         ) : preview && !hasValues ? (
           <div className="nb-cell-loading">The result holds no values: every message is missing one, or gives NaN.</div>
         ) : preview ? (
@@ -227,6 +228,7 @@ export default function TransformCell({
         ) : (
           <div className="nb-cell-loading">{loading ? 'Computing transform…' : 'Adjust the controls to preview.'}</div>
         )}
+        {!empty && !missing && !error && !colErr && !unknown && <Notes notes={preview?.notes} />}
       </div>
     </div>
   )

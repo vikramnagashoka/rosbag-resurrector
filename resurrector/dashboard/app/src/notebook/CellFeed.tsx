@@ -2,6 +2,7 @@ import React from 'react'
 import { Bag } from '../api'
 import { Cell, cellCommand } from './types'
 import NotebookCell from './NotebookCell'
+import ErrorBoundary from '../components/ErrorBoundary'
 import { CELL_GUIDES } from './guides'
 import HealthCell from './cells/HealthCell'
 import PlotCell from './cells/PlotCell'
@@ -26,7 +27,7 @@ interface Props {
   imageTopics: string[]
   pointcloudTopics: string[]
   messageCountFor: (topic: string) => number | undefined   // undefined: another bag's
-  sceneTimeNs: number
+  sceneAtSec: number
   runtime: Record<string, number>
   // The time a cell shows, in seconds from the bag's start: the shared
   // cursor, or its own.
@@ -76,7 +77,7 @@ function topicSelect(
 export default function CellFeed(props: Props) {
   const {
     cells, bagId, allBags, plottableTopics, imageTopics, pointcloudTopics, messageCountFor,
-    sceneTimeNs, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
+    sceneAtSec, runtime, cursorFor, onDelete, onRuntime, onPatchCell,
     onCursor, onToggleLink, onOpenFrame, onPlot, onOtherFile,
   } = props
 
@@ -120,7 +121,7 @@ export default function CellFeed(props: Props) {
             body = (
               <SyncCell
                 bagId={bagId} topics={cell.topics} choices={plottableTopics} messageCountFor={messageCountFor}
-                method={cell.method} toleranceMs={cell.toleranceMs}
+                method={cell.method} toleranceMs={cell.toleranceMs} anchor={cell.anchor}
                 onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
               />
             )
@@ -148,7 +149,7 @@ export default function CellFeed(props: Props) {
             body = (
               <SceneCell
                 bagId={bagId} topic={cell.topic} empty={!!cell.topic && messageCountFor(cell.topic) === 0}
-                timeNs={sceneTimeNs} onRuntime={rt}
+                atSec={sceneAtSec} onRuntime={rt}
               />
             )
             headerExtras = pointcloudTopics.length > 1
@@ -160,7 +161,7 @@ export default function CellFeed(props: Props) {
               <SearchCell
                 bagId={bagId}
                 bagPath={allBags.find(b => b.id === bagId)?.path}
-                query={cell.query} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
+                query={cell.query} minSimilarity={cell.minSimilarity} onOpenFrame={onOpenFrame} onRuntime={rt} onPatch={patch}
               />
             )
             break
@@ -211,7 +212,8 @@ export default function CellFeed(props: Props) {
             headerExtras={headerExtras}
             guide={CELL_GUIDES[cell.type]}
           >
-            {body}
+            {/* A cell is kept in the browser: one that fails outside of this would take the page away for good. */}
+            <ErrorBoundary resetKey={`${bagId} ${JSON.stringify(cell)}`}>{body}</ErrorBoundary>
           </NotebookCell>
         )
       })}

@@ -6,7 +6,6 @@ what's missing. Designed to be the first thing a new user runs.
 
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import os
 import platform
@@ -17,9 +16,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from rich.markup import escape
-from rich.table import Table
 
 
 @dataclass
@@ -63,11 +61,13 @@ def _check_python() -> CheckResult:
 
 
 def _check_module(name: str, feature: str, fix: str, tier: str = "core") -> CheckResult:
-    try:
-        importlib.import_module(name)
-        return CheckResult(feature, "pass", f"{name} available", tier=tier)
-    except ImportError:
-        return CheckResult(feature, "warn", f"{name} not installed", fix, tier=tier)
+    from resurrector.core.capabilities import import_problem
+
+    if problem := import_problem(name):
+        if problem.endswith("not installed"):
+            return CheckResult(feature, "warn", problem, fix, tier=tier)
+        return CheckResult(feature, "fail", problem, tier=tier)  # what it names is missing, not the package
+    return CheckResult(feature, "pass", f"{name} available", tier=tier)
 
 
 def _owner(path: Path) -> str:
@@ -115,17 +115,18 @@ def _index_damage(db: Path) -> tuple[str, str] | None:
     it reads (or another process has it open, so it was fine for that one)."""
     import duckdb
 
-    from resurrector.ingest.indexer import index_holder, index_problem
+    from resurrector.core.paths import DB_PATH_ENV
+    from resurrector.ingest.indexer import connect_index, index_holder, index_problem
 
     try:
-        with duckdb.connect(str(db), read_only=True) as conn:
+        with connect_index(db, read_only=True) as conn:
             for (table,) in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall():
                 # Reads every column without holding the rows. Not the image
                 # embeddings: they can be gigabytes.
                 if table != "frame_embeddings":
                     conn.execute(f'SELECT bit_xor(hash(t)) FROM "{table}" t').fetchone()
     except duckdb.Error as e:
-        return None if index_holder(e) else index_problem(db, e)
+        return None if index_holder(e) else index_problem(db, e, option=DB_PATH_ENV)
     return None
 
 
@@ -173,7 +174,7 @@ def _check_allowed_roots() -> CheckResult:
         return CheckResult(
             "Dashboard allowed roots", "pass",
             "default: home, temp, the folder the dashboard starts in, RESURRECTOR_HOME",
-            "Set RESURRECTOR_ALLOWED_ROOTS to choose the folders the dashboard may read and write",
+            "RESURRECTOR_ALLOWED_ROOTS replaces these folders with the ones it names",
         )
     roots = [str(r) for r in resolve_allowed_roots()]
     if not roots:
@@ -492,7 +493,8 @@ def _check_ros2_converter() -> CheckResult:
         note = [f"Then, to convert a .db3 recording without ROS 2: {convert}" if install else
                 "rosbags-convert needs no ROS 2. Open the new folder afterwards.",
                 "A .db3 from before ROS 2 Iron holds no message definitions: add --src-typestore ros2_humble (the ROS 2 "
-                "that recorded it). Only ROS's own message types convert."]
+                "that recorded it). Only ROS's own message types convert.",
+                "If the command stops with an error, delete NEW_FOLDER before you run it again."]
         if argv[0] == "uvx" and not shutil.which("uvx"):
             note.append(f"uvx comes with uv: {UV_INSTALL}")
         note.append("With ROS 2 installed and sourced, .db3 recordings open directly: "
@@ -522,7 +524,7 @@ def _check_extra(module: str, feature: str, extra: str) -> CheckResult:
 
     install = extra_install(extra)
     r = _check_module(module, feature, install.command, tier="optional")
-    if r.status != "pass":
+    if r.fix_hint:
         r.note = install.note
     return r
 
@@ -561,6 +563,13 @@ def _check_rlds() -> CheckResult:
     )
 
 
+def _check_copilot() -> CheckResult:
+    r = _check_extra("anthropic", "AI summary in Explain", "copilot")
+    if r.status == "pass" and not os.environ.get("ANTHROPIC_API_KEY"):
+        r.detail += "; it needs ANTHROPIC_API_KEY, which isn't set"
+    return r
+
+
 def run_all_checks() -> list[CheckResult]:
     """Run every check and return results."""
     from resurrector.core.capabilities import ros2_fix
@@ -588,6 +597,8 @@ def run_all_checks() -> list[CheckResult]:
         _check_extra("zarr", "Zarr export", "all-exports"),
         _check_lerobot(),
         _check_rlds(),
+        _check_copilot(),
+        _check_extra("huggingface_hub", "Publish to Hugging Face", "publish"),
         _check_ros1_converter(),
         _check_ros2_converter(),
     ]
@@ -608,8 +619,8 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
     core_table = Table(title="Core install", show_header=True, header_style="bold")
     core_table.add_column("Check", style="cyan", no_wrap=True)
     core_table.add_column("Status", width=6)
-    core_table.add_column("Detail", style="white", overflow="fold")
-    core_table.add_column("Fix hint", style="dim", overflow="fold")
+    core_table.add_column("Detail", style="white")
+    core_table.add_column("Fix hint", style="dim")
 
     passed = warned = failed = 0
     for r in core:
@@ -653,7 +664,7 @@ def render(results: list[CheckResult]) -> tuple[int, int, int]:
         )
         opt_table.add_column("Feature", style="cyan", no_wrap=True)
         opt_table.add_column("Status", width=14)
-        opt_table.add_column("Detail", style="dim", overflow="fold")
+        opt_table.add_column("Detail", style="dim")
         for r in optional:
             opt_table.add_row(r.name, _optional_style(r.status), escape(r.detail))
             if r.status == "pass":

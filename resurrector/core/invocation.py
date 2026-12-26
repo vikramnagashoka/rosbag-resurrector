@@ -173,6 +173,12 @@ def _ps_quote(s: str) -> str:
     return "'" + s + "'"
 
 
+def env_setting(name: str, value: str) -> str:
+    """One environment variable as this machine's shell sets it: ``VAR=value``
+    in front of a command, or ``$env:VAR='value'`` on a line before it."""
+    return f"$env:{name}={_ps_quote(value)}" if WINDOWS else f"{name}={shlex.quote(value)}"
+
+
 def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
     """``argv`` (and ``env``) as one line to paste into a terminal.
 
@@ -184,12 +190,12 @@ def shell_line(argv: list[str], env: dict[str, str] | None = None) -> str:
     """
     env = env or {}
     if WINDOWS:
-        sets = "".join(f"$env:{k}={_ps_quote(v)}; " for k, v in env.items())
+        sets = "".join(env_setting(k, v) + "; " for k, v in env.items())
         head = "& " + _ps_quote(argv[0])
         if len(argv) == 1:
             return sets + head
         return sets + head + " --% " + subprocess.list2cmdline(argv[1:])
-    return " ".join([f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(a) for a in argv])
+    return " ".join([env_setting(k, v) for k, v in env.items()] + [shlex.quote(a) for a in argv])
 
 
 def command_line(*args: str | Path) -> str:

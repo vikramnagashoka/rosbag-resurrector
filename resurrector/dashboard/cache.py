@@ -2,11 +2,11 @@
 
 - The topic cache: downsampled topic data and statistics, keyed on
   (bag_id, bag_path, topic, start_sec, end_sec, max_points, bag_mtime).
-  Invalidates automatically when the .mcap file's mtime changes,
+  Invalidates automatically when the recording's file version changes,
   so a user editing the bag externally doesn't see stale plots.
 
 - ``density_cache``: the timeline ribbon's histograms, keyed on the bag's
-  mtime the same way. Each takes a full read of the bag.
+  version the same way. Each takes a full read of the bag.
 
 - ``get_frame_build_lock``: one lock per (bag_id, topic). Serializes lazy
   frame-offset index builds so a burst of 20 semantic-search thumbnails
@@ -31,13 +31,17 @@ class LruCache:
         self._items: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
 
-    def get(self, key: tuple) -> Any | None:
+    def get(self, key: tuple | None) -> Any | None:
+        if key is None:
+            return None
         with self._lock:
             if key in self._items:
                 self._items.move_to_end(key)
             return self._items.get(key)
 
-    def set(self, key: tuple, value: Any) -> None:
+    def set(self, key: tuple | None, value: Any) -> None:
+        if key is None:
+            return
         with self._lock:
             self._items[key] = value
             self._items.move_to_end(key)
@@ -57,14 +61,20 @@ set_topic_cache = _topic_cache.set
 clear_topic_cache = _topic_cache.clear
 
 
-def file_version(bag_path: str | Path) -> str:
+def file_version(bag_path: str | Path, *, require_change_time: bool = False) -> str:
     """Another one whenever the bag file, or one of a rosbag2 folder's, is
-    written; "" when there is none."""
+    written, or other message definitions are loaded: the same bytes read as
+    other values. Return "" when unavailable, including when a caller needs a
+    change time and the filesystem cannot supply it."""
+    from resurrector.ingest.custom_decoders import definitions_fingerprint
     from resurrector.ingest.scanner import recording_ctime_ns, recording_mtime_ns, recording_size
 
     path = Path(bag_path)
     try:
-        return f"{recording_mtime_ns(path)}-{recording_size(path)}-{recording_ctime_ns(path)}"
+        changed = recording_ctime_ns(path)
+        if require_change_time and changed is None:
+            return ""
+        return f"{recording_mtime_ns(path)}-{recording_size(path)}-{changed}-{definitions_fingerprint()}"
     except OSError:
         return ""
 
@@ -76,9 +86,11 @@ def topic_cache_key(
     end_sec: float | None,
     max_points: int,
     bag_path: str | Path,
-) -> tuple:
-    """Build a cache key that auto-invalidates when the .mcap is modified."""
-    return (bag_id, str(bag_path), topic, start_sec, end_sec, max_points, file_version(bag_path))
+    layout: str = "",
+) -> tuple | None:
+    """Only reuse a result when a rewrite can be distinguished."""
+    version = file_version(bag_path, require_change_time=True)
+    return (bag_id, str(bag_path), topic, start_sec, end_sec, max_points, version, layout) if version else None
 
 
 _FRAME_LOCK_DICT_LOCK = threading.Lock()

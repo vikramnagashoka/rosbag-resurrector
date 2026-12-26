@@ -27,18 +27,22 @@ import os
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
+from typing import Iterator
 
-from resurrector.core.exceptions import BagNotFoundError, ConversionError
+from resurrector.core.exceptions import BagNotFoundError, ConversionError, UnreadableBagError
 from resurrector.core.paths import ROS_INSTALL_ROOT, user_path
 from resurrector.ingest.scanner import (
-    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_mtime_ns,
-    recording_size, ros2_shards,
+    CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, missing_note, recording_ctime_ns,
+    recording_mtime_ns, recording_name, recording_size, ros2_shards,
 )
 
 logger = logging.getLogger("resurrector.ingest.convert")
@@ -87,9 +91,20 @@ def converted_copy(path: Path) -> Path | None:
     """The MCAP copy of the recording as it is now, if there is one."""
     path = user_path(path)
     copy = converted_path(path)
-    if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path):
+    if copy.is_file() and recording_mtime_ns(copy) == recording_mtime_ns(path) and not _replaced_since(path, copy):
         return copy
     return _converted_by_hand(path)
+
+
+def _replaced_since(path: Path, copy: Path) -> bool:
+    """Whether the recording was written after its MCAP copy, as one copied
+    again with its own size and time is (``rsync -a``, ``scp -p``). A rename
+    or a new tag counts too, so that costs one more conversion. False where
+    the recording can't be converted again anyway, and for a change time that
+    is still to come, which each new copy would be older than."""
+    written = recording_ctime_ns(path)
+    return (written is not None and (recording_ctime_ns(copy) or 0) < written < time.time_ns()
+            and os.access(copy.parent, os.W_OK) and missing_converter(path) is None)
 
 
 def missing_converter(path: Path) -> ConversionError | None:
@@ -124,8 +139,10 @@ def converted_mcap(path: Path) -> Path:
         except ConversionError as e:
             # Copied here together with its recording, by something that didn't
             # keep modification times, from a machine that has the converter.
-            if e.missing and copy.is_file() and recording_mtime_ns(copy) > recording_mtime_ns(path):
-                return copy
+            if e.missing and copy.is_file() and recording_mtime_ns(copy) >= recording_mtime_ns(path):
+                if _holds(copy, path) is not False:
+                    return copy
+                logger.warning("%s holds another recording than %s, so it isn't read for it.", copy.name, path.name)
             raise
 
 
@@ -159,7 +176,8 @@ def convert_to_mcap(path: Path, output: Path | None = None) -> Path:
 
 def _converted_by_hand(source: Path) -> Path | None:
     """``run.mcap`` beside ``run.bag``, if ``mcap convert run.bag run.mcap``
-    wrote it: it says it holds ROS 1 data, it's complete, and it's no older."""
+    wrote it: it says it holds ROS 1 data, it's complete, it's no older, and
+    it has the messages the .bag has now."""
     if source.suffix.lower() != ".bag" or source.is_dir():
         return None
     mcap = source.with_suffix(".mcap")
@@ -173,10 +191,85 @@ def _converted_by_hand(source: Path) -> Path | None:
     except OSError:
         return None
     ros1 = head[8:9] == b"\x01" and head[17:] == b"\x04\0\0\0ros1"
-    return mcap if ros1 and head[:8] == tail == b"\x89MCAP0\r\n" else None
+    return mcap if ros1 and head[:8] == tail == b"\x89MCAP0\r\n" and _holds(mcap, source) else None
+
+
+def _holds(mcap: Path, source: Path) -> bool | None:
+    """Whether an MCAP file has the messages of the recording it seems to be a
+    copy of, by their number and times. File times don't tell: a recording
+    moved into the place of another can be older than that one's copy. None
+    if the recording has no index to compare with."""
+    from resurrector.ingest.parser import MCAPParser
+
+    try:
+        copy = MCAPParser(mcap).get_metadata()
+    except UnreadableBagError:
+        return False
+    if source.suffix.lower() == ".bag" and not source.is_dir():
+        st = source.stat()
+        index = _ros1_index(source, st.st_size, st.st_mtime_ns, st.st_ino)
+        return None if index is None else index == (copy.message_count, copy.start_time_ns, copy.end_time_ns)
+    times = _ros2_times(source)
+    # Only within them: messages of a type that wasn't known where it was converted are missing.
+    return None if times is None else (
+        not copy.message_count or times[0] <= copy.start_time_ns <= copy.end_time_ns <= times[1])
+
+
+@lru_cache(maxsize=256)
+def _ros1_index(path: Path, *_file_as_it_is: int) -> tuple[int, int, int] | None:
+    """``(messages, first time, last time)`` of a ``.bag``, in ns, by the
+    index at its end; None if it has none, as one that was cut off."""
+    def records(buf: bytes) -> Iterator[tuple[dict[bytes, bytes], bytes]]:
+        at = 0
+        while at < len(buf):
+            (size,) = struct.unpack_from("<I", buf, at)
+            fields, end = {}, at + 4 + size
+            at += 4
+            while at < end:
+                (size,) = struct.unpack_from("<I", buf, at)
+                name, _, value = buf[at + 4:at + 4 + size].partition(b"=")
+                fields[name] = value
+                at += 4 + size
+            (size,) = struct.unpack_from("<I", buf, at)
+            yield fields, buf[at + 4:at + 4 + size]
+            at += 4 + size
+
+    count, times = 0, []
+    try:
+        with open(path, "rb") as f:
+            if f.read(13) != b"#ROSBAG V2.0\n":
+                return None
+            (index,) = struct.unpack("<Q", next(records(f.read(4096)))[0][b"index_pos"])
+            if not index:
+                return None
+            f.seek(index)
+            for fields, data in records(f.read()):
+                if fields[b"op"] == b"\x06":  # one chunk: its times, and (connection, messages) pairs
+                    count += sum(struct.unpack(f"<{len(data) // 4}I", data)[1::2])
+                    for sec, nsec in map(struct.Struct("<II").unpack, (fields[b"start_time"], fields[b"end_time"])):
+                        times.append(sec * 10**9 + nsec)
+    except (struct.error, KeyError, StopIteration, OSError):
+        return None
+    return count, min(times, default=0), max(times, default=0)
+
+
+def _ros2_times(path: Path) -> tuple[int, int] | None:
+    """The first and last time of a ``.db3`` recording's messages, in ns;
+    None if it can't be read (compressed) or has none."""
+    times: list[int] = []
+    try:
+        for file in ros2_shards(path) if path.is_dir() else [path]:
+            with closing(sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
+                for which in ("min", "max"):  # one at a time, so SQLite takes each from the index
+                    times += [t for (t,) in db.execute(f"SELECT {which}(timestamp) FROM messages") if t is not None]
+    except sqlite3.Error:
+        return None
+    return (min(times), max(times)) if times else None
 
 
 def _convert(path: Path, output: Path) -> Path:
+    if why := _no_recording(path):
+        raise ConversionError(path, why)
     try:
         scratch = Path(tempfile.mkdtemp(prefix=CONVERTING_PREFIX, dir=output.parent))
     except OSError as e:
@@ -333,7 +426,7 @@ def rosbags_convert() -> tuple[str, list[str]]:
 def rosbags_copy(path: Path) -> Path:
     """The folder the suggested ``rosbags-convert`` command writes."""
     path = path.absolute()
-    return path.with_name(f"{path.name if path.is_dir() else path.stem}_mcap")
+    return path.with_name(f"{recording_name(path)}_mcap")
 
 
 def _recorded_with(path: Path) -> str | None:
@@ -367,6 +460,7 @@ def _no_ros2(path: Path) -> ConversionError:
     if install:
         lines.append(install)
     lines.append(shell_line(argv))
+    lines.append(f"If it stops with an error, delete {copy} before you run it again.")
     if argv[0] == "uvx" and not shutil.which("uvx"):
         lines.append(f"uvx comes with uv: {UV_INSTALL}")
     if distro:
@@ -376,6 +470,25 @@ def _no_ros2(path: Path) -> ConversionError:
             "To leave out a type of yours, add --exclude-msgtype and its name. To keep it, open the recording with "
             f"Resurrector where that ROS 2 and your workspace are sourced, and bring back {converted_path(path).name}.")
     return ConversionError(path, "\n".join(lines), missing="ros2")
+
+
+def _no_recording(path: Path) -> str | None:
+    """Why ``path`` is no recording whatever would convert it, as its size and
+    first bytes tell: the first empty file, or one that something else wrote.
+    Asked before a converter is looked for, which can't help."""
+    for file in ros2_shards(path) if path.is_dir() else [path]:
+        start, what = {".db3": (b"SQLite format 3\0", "an SQLite database, as a .db3 recording is"),
+                       ".bag": (b"#ROSBAG V", "a ROS 1 bag")}.get(file.suffix.lower(), (None, None))
+        if start is None:
+            continue
+        name = "it" if file == path else file.name
+        with open(file, "rb") as f:
+            head = f.read(len(start))
+        if not head:
+            return f"{name} is empty (0 bytes)."
+        if head != start:
+            return f"{name} isn't {what}, or its start is damaged."
+    return None
 
 
 def _damaged_db3(path: Path) -> str | None:
@@ -388,10 +501,6 @@ def _damaged_db3(path: Path) -> str | None:
         name, size = "it" if file == path else file.name, file.stat().st_size
         with open(file, "rb") as f:
             head = f.read(100)
-        if not size:
-            return f"{name} is empty (0 bytes)."
-        if not head.startswith(b"SQLite format 3\0"):
-            return f"{name} isn't an SQLite database, as a .db3 recording is, or its start is damaged."
         # The header holds the page size (1 stands for 64 KiB) and how many pages there are.
         page = int.from_bytes(head[16:18], "big")
         whole = (65536 if page == 1 else page) * int.from_bytes(head[28:32], "big")
@@ -410,6 +519,12 @@ def _damaged_db3(path: Path) -> str | None:
 
 
 def _convert_ros2(path: Path, scratch: Path) -> Path:
+    from resurrector.core.invocation import shell_line
+
+    if path.is_dir() and (note := missing_note(path)):
+        raise ConversionError(path, (
+            f"{note[0].lower()}{note[1:]} Copy it there. To read the files that are there without it, let ROS 2 "
+            f"list them again: {shell_line(['ros2', 'bag', 'reindex', '-s', 'sqlite3', str(path.absolute())])}"))
     if shutil.which("ros2") is None:
         raise _no_ros2(path)
     source = path

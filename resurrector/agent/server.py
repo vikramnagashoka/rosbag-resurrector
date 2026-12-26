@@ -53,7 +53,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from resurrector.agent import budget, tools
-from resurrector.core.paths import ALLOWED_ROOTS_ENV
+from resurrector.core.paths import resolve_allowed_roots
 
 logger = logging.getLogger("resurrector.agent.server")
 
@@ -207,11 +207,11 @@ def _question(name: str, bag: Path, und: list) -> str:
         lines.append(f"  and {n - QUESTION_TOPIC_CAP} more")
     lines.append(
         f"Resurrector has no decoder for {'this message type' if n == 1 else 'these message types'}, so {name} "
-        f"can't read {its} fields. Point it at a folder of .msg files under your home folder (your ROS "
-        f"workspace's src/, e.g. ~/ros2_ws/src; a folder elsewhere must first be added to "
-        f"{ALLOWED_ROOTS_ENV}) to decode {it}, or keep going with health only: the health checks still "
-        f"cover {it}."
+        f"can't read {its} fields. Point it at a folder of .msg files (your ROS workspace's src/, e.g. "
+        f"~/ros2_ws/src) to decode {it}, or keep going with health only: the health checks still cover {it}."
     )
+    folders = ", ".join(dict.fromkeys(clip(str(r)) for r in resolve_allowed_roots())) or "none"
+    lines.append(f"The folder has to be in one this server may read: {folders}. For another: {tools._allow_hint()}")
     health_only = {"export": f"export the other topics without {it}",
                    "sync_topics": f"sync the other topics without {it}"}.get(name, f"skip {name}; get {its} health check")
     lines.append(f"load_definitions: load the folder in path, then go on. health_only: {health_only}. "
@@ -351,7 +351,9 @@ def _load_then_call(name: str, args: dict, ctx: tools.AgentContext, path: str | 
     result = tools.call(name, args, ctx)
     err = result.get("error")
     if err and err.get("code") == "undecodable_topics":
-        still = ", ".join(t["topic"] for t in err.get("topics", [])[:10])
+        named = [t["topic"] for t in err.get("topics", [])[:10]]
+        more = err.get("topics_total", len(err.get("topics", []))) - len(named)
+        still = ", ".join(named) + (f" and {more} more" if more else "")
         err["message"] = (f"Loaded {loaded['loaded_types_total']} message type(s) from {loaded['path']}, but {still} "
                           f"still can't be decoded: the folder has no definition for their types.")
         return _with_note(name, result, user_choice="load_definitions", definitions_loaded=info)
@@ -578,6 +580,8 @@ def _server_class():
                 return _error_result("invalid_arguments",
                                      "; ".join(f"{k}: Unexpected keyword argument" for k in unexpected),
                                      f"{name} takes {params}. Its input schema lists them.")
+            if spec is not None:
+                arguments = tools.given(spec, arguments)
             state = {"asked": False, "started": False}
             token = _CALL_STATE.set(state)
             started = time.monotonic()

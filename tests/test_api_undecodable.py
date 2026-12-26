@@ -95,6 +95,41 @@ def test_load_a_msg_folder(setup):
     assert "x" in r.json()["columns"]
 
 
+@pytest.mark.parametrize("path, names", [
+    ("topics/gizmo?layout=series", lambda r: r["series"]),
+    ("topics/gizmo?max_points=4", lambda r: r["columns"]),
+    ("topics/gizmo", lambda r: r["columns"]),
+    ("stats?topic=/gizmo", lambda r: [f["name"] for f in r["fields"]]),
+    ("value?topic=/gizmo&t_sec=0", lambda r: r["values"]),
+    ("sync?topics=/gizmo,/widget", lambda r: [c.removeprefix("gizmo__") for c in r["columns"]]),
+], ids=["series", "points", "rows", "stats", "value", "sync"])
+def test_a_corrected_definition_is_read_with(setup, path, names):
+    """Would catch: a plot, statistics or a synced table from the .msg that was loaded before."""
+    client, bag_id, msg_dir, _ = setup
+    msg = msg_dir / "acme_msgs" / "msg" / "Gizmo.msg"
+
+    def read(field: str) -> set[str]:
+        msg.write_text(f"std_msgs/Header header\nfloat64 {field}\nint32 n\n")
+        assert client.post("/api/decoders", json={"path": str(msg_dir)}).status_code == 200
+        r = client.get(f"/api/bags/{bag_id}/{path}")
+        assert r.status_code == 200, r.text
+        return {"torque", "speed"} & set(names(r.json()))
+
+    assert read("torque") == {"torque"}
+    assert read("speed") == {"speed"}
+
+
+def test_loading_definitions_makes_a_page_read_its_bags_again(setup):
+    """Would catch: cells that kept "can't decode" after "/gizmo decodes now."."""
+    client, bag_id, msg_dir, _ = setup
+    before = client.get("/api/bags").json()[0]["file"]
+    assert client.get("/api/bags").json()[0]["file"] == before
+    client.post("/api/decoders", json={"path": str(msg_dir)})
+    after = client.get("/api/bags").json()[0]
+    assert after["file"] != before and not after["changed"]
+    assert client.get(f"/api/bags/{bag_id}/topics/gizmo?layout=series").json()["file"] == after["file"]
+
+
 @pytest.mark.parametrize("make, status, text", [
     (lambda t: t / "nowhere", 404, "No such file or folder"),
     (lambda t: (t / "empty").mkdir() or t / "empty", 400, "No .msg files"),

@@ -75,6 +75,75 @@ def robot(tmp_path_factory) -> Path:
 # ---------------------------------------------------------------- AGT-01, AGT-09: numbers as recorded
 
 
+def test_sample_time_is_not_a_payload_clock(tmp_path, ctx):
+    schema = ("robot_msgs/msg/Timing", "float64 t_sec\nint32 mode\n")
+    bag = write_typed_bag(tmp_path / "timing.mcap", {"/control": schema},
+                          [(i * MS, "/control", {"t_sec": 3 + i / 1000, "mode": 1}) for i in range(3)])
+    result = ok("read_series", {"bag": bag, "topic": "/control", "fields": ["t_sec", "mode"]}, ctx)
+    assert result["columns"]["t_sec"] == [0, 0.001, 0.002]
+    assert result["columns"][result["field_aliases"]["t_sec"]] == [3, 3.001, 3.002]
+
+
+def test_sparse_field_spans_missing_chunks(tmp_path, ctx, monkeypatch):
+    """A field that starts late and ends early is reachable by every tool, with the missing rows intact."""
+    monkeypatch.setattr(tools, "CHUNK_SIZE", 5)
+    schema = ("robot_msgs/msg/Motor", "float64[] velocity\nbool active\nstring mode\n")
+    bag = write_typed_bag(tmp_path / "motor.mcap", {"/joints": schema},
+                          [(i * MS, "/joints", {"velocity": [i] if 7 <= i < 10 else [],
+                                               "active": True, "mode": "ON"}) for i in range(12)])
+    args = {"bag": bag, "topic": "/joints"}
+    fields = ["velocity.0", "mode", "active"] * 2
+    stats = ok("topic_stats", args, ctx)["fields"]
+    assert stats == ok("topic_stats", {**args, "fields": fields}, ctx)["fields"]
+    assert stats["velocity.0"]["count"] == 3 and stats["velocity.0"]["nulls"] == 9
+    assert stats["mode"]["count"] == stats["active"]["true"] == 12
+    raw = ok("read_series", {**args, "fields": fields}, ctx)["columns"]
+    assert raw["velocity.0"] == [None] * 7 + [7, 8, 9, None, None]
+    assert raw["mode"] == ["ON"] * 12 and raw["active"] == [True] * 12
+    envelope = ok("read_series", {**args, "fields": ["velocity.0"], "max_points": 4}, ctx)["columns"]
+    assert sum(envelope["count"]) == 12
+    assert envelope["velocity.0.min"] == [None, 7] and envelope["velocity.0.max"] == [None, 9]
+    for where, expected in [('pl.col("velocity.0").abs() > 0', [3]), ("velocity[0] == null", [7, 2]),
+                            ("pl.lit(True)", [12]), ("pl.lit(False)", [])]:
+        events = ok("find_events", {**args, "where": where}, ctx)["events"]
+        assert [e["messages"] for e in events] == expected
+
+
+ARM = ("robot_msgs/msg/Arm", "float64[] velocity\nbool[] limit\nfloat64[] scan\nfloat64[3] pose\n")
+
+
+@pytest.mark.parametrize("name, args", [
+    ("topic_stats", {"fields": ["velocity.0", "limit.1"]}),
+    ("read_series", {"fields": ["velocity.0", "limit.1"]}),
+    ("read_series", {"fields": ["velocity.0", "limit.1"], "max_points": 3}),
+    ("find_events", {"where": "velocity[0] > 1 and limit[1] == true"}),
+])
+def test_a_list_nothing_filled_in_this_window_is_a_known_field(tmp_path, ctx, name, args):
+    """Over the seconds before the arm moves, velocity.0 was "No field 'velocity.0' on /arm"."""
+    bag = write_typed_bag(tmp_path / "arm.mcap", {"/arm": ARM}, [
+        (i * MS, "/arm", {"velocity": [2.0] if i >= 10 else [], "limit": [True, True] if i >= 10 else [],
+                          "scan": [0.0] * 200, "pose": [0.0] * 3}) for i in range(20)])
+    args = {"bag": bag, "topic": "/arm", **args}
+    still = ok(name, {**args, "end": 0.01}, ctx)
+    assert still["no_value_in_window"] == ["velocity.0", "limit.1"]
+    if name == "topic_stats":
+        assert (still["fields"]["velocity.0"]["count"], still["fields"]["velocity.0"]["nulls"]) == (0, 10)
+        assert still["fields"]["limit.1"]["true"] == 0
+    elif name == "find_events":
+        assert still["events"] == []
+    elif "max_points" not in args:
+        assert still["columns"]["velocity.0"] == still["columns"]["limit.1"] == [None] * 10
+    assert "no_value_in_window" not in ok(name, args, ctx)
+    # A name no message can have, and a list too long for a table, are still errors there.
+    for field, said in [("velocity", "No field"), ("velocity.128", "No field"), ("pose.3", "No field"),
+                        ("speed.0", "No field"), ("scan.0", "no table holds it: 200 numbers")]:
+        wrong = {"where": f'pl.col("{field}") > 1'} if name == "find_events" else {"fields": [field]}
+        e = err(name, {**args, **wrong, "end": 0.01}, ctx)
+        assert e["code"] == "not_found" and said in e["message"], e
+    whole = {"where": "velocity[3] > 1"} if name == "find_events" else {"fields": ["velocity.3"]}
+    assert err(name, {**args, **whole}, ctx)["code"] == "not_found"
+
+
 class TestExactNumbers:
     FIELDS = ["latitude", "accuracy", "ticks", "sats"]
 
@@ -183,7 +252,7 @@ class TestBoolAndText:
 class TestNaNAndBadMessages:
     @pytest.mark.parametrize("where", [
         "data > 0.0", "data >= 0.0", 'pl.col("data") > 0.0', "data != 5", "not data < 0", "0 < data",
-        'pl.col("data").gt(0.0)', 'pl.col("data").is_between(0, 2)', 'pl.col("data").abs() > 0.0'])
+        'pl.col("data").gt(0.0)', 'pl.col("data").gt(other=0.0)', 'pl.lit(0.0).lt(other=pl.col("data"))', 'pl.col("data").is_between(0, 2)', 'pl.col("data").abs() > 0.0'])
     def test_nan_matches_no_comparison(self, robot, ctx, where):
         """Polars orders NaN above every number, so an all-NaN topic was one event over the whole bag."""
         r = ok("find_events", {"bag": robot, "topic": "/x", "where": where, "limit": 200}, ctx)
@@ -621,6 +690,34 @@ def test_the_shell_fallback_runs_in_a_sandbox_that_denies_every_write(tmp_path):
 # ---------------------------------------------------------------- AGT-14, 15, 22: run_qc
 
 
+def _cut(obj, key=""):
+    """The strings in a result that end in "...", by their keys."""
+    if isinstance(obj, str) and obj.endswith("..."):
+        yield key
+    for k, v in obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ():
+        yield from _cut(v, f"{key}.{k}" if isinstance(obj, dict) else key)
+
+
+def test_a_path_is_never_cut(tmp_path):
+    """Would catch: compare_bags, find_bags and run_qc giving back a path cut at 200
+    characters, which no next call can use, and run_qc's "so nothing was checked" cut off."""
+    folder = tmp_path / ("a long folder name for the runs of the second day " * 4).strip() / "fleet"
+    (folder / "none").mkdir(parents=True)
+    a, b = (str(generate_bag(folder / n, BagConfig(duration_sec=1))) for n in ("a.mcap", "b.mcap"))
+    (folder / "c.json").write_text('{"topics": {"/imu/data": {}}}')
+    one, imu = {"bag": a}, {"bag": a, "topic": "/imu/data"}
+    calls = [("find_bags", {"path": folder}), ("bag_summary", one), ("health_check", one), ("topic_stats", imu),
+             ("read_series", {**imu, "fields": ["linear_acceleration.x"]}),
+             ("find_events", {**imu, "where": "linear_acceleration.x > 0"}),
+             ("explain_window", {**one, "start": 0, "end": 1}), ("export", {**one, "topics": ["/imu/data"]}),
+             ("sync_topics", {**one, "topics": ["/imu/data", "/joint_states"]}),
+             ("get_frame", {**one, "topic": "/camera/rgb", "time_sec": 0.5}), ("compare_bags", {"a": a, "b": b}),
+             ("run_qc", {"path": folder, "contract": folder / "c.json"}), ("run_qc", {"path": folder / "none"})]
+    assert {name for name, _ in calls} == set(tools.REGISTRY) - {"load_definitions"}
+    ctx = tools.make_context(folder / "out")
+    assert {name: cut for name, args in calls if (cut := list(_cut(ok(name, args, ctx))))} == {}
+
+
 class TestRunQC:
     def fleet(self, tmp_path, gappy=(2,), n=4) -> Path:
         folder = tmp_path / "fleet"
@@ -655,7 +752,7 @@ class TestRunQC:
     def test_an_empty_folder_is_no_pass(self, tmp_path, ctx):
         (tmp_path / "none").mkdir()
         r = ok("run_qc", {"path": tmp_path / "none"}, ctx)
-        assert r["passed"] is False and "nothing was checked" in r["reasons"][0]
+        assert r["passed"] is False and r["reasons"] == [f"Nothing was checked: there is no bag under {tmp_path / 'none'}."]
 
     def test_reports_each_bag_and_stops_when_cancelled(self, tmp_path, ctx):
         """One progress message, then nothing; a cancel after 0.5 s ran 9 s to the end and logged ok."""
@@ -692,15 +789,20 @@ class TestRunQC:
         monkeypatch.setattr(tools, "_health", health)
         assert err("run_qc", {"path": folder}, ctx)["code"] == "cancelled"
 
-    def test_refuses_what_the_hosts_timeout_would_cut_off(self, tmp_path, ctx, monkeypatch):
+    @pytest.mark.parametrize("change_time", [123, None])
+    def test_refuses_what_the_hosts_timeout_would_cut_off(self, tmp_path, ctx, monkeypatch, change_time):
         folder = self.fleet(tmp_path)
         ctx.tool_timeout_sec = 60
+        monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda path: change_time)
         monkeypatch.setattr(tools, "SCAN_MSGS_PER_SEC", 1)
         assert err("run_qc", {"path": folder}, ctx)["code"] == "timeout_risk"
         ctx.tool_timeout_sec = None
         ok("run_qc", {"path": folder}, ctx)
         ctx.tool_timeout_sec = 60
-        ok("run_qc", {"path": folder}, ctx)  # every bag's health is cached now
+        if change_time is None:
+            assert err("run_qc", {"path": folder}, ctx)["code"] == "timeout_risk"
+        else:
+            ok("run_qc", {"path": folder}, ctx)  # every bag's health is cached now
 
     def test_contract_errors_point_the_right_way(self, tmp_path, ctx, monkeypatch):
         """A missing contract said "find_bags lists the bags"; without pyyaml, a bare `pip install`."""
@@ -723,6 +825,30 @@ class TestFindBagsFilters:
     def test_a_filter_it_cant_read_is_an_error_not_an_empty_list(self, tmp_path, ctx, query, why):
         e = err("find_bags", {"path": tmp_path, "query": query}, ctx)
         assert e["code"] == "invalid_arguments" and why in e["message"] and "health:>80" in e["hint"]
+
+    def test_a_tag_with_a_space_in_quotes(self, tmp_path, ctx):
+        """Would catch: a tag that `tag --add "note:night run"` made and no search could find."""
+        from resurrector.ingest.indexer import BagIndex
+        from resurrector.ingest.parser import parse_bag
+        from resurrector.ingest.scanner import scan_path
+
+        folder = tmp_path / "my bags"
+        folder.mkdir()
+        for name in ("a", "b"):
+            write_typed_bag(folder / f"{name}.mcap", {"/x": FLOAT}, [(i * MS, "/x", {"data": 1.0}) for i in range(5)])
+        index = BagIndex(tmp_path / "index.db")
+        for f in scan_path(folder):
+            bag_id = index.upsert_bag(f, parse_bag(f.path).get_metadata())
+            index.add_tag(bag_id, "note", "night run" if f.path.name == "a.mcap" else "night")
+        try:
+            for query, names in {'tag:"note:night run"': ["a"], '"tag:note:night run" topic:/x': ["a"], "tag:note:night": ["b"],
+                                 'tag:note:"night run"': ["a"], '"my bags"': ["a", "b"], '"my bag" a.mcap': ["a"], 'a"b': []}.items():
+                assert sorted(Path(b["path"]).stem for b in index.search(query)) == names, query
+        finally:
+            index.close()
+        for query, names in {'tag:"note:night run"': ["a"], '"my bags/b"': ["b"]}.items():
+            r = ok("find_bags", {"path": folder, "query": query}, ctx)
+            assert [Path(b["path"]).stem for b in r["bags"]] == names, query
 
     def test_counts_the_bags_the_index_doesnt_know(self, tmp_path, ctx):
         """health:>10 left out every bag that was never scanned, without a word."""
@@ -756,6 +882,58 @@ class TestFindBagsFilters:
         assert r["not_in_index"] == 1
         (cut,) = r["unreadable"]
         assert Path(cut["path"]).name == "cut.mcap" and "cut off" in cut["error"] and "scan" in r["unreadable_note"]
+
+    def test_says_which_bags_a_filter_cant_answer_for(self, tmp_path, ctx):
+        """A .bag was left out of topic:, a bag damaged in part out of health:<50, and RUN.MCAP out of
+        everything, each without a word. A bag compressed as a whole wasn't listed at all."""
+        from mcap.reader import make_reader
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
+        folder = tmp_path / "bags"
+        folder.mkdir()
+        for name in ("a.mcap", "RUN.MCAP", "damaged.mcap"):
+            write_typed_bag(folder / name, {"/x": FLOAT}, [(i * MS, "/x", {"data": 1.0}) for i in range(60_000)])
+        damaged = bytearray((folder / "damaged.mcap").read_bytes())
+        with open(folder / "damaged.mcap", "rb") as f:
+            chunk = make_reader(f).get_summary().chunk_indexes[0]
+        middle = chunk.chunk_start_offset + chunk.chunk_length // 2
+        damaged[middle:middle + 200] = bytes(200)
+        (folder / "damaged.mcap").write_bytes(damaged)
+        assert CliRunner().invoke(app, ["scan", str(folder)]).exit_code == 0
+        (folder / "old.bag").write_bytes(b"#ROSBAG V2.0\n" + bytes(99))
+        (folder / "flat.db3").write_bytes(b"SQLite format 3\0" + bytes(99))
+        (folder / "small.mcap.zstd").write_bytes(b"(\xb5/\xfd")
+
+        def find(query=""):
+            r = ok("find_bags", {"path": folder, "query": query}, ctx)
+            return r, {Path(b["path"]).name: b for b in r["bags"]}
+
+        r, bags = find()
+        assert set(bags) == {"a.mcap", "RUN.MCAP", "damaged.mcap", "old.bag", "flat.db3", "small.mcap.zstd"}
+        assert bags["RUN.MCAP"]["format"] == "mcap" and bags["RUN.MCAP"]["message_count"] == 60_000
+        assert "zstd -d" in bags["small.mcap.zstd"]["error"]
+        r, bags = find("topic:/x")
+        assert {"a.mcap", "RUN.MCAP"} < set(bags) and "old.bag" not in bags
+        assert r["not_converted"] == 2 and "topic:" in r["not_converted_hint"]
+        r, bags = find("health:<50 after:2020-01-01")
+        assert "a.mcap" not in bags and [Path(p).name for p in r["no_score"]] == ["damaged.mcap"]
+        assert "health_check" in r["no_score_note"]
+        assert "no_score" not in find("after:2020-01-01")[0] and not find("health:<50 before:2020-01-01")[0].get("no_score")
+
+    @pytest.mark.parametrize("index, says, not_says", [
+        (None, "there is none yet", "damaged"),
+        (b"DUCK" * 5000, "it's damaged. Build it again", "fills it"),
+        (b"text", "it isn't a resurrector index. Pass another path with RESURRECTOR_DB_PATH", "fills it")])
+    def test_says_what_is_wrong_with_the_index(self, tmp_path, ctx, index, says, not_says):
+        """A damaged one was "missing or held by another process", and `scan`, which it said to run, refuses it."""
+        write_typed_bag(tmp_path / "a.mcap", {"/x": FLOAT}, [(0, "/x", {"data": 1.0})])
+        if index:
+            (tmp_path / "index.db").write_bytes(index)
+        r = ok("find_bags", {"path": tmp_path, "query": "health:>80"}, ctx)
+        assert r["filters_skipped"] == ["health:>80"] and r["bags_total"] == 1
+        assert says in r["filters_note"] and not_says not in r["filters_note"] and "--db" not in r["filters_note"]
 
 
 # ---------------------------------------------------------------- GAP-19: one rule for a window's end
@@ -850,3 +1028,24 @@ def test_a_mistyped_shell_call_gets_the_right_one_back(words, says):
     r = CliRunner().invoke(app, ["tool", *words])
     e = json.loads(r.stdout)["error"]
     assert r.exit_code == 1 and e["code"] == "invalid_arguments" and says in e["hint"], e
+
+
+@pytest.mark.parametrize("raw,used,says", [
+    ("", 24576, ""), ("4096", 4096, ""), ("2048", 2048, ""),
+    ("2047", 2048, "RESURRECTOR_AGENT_MAX_BYTES=2047 is under the least a result needs; using 2048"),
+    ("-5", 2048, "RESURRECTOR_AGENT_MAX_BYTES=-5 is under"),
+    ("24KB", 24576, "RESURRECTOR_AGENT_MAX_BYTES='24KB' isn't a whole number of bytes; using 24576"),
+])
+def test_an_output_size_that_cant_be_used_says_what_is(monkeypatch, caplog, raw, used, says):
+    """1000 gave the 24 KB default, without a word."""
+    monkeypatch.setenv("RESURRECTOR_AGENT_MAX_BYTES", raw)
+    tools.make_context()
+    assert budget.max_bytes() == used
+    assert [r.getMessage()[:len(says)] for r in caplog.records if "MAX_BYTES" in r.getMessage()] == ([says] if says else [])
+
+
+@pytest.mark.parametrize("raw,used", [("900", 900.0), ("1", 1.0), ("0", None), ("-3", None), ("nan", None), ("5m", None)])
+def test_a_tool_timeout_is_a_number_of_seconds_from_one(monkeypatch, caplog, raw, used):
+    monkeypatch.setenv("RESURRECTOR_TOOL_TIMEOUT", raw)
+    assert tools.make_context(surface="mcp").tool_timeout_sec == used
+    assert ("isn't a number of seconds from 1; ignoring it" in caplog.text) == (used is None)

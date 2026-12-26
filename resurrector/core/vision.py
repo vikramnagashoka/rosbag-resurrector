@@ -14,6 +14,7 @@ import json
 import logging
 import tempfile
 import threading
+import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,8 +24,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from resurrector.core.exceptions import ClipModelError, MissingExtraError, UnsupportedImageEncodingError
+from resurrector.core.bag_text import sec_text, short_names
+from resurrector.core.capabilities import load_extra
+from resurrector.core.exceptions import ClipModelError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import comma_note
+from resurrector.core.units import number, sec_to_ns, whole_number
 from resurrector.ingest.images import to_display
 
 if TYPE_CHECKING:
@@ -176,7 +181,7 @@ class FrameSampler:
         self.sampled = self.damaged = 0
         interval_ns = max(1, int(1e9 / self.target_hz))
         # Half an interval of slack: a camera's frames never land exactly on the second.
-        max_gap_ns = int(self.max_gap_sec * 1e9) - interval_ns // 2
+        max_gap_ns = sec_to_ns(self.max_gap_sec) - interval_ns // 2
         next_ns: int | None = None
         kept: np.ndarray | None = None  # small copy of the last changed frame
         kept_ns = 0
@@ -270,10 +275,7 @@ class CLIPEmbedder:
         """
         if self._model is not None:
             return
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as e:
-            raise MissingExtraError("vision", "Semantic search") from e
+        SentenceTransformer = load_extra("sentence_transformers", "vision", "Semantic search").SentenceTransformer
         # The cache first: with a plain load, the hub is asked about a cached
         # model every time, and without internet that load fails.
         try:
@@ -281,6 +283,8 @@ class CLIPEmbedder:
             return
         except (OSError, ValueError, TypeError) as e:  # TypeError: before sentence-transformers 2.7
             logger.info("CLIP model not loaded from the local cache: %s", e)
+        if not _hub_answers():
+            raise ClipModelError(self.model_name)
         try:
             self._model = SentenceTransformer(self.model_name, device=self.device)
         except Exception as e:
@@ -309,6 +313,31 @@ class CLIPEmbedder:
         """Embed a text query. Returns float32 array of shape (EMBEDDING_DIM,)."""
         self._ensure_loaded()
         return self._model.encode(text, convert_to_numpy=True).astype(np.float32).flatten()
+
+
+def _hub_answers(within_sec: float = 15.0) -> bool:
+    """Whether the Hugging Face hub says anything at all, be it an error.
+
+    Behind a firewall that drops packets the hub client waits and tries again
+    for every file of a model, which took over 15 minutes to end in "no".
+    """
+    from huggingface_hub import constants
+
+    if constants.HF_HUB_OFFLINE:
+        return True  # the client asks nothing, and says so itself
+    answered = threading.Event()
+
+    def ask() -> None:
+        try:
+            urllib.request.urlopen(constants.ENDPOINT, timeout=within_sec).close()
+        except Exception as e:
+            if isinstance(getattr(e, "reason", e), TimeoutError):
+                return
+        answered.set()
+
+    # A thread, as the timeout is for each of the hub's addresses and leaves out the name lookup.
+    threading.Thread(target=ask, daemon=True).start()
+    return answered.wait(within_sec)
 
 
 # One model for a server that searches now and then (the dashboard): loading it
@@ -422,8 +451,7 @@ class FrameSearchEngine:
         from resurrector.core.bag_frame import BagFrame
 
         sampler = FrameSampler(target_hz=sample_hz)  # refuses a bad rate before anything is read
-        if batch_size < 1:
-            raise ValueError(f"The batch size must be at least 1, not {batch_size}.")
+        batch_size = whole_number("batch_size", batch_size)
         bf = BagFrame(bag_path)
         times = {t.name: (t.first_time_ns, t.last_time_ns) for t in bf.topics if bf[t.name].is_image_topic}
         cameras = list(times)
@@ -493,6 +521,7 @@ class FrameSearchEngine:
         ``.total`` on the returned list is how many frames reached
         ``min_similarity``.
         """
+        top_k = whole_number("top_k", top_k)
         query_emb = self._get_embedder().embed_text(query)
         rows = self._index.search_embeddings(
             query_embedding=query_emb.tolist(),
@@ -533,9 +562,10 @@ class FrameSearchEngine:
         Sorted by average similarity. ``.total`` on the returned list is how
         many clips there were.
         """
+        max_gap_ns, top_k = sec_to_ns(number("clip_duration_sec", clip_duration_sec)), whole_number("top_k", top_k)
         query_emb = self._get_embedder().embed_text(query)
         rows = self._index.search_clips(
-            query_embedding=query_emb.tolist(), max_gap_ns=int(clip_duration_sec * 1e9), top_k=top_k,
+            query_embedding=query_emb.tolist(), max_gap_ns=max_gap_ns, top_k=top_k,
             bag_id=bag_id, min_similarity=min_similarity, share_of_best=CLIP_SHARE_OF_BEST,
         )
         return SearchResults([
@@ -560,7 +590,7 @@ def no_image_topic(bf: "BagFrame", topic: str, cameras: list[str]) -> str:
     """Why ``topic`` can't be used as an image topic of ``bf``, and what can."""
     why = "is not an image topic" if topic in bf.topic_names else f"is not in {bf.path.name}"
     have = f"Image topics in it: {', '.join(cameras)}." if cameras else "It has no image topics."
-    return f"Topic '{topic}' {why}. {have}"
+    return f"Topic '{topic}' {why}. {have}{comma_note([topic], bf.topic_names)}"
 
 
 class _EmbeddingFile:
@@ -599,6 +629,7 @@ def save_search_results(
     query: str,
     save_dir: str | Path,
     extract_clips: bool = False,
+    overwrite: bool = False,
 ) -> Path:
     """Save search results to disk with extracted frames/clips and metadata.
 
@@ -611,17 +642,48 @@ def save_search_results(
         query: The search query text.
         save_dir: Directory to save results.
         extract_clips: If True and results are ClipSearchResult, extract MP4 clips.
+        overwrite: Replace what is in the way in ``save_dir``, and remove an
+            earlier search's pictures, instead of raising
+            :class:`~resurrector.core.exceptions.EarlierExportError`.
 
     Returns:
         Path to the save directory.
     """
+    from resurrector.core.exceptions import EarlierExportError
+    from resurrector.core.export_listing import read_json
+    from resurrector.core.output_folder import output_folder
+
     save_dir = user_path(save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
+    before = read_json(save_dir / "results.json")
+    before = before if isinstance(before, dict) and isinstance(before.get("results"), list) else {}
+    if before and before.get("query") != query and not overwrite:
+        raise EarlierExportError(save_dir, f"{save_dir} holds the results of another search ({before.get('query')!r}), "
+                                           f"so nothing was written.", ["results.json"], other_recording=True)
+    earlier = [e["saved_file"] for e in before.get("results", []) if isinstance(e, dict) and e.get("saved_file")]
+    writes = ["results.json", *(_saved_name(rank, r) for rank, r in enumerate(results, 1))]
+    about = {"format": "mp4" if extract_clips else "jpeg", "topics": sorted({r.topic for r in results}),
+             "bags": sorted(short_names(str(r.bag_path) for r in results).values())}
+    with output_folder(save_dir, writes, overwrite=overwrite, about=about,
+                       # From before 0.10.0, which kept no listing.
+                       earlier=["results.json", *earlier] if before and overwrite else ()) as folder:
+        _write_search_results(results, query, folder, extract_clips)
+    logger.info("Saved %d results to %s", len(results), save_dir)
+    return save_dir
+
+
+def _saved_name(rank: int, r: FrameSearchResult | ClipSearchResult) -> str:
+    stem = f"{rank:02d}_{Path(r.bag_path).stem}"
+    if isinstance(r, ClipSearchResult):
+        return f"{stem}_{sec_text(r.start_offset_sec, 1)}s-{sec_text(r.end_offset_sec, 1)}s.mp4"
+    return f"{stem}_{sec_text(r.offset_sec, 1)}s.jpg"
+
+
+def _write_search_results(results: list, query: str, save_dir: Path, extract_clips: bool) -> None:
     entries = []
 
     for rank, r in enumerate(results, 1):
         is_clip = isinstance(r, ClipSearchResult)
-        stem = f"{rank:02d}_{Path(r.bag_path).stem}"
+        name = _saved_name(rank, r)
         if is_clip:
             entry = {
                 "rank": rank,
@@ -638,7 +700,7 @@ def save_search_results(
                 "end_timestamp_sec": round(r.end_sec, 2),
                 "frame_count": r.frame_count,
             }
-            name, save = f"{stem}_{r.start_offset_sec:.1f}s-{r.end_offset_sec:.1f}s.mp4", _save_clip
+            save = _save_clip
         else:
             entry = {
                 "rank": rank,
@@ -650,7 +712,7 @@ def save_search_results(
                 "timestamp_sec": round(r.timestamp_sec, 2),
                 "frame_index": r.frame_index,
             }
-            name, save = f"{stem}_{r.offset_sec:.1f}s.jpg", _save_frame
+            save = _save_frame
 
         if extract_clips or not is_clip:
             entry["saved_file"] = None
@@ -668,8 +730,6 @@ def save_search_results(
         "results": entries,
     }
     (save_dir / "results.json").write_text(json.dumps(results_json, indent=2), encoding="utf-8")
-    logger.info("Saved %d results to %s", len(entries), save_dir)
-    return save_dir
 
 
 def _save_frame(r: FrameSearchResult, path: Path) -> None:
@@ -681,7 +741,7 @@ def _save_frame(r: FrameSearchResult, path: Path) -> None:
     BagFrame(r.bag_path)  # says so when the bag isn't there any more
     arr, _ = read_single_frame(r.bag_path, r.topic, r.timestamp_ns)
     if arr is None:
-        raise ValueError(f"{Path(r.bag_path).name} has no frame on {r.topic} at {r.offset_sec:.2f} s. "
+        raise ValueError(f"{Path(r.bag_path).name} has no frame on {r.topic} at {sec_text(r.offset_sec)} s. "
                          f"If the bag changed, scan it and run index-frames again.")
     PILImage.fromarray(to_display(arr)).save(path, quality=90)
 

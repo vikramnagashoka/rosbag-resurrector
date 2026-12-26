@@ -3,6 +3,7 @@ import { api, FieldStats, TopicStatsResponse } from '../../api'
 import { useBagFile } from '../../lib/bagFile'
 import { count, fmtValue, noMessages } from '../../lib/format'
 import Messages from '../../components/Messages'
+import Notes from '../../components/Notes'
 import { isClockName, leftOutLine } from '../../lib/plotSeries'
 
 // `stats` cell body: count / min / mean / max / σ per numeric field, computed
@@ -47,6 +48,7 @@ export default function StatsCell({
       <div className="nb-cell-loading">
         No numeric fields on {topic}.
         <Messages bagId={bagId} topic={topic} />
+        <Notes notes={resp.notes} />
         {leftOut && <div className="nb-plot-note">{leftOut}</div>}
       </div>
     )
@@ -84,6 +86,7 @@ export default function StatsCell({
       <div className="nb-table-foot">
         {resp.messages === 1 ? 'From its one message.' : `From all ${count(resp.messages, 'message')}.`} σ is the population standard deviation.
       </div>
+      <Notes notes={resp.notes} />
       {leftOut && <div className="nb-plot-note">{leftOut}</div>}
     </div>
   )

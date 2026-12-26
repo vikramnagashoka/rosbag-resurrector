@@ -3,6 +3,7 @@ import { api, Bag, bagLabel, BridgeStatus } from '../api'
 import { useCapability } from '../components/InstallBanner'
 import { useBridgePlayback } from '../components/useBridgePlayback'
 import { runWithToast, useErrorToast } from '../ErrorToast'
+import { useBags } from './useBags'
 
 // What the two Bridge pages (classic and notebook) do; they differ in looks.
 
@@ -13,7 +14,8 @@ export function useBridge() {
   const toast = useErrorToast()
   const [status, setStatus] = useState<BridgeStatus>({ running: false })
   const [mode, setMode] = useState<'playback' | 'live'>('playback')
-  const [bags, setBags] = useState<Bag[]>([])
+  // The path can be typed as well, so without the list the page still works.
+  const bags = useBags().data ?? []
   const [bagPath, setBagPath] = useState('')
   const [topics, setTopics] = useState('')
   // As typed, so an emptied field stays empty; the server checks both.
@@ -37,8 +39,6 @@ export function useBridge() {
 
   useEffect(() => {
     refresh()
-    // The path can be typed as well, so without the list the page still works.
-    api.listBags().then(setBags, () => {})
     const timer = setInterval(refresh, STATUS_POLL_MS)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps

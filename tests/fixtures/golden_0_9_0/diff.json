@@ -7,9 +7,9 @@
     {
       "topic": "/camera/rgb",
       "kind": "rate",
-      "detail": "rate 30.0 Hz \u2192 20.9 Hz (-30%)",
+      "detail": "rate 30.0 Hz \u2192 20.8 Hz (-31%)",
       "a_value": 30.0,
-      "b_value": 20.85
+      "b_value": 20.8474576
     },
     {
       "topic": "/camera/rgb",
@@ -23,7 +23,7 @@
       "kind": "rate",
       "detail": "rate 10.0 Hz \u2192 5.8 Hz (-42%)",
       "a_value": 10.0,
-      "b_value": 5.79
+      "b_value": 5.78947368
     },
     {
       "topic": "/lidar/scan",

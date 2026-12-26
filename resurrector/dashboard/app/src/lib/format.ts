@@ -1,5 +1,7 @@
 // Numbers and times as the dashboard writes them.
 
+import type { TransformPreviewResponse } from '../api'
+
 // "topic", or "topics" for any number but one.
 export function noun(n: number, what: string): string {
   return n === 1 ? what : `${what}s`
@@ -8,9 +10,12 @@ export function noun(n: number, what: string): string {
 // What every cell says of a topic with no message to show.
 export const noMessages = (topic: string, where = 'this bag') => `${topic} has no messages in ${where}.`
 
+// "12,345", whatever the browser's language: one page writes numbers one way.
+export const whole = (n: number) => n.toLocaleString('en-US')
+
 // "1 message", "12,345 messages".
 export function count(n: number, what: string): string {
-  return `${n.toLocaleString('en-US')} ${noun(n, what)}`
+  return `${whole(n)} ${noun(n, what)}`
 }
 
 // A topic name in at most `max` characters: its middle goes first, since
@@ -48,7 +53,7 @@ export function fmtValue(v: number | null | undefined, spread = 0): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
   if (v === 0) return '0'   // and never "-0"
   const abs = Math.abs(v)
-  if (Number.isInteger(v) && abs < 1e15) return v.toLocaleString('en-US')
+  if (Number.isSafeInteger(v)) return v.toLocaleString('en-US')
   const power = Math.floor(Math.log10(abs))
   // Digits after the point. A spread that is the arithmetic's own noise
   // (0.1 and 0.1 + 1e-17) is none, and a double has 16 digits in all.
@@ -63,9 +68,34 @@ function decimals(v: number): number {
   return Math.max(0, mantissa.replace('-', '').length - 2) - Number(power)
 }
 
-// A measurement in a table of what was recorded. Ten significant digits:
-// 0.1 + 0.2 reads 0.3, and nothing measured is lost.
-export const fmtRecorded = (v: number) => String(Number(v.toPrecision(10)))
+// A measurement in a table of what was recorded. Ten significant digits, so
+// 0.1 + 0.2 reads 0.3, and six decimals at least: a clock in seconds has ten
+// before the point.
+export const fmtRecorded = (v: number) =>
+  String(Number(v.toPrecision(Math.min(17, Math.max(10, Math.floor(Math.log10(Math.abs(v) || 1)) + 7)))))
+
+// An aggregate's one value.
+export function scalarText({ label, scalar, exact }: Pick<TransformPreviewResponse, 'label' | 'scalar' | 'exact'>): string {
+  return exact?.[label]?.[0] ?? (typeof scalar === 'number' ? fmtValue(scalar) : String(scalar ?? 'no value'))
+}
+
+// One cell of a table of recorded values. `exact` is the server's text for an
+// integer that a JS number would round.
+export function cellText(value: unknown, exact?: string | null): string {
+  if (exact != null) return exact
+  if (value === null || value === undefined) return '—'
+  return typeof value === 'number' ? fmtRecorded(value) : String(value)
+}
+
+// A topic's rate, as the findings write it: under 1 Hz with two digits that
+// count, so a camera with a frame every 80 s isn't at 0 Hz.
+export const fmtRate = (hz: number) => `${tenths(hz)} Hz`
+
+// How long something lasts, in seconds: 4.2s, and a recording of 40 ms is
+// 0.04s, not 0.0s.
+export const fmtLength = (sec: number) => `${tenths(sec)}s`
+
+const tenths = (v: number) => v >= 0.95 || !v ? v.toFixed(1) : String(Number(v.toPrecision(2)))
 
 // Decimals that tell two times apart in a window this long.
 export function timeDigits(spanSec: number): number {
@@ -75,9 +105,32 @@ export function timeDigits(spanSec: number): number {
   return 6
 }
 
-export function fmtSec(sec: number, spanSec = 1): string {
-  return `${sec.toFixed(timeDigits(spanSec))}s`
+// The same for a value under the mouse in a plot this wide, where two
+// messages are closer than two labels: never less than a millisecond.
+export const hoverDigits = (spanSec: number) => Math.max(3, timeDigits(spanSec))
+
+// Seconds with this many decimals, and a small number with as many as show two
+// of its digits: 3 ms isn't 0.00. (sec_text in the backend's core/bag_text.py.)
+export const secText = (sec: number, digits = 2) => sec.toFixed(secDigits(sec, digits))
+export function secDigits(sec: number, digits = 2): number {
+  const size = Math.abs(sec)
+  return size > 0 && size < 1 ? Math.min(Math.max(digits, 1 - Math.floor(Math.log10(size))), 9) : digits
 }
+
+// A time. In a window or a plot this long, with the decimals that tell its times apart.
+export function fmtSec(sec: number, spanSec?: number): string {
+  return `${spanSec === undefined ? secText(sec) : sec.toFixed(timeDigits(spanSec))}s`
+}
+
+// The times of a table's rows: with as many decimals as tell each from the next.
+export function fmtTimes(secs: number[], least = 3): string[] {
+  let digits = least
+  while (digits < 9 && secs.some((s, i) => i > 0 && s !== secs[i - 1] && s.toFixed(digits) === secs[i - 1].toFixed(digits))) digits++
+  return secs.map(s => `${s.toFixed(digits)}s`)
+}
+
+// A name for a Plotly label, which reads <b> and &amp; as HTML.
+export const plotText = (name: string) => name.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 
 interface Finding { check: string; message: string; start_sec?: number | null; end_sec?: number | null }
 
@@ -142,7 +195,7 @@ export function fmtWhen(stamp: string): string {
 // A recording's length: 4.2s, 2m 05s, 3h 04m. Rounded before it's split, so
 // 119.7 seconds is 2m 00s and not 1m 60s.
 export function fmtDuration(sec: number): string {
-  if (sec < 59.95) return `${sec.toFixed(1)}s`
+  if (sec < 59.95) return fmtLength(sec)
   const whole = Math.round(sec)
   const two = (n: number) => String(n).padStart(2, '0')
   if (whole < 3600) return `${Math.floor(whole / 60)}m ${two(whole % 60)}s`

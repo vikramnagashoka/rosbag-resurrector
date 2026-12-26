@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { capabilitiesFor } from '../src/exportPresetFixtures'
+import { listBags } from './knownBag'
 
 // Visual regression tests — full-page screenshots compared against
 // committed baselines. Run `bun --bun run e2e:update-snapshots` after
@@ -13,12 +14,25 @@ import { capabilitiesFor } from '../src/exportPresetFixtures'
 //
 // Each test names the regression class it'd catch. Keep the annotation.
 
+// The bags run-dashboard.sh indexed. Other specs upload and scan more.
+const FIRST = /(?<!\/uploads\/.*)\/(scene_demo|scene_run_b|undecodable_demo)\.mcap$/
+
+test.beforeAll(async ({ request }) => {
+  for (const b of await listBags(request)) {
+    if (!FIRST.test(b.path)) expect((await request.delete(`/api/bags/${b.id}`)).ok()).toBe(true)
+  }
+})
+
 test.describe('Visual baselines', () => {
   test('Help page renders the full content card layout', async ({ page }) => {
     // Would catch: regressions in static-content cards (recent CSS-token
     // changes silently broke the card border / shadow on this page once).
+    await page.route(/\/api\/system\/paths(\?|$)/, async route => {
+      const real = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...real, resurrector_cache: '~/.resurrector' } })   // here: this run's temp folder
+    })
     await page.goto('/classic/help')
-    // Wait for content; nothing async to load, but let layout settle.
+    // Wait for the folder, and let layout settle.
     await page.waitForLoadState('networkidle')
     await expect(page).toHaveScreenshot('help-full.png', {
       fullPage: true,
@@ -30,9 +44,7 @@ test.describe('Visual baselines', () => {
     // health-badge color/contrast changes. The demo bag is fixed so
     // every field (name, size, msg count, duration) is deterministic.
     await page.goto('/classic')
-    // .first() — the shared hermetic index can hold more than one scene_demo
-    // (other specs upload/scan), so don't assume a unique match.
-    await expect(page.getByText(/scene_demo\.mcap/).first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText('scene_demo.mcap')).toBeVisible({ timeout: 10_000 })
     await page.waitForLoadState('networkidle')
     await expect(page).toHaveScreenshot('library-with-demo-bag.png', {
       fullPage: true,
@@ -118,11 +130,11 @@ test.describe('Visual baselines', () => {
     // "Then" block losing their layout, and drift in the cards around it.
     //
     // A fresh browser context, so storage is empty and Claude Code is the
-    // tab a first visit sees. The command prefix is pinned: the real one
-    // names this run's temp index and this machine's venv.
+    // tab a first visit sees. The command prefix and the folder are pinned:
+    // the real ones name this run's temp index and this machine's venv.
     await page.route(/\/api\/system\/paths(\?|$)/, async route => {
       const real = await (await route.fetch()).json()
-      await route.fulfill({ json: { ...real, cli_command: '/opt/venv/bin/resurrector', cli_shell: 'posix' } })
+      await route.fulfill({ json: { ...real, cli_command: '/opt/venv/bin/resurrector', cli_shell: 'posix', resurrector_cache: '~/.resurrector' } })
     })
     // Tall enough for the whole page: the notebook shell scrolls inside
     // its main column, so fullPage alone would stop at the viewport.

@@ -254,8 +254,11 @@ def test_tfds_opens_it(bags, tmp_path):
     import tensorflow_datasets as tfds
 
     topics = ["/imu/data", "/joint_states"]
-    export_rlds([(BagFrame(b), topics) for b in bags], tmp_path, sync=True, task="wave", action_topics=["/joint_states"])
+    export_rlds([(BagFrame(b), topics) for b in bags], tmp_path, sync=True, task="wave", action_topics=["/joint_states"],
+                metadata={"description": "Waving.", "citation": "@misc{wave}", "license": "MIT"})
     builder = tfds.builder_from_directory(str(tmp_path))
+    assert builder.info.description.startswith("Waving.") and builder.info.citation == "@misc{wave}"
+    assert builder.info.redistribution_info.license == "MIT"
     assert builder.info.splits["train"].num_examples == 2
     episodes = {e["episode_metadata"]["bag"].numpy().decode(): list(e["steps"].as_numpy_iterator())
                 for e in builder.as_dataset(split="train")}

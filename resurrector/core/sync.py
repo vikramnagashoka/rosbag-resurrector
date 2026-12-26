@@ -118,7 +118,8 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import safe_name, safe_names, topic_of_column
+from resurrector.core.topic_names import safe_name, safe_names, topic_list, topic_of_column
+from resurrector.core.units import ms_to_ns, number, whole_number
 from resurrector.ingest.parser import peeking
 
 log = logging.getLogger("resurrector.core.sync")
@@ -161,6 +162,7 @@ _CHOICES = {
 # ``tolerance_ms=None`` under ``nearest``. The other methods have no limit
 # unless one is passed.
 DEFAULT_TOLERANCE_MS = 50.0
+_FOREVER_NS = 2**62  # added to a time in a bag, it still fits 64 bits
 
 # Messages read from elsewhere in the bag for the columns of a topic that
 # has none in the synced range.
@@ -174,9 +176,7 @@ _COLUMNS_PROBE = 20
 
 def views_of(bag, topics: Iterable[str]) -> dict[str, "TopicView"]:
     """The ``topic_views`` argument for some of a bag's (or time slice's) topics."""
-    if isinstance(topics, str):
-        raise TypeError(f"topics must be a list of topic names, not one string: pass [{topics!r}].")
-    views = {name: bag[name] for name in topics}
+    views = {name: bag[name] for name in topic_list(topics, may_be_empty=True)}
     for view in views.values():
         view._together = frozenset(views)  # so that a bag read whole is checked for damage
     return views
@@ -330,8 +330,8 @@ def iter_synchronize(
 
     Raises:
         ValueError: Unknown ``method``, ``engine``, ``out_of_order``,
-            ``boundary`` or ``late_columns``, a negative ``tolerance_ms``,
-            or ``chunk_size < 1``. Raised by the call itself, before
+            ``boundary`` or ``late_columns``, a ``tolerance_ms`` or
+            ``max_lateness_ms`` that is negative or NaN, or ``chunk_size < 1``. Raised by the call itself, before
             iteration.
         UndecodableTopicError: A topic's message type can't be decoded
             (also a ``ValueError``). Raised by the call itself.
@@ -378,8 +378,8 @@ def _start(
     """Check the arguments and start an engine. Returns its chunks and, when
     it is the streaming one, the anchor (:func:`synchronize` needs it to
     fill a late field's gaps)."""
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    chunk_size = whole_number("chunk_size", chunk_size)
+    max_buffer_messages = whole_number("max_buffer_messages", max_buffer_messages)
     if method not in SYNC_METHODS:
         raise ValueError(
             f"Unknown sync method: {method}. "
@@ -394,6 +394,7 @@ def _start(
                 f"Unknown {option}: {value!r}. Use {_names(_CHOICES[option], 'or')}."
             )
     tolerance_ns = _tolerance_ns(method, tolerance_ms)
+    max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms)), _FOREVER_NS)
     if anchor is not None and topic_views and anchor not in topic_views:
         raise KeyError(
             f"Anchor topic '{anchor}' is not one of the synced topics: {', '.join(topic_views)}"
@@ -442,7 +443,7 @@ def _start(
         out_of_order=out_of_order,
         boundary=boundary,
         max_buffer_messages=max_buffer_messages,
-        max_lateness_ns=int(max_lateness_ms * 1e6),
+        max_lateness_ns=max_lateness_ns,
         chunk_size=chunk_size,
         late_columns=late_columns,
     ), anchor
@@ -459,15 +460,12 @@ def effective_tolerance_ms(method: str, tolerance_ms: float | None) -> float | N
     method's default (None for no limit). ValueError for a negative one."""
     if tolerance_ms is None:
         return DEFAULT_TOLERANCE_MS if method == "nearest" else None
-    if isinstance(tolerance_ms, str) or not tolerance_ms >= 0:  # NaN too
-        raise ValueError(f"tolerance_ms must be a number, 0 or more, got {tolerance_ms!r}")
-    return float(tolerance_ms)
+    return number("tolerance_ms", tolerance_ms)
 
 
 def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
-    """The same in nanoseconds."""
     ms = effective_tolerance_ms(method, tolerance_ms)
-    return None if ms is None else int(min(ms * 1e6, 2.0**62))  # an int64, inf included
+    return None if ms is None else min(ms_to_ns(ms), _FOREVER_NS)
 
 
 # ---------------------------------------------------------------------------
@@ -1006,7 +1004,7 @@ def _streaming_schema(
     float column is Float64, with NaN (never null) where a row has no
     match or the source value is null. Under ``interpolate`` Boolean
     columns are widened too (interpolation yields fractions; boundary
-    ``hold`` values are cast to match). Anchor columns keep their dtype.
+    ``sample_and_hold`` values are cast to match). Anchor columns keep their dtype.
     """
     out: dict[str, pl.DataType] = {}
     as_float: list[str] = []

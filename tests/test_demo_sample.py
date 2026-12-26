@@ -47,14 +47,15 @@ class TestDemoBag:
     def test_every_topic_has_messages_and_the_frames_connect(self, tmp_path):
         """Would catch: a new user's first bag showing /tf as EMPTY, with no
         frames in the 3D scene."""
-        from resurrector.dashboard.api import _build_tf_tree
+        from resurrector.core.scene import TransformLog
 
         bag = generate_bag(tmp_path / "demo.mcap", demo_config(2.0))
         bf = BagFrame(bag)
         assert {t.name: t.message_count for t in bf.topics}["/tf"] == 40
         assert min(t.message_count for t in bf.topics) > 0
         assert bf.health_report().issues == []
-        edges = {(e["parent_frame"], e["child_frame"]) for e in _build_tf_tree(str(bag)).to_dict(bf.metadata.end_time_ns)["edges"]}
+        end = bf.metadata.end_time_ns
+        edges = {(e["parent_frame"], e["child_frame"]) for e in TransformLog(bf._parser).at(end).to_dict(end)["edges"]}
         assert edges >= {("world", "base_link"), ("base_link", "imu_link"), ("base_link", "laser_link"),
                          ("base_link", "camera_rgb_optical_frame")}
 

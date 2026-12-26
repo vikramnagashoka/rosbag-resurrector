@@ -35,8 +35,8 @@ describe.each([
     vi.restoreAllMocks()
   })
 
-  const open = () => render(
-    <MemoryRouter><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
+  const open = (address = '/') => render(
+    <MemoryRouter initialEntries={[address]}><ErrorToastProvider><Page /></ErrorToastProvider></MemoryRouter>)
 
   // The notebook's Library has a second one: how many bags are listed.
   const scanLine = () => screen.getAllByRole('status')[0]
@@ -57,7 +57,7 @@ describe.each([
     const cancel = vi.spyOn(api, 'cancelJob').mockImplementation(async () => {
       status = job({
         status: 'cancelled',
-        result: { scanned: 2, indexed: 1, total: 4, errors: [{ file: '/d/bad.mcap', error: 'the file is empty', kind: 'unknown' }] },
+        result: { scanned: 2, indexed: 1, total: 4, errors: [{ file: '/d/bad.mcap', name: 'bad.mcap', error: 'the file is empty', kind: 'unknown' }] },
       })
       return { cancelled: true }
     })
@@ -140,5 +140,36 @@ describe.each([
     fireEvent.click(button)
     await waitFor(() => expect(screen.queryByText('b/run.mcap')).toBeNull())
     expect(remove).toHaveBeenCalledWith(3)
+  })
+
+  it('opens on the search in its address', async () => {
+    // Would catch: Back from a bag listing the whole library again.
+    open('/?search=topic%3A%2Fimu')
+    expect(await screen.findByText('run_1.mcap')).toBeInTheDocument()
+    expect(vi.mocked(api.listBags).mock.calls).toEqual([[{ search: 'topic:/imu' }]])
+    expect(screen.getByDisplayValue('topic:/imu')).toBeInTheDocument()
+  })
+
+  it('keeps the list beside a search that can’t be read', async () => {
+    // Would catch: "No bags match" or an empty page for a typo in a filter.
+    open()
+    await screen.findByText('run_1.mcap')
+    vi.mocked(api.listBags).mockRejectedValue(new ApiError(400, { detail: 'health: takes a number, such as health:>80.' }, ''))
+    const box = screen.getByPlaceholderText(/health:/)
+    fireEvent.change(box, { target: { value: 'health:x' } })
+    fireEvent.submit(box.closest('form')!)
+    expect(await screen.findByText(/health: takes a number, such as health:>80\./)).toBeInTheDocument()
+    expect(screen.queryByText(/Couldn’t read the library/)).toBeNull()
+    expect(screen.getByText('run_1.mcap')).toBeInTheDocument()
+  })
+
+  it('says that the library can’t be read, and has it once it can', async () => {
+    vi.mocked(api.listBags).mockRejectedValue(new ApiError(503, { detail: 'The index is open in Python (PID 4242).' }, ''))
+    open()
+    expect(await screen.findByText(/Couldn’t read the library\. The index is open in Python/)).toBeInTheDocument()
+    vi.mocked(api.listBags).mockResolvedValue([bag(1), bag(2)])
+    fireEvent.focus(window)
+    expect(await screen.findByText('run_2.mcap')).toBeInTheDocument()
+    expect(screen.queryByText(/Couldn’t read the library/)).toBeNull()
   })
 })

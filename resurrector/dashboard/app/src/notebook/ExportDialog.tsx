@@ -17,6 +17,7 @@ import {
   hasGap,
   installWontFix,
   isLerobot,
+  NO_FOLDER,
   noTopicsReason,
   presetOptionLabel,
   presetTopics,
@@ -52,6 +53,7 @@ export default function ExportDialog({
 }) {
   const dialog = useDialog(onClose)
   const [presets, setPresets] = useState<ExportPreset[]>([])
+  const [presetsProblem, setPresetsProblem] = useState<string | null>(null)
   const caps = useCapabilities()
   const allExportsCap = caps?.all_exports ?? null
   const lerobotCap = caps?.lerobot ?? null
@@ -63,6 +65,7 @@ export default function ExportDialog({
   const folder = useExportFolder(bagId)
   const [typedDir, setTypedDir] = useState<string | null>(null)
   const outputDir = typedDir ?? folder
+  const noFolder = !outputDir.trim()
   const { run, exporting, result, problem } = useExport(
     overwrite => api.exportBag(bagId, {
       topics: selectedTopics, format, output_dir: outputDir,
@@ -79,6 +82,8 @@ export default function ExportDialog({
   const presetId = useId()
   const stuckNoteId = useId()
   const rateId = useId()
+  const folderId = useId()
+  const folderNoteId = useId()
   const rateNoteId = useId()
   const syncNoteId = useId()
   const lerobot = isLerobot(format)
@@ -89,7 +94,7 @@ export default function ExportDialog({
     let cancelled = false
     api.listExportPresets()
       .then(ps => { if (!cancelled) setPresets(ps) })
-      .catch(() => { /* presets are progressive enhancement */ })
+      .catch(e => { if (!cancelled) setPresetsProblem(String(e?.message ?? e)) })
     return () => { cancelled = true }
   }, [])
 
@@ -120,6 +125,7 @@ export default function ExportDialog({
       <div {...dialog} aria-label="Export data" className="nb-modal nb-export" onClick={e => e.stopPropagation()}>
         <h2 className="nb-panel-title">Export data</h2>
 
+        {presetsProblem && <div role="alert" className="nb-export-hint">No presets: {presetsProblem}</div>}
         {presets.length > 0 && (
           // A div, not a wrapping <label>: the notes below must not become
           // part of the select's name.
@@ -225,10 +231,17 @@ export default function ExportDialog({
           </div>
         </div>
 
-        <label className="nb-modal-field">
-          <span>Output directory</span>
-          <input value={outputDir} onChange={e => setTypedDir(e.target.value)} />
-        </label>
+        <div className="nb-modal-field">
+          <label htmlFor={folderId}>Output directory</label>
+          <input
+            id={folderId}
+            value={outputDir}
+            onChange={e => setTypedDir(e.target.value)}
+            aria-invalid={noFolder || undefined}
+            aria-describedby={noFolder ? folderNoteId : undefined}
+          />
+          {noFolder && <div id={folderNoteId} className="nb-export-hint is-error">{NO_FOLDER}</div>}
+        </div>
 
         <div className="nb-modal-field">
           <span>
@@ -282,7 +295,7 @@ export default function ExportDialog({
           <button
             className="nb-btn nb-btn-accent"
             onClick={() => run()}
-            disabled={exporting || selectedTopics.length === 0 || rateErr !== null}
+            disabled={exporting || selectedTopics.length === 0 || rateErr !== null || noFolder}
           >{exporting ? 'Exporting…' : 'Export'}</button>
         </div>
       </div>

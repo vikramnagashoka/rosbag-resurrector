@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rates_apart
+from resurrector.core.bag_text import rates_apart, short_repr
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.qc import QCIssue, Severity
 
@@ -139,6 +139,8 @@ class AnomalyReport:
     issues: list[QCIssue] = field(default_factory=list)
     ranking: list[BagAnomalyScore] = field(default_factory=list)
 
+    __repr__ = short_repr
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "issues": [i.to_dict() for i in self.issues],
@@ -212,24 +214,21 @@ def detect_fleet_anomalies(bag_metas: list[tuple[str, Any]]) -> AnomalyReport:
                 _flag(scores, p, f"{topic} rate {rate}Hz ({off})")
 
         # Message-count outliers
-        count_obs = [(p, ti.message_count) for p, ti in observations if ti.message_count > 0]
-        if len(count_obs) >= 3:
-            paths_c = [p for p, _ in count_obs]
-            vals_c = [float(c) for _, c in count_obs]
-            med = _median(vals_c)
-            for i, (outlier, off) in _outliers(vals_c).items():
-                p, c = paths_c[i], vals_c[i]
-                direction = "more" if c > med else "fewer"
-                issues.append(QCIssue(
-                    severity="info",
-                    code="anomaly_msg_count",
-                    bag=p, topic=topic,
-                    message=(
-                        f"{int(c):,} messages is {outlier} "
-                        f"({direction}) vs fleet median {int(med):,}"
-                    ),
-                ))
-                _flag(scores, p, f"{topic} count {int(c):,} ({off})")
+        vals_c = [float(ti.message_count) for _, ti in observations]
+        med = _median(vals_c)
+        for i, (outlier, off) in _outliers(vals_c).items():
+            p, c = observations[i][0], vals_c[i]
+            direction = "more" if c > med else "fewer"
+            issues.append(QCIssue(
+                severity="info",
+                code="anomaly_msg_count",
+                bag=p, topic=topic,
+                message=(
+                    f"{int(c):,} messages is {outlier} "
+                    f"({direction}) vs fleet median {int(med):,}"
+                ),
+            ))
+            _flag(scores, p, f"{topic} count {int(c):,} ({off})")
 
     # --- Per-bag scalar metrics: duration, total messages, topic count --
     scalar_specs = [

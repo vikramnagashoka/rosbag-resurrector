@@ -145,6 +145,12 @@ class TestConfigValidation:
                 BagPlaybackConfig(bag_path="/b.mcap", bag_id="a"),
             ])
 
+    @pytest.mark.parametrize("offset", [float("nan"), float("inf")])
+    def test_an_offset_that_is_no_time_raises(self, offset):
+        """Would catch: NaN played as 0, and a bag that never starts."""
+        with pytest.raises(ValueError, match="offset_sec must be a number of seconds"):
+            _validate_configs([BagPlaybackConfig(bag_path="/a.mcap", bag_id="a", offset_sec=offset)])
+
     def test_negative_offset_raises(self):
         with pytest.raises(ValueError, match="must be >= 0"):
             _validate_configs([
@@ -278,6 +284,20 @@ class TestPlaybackControl:
         assert mp.speed == 5.0
         for engine in mp._engines:
             assert engine.speed == 5.0
+
+    @pytest.mark.asyncio
+    async def test_speed_is_the_one_the_bags_play_at(self, bag_a, bag_b):
+        """Would catch: "50" while every bag plays at 20, NaN taken for a speed."""
+        mp = _two_bags(bag_a, bag_b, 0.0, speed=50.0)
+        assert mp.speed == 20.0
+        await mp.set_speed(0.01)
+        assert mp.speed == 0.1
+        for speed in (float("nan"), 0, -1):
+            with pytest.raises(ValueError, match="Speed must be"):
+                await mp.set_speed(speed)
+            with pytest.raises(ValueError, match="Speed must be"):
+                _two_bags(bag_a, bag_b, 0.0, speed=speed)
+        assert mp.speed == 0.1
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +473,28 @@ class TestPauseResume:
             )
         finally:
             await mp.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_bag_that_has_finished_stays_finished(self, bag_a, long_bag):
+        """Would catch: pause and play sending all of the short bag again."""
+        got = []
+        mp = MultiBagPlayback(
+            configs=[BagPlaybackConfig(bag_path=bag_a, bag_id="short"), BagPlaybackConfig(bag_path=long_bag, bag_id="long")],
+            speed=20.0, message_callback=lambda bag, m: got.append(bag))
+        short, long = mp._engines
+        await long.set_speed(0.1)
+        await mp.play()
+        await _wait_until(lambda: short.state == PlaybackState.STOPPED, "the short bag never finished")
+        n = got.count("short")
+        for _ in range(2):
+            await mp.pause()
+            await mp.play()
+            await asyncio.sleep(0.05)
+        assert got.count("short") == n > 0 and long.state == PlaybackState.PLAYING
+        await mp.stop()
+        await mp.play()  # a new session has every bag again
+        assert short.state == PlaybackState.PLAYING
+        await mp.stop()
 
     @pytest.mark.asyncio
     async def test_play_after_stop_reapplies_offsets(self, bag_a, bag_b):
@@ -901,6 +943,20 @@ class TestConcurrentControl:
 class TestSeek:
     """seek() stops every bag at the target and drops offset bookkeeping;
     the next play() is a fresh session that applies every offset again."""
+
+    @pytest.mark.asyncio
+    async def test_seek_takes_seconds_from_the_start(self, long_bag, bag_b):
+        """Would catch: 5 taken for 5 s after 1970, which is every bag's start."""
+        mp = _two_bags(long_bag, bag_b, 0.0)
+        a, b = mp._engines
+        await mp.seek(0.4)
+        assert [e.position_sec for e in mp._engines] == [0.4, 0.4]
+        await mp.seek(5.0)
+        assert [e.position_sec for e in mp._engines] == [5.0, b.duration_sec]  # b is over by then
+        for t in (float("nan"), -1.0, a.duration_sec + 0.001):
+            with pytest.raises(ValueError, match="is outside the bag. Give seconds from its start, 0 to 9.9"):
+                await mp.seek(t)
+        assert a.position_sec == 5.0  # and nothing moved
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("before_seek", ["waiting", "held", "started"])

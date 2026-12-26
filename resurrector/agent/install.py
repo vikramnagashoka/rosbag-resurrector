@@ -81,7 +81,9 @@ from typing import Any, Callable, Iterator
 
 from resurrector.core import invocation
 from resurrector.core.exceptions import AgentConfigError, AgentInstallError
-from resurrector.core.paths import ALLOWED_ROOTS_ENV, HOME_ENV, home_root, resurrector_home, temp_root
+from resurrector.core.paths import (
+    ALLOWED_ROOTS_ENV, HOME_ENV, cannot_be_listed, home_root, is_within, resurrector_home, temp_root, user_path,
+)
 
 HOSTS = ("claude", "codex", "cursor", "vscode")
 HOST_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "vscode": "VS Code Copilot"}
@@ -319,7 +321,7 @@ def launcher(command: str = "auto") -> list[str]:
 
 
 def _abs(p: Path | str) -> str:
-    return str(Path(os.path.expanduser(str(p))).resolve())
+    return str(user_path(p).resolve())
 
 
 # An allowed root of "." is the server's working folder: core.paths
@@ -450,6 +452,7 @@ class ServerSpec:
 
 def server_spec(t: Target, s: Settings, existing: ExistingEntry) -> ServerSpec:
     roots = _dedupe([*existing.roots, *default_roots(s.workspace, s.scope), *s.allow])
+    roots = [r for r in roots if not cannot_be_listed(r)]  # refused, unless another of them holds it
     user_timeout = s.tool_timeout or existing.user_timeout
     env = {INSTALLED_BY_ENV: installed_by_value(user_timeout), ALLOWED_ROOTS_ENV: os.pathsep.join(roots)}
     # The shell's RESURRECTOR_HOME, so the server keeps its cache, call log and
@@ -1371,19 +1374,20 @@ def md_with_block(path: Path, block: str | None) -> str:
 
 def find_bag_files(roots: list[Path], cap: int = WALK_ENTRY_CAP) -> list[Path]:
     """Bag files (.mcap, .bag, .db3) under ``roots``, looking at no more than ``cap`` entries."""
-    from resurrector.agent.tools import _BAG_SUFFIXES, _SKIP_DIRS
+    from resurrector.agent.tools import _SKIP_DIRS
+    from resurrector.ingest.scanner import BAG_EXTENSIONS
 
     found: list[Path] = []
     seen = 0
     for root in roots:
         if root.is_file():
-            if root.suffix.lower() in _BAG_SUFFIXES:
+            if root.suffix.lower() in BAG_EXTENSIONS:
                 found.append(root)
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
             seen += len(dirnames) + len(filenames)
-            found += [Path(dirpath) / f for f in filenames if Path(f).suffix.lower() in _BAG_SUFFIXES]
+            found += [Path(dirpath) / f for f in filenames if Path(f).suffix.lower() in BAG_EXTENSIONS]
             if seen >= cap:
                 return found
     return found
@@ -1608,20 +1612,28 @@ def plan_install(o: InstallOptions) -> Plan:
     plan = Plan(hosts=list(o.hosts), scope=scope)
     launch, command = _launcher_for(o, plan)
 
-    allow = []
+    allow, unlisted = [], []
     # --bags names where the bags are, so the tools may read there too.
     for flag, paths in (("--allow", o.allow), ("--bags", o.bags)):
         for a in paths:
             p = Path(_abs(a))
+            if problem := cannot_be_listed(p):
+                unlisted.append((p, f"{flag} {problem}"))
             if not p.exists():
                 plan.notes.append(f"{flag} {p}: not there now (an unmounted drive?); allowed anyway.")
             allow.append(str(p))
     allow = _dedupe(allow)
+    listed = [r for r in [*default_roots(ws, scope), *allow] if r != SERVER_CWD_ROOT and not cannot_be_listed(r)]
+    if scope == "project" and (problem := cannot_be_listed(ws)):
+        unlisted.append((ws, f"The project folder {problem} (--allow)"))
+    plan.refusals += [text for p, text in unlisted if not any(is_within(p, Path(r)) for r in listed)]
     decoders = []
     for d in o.decoders:
         p = Path(_abs(d))
         if not p.exists():
             plan.refusals.append(f"--decoders {p}: no such file or folder.")
+        elif problem := cannot_be_listed(p, DECODERS_ENV):
+            plan.refusals.append(f"--decoders {problem}")
         decoders.append(str(p))
 
     if o.out is not None and Path(_abs(o.out)).is_file():
@@ -1698,9 +1710,10 @@ def plan_install(o: InstallOptions) -> Plan:
                           "this folder and approve `resurrector` (`claude mcp list` shows \"Pending approval\" until "
                           "then).")
     if "claude" in o.hosts and _claude_plugin_enabled():
+        undo = invocation.command_line("agent", "uninstall", "--for", "claude", *(["--user"] if o.user else []))
         plan.notes.append("Claude Code also has the Resurrector plugin enabled, which brings its own server and "
                           "skills; with both, Claude Code shows two resurrector servers. Keep one: "
-                          "`resurrector agent uninstall --for claude`, or disable the plugin.")
+                          f"`{undo}`, or disable the plugin.")
     if o.tool_timeout and {"cursor", "vscode"} & set(o.hosts):
         names = [HOST_NAMES[h] for h in ("cursor", "vscode") if h in o.hosts]
         plan.notes.append(f"{' and '.join(names)} document{'s' if len(names) == 1 else ''} no MCP tool timeout "

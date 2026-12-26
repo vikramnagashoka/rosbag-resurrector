@@ -17,18 +17,18 @@ import { api } from '../api'
 import { BagFile } from '../lib/bagFile'
 import SceneViewer from './SceneViewer'
 
-const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], ...over })
+const topics = (over: object = {}) => ({ tf: ['/tf'], tf_static: [], pointclouds: ['/lidar', '/depth'], images: ['/cam'], markers: [], silent: [], ...over })
 beforeEach(() => {
   vi.spyOn(api, 'listSceneTopics').mockResolvedValue(topics())
-  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0 })
-  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, points: [] })
+  vi.spyOn(api, 'getSceneTfTree').mockResolvedValue({ time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: [] })
+  vi.spyOn(api, 'getScenePointCloud').mockResolvedValue({ frame_id: '', time_ns: 0, n_points: 0, n_recorded: 0, points: [], t_sec: 0, transforms: null })
   vi.spyOn(api, 'getCameraFrameAt').mockResolvedValue({ frame_index: 0, dt_ns: 0 } as never)
   vi.spyOn(api, 'getUrdfFromBag').mockResolvedValue({ urdf: '<robot/>', topic: '/robot_description' } as never)
   vi.spyOn(api, 'getUrdfByPath').mockResolvedValue({ urdf: '<robot/>', path: '/r.urdf' } as never)
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
-const scene = (file: string) => <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={2} bagStartNs={0} /></BagFile.Provider>
+const scene = (file: string) => <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={2} /></BagFile.Provider>
 const answered = () => act(async () => { await new Promise(done => setTimeout(done)) })
 const cloud = () => (screen.getByLabelText(/^Cloud/) as HTMLSelectElement).value
 
@@ -45,6 +45,33 @@ it('keeps the part that was hidden and the one that was picked', async () => {
   rerender(scene('3'))
   await answered()
   expect(cloud()).toBe('')
+})
+
+it('says which transforms are not read, also where nothing is drawn', async () => {
+  // Would catch: "No /tf ..." for a bag with /robot1/tf, and not a word about it.
+  const tree = { time_ns: 0, edges: [], frames: [], roots: [], static_count: 0, dynamic_count: 0, ignored: {}, failed: 0, left_out: ['/robot1/tf'] }
+  vi.mocked(api.getSceneTfTree).mockResolvedValue(tree)
+  for (const t of [topics(), topics({ tf: [], pointclouds: [], images: [] })]) {
+    vi.mocked(api.listSceneTopics).mockResolvedValue(t)
+    const { container, unmount } = render(scene('1'))
+    await answered()
+    expect(container.textContent).toContain('/robot1/tf left out: only /tf and /tf_static are read.')
+    unmount()
+  }
+})
+
+it('says that a marker message was cut short, beside what of it is not drawn', async () => {
+  // Would catch: half a map's markers drawn without a word.
+  const warning = 'This message was cut short: only what is there of its markers is drawn'
+  vi.mocked(api.listSceneTopics).mockResolvedValue(topics({ markers: ['/marks'] }))
+  vi.spyOn(api, 'getSceneMarkers').mockResolvedValue({ time_ns: 0, t_sec: 0, transforms: null, n_markers: 0, markers: [], warning } as never)
+  const { container } = render(scene('1'))
+  await answered()
+  if (!container.textContent!.includes(warning)) {
+    fireEvent.change(screen.getByLabelText(/^Markers/), { target: { value: '/marks' } })
+    await answered()
+  }
+  expect(container.textContent).toContain(warning)
 })
 
 it('keeps the robot model hidden', async () => {
@@ -82,12 +109,12 @@ it('keeps the robot model that was loaded', async () => {
 it('ends where a shorter recording ends', async () => {
   // Would catch: a time past the end, which shows a scene with nothing in it.
   const at = (sec: number, file: string) => (
-    <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={sec} bagStartNs={0} /></BagFile.Provider>)
+    <BagFile.Provider value={file}><SceneViewer bagId={1} bagDurationSec={sec} /></BagFile.Provider>)
   const { rerender } = render(at(20, '1'))
   await answered()
   fireEvent.change(screen.getByLabelText(/^Time/), { target: { value: '12' } })
   rerender(at(5, '2'))
   await answered()
   expect(screen.getByText('5.00s')).toBeTruthy()
-  expect(vi.mocked(api.getScenePointCloud).mock.lastCall![2]!.timeNs).toBe(5e9)
+  expect(vi.mocked(api.getScenePointCloud).mock.lastCall![2]!.tSec).toBe(5)
 })

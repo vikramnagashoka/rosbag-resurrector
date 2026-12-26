@@ -55,10 +55,10 @@ const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.is
 const listOf = <T,>(is: (v: unknown) => v is T) => (v: unknown): v is T[] => Array.isArray(v) && v.every(is)
 
 const CELL_FIELDS: { [K in Exclude<keyof Cell, 'id' | 'type'>]: (v: unknown) => boolean } = {
-  topic: isText, topics: listOf(isText), frame: isNumber, query: isText,
+  topic: isText, topics: listOf(isText), frame: isNumber, query: isText, minSimilarity: isNumber,
   op: isText, column: isText, expression: isText,
   params: v => !!v && typeof v === 'object' && Object.values(v).every(isNumber),
-  bagPaths: listOf(isText), method: isText, toleranceMs: isNumber,
+  bagPaths: listOf(isText), method: isText, toleranceMs: isNumber, anchor: isText,
   shown: listOf(isText), window: v => listOf(isNumber)(v) && v.length === 2 && v[0] < v[1],
   collapsed: v => typeof v === 'boolean', ownTime: v => typeof v === 'boolean',
 }
@@ -69,6 +69,7 @@ function readCell(raw: unknown, i: number): Cell | null {
   if (!CELL_TYPES.has(r.type as CellType)) return null
   const cell: Record<string, unknown> = { id: isText(r.id) ? r.id : `cell-${i}`, type: r.type }
   for (const [name, ok] of Object.entries(CELL_FIELDS)) if (ok(r[name])) cell[name] = r[name]
+  if (cell.anchor && (!Array.isArray(cell.topics) || !cell.topics.includes(cell.anchor))) delete cell.anchor
   return cell as unknown as Cell
 }
 
@@ -96,7 +97,7 @@ export function parseNotebook(text: string | null): SavedNotebook | null {
 function blankNotebook(saved: SavedNotebook): Notebook {
   return {
     id: saved.id, title: saved.title, folderId: saved.folderId, bag: '—', bagPath: saved.bagPath, fingerprint: saved.fingerprint,
-    health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0, startNs: 0,
+    health: NO_BAG_HEALTH, durationLabel: '—', durationSec: 0,
     topicCount: 0, messageCount: 0, bagTopics: [], cells: saved.cells,
   }
 }

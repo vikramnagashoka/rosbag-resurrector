@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, Bag, bagLabel, NewDatasetVersion } from '../api'
 import { LEROBOT_DEFAULT_FPS, isLerobot, rateError, syncAndRateParams } from '../exportOptions'
 import { useDialog } from '../lib/useDialog'
-import { useLoad } from '../lib/useLoad'
+import { useBags } from '../lib/useBags'
 import BagPicker from './BagPicker'
 
 // Adds a version to a dataset, for both Datasets pages: which bags, which of
@@ -62,7 +62,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   classic?: boolean
 }) {
   const dialog = useDialog(onClose)
-  const { data: bags, problem } = useLoad(() => api.listBags(), [])
+  const { data: bags, problem } = useBags()
   const [version, setVersion] = useState(taken.length ? '' : '1.0')
   const [ids, setIds] = useState<number[]>([])
   const [off, setOff] = useState<string[]>([])          // unticked topics
@@ -91,8 +91,9 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
   const topics = shared.filter(t => !undecodable.includes(t))
   const ticked = topics.filter(t => !off.includes(t))
   const episodes = format === 'lerobot' || format === 'rlds'
+  const synced = ticked.length > 1 && !isLerobot(format) ? sync : ''   // one topic has nothing to line up with
   const wrong = rateError(format, rate)
-    ?? (sync && !isLerobot(format) && tolerance.trim() && !(Number(tolerance) >= 0) ? 'The tolerance must be a number of milliseconds.' : null)
+    ?? (synced && tolerance.trim() && !(Number(tolerance) >= 0) ? 'The tolerance must be a number of milliseconds.' : null)
   const exists = taken.includes(version.trim())
   const missing = !version.trim() ? 'Give the version a name.'
     : exists ? `“${dataset}” already has a version ${version.trim()}.`
@@ -108,8 +109,7 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
       bag_refs: chosen.map(b => ({ path: b.path })),
       topics: ticked,
       action_topics: episodes ? actions.filter(t => ticked.includes(t)) : [],
-      sync_config: sync && !isLerobot(format)
-        ? { method: sync, tolerance_ms: tolerance.trim() ? Number(tolerance) : null } : null,
+      sync_config: synced ? { method: synced, tolerance_ms: tolerance.trim() ? Number(tolerance) : null } : null,
       export_format: format,
       downsample_hz: syncAndRateParams(format, false, rate).downsample_hz ?? null,
       metadata: episodes && task.trim() ? { task: task.trim() } : {},
@@ -177,16 +177,16 @@ export default function NewVersion({ dataset, taken, onAdd, onClose, classic = f
           {!isLerobot(format) && (
             <div style={{ display: 'flex', gap: 12 }}>
               {field('Synchronize topics', (
-                <select value={sync} onChange={e => setSync(e.target.value)} style={input}>
-                  <option value="">no, a table per topic</option>
+                <select value={synced} disabled={ticked.length < 2} onChange={e => setSync(e.target.value)} style={input}>
+                  <option value="">{ticked.length < 2 ? 'needs two topics or more' : 'no, a table per topic'}</option>
                   <option value="nearest">nearest</option>
                   <option value="interpolate">interpolate</option>
                   <option value="sample_and_hold">sample and hold</option>
                 </select>
               ), 1)}
-              {sync && field('Tolerance (ms)', (
+              {synced && field('Tolerance (ms)', (
                 <input value={tolerance} inputMode="decimal" style={input}
-                  placeholder={sync === 'nearest' ? 'default 50' : 'no limit'} onChange={e => setTolerance(e.target.value)} />
+                  placeholder={synced === 'nearest' ? 'default 50' : 'no limit'} onChange={e => setTolerance(e.target.value)} />
               ), 1)}
             </div>
           )}

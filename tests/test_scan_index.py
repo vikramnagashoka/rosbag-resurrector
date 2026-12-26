@@ -61,12 +61,14 @@ def scan(*args):
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
 def test_ctrl_c_stops_the_scan_and_keeps_what_is_done(folder, db, monkeypatch, interrupt):
     """DuckDB takes the signal itself while it runs a query and raises its own exception."""
-    def stop_at_b(index, scanned, **kwargs):
+    write = BagIndex.upsert_bag
+
+    def stop_at_b(self, scanned, *args, **kwargs):
         if scanned.path.name == "b.mcap":
             raise interrupt("INTERRUPT Error: Interrupted!")
-        return index_bag(index, scanned, **kwargs)
+        return write(self, scanned, *args, **kwargs)
 
-    monkeypatch.setattr(indexer, "index_bag", stop_at_b)
+    monkeypatch.setattr(BagIndex, "upsert_bag", stop_at_b)
     result = scan(folder, "--db", db)
     assert result.exit_code == 130 and "Stopped. Indexed 1 of 3 bag(s)" in result.output
     assert "Error" not in result.output

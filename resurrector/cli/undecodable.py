@@ -20,10 +20,9 @@ from pathlib import Path
 from typing import Optional
 
 import typer
-from resurrector.cli.console import Console
+from resurrector.cli.console import Console, Table
 from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
-from rich.table import Table
 
 from resurrector.core.exceptions import UndecodableTopic
 from resurrector.ingest.custom_decoders import ENV_VAR, load_decoders

@@ -38,7 +38,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from resurrector.core.exceptions import BenchmarkFileError
+from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
+from resurrector.core.units import at_most
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
@@ -92,12 +94,12 @@ class MetricCheck:
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "current": self.current,
-            "baseline": self.baseline,
+            "current": self.current if math.isfinite(self.current) else None,
+            "baseline": self.baseline if self.baseline is None or math.isfinite(self.baseline) else None,
             "direction": self.direction,
             "tolerance": self.tolerance,
             "regressed": self.regressed,
-            "delta": self.delta,
+            "delta": self.delta if math.isfinite(self.delta) else None,
             "delta_pct": self.delta_pct,
             "note": self.note,
         }
@@ -144,6 +146,8 @@ class UnknownMetricError(ValueError):
 def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
     """Stream a topic and compute mean/min/max of one numeric column.
 
+    NaN when a message holds NaN, for each of them: polars' min and max skip
+    it, and a field that is NaN in most messages would pass its gate.
     Bounded memory: accumulates running sum/count/min/max over chunks rather
     than materializing the topic.
     """
@@ -152,35 +156,39 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
     except KeyError:
         raise UnknownMetricError(f"topic {topic!r} not in bag")
 
-    total = 0.0
+    import polars as pl
+
+    total = 0
     n = 0
-    cur_min = math.inf
-    cur_max = -math.inf
+    lows, highs = [], []
     seen_columns: list[str] = []
 
     for chunk in view.iter_chunks():
         if column not in chunk.columns:
+            # A variable-length array can be empty for an entire chunk
+            # and resume later. The peak can be in that later chunk.
             seen_columns = list(chunk.columns)
-            break
-        col = chunk[column]
-        # Drop nulls; coerce to float via polars sum/min/max which ignore nulls.
-        c_sum = col.sum()
-        c_len = col.len() - col.null_count()
-        if c_sum is not None and c_len:
-            total += float(c_sum)
-            n += int(c_len)
-            cmn = col.min()
-            cmx = col.max()
-            if cmn is not None:
-                cur_min = min(cur_min, float(cmn))
-            if cmx is not None:
-                cur_max = max(cur_max, float(cmx))
+            continue
+        col = chunk[column].drop_nulls()
+        if not len(col):
+            continue
+        if not (col.dtype.is_numeric() or col.dtype == pl.Boolean):
+            raise UnknownMetricError(f"column {column!r} of topic {topic!r} is "
+                                     f"{'text' if col.dtype == pl.String else col.dtype}, not numbers")
+        if col.dtype.is_float() and col.is_nan().any():
+            return math.nan
+        # Cast before adding. Even six nanosecond timestamps can overflow
+        # a signed 64-bit sum. Widen integers without losing low bits.
+        total += col.cast(pl.Int128).sum() if col.dtype.is_integer() else col.sum()
+        n += len(col)
+        lows = [min([*lows, col.min()])]
+        highs = [max([*highs, col.max()])]
 
     if n == 0:
         if seen_columns:
             raise UnknownMetricError(
                 f"column {column!r} not found in topic {topic!r}. "
-                f"Available: {', '.join(seen_columns[:12])}"
+                f"Available: {some(seen_columns, 12)}"
             )
         raise UnknownMetricError(
             f"topic {topic!r} produced no rows for column {column!r}"
@@ -188,11 +196,9 @@ def _column_aggregate(bf, topic: str, column: str, agg: str) -> float:
 
     if agg == "mean":
         return total / n
-    if agg == "min":
-        return cur_min
-    if agg == "max":
-        return cur_max
-    raise UnknownMetricError(f"unknown aggregate {agg!r}")
+    value = lows[0] if agg == "min" else highs[0]
+    # A whole number that a float would round stays one: a counter that moved on by 5 has changed.
+    return value if isinstance(value, int) and abs(value) > 2**53 else float(value)
 
 
 def compute_metric(bf, meta, report, metric_id: str) -> float:
@@ -230,23 +236,15 @@ def compute_metrics(bag_path: str | Path, metric_ids: list[str]) -> dict[str, fl
         UnknownMetricError: if any metric id is malformed or its target is
             absent. (Benchmarks should fail loud on a typo'd metric, not
             silently skip it.)
+        UnreadableBagError: if a part of the bag is damaged.
     """
     from resurrector.core.bag_frame import BagFrame
 
     bf = BagFrame(bag_path)
     meta = bf.metadata
-    # health_score is only needed if requested — compute lazily.
-    report = None
-    needs_health = "health_score" in metric_ids
-    if needs_health:
-        report = bf.health_report()
-
-    out: dict[str, float] = {}
-    for mid in metric_ids:
-        if mid == "health_score" and report is None:
-            report = bf.health_report()
-        out[mid] = compute_metric(bf, meta, report, mid)
-    return out
+    # Both read the whole bag: a rate or a count comes from the summary, where a damaged part doesn't show.
+    report = bf.health_report() if "health_score" in metric_ids else bf._parser.read_through()
+    return {mid: compute_metric(bf, meta, report, mid) for mid in metric_ids}
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +253,15 @@ def compute_metrics(bag_path: str | Path, metric_ids: list[str]) -> dict[str, fl
 
 
 def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> MetricCheck:
+    # An unordered comparison with NaN would otherwise count as no change
+    # in the zero-baseline branch. Neither infinity is a usable reading.
+    if not math.isfinite(current):
+        return MetricCheck(
+            name=spec.name, current=current, baseline=baseline,
+            direction=spec.direction, tolerance=spec.tolerance,
+            regressed=baseline is not None, delta=math.nan, delta_pct=None,
+            note="The current metric is not finite and cannot be compared.",
+        )
     if baseline is None:
         return MetricCheck(
             name=spec.name, current=current, baseline=None,
@@ -262,6 +269,8 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
             regressed=False, delta=0.0, delta_pct=None,
             note="no baseline — recorded current value",
         )
+    if not math.isfinite(baseline):
+        raise UnknownMetricError(f"{spec.name} has a non-finite baseline")
 
     delta = current - baseline
     if abs(baseline) > _ZERO_EPS:
@@ -271,14 +280,12 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         # full deviation, up or down, so we don't divide by zero.
         delta_pct = math.copysign(math.inf, delta) if abs(delta) > spec.tolerance else 0.0
 
-    if math.isnan(delta_pct):
-        regressed = True  # the value is NaN: no comparison with it would ever fail
-    elif spec.direction == "lower_is_better":
-        regressed = delta_pct > spec.tolerance
+    if spec.direction == "lower_is_better":
+        regressed = not at_most(delta_pct, spec.tolerance)
     elif spec.direction == "higher_is_better":
-        regressed = delta_pct < -spec.tolerance
+        regressed = not at_most(-delta_pct, spec.tolerance)
     else:  # stable
-        regressed = abs(delta_pct) > spec.tolerance
+        regressed = not at_most(abs(delta_pct), spec.tolerance)
 
     return MetricCheck(
         name=spec.name, current=current, baseline=baseline,

@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { secText } from '../lib/format'
 import { useDialog } from '../lib/useDialog'
 
 interface Props {
@@ -77,7 +78,7 @@ export default function BookmarkDialog({ at, lastSec, topic, onSave, onClose }: 
           {' '}s from the bag&apos;s start{topic && <>, on <span style={{ color: '#58a6ff' }}>{topic}</span></>}
           {!inBag && (
             <div role="alert" style={{ color: '#f85149', marginTop: 6 }}>
-              Type a time from 0 {lastSec === null ? 's on' : `to ${lastSec.toFixed(3)} s`}.
+              Type a time from 0 {lastSec === null ? 's on' : `to ${secText(lastSec, 3)} s`}.
             </div>
           )}
         </div>

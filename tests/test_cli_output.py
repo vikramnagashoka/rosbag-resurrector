@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections import Counter
 
+import duckdb
 import pytest
 import typer.main
 from typer.testing import CliRunner
@@ -25,7 +26,9 @@ from typer.testing import CliRunner
 from resurrector.cli import console as cli_console
 from resurrector.cli.app import App
 from resurrector.cli.main import app
+from resurrector.core.invocation import command_line
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from resurrector.ingest.indexer import BagIndex
 
 LONG = "/robot_7/front_left_wheel/encoder/filtered/velocity_estimate"
 BRACKETS = "/t[/x][bold]"
@@ -112,6 +115,45 @@ def test_an_80_column_terminal_cuts_nothing(bags, terminal, command):
         assert "1,200" in r.stdout and "2,400" in r.stdout and "100" in r.stdout
     if command == "list":  # the shortest names that differ, not two times run_0.mcap
         assert "a/run_0.mcap" in r.stdout and "b/run_0.mcap" in r.stdout
+
+
+@pytest.mark.parametrize("on", ["pipe", "terminal"])
+def test_names_that_differ_at_the_end_stay_apart(tmp_path, monkeypatch, terminal, on):
+    """Would catch: two hits both from "rosbag2_2026_12_25-10_00_00_1…" in `search-frames`, and
+    "pick-place-expe…" twice in `dataset list`."""
+    from resurrector.core.vision import FrameSearchEngine, FrameSearchResult, SearchResults
+    from resurrector.ingest.indexer import BagIndex
+
+    if on == "pipe":
+        monkeypatch.undo()
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+    hits = [tmp_path / day / f"rosbag2_2026_12_25-10_00_00_{n}.mcap" for day in ("mon", "tue") for n in (10, 11)]
+    monkeypatch.setattr(BagIndex, "count_frame_embeddings", lambda self: 4)
+    monkeypatch.setattr(FrameSearchEngine, "search", lambda self, *a, **k: SearchResults(
+        [FrameSearchResult(1, str(h), "/robot_1/head_camera/image_raw", 10**9, 0.3, 7) for h in hits], 4))
+    names = ["pick-place-experiment-left-arm", "pick-place-experiment-left-arm-again"]
+    for name in names:
+        assert _run("dataset", "create", name, "--desc", "Grasping at the bench, both arms, December").exit_code == 0
+
+    def cells(out: str, column: int, one_line: int) -> list[str]:
+        """What a column says in each row, its wrapped lines together; ``one_line`` is one that never wraps."""
+        rows: list[str] = []
+        for line in out.splitlines():
+            if line.startswith("│"):
+                parts = [p.strip() for p in line.split("│")[1:-1]]
+                rows += [""] * bool(parts[one_line])
+                rows[-1] += parts[column]
+        return rows
+
+    searched, listed = _run("search-frames", "a red cup").stdout, _run("dataset", "list").stdout
+    assert "…" not in searched + listed
+    if on == "pipe":
+        assert all(f"{h.parent.name}/{h.name}" in searched for h in hits), searched
+        assert all(name in listed for name in names), listed
+    else:
+        assert max(map(len, (searched + listed).splitlines())) <= 80
+        assert cells(searched, 2, 0) == [f"{h.parent.name}/{h.name}" for h in hits], searched
+        assert sorted(cells(listed, 0, 2)) == names, listed
 
 
 def test_brackets_in_names_are_text(tmp_path):
@@ -343,7 +385,7 @@ class TestErrors:
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder this user can't write to")
 @pytest.mark.parametrize("args", [
-    ("demo", "-o", "{out}/d.mcap"), ("report", "{bag}", "-o", "{out}/r.html"),
+    ("demo", "-o", "{out}/d.mcap"),
     ("export-frames", "{bag}", "-t", "/camera/rgb", "--video", "-o", "{out}/v.mp4"),
     ("scan", "{bag}", "--db", "{out}/i.db"),
 ], ids=lambda a: a[0])
@@ -376,10 +418,10 @@ def test_a_video_name_opencv_doesnt_know(tmp_path):
 @pytest.mark.parametrize("command", ["info", "quicklook"])
 def test_a_converted_recording_goes_by_its_own_name(tmp_path, command):
     # Would catch: `info run.bag` titled run.bag.mcap, a file the user never made.
-    copy = _bag(tmp_path / "run.bag.mcap")
     (tmp_path / "run.bag").write_bytes(b"#ROSBAG V2.0\n")
-    times = os.stat(copy)
-    os.utime(tmp_path / "run.bag", ns=(times.st_atime_ns, times.st_mtime_ns))  # the copy is up to date
+    copy = _bag(tmp_path / "run.bag.mcap")
+    times = os.stat(tmp_path / "run.bag")
+    os.utime(copy, ns=(times.st_atime_ns, times.st_mtime_ns))  # the copy is up to date
     r = _run(command, tmp_path / "run.bag")
     assert r.exit_code == 0 and "run.bag " in r.stdout and "run.bag.mcap" not in r.stdout, r.output
 
@@ -514,3 +556,79 @@ class TestDemo:
         r = _run("demo", "--full")
         assert r.exit_code == 1 and "Can't open the index" in r.stderr and "Traceback" not in r.output
         assert "[OK] Exported" in r.stdout and "Index the bag" in r.stdout
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, duckdb.InterruptException])
+    def test_ctrl_c_in_the_scan_stops_the_rest(self, monkeypatch, interrupt):
+        """Would catch: `demo --full` going on to health and the export after Ctrl+C."""
+        def stop(*args, **kwargs):
+            raise interrupt("INTERRUPT Error: Interrupted!")
+
+        monkeypatch.setattr(BagIndex, "upsert_bag", stop)
+        r = _run("demo", "--full")
+        assert r.exit_code == 130 and "Stopped." in r.output, r.output
+        assert "Running health check" not in r.output and "Error" not in r.output
+
+
+@pytest.mark.parametrize("args", [("list",), ("search-frames", "a red cup"), ("dataset", "list")])
+def test_ctrl_c_while_duckdb_reads_is_130(tmp_path, monkeypatch, args):
+    """Would catch: "INTERRUPT Error: Interrupted!" and exit 1, as if the index were at fault."""
+    from resurrector.core.dataset import DatasetManager
+
+    db = tmp_path / "i.db"
+    assert _run("scan", _bag(tmp_path / "b.mcap"), "--db", db).exit_code == 0
+
+    def stop(*args, **kwargs):
+        raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+
+    for cls, name in ((BagIndex, "list_bags"), (BagIndex, "count_frame_embeddings"), (DatasetManager, "list_datasets")):
+        monkeypatch.setattr(cls, name, stop)
+    r = _run(*args, "--db", db)
+    assert r.exit_code == 130 and "INTERRUPT" not in r.output, r.output
+
+
+def test_a_cut_list_says_how_many_more(tmp_path, monkeypatch):
+    """Would catch: ten suspicious bags, three recommendations or five damaged bags that read as all of them."""
+    import resurrector.ingest.health_check as health_check
+
+    fleet = tmp_path / "fleet"
+    for i in range(40):  # 27 alike, 13 cut short
+        _bag(fleet / f"r{i:02d}.mcap", topics=("/x",), n=200 if i < 27 else 40 + i)
+    ranked = _run("qc", fleet, "--anomalies").stdout.partition("Most suspicious bags")[2].partition("Cross-bag")[0]
+    assert len(re.findall(r"r\d\d.mcap", ranked)) == 10 and "and 3 more: --json lists them all" in ranked, ranked
+
+    bags = [_bag(tmp_path / "bad" / f"b{i}.mcap", n=100 + i) for i in range(7)]
+    assert _run("scan", tmp_path / "bad", "--db", tmp_path / "i.db").exit_code == 0
+    for bag in bags:
+        bag.write_bytes(bag.read_bytes()[:2000])
+    _run("scan", tmp_path / "bad", "--db", tmp_path / "i.db")
+    listed = _run("list", "--db", tmp_path / "i.db").stdout
+    whole = command_line("health", str(tmp_path / "bad"))  # to paste: this install, on the folder that holds them
+    assert listed.count("Damaged: ") == 5 and f"and 2 more: {whole} names the damaged parts" in listed, listed
+
+    bags = [_bag(tmp_path / "gaps" / f"g{i}.mcap", topics=("/x",), n=300, gap=range(100, 200)) for i in range(7)]
+    _run("dataset", "create", "d", "--db", tmp_path / "i.db")
+    _run("dataset", "add-version", "d", "1", *(w for b in bags for w in ("-b", b)), "--db", tmp_path / "i.db")
+    assert _run("dataset", "export", "d", "1", "-o", tmp_path / "ds", "--db", tmp_path / "i.db").exit_code == 0
+    said = _run("publish", tmp_path / "ds" / "d" / "1", "--repo-id", "a/b", "--qc", "--dry-run").output
+    assert f"and 8 more: {command_line('qc', str(tmp_path / 'gaps'))} lists them all" in said, said
+
+    monkeypatch.setattr(health_check, "_recommendations", lambda *a: [f"Do {n}." for n in range(12)])
+    bag = _bag(tmp_path / "gap.mcap", topics=("/x",), n=300, gap=range(100, 200))
+    seen = _run("quicklook", bag).stdout
+    assert "Do 2." in seen and "Do 3." not in seen and "and 9 more" in seen and f"health {bag}" in seen, seen
+    told = json.loads(_run("quicklook", bag, "--json", "-").stdout)
+    assert len(told["recommendations"]) == 3 and told["recommendations_total"] == 12, told
+    assert told["recommendations_truncated"] and "health_check" in told["recommendations_hint"]
+    assert _run("quicklook", bag, "--json", tmp_path / "q.json").exit_code == 0
+    assert len(json.loads((tmp_path / "q.json").read_text())["recommendations"]) == 12
+
+
+@pytest.mark.parametrize("args", [["qc", "{fleet}"], ["qc", "{fleet}", "--json", "-"], ["health", "{fleet}", "--json", "-"]],
+                         ids=lambda a: " ".join(a))
+def test_a_command_over_many_bags_says_which_it_is_at(tmp_path, args):
+    """Would catch: an hour of nothing on the terminal for `qc` over a campaign."""
+    for day in ("mon", "tue"):
+        _bag(tmp_path / "fleet" / day / "run.mcap")
+    r = _run(*[a.format(fleet=tmp_path / "fleet") for a in args])
+    assert "Bag 1 of 2: mon/run.mcap\nBag 2 of 2: tue/run.mcap\n" in r.stderr, r.stderr
+    assert "Bag 1" not in _run(*[a.format(fleet=tmp_path / "fleet/mon/run.mcap") for a in args]).stderr

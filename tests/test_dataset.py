@@ -196,6 +196,11 @@ class TestMultiBagExport:
         b = generate_bag(tmp_dir / "other" / "run.mcap", BagConfig(duration_sec=2.0))
         return a, b
 
+    def test_a_recording_folder_keeps_its_whole_name(self):
+        """Would catch: 000_run_12 for the recording folder run_12.30."""
+        from resurrector.core.dataset import bag_folder_names
+        assert bag_folder_names([{"path": "/d/run_12.30"}, {"path": "/d/run_12.mcap"}]) == ["000_run_12.30", "001_run_12"]
+
     def test_each_bag_gets_its_own_folder(self, mgr, two_bags, tmp_dir):
         import polars as pl
         from resurrector.core.bag_frame import BagFrame
@@ -479,6 +484,77 @@ class TestVersionValidation:
         assert isinstance(exc.value, ValueError)
         assert mgr.get_dataset("ds")["versions"] == []
 
+    @pytest.mark.parametrize("body, why", [
+        ({"metadata": {"tags": "arm"}}, "tags must be a list of texts, not 'arm'"),
+        ({"metadata": {"tags": 5}}, "tags must be a list of texts, not 5"),
+        ({"metadata": {"tags": ["arm", 5]}}, "tags must be a list of texts"),
+        ({"metadata": {"license": 5}}, "license must be text, not 5"),
+        ({"metadata": {"task": ["pick"]}}, "task must be text"),
+        ({"topics": "/imu/data"}, "topics must be a list"),
+        ({"action_topics": "/imu/data"}, "topics must be a list"),
+        ({"bag_refs": [{"topics": "/imu/data"}]}, "topics must be a list"),
+        ({"bag_refs": []}, "has no bags"),
+        ({"sync_config": {"anchor": "/tf"}, "topics": ["/imu/data", "/joint_states"]}, "syncs to /tf, which isn't one"),
+    ], ids=lambda v: str(v)[:50] if isinstance(v, dict) else "")
+    @pytest.mark.parametrize("site", ["python", "dashboard"])
+    def test_what_no_export_can_use_is_refused(self, healthy_bag, tmp_dir, monkeypatch, site, body, why):
+        """Would catch: one tag stored as its letters, or a version stored whose every export fails."""
+        body = {"bag_refs": [{}], **body}
+        body["bag_refs"] = [{"path": str(healthy_bag), **ref} for ref in body["bag_refs"]]
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_dir / "index.db"))
+        mgr = DatasetManager()
+        mgr.create("ds")
+        if site == "python":
+            args = {**body, "bag_refs": [BagRef(**ref) for ref in body["bag_refs"]]}
+            for key, kind in (("metadata", DatasetMetadata), ("sync_config", SyncConfig)):
+                if key in args:
+                    args[key] = kind(**args[key])
+            with pytest.raises((TypeError, ValueError)) as e:
+                mgr.create_version("ds", "1", **args)
+            said = str(e.value)
+        else:
+            from fastapi.testclient import TestClient
+
+            from resurrector.dashboard.api import app
+
+            mgr.close()
+            r = TestClient(app).post("/api/datasets/ds/versions", json={"version": "1", **body})
+            assert r.status_code == 400, r.text
+            said = r.json()["detail"]
+            mgr = DatasetManager()
+        assert why in said
+        assert mgr.get_dataset("ds")["versions"] == []
+        mgr.close()
+
+    def test_a_field_that_is_null_is_one_not_given(self, mgr, healthy_bag, tmp_dir):
+        mgr.create("ds")
+        mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag))], topics=["/imu/data"],
+                           metadata=DatasetMetadata(license=None, tags=None, task=None))
+        assert "None" not in (mgr.export_version("ds", "1", tmp_dir) / "README.md").read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("fmt", ["parquet", "rlds"])
+    def test_what_older_versions_hold_still_exports(self, mgr, healthy_bag, tmp_dir, monkeypatch, fmt):
+        """Would catch: tags of `a, r, m`, and a crash for a number, in a version made before they were checked."""
+        import sys
+
+        from resurrector.core.publish import build_dataset_card
+        from tests.fixtures.rlds import fake_tensorflow
+
+        monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+        mgr.create("ds")
+        for tags in ("arm", 5):
+            version = f"v{tags}"
+            mgr.create_version("ds", version, [BagRef(path=str(healthy_bag))], topics=["/imu/data"], export_format=fmt)
+            mgr.conn.execute("UPDATE dataset_versions SET metadata_json = ? WHERE version = ?", [
+                json.dumps({"tags": tags, "task": 7, "description": 8, "citation": 9, "license": 10}), version])
+            out = mgr.export_version("ds", version, tmp_dir)
+            assert f"| Tags | {tags} |" in (out / "README.md").read_text(encoding="utf-8")
+            assert "- arm" in build_dataset_card(out, "me/ds") or tags == 5
+        _edit_config(mgr, lambda c: c.update(bag_refs=[]))
+        with pytest.raises(ValueError, match="has no bags"):
+            mgr.export_version("ds", version, tmp_dir / "none")
+        assert not (tmp_dir / "none").exists()
+
     def test_choices_come_from_the_exporter_and_sync_engine(self, mgr, healthy_bag):
         from resurrector.core.dataset import InvalidDatasetVersionError
         from resurrector.core.sync import SYNC_METHODS
@@ -704,16 +780,32 @@ class TestDashboardDatasetRoutes:
             "sync_config": {"method": "nearest", "tolerance_ms": tolerance}})
         assert r.status_code == 400 and "0 or more" in r.json()["detail"], r.text
 
-    def test_null_export_format_is_refused(self, client, healthy_bag):
-        # Would catch: "export_format": null stored, failing only at export,
-        # or refused with a 409 Conflict (InvalidDatasetVersionError is a
-        # ValueError, and the route answered every ValueError with 409).
+    @pytest.mark.parametrize("given, named", [
+        ({"downsample_hz": "5"}, "downsample rate"), ({"topics": 5}, "topics"), ({"action_topics": "/imu/data"}, "action_topics"),
+        ({"bag_refs": 5}, "bag_refs"), ({"bag_refs": [{}]}, "path"), ({"bag_refs": [{"pth": "a.mcap"}]}, "pth"),
+        ({"sync_config": 5}, "sync_config"), ({"sync_config": {"method": "nearest", "anchor": ""}}, "anchor"),
+        ({"metadata": 5}, "metadata"),
+    ])
+    def test_a_field_of_the_wrong_kind_is_named(self, client, healthy_bag, given, named):
+        # Would catch: "'int' object is not iterable", which names nothing the page sent.
+        client.post("/api/datasets", json={"name": "ds"})
+        r = client.post("/api/datasets/ds/versions", json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}], **given})
+        assert r.status_code == 400 and named in r.json()["detail"] and "object" not in r.json()["detail"], r.text
+
+    @pytest.mark.parametrize("given, status", [(None, 200), ("None", 400), ("", 400), (5, 400)])
+    def test_an_export_format_is_one_that_exists(self, client, healthy_bag, given, status):
+        # Would catch: "export_format": null stored as it is, failing only at
+        # export, and a wrong one answered with a 409 Conflict (InvalidDatasetVersionError
+        # is a ValueError, and the route answered every ValueError with 409).
         client.post("/api/datasets", json={"name": "ds"})
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}],
-                              "export_format": None})
-        assert r.status_code == 400, r.text
-        assert "Unknown export format 'None'" in r.json()["detail"]
+                              "export_format": given})
+        assert r.status_code == status, r.text
+        if status == 200:
+            assert client.get("/api/datasets/ds").json()["versions"][0]["export_format"] == "parquet"
+        else:
+            assert "Unknown export format" in r.json()["detail"]
 
     @pytest.mark.parametrize("field, value", [
         ("sync_config", {"method": "nearest", "tolerence_ms": 25}),
@@ -726,7 +818,8 @@ class TestDashboardDatasetRoutes:
         r = client.post("/api/datasets/ds/versions",
                         json={"version": "1.0", "bag_refs": [{"path": str(healthy_bag)}], field: value})
         assert r.status_code == 400, r.text
-        assert r.json()["detail"].startswith(f"Invalid {field}:")
+        assert r.json()["detail"].startswith("There's no 'toler" if field == "sync_config" else "There's no 'licence'")
+        assert "Did you mean" in r.json()["detail"]
         assert client.get("/api/datasets/ds").json()["versions"] == []
 
     def test_unknown_sync_method_is_a_400(self, client, healthy_bag):
@@ -850,6 +943,31 @@ class TestChangedBag:
             pass  # the byte can be one the reader trips on; the warning comes first
         assert "b.mcap was modified after version 1.0 of ds was made" in caplog.text
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows gives no change time")
+    @pytest.mark.parametrize("kind", ["file", "folder"])
+    def test_a_replacement_with_the_same_time_is_not_silent(self, mgr, tmp_dir, caplog, kind):
+        """Would catch: the same, when it brings the modification time too, as `cp -p` and rsync do."""
+        where = tmp_dir / ("run" if kind == "folder" else ".")
+        where.mkdir(exist_ok=True)
+        bag = generate_bag(where / "run_0.mcap", BagConfig(duration_sec=20.0))
+        if kind == "folder":
+            (where / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n"
+                                                 "  relative_file_paths:\n    - run_0.mcap\n")
+        mgr.create("ds")
+        mgr.create_version("ds", "1.0", [BagRef(path=str(where if kind == "folder" else bag), topics=["/imu/data"])])
+        mgr.export_version("ds", "1.0", tmp_dir / "out")
+        assert "after version" not in caplog.text
+        data = bytearray(bag.read_bytes())
+        data[2**20 + 5000] ^= 0xFF
+        was = bag.stat()
+        bag.write_bytes(data)
+        os.utime(bag, ns=(was.st_atime_ns, was.st_mtime_ns))
+        try:
+            mgr.export_version("ds", "1.0", tmp_dir / "out")
+        except Exception:
+            pass
+        assert "was copied there, renamed or tagged after version 1.0 of ds was made" in caplog.text
+
 
 class TestNegativeTime:
     @pytest.mark.parametrize("ref", [{"start_time": "-1s"}, {"start_time": -2, "end_time": -1}])
@@ -871,6 +989,41 @@ class TestRelativePath:
         (tmp_dir / "elsewhere").mkdir()
         monkeypatch.chdir(tmp_dir / "elsewhere")
         assert (mgr.export_version("ds", "1.0", tmp_dir / "out") / "imu_data.parquet").exists()
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "rlds"])
+def test_all_that_is_said_about_a_dataset_is_kept(mgr, healthy_bag, tmp_dir, monkeypatch, fmt):
+    """Would catch: a field of DatasetMetadata, such as the citation, that no file of the export has."""
+    import sys
+
+    from resurrector.core.publish import build_dataset_card
+    from tests.fixtures.rlds import fake_tensorflow
+
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+    said = {name: f"the {name} given" for name in vars(DatasetMetadata()) if name != "tags"}
+    mgr.create("ds")
+    mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag), topics=["/imu/data"])], export_format=fmt,
+                       metadata=DatasetMetadata(**said, tags=["arm", "a tag"]))
+    out = mgr.export_version("ds", "1", tmp_dir / "out")
+    readme, card = (out / "README.md").read_text(encoding="utf-8"), build_dataset_card(out, "me/ds")
+    for text in (readme, card):
+        assert [v for v in [*said.values(), "arm", "a tag"] if v not in text] == []
+    if fmt == "rlds":
+        info = json.loads((out / "dataset_info.json").read_text())
+        assert info["description"].startswith(said["description"] + "\n\nRecorded in ")
+        assert info["citation"] == said["citation"] and info["redistributionInfo"] == {"license": said["license"]}
+
+
+def test_a_bar_or_a_line_break_does_not_break_the_table(mgr, healthy_bag, tmp_dir):
+    """Would catch: `left | right` read as two cells, in the README or the card."""
+    from resurrector.core.publish import build_dataset_card
+
+    mgr.create("ds")
+    mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag), topics=["/imu/data"])],
+                       metadata=DatasetMetadata(task="left | right\nthen stop"))
+    out = mgr.export_version("ds", "1", tmp_dir / "out")
+    for text in ((out / "README.md").read_text(encoding="utf-8"), build_dataset_card(out, "me/ds")):
+        assert "| Task | left \\| right then stop |" in text
 
 
 class TestDescription:
@@ -912,10 +1065,46 @@ class TestTaskAndAction:
         assert seen["task"] == "pick up the cube" and seen["robot_type"] == "ur5" and seen["fps"] == 10
         assert seen["action_topics"] == ["/joint_states"]
 
-    def test_action_topics_of_a_table_are_said_to_do_nothing(self, mgr, healthy_bag, caplog):
+    @pytest.mark.parametrize("options, said", [
+        ("-f csv --action-topic /joint_states", "action_topics only applies to the lerobot and rlds formats"),
+        ("-t /imu/data --sync nearest", "sync needs two topics or more."),
+        ("-f lerobot --sync nearest", "sync doesn't apply to lerobot"),
+        ("-t /imu/data -t /joint_states --sync nearest", None),
+        ("-f csv --task pick", None),
+        ("-f rlds -t /imu/data --action-topic /joint_states --task pick --sync nearest", None),
+        ("-f lerobot -t /imu/data --action-topic /joint_states --task pick", None),
+    ])
+    def test_what_a_version_does_not_use_is_said(self, mgr, healthy_bag, caplog, options, said):
+        """Would catch: a sync, a task or an action that the export leaves out, taken without a word."""
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app
+
         mgr.create("ds")
-        mgr.create_version("ds", "1", [BagRef(path=str(healthy_bag))], action_topics=["/joint_states"])
-        assert "/joint_states does nothing here" in caplog.text
+        mgr.close()
+        r = CliRunner().invoke(app, ["dataset", "add-version", "ds", "1", "-b", str(healthy_bag),
+                                     "--db", str(mgr.db_path), *options.split()])
+        assert r.exit_code == 0, r.output
+        assert ("Not used in this version: " in caplog.text) == bool(said)
+        assert (said or "") in caplog.text
+        assert ("The task goes on its README and card: csv files have no place for it." in r.output) == (
+            options == "-f csv --task pick")
+
+    def test_a_bag_with_one_topic_beside_others_with_more(self, mgr, healthy_bag, tmp_dir, caplog):
+        """Would catch: 'Sync method: nearest' on the README of a table nothing was synced in."""
+        one, two = (BagRef(path=str(healthy_bag), topics=t) for t in (["/imu/data"], ["/imu/data", "/joint_states"]))
+        mgr.create("ds")
+        cards = {}
+        for version, refs in {"one": [one], "both": [one, two], "all": [two, two]}.items():
+            caplog.clear()
+            mgr.create_version("ds", version, refs, sync_config=SyncConfig("nearest"))
+            assert (f"there is one from {healthy_bag.name}" in caplog.text) == (version == "both")
+            out = mgr.export_version("ds", version, tmp_dir / "out")
+            cards[version] = (out / "README.md").read_text(encoding="utf-8")
+        assert "**Sync**: none" in cards["one"] and "Sync method" not in cards["one"]
+        assert "**Sync method**: `nearest`" in cards["both"]
+        assert f"**Not synced**, as there is only one topic from it: `{healthy_bag.name}`" in cards["both"]
+        assert "**Sync method**: `nearest`" in cards["all"] and "ot synced" not in cards["all"]
 
     def test_a_version_from_before_action_topics_exports(self, mgr, healthy_bag, tmp_dir):
         mgr.create("ds")
@@ -1018,11 +1207,12 @@ def test_a_version_made_meanwhile_by_another_process_is_kept(mgr, healthy_bag, m
     real = dataset._check_version_topics
 
     def slow(config):
-        real(config)
+        counts = real(config)
         monkeypatch.setattr(dataset, "_check_version_topics", real)
         other = DatasetManager(mgr.db_path)
         other.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/joint_states"])
         other.close()
+        return counts
 
     monkeypatch.setattr(dataset, "_check_version_topics", slow)
     with pytest.raises(DatasetExistsError):

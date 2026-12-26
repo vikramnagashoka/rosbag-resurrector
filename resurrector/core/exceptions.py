@@ -16,7 +16,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from resurrector.core.bag_text import sec_text
 from resurrector.core.invocation import command_line
+from resurrector.core.topic_names import comma_note
 
 
 class ResurrectorError(Exception):
@@ -58,7 +60,8 @@ class LargeTopicError(ResurrectorError):
             text = (
                 f"A {name} export holds at most {threshold:,} rows of a topic, and "
                 f"{topic_name} has {message_count:,} messages. Use format=\"parquet\" "
-                f"(--format parquet), which takes any number, or export a shorter time range."
+                f"(--format parquet of export and dataset add-version), which takes any number, or export "
+                f"a shorter time range."
             )
         else:
             text = (
@@ -188,6 +191,7 @@ class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
         self.message = (
             f"{noun} {names} {verb} not in {os.path.basename(os.fspath(bag))}, "
             f"so nothing was exported. Topics in it: {', '.join(self.available) or 'none'}."
+            f"{comma_note(self.missing, self.available)}"
         )
         super().__init__(self.message)
 
@@ -223,6 +227,11 @@ class BagNotFoundError(ResurrectorError, FileNotFoundError):
     def __init__(self, path: str | os.PathLike, what: str = "Bag file"):
         self.path = path
         super().__init__(f"{what} not found: {os.fspath(path)}")
+
+
+class NotABagError(ResurrectorError, ValueError):
+    """What is at a path isn't one bag that opens: a folder without a recording
+    or with several, or a file of another kind. The message says what to pass."""
 
 
 class BagEndingError(ResurrectorError, ValueError):
@@ -329,7 +338,8 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
             f"{what} doesn't fit in one RLDS episode: RLDS keeps an episode in one record, which can hold "
             f"{limit / 2**30:.3g} GB, and this one passed that by step {steps:,} ({columns} columns). "
             f"Nothing was written. Export fewer topics, a lower rate (downsample_hz, --downsample) or a shorter "
-            f"time range (--start, --end), or use format=\"parquet\" (--format parquet), which has no limit."
+            f"time range, or use format=\"parquet\" (--format parquet), which has no limit. The options are those "
+            f"of export and dataset add-version."
         )
 
 
@@ -428,12 +438,13 @@ class DecodeFailedError(ResurrectorError, ValueError):
     doesn't describe the data.
     """
 
-    def __init__(self, topic: str, message_type: str, error: str):
+    def __init__(self, topic: str, message_type: str, error: str, bag: str | os.PathLike):
         self.topic = topic
         self.message_type = message_type
         self.error = error
+        self.bag = bag
         super().__init__(
-            f"No message on {topic} could be decoded as {message_type} (the first: {error}). "
+            f"No message on {topic} in {os.path.basename(os.fspath(bag))} could be decoded as {message_type} (the first: {error}). "
             f"If its definition was loaded from .msg files, load the version it was recorded with, "
             f"or leave the topic out."
         )
@@ -485,7 +496,7 @@ class SyncOutOfOrderError(ResurrectorError):
         delta_ms = (prev_ts - regressing_ts) / 1e6
         super().__init__(
             f"Topic {topic_name!r} produced an out-of-order timestamp: "
-            f"{regressing_ts} after {prev_ts} ({delta_ms:.2f} ms backwards). "
+            f"{regressing_ts} after {prev_ts} ({sec_text(delta_ms)} ms backwards). "
             f"Pass out_of_order='reorder' (with max_lateness_ms=) to "
             f"tolerate, or 'warn_drop' to drop regressing samples."
         )
@@ -715,7 +726,7 @@ class InvalidTimeWindowError(ResurrectorError, ValueError):
         else:
             problem = f"The window {start_sec:g} to {end_sec:g} s isn't in the bag"
         super().__init__(
-            f"{problem}. Pick a window between 0 and {duration_sec:.3f} s, "
+            f"{problem}. Pick a window between 0 and {sec_text(duration_sec, 3)} s, "
             f"counted from the bag's first message."
         )
 
@@ -750,10 +761,14 @@ class PathNotAllowedError(ResurrectorError, ValueError):
         ``"traversal"`` (a ``..`` component), ``"invalid"`` (a null
         character, which no file name can have) or ``"outside_roots"``.
     allowed_roots : list
+    how : str
+        How to allow it as well, see
+        :func:`~resurrector.core.paths.how_to_allow`.
     """
 
-    def __init__(self, path: str, reason: str, allowed_roots: list | None = None):
+    def __init__(self, path: str, reason: str, allowed_roots: list | None = None, how: str = ""):
         self.path = path
+        self.how = how
         self.reason = reason
         self.allowed_roots = list(allowed_roots or [])
         if reason == "traversal":
@@ -765,7 +780,7 @@ class PathNotAllowedError(ResurrectorError, ValueError):
             message = (
                 f"Path '{path}' is outside the allowed roots. "
                 f"Currently allowed: {roots_str}. "
-                f"Set RESURRECTOR_ALLOWED_ROOTS (os.pathsep-separated) to broaden."
+                + (how or "RESURRECTOR_ALLOWED_ROOTS replaces that list")
             )
         super().__init__(message)
 
@@ -867,7 +882,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
                          f"choose one of: {', '.join(SYNC_METHODS)}.")
         for bag, topics, available in self.unknown_topics:
             parts.append(f"{os.path.basename(bag)} has no {', '.join(topics)}. "
-                         f"Topics in it: {', '.join(available) or 'none'}.")
+                         f"Topics in it: {', '.join(available) or 'none'}.{comma_note(topics, available)}")
         self.message = " ".join(parts)
         super().__init__(self.message)
 
@@ -1035,7 +1050,7 @@ class DamagedBagError(UnreadableBagError):
         self._explain(path)
 
     def _explain(self, path: str) -> None:
-        how, rest = "(--start and --end, or time_slice(start, end) in Python)", ""
+        how, rest = "(--start and --end of export and report, or time_slice(start, end) in Python)", ""
         if self.before or self.after:
             rest = (f" The rest of it still reads, with a time range that leaves {'those parts' if self.parts[1:] else 'that part'} "
                     f"out {how}." if self.all_parts else
@@ -1085,7 +1100,7 @@ class DamagedBagError(UnreadableBagError):
         why = "; ".join(self.reasons)
         if not (self.before or self.after):
             return f"all of its data is damaged ({why})."
-        named = [f"from {start:.3f} s to {end:.3f} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
+        named = [f"from {sec_text(start, 3)} s to {sec_text(end, 3)} s" for start, end in self.parts[:DAMAGED_PARTS_NAMED]]
         if more := len(self.parts) - len(named):
             named.append(f"in {more} more part{'s' if more > 1 else ''}")
         listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
@@ -1111,8 +1126,8 @@ class ImpossibleTimeError(UnreadableBagError):
         rest = (
             "No message comes before it, so the times have to be fixed where the bag was written."
             if before_sec is None else
-            f"The messages before it still read, with a time range that ends by {before_sec:.3f} s "
-            f"(--end {before_sec:.3f}, or time_slice(0, {before_sec:.3f}) in Python)."
+            f"The messages before it still read, with a time range that ends by {sec_text(before_sec, 3)} s "
+            f"(--end {sec_text(before_sec, 3)} of export and report, or time_slice(0, {sec_text(before_sec, 3)}) in Python)."
         )
         super().__init__(path, ValueError(f"log time {log_time_ns}"), (
             f"{topic} has a message at log time {log_time_ns} ns, past the year 2262, "

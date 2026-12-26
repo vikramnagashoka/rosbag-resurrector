@@ -7,6 +7,7 @@ none at all.
 """
 
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from resurrector.core import output_folder
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import EarlierExportError
 from resurrector.demo.sample_bag import BagConfig, generate_bag
+from tests.test_ros1 import write_ros1_mcap
 
 zarr = pytest.importorskip("zarr")
 V3 = not hasattr(zarr, "DirectoryStore")
@@ -179,3 +181,43 @@ def test_labels_for_the_rows_of_another_recording(bags, tmp_path, caplog):
     _export(bags[1], tmp_path, overwrite=True)
     assert "The rows of imu_data.zarr are other ones now (it held an export of run1.mcap)" in caplog.text
     assert _arrays(store)["label"] == bags[0][IMU].message_count < _arrays(store)["timestamp_ns"]
+
+
+@pytest.fixture(scope="module")
+def ros1_bag(tmp_path_factory):
+    """A message whose fields differ only in case, as ROS 1 allows."""
+    path = tmp_path_factory.mktemp("ros1") / "calib.mcap"
+    points = "float32 T\nfloat64 t\nstring S\nstring s\nfloat64 u\n"
+    rows = [struct.pack("<fdIcIcd", i, 100 + i, 1, b"a", 1, b"b", i) for i in range(8)]
+    write_ros1_mcap(path, {"/calib": ("my_msgs/Calib", points, rows),
+                           "/other": ("my_msgs/Calib", points, rows[:4])})
+    return BagFrame(path)
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_fields_that_differ_only_in_case(ros1_bag, tmp_path, zarr_format, caplog, sync):
+    """Would catch: T and t sharing one folder on macOS and Windows, and T
+    reading back as t, or not at all, with no word about it."""
+    ros1_bag.export(["/calib", "/other"], format="zarr", output=tmp_path, sync=sync)
+    root = zarr.open_group(str(tmp_path / ("synced.zarr" if sync else "calib.zarr")), mode="r")
+    pre = "calib__" if sync else ""
+    assert list(root[f"{pre}T"][:]) == [*range(8)] and list(root[f"{pre}t_2"][:]) == [*range(100, 108)]
+    assert set(root[f"{pre}S"][:]) == {"a"} and set(root[f"{pre}s_2"][:]) == {"b"}
+    assert root[f"{pre}t_2"].attrs["column"] == f"{pre}t" and "column" not in root[f"{pre}T"].attrs
+    names = [n.casefold() for n, _ in root.arrays()]
+    assert len(names) == len(set(names)) == (11 if sync else 6)
+    assert f"{pre}t is in the array {pre}t_2" in caplog.text
+
+
+def test_a_column_that_fails_beside_one_of_the_same_letters(tmp_path, zarr_format, monkeypatch):
+    """Would catch: the array that was written being removed for the one that wasn't."""
+    from resurrector.core import export
+
+    def columns(chunks, append):
+        append("T", np.array([1.0, 2.0]), False)
+        append("t", np.array([3.0]), False)
+        return 2, [export.ExportColumnFailure("t", "ValueError", "no")]
+    monkeypatch.setattr(export, "_write_numpy_columns", columns)
+    with pytest.raises(export.ExportError):
+        export._stream_zarr([], tmp_path, "x")
+    assert _arrays(tmp_path / "x.zarr") == {"T": 2}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,8 @@ from unittest.mock import patch
 
 import pytest
 
+from mcap.writer import Writer
+
 from resurrector import BagFrame
 from resurrector.agent import tools
 from resurrector.ingest import convert
@@ -27,6 +30,7 @@ from resurrector.ingest.convert import (
     convert_to_mcap,
     needs_conversion,
 )
+from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
 from tests.fixtures.generate_test_bags import BagConfig, generate_bag
 
@@ -65,7 +69,7 @@ class TestConvertToMcap:
 
     def test_missing_converter_says_what_to_install(self, tmp_path, monkeypatch):
         bag = tmp_path / "legacy.bag"
-        bag.write_bytes(b"x")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
         monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # import raises ImportError
         with patch("resurrector.ingest.convert.shutil.which", return_value=None):
             with pytest.raises(ConversionError) as exc:
@@ -76,7 +80,7 @@ class TestConvertToMcap:
 
     def test_converter_failure_surfaced(self, tmp_path):
         bag = tmp_path / "legacy.bag"
-        bag.write_bytes(b"x")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
 
         class FakeResult:
             returncode = 1
@@ -161,6 +165,7 @@ def db3_folder(root: Path, *files: str) -> Path:
 
 def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
     """A small rosbag2 folder: as ROS 2 Iron writes it, or as Humble does, without definitions."""
+    pytest.importorskip("rosbags")
     from rosbags.rosbag2 import StoragePlugin, Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -176,6 +181,24 @@ def recorded_db3(bag: Path, holds_definitions: bool) -> Path:
             db.execute("UPDATE schema SET schema_version = 3, ros_distro = 'humble'")
             db.commit()
     return bag
+
+
+def recorded_ros1(path: Path, n: int, sec: int = 1_700_000_000, chunk: int = 1 << 20) -> Path:
+    """A ``.bag`` with ``n`` messages from ``sec`` on, at 100 Hz."""
+    pytest.importorskip("rosbags")
+    from rosbags.rosbag1 import Writer
+    from rosbags.typesys import Stores, get_typestore
+
+    store = get_typestore(Stores.ROS1_NOETIC)
+    float64 = store.types["std_msgs/msg/Float64"]
+    path.unlink(missing_ok=True)
+    with Writer(path) as writer:
+        writer.chunk_threshold = chunk
+        topics = [writer.add_connection(t, float64.__msgtype__, typestore=store) for t in ("/v", "/w")]
+        for i in range(n):
+            message = store.serialize_ros1(float64(sec % 100 + i / 100), float64.__msgtype__)
+            writer.write(topics[i % 3 == 0], sec * 10**9 + i * 10**7, message)
+    return path
 
 
 def _empty_db(path: Path) -> Path:
@@ -297,12 +320,17 @@ class TestRos2:
         with pytest.raises(ConversionError) as e:
             BagFrame(path).metadata
         [first, *commands] = e.value.why.splitlines()
-        assert len(commands) == (1 if holds_definitions else 2)
+        assert len(commands) == (2 if holds_definitions else 3)
         assert ("--src-typestore ros2_humble" in commands[0]) is not holds_definitions
         done = subprocess.run(commands[0], shell=True, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
         copy = first.partition("then open ")[2].rstrip(":")
         assert BagFrame(copy)["/v"].to_polars()["data"].to_list() == [0.0, 0.5, 1.0]
+        # A folder that's there already, a failed first try's too, stops it.
+        assert commands[1] == f"If it stops with an error, delete {copy} before you run it again."
+        assert subprocess.run(commands[0], shell=True, capture_output=True).returncode != 0
+        shutil.rmtree(copy)
+        assert subprocess.run(commands[0], shell=True, capture_output=True).returncode == 0
 
     @pytest.mark.parametrize("version", [None, "0.10.9"])
     def test_without_rosbags_the_install_line_comes_first(self, folder, converter, monkeypatch, tmp_path, version):
@@ -360,6 +388,49 @@ class TestRos2:
             BagFrame(bag).metadata
         assert contents(bag) == before
 
+    @pytest.mark.parametrize(("name", "data", "told"), [
+        ("run.db3", b"", "is empty (0 bytes)."),
+        ("run.db3", b"hello", "isn't an SQLite database, as a .db3 recording is"),
+        ("other.bag", b"", "is empty (0 bytes)."),
+        ("other.bag", b"hello", "isn't a ROS 1 bag"),
+    ])
+    @pytest.mark.parametrize("has_tools", [False, True])
+    def test_a_file_that_is_no_recording_needs_no_converter(
+            self, folder, converter, tmp_path, monkeypatch, name, data, told, has_tools):
+        """Would have caught: "install ROS 2 or rosbags" for a file that neither can read."""
+        from typer.testing import CliRunner
+
+        from resurrector.bridge.server import create_bridge_app
+        from resurrector.cli.main import app
+
+        if has_tools:
+            converter.install("mcap", FAKE_MCAP)
+            converter.install("ros2", FAKE_ROS2)
+        bag = folder / name
+        bag.write_bytes(data)
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        monkeypatch.setenv("RESURRECTOR_HOME", str(tmp_path / "home"))
+        before = contents(folder)
+
+        def said(*args):
+            return CliRunner().invoke(app, [*args, str(bag)], env={"COLUMNS": "400", "NO_COLOR": "1"}).output
+
+        with pytest.raises(ConversionError) as opened:
+            BagFrame(bag).metadata
+        with pytest.raises(ConversionError) as bridged:
+            create_bridge_app(BagFrame(bag))
+        tool = tools.call("health_check", {"bag": str(bag)}, tools.make_context(tmp_path / "out"))
+        answers = {"python": str(opened.value), "bridge": str(bridged.value), "agent": tool["error"]["message"],
+                   "info": said("info"), "health": said("health"), "scan": said("scan")}
+        assert {who: told in text and "nstall" not in text for who, text in answers.items()} == dict.fromkeys(answers, True), answers
+        assert contents(folder) == before
+
+    def test_a_folder_with_an_empty_part_names_the_part(self, folder, converter):
+        bag = db3_folder(folder, "trip_0.db3", "trip_1.db3")
+        (bag / "trip_1.db3").write_bytes(b"")
+        with pytest.raises(ConversionError, match=r"trip_1.db3 is empty \(0 bytes\)\.$"):
+            BagFrame(bag).metadata
+
     def test_a_ros2_that_crashes(self, folder, converter):
         """Would have caught: "failed: [INFO] Opened database", all it said before the crash."""
         converter.install("ros2", "", exit_code=139, says="[INFO] [1.2] [rosbag2_storage]: Opened database")
@@ -378,6 +449,60 @@ class TestRos2:
         bag = db3_folder(folder, "trip_0.db3")
         (folder / "trip.db3.mcap").write_bytes(converter.sample.read_bytes())  # newer, not the same time
         assert BagFrame(bag).message_count
+
+
+class TestReplacedRecording:
+    """Would catch: a recording moved into the place of another opening as the
+    old one's MCAP copy, because it was recorded before that copy was made."""
+
+    @pytest.mark.parametrize("new", [(50, 1_700_000_000), (100, 1_700_000_001), (0, 0), (99, 1_700_000_000)],
+                             ids=["shorter", "later", "empty", "one message less"])
+    def test_an_older_bag_beside_mcap_converts_copy(self, tmp_path, monkeypatch, new):
+        monkeypatch.setenv("PATH", str(tmp_path))  # the [ros1] extra converts
+        bag, copy = recorded_ros1(tmp_path / "run.bag", 100), tmp_path / "run.mcap"
+        convert_to_mcap(bag, copy)
+        os.utime(copy)
+        assert parse_bag(bag).path == copy and [f.path.name for f in scan_path(tmp_path)] == ["run.bag"]
+        recorded_ros1(bag, *new)
+        os.utime(bag, (1_600_000_000, 1_600_000_000))
+        assert parse_bag(bag).path.name == "run.bag.mcap"
+        assert [f.path.name for f in scan_path(tmp_path)] == ["run.bag", "run.mcap"]
+        assert parse_bag(bag).get_metadata().message_count == new[0]
+
+    @pytest.mark.parametrize("record", [recorded_ros1, lambda bag, n: recorded_db3(bag, True)], ids=["bag", "db3"])
+    def test_a_copy_that_came_with_another_recording(self, tmp_path, monkeypatch, caplog, record):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        bag = record(tmp_path / ("run.bag" if record is recorded_ros1 else "run"), 3)
+        monkeypatch.setitem(sys.modules, "rosbags.rosbag1", None)  # no converter here
+        copy = convert.converted_path(bag)
+        for start, opens in ((1_700_000_000, True), (1_700_000_005, False)):
+            with open(copy, "wb") as f:
+                w = Writer(f)
+                w.start()
+                channel = w.register_channel("/v", "cdr", w.register_schema("std_msgs/msg/Float64", "ros2msg", b"float64 data"))
+                for i in range(3):
+                    t = start * 10**9 + i * (10**7 if record is recorded_ros1 else 10**8)
+                    w.add_message(channel, t, b"\0\1\0\0" + bytes(8), t)
+                w.finish()
+            if opens:
+                assert parse_bag(bag).path == copy
+            else:
+                with pytest.raises(ConversionError):
+                    parse_bag(bag)
+        assert f"{copy.name} holds another recording than {bag.name}" in caplog.text
+
+    @pytest.mark.parametrize("n, chunk", [(0, 100), (1, 100), (1000, 100), (1000, 1 << 20)])
+    def test_the_index_of_a_bag_is_read_as_rosbags_reads_it(self, tmp_path, n, chunk):
+        pytest.importorskip("rosbags")
+        from rosbags.rosbag1 import Reader
+
+        bag = recorded_ros1(tmp_path / "run.bag", n, chunk=chunk)
+        with Reader(bag) as reader:
+            times = [t for _, t, _ in reader.messages()]
+        assert convert._ros1_index(bag) == (n, min(times, default=0), max(times, default=0))
+        cut = tmp_path / "cut.bag"
+        cut.write_bytes(bag.read_bytes()[:-30])
+        assert convert._ros1_index(cut) is None
 
 
 class TestAgentTools:

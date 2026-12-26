@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from contextvars import ContextVar
 from typing import Callable, Iterable
 
@@ -30,10 +30,49 @@ def each_clash_once() -> Iterator[None]:
         _said.reset(token)
 
 
+def topic_list(topics: Iterable[str] | None, name: str = "topics", may_be_empty: bool = False) -> list[str] | None:
+    """What a caller gave as ``topics``, as a list, or None for every topic. Any collection of names is
+    fine: a set, a dict's keys, a NumPy array, a Polars column, a generator.
+
+    Raises:
+        TypeError: It is one name, which would be read as its letters, or holds something else than names.
+        ValueError: It is empty: only None is every topic.
+    """
+    if topics is None:
+        return None
+    if isinstance(topics, str):
+        raise TypeError(f"{name} must be a list of topic names, not one string: pass [{topics!r}].")
+    try:
+        names = list(topics)
+    except TypeError:
+        names = [None]
+    if not all(isinstance(t, str) for t in names):
+        raise TypeError(f"{name} must be a list of topic names, not {topics!r}.")
+    if not names and not may_be_empty:
+        raise ValueError("No topics selected. Name at least one, or leave topics out for all of them.")
+    return [str(t) for t in names]  # not NumPy's text, which json can't write
+
+
+def comma_note(missing: Iterable[str], available: Container[str]) -> str:
+    """What to add when a topic the bag doesn't have is several of its topics with commas between them."""
+    joined = any("," in t and all(name.strip() in available for name in t.split(",")) for t in missing)
+    return " Give each topic on its own, not joined with commas." if joined else ""
+
+
 def safe_name(topic: str) -> str:
     """``/imu/data`` -> ``imu_data``. For one topic on its own; use
     :func:`safe_names` when several topics share a table or a folder."""
     return topic.lstrip("/").replace("/", "_")
+
+
+def free_name(name: str, taken: Container[str]) -> str:
+    """``name``, or ``name_2``, ``name_3``, ... if it is in ``taken``, which are
+    casefolded: names that differ only in case are one file on macOS and Windows."""
+    free, n = name, 1
+    while free.casefold() in taken:
+        n += 1
+        free = f"{name}_{n}"
+    return free
 
 
 def safe_names(
@@ -62,19 +101,14 @@ def safe_names(
     """
     topics = list(dict.fromkeys(topics))
     names = {t: n if (n := flatten(t)).strip(".") else "topic" for t in topics}
-    key = str.casefold
     wanted: dict[str, list[str]] = {}
     for topic in sorted(topics):
-        wanted.setdefault(key(names[topic]), []).append(topic)
+        wanted.setdefault(names[topic].casefold(), []).append(topic)
     taken = set(wanted)
     for clashing in wanted.values():
-        n = 1
         for topic in clashing[1:]:
-            n += 1
-            while key(f"{names[topic]}_{n}") in taken:  # a topic is called that
-                n += 1
-            names[topic] = f"{names[topic]}_{n}"
-            taken.add(key(names[topic]))
+            names[topic] = free_name(names[topic], taken)
+            taken.add(names[topic].casefold())
         if len(clashing) > 1 and not quiet:
             named, said = ", ".join(f"{t} -> {names[t]}" for t in clashing), _said.get()
             if said is not None:
@@ -86,11 +120,11 @@ def safe_names(
     return names
 
 
-def renamed(topics: Iterable[str]) -> dict[str, str]:
+def renamed(topics: Iterable[str], flatten: Callable[[str], str] = safe_name) -> dict[str, str]:
     """:func:`safe_names` of all ``topics`` if it changed any one's plain
     name, else ``{}``: what a result has to say about its names."""
-    names = safe_names(topics, quiet=True)
-    return names if any(name != safe_name(t) for t, name in names.items()) else {}
+    names = safe_names(topics, flatten=flatten, quiet=True)
+    return names if any(name != flatten(t) for t, name in names.items()) else {}
 
 
 def topic_of_column(column: str, names: dict[str, str]) -> str | None:

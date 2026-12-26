@@ -18,9 +18,9 @@ async function openNotebook(page: Page) {
 
 // Type a command into the bar and run it; returns the cell it adds.
 async function run(page: Page, command: string): Promise<Locator> {
-  const cells = page.locator('.nb-cell')
+  const cells = page.locator('.nb-cell'), input = page.locator('.nb-cmd-input')
+  await expect(input).toBeVisible()
   const before = await cells.count()
-  const input = page.locator('.nb-cmd-input')
   await input.fill(command)
   await input.press('Enter')
   await expect(cells).toHaveCount(before + 1)
@@ -331,7 +331,7 @@ test.describe('notebook: around the cells', () => {
 
     await page.goto('/n/nb-bag-9003')
     await expect(page.locator('.nb-health-pill')).toHaveText('NOT SCORED')
-    expect(await dots('.nb-list-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-list-item')).toEqual(expected)
     await page.getByRole('button', { name: /silent/ }).click()
     await expect(page.locator('.nb-health-pill')).toHaveText('EMPTY')
     await expect(page.locator('.nb-health-pill')).toHaveAttribute('title', titles[3])
@@ -339,7 +339,7 @@ test.describe('notebook: around the cells', () => {
     await page.locator('.nb-new-btn').click()
     await page.getByRole('menuitem', { name: /New notebook/ }).click()
     await expect(page.locator('.nb-bagpick-item')).toHaveCount(4)
-    expect(await dots('.nb-bagpick-item')).toEqual(expected)
+    await expect.poll(() => dots('.nb-bagpick-item')).toEqual(expected)
 
     await page.goto('/n/library')
     await expect(page.locator('.nb-lib-badge')).toHaveText(['98', '40', 'NOT SCORED', 'EMPTY'])
@@ -485,6 +485,25 @@ test.describe('notebook: the command bar', () => {
     await expect(page.locator('.nb-cell-cmd')).toHaveText(picked)
   })
 
+  test('an argument is used or refused, never left out', async ({ page }) => {
+    // Would catch: .derivative(column="orientation.y") drawing the first
+    // field, and .plot(column="data") every field.
+    await openNotebook(page)
+    const cell = await run(page, 'bf["/spiky"].low_pass(alpha=0.25, column="data")')
+    await expect(cell.locator('.nb-cell-cmd')).toHaveText('bf["/spiky"].low_pass("data", alpha=0.25)')
+    const input = page.locator('.nb-cmd-input')
+    for (const [command, says] of [
+      ['bf["/spiky"].plot(column="data")', 'plot() takes no arguments here.'],
+      ['bf["/spiky"].low_pass("data", window=5)', 'This notebook supports column and alpha for low_pass.'],
+      ['bf["/spiky"].derivative("data", column="data")', 'Give each derivative argument only once.'],
+    ]) {
+      await input.fill(command)
+      await expect(page.locator('.nb-palette')).toContainText(says)
+      await input.press('Enter')
+      await expect(page.locator('.nb-cell')).toHaveCount(1)
+    }
+  })
+
   test('query: an aggregate is one value, a mistake is a sentence', async ({ page }) => {
     // Would catch: pl.col("data").mean() answered with a 500, and Polars
     // internals on screen.
@@ -603,7 +622,7 @@ test.describe('classic Explorer', () => {
     await expect.poll(async () => Math.abs((await drawn())[0] - a)).toBeLessThan(0.05)
     expect(Math.abs((await drawn())[1] - b)).toBeLessThan(0.05)
 
-    const again = page.waitForResponse(r => /topics\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
+    const again = page.waitForResponse(r => /topics\/\/ramp\?/.test(r.url()) && !r.url().includes(`start_sec=${a}&`))
     await dragOver(page, plotArea(page), 0.25, 0.75)
     const { series } = await (await again).json()
     // /ramp's value is its time: 10.5 to 11.5.
@@ -679,6 +698,50 @@ test.describe('classic Explorer', () => {
     expect(from).toBeLessThan(t)
     expect(to).toBeGreaterThan(t)
     await page.getByRole('button', { name: 'Delete bookmark halfway', exact: true }).click()
+  })
+
+  test('a zoom in value stays when a bookmark is added, until the whole topic is back', async ({ page }) => {
+    // Would catch: a chart that jumps out again for the bookmark's line, or
+    // for more points of the stretch zoomed to; and one that stays zoomed in.
+    const values = () => page.locator('div:not([role=region]) > .js-plotly-plot')
+      .evaluate((el: any) => el._fullLayout.yaxis.range.map((v: number) => Math.round(v * 10)) as number[])
+    const drag = async (x: [number, number]) => {
+      const box = (await plotArea(page).boundingBox())!
+      await page.mouse.move(box.x + box.width * x[0], box.y + box.height * 0.4)
+      await page.mouse.down()
+      await page.mouse.move(box.x + box.width * x[1], box.y + box.height * 0.6, { steps: 8 })
+      await page.mouse.up()
+    }
+    await plot(page, '/ramp')
+    const whole = await values()
+    await drag([0.5, 0.5])   // up and down only
+    await expect.poll(values).not.toEqual(whole)
+    const near = await values()
+    expect(near[1] - near[0]).toBeLessThan((whole[1] - whole[0]) / 4)
+
+    await page.getByRole('button', { name: /Add bookmark/ }).first().click()
+    const dialog = page.getByRole('dialog', { name: 'Add bookmark' })
+    await dialog.getByLabel('Time (sec)').fill('10')
+    await dialog.getByLabel('Note').fill('kept near')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    const remove = page.getByRole('button', { name: 'Delete bookmark kept near', exact: true })
+    await expect(remove).toBeVisible()
+    await page.waitForTimeout(300)
+    expect(await values()).toEqual(near)
+
+    const more = page.waitForResponse(/topics\/\/ramp\?.*start_sec=/)
+    await drag([0.45, 0.55])
+    await more
+    await expect(zoomed(page)).toBeVisible()
+    await page.waitForTimeout(300)
+    const nearer = await values()
+    expect(nearer[1] - nearer[0]).toBeLessThan((near[1] - near[0]) / 4)
+
+    const box = (await plotArea(page).boundingBox())!
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+    await expect(zoomed(page)).toHaveCount(0)
+    await expect.poll(values).toEqual(whole)
+    await remove.click()
   })
 
   test('a bookmark by key at the pointer, and by button at a typed time', async ({ page }) => {
@@ -867,7 +930,7 @@ test.describe('classic Explorer', () => {
     const reason = 'Topic \'/gizmo\' has no decoder for acme_msgs/msg/Gizmo.'
     await page.route(/\/decoders$/, r => r.fulfill({ json: {
       undecodable: [{ topic: '/gizmo', message_type: 'acme_msgs/msg/Gizmo', reason: 'no .msg' }], loaded_paths: [] } }))
-    await page.route(/\/topics\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
+    await page.route(/\/topics\/\/gizmo\?/, r => r.fulfill({ status: 422, json: { detail: reason } }))
     await page.goto(`/classic/bag/${id}`)
     const rows = page.getByRole('button', { name: /msgs/ })
     await expect(rows.first()).toBeVisible()

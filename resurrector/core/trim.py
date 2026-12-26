@@ -7,7 +7,8 @@ dashboard's brush-to-trim UX.
 For MCAP output the original schemas, channels, and message bytes are
 preserved byte-for-byte — this is critical because the trimmed file
 needs to be re-openable by any MCAP-aware tool (PlotJuggler, Foxglove,
-ros2 bag) without quirks.
+ros2 bag) without quirks. Its attachments (a calibration file) and metadata
+records come along too, whatever the window and topics.
 
 It is what a recording started at the window's start would hold, and that
 includes messages published before: a latched topic (``/tf_static``,
@@ -21,21 +22,33 @@ For other formats (Parquet, CSV, MP4) we delegate to the existing
 
 from __future__ import annotations
 
+import io
 import logging
 import os
-import re
+import struct
+import zlib
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Iterable, Iterator
 
-from resurrector.core.exceptions import DamagedBagError, EmptyExportError, TopicNotFoundError, bag_problem
+from mcap.data_stream import ReadDataStream
+from mcap.opcode import Opcode
+from mcap.records import Attachment, Metadata
+from mcap.stream_reader import MAGIC_SIZE
+
+from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
+from resurrector.core.topic_names import topic_list
+from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest import fast_mcap
-from resurrector.ingest.parser import _mcap_messages, _reader, _summary, _to_cdr, parse_bag
+from resurrector.ingest.latched import is_latched
+from resurrector.ingest.parser import _mcap_messages, _reader, parse_bag
 from resurrector.ingest.scanner import check_mcap_name
 
 logger = logging.getLogger("resurrector.core.trim")
+
+_RECORD_HEAD = struct.Struct("<BQ")  # opcode, length
 
 
 SUPPORTED_FORMATS = {"mcap", "parquet", "csv", "hdf5", "numpy", "zarr", "mp4"}
@@ -43,23 +56,6 @@ _TABLE_ENDINGS = {
     "parquet": {".parquet"}, "csv": {".csv"}, "hdf5": {".h5", ".hdf5"}, "numpy": {".npz"}, "zarr": {".zarr"},
 }
 _FILE_ENDINGS = {".mcap", ".mp4"}.union(*_TABLE_ENDINGS.values())
-
-
-# rosbag2 writes the publishers' QoS as YAML: durability 1 up to Humble, by name since.
-_TRANSIENT_LOCAL = re.compile(r"durability:\s*(?:1|transient_local)\b")
-
-
-def _is_latched(channel) -> bool:
-    """Whether a late subscriber gets this topic's latest message: ROS 2's
-    transient local durability, ROS 1's latching. The log topics have it too,
-    but an old log line isn't state."""
-    if channel.topic in ("/rosout", "/rosout_agg"):
-        return False
-    return (
-        channel.topic.endswith("/tf_static")
-        or channel.metadata.get("latching") == "1"
-        or _TRANSIENT_LOCAL.search(channel.metadata.get("offered_qos_profiles", "")) is not None
-    )
 
 
 def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
@@ -73,28 +69,65 @@ def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
         yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
 
 
-def _latched_before(f, reader, summary, channel_ids: list[int], start_ns: int) -> list[fast_mcap.RawMessage]:
-    """The messages that latched topics still offered at ``start_ns``, oldest first.
+def _attached(f, summary) -> Iterator[tuple[int, bytes]]:
+    """``(opcode, bytes)`` of each attachment and metadata record of the file."""
+    stats, index = summary.statistics, [*summary.attachment_indexes, *summary.metadata_indexes]
+    offsets: Iterable[int] = (i.offset for i in index)
+    if stats is None or stats.attachment_count + stats.metadata_count > len(index):  # a writer may leave these out
+        offsets = _record_offsets(f)
+    for offset in offsets:
+        f.seek(offset)
+        opcode, length = _RECORD_HEAD.unpack(f.read(_RECORD_HEAD.size))
+        if opcode in (Opcode.ATTACHMENT, Opcode.METADATA):
+            yield opcode, f.read(length)
 
-    One per channel, except on ``/tf_static``: every node with a static
-    transform publishes there, so the latest message for each child frame.
-    """
-    from resurrector.core.scene import parse_tf_message
 
-    decoded = _summary(f, reader).channels  # where a ROS 1 channel knows its CDR form
-    latest: dict[Any, tuple[int, fast_mcap.RawMessage]] = {}  # and its position
-    try:
-        for n, m in enumerate(_messages(f, reader, summary, channel_ids, None, start_ns)):
-            keys: list[Any] = []
-            if summary.channels[m.channel_id].topic.endswith("/tf_static"):
-                to_cdr = _to_cdr(decoded[m.channel_id])
-                cdr = m.data if to_cdr is None else to_cdr(m.data)
-                keys = [(summary.channels[m.channel_id].topic, tf.child_frame)
-                        for tf in parse_tf_message(cdr, is_static=True)]
-            latest.update(dict.fromkeys(keys or [m.channel_id], (n, m)))
-    except DamagedBagError as e:
-        logger.warning("Latched messages from before the trim may be missing or old: %s", bag_problem(e))
-    return [m for _, m in sorted(dict(latest.values()).items())]
+def _record_offsets(f) -> Iterator[int]:
+    """Where each record before the file's summary starts."""
+    at = MAGIC_SIZE
+    while True:
+        f.seek(at)
+        head = f.read(_RECORD_HEAD.size)
+        if len(head) < _RECORD_HEAD.size:
+            return
+        opcode, length = _RECORD_HEAD.unpack(head)
+        if opcode in (Opcode.DATA_END, Opcode.FOOTER):
+            return
+        yield at
+        at += len(head) + length
+
+
+def _copy_attached(f, summary, writer, name: str) -> None:
+    """The file's attachments, one in memory at a time, and its metadata
+    records. Not rosbag2's own record: it has the counts and the length of
+    the whole recording, which ``ros2 bag info`` would show for the clip."""
+    damaged = 0
+    for opcode, data in _attached(f, summary):
+        crc = int.from_bytes(data[-4:], "little") if opcode == Opcode.ATTACHMENT else 0
+        try:
+            if crc and zlib.crc32(data[:-4]) != crc:
+                raise ValueError("its checksum doesn't match")
+            record = (Attachment if opcode == Opcode.ATTACHMENT else Metadata).read(ReadDataStream(io.BytesIO(data)))
+        except Exception:  # the mcap library has no one error for a record that doesn't parse
+            damaged += 1
+            continue
+        if isinstance(record, Attachment):
+            writer.add_attachment(record.create_time, record.log_time, record.name, record.media_type, record.data)
+        elif record.name != "rosbag2":
+            writer.add_metadata(record.name, record.metadata)
+    if damaged:
+        logger.warning("%s doesn't have %s of the recording: damaged there.",
+                       name, "an attachment or metadata record" if damaged == 1 else
+                       f"{damaged} attachments or metadata records")
+
+
+def _checked_range(start_sec: float, end_sec: float) -> tuple[float, float]:
+    start_sec, end_sec = number("start_sec", start_sec, None), number("end_sec", end_sec, None)
+    if end_sec <= start_sec:
+        raise ValueError(
+            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
+        )
+    return start_sec, end_sec
 
 
 def trim_to_mcap(
@@ -135,17 +168,16 @@ def trim_to_mcap(
         EarlierExportError: ``output_path`` is there already (a
             ``FileExistsError``).
         ValueError: The output is the source bag itself or doesn't end in
-            .mcap (``BagEndingError``), or the range is empty.
+            .mcap (``BagEndingError``), the range is empty or has a NaN, or
+            ``topics`` is an empty list.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
         EmptyExportError: No message in the range, so no file is written.
             (A latched topic on its own still gets its message from before.)
     """
     from mcap.writer import Writer
 
-    if end_sec <= start_sec:
-        raise ValueError(
-            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
-        )
+    topics = topic_list(topics)
+    start_sec, end_sec = _checked_range(start_sec, end_sec)
 
     source = user_path(source_path)
     output = user_path(output_path)
@@ -160,8 +192,8 @@ def trim_to_mcap(
         raise TopicNotFoundError(missing, known, source)
     refuse_to_replace_file(output, overwrite)
     bag_start_ns = metadata.start_time_ns
-    target_start_ns = bag_start_ns + round(start_sec * 1e9)
-    target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
+    target_start_ns = bag_start_ns + max(sec_to_ns(start_sec), 0)
+    target_end_ns: int | None = bag_start_ns + sec_to_ns(end_sec)
     if target_end_ns >= metadata.end_time_ns:
         target_end_ns = None  # as BagFrame.time_slice, which the other formats use
 
@@ -205,23 +237,22 @@ def trim_to_mcap(
                 )
                 src_channel_to_dst[ch.id] = dst_id
 
-            def copy(m: fast_mcap.RawMessage, log_time: int) -> None:
+            def copy(channel_id: int, log_time: int, publish_time: int, data: bytes, sequence: int) -> None:
                 nonlocal written
                 writer.add_message(
-                    channel_id=src_channel_to_dst[m.channel_id],
-                    log_time=log_time,
-                    publish_time=m.publish_time,
-                    data=m.data,
-                    sequence=m.sequence,
+                    channel_id=src_channel_to_dst[channel_id], log_time=log_time, publish_time=publish_time,
+                    data=data, sequence=sequence,
                 )
                 written += 1
 
-            latched = [c for c in src_channel_to_dst if _is_latched(summary.channels[c])]
-            carried = _latched_before(src_f, reader, summary, latched, target_start_ns) if latched else []
-            for m in carried:
-                copy(m, target_start_ns)
+            kept = [summary.channels[c] for c in src_channel_to_dst]
+            latched = [ch for ch in kept if is_latched(ch.topic, ch.metadata)]
+            carried = parser.latched_raw(target_start_ns, sorted({ch.topic for ch in latched}))
+            for channel, _, _, sequence, data, _, _, publish_time in carried:
+                copy(channel.id, target_start_ns, publish_time, data, sequence)
             for m in _messages(src_f, reader, summary, list(src_channel_to_dst), target_start_ns, target_end_ns):
-                copy(m, m.log_time)
+                copy(m.channel_id, m.log_time, m.publish_time, m.data, m.sequence)
+            _copy_attached(src_f, summary, writer, output.name)
 
             writer.finish()
         # Messages carried over from before don't make an empty window a
@@ -233,7 +264,7 @@ def trim_to_mcap(
     if carried:
         logger.warning(
             "%s starts with the latest %s from before %.3f s, as a recording started there would.",
-            output.name, ", ".join(sorted({summary.channels[m.channel_id].topic for m in carried})), start_sec,
+            output.name, ", ".join(sorted({channel.topic for channel, *_ in carried})), start_sec,
         )
     logger.info(
         "Trimmed %s [%s..%s sec] -> %s (%d messages)",
@@ -287,11 +318,8 @@ def trim_to_format(
             f"Unsupported trim format: {format}. "
             f"Supported: {sorted(SUPPORTED_FORMATS)}"
         )
-
-    if end_sec <= start_sec:
-        raise ValueError(
-            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
-        )
+    start_sec, end_sec = _checked_range(start_sec, end_sec)
+    topics = topic_list(topics)
 
     if format == "mcap":
         return trim_to_mcap(source_path, output_path, start_sec, end_sec, topics, overwrite)
@@ -300,6 +328,7 @@ def trim_to_format(
 
     bf = BagFrame(source_path)
     sliced = bf.time_slice(start_sec, end_sec)
+    topics = topics or bf.topic_names
 
     if format == "mp4":
         # Video export takes a single image topic.

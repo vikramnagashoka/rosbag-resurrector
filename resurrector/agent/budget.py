@@ -32,6 +32,7 @@ import os
 from typing import Any, Callable, Union
 
 DEFAULT_MAX_BYTES = 24 * 1024
+MIN_MAX_BYTES = 2048  # what names the bag, the error and its hint
 MAX_BYTES_ENV = "RESURRECTOR_AGENT_MAX_BYTES"
 
 # Strings from the bag (frame ids, log text, string fields) are untrusted
@@ -41,17 +42,31 @@ STRING_CAP = 200
 _EXEMPT_STRING_KEYS = {"path", "bag", "output", "hint", "message", "command", "file", "where", "reason",
                        "notes",  # our text, cut to 500 where it is made
                        "payload_note",  # export: our text plus the bag path
+                       "root", "a", "b", "bag_a", "bag_b", "contract",  # paths: find_bags, compare_bags, run_qc
+                       "reasons",  # run_qc: our text; what it quotes from a bag is cut where it is made
                        "error"}  # find_bags: what to do about a bag that doesn't open
 
 
 def max_bytes() -> int:
-    """The byte budget for one result (``RESURRECTOR_AGENT_MAX_BYTES``, default 24 KB)."""
+    """The byte budget for one result (``RESURRECTOR_AGENT_MAX_BYTES``, default 24 KB, at least 2 KB)."""
+    return _setting()[0]
+
+
+def _setting() -> tuple[int, str]:
+    """The budget, and what is wrong with ``RESURRECTOR_AGENT_MAX_BYTES``, if anything."""
     raw = os.environ.get(MAX_BYTES_ENV, "").strip()
     try:
-        value = int(raw)
+        value = int(raw or DEFAULT_MAX_BYTES)
     except ValueError:
-        return DEFAULT_MAX_BYTES
-    return value if value >= 2048 else DEFAULT_MAX_BYTES
+        return DEFAULT_MAX_BYTES, f"{MAX_BYTES_ENV}={raw!r} isn't a whole number of bytes; using {DEFAULT_MAX_BYTES}"
+    if value < MIN_MAX_BYTES:
+        return MIN_MAX_BYTES, f"{MAX_BYTES_ENV}={raw} is under the least a result needs; using {MIN_MAX_BYTES}"
+    return value, ""
+
+
+def problem() -> str:
+    """Why ``RESURRECTOR_AGENT_MAX_BYTES`` isn't used as it is set, or ""."""
+    return _setting()[1]
 
 
 def cap_list(items: list, cap: int, hint: str) -> tuple[list, dict[str, Any]]:

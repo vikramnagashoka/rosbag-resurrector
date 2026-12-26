@@ -44,6 +44,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import heapq
+import inspect
 import json
 import logging
 import math
@@ -57,11 +58,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from resurrector.agent import budget
 from resurrector.agent.cache import AgentCache
 from resurrector.core.bag_frame import BagFrame, TopicView, to_arrow
+from resurrector.core.bag_text import sec_text, short_names
 from resurrector.core.exceptions import (
     DAMAGED_PARTS_NAMED,
     ConversionError,
@@ -81,16 +83,18 @@ from resurrector.core.exceptions import (
 from resurrector.core import invocation
 from resurrector.core.invocation import command_line, command_prefix, quote_arg, self_command, shell_line
 from resurrector.core.paths import (
-    ALLOWED_ROOTS_ENV, HOME_ENV, lands_on_filesystem_root, resolve_allowed_roots, resurrector_home,
-    validate_definitions_path, validate_path,
+    ALLOWED_ROOTS_ENV, DB_PATH_ENV, HOME_ENV, allowed_roots_with, cannot_be_listed, default_index_path, folder_of, lands_on_filesystem_root, resolve_allowed_roots,
+    resurrector_home,
+    user_path, validate_definitions_path, validate_path,
     working_folder,
 )
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import renamed, safe_names, topic_of_column
+from resurrector.core.topic_names import comma_note, renamed, safe_names, topic_of_column
+from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
-from resurrector.ingest.scanner import is_ros2_bag_directory, recording_ctime_ns, recording_size, ros2_mcap_files
+from resurrector.ingest.scanner import SAID, add_bag_file, is_ros2_bag_directory, recording_size, ros2_mcap_files
 
 logger = logging.getLogger("resurrector.agent")
 
@@ -137,7 +141,6 @@ CHUNK_SIZE = 50_000
 _SEVERITY_ORDER = {"critical": 0, "error": 1, "warning": 2, "info": 3}
 _IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage",
                 "sensor_msgs/Image", "sensor_msgs/CompressedImage"}
-_BAG_SUFFIXES = {".mcap", ".bag", ".db3"}
 _SKIP_DIRS = {"node_modules", "__pycache__", ".git", "venv", ".venv", "site-packages", "resurrector_out"}
 
 
@@ -304,7 +307,9 @@ def _output_side(e: OSError, ctx: AgentContext | None) -> bool:
         return False
     if isinstance(e.filename, (str, os.PathLike)):
         target = Path(e.filename).resolve()
-        return target == ctx.out_dir or ctx.out_dir in target.parents
+        # A folder above it that isn't there: mkdir was refused on the way down.
+        return (target == ctx.out_dir or ctx.out_dir in target.parents
+                or target in ctx.out_dir.parents and not target.exists())
     return re.search(re.escape(str(ctx.out_dir)) + r"(?![^/\\'\"\s])", str(e)) is not None
 
 
@@ -371,7 +376,7 @@ def _map_exception(e: BaseException) -> dict[str, Any]:
         return ToolError(
             "path_not_allowed",
             f"{e.path} is outside the folders {who} may read.",
-            hint=_allow_hint(),
+            hint=_allow_hint(e.path),
             allowed_roots=roots,
         ).to_dict()
     if isinstance(e, UndecodableTopicError):
@@ -466,6 +471,8 @@ class AgentContext:
     # The JPEG get_frame wrote in this call; the MCP server attaches these
     # bytes, not whatever the file holds by the time it reads it.
     frame_jpeg: bytes | None = field(default=None, repr=False)
+    # Only info and quicklook writing a full JSON file request untrimmed reports.
+    full_reports: dict[str, dict[str, Any]] | None = field(default=None, repr=False)
     _decoders_mtime: float | None = field(default=None, repr=False)
 
     def tick(self, done: float | None = None, total: float | None = None, message: str | None = None) -> None:
@@ -499,9 +506,11 @@ def make_context(out_dir: str | os.PathLike | None = None, surface: str = "cli")
     raw = os.environ.get(TOOL_TIMEOUT_ENV, "").strip() if surface == "mcp" else ""
     if raw:
         try:
-            timeout = float(raw)
+            timeout = number(TOOL_TIMEOUT_ENV, float(raw), least=1)
         except ValueError:
-            logger.warning("%s=%r is not a number; ignoring it", TOOL_TIMEOUT_ENV, raw)
+            logger.warning("%s=%r isn't a number of seconds from 1; ignoring it", TOOL_TIMEOUT_ENV, raw)
+    if problem := budget.problem():
+        logger.warning("%s", problem)
     ctx = AgentContext(out_dir=out, home=home, cache=AgentCache(home / "cache" / "agent"),
                        tool_timeout_sec=timeout, surface=surface)
     load_env_decoders()
@@ -655,6 +664,7 @@ _REPORTED = {
     "%s would get the same": "column_prefixes",
     "Topic %s gained columns": "left_out_columns",
     "Topic '%s' has no messages": "skipped_topics",
+    "Topic %s has no numeric fields": "skipped_topics",
     "%s Skipping that bag.": "skipped_topics",
     "CDR parse error": "decode_failures",
     "%d messages of type": "decode_failures",
@@ -677,12 +687,14 @@ class _CoreWarnings(logging.Handler):
 
     def __enter__(self) -> _CoreWarnings:
         self._token = _warned.set(self)
+        self._said = SAID.set(set())
         logging.getLogger("resurrector").addHandler(self)
         return self
 
     def __exit__(self, *exc) -> None:
         logging.getLogger("resurrector").removeHandler(self)
         _warned.reset(self._token)
+        SAID.reset(self._said)
 
     def emit(self, record: logging.LogRecord) -> None:
         if (_warned.get(None) is self and len(self._records) < self.LIMIT
@@ -700,6 +712,56 @@ class _CoreWarnings(logging.Handler):
 
 
 _warned: contextvars.ContextVar[_CoreWarnings] = contextvars.ContextVar("resurrector_agent_warnings")
+
+
+class CoreNotes(_CoreWarnings):
+    """The same for a person, on a page: what failed to decode is one line with its count and
+    first error, where the log has two and a tool ``decode_failures``. The fields a table
+    leaves out aren't in it: each page has its own line for them."""
+
+    def __enter__(self) -> CoreNotes:
+        from resurrector.ingest.parser import DECODE_FAILURES
+
+        self.failures: dict[str, list] = {}
+        self._counted = DECODE_FAILURES.set(self.failures)
+        super().__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        from resurrector.ingest.parser import DECODE_FAILURES
+
+        super().__exit__(*exc)
+        DECODE_FAILURES.reset(self._counted)
+
+    def and_of(self, others: Iterable[CoreNotes]) -> CoreNotes:
+        """This one with the ``others``' too, for a result read in parts."""
+        for other in others:
+            for text, start in other._records.items():
+                self._records.setdefault(text, start)
+            for msg_type, (n, error) in other.failures.items():
+                self.failures.setdefault(msg_type, [0, error])[0] += n
+        return self
+
+    def notes(self, result: dict[str, Any]) -> list[str]:
+        return [
+            *(f"{n:,} {'message' if n == 1 else 'messages'} of type {msg_type} failed to decode, so "
+              f"{'it has' if n == 1 else 'they have'} no values here. The first error: {budget.clip(error)}"
+              for msg_type, (n, error) in self.failures.items()),
+            *super().notes({**result, "decode_failures": self.failures, "fields_left_out": ...}),
+        ]
+
+
+def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
+    """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
+    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed."""
+    params = inspect.signature(spec.fn).parameters
+    for name, value in args.items():
+        if value == "" and name in params and params[name].default != "":
+            needed = params[name].default is inspect.Parameter.empty
+            raise ToolError("invalid_arguments", f"{name} is empty.",
+                            hint="Give it a value." if needed else "Give it a value, or leave it out.")
+    return {k: v for k, v in args.items()
+            if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
 
 
 def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None = None) -> dict[str, Any]:
@@ -720,7 +782,7 @@ def call(name: str, args: dict[str, Any] | None = None, ctx: AgentContext | None
         try:
             refresh_decoders(ctx)
             with contextlib.redirect_stdout(sys.stderr), _CoreWarnings() as warned:
-                result = pydantic.validate_call(spec.fn)(**args)
+                result = pydantic.validate_call(spec.fn)(**given(spec, args))
             if notes := warned.notes(result):
                 rest = spec.trim_hint("notes", NOTE_CAP, result) if callable(spec.trim_hint) else spec.trim_hint
                 budget.put_list(result, "notes", notes, NOTE_CAP, rest or budget.TRIM_HINT)
@@ -862,7 +924,7 @@ class _AgentBagFrame(BagFrame):
 
 
 def _resolve(path: str, validate: Callable[[str], Path] = validate_path) -> Path:
-    p = os.path.expanduser(path)
+    p = str(user_path(path))
     ctx = _current.get(None)
     if ctx is not None and ctx.surface == COMMAND_SURFACE:
         return Path(p).resolve()
@@ -918,17 +980,17 @@ def _window(bf: BagFrame, start: float | None, end: float | None) -> tuple[float
     e = dur if end is None else float(end)
     if not (math.isfinite(s) and math.isfinite(e)):
         raise ToolError("invalid_arguments", "start and end must be finite numbers of seconds.",
-                        hint=f"This bag runs from 0 to {dur:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(dur, 3)} s.")
     if s < 0 or e < 0:
         raise ToolError("invalid_arguments",
                         "start and end are seconds from the bag's first message and can't be negative.",
-                        hint=f"This bag runs from 0 to {dur:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(dur, 3)} s.")
     if s > dur:
-        raise ToolError("invalid_arguments", f"start ({s} s) is after the bag ends ({dur:.3f} s).",
+        raise ToolError("invalid_arguments", f"start ({s} s) is after the bag ends ({sec_text(dur, 3)} s).",
                         hint="Times are seconds from the bag's first message, not wall-clock time.")
     if e < s:
         raise ToolError("invalid_arguments", f"end ({e}) is before start ({s}).",
-                        hint=f"Swap them, or leave end out for the rest of the bag (it ends at {dur:.3f} s).")
+                        hint=f"Swap them, or leave end out for the rest of the bag (it ends at {sec_text(dur, 3)} s).")
     e = min(e, dur)
     s_ns, stop_ns = window_ns(meta, s, e)
     if stop_ns <= s_ns:
@@ -943,7 +1005,8 @@ def _topic_info(bf: BagFrame, topic: str):
             return t
     data: dict[str, Any] = {}
     budget.put_list(data, "topics", bf.topic_names, 50, "bag_summary(offset=...) lists every topic.")
-    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.", hint="bag_summary lists the topics.", **data)
+    raise ToolError("not_found", f"Topic {topic!r} isn't in this bag.{comma_note([topic], bf.topic_names)}",
+                    hint="bag_summary lists the topics.", **data)
 
 
 def _check_decodable(bf: BagFrame, topics: list[str]) -> None:
@@ -993,11 +1056,11 @@ def _refuse_slow(estimate: float, kind: str, resolved: dict[str, str], windowed:
     command = None
     name, args = _current_call.get((None, {}))
     if kind == "scan":
-        # A terminal run fills the shared health cache; this call then returns at once.
+        # A terminal run can fill the shared health cache.
         command = (_shell_command("health_check", resolved) if "bag" in resolved
                    else _shell_command(name, {**args, **resolved}))
-        hint += (f" Or run `{command}` in a terminal, where no tool timeout applies; the result is "
-                 f"cached, so this call then returns at once.")
+        hint += (f" Or run `{command}` in a terminal, where no tool timeout applies. "
+                 "The result is cached for reuse on systems that track file changes.")
     elif name:
         command = _shell_command(name, {**args, **{k: v for k, v in resolved.items() if k in args}})
         hint += f" Or run `{command}` in a terminal, where no tool timeout applies."
@@ -1071,19 +1134,20 @@ def _raise_timeout_hint(need: int) -> str:
     return by_hand[0].upper() + by_hand[1:]
 
 
-def _allow_hint() -> str:
+def _allow_hint(path: str | None = None) -> str:
+    """How to allow the folder ``path`` is in, or without one, any folder."""
     ctx = _current.get(None)
-    if ctx is not None and ctx.surface == "cli":
+    if path is not None and (problem := cannot_be_listed(folder_of(path))):
+        return problem
+    if ctx is not None and ctx.surface == "cli" and path is not None:
         # `agent install --allow` changes host configs, not this command's roots.
-        return (f"`resurrector tool` reads under your home folder, the temp folder, RESURRECTOR_HOME and the "
-                f"folder it runs from. Run it from that folder (cd there first), or set "
-                f"RESURRECTOR_ALLOWED_ROOTS=<dir> for the command; that replaces those defaults, so list every "
-                f"folder it needs, separated by '{os.pathsep}'.")
+        start = "Set" if os.environ.get(ALLOWED_ROOTS_ENV, "").strip() else "Run it from that folder (cd there first), or set"
+        return f"{start} {allowed_roots_with(path)} for the command: that allows the folder and the ones in allowed_roots."
     if _agent_installed() and agent_install_available():
         return f"Allow the folder with `{_install_again('--allow')} <dir>`, then restart the agent."
     # `agent install` would add a second server next to a plugin's or hand-written one.
     return (f"Set RESURRECTOR_ALLOWED_ROOTS in this server's environment to every folder it needs, separated "
-            f"by '{os.pathsep}' (it replaces the folders in allowed_roots), then restart the agent.")
+            f"by '{os.pathsep}' (it replaces the folders allowed now), then restart the agent.")
 
 
 # Settings a terminal run needs to see the bags, cache and decoders this server sees.
@@ -1145,23 +1209,14 @@ def _declared_types(info, columns: list[str]) -> dict[str, str]:
     A column the definition doesn't name (a decoder of its own, a
     definition in another format) is left out.
     """
-    from resurrector.ingest.ros2msg import UnsupportedSchema, normalize_type_name, parse_definitions
+    from resurrector.ingest.ros2msg import UnsupportedSchema, column_type, normalize_type_name, parse_definitions
 
     try:
         defs = parse_definitions(info.message_type, info.schema_data)
         root = normalize_type_name(info.message_type)
     except UnsupportedSchema:
         return {}
-    found = {}
-    for column in columns:
-        base = root
-        for part in column.split("."):
-            if part.isdigit():  # an element of a list
-                continue
-            base = next((f.base for f in defs.get(base, ()) if f.name == part), "")
-        if base and base not in defs:
-            found[column] = base
-    return found
+    return {c: t for c in columns if (t := column_type(defs, root, c))}
 
 
 def _left_out(bf: BagFrame, topic: str, s_ns: int, stop_ns: int, scan: bool = True) -> dict[str, str]:
@@ -1183,6 +1238,28 @@ _ALL_LEFT_OUT = "BagFrame(bag)[topic].left_out_fields() in Python names them all
 _LEFT_OUT_NOTE = f"Not in any table. Read them in Python: {_ITER_MESSAGES}"
 
 
+def _empty_here(bf: BagFrame, info, missing: list[str], s_ns: int, stop_ns: int) -> dict[str, Any]:
+    """Those of ``missing`` that are elements of a list no message in this window has filled, such as
+    ``velocity.0`` before the arm moves, with their Polars types. None over the whole bag: a name no
+    message there has is a wrong one."""
+    import polars as pl
+
+    meta = bf.metadata
+    if s_ns <= meta.start_time_ns and stop_ns > meta.end_time_ns:
+        return {}
+    declared = _declared_types(info, missing)
+    if declared:
+        left = _left_out(bf, info.name, s_ns, stop_ns, scan=False)  # there, but too long for a table
+        declared = {f: t for f, t in declared.items() if f.rpartition(".")[0] not in left}
+    return {f: {"bool": pl.Boolean, "string": pl.Utf8}.get(t, pl.Float64) for f, t in declared.items()}
+
+
+def _note_empty(out: dict[str, Any], empty: dict[str, Any]) -> None:
+    if empty:
+        out["no_value_in_window"] = list(empty)
+        out["no_value_note"] = "No message in this window has a value there. Others in the bag may."
+
+
 def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns: int) -> ToolError:
     """The error for names that aren't columns: the topic's fields with their types, and what
     no table holds. ``chunk`` is some of the topic's rows."""
@@ -1194,11 +1271,11 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
                     FIELD_CAP, "topic_stats(topic=...) lists the rest under other_fields.")
     if left:
         budget.put_list(data, "fields_left_out", left, LEFT_OUT_CAP, _ALL_LEFT_OUT)
-    held = [f for f in missing if f in left]
+    held = [name for f in missing for name in (f, f.rpartition(".")[0]) if name in left]
     names = ", ".join(repr(budget.clip(f)) for f in missing[:10])
     if held:
         return ToolError(
-            "not_found", f"{info.name} has {names}, but no table holds it: {budget.clip(left[held[0]])}.",
+            "not_found", f"{info.name} has {held[0]!r}, but no table holds it: {budget.clip(left[held[0]])}.",
             hint=f"Only numbers, strings, bools and numeric lists of up to 128 values are columns. "
                  f"Read it in Python: {_ITER_MESSAGES}", **data)
     if not columns:
@@ -1208,6 +1285,48 @@ def _no_field(bf: BagFrame, info, missing: list[str], chunk, s_ns: int, stop_ns:
     return ToolError("not_found", f"No field {names} on {info.name}.",
                      hint="`fields` lists the ones it has. Nested fields are written with dots (twist.linear.x), "
                           "list elements by number (position.0).", **data)
+
+
+def _field_chunks(bf, info, start_ns: int, stop_ns: int, fields: list[str], empty: dict[str, Any]):
+    """Yield requested columns even when a whole chunk lacks a value. ``empty`` gets the ones
+    that no message in the window has (:func:`_empty_here`).
+
+    A field can appear after the first chunk, e.g. a JointState array
+    first populated in motion. In that case only, look ahead for its
+    actual dtype without buffering the preceding messages or reporting
+    decode failures twice. Math predicates need typed nulls.
+    """
+    import polars as pl
+
+    from resurrector.core.streaming import quietly
+
+    view = _view(bf, info.name, start_ns, stop_ns)
+    types = None
+    for chunk in view.iter_chunks(CHUNK_SIZE):
+        if not chunk.height:
+            continue
+        schema = chunk.schema
+        if types is None:
+            types = {f: schema[f] for f in fields if f in schema}
+            pending = {f for f in fields if types.get(f, pl.Null) == pl.Null}
+            if pending:
+                for later in quietly(view.iter_chunks(CHUNK_SIZE)):
+                    _ctx().tick(message="Locating requested fields")
+                    later_schema = later.schema
+                    for f in pending.intersection(later_schema):
+                        types[f] = later_schema[f]
+                        if types[f] != pl.Null:
+                            pending.remove(f)
+                    if not pending:
+                        break
+                if missing := [f for f in fields if f not in types]:
+                    empty.update(_empty_here(bf, info, missing, start_ns, stop_ns))
+                    types.update(empty)
+                if missing := [f for f in missing if f not in types]:
+                    raise _no_field(bf, info, missing, chunk, start_ns, stop_ns)
+        pad = [pl.lit(None, dtype=t).alias(f) for f, t in types.items()
+               if f not in schema or schema[f] == pl.Null]
+        yield chunk.with_columns(pad) if pad else chunk
 
 
 @contextlib.contextmanager
@@ -1250,30 +1369,20 @@ def _note_failures(out: dict[str, Any], seen: dict[str, list]) -> None:
                                   for t, (n, error) in seen.items()}
 
 
-def _typical_interval_ns(bf: BagFrame, info) -> float | None:
-    """The topic's median interval over the whole bag, which health_check judges gaps by too:
-    from every message of a small topic, else from a sample of the message index."""
-    from resurrector.ingest.health_check import EXACT_MESSAGES
+def _typical_interval_ns(bf: BagFrame, info) -> tuple[float | None, float | None]:
+    """The topic's median interval over the whole bag, which health_check judges gaps by too, and
+    the rate to expect. Of messages that come a few at once: that between two sends, and the average."""
+    import statistics
 
-    middle, exact = 0.0, info.message_count <= EXACT_MESSAGES
-    if 2 <= info.message_count and exact:
-        import statistics
+    from resurrector.ingest.parser import between_sends
 
-        def median(end_ns: int | None = None) -> float:
-            times = sorted(t for _, t, _ in bf._parser.iter_sizes(topics=[info.name], end_time_ns=end_ns))
-            return float(statistics.median([b - a for a, b in zip(times, times[1:])] or [0]))
-
-        try:
-            middle = median()
-        except ImpossibleTimeError as e:  # the caller's window may end before it
-            middle = median(bf.metadata.start_time_ns + int((e.before_sec or 0) * 1e9))
-        except DamagedBagError:  # perhaps outside the caller's window, which then still reads
-            exact = False
-    if not exact:
-        middle = bf._parser.typical_timing().get(info.name, (0.0, 0.0))[0]
+    intervals = bf._parser.intervals_ns(info.name)
+    sends = between_sends(intervals)
+    middle = float(statistics.median(sends.tolist() or [0]))
+    average = info.frequency_hz or None
     if middle > 0:
-        return middle
-    return 1e9 / info.frequency_hz if info.frequency_hz else None
+        return middle, 1e9 / middle if len(sends) == len(intervals) else average
+    return 1e9 / average if average else None, average
 
 
 def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> dict[str, Any]:
@@ -1281,13 +1390,11 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
     ``on_progress`` replaces this bag's own progress, for a call over several bags
     (which has checked the time they all take)."""
     ctx = _ctx()
-    key = ctx.cache.key("health", bf.path)
-    cached = ctx.cache.get(key)
-    written = recording_ctime_ns(bf.path)  # a good copy in place of a damaged bag can have its size and time
-    if cached is not None and "damage" not in cached:
+    key, cached = ctx.cache.lookup("health", bf.path)
+    if cached is not None:
+        if "damage" in cached:
+            raise DamagedBagError.known(str(bf.path), cached["damage"])
         return cached
-    if cached is not None and written is not None and cached.get("written") == written:
-        raise DamagedBagError.known(str(bf.path), cached["damage"])
     if on_progress is None:
         _preflight(bf, "scan")
         total = bf.metadata.message_count or None
@@ -1299,11 +1406,13 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
         rep = bf.health_report(progress=on_progress)
     except DamagedBagError as e:
         if e.all_parts:
-            ctx.cache.put(key, {"damage": e.as_known(), "written": written})
+            ctx.cache.put(key, {"damage": e.as_known()})
         raise
     t0 = bf.metadata.start_time_ns
     issues = []
     for i in rep.issues:
+        if i.check_name == "missing_file":
+            continue  # about the bag's folder, which the cache doesn't watch; every tool's notes say it
         sev = i.severity.value if hasattr(i.severity, "value") else str(i.severity)
         a, b = i.start_time_ns, i.end_time_ns
         issues.append({"severity": sev, "topic": i.topic, "check": i.check_name, "message": i.message,
@@ -1324,14 +1433,13 @@ def _health(bf: BagFrame, on_progress: Callable[[int], None] | None = None) -> d
 def _summary(bf: BagFrame) -> dict[str, Any]:
     """Bag summary from metadata (no payload reads), cached by bag identity."""
     ctx = _ctx()
-    key = ctx.cache.key("summary", bf.path)
-    cached = ctx.cache.get(key)
+    key, cached = ctx.cache.lookup("summary", bf.path)
     if cached is not None:
         return cached
     meta = bf.metadata
     und = {u.topic: u.reason for u in bf.undecodable_topics()}
     topics = [{
-        "topic": t.name, "type": t.message_type, "count": t.message_count,
+        "topic": t.name, "type": t.types, "count": t.message_count,
         "rate_hz": budget.round_sig(t.frequency_hz) if t.frequency_hz else None,
         "decodable": t.name not in und,
     } for t in meta.topics]
@@ -1354,7 +1462,7 @@ def _summary(bf: BagFrame) -> dict[str, Any]:
 def _cached_health_score(bf_path: Path) -> int | None:
     ctx = _ctx()
     try:
-        entry = ctx.cache.peek(ctx.cache.key("health", bf_path))
+        _, entry = ctx.cache.lookup("health", bf_path, peek=True)
     except OSError:
         return None
     return entry.get("score") if entry else None
@@ -1447,39 +1555,22 @@ def _slug(text: str) -> str:
 # ---------------------------------------------------------------- tools
 
 
-# find_bags' filters: {key: what its value looks like}.
-_BAG_FILTERS = {"topic": "topic:/imu/data", "health": "health:>80", "tag": "tag:task:pick",
-                "after": "after:2026-01-01", "before": "before:2026-02-01"}
-
-
 def _split_query(query: str) -> tuple[list[str], list[str], list[str]]:
     """find_bags' query as ``(topics, plain text, index filters)``; a filter that
     can't be read is an error, not a listing of every bag."""
-    from resurrector.ingest.indexer import _parse_date_to_ns
+    from resurrector.ingest.indexer import BAG_FILTERS, named_filter, search_terms
 
     topics, text, index = [], [], []
-    for term in query.split():
-        key, colon, value = term.partition(":")
-        if not colon or "/" in key or "\\" in key or len(key) == 1:  # a path (C:\... too)
-            text.append(term)
-            continue
-        key = "topic" if key == "has_topic" else key
-        problem = None
-        if key not in _BAG_FILTERS:
-            problem = f"Unknown filter {key!r} in {term!r}."
-        elif not value:
-            problem = f"{term!r} has no value."
-        elif key == "health" and not re.fullmatch(r"(>=|<=|>|<|=?)\d+", value):
-            problem = f"Can't read {term!r}: a score is a whole number from 0 to 100."
-        elif key in ("after", "before"):
-            try:
-                _parse_date_to_ns(value)
-            except ValueError as e:
-                problem = str(e)
-        if problem:
-            raise ToolError("invalid_arguments", problem,
-                            hint=f"Filters: {', '.join(_BAG_FILTERS.values())}. Any other word matches the path.")
-        (topics if key == "topic" else index).append(value if key == "topic" else term)
+    for term in search_terms(query):
+        try:
+            named = named_filter(term)
+        except ValueError as e:
+            raise ToolError("invalid_arguments", str(e),
+                            hint=f"Filters: {', '.join(BAG_FILTERS.values())}. Any other word matches the path.")
+        if named and named[0] == "topic":
+            topics.append(named[1])
+        else:
+            (index if named else text).append(term)
     return topics, text, index
 
 
@@ -1490,25 +1581,36 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
     Start here when you don't know which bag to look at. ``path`` defaults to
     the working folder. ``query`` filters with ``topic:/imu/data``,
     ``health:>80``, ``tag:task:pick``, ``after:2026-01-01``, ``before:`` and
-    plain text, which matches the path. ``topic:`` and plain text always work.
-    The others read the index that ``resurrector scan`` fills: ``not_in_index``
-    counts the bags it can't answer for (``unreadable`` names the ones no scan
-    can add, and why), and all filters are skipped (and reported) when the index is missing or held by another process. Walks at
-    most 5,000 files per call. Returns bag paths to pass to the other tools.
+    plain text, which matches the path; quote a term with a space, as in
+    ``tag:"note:night run"``. ``topic:`` and plain text always work.
+    The others read the index that ``resurrector scan`` fills; without it they
+    are skipped, and ``filters_note`` says why. Bags a filter can't answer for are
+    left out and said: ``not_in_index``, ``unreadable`` (no scan can add them),
+    ``no_score`` and, for ``topic:``, ``not_converted``. Walks at most 5,000 files per call. Returns bag paths to pass to the other tools.
     Health scores appear once health_check has run on a bag.
     """
     ctx = _ctx()
     topic_terms, text_terms, index_terms = _split_query(query)
     limit = max(1, min(int(limit), 200))
-    if not path and working_folder() is None:
+    if path is None and working_folder() is None:
         # path_not_allowed here would suggest allowing "/".
         raise ToolError("invalid_arguments", "This process runs in / or a deleted folder, so there is no "
                         "working folder to search.", hint="Pass path: a folder under one of allowed_roots.",
                         allowed_roots=[str(r) for r in resolve_allowed_roots()])
-    root = _resolve(path or os.getcwd())
+    root = _resolve(os.getcwd() if path is None else path)
     if not root.exists():
         raise ToolError("not_found", f"No such folder: {root}", hint=_NO_PATH_HINT)
     files: list[Path] = []
+    compressed: dict[Path, str] = {}  # of those, the ones to decompress first
+
+    def bag_found(f: Path, _scan) -> None:
+        if not is_converted_copy(f):
+            files.append(f)
+
+    def bag_compressed(f: Path, e: OSError) -> None:
+        files.append(f)
+        compressed[f] = str(e)
+
     scanned_all = True
     walked = 0  # files and folders under root seen (R11's cap), so a walk of / or $HOME stops
     if root.is_file():
@@ -1531,32 +1633,38 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
                     scanned_all = False
                     break
                 walked += 1
-                if Path(fn).suffix in _BAG_SUFFIXES and not is_converted_copy(Path(dirpath) / fn):
-                    files.append(Path(dirpath) / fn)
+                add_bag_file(Path(dirpath) / fn, bag_found, bag_compressed)
             if not scanned_all:
                 break
 
     index_paths: set[str] | None = None  # the bags that match the index filters
     indexed: set[str] = set()
-    not_in_index = 0
+    unscored: set[str] = set()  # bags that only their missing score keeps out
+    not_in_index = not_converted = 0
     unreadable: list[dict[str, Any]] = []  # of those, the ones no scan can add
-    skipped: list[str] = []
+    no_score: list[str] = []
+    skipped = ""  # why the index filters can't be used
     if index_terms:
-        try:
-            from resurrector.ingest.indexer import BagIndex
+        from resurrector.ingest.indexer import BagIndex, index_problem
 
+        others = [t for t in index_terms if not t.startswith("health:")]
+        try:
             idx = BagIndex(read_only=True, wait_sec=1.0)
             try:
                 index_paths = {str(Path(r["path"]).resolve())
-                               for r in idx.search(" ".join(index_terms), limit=None)}
-                with idx._lock:
-                    indexed = {str(Path(r[0]).resolve())
-                               for r in idx.conn.execute("SELECT path FROM bags").fetchall()}
+                               for r in idx.search(index_terms, limit=None)}
+                if len(others) < len(index_terms):
+                    unscored = {str(Path(r["path"]).resolve()) for r in idx.search(others, limit=None)
+                                if r["health_score"] is None}
+                indexed = {str(Path(p).resolve()) for p in idx.bag_paths().values()}
             finally:
                 idx.close()
-        except Exception as e:  # noqa: BLE001 - locked, missing or old index
-            skipped = index_terms
+        except Exception as e:  # noqa: BLE001 - locked, damaged, missing or old index
             logger.info("find_bags: index filters skipped: %s", e)
+            db = default_index_path()
+            fill = f"`{command_line('scan', str(root))}` in a terminal fills it."
+            skipped = ". ".join(("there is none yet", fill) if not db.exists() else
+                                index_problem(db, e, option=DB_PATH_ENV) or (budget.clip(str(e)), fill))
 
     bags = []
     for i, f in enumerate(files):
@@ -1566,19 +1674,25 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         if refused := _leads_outside(f):
             bags.append({"path": str(f), "error": f"A link: {refused['message']}", "hint": refused["hint"]})
             continue
+        if f in compressed:
+            bags.append({"path": str(f), "error": compressed[f]})
+            continue
+        is_mcap = f.suffix.lower() == ".mcap"
         if index_paths is not None and (where := str(f.resolve())) not in index_paths:
-            if where not in indexed:
+            if where in unscored:
+                no_score.append(str(f))
+            elif where not in indexed:
                 try:
-                    if f.suffix == ".mcap" or converted_copy(f) is not None:
+                    if is_mcap or converted_copy(f) is not None:
                         _summary(_AgentBagFrame(f))
                     not_in_index += 1
                 except Exception as e:  # noqa: BLE001 - said in the result
                     unreadable.append({"path": str(f), "error": bag_problem(e)})
             continue
-        entry: dict[str, Any] = {"path": str(f), "format": "db3" if f.is_dir() else f.suffix.lstrip(".")}
+        entry: dict[str, Any] = {"path": str(f), "format": "db3" if f.is_dir() else f.suffix.lower().lstrip(".")}
         try:
             entry["size_bytes"] = recording_size(f)
-            readable = f.suffix == ".mcap" or converted_copy(f) is not None
+            readable = is_mcap or converted_copy(f) is not None
         except OSError:
             continue
         if readable:
@@ -1599,6 +1713,7 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
             })
         else:
             if topic_terms:
+                not_converted += 1
                 continue
             if missing := missing_converter(f):
                 entry["note"] = "Not MCAP, and it can't be converted here yet."
@@ -1619,15 +1734,21 @@ def find_bags(path: str | None = None, query: str = "", limit: int = 20) -> dict
         result["scan_hint"] = (f"Stopped after {FIND_BAGS_FILE_CAP} files and folders, so bags further down "
                                f"may be missing; pass a narrower path=.")
     if skipped:
-        result["filters_skipped"] = skipped
-        result["filters_note"] = (f"These filters need the bag index, which is missing or held by another process, "
-                                  f"so they were not applied. `{command_line('scan', str(root))}` in a terminal "
-                                  f"fills it.")
+        result["filters_skipped"] = index_terms
+        result["filters_note"] = f"These filters need the bag index, so they were not applied: {skipped}"
     if not_in_index:
         result["not_in_index"] = not_in_index
         result["not_in_index_hint"] = (
             f"The index has never seen {not_in_index} of the bags under this folder, so {' '.join(index_terms)} "
             f"left them out. `{command_line('scan', str(root))}` in a terminal adds them, or says why it can't.")
+    if no_score:
+        budget.put_list(result, "no_score", no_score, 20, "Pass a narrower path= for the rest.")
+        result["no_score_note"] = ("These bags are in the index without a score, as part of them can't be read, so "
+                                   "health: left them out. health_check says which part.")
+    if not_converted:
+        result["not_converted"] = not_converted
+        result["not_converted_hint"] = (f"{not_converted} .bag or .db3 recordings here haven't been converted to MCAP, "
+                                        f"so topic: can't be answered for them. A query without it lists them.")
     if unreadable:
         budget.put_list(result, "unreadable", unreadable, 20, "Pass a narrower path= for the rest.")
         result["unreadable_note"] = "These bags can't be read, so they are left out and a scan can't add them either."
@@ -1674,6 +1795,8 @@ def bag_summary(bag: str, offset: int = 0) -> dict[str, Any]:
     """
     bf = _open_bag(bag)
     s = _summary(bf)
+    if (reports := _ctx().full_reports) is not None:
+        reports["summary"] = s
     offset = _page(offset)
     out: dict[str, Any] = {"bag": str(bf.path), **{k: v for k, v in s.items() if k not in ("topics", "undecodable")}}
     score = _cached_health_score(bf.path)
@@ -1701,8 +1824,8 @@ def _about(recommendation: str, topics: set[str]) -> bool:
 def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     """Score a bag 0-100 and list problems: dropped messages, gaps, rate drops, out-of-order times.
 
-    One streaming pass over message headers (no decoding), cached per bag, so
-    repeat calls are instant. Works on topics that can't be decoded. Each
+    One streaming pass over message headers (no decoding), cached when the
+    system tracks file changes. Works on topics that can't be decoded. Each
     topic is judged against its own typical interval; one with no steady rate
     gets an info issue instead of gaps, and one with no messages scores null.
     Issues come most severe first, with start_sec/end_sec from the bag's
@@ -1712,6 +1835,8 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     for t in topics or []:
         _topic_info(bf, t)
     h = _health(bf)
+    if (reports := _ctx().full_reports) is not None:
+        reports["health"] = h
     issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
@@ -1735,7 +1860,7 @@ class _Numbers:
     kind = "number"
 
     def __init__(self) -> None:
-        self.n = self.nulls = self.inf = 0
+        self.n = self.inf = 0
         self.lo = self.hi = None
         self.base: int | None = None  # subtracted from ints first: a float can't hold 2**53 + 1
         self.mean = self.m2 = 0.0
@@ -1744,7 +1869,6 @@ class _Numbers:
         import numpy as np
 
         if values.dtype.is_integer():
-            self.nulls += values.null_count()
             values = values.drop_nulls()
             if not len(values):
                 return
@@ -1762,7 +1886,6 @@ class _Numbers:
 
             x = values.cast(pl.Float64, strict=False).to_numpy()  # nulls as NaN
             missing, infinite = np.isnan(x), np.isinf(x)
-            self.nulls += int(missing.sum())
             self.inf += int(infinite.sum())
             x = x[~(missing | infinite)]
             if not len(x):
@@ -1780,7 +1903,7 @@ class _Numbers:
         self.mean += delta * n / total
         self.n = total
 
-    def result(self, single: bool) -> dict[str, Any]:
+    def result(self, single: bool, total: int) -> dict[str, Any]:
         mean = std = None
         if self.n:
             # A float can't hold the mean of ints this large (nanosecond stamps); a whole number can.
@@ -1788,7 +1911,7 @@ class _Numbers:
             std = math.sqrt(self.m2 / self.n)
         return {"count": self.n, "min": budget.exact(self.lo, single), "max": budget.exact(self.hi, single),
                 "mean": budget.round_sig(mean, 15), "std": budget.round_sig(std, 15),
-                "nulls": self.nulls, **({"inf": self.inf} if self.inf else {})}
+                "nulls": total - self.n - self.inf, **({"inf": self.inf} if self.inf else {})}
 
 
 class _Values:
@@ -1796,7 +1919,7 @@ class _Values:
 
     def __init__(self, kind: str) -> None:
         self.kind = kind
-        self.n = self.nulls = self.changes = 0
+        self.n = self.changes = 0
         self.counts: dict[Any, int] = {}
         self.more = False  # values past DISTINCT_CAP
         self.last = None
@@ -1804,7 +1927,6 @@ class _Values:
     def add(self, values) -> None:
         import polars as pl
 
-        self.nulls += values.null_count()
         values = values.drop_nulls().alias("value")
         if not len(values):
             return
@@ -1826,8 +1948,8 @@ class _Values:
             else:
                 self.more = True
 
-    def result(self, single: bool) -> dict[str, Any]:
-        tail = {"changes": self.changes, "nulls": self.nulls}
+    def result(self, single: bool, total: int) -> dict[str, Any]:
+        tail = {"changes": self.changes, "nulls": total - self.n}
         if self.kind == "bool":
             return {"type": "bool", "count": self.n, "true": self.counts.get(True, 0),
                     "false": self.counts.get(False, 0), **tail}
@@ -1856,12 +1978,14 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     values and the most common ones; both say how often the value changed
     (read_series lists each change, find_events the times a value held).
     Streams the topic in chunks, so memory stays flat on any bag size. A gap
-    is an interval longer than twice the topic's typical (median) one; the
+    is an interval longer than twice the topic's typical (median) one, or
+    than twice the usual pause where messages come a few at once; the
     five largest are listed. ``start``/``end`` are seconds from the bag's
     first message; one at ``start`` is in the window, one at ``end`` isn't
     (unless the bag ends there). ``fields`` defaults to every field, up to 100 that fit;
     ``other_fields`` names the rest. ``rate_hz`` is the average between the
-    first and last message, null under 2 messages.
+    first and last message, null under 2 messages. A field can start late.
+    Missing entries count as nulls. Use dotted indices such as ``velocity.0``.
     """
     import numpy as np
 
@@ -1873,7 +1997,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     dur = bf.metadata.duration_sec or 1.0
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
-    interval = _typical_interval_ns(bf, info)
+    interval, expected_hz = _typical_interval_ns(bf, info)
     gap_ns = int(interval * 2.0) if interval else None
 
     count = 0
@@ -1881,6 +2005,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
     prev_ts: int | None = None
     gap_count = 0
     largest: list[tuple[int, int, int]] = []  # (duration_ns, start_ns, end_ns) min-heap of size 5
+    fields = list(dict.fromkeys(fields or []))
     stats: dict[str, _Numbers | _Values] = {}
     with _count_failures() as failures:
         for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
@@ -1890,8 +2015,6 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
             ts = chunk["timestamp_ns"].to_numpy()
             if first_ts is None:
                 first_ts = int(ts[0])
-                if fields and (missing := [f for f in fields if f not in chunk.columns]):
-                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
             count += len(ts)
             if gap_ns:
                 seq = ts if prev_ts is None else np.concatenate([[prev_ts], ts])
@@ -1905,26 +2028,32 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                     elif item > largest[0]:
                         heapq.heapreplace(largest, item)
             prev_ts = int(ts[-1])
-            for c in fields or chunk.columns:  # a field can start in a later chunk
-                if c not in chunk.columns or (not fields and c in _TIME_COLUMNS):
+            schema = chunk.schema
+            for c in fields or schema:  # a field can start in a later chunk
+                if c not in schema or (not fields and c in _TIME_COLUMNS):
                     continue
-                kind = _kind(chunk.schema[c])
+                kind = _kind(schema[c])
                 if kind == "other":
                     continue
                 have = stats.get(c)
                 if have is None or (have.n == 0 and have.kind != kind):  # only nulls so far: now its type shows
                     stats[c] = _Numbers() if kind == "number" else _Values(kind)
-                    stats[c].nulls = have.nulls if have else 0
                 if stats[c].kind == kind or chunk[c].null_count() == chunk.height:
                     stats[c].add(chunk[c])
 
+    empty: dict[str, Any] = {}
+    if count and (missing := [f for f in fields if f not in stats]):
+        empty = _empty_here(bf, info, missing, s_ns, stop_ns)
+        stats.update({f: _Numbers() if _kind(t) == "number" else _Values(_kind(t)) for f, t in empty.items()})
+        if missing := [f for f in missing if f not in empty]:
+            raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
     span = prev_ts - first_ts if count else 0
     out: dict[str, Any] = {
         "bag": str(bf.path), "topic": topic,
         "window": {"start_sec": s, "end_sec": e},
         "count": count,
         "rate_hz": budget.round_sig((count - 1) * 1e9 / span) if span > 0 else None,
-        "expected_rate_hz": budget.round_sig(1e9 / interval) if interval else None,
+        "expected_rate_hz": budget.round_sig(expected_hz) if expected_hz else None,
         "first_sec": _sec(first_ts - t0) if count else None, "last_sec": _sec(prev_ts - t0) if count else None,
         "precision_note": "min, max and times are exact; mean and std are rounded to 15 significant digits, rates to 10.",
     }
@@ -1936,6 +2065,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
     _note_failures(out, failures)
+    _note_empty(out, empty)
     _note_left_out(out, _left_out(bf, topic, s_ns, stop_ns))
     single = {c for c, t in _declared_types(info, list(stats)).items() if t == "float32"}
     if not stats:
@@ -1943,7 +2073,8 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         out["fields_note"] = (f"{topic} has no field that is a plain number, bool or string, so there is nothing to "
                               f"compute here." if count else "No messages in this window.")
         return out
-    results = {c: st.result(c in single) for c, st in stats.items()}
+    # Count absent chunks as nulls, too, including those before a field first appeared.
+    results = {c: st.result(c in single, count) for c, st in stats.items()}
     more = "Pass fields=[...] with names from other_fields for the rest."
     kept = budget.put_list(out, "fields", results, FIELD_CAP, more, reserve=200)
     if kept < len(results):
@@ -2063,7 +2194,11 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
     Times: ``t0_ns`` once in the header, ``t_sec`` per row from the bag's
     first message; ``t_ns = t0_ns + round(t_sec * 1e9)`` is the message's
     exact time. ``not_finite`` counts NaN and infinite samples, which show
-    as null. Strings are cut to 200 characters.
+    as null. Strings are cut to 200 characters. Missing numeric samples
+    are null even when a field such as ``velocity.0`` first appears late.
+    A payload ``t_sec`` gets its own sample column named in ``field_aliases``.
+    The payload's ``timestamp_ns`` is ``msg.timestamp_ns``, or ``@timestamp_ns``
+    if the message already has a ``msg`` field.
     """
     ctx = _ctx()
     bf = _open_bag(bag)
@@ -2099,30 +2234,33 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         return _Summary([f for f in fields if kinds[f] == "number"], [f for f in fields if kinds[f] != "number"],
                         s_ns, min(stop_ns, bf.metadata.end_time_ns), max(1, max_points // 2))
 
+    empty: dict[str, Any] = {}
     with _count_failures() as failures:
-        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, fields, empty):
             ctx.tick(message="read_series")
-            if chunk.height == 0:
-                continue
             last = chunk
+            schema = chunk.schema
             if not kinds:
-                missing = [f for f in fields if f not in chunk.columns or _kind(chunk.schema[f]) == "other"]
+                missing = [f for f in fields if _kind(schema[f]) == "other"]
                 if missing:
                     raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
-                kinds = {f: _kind(chunk.schema[f]) for f in fields}
+                kinds = {f: _kind(schema[f]) for f in fields}
                 single = {c for c, t in _declared_types(info, fields).items() if t == "float32"}
             for f in fields:
-                if f in chunk.columns and chunk.schema[f].is_float():
+                if schema[f].is_float():
                     nan[f] += int(chunk[f].is_nan().sum() or 0)
                     inf[f] += int(chunk[f].is_infinite().sum() or 0)
             if keep:
-                held.append(chunk.select([c for c in dict.fromkeys(["timestamp_ns", *fields]) if c in chunk.columns]))
+                held.append(chunk.select(list(dict.fromkeys(["timestamp_ns", *fields]))))
             else:
                 summary = summary or summarize()
                 summary.add(chunk)
     _note_failures(out, failures)
+    _note_empty(out, empty)
+    aliases = {"t_sec": "@t_sec"} if "t_sec" in fields else {}
     if not kinds:
-        return {**out, "kind": "samples", "columns": {"t_sec": [], **{f: [] for f in fields}}}
+        return {**out, "kind": "samples", "columns": {"t_sec": [], **{aliases.get(f, f): [] for f in fields}},
+                **({"field_aliases": aliases} if aliases else {})}
     if odd := {f: {k: v for k, v in (("nan", nan[f]), ("inf", inf[f])) if v} for f in fields if nan[f] or inf[f]}:
         out["not_finite"] = odd
 
@@ -2130,12 +2268,15 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
         return [budget.clip(v) if isinstance(v, str) else budget.exact(v, f in single)
                 for c in chunks for v in (c[f].to_list() if f in c.columns else [None] * c.height)]
 
-    def times(chunks) -> list[float]:
-        return [_sec(t - t0) for c in chunks for t in c["timestamp_ns"].to_list()]
+    def samples(chunks) -> dict[str, list]:
+        times = [_sec(t - t0) for c in chunks for t in c["timestamp_ns"].to_list()]
+        return {"t_sec": times, **{aliases.get(f, f): values(f, chunks) for f in fields}}
 
     size, room = budget._size, budget.max_bytes() - 600  # the hint below
     if keep:
-        full = {**out, "kind": "samples", "columns": {"t_sec": times(held), **{f: values(f, held) for f in fields}}}
+        full = {**out, "kind": "samples", "columns": samples(held)}
+        if aliases:
+            full["field_aliases"] = aliases
         if size(full) <= room:
             return full
         per_row = (size(full) - size(out)) / n
@@ -2144,7 +2285,7 @@ def read_series(bag: str, topic: str, fields: list[str], start: float | None = N
             summary.add(chunk)
     else:
         some = [last.head(200)]  # enough to say how many rows would fit
-        rows = {"t_sec": times(some), **{f: values(f, some) for f in fields}}
+        rows = samples(some)
         per_row = size(rows) / some[0].height
     fits = max(1, int((room - size(out)) / per_row))
 
@@ -2201,7 +2342,6 @@ _ROW_WISE_METHODS = {
 }
 
 
-_COMPARE_METHODS = {"eq", "ne", "lt", "le", "gt", "ge", "is_between", "is_in"}
 _WORDS = {"true": True, "false": False, "null": None, "none": None}
 _WHERE_HINT = 'Examples: twist.linear.x > 2.0 and data == true, or pl.col("position.0").abs() > 1.5.'
 
@@ -2292,13 +2432,8 @@ def _plain_fields(where: str):
 
 
 class _NoNaN:
-    """Makes NaN count as no value in comparisons, and counts the messages that had one.
-
-    Polars orders NaN above every number, so ``x > 0.9`` would hold for it.
-    :meth:`wrap` goes around each side of a comparison and turns NaN to
-    null, which matches nothing, whichever arithmetic it came from.
-    ``pl.col("x").is_nan()`` is not a comparison and still finds NaN.
-    """
+    """The ``_no_nan`` of :func:`~resurrector.core.transforms.nan_matches_nothing`
+    that also counts the messages that had a NaN."""
 
     def __init__(self) -> None:
         self.found: list = []  # one mask per compared value of the current chunk
@@ -2308,6 +2443,8 @@ class _NoNaN:
 
         if not isinstance(side, pl.Expr):
             return side
+        if not side.meta.root_names():  # a pl.lit: the same for every message
+            return side.fill_nan(None) if pl.select(side).to_series().dtype.is_float() else side
 
         def clean(values):
             if not values.dtype.is_float():
@@ -2332,13 +2469,16 @@ class _NoNaN:
         return int((some & ~matched).sum())
 
 
-def _compile_row_wise(where: str, nan: _NoNaN):
-    """The checked expression for ``where``, and the fields it names."""
+def _compile_row_wise(where: str, nan: _NoNaN, schema=None):
+    """The checked expression for ``where``, and the fields it names. To run
+    it, compile it with the ``schema`` of the table."""
     import ast
 
     import polars as pl
 
-    from resurrector.core.transforms import TOO_DEEP, validate_polars_expression
+    from resurrector.core.transforms import (
+        TOO_DEEP, compile_expression, make_expression, validate_polars_expression,
+    )
 
     if not where.strip():
         raise ToolError("bad_expression", "`where` is empty.", hint=_WHERE_HINT)
@@ -2367,25 +2507,8 @@ def _compile_row_wise(where: str, nan: _NoNaN):
             names += [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
                       and not a.value.startswith("^") and a.value != "*"]
 
-    def wrapped(node):
-        return ast.Call(ast.Name("_no_nan", ast.Load()), [node], [])
-
-    class Wrap(ast.NodeTransformer):
-        def visit_Compare(self, node):
-            self.generic_visit(node)
-            return ast.Compare(wrapped(node.left), node.ops, [wrapped(c) for c in node.comparators])
-
-        def visit_Call(self, node):
-            self.generic_visit(node)
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _COMPARE_METHODS:
-                node.func.value = wrapped(node.func.value)
-                node.args = [wrapped(a) for a in node.args]
-            return node
-
-    tree = ast.fix_missing_locations(Wrap().visit(tree))
     try:
-        expr = eval(compile(tree, "<where>", "eval"),  # noqa: S307 - sandboxed AST
-                    {"__builtins__": {}, "pl": pl, "_no_nan": nan.wrap}, {})
+        expr, _ = make_expression(compile_expression(tree), schema, no_nan=nan.wrap)
     except Exception as e:  # noqa: BLE001
         raise ToolError("bad_expression", f"{type(e).__name__}: {e}", hint=_WHERE_HINT) from e
     if not isinstance(expr, pl.Expr):
@@ -2430,14 +2553,17 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     limit = max(1, min(int(limit), 200))
-    min_ns = float(min_duration_ms) * 1e6
+    if not math.isfinite(min_duration_ms) or min_duration_ms < 0:
+        raise ToolError("invalid_arguments", "min_duration_ms must be finite and nonnegative.",
+                        "Use 0 to include single-message events.")
+    min_ns = ms_to_ns(min_duration_ms)
 
     events: list[dict[str, Any]] = []
     total = 0
     open_start: int | None = None
     open_last: int | None = None
     open_count = 0
-    schema = None  # of the last chunk, as the expression saw it
+    schema = None  # of the last chunk, which the expression was compiled for
 
     def close():
         nonlocal total, open_start, open_last, open_count
@@ -2453,25 +2579,19 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         open_count = 0
 
     seen = skipped = 0
+    empty: dict[str, Any] = {}
     with _count_failures() as failures:
-        for chunk in _view(bf, topic, s_ns, stop_ns).iter_chunks(CHUNK_SIZE):
+        for chunk in _field_chunks(bf, info, s_ns, stop_ns, names, empty):
             ctx.tick(seen, info.message_count, "find_events")
-            if chunk.height == 0:
-                continue
-            if missing := [n for n in names if n not in chunk.columns]:
-                if not seen:
-                    raise _no_field(bf, info, missing, chunk, s_ns, stop_ns)
-                # A field with no value in this whole chunk has no column in it.
-                chunk = chunk.with_columns([pl.lit(None).alias(n) for n in missing])
             seen += chunk.height
-            chunk = for_expression(chunk)
-            if schema not in (None, chunk.schema):
-                # polars keeps the types an expression first ran on.
-                expr, names = _compile_row_wise(where, nan)
-            schema = chunk.schema
+            table = for_expression(chunk)
+            if schema != chunk.schema:
+                schema = chunk.schema
+                expr, names = _compile_row_wise(where, nan, schema)
             try:
-                mask_s = chunk.select(expr.alias("_m")).to_series()
-            except Exception as ex:  # noqa: BLE001
+                # A scalar predicate still describes every message in the chunk.
+                mask_s = table.select("timestamp_ns", expr.alias("_m"))["_m"]
+            except (Exception, pl.exceptions.PanicException) as ex:  # noqa: BLE001
                 types = ", ".join(f"{n} is {_kind(chunk.schema[n])}" for n in names[:10])
                 raise ToolError("bad_expression", f"{type(ex).__name__}: {str(ex).split(chr(10))[0]}",
                                 hint=f"{types}. Text needs quotes; bools compare to true or false."
@@ -2506,6 +2626,7 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
         out["nan_messages_skipped"] = skipped
         out["nan_note"] = "NaN matches no comparison. pl.col(\"x\").is_nan() finds those messages."
     _note_failures(out, failures)
+    _note_empty(out, empty)
     budget.put_list(out, "events", events, None, lambda n: (
         _later_events(events[n - 1]["end_sec"]) if n else "Pass a shorter start=/end=."), reserve=600)
     if total > len(out["events"]):
@@ -2532,7 +2653,7 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     An active topic has ``starts_sec`` or ``ends_sec`` when its first or last
     message in the bag is inside the window, and ``silent_from_sec`` with
     ``silent_for_sec`` when it stopped for a second or more.
-    Uses the cached health report (one full pass per bag, then instant);
+    Uses the cached health report on systems that track file changes;
     on a bag with a damaged part elsewhere, ``health_note`` replaces it.
     Lists the 30 busiest topics, 50 silent ones and 30 issues; a cut list
     has its full count in ``*_total`` and says how to get the rest. Pass
@@ -2548,7 +2669,7 @@ def explain_window(bag: str, start: float, end: float, topics: list[str] | None 
     s, e, _, _ = _window(bf, start, end)
     if e <= s and bf.metadata.duration_sec > 0:  # clamped to the bag's end: a 0 s window has no rates
         raise ToolError("invalid_arguments", f"The window {start}-{end} s holds no time inside the bag.",
-                        hint=f"This bag runs from 0 to {bf.metadata.duration_sec:.3f} s.")
+                        hint=f"This bag runs from 0 to {sec_text(bf.metadata.duration_sec, 3)} s.")
     s, e, win_dur, active, total = window_activity(bf, s, e)
     for t in active:
         for key in ("rate_in_window_hz", "overall_rate_hz"):
@@ -2622,8 +2743,15 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     if info.message_type not in _IMAGE_TYPES:
         raise ToolError("invalid_arguments", f"{topic} is {info.message_type}, not an image topic.",
                         hint="bag_summary shows each topic's type; image topics are sensor_msgs/Image or CompressedImage.")
-    s, _, t_ns, _ = _window(bf, time_sec, None)
-    w_ns = int(max(0.0, float(window_sec)) * 1e9)
+    length = bf.metadata.duration_sec
+    if not 0 <= time_sec <= length:
+        raise ToolError("invalid_arguments", f"time_sec ({time_sec} s) isn't in the bag, which runs from 0 to {sec_text(length, 3)} s.",
+                        hint="It is in seconds from the bag's first message, not wall-clock time.")
+    t_ns = bf.metadata.start_time_ns + sec_to_ns(time_sec)
+    try:
+        w_ns = sec_to_ns(number("window_sec", window_sec))
+    except ValueError as e:
+        raise ToolError("invalid_arguments", f"{e}.", hint="It is seconds either side of time_sec; 2 is the default.") from None
     arr, frame_ns = read_nearest_frame(bf.path, topic, t_ns, w_ns)
     if arr is None and frame_ns is not None:
         raise ToolError("tool_failed", f"The frame on {topic} nearest {time_sec} s is damaged and doesn't decode.",
@@ -2632,7 +2760,7 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     if arr is None:
         raise ToolError("not_found", f"No frame on {topic} within {window_sec} s of {time_sec} s.",
                         hint="Pass a larger window_sec, or check the topic's gaps with topic_stats.",
-                        searched={"start_sec": round(s - window_sec, 3), "end_sec": round(s + window_sec, 3)})
+                        searched={"start_sec": round(time_sec - window_sec, 3), "end_sec": round(time_sec + window_sec, 3)})
     img = Image.fromarray(to_display(arr))
     mw = max(16, min(int(max_width), 4096))
     if img.width > mw:
@@ -2707,6 +2835,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     ctx = _ctx()
     bf = _open_bag(bag)
     topics = list(dict.fromkeys(topics))
+    for topic in topics:
+        _topic_info(bf, topic)
     if len(topics) < 2:
         raise ToolError("invalid_arguments", "Pass at least two different topics to sync.",
                         hint="bag_summary lists the topics; read_series reads one topic alone.")
@@ -2866,9 +2996,10 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     decoded stop the export unless ``skip_undecodable`` is true. Returns the
     folder, the files written with their sizes and the ``topic`` each holds
     (none when it holds several), and what they leave out:
-    ``skipped_topics`` have no messages, ``fields_left_out`` are the pixels,
-    points, covariances and long arrays no table holds, and
-    ``decode_failures`` count messages that couldn't be read.
+    ``skipped_topics`` had nothing to write, with the reason,
+    ``fields_left_out`` are the pixels, points, covariances and long arrays
+    no table holds, and ``decode_failures`` count messages that couldn't be
+    read.
     """
     from resurrector.core.export import (
         EXPORT_FORMATS,
@@ -2881,6 +3012,8 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     from resurrector.core.output_folder import read_listing
 
     ctx = _ctx()
+    if topics == []:
+        raise ToolError("invalid_arguments", "topics is empty.", hint="Name the topics, or leave it out for all of them.")
     bf = _open_bag(bag)
     try:
         format = resolve_preset(preset, format=format)["format"]
@@ -2971,7 +3104,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     (``resurrector contract init`` writes one from a good bag); every bag
     is checked against it for missing topics and rates out of range.
     Lists up to 50 bags, failing ones first; ``offset`` skips that many to
-    reach the rest. Health results are cached, so a repeat is quick.
+    reach the rest. Health results are cached on systems that track file changes.
     """
     from types import SimpleNamespace
 
@@ -2989,6 +3122,9 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     if contract:
         rules_file = _resolve(contract)
         init = f"{command_line('contract', 'init')} <good bag> -o {quote_arg(str(rules_file))}"
+        if rules_file.is_dir():
+            raise ToolError("invalid_arguments", f"{rules_file} is a folder, not a contract.",
+                            hint="Name the contract file in it.")
         if not rules_file.is_file():
             raise ToolError("not_found", f"No contract at {rules_file}.",
                             hint=f"`{init}` writes one from a bag that is known to be good.")
@@ -3054,6 +3190,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         rows.append(entry)
     rows.sort(key=lambda r: r["passed"])  # stable: failing first, then as found
 
+    names = short_names(r["bag_path"] for r in rows)
     failed = [r for r in rows if not r["passed"]]
     with_errors = [r for r in rows if r["errors"]]
     broken = [r for r in rows if r.get("contract_violations")]
@@ -3061,7 +3198,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
     drift = [i for i in fleet if i["severity"] == "error"]
 
     def some(bags: list[dict]) -> str:
-        return _some([Path(r["bag_path"]).name for r in bags])
+        return _some([names[r["bag_path"]] for r in bags])
 
     reasons = []
     if outside:
@@ -3069,7 +3206,7 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         reasons.append(f"{len(outside)} of {len(files) + len(outside)} bags weren't checked, because they are links that "
                        f"lead out of the folders this server may read: {_some([f.name for f in outside])}. {refused['hint']}")
     elif not files:
-        reasons.append(f"There is no bag under {p}, so nothing was checked.")
+        reasons.append(f"Nothing was checked: there is no bag under {p}.")
     if with_errors:
         first = next(i for i in with_errors[0]["issues"] if i["severity"] == "error")
         reasons.append(f"{len(with_errors)} of {len(rows)} bags have errors: {some(with_errors)}. "
