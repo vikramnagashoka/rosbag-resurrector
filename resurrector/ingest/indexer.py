@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import duckdb
 import numpy as np
@@ -54,25 +54,29 @@ def index_holder(error: Exception) -> str | None:
     return f"another process (PID {pid[1]})" if pid else "another process"
 
 
-def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str, str] | None:
+_REFUSED = re.compile(r"(?i)permission denied|operation not permitted|read-only file system")
+
+
+def index_problem(path: Path, error: Exception, db_flag: str = "", option: str = "--db") -> tuple[str, str] | None:
     """Why the index at ``path`` can't be used and what to do about it, for an
     error that opening, reading or writing it raised. None when the error isn't
     about the file.
 
     Tags, notes and datasets live only in the index, so the advice never
     deletes it. ``db_flag`` is the option that names this index, for the
-    commands in the advice (empty for the default one).
+    commands in the advice (empty for the default one), and ``option`` how the
+    caller is told of another index (Python code has no ``--db``).
     """
     text = str(error)
     if who := index_holder(error):
         return (f"{who} has it open, such as a Python session or a dataset export",
-                "Try again when it's done, or pass another index with --db.")
+                f"Try again when it's done, or pass another index with {option}.")
     if re.search(r"(?i)no space left|not enough space on the disk|quota exceeded", text):
-        return "the disk is full", "Free some space, or pass an index on another disk with --db."
-    if refused := re.search(r"(?i)permission denied|read-only file system", text):
-        return refused[0].lower(), "Pass an index in a folder you can write to with --db."
+        return "the disk is full", f"Free some space, or pass an index on another disk with {option}."
+    if refused := _REFUSED.search(text):
+        return refused[0].lower(), f"Pass an index in a folder you can write to with {option}."
     if path.is_dir():
-        return "it's a folder", f"Pass an index file with --db, e.g. --db {shlex.quote(str(path / 'index.db'))}."
+        return "it's a folder", f"Pass an index file with {option}, such as {shlex.quote(str(path / 'index.db'))}."
     if "version number" in text:
         from resurrector.core.invocation import frozen_name, install_kind, package_upgrade_command
 
@@ -83,7 +87,7 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
             fix = f"Upgrade DuckDB with: {upgrade}"
         else:
             whose = frozen_name() if install_kind() == "frozen" else "This temporary copy"
-            fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with --db."
+            fix = f"{whose} brings its own DuckDB: start a newer one, or pass another index with {option}."
         return f"a newer DuckDB than this install's {duckdb.__version__} wrote it", fix
     if not (isinstance(error, (duckdb.FatalException, duckdb.InternalException, duckdb.SerializationException))
             or re.search(r"(?i)corrupt|checksum|enough bytes|attempted to read|not a valid DuckDB|WAL file", text)):
@@ -92,7 +96,7 @@ def index_problem(path: Path, error: Exception, db_flag: str = "") -> tuple[str,
              if p.exists() or p == path}
     rebuild = " && ".join([*aside.values(), f"{command_prefix()} scan FOLDER{db_flag}"])
     if "not a valid DuckDB" in text:
-        return "it isn't a resurrector index", f"Pass another path with --db, or start a new one: {rebuild}"
+        return "it isn't a resurrector index", f"Pass another path with {option}, or start a new one: {rebuild}"
     if len(aside) == 2:  # what the .wal adds may be all that is damaged
         return "it's damaged", ("Put the changes made last aside, which may be all that is damaged, and try again: "
                                 f"{aside[Path(f'{path}.wal')]}")
@@ -1352,6 +1356,21 @@ def has_changed(bag: dict[str, Any]) -> bool:
                 and bag.get("scored_ctime_ns") not in (None, recording_ctime_ns(path)))
     except (OSError, ValueError):  # ValueError: a recording folder without its files
         return False
+
+
+_Index = TypeVar("_Index")
+
+
+def open_to_read(cls: Callable[..., _Index], db_path: str | Path | None = None, wait_sec: float = 0.0) -> _Index:
+    """A :class:`BagIndex` or DatasetManager to look things up in. Opened like
+    any other, which upgrades an older index, or read-only where this user or
+    a sandbox may not write to it (``codex exec`` runs shell commands so)."""
+    try:
+        return cls(db_path, wait_sec=wait_sec)
+    except (duckdb.Error, OSError) as e:
+        if not _REFUSED.search(str(e)):
+            raise
+        return cls(db_path, read_only=True, wait_sec=wait_sec)
 
 
 class OnDemandIndex:

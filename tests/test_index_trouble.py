@@ -12,11 +12,13 @@ DuckDB said to upgrade Resurrector, which doesn't change DuckDB; and a mistyped
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -225,6 +227,43 @@ def test_every_surface_says_what_is_wrong(problem, db, bag, monkeypatch):
     assert r.status_code == 503 and says in message, r.text
     if "scan FOLDER" in message:  # would catch: `dashboard --db X` told to rebuild the default index
         assert f"scan FOLDER --db {shlex.quote(str(db))}" in message
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a file this user may not write")
+@pytest.mark.parametrize("with_dataset", [False, True])
+def test_a_read_only_index_is_read(db, bag, with_dataset, monkeypatch):
+    """`list`, `dataset list`, `search-frames` and search() wrote nothing and still said "permission denied",
+    as `codex exec` gives a shell command a disk it can't write to."""
+    monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db))
+    assert _run("scan", bag).exit_code == 0
+    if with_dataset:
+        assert _run("dataset", "create", "picks").exit_code == 0
+    folder = db.parent
+    db.chmod(0o444)
+    folder.chmod(0o555)
+    try:
+        listed, datasets, frames = _run("list"), _run("dataset", "list"), _run("search-frames", "a red box")
+        [hit] = search("topic:/imu/data")
+        written = _run("tag", bag, "--add", "a:b")
+    finally:
+        folder.chmod(0o755)
+        db.chmod(0o644)
+    assert listed.exit_code == 0 and "1 bag." in listed.output, listed.output
+    assert datasets.exit_code == 0 and ("picks" if with_dataset else "No datasets") in datasets.output, datasets.output
+    assert "No bags have CLIP frame embeddings yet" in frames.output, frames.output
+    assert hit["path"] == str(bag.resolve())
+    assert written.exit_code == 1 and "Pass an index in a folder you can write to with --db" in written.output
+
+
+def test_search_says_which_bags_are_gone(tmp_path):
+    """search() gave a deleted bag with its score of 100, as if it were there; `list` marks it."""
+    for name in ("here", "gone", "other"):
+        generate_bag(tmp_path / "bags" / f"{name}.mcap", BagConfig(duration_sec=0.3))
+    assert _run("scan", tmp_path / "bags").exit_code == 0
+    (tmp_path / "bags" / "gone.mcap").unlink()
+    generate_bag(tmp_path / "bags" / "other.mcap", BagConfig(duration_sec=0.5))
+    found = {Path(b["path"]).stem: (b["missing"], b["changed"]) for b in search("")}
+    assert found == {"here": (False, False), "gone": (True, False), "other": (False, True)}
 
 
 def test_a_bug_in_a_query_is_not_blamed_on_the_index(db, monkeypatch):

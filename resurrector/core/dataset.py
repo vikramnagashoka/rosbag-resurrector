@@ -150,6 +150,7 @@ class DatasetManager:
         db_path: Custom index DB. ``None`` uses ``RESURRECTOR_DB_PATH``, else
             ``<RESURRECTOR_HOME>/index.db`` (``~/.resurrector/index.db`` by default).
         wait_sec: How long to keep trying while another process has the index open.
+        read_only: Only look datasets up, in an index that may not be written to.
 
     Example::
 
@@ -168,13 +169,17 @@ class DatasetManager:
         mgr.close()
     """
 
-    def __init__(self, db_path: str | Path | None = None, wait_sec: float = 0.0):
+    def __init__(self, db_path: str | Path | None = None, wait_sec: float = 0.0, read_only: bool = False):
         # Same rule as BagIndex (RESURRECTOR_DB_PATH, else RESURRECTOR_HOME/index.db),
         # so datasets and scanned bags share one index.
         self.db_path = user_path(db_path) if db_path else default_index_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: duckdb.DuckDBPyConnection | None = connect_index(self.db_path, wait_sec=wait_sec)
+        self._conn: duckdb.DuckDBPyConnection | None = connect_index(self.db_path, read_only, wait_sec)
         self._wait_sec = wait_sec
+        if read_only:
+            if self._conn.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = 'datasets'").fetchone():
+                return
+            self._conn = connect_index(Path(":memory:"))  # one that scan made, without datasets
         with index_lock:
             self._init_schema()
 

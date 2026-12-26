@@ -187,7 +187,7 @@ def _db_path(db: Path | None) -> Path:
     return Path(db) if db else default_index_path()
 
 
-def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | None = None):
+def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | None = None, reads: bool = False):
     """``cls(db)`` for an index class (BagIndex, DatasetManager), or a
     one-line error on stderr and exit 1 when its DuckDB file can't be
     opened: locked by another process, a folder, damaged, not a DuckDB file.
@@ -195,33 +195,37 @@ def _open_db(cls, db: Path | None, create_with: str | None, wait_sec: float | No
     ``create_with`` is for a command that has nothing to do in a new index:
     the command that makes one. A ``--db`` that isn't there is then most
     likely a typo, and an error; the default index not being there yet is an
-    empty one, in memory so that no file is left.
+    empty one, in memory so that no file is left. ``reads``: the command
+    changes nothing, so an index it may only read will do.
     """
     import duckdb
+
+    from resurrector.ingest.indexer import open_to_read
 
     if create_with and not _db_path(db).exists():
         if db:
             raise _stop(f"No index at {db}. To make one: {_command(*create_with.split(), db=db)}")
         db = Path(":memory:")
+    wait_sec = _INDEX_WAIT_SEC if wait_sec is None else wait_sec
     try:
-        return cls(db, wait_sec=_INDEX_WAIT_SEC if wait_sec is None else wait_sec)
+        return open_to_read(cls, db, wait_sec) if reads else cls(db, wait_sec=wait_sec)
     except (duckdb.Error, OSError) as e:
         raise _stop(f"Can't open the index {_db_path(db)}: {index_trouble(db, e)}")
 
 
-def _open_index(db: Path | None = None, *, create: bool = False, wait_sec: float | None = None):
+def _open_index(db: Path | None = None, *, create: bool = False, wait_sec: float | None = None, reads: bool = False):
     """The bag index at ``db`` (default: the user's), via :func:`_open_db`.
     With ``create``, a new one is made when it isn't there."""
     from resurrector.ingest.indexer import BagIndex
 
-    return _open_db(BagIndex, db, None if create else "scan FOLDER", wait_sec)
+    return _open_db(BagIndex, db, None if create else "scan FOLDER", wait_sec, reads)
 
 
-def _open_datasets(db: Path | None = None, *, create: bool = False):
+def _open_datasets(db: Path | None = None, *, create: bool = False, reads: bool = False):
     """A DatasetManager on the index at ``db``, via :func:`_open_db`."""
     from resurrector.core.dataset import DatasetManager
 
-    return _open_db(DatasetManager, db, None if create else "dataset create NAME")
+    return _open_db(DatasetManager, db, None if create else "dataset create NAME", reads=reads)
 
 
 # --json on the read commands: one option (json_option), one writer
@@ -939,7 +943,7 @@ def list_bags(
                 raise typer.BadParameter(str(e), param_hint=option)
 
     filters = {"after": after, "before": before, "has_topic": has_topic, "min_health": min_health, "tag_filter": tag}
-    index = _open_index(db)
+    index = _open_index(db, reads=True)
     try:
         bags = index.list_bags(**filters, limit=(LIST_LIMIT if limit is None else limit) or None)
         total, indexed = index.count_bags(**filters), index.count()
@@ -2864,7 +2868,7 @@ def dataset_list(
     """
     from rich.table import Table
 
-    mgr = _open_datasets(db)
+    mgr = _open_datasets(db, reads=True)
     datasets = mgr.list_datasets()
     if json_output is not None:
         mgr.close()
@@ -3274,13 +3278,13 @@ def search_frames_cmd(
 
     from resurrector.core.exceptions import ClipModelError
     from resurrector.core.vision import FrameSearchEngine, save_search_results
-    from resurrector.ingest.indexer import BagIndex, OnDemandIndex
+    from resurrector.ingest.indexer import BagIndex, OnDemandIndex, open_to_read
 
     if not query.strip():
         err_console.print("[red]Say what to look for, e.g. resurrector search-frames \"a red box\".[/red]")
         raise typer.Exit(1)
 
-    index = _open_index(db)
+    index = _open_index(db, reads=True)
     count = index.count_frame_embeddings()
     index.close()
     # Checked before anything loads CLIP: embedding the query downloads a
@@ -3295,7 +3299,7 @@ def search_frames_cmd(
         )
         raise typer.Exit(1)
 
-    engine = FrameSearchEngine(OnDemandIndex(lambda: BagIndex(db, wait_sec=30)))
+    engine = FrameSearchEngine(OnDemandIndex(lambda: open_to_read(BagIndex, db, wait_sec=30)))
     try:
         if clips:
             results = engine.search_temporal(

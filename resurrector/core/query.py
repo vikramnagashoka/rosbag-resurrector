@@ -10,7 +10,7 @@ import duckdb
 
 from resurrector.core.exceptions import IndexUnusableError
 from resurrector.core.paths import default_index_path, user_path
-from resurrector.ingest.indexer import BagIndex, index_problem
+from resurrector.ingest.indexer import BagIndex, has_changed, index_problem, is_missing, open_to_read
 
 
 def search(
@@ -47,7 +47,9 @@ def search(
         List of bag dicts (each has ``id``, ``path``, ``health_score``,
         ``damage``, ``duration_sec``, ``start_time_ns``, ``topics``, etc.),
         newest first. ``damage`` says which part of a bag can't be read; such
-        a bag has no score.
+        a bag has no score, so no ``health:`` term matches it. ``missing`` is
+        True when the file is gone, ``changed`` when another one is in its
+        place; the rest is then about the file that was scanned.
         Empty list if no matches.
 
     Raises:
@@ -66,14 +68,15 @@ def search(
     """
     try:
         # Two seconds: another program has it open only while it writes a bag.
-        index = BagIndex(db_path, wait_sec=2.0)
+        index = open_to_read(BagIndex, db_path, wait_sec=2.0)
         try:
-            return index.search(query, limit=limit)
+            bags = index.search(query, limit=limit)
         finally:
             index.close()
+        return [{**bag, "missing": is_missing(bag["path"]), "changed": has_changed(bag)} for bag in bags]
     except duckdb.Error as e:
         path = user_path(db_path) if db_path else default_index_path()
         flag = f" --db {shlex.quote(str(path))}" if db_path else ""
-        if problem := index_problem(path, e, flag):
+        if problem := index_problem(path, e, flag, option="db_path="):
             raise IndexUnusableError(path, ". ".join(problem)) from e
         raise
