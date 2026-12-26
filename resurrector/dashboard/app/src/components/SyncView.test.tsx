@@ -4,6 +4,7 @@ import React from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type SyncedDataResponse } from '../api'
+import { BagFile } from '../lib/bagFile'
 import { HeldView } from '../lib/useKept'
 import SyncView from './SyncView'
 
@@ -34,6 +35,11 @@ it('aligns with the tolerance and anchor you set, and leaves what is empty to th
   await run()
   expect(asked()).toEqual([['/a', '/b', '/c'], 'interpolate', 20, '/c'])
   expect(screen.getByText(/^\/c has no messages.*Choose another anchor/)).toBeTruthy()
+
+  set('Tolerance (ms)', 'no limit')
+  await run()
+  expect(asked()[2]).toBe('no limit')
+  set('Tolerance (ms)', '20')
 
   fireEvent.click(field('/c'))
   expect(field('Anchor').value).toBe('')
@@ -79,6 +85,26 @@ it('shows no rows of other settings than those on screen', async () => {
   expect(screen.getByRole('alert')).toHaveTextContent('no such luck')
   set('Tolerance (ms)', '20')
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('keeps its rows until those of a new file are here, unless that file lacks one of the topics', async () => {
+  // Would catch: the rows aligned to /c under /a and /b alone.
+  const rows = { ...none, total: 1, data: [{ timestamp_ns: 1 }], t_sec: [0] } as unknown as SyncedDataResponse
+  vi.mocked(api.getSyncedData).mockResolvedValue(rows)
+  const tab = (file: string, topics: string[]) => (
+    <BagFile.Provider value={file}><SyncView bagId={1} availableTopics={topics} /></BagFile.Provider>)
+  const { rerender } = render(tab('1', ['/a', '/b', '/c']))
+  for (const name of ['/a', '/b', '/c']) fireEvent.click(field(name))
+  set('Anchor', '/c')
+  await run()
+  for (const [file, topics, anchor, stay] of [['2', ['/a', '/b', '/c'], '/c', true], ['3', ['/a', '/b'], undefined, false]] as const) {
+    let answer = (_: SyncedDataResponse) => {}
+    vi.mocked(api.getSyncedData).mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
+    await act(async () => rerender(tab(file, [...topics])))
+    expect([asked()[0], asked()[3], screen.queryByRole('table') !== null]).toEqual([topics, anchor, stay])
+    await act(async () => answer(rows))
+    expect(screen.getByRole('table')).toBeTruthy()
+  }
 })
 
 it('comes back with the settings it had', () => {

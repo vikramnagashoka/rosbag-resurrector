@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 from mcap.writer import Writer
+from mcap_ros2._dynamic import serialize_dynamic
 from typer.testing import CliRunner
 
 from resurrector.agent import tools
@@ -29,16 +31,17 @@ from resurrector.dashboard.api import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
 from resurrector.ingest.indexer import BagIndex, index_bag
 from resurrector.ingest.scanner import scan_path
+from tests.fixtures.known_values_bag import _IMAGE
 from tests.fixtures.rlds import fake_tensorflow, read_rlds
 
 T0 = 1_700_000_000_000_000_000
 TOPICS = ["/fast", "/slow"]
 
 
-def _bag(path, slow=5, fast=100, odd=False):
+def _bag(path, slow=5, fast=100, odd=False, camera=False):
     """The value is the time in ms. /fast: every 10 ms for 1 s. /slow: at 3,
     103, ... ms. /silent never has a message. /odd, on request, has a type
-    without a definition."""
+    without a definition, and /cam three pictures."""
     with open(path, "wb") as f:
         w = Writer(f)
         w.start()
@@ -51,6 +54,13 @@ def _bag(path, slow=5, fast=100, odd=False):
         if odd:
             channel = w.register_channel("/odd", "cdr", w.register_schema("weird_msgs/msg/Odd", "", b""))
             w.add_message(channel, T0, b"\0\1\0\0abcd", T0)
+        if camera:
+            name = "sensor_msgs/msg/CompressedImage"
+            encode = serialize_dynamic(name, _IMAGE)[name]
+            channel = w.register_channel("/cam", "cdr", w.register_schema(name, "ros2msg", _IMAGE.encode()))
+            for i in range(3):
+                t, header = T0 + i * 10**8, {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "c"}
+                w.add_message(channel, t, encode({"header": header, "format": "png", "data": b"\x89PNG"}), t)
         w.finish()
     return path
 
@@ -146,7 +156,7 @@ def test_the_cli_and_the_agent_give_it_too(bag, tmp_path, monkeypatch, settings)
 
 @pytest.mark.parametrize("asked, why", [
     ({"sync": "closest"}, "closest"),
-    ({"sync": "nearest", "sync_tolerance_ms": -1}, "sync_tolerance_ms must be a number, 0 or more"),
+    ({"sync": "nearest", "sync_tolerance_ms": -1}, "must be a number, 0 or more, or"),
     ({"sync": "nearest", "sync_anchor": "/silent"}, "The anchor /silent isn't one of the synced topics: /fast, /slow"),
     ({"preset": "training-tabular", "sync_anchor": "/silent"}, "The anchor /silent isn't one of the synced topics"),
     ({"sync": "nearest", "sync_anchor": "/nope"}, "/nope"),
@@ -190,7 +200,7 @@ def test_the_agents_sync_object(bag, tmp_path, monkeypatch):
 def test_the_cli_names_a_setting_without_a_sync(bag, tmp_path, caplog):
     out = ["--sync-tolerance-ms", 5, "--sync-anchor", "/slow"]
     _run("export", bag, *out, "-t", "/fast", "-t", "/slow", "-o", tmp_path / "x")
-    assert "sync_tolerance_ms only applies with sync; sync_anchor only applies with sync." in caplog.text
+    assert "--sync-tolerance-ms only applies with --sync; --sync-anchor only applies with --sync." in caplog.text
     _run("dataset", "create", "ds")
     _run("dataset", "add-version", "ds", "1", "-b", bag, *out,
          said="Not used: --sync-tolerance-ms only applies with --sync; --sync-anchor only applies with --sync.")
@@ -223,7 +233,7 @@ def test_every_format_that_aligns_takes_them(bag, export, tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("settings, why", [
-    ({"sync_tolerance_ms": -1}, "sync_tolerance_ms must be a number, 0 or more, got -1.0"),
+    ({"sync_tolerance_ms": -1}, 'sync_tolerance_ms must be a number, 0 or more, or "no limit", got \'-1\''),
     ({"sync_tolerance_ms": "nan"}, "sync_tolerance_ms must be a number"),
     ({"sync_tolerance_ms": -1, "sync": False}, "sync_tolerance_ms must be a number"),
     ({"sync_anchor": "/silent"}, "The anchor /silent isn't one of the synced topics: /fast, /slow."),
@@ -287,13 +297,15 @@ def test_a_part_without_the_anchor_says_so(bag, tmp_path, monkeypatch):
     try:
         mgr.create("ds")
         for format in ("parquet", "rlds"):
-            for version, bags in ((format, [bag, silent]), (f"{format}-none", [silent, silent])):
-                mgr.create_version("ds", version, [BagRef(path=str(b)) for b in bags], topics=TOPICS,
+            def version(name, *bags):
+                mgr.create_version("ds", name, [BagRef(path=str(b)) for b in bags], topics=TOPICS,
                                    sync_config=SyncConfig(anchor="/slow"), export_format=format)
+            version(format, bag, silent)
             out = mgr.export_version("ds", format, tmp_path / "ds")
             assert _left_out(out) == {("silent.mcap", t): why for t, why in want.items()}
-            with pytest.raises(EmptyExportError, match="'/slow' has none"):
-                mgr.export_version("ds", f"{format}-none", tmp_path / "ds")
+            # Without a row in any bag its export could only fail.
+            with pytest.raises(EmptyExportError, match="'/slow' has none.*the version wasn't made"):
+                version(f"{format}-none", silent, silent)
     finally:
         mgr.close()
 
@@ -369,7 +381,7 @@ def test_an_undecodable_topic_that_is_not_used_stops_nothing(tmp_path, bag, capl
     odd = _bag(tmp_path / "odd.mcap", odd=True)
     _run("export", odd, "-t", "/fast", "--action-topic", "/odd", "--skip-undecodable", "-o", tmp_path / "a")
     _run("export", odd, "-t", "/fast", "-t", "/slow", "--sync-anchor", "/odd", "-o", tmp_path / "b")
-    assert "sync_anchor only applies with sync" in caplog.text
+    assert "--sync-anchor only applies with --sync" in caplog.text
     _run("export", odd, "-t", "/fast", "--sync", "nearest", "--sync-anchor", "/odd", "-o", tmp_path / "c")
 
 
@@ -465,12 +477,41 @@ def test_the_agent_calls_an_anchor_without_rows_an_argument(bag, tmp_path, monke
         assert "sync takes method" in error["hint"]
 
 
-def test_a_preset_leaves_topics_it_does_not_take_alone(tmp_path, bag, monkeypatch):
-    """Would catch: camera-only refused because of a topic that has no pictures."""
+def test_a_preset_leaves_topics_it_does_not_take_alone(tmp_path, monkeypatch, client):
+    """Would catch: camera-only refused at any site because of a topic that
+    has no pictures, or a question about it, and /cam refused with it."""
+    import asyncio
+
+    pytest.importorskip("mcp")
+    from mcp.client import Client
+
+    from resurrector.agent.server import build_server
+
     monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
-    odd = _bag(tmp_path / "odd.mcap", odd=True)
-    error = tools.call("export", {"bag": str(odd), "preset": "camera-only"})["error"]
-    assert error["code"] == "invalid_arguments" and "exports image topics, and odd.mcap has none" in error["message"]
+    odd = _bag(tmp_path / "odd.mcap", odd=True, camera=True)
+    out = Path(tools.call("export", {"bag": str(odd), "preset": "camera-only"})["path"])
+    assert [f.name for f in out.glob("*.h5")] == ["cam.h5"]
+    _run("export", odd, "--preset", "camera-only", "-o", tmp_path / "cli")
+    assert [f.name for f in (tmp_path / "cli").glob("*.h5")] == ["cam.h5"]
+
+    asked = []
+
+    async def question(_ctx, params):
+        asked.append(params.message)
+        raise AssertionError(params.message)
+
+    async def over_mcp(**args):
+        async with Client(build_server(str(tmp_path / "mcp")), mode="legacy", elicitation_callback=question) as c:
+            return await c.call_tool("export", {"bag": str(odd), **args})
+    r = asyncio.run(over_mcp(preset="camera-only"))
+    assert not r.is_error and [f.name for f in Path(r.structured_content["path"]).glob("*.h5")] == ["cam.h5"], r
+    assert asked == []
+    asyncio.run(over_mcp())   # every topic, so /odd too
+    assert len(asked) == 1 and "/odd" in asked[0]
+
+    none = _bag(tmp_path / "none.mcap", odd=True)
+    error = tools.call("export", {"bag": str(none), "preset": "camera-only"})["error"]
+    assert error["code"] == "invalid_arguments" and "exports image topics, and none.mcap has none" in error["message"]
 
 
 def test_an_anchor_stops_only_an_export_that_uses_it(bag, tmp_path):
@@ -507,10 +548,13 @@ def test_the_folder_lists_the_sync_settings(bag, tmp_path, split):
     """Would catch: a folder that doesn't say which anchor and tolerance its rows are of."""
     def export(**settings):
         return BagFrame(bag).export(TOPICS, output=str(tmp_path / "x"), sync=True, **split, **settings)
-    for settings in (["nearest", 20, "/fast"], ["interpolate", None, "/slow"], ["nearest", "no limit", None]):
-        method, tolerance, anchor = settings
-        out = export(sync_method=method, sync_tolerance_ms=float("inf") if tolerance == "no limit" else tolerance, sync_anchor=anchor)
-        assert json.loads((out / ".resurrector-export.json").read_text())["settings"]["sync"][1:4] == settings
+    for asked, used in ((["nearest", 20, "/fast"], ["nearest", 20, "/fast"]), (["interpolate", None, "/slow"], ["interpolate", "no limit", "/slow"]),
+                        (["nearest", "no limit", None], ["nearest", "no limit", None]), (["nearest", None, None], ["nearest", 50, None])):
+        out = export(**dict(zip(("sync_method", "sync_tolerance_ms", "sync_anchor"), asked)))
+        listing = json.loads((out / ".resurrector-export.json").read_text())
+        assert listing["settings"]["sync"][1:4] == used
+        # The same with the anchor that was picked: /fast has the most messages.
+        assert listing["sync"] == {"method": used[0], "tolerance_ms": used[1], "anchor": used[2] or "/fast"}
 
 
 @pytest.mark.parametrize("split", [{}, {"split": {"a": 0.5, "b": 0.5}},
@@ -527,3 +571,277 @@ def test_an_export_without_a_row_names_what_has_none(bag, tmp_path, split):
     assert only.anchor == "/silent" and "'/silent' has none" in str(only)
     every = error(BagFrame(_bag(tmp_path / "none.mcap", slow=0, fast=0)), ["/slow", "/silent"])
     assert every.anchor is None and "/slow" in str(every)
+
+
+# What each way to give a tolerance means, and what no site takes. "no limit"
+# is what every file and answer says for an infinite one.
+LIMITS = {20: 20, "20": 20, "2e1": 20, 0: 0, "no limit": "no limit", " No Limit ": "no limit", "inf": "no limit",
+          "Infinity": "no limit", float("inf"): "no limit"}
+NO_LIMITS = [-1, "-1", "fast", "2O", float("nan"), "nan", ""]
+
+
+@pytest.fixture
+def sites(bag, client, tmp_path, monkeypatch):
+    """``{site: call(sync settings) -> (error, answer)}`` for each place that
+    takes the settings of a sync, by the names ``bf.sync`` has for them."""
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
+    monkeypatch.setenv("COLUMNS", "300")
+    number, bf, made = _indexed(bag), BagFrame(bag), iter(range(10**6))
+    topics = [x for t in TOPICS for x in ("-t", t)]
+
+    def named(settings):
+        return {k if k.startswith("sync") else f"sync_{k}": v for k, v in settings.items()}
+
+    def out():
+        return str(tmp_path / f"out{next(made)}")
+
+    def listed(folder):
+        return _strict((Path(folder) / ".resurrector-export.json").read_text())["sync"]
+
+    def python(call):
+        try:
+            return None, call()
+        except (ValueError, KeyError) as e:
+            return str(e), None
+
+    def command(*args, read=lambda r: None, **settings):
+        flags = [f"{'--sync' if k == 'method' else '--sync-' + k.replace('_', '-')}={v}" for k, v in settings.items()]
+        r = CliRunner().invoke(cli, [str(a) for a in (*args, *flags)])
+        assert r.exit_code in (0, 1, 2), r.output
+        return (" ".join(r.stderr.replace("│", " ").split()), None) if r.exit_code else (None, read(r))
+
+    def http(r, read):
+        assert r.status_code in (200, 400), r.text
+        return (r.json()["detail"], None) if r.status_code == 400 else (None, read(_strict(r.text)))
+
+    def tool(name, read, **args):
+        r = _strict(json.dumps(tools.call(name, {"bag": str(bag), "topics": TOPICS, **args})))
+        return (r["error"]["message"], None) if "error" in r else (None, read(r))
+
+    def three(r):
+        return {k: r[k] for k in ("method", "tolerance_ms", "anchor")}
+
+    def version(make):
+        """Makes a version and returns what its export says."""
+        name = f"v{next(made)}"
+        error, _ = make(name)
+        if error:
+            return error, None
+        r = client.post(f"/api/datasets/ds/versions/{name}/export", json={"output_dir": str(tmp_path / "ds")})
+        said = _strict(r.text)["sync"]
+        config = _strict((tmp_path / "ds" / "ds" / name / "dataset_config.json").read_text())["config"]
+        assert three(config["sync_config"]) == said == listed(tmp_path / "ds" / "ds" / name)
+        return None, said
+
+    def new_version(name, **settings):
+        with closing(DatasetManager()) as mgr:
+            mgr.create_version("ds", name, [BagRef(path=str(bag))], topics=TOPICS, sync_config=SyncConfig(**settings))
+
+    with closing(DatasetManager()) as mgr:
+        mgr.create("ds")
+    # A sync without a method is the CLI's --sync alone, which needs one.
+    default = lambda s: {"method": "nearest", **s}  # noqa: E731
+    return {
+        "bf.sync": lambda s: python(lambda: (bf.sync(TOPICS, **s), None)[1]),
+        "bf.export": lambda s: python(lambda: listed(bf.export(TOPICS, output=out(), sync=True, **named(s)))),
+        "bf.export split": lambda s: python(lambda: listed(
+            bf.export(TOPICS, output=out(), sync=True, split={"a": 0.5, "b": 0.5}, **named(s)))),
+        "bf.export random split": lambda s: python(lambda: listed(bf.export(
+            TOPICS, output=out(), sync=True, split={"a": 0.5, "b": 0.5}, split_strategy="random", **named(s)))),
+        "export": lambda s: command("export", bag, *topics, "-o", out(), "--json", "-", **default(s),
+                                    read=lambda r: _strict(r.stdout)["sync"]),
+        "GET sync": lambda s: http(client.get(f"/api/bags/{number}/sync", params={"topics": ",".join(TOPICS), **s}), lambda r: None),
+        "POST export": lambda s: http(client.post(f"/api/bags/{number}/export", params={
+            "topics": ",".join(TOPICS), "sync": True, "output_dir": out(), **named(s)}), lambda r: r["sync"]),
+        "tool sync_topics": lambda s: tool("sync_topics", three, **s),
+        "tool export": lambda s: tool("export", lambda r: r["sync"], sync=s),
+        "create_version": lambda s: version(lambda name: python(lambda: new_version(name, **s))),
+        "add-version": lambda s: version(lambda name: command("dataset", "add-version", "ds", name, "-b", bag, *topics, **default(s))),
+        "POST versions": lambda s: version(lambda name: http(client.post("/api/datasets/ds/versions", json={
+            "version": name, "bag_refs": [{"path": str(bag)}], "topics": TOPICS,
+            "sync_config": {k: None if v != v else v for k, v in s.items()} if s else s}), lambda r: None)),
+    }
+
+
+NO_ANSWER = {"bf.sync", "GET sync"}   # the table is the answer
+
+
+def test_every_site_takes_a_tolerance_the_same_way_and_says_which_it_used(sites):
+    """Would catch: "no limit" answered by a tool that doesn't take it, "20"
+    taken by one tool and not the other, and an export that doesn't say
+    which topic it was anchored to."""
+    for asked, used in LIMITS.items():
+        for site, sync in sites.items():
+            if site == "POST versions" and asked == float("inf"):
+                continue   # JSON has no such number
+            error, said = sync({"tolerance_ms": asked})
+            want = None if site in NO_ANSWER else {"method": "nearest", "tolerance_ms": used, "anchor": "/fast"}
+            assert (site, asked, error, said) == (site, asked, None, want)
+            if want:   # what it says can be sent back
+                assert sync(said) == (None, said), site
+    for site, sync in sites.items():
+        for method, used in (("nearest", 50), ("interpolate", "no limit"), ("sample_and_hold", "no limit")):
+            if site not in NO_ANSWER:
+                want = {"method": method, "tolerance_ms": used, "anchor": "/slow"}
+                assert (site, *sync({"method": method, "anchor": "/slow"})) == (site, None, want)
+
+
+# How a command says it: by its flag. Typer has a sentence of its own around it.
+SAID = {"export": "--sync-tolerance-ms", "add-version": "--sync-tolerance-ms", "bf.export": "sync_tolerance_ms",
+        "bf.export split": "sync_tolerance_ms", "bf.export random split": "sync_tolerance_ms", "POST export": "sync_tolerance_ms"}
+
+
+def test_every_site_refuses_the_same_values_in_its_own_words(sites, bag):
+    """Would catch: "sync_tolerance_ms must be ..." where --sync-tolerance-ms
+    was typed, "Unknown sync method: .", and a method left empty that made an
+    unsynced version."""
+    for site, sync in sites.items():
+        for wrong in NO_LIMITS:
+            if site == "POST versions" and wrong != wrong:
+                continue   # JSON has no such number
+            error, _ = sync({"tolerance_ms": wrong})
+            if site == "tool sync_topics" and wrong == "":
+                assert error == "tolerance_ms is empty."
+                continue
+            assert error and 'must be a number, 0 or more, or "no limit", got' in error, (site, wrong, error)
+            assert SAID.get(site, "tolerance_ms") in error, (site, error)
+            assert ("sync_tolerance_ms" in error) == ("sync_tolerance_ms" in SAID.get(site, "")), (site, error)
+        for wrong in ("closest", ""):
+            error, _ = sync({"method": wrong})
+            if site == "tool sync_topics" and wrong == "":
+                assert error == "method is empty."
+                continue
+            command = site in ("export", "add-version")
+            start = f"Unknown sync method '{wrong}'" if wrong else "--sync is empty" if command else "The sync method is empty"
+            assert f"{start}. Choose one of: nearest, interpolate, sample_and_hold." in error, (site, error)
+        # An anchor that is in the bag, and not one of the topics.
+        error, _ = sync({"anchor": "/silent"})
+        assert "/silent" in error and "isn't one of the" in error and "/fast, /slow" in error, (site, error)
+    for name in ("sync_topics", "export"):
+        for value in (True, [5]):
+            asked = {"tolerance_ms": value} if name == "sync_topics" else {"sync": {"tolerance_ms": value}}
+            error = tools.call(name, {"bag": str(bag), "topics": TOPICS, **asked})["error"]
+            assert error["code"] == "invalid_arguments" and ".float" not in error["message"], error
+
+
+def test_a_sync_without_settings_is_one_with_the_defaults_everywhere(sites):
+    """Would catch: {} as no sync for a version and as the defaults for the
+    agent, and a version asked to be synced that wasn't."""
+    default = {"method": "nearest", "tolerance_ms": 50, "anchor": "/fast"}
+    for site, sync in sites.items():
+        empty = [{}]
+        if site in ("tool export", "POST versions"):
+            empty += [{"method": None}, {"anchor": None}, {"method": None, "tolerance_ms": None, "anchor": None}]
+        for settings in empty:
+            assert (site, settings, *sync(settings)) == (site, settings, None, None if site in NO_ANSWER else default)
+
+
+def test_no_sync_says_none(bag, client, tmp_path, monkeypatch):
+    """Would catch: a sync in the answer of an export that aligned nothing."""
+    monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
+    number = _indexed(bag)
+    for topics, sync in ((TOPICS, None), (["/fast"], {})):
+        assert "sync" not in tools.call("export", {"bag": str(bag), "topics": topics, "sync": sync})
+        r = client.post(f"/api/bags/{number}/export", params={
+            "topics": ",".join(topics), "sync": sync is not None, "output_dir": str(tmp_path / "x"), "overwrite": True})
+        assert r.json()["sync"] is None, r.text
+    r = _run("export", bag, "-t", "/fast", "-t", "/slow", "-o", tmp_path / "y")
+    assert "Synced" not in r.stdout
+    r = _run("export", bag, "-t", "/fast", "-t", "/slow", "--sync", "nearest", "-o", tmp_path / "z")
+    assert "Synced: nearest to /fast, with a tolerance of 50 ms." in " ".join(r.stdout.split())
+
+
+@pytest.mark.parametrize("format", ["parquet", "rlds"])
+def test_bags_with_another_busiest_topic_say_the_anchor_of_each(bag, tmp_path, monkeypatch, format):
+    """Would catch: the anchor of the last bag said to be that of all."""
+    if format == "rlds" and not _module_installed("tensorflow"):
+        monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
+    slow = _bag(tmp_path / "slow.mcap", slow=9, fast=3)
+    _run("dataset", "create", "ds")
+    _run("dataset", "add-version", "ds", "1", "-b", bag, "-b", slow, "-t", "/fast", "-t", "/slow", "--sync", "nearest", "-f", format)
+    r = _run("dataset", "export", "ds", "1", "-o", tmp_path / "ds")
+    assert "nearest to /fast (run.mcap), /slow (slow.mcap), with a tolerance of 50 ms." in " ".join(r.stdout.split())
+    out = tmp_path / "ds" / "ds" / "1"
+    want = {"method": "nearest", "tolerance_ms": 50, "anchor": None, "anchors": {"run.mcap": "/fast", "slow.mcap": "/slow"}}
+    assert json.loads((out / ".resurrector-export.json").read_text())["sync"] == want
+    assert json.loads((out / "dataset_config.json").read_text())["config"]["sync_config"] == want
+    card = (out / "README.md").read_text()
+    assert "- **Anchor topic** of `run.mcap`: `/fast`" in card and "- **Anchor topic** of `slow.mcap`: `/slow`" in card
+
+
+def test_a_version_that_can_only_fail_is_refused_or_says_so(bag, client, tmp_path, monkeypatch, caplog):
+    """Would catch: "Added version 1" for one whose every export stops, for a
+    reason that was there when it was made."""
+    monkeypatch.setenv("COLUMNS", "300")
+    odd, silent = _bag(tmp_path / "odd.mcap", odd=True), _bag(tmp_path / "silent.mcap", slow=0, fast=0)
+    monkeypatch.setattr("resurrector.core.export.NUMPY_HARD_CAP", 50)
+    monkeypatch.setattr("resurrector.core.export.dependency_error", lambda format: ImportError("no lerobot") if format == "lerobot" else None)
+    _run("dataset", "create", "ds")
+    refused = {
+        "no message on the anchor": ([bag], [*TOPICS, "/silent"], "/silent", "csv", "'/silent' has none"),
+        "in no bag": ([silent, silent], TOPICS, None, "csv", "any of the 2 bags"),
+        "over the NumPy limit": ([bag], TOPICS, None, "numpy", "at most 50 rows"),
+    }
+    noted = {
+        "an undecodable anchor": ([odd], [*TOPICS, "/odd"], "/odd", "csv", "stop at messages that can't be decoded: /odd"),
+        "an undecodable topic": ([odd], [*TOPICS, "/odd"], None, "csv", "stop at messages that can't be decoded: /odd"),
+        "no extra": ([bag], TOPICS, None, "lerobot", "will stop as things are now: no lerobot"),
+        "a sync LeRobot has no use for": ([bag], TOPICS, "/slow", "lerobot", "sync doesn't apply to lerobot"),
+        "a silent bag beside one that isn't": ([bag, silent], TOPICS, "/slow", "csv", None),
+        "within the NumPy limit": ([bag], TOPICS, "/slow", "numpy", None),
+    }
+    for i, (name, (bags, topics, anchor, format, says)) in enumerate([*refused.items(), *noted.items()]):
+        args = [x for b in bags for x in ("-b", b)] + [x for t in topics for x in ("-t", t)]
+        caplog.clear()
+        r = CliRunner().invoke(cli, [str(a) for a in (
+            "dataset", "add-version", "ds", f"c{i}", *args, "--sync", "nearest", *(["--sync-anchor", anchor] if anchor else []), "-f", format)])
+        said = " ".join([*r.stderr.split(), *caplog.messages])
+        assert (name, r.exit_code) == (name, int(name in refused)), r.output
+        assert (says in said) if says else said == "", (name, said)
+        assert said.count("has none") <= 1, said   # once, not as a warning and an error
+        r = client.post("/api/datasets/ds/versions", json={
+            "version": f"h{i}", "bag_refs": [{"path": str(b)} for b in bags], "topics": topics, "export_format": format,
+            "sync_config": {"anchor": anchor}})
+        assert (r.status_code in (400, 413)) == (name in refused), (name, r.text)
+        said = r.json()["detail"] if name in refused else " ".join(r.json()["notes"])
+        assert (says in said) if says else said == "", (name, said)
+        if not says:
+            _run("dataset", "export", "ds", f"c{i}", "-o", tmp_path / "ds")
+    versions = client.get("/api/datasets/ds").json()["versions"]
+    assert len(versions) == 2 * len(noted)
+
+
+def test_a_silent_anchor_is_said_once(bag, tmp_path, monkeypatch, caplog):
+    """Would catch: a warning and an error with the same sentence."""
+    monkeypatch.setenv("COLUMNS", "300")
+    topics = [x for t in (*TOPICS, "/silent") for x in ("-t", t)]
+    for extra in ([], ["--split", "a=0.5", "--split", "b=0.5"], ["--split", "a=0.5", "--split", "b=0.5", "--split-strategy", "random"], ["-f", "numpy"]):
+        caplog.clear()
+        r = CliRunner().invoke(cli, [str(a) for a in (
+            "export", bag, *topics, "--sync", "nearest", "--sync-anchor", "/silent", *extra, "-o", tmp_path / "x")])
+        said = r.output + caplog.text
+        assert r.exit_code == 1 and "'/silent' has none" in said and said.count("/silent") == 1, said
+
+
+@pytest.mark.parametrize("split", [{}, {"split": {"a": 0.5, "b": 0.5}}], ids=["whole", "split"])
+def test_the_same_export_with_other_settings_takes_the_place_of_the_last(bag, tmp_path, caplog, split):
+    """Would catch: a table of other settings replaced without a word, and
+    one that somebody edited replaced at all."""
+    from resurrector.core.exceptions import EarlierExportError
+
+    bf, out = BagFrame(bag), tmp_path / "x"
+
+    def export(**settings):
+        caplog.clear()
+        bf.export(TOPICS, output=str(out), sync=True, **split, **settings)
+        listing = json.loads((out / ".resurrector-export.json").read_text())
+        return listing["sync"]["tolerance_ms"], listing.get("replaced", False), "made with other settings (sync)" in caplog.text
+    assert export() == (50, False, False)
+    assert export() == (50, True, False)
+    assert export(sync_tolerance_ms=50) == (50, True, False)   # the default, said
+    assert export(sync_tolerance_ms=2) == (2, True, True)
+    [table, *_] = out.rglob("synced.parquet")
+    table.write_bytes(table.read_bytes() + b"mine")
+    with pytest.raises(EarlierExportError):
+        export(sync_tolerance_ms=7)
+    assert table.read_bytes().endswith(b"mine")

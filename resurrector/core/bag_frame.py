@@ -32,7 +32,7 @@ from resurrector.core.exceptions import (
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
 from resurrector.core.topic_names import comma_note, topic_list
-from resurrector.core.units import FOREVER_NS, number, sec_to_ns, whole_number
+from resurrector.core.units import FOREVER_NS, read_limit, sec_to_ns, whole_number
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -1138,10 +1138,8 @@ class BagFrame:
                 (default) leaves its columns without a value, ``"drop"``
                 leaves the row out, ``"hold"`` takes the nearest sample,
                 ``"error"`` raises :class:`SyncBoundaryError`.
-            max_buffer_messages: streaming-only, the most messages held per
-                topic. Past it, :class:`SyncBufferExceededError`.
-            max_lateness_ms: for ``out_of_order="reorder"``. Has no effect
-                on a bag.
+            max_buffer_messages, max_lateness_ms: for
+                ``out_of_order="reorder"``. Have no effect on a bag.
 
         Returns:
             A unified Polars DataFrame with columns prefixed by topic name
@@ -1316,7 +1314,7 @@ class BagFrame:
             Exporter, check_anchor, check_known, chosen_topics, resolve_preset, warn_unused,
         )
         from resurrector.core.splits import check_strategy, split_export
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.sync import check_method
 
         topics, action_topics = topic_list(topics), topic_list(action_topics, "action_topics", may_be_empty=True)
         resolved = resolve_preset(
@@ -1346,12 +1344,11 @@ class BagFrame:
             )
 
         # Checked even where they do nothing, so a typo doesn't pass for a setting.
-        if resolved["sync_method"] not in SYNC_METHODS:
-            raise ValueError(f"Unknown sync method: {resolved['sync_method']}. Use {', '.join(SYNC_METHODS)}.")
+        check_method(resolved["sync_method"])
         if split_strategy not in ("time", "stratified"):
             check_strategy(split_strategy, resolved["format"] if split else "parquet")
         if sync_tolerance_ms is not None:
-            sync_tolerance_ms = number("sync_tolerance_ms", sync_tolerance_ms)
+            sync_tolerance_ms = read_limit("sync_tolerance_ms", sync_tolerance_ms)
         check_known(self, [*(action_topics or []), *([] if sync_anchor is None else [sync_anchor])])
         warn_unused(
             resolved["format"], len({*topic_names, *actions}), sync=bool(sync), synced=resolved["sync"],

@@ -297,6 +297,27 @@ describe.each([
     expect(left).toHaveTextContent(`/front: ${PIXELS_NOTE}`)
   })
 
+  it('keeps on the page what the server said about a new version', async () => {
+    // Would catch: a version whose export can only fail, added without a word.
+    const NOTE = "/gizmo can't be decoded, so exporting this version fails until its definitions are loaded."
+    vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })
+    vi.spyOn(api, 'listBags').mockResolvedValue(
+      [{ id: 1, path: '/data/run_1.mcap', topics: [{ name: '/imu', message_type: '', message_count: 1 }] }] as unknown as Bag[])
+    vi.spyOn(api, 'getBagDecoders').mockResolvedValue({ undecodable: [], loaded_paths: [] })
+    vi.spyOn(api, 'createDatasetVersion').mockResolvedValueOnce({ name: 'pick-place', version: '3.0', notes: [NOTE] })
+      .mockResolvedValueOnce({ name: 'pick-place', version: '4.0', notes: [] })
+    renderPage()
+    fireEvent.click(await screen.findByText('pick-place'))
+    for (const [version, noted] of [['3.0', true], ['4.0', false]] as const) {
+      fireEvent.click(screen.getByRole('button', { name: 'New version' }))
+      fireEvent.change(screen.getByLabelText('Version'), { target: { value: version } })
+      fireEvent.click(await within(screen.getByRole('dialog')).findByText('run_1.mcap'))
+      fireEvent.click(screen.getByRole('button', { name: 'Add version' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(screen.queryByText(NOTE) !== null).toBe(noted)
+    }
+  })
+
   it('asks before it replaces another version, and does when told to', async () => {
     // Would catch: a 409 with no way on from the page.
     vi.spyOn(api, 'listDatasets').mockResolvedValue({ datasets: [DATASET] })

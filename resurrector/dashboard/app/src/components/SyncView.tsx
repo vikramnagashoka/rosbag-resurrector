@@ -73,6 +73,7 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
     if (!asked.current) return
     const { topics: before, anchor, ...rest } = asked.current
     const topics = before.filter(t => availableTopics.includes(t))
+    if (topics.length < before.length) setData(null)
     if (topics.length > 1) align({ topics, ...rest, anchor: anchor && topics.includes(anchor) ? anchor : undefined })
     else { asked.current = null; setData(null); setError(null); setLoading(false) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -126,7 +127,7 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
           }}
           row={{ style: { display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', minWidth: 0 } }}
           field={{ style: { fontSize: 13, color: '#8b949e', maxWidth: '100%' } }}
-          input={{ style: FIELD }} tolerance={{ style: { ...FIELD, width: 90 } }}
+          input={{ style: FIELD }} tolerance={{ style: { ...FIELD, width: 120 } }}
           error={{ style: { flexBasis: '100%', fontSize: 13, color: '#f85149' } }}
         />
         <button

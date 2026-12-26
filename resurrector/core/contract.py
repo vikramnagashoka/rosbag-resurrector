@@ -30,7 +30,7 @@ from resurrector.core.paths import user_path
 from resurrector.core.scene import TF_TOPICS, frame_names, tf_left_out
 from resurrector.core.small_file import write_whole
 from resurrector.core.streaming import silence_from
-from resurrector.core.units import at_most
+from resurrector.core.units import at_most, number
 from resurrector.ingest.health_check import HealthConfig, _is_latched, sent_every
 from resurrector.ingest.parser import MCAPParser, TopicInfo, parse_bag
 
@@ -75,9 +75,11 @@ def _keys(d: Any, allowed: tuple[str, ...], where: str | None) -> dict:
 def _rate(v: Any, where: str) -> float | None:
     if v is None:
         return None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-        raise ContractError(f"{v!r} is not a number of Hz (write 25.0, not \"25 Hz\"; null for no limit)", where)
-    return float(v)
+    try:
+        return number(where, v, least=None, finite=True)
+    except ValueError:
+        raise ContractError(f"{v!r} is not a number of Hz (write 25.0, not \"25 Hz\"; null for no limit)",
+                            where) from None
 
 
 @dataclass

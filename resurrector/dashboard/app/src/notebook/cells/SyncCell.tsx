@@ -4,7 +4,7 @@ import { useBagFile } from '../../lib/bagFile'
 import { noMessages } from '../../lib/format'
 import SyncSettings from '../../components/SyncSettings'
 import SyncTable from '../../components/SyncTable'
-import { toleranceError } from '../../lib/syncSettings'
+import { readTolerance, type Tolerance } from '../../lib/syncSettings'
 import type { Cell } from '../types'
 
 // `sync` cell body: two or more topics aligned in time, via
@@ -16,43 +16,42 @@ const ROWS = 50
 const REST_MS = 200   // how long the cursor stands still before rows are fetched
 
 export default function SyncCell({
-  bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, anchor, cursor, onRuntime, onPatch,
+  bagId, topics = [], choices, messageCountFor, method = 'nearest', toleranceMs, toleranceTyped, anchor, cursor, onRuntime, onPatch,
 }: {
   bagId?: number
   topics?: string[]
   choices: string[]          // the bag's topics that can be aligned
   messageCountFor: (topic: string) => number | undefined
   method?: string
-  toleranceMs?: number
+  toleranceMs?: Tolerance
+  toleranceTyped?: string    // what the field says, when that isn't toleranceMs
   anchor?: string
   cursor?: number | null
   onRuntime?: (ms: number) => void
   onPatch: (patch: Partial<Cell>) => void
 }) {
-  const [resp, setResp] = useState<SyncedDataResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [answer, setAnswer] = useState<{ table: string; resp: SyncedDataResponse | null; error: string | null } | null>(null)
   const [around, setAround] = useState<number | undefined>(undefined)
-  const [typed, setTyped] = useState(toleranceMs == null ? '' : String(toleranceMs))
 
   const file = useBagFile()
-  const topicKey = topics.join(',')
   const enough = topics.length >= 2
   const empty = topics.every(t => messageCountFor(t) === 0)
   const emptyAnchor = anchor && messageCountFor(anchor) === 0
 
-  // Another table: nothing of the old one stays. Another file: until its rows are here.
-  useEffect(() => { setResp(null); setError(null) }, [bagId, topicKey, method, toleranceMs, anchor])
+  // An answer is shown only for the table that asked for it. When only the file changed, its old rows stay until the new ones are here.
+  const table = JSON.stringify([bagId, topics, method, toleranceMs, anchor])
+  const { resp, error } = answer?.table === table ? answer : { resp: null, error: null }
 
   useEffect(() => {
     if (bagId == null || !enough || empty || emptyAnchor) return
     const request = new AbortController(), { signal } = request
     const t0 = performance.now()
     api.getSyncedData(bagId, topics, method, toleranceMs, ROWS, around, signal, anchor)
-      .then(r => { if (!signal.aborted) { setResp(r); setError(null); onRuntime?.(performance.now() - t0) } })
-      .catch(e => { if (!signal.aborted) setError(String(e?.message ?? e)) })
+      .then(r => { if (!signal.aborted) { setAnswer({ table, resp: r, error: null }); onRuntime?.(performance.now() - t0) } })
+      .catch(e => { if (!signal.aborted) setAnswer({ table, resp, error: String(e?.message ?? e) }) })
     return () => request.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bagId, topicKey, method, toleranceMs, anchor, empty, emptyAnchor, around, file])
+  }, [table, empty, emptyAnchor, around, file])
 
   // The cursor is past the rows here, and the table has rows there.
   const times = resp?.t_sec ?? []
@@ -66,10 +65,11 @@ export default function SyncCell({
     return () => window.clearTimeout(timer)
   }, [elsewhere, cursor])
 
-  // It stays as typed, with the reason, and no rows of the last tolerance under it.
-  const wrong = toleranceError(typed)
+  // It stays as typed, after a reload too, and the rows of another tolerance aren't shown under it.
+  const typed = toleranceTyped ?? String(toleranceMs ?? '')
+  const read = readTolerance(typed)
   function commitTolerance() {
-    if (!wrong) onPatch({ toleranceMs: typed.trim() ? Number(typed) : undefined })
+    if (read !== null && toleranceTyped !== undefined) onPatch({ toleranceMs: read, toleranceTyped: undefined })
   }
 
   const more = choices.filter(t => !topics.includes(t))
@@ -97,7 +97,7 @@ export default function SyncCell({
         <SyncSettings
           topics={topics} value={{ method, tolerance: typed, anchor: anchor ?? '' }}
           onChange={change => {
-            if (change.tolerance !== undefined) setTyped(change.tolerance)
+            if (change.tolerance !== undefined) onPatch({ toleranceTyped: change.tolerance })
             if (change.anchor !== undefined) onPatch({ anchor: change.anchor || undefined })
             if (change.method !== undefined) onPatch({ method: change.method })
           }}
@@ -116,7 +116,9 @@ export default function SyncCell({
         <div className="nb-cell-loading">{topics.map(t => noMessages(t)).join(' ')}</div>
       ) : anchor && emptyAnchor ? (
         <div className="nb-cell-loading">{noMessages(anchor)} Choose another anchor to see rows.</div>
-      ) : wrong ? null : error ? (
+      ) : read === null ? null : read !== toleranceMs ? (
+        <div className="nb-cell-loading" role="status">The settings changed. Press Enter to see their rows.</div>
+      ) : error ? (
         <div className="nb-cell-loading" role="alert">{error}</div>
       ) : !resp ? (
         <div className="nb-cell-loading">Aligning {topics.join(', ')}…</div>

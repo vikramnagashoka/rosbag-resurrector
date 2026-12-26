@@ -143,4 +143,9 @@ it('a version names its bags that are gone or replaced', () => {
   cleanup()
   expect(render(<VersionContents version={{ ...v, missing: [], changed: [] }} bags={bags} />).container.querySelector('summary')!.textContent)
     .toBe('3 bags, all topics')
+  cleanup()
+  // Would catch: a version of 0.9.0 with a method that never existed, found out by its export only.
+  const problem = render(<VersionContents version={{ ...v, missing: [], changed: [], problem: "its sync method is 'fast', not one of nearest" }} bags={bags} />)
+  expect(problem.container.querySelector('summary')!.textContent).toBe("3 bags, all topics · can't be exported")
+  expect(problem.container).toHaveTextContent("Can’t be exported: its sync method is 'fast', not one of nearest. Make a new version")
 })

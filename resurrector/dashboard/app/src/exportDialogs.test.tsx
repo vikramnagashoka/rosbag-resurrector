@@ -320,10 +320,12 @@ describe.each(dialogs)('%s export dialog', (_name, Dialog) => {
     fireEvent.change(tolerance, { target: { value: '12.5' } })
     fireEvent.change(anchor, { target: { value: '/b' } })
     expect(await sent()).toEqual([true, 'sample_and_hold', 12.5, '/b'])
+    fireEvent.change(tolerance, { target: { value: 'no limit' } })
+    expect(await sent()).toEqual([true, 'sample_and_hold', 'no limit', '/b'])
 
     fireEvent.change(tolerance, { target: { value: '2O' } })
     expect(exportButton()).toBeDisabled()
-    expect(tolerance).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more.')
+    expect(tolerance).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')
     // One topic, LeRobot or no sync: nothing to set, and what was typed doesn't count.
     for (const name of ['/b', '/c']) fireEvent.click(screen.getByLabelText(name))
     expect(settings()).toEqual([null, null, null])

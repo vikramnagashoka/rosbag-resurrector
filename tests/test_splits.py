@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import json
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pytest
 from typer.testing import CliRunner
 
@@ -70,6 +73,15 @@ class TestValidateSplitRatios:
         """Would catch: NaN passing every check here, then an error about times."""
         with pytest.raises(ValueError, match="out of range"):
             validate_split_ratios({"train": float("nan")})
+
+    def test_any_real_number_is_a_ratio(self):
+        """Would catch: ratios out of a NumPy array refused, as float32 and Fraction were."""
+        for make in (float, np.float32, np.float64, Fraction, Decimal):
+            assert validate_split_ratios({"a": make(0.75), "b": make(0.25)}) == {"a": 0.75, "b": 0.25}
+        assert validate_split_ratios({"all": np.int64(1)}) == {"all": 1.0}
+        for wrong in (True, np.True_, "1", None):
+            with pytest.raises(ValueError, match="must be numeric"):
+                validate_split_ratios({"all": wrong})
 
     def test_empty_dict_raises(self):
         with pytest.raises(ValueError, match="non-empty"):

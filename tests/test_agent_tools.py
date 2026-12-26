@@ -367,11 +367,11 @@ class TestFramesSyncExport:
 
     def test_sync_tolerance_limits_hold_and_interpolate_when_passed(self, ctx, tmp_path):
         """PY-08: the result said tolerance_ms 50 while holding a value of any age. ``tolerance_ms``
-        in the result is the one used, None for no limit."""
+        in the result is the one used, or "no limit"."""
         bag = write_two_joint_topics(tmp_path / "s.mcap", 100, 0, second_rows=20)
         args = {"bag": str(bag), "topics": ["/a", "/b"], "anchor": "/a", "method": "sample_and_hold"}
         r = ok(tools.call("sync_topics", args, ctx))
-        assert r["tolerance_ms"] is None and r["match_rate"]["b"] == 1.0
+        assert r["tolerance_ms"] == "no limit" and r["match_rate"]["b"] == 1.0
         r = ok(tools.call("sync_topics", {**args, "tolerance_ms": 100}, ctx))
         assert r["tolerance_ms"] == 100 and r["match_rate"]["b"] == 0.3
         assert ok(tools.call("sync_topics", {**args, "method": "nearest"}, ctx))["tolerance_ms"] == 50

@@ -94,8 +94,8 @@ from resurrector.core.paths import (
 from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
-from resurrector.core.topic_names import anchor_name, comma_note, renamed, safe_names, topic_of_column
-from resurrector.core.units import limit_as_json, ms_to_ns, number, sec_to_ns
+from resurrector.core.topic_names import anchor_name, comma_note, not_synced, renamed, safe_names, topic_of_column
+from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import (
     SAID, add_bag_file, is_ros2_bag_directory, missing_note, recording_size, ros2_mcap_files,
@@ -666,11 +666,14 @@ def _tool(read_only: bool = True, long_running: bool = False, trim_hint: budget.
 
 
 def _validation_message(e) -> str:
-    parts = []
+    said: dict[str, list[str]] = {}
     for err in e.errors():
-        loc = ".".join(str(x) for x in err.get("loc", ()) if x != "__root__")
-        parts.append(f"{loc}: {err.get('msg')}" if loc else str(err.get("msg")))
-    return "; ".join(parts) or str(e)
+        loc = [str(x) for x in err.get("loc", ()) if x != "__root__"]
+        if len(loc) > 1 and loc[-1] in ("float", "str"):  # one error for each type it could have
+            loc.pop()
+        said.setdefault(".".join(loc), []).append(str(err.get("msg")))
+    return "; ".join((f"{loc}: " if loc else "") + " or ".join([msgs[0], *(m.removeprefix("Input should be ") for m in msgs[1:])])
+                     for loc, msgs in said.items()) or str(e)
 
 
 # Core warnings that a result has a field for: how each one's text starts, and that field.
@@ -769,13 +772,16 @@ class CoreNotes(_CoreWarnings):
 
 def given(spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
     """``args`` without the nulls that stand for an argument's default, which many hosts send for each one
-    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed."""
+    they leave out. An empty text is refused: ``run_qc`` with ``contract=""`` checked no contract, and passed.
+    So is ``true`` for a number, which pydantic reads as 1."""
     params = inspect.signature(spec.fn).parameters
     for name, value in args.items():
         if value == "" and name in params and params[name].default != "":
             needed = params[name].default is inspect.Parameter.empty
             raise ToolError("invalid_arguments", f"{name} is empty.",
                             hint="Give it a value." if needed else "Give it a value, or leave it out.")
+        if isinstance(value, bool) and name in params and "bool" not in str(params[name].annotation):
+            raise ToolError("invalid_arguments", f"{name} can't be {str(value).lower()}.", hint=_arguments_hint())
     return {k: v for k, v in args.items()
             if v is not None or k not in params or params[k].default is inspect.Parameter.empty}
 
@@ -2844,11 +2850,13 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
     }
 
 
+_SYNC_HINT = ("A sync takes method (nearest, interpolate or sample_and_hold), tolerance_ms (milliseconds, or \"no limit\") "
+              "and anchor (one of the topics, with messages). Each has a default.")
 _WHOLE_SYNC = "result.json beside the Parquet file holds all of it."
 
 
 @_tool(read_only=False, long_running=True, trim_hint=_WHOLE_SYNC)
-def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float | None = None,
+def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_ms: float | str | None = None,
                 anchor: str | None = None, start: float | None = None,
                 end: float | None = None) -> dict[str, Any]:
     """Time-align two or more topics into one table and write it as Parquet.
@@ -2858,7 +2866,7 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     one with the most messages in the window); the result names the one
     used. A message at ``start`` is in the window, one at ``end`` isn't
     (unless the bag ends there). ``tolerance_ms`` is the largest time
-    difference that still counts as a match: 50 for ``nearest`` when you leave it out,
+    difference that still counts as a match, or ``"no limit"``: 50 for ``nearest`` when you leave it out,
     no limit for the other two; set it and held samples older than it, and
     interpolation across longer gaps, come out as NaN. Writes the table in
     chunks.
@@ -2885,19 +2893,16 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     if len(topics) < 2:
         raise ToolError("invalid_arguments", "Pass at least two different topics to sync.",
                         hint="bag_summary lists the topics; read_series reads one topic alone.")
-    if method not in ("nearest", "interpolate", "sample_and_hold"):
-        raise ToolError("invalid_arguments", f"Unknown method {method!r}.",
-                        hint="Use nearest, interpolate or sample_and_hold.")
     try:
+        sync_module.check_method(method)
         tolerance_ms = sync_module.effective_tolerance_ms(method, tolerance_ms)
     except ValueError as err:
-        raise ToolError("invalid_arguments", f"{err}.",
-                        hint="Pass tolerance_ms= in milliseconds, or leave it out for the method's own.") from None
+        raise ToolError("invalid_arguments", str(err), hint=_SYNC_HINT) from None
     if anchor is not None:
         _topic_info(bf, anchor)
         _check_decodable(bf, [], anchor)
         if anchor not in topics:
-            raise ToolError("invalid_arguments", f"anchor {anchor!r} must be one of the topics.",
+            raise ToolError("invalid_arguments", not_synced(anchor, topics),
                             hint="Add it to topics=[...], or leave anchor out for the topic with the most messages.")
     _check_decodable(bf, topics)
     s, e, s_ns, stop_ns = _window(bf, start, end)
@@ -2987,7 +2992,8 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
                 for t in topics for k, v in _left_out(bf, t, s_ns, stop_ns).items()]
         late = sorted(left_out.values(), key=lambda c: c["starts_sec"])
         out = {
-            "bag": str(bf.path), "topics": topics, "method": method, "tolerance_ms": limit_as_json(tolerance_ms),
+            "bag": str(bf.path), "topics": topics, "method": method,
+            "tolerance_ms": sync_module.tolerance_used(method, tolerance_ms),
             "anchor": anchor, "window": {"start_sec": s, "end_sec": e}, "path": "synced.parquet", "rows": rows,
             "match_rate": {p: budget.round_sig(n / rows) for p, n in matched.items()},
             "preview": preview, "columns_total": columns_total,
@@ -3027,10 +3033,6 @@ def sync_topics(bag: str, topics: list[str], method: str = "nearest", tolerance_
     return out
 
 
-_SYNC_HINT = ("sync takes method (nearest, interpolate or sample_and_hold), tolerance_ms in milliseconds, and anchor, "
-              "one of the topics that has messages.")
-
-
 @_tool(read_only=False, long_running=True, trim_hint=lambda key, kept, result: (
     "The folder at path holds them all." if key == "files" else "Pass fewer topics=[...] to see the rest."))
 def export(bag: str, topics: list[str] | None = None, format: str | None = None,
@@ -3047,6 +3049,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
     ``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
     or ``{}`` for the defaults. With a preset it changes the preset's sync.
+    The result's ``sync`` has the three that were used.
     Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
     folder, the files written with their sizes and the ``topic`` each holds
     (none when it holds several), and what they leave out:
@@ -3066,7 +3069,7 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
         resolve_preset,
     )
     from resurrector.core.output_folder import read_listing
-    from resurrector.core.sync import SYNC_METHODS
+    from resurrector.core.sync import check_method, effective_tolerance_ms
 
     ctx = _ctx()
     if topics == []:
@@ -3098,10 +3101,9 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     try:
         if unknown := [k for k in settings if k not in ("method", "tolerance_ms", "anchor")]:
             raise ValueError(f"sync has no {', '.join(map(repr, unknown))}.")
-        if "method" in settings and settings["method"] not in SYNC_METHODS:
-            raise ValueError(f"Unknown sync method: {settings['method']}.")
-        if "tolerance_ms" in settings:
-            number("tolerance_ms", settings["tolerance_ms"])
+        method = settings.get("method", resolved["sync_method"])
+        check_method(method)
+        effective_tolerance_ms(method, settings.get("tolerance_ms"))
         if anchor_name(anchor := settings.get("anchor")):
             _topic_info(bf, anchor)
         check_anchor(bf, anchor, chosen, format, resolved["sync"])
@@ -3131,6 +3133,8 @@ def export(bag: str, topics: list[str] | None = None, format: str | None = None,
     out = {"bag": str(bf.path), "format": format, "path": str(final)}
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, "The folder at path holds them all.")
     out["bytes"] = sum(f["bytes"] for f in files)
+    if used := listing.get("sync"):
+        out["sync"] = used
     if prefixes := listed_prefixes(listing):
         out["column_prefixes"] = prefixes
     fields = [{"topic": t, "field": f, "holds": what}

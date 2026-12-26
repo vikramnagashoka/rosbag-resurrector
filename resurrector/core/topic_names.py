@@ -61,6 +61,11 @@ def anchor_name(anchor: Any) -> str | None:
                      f"Leave it out for the topic with the most messages.")
 
 
+def not_synced(anchor: str, topics: Iterable[str]) -> str:
+    """What to say of an ``anchor`` that isn't one of the ``topics`` synced to it."""
+    return f"The anchor {anchor} isn't one of the synced topics: {', '.join(dict.fromkeys(topics))}."
+
+
 def comma_note(missing: Iterable[str], available: Container[str]) -> str:
     """What to add when a topic the bag doesn't have is several of its topics with commas between them."""
     joined = any("," in t and all(name.strip() in available for name in t.split(",")) for t in missing)

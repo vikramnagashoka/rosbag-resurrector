@@ -35,7 +35,7 @@ from starlette.responses import Response, StreamingResponse
 from resurrector import __version__
 from resurrector.core import invocation
 from resurrector.core.bag_text import sec_text
-from resurrector.core.topic_names import topic_list
+from resurrector.core.topic_names import not_synced, topic_list
 from resurrector.core.exceptions import (
     BagNotFoundError,
     ClipModelError,
@@ -61,7 +61,7 @@ from resurrector.core.paths import (
 )
 from resurrector.core.export import ExportError
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.units import limit_from_json, sec_to_ns
+from resurrector.core.units import sec_to_ns
 from resurrector.dashboard.docs_page import add_docs
 from resurrector.dashboard.known_names import fields, only_known_names, only_these, text as text_field, unknown_name
 from resurrector.dashboard.origin_check import OriginCheck
@@ -332,8 +332,8 @@ def _export_leftovers(
 ) -> dict[str, Any]:
     """What an export into ``output`` has no data for: whole topics, and the
     fields a table can't hold, with a ``note`` on what gets them. And whether
-    it ``replaced`` an earlier export there, and the files of earlier ones
-    still ``beside`` it. ``topics_of`` maps a topic to its
+    it ``replaced`` an earlier export there, the files of earlier ones
+    still ``beside`` it, and the settings of its ``sync``. ``topics_of`` maps a topic to its
     view, ``others`` to the names of the other bags that have it."""
     from resurrector.core.export import left_out_text
     from resurrector.core.output_folder import files_beside, read_listing
@@ -347,6 +347,7 @@ def _export_leftovers(
         ],
         "replaced": listing.get("replaced", False),
         "beside": files_beside(listing),
+        "sync": listing.get("sync"),
     }
 
 
@@ -1281,7 +1282,7 @@ def get_synced_data(
     bag_id: int,
     topics: str = Query(description="Comma-separated topic names"),
     method: str = Query(default="nearest"),
-    tolerance_ms: float | None = Query(default=None),
+    tolerance_ms: str | None = Query(default=None, description='Milliseconds, or "no limit"'),
     limit: int = Query(default=1000, ge=1, le=10000),
     around_sec: float | None = Query(default=None, allow_inf_nan=False),
     anchor: str | None = Query(default=None, description="Selected topic whose messages define the rows"),
@@ -1291,8 +1292,8 @@ def get_synced_data(
     Wraps :meth:`BagFrame.sync` over the given comma-separated topics.
     Backs the Sync tab on the Explorer page. ``method`` is one of
     ``nearest`` / ``interpolate`` / ``sample_and_hold``; ``tolerance_ms``
-    is the largest time difference that counts as a match (left out: 50 for
-    ``nearest``, no limit for the other two). Returns ``total`` (full sync
+    is the largest time difference that counts as a match, in milliseconds or
+    ``no limit`` (left out: 50 for ``nearest``, no limit for the other two). Returns ``total`` (full sync
     size) + the first ``limit`` rows for inspection, or with ``around_sec``
     (seconds from the bag's start) the ``limit`` rows around that time;
     ``first_row`` is the place of the first one, from 0. ``t_sec`` has each
@@ -1312,9 +1313,16 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
+    from resurrector.core.sync import check_method, effective_tolerance_ms
+
     topic_list = _topics_asked(bag, topics)
+    try:
+        check_method(method)
+        most_ms = effective_tolerance_ms(method, tolerance_ms)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
     if anchor is not None and anchor not in topic_list:
-        raise HTTPException(400, "Choose an anchor from the selected topics.")
+        raise HTTPException(400, not_synced(anchor, topic_list))
 
     from resurrector.dashboard.synced_table import SyncedTable, WatchedBag, synced_tables, table_key
 
@@ -1339,12 +1347,12 @@ def get_synced_data(
             **table.about,
         }
 
-    key = table_key(bag["path"], topic_list, method, tolerance_ms, anchor)
+    key = table_key(bag["path"], topic_list, method, most_ms, anchor)
     if key is not None and (kept := synced_tables.get(key)) is not None:
         return page(kept)
     try:
         with _core_notes() as said:
-            df = bf.sync(topic_list, method=method, tolerance_ms=tolerance_ms, anchor=anchor)
+            df = bf.sync(topic_list, method=method, tolerance_ms=most_ms, anchor=anchor)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1357,7 +1365,7 @@ def get_synced_data(
     left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
     table = SyncedTable(df, {
         # The core logs what it left out once per process: that's no answer to the second request.
-        "notes": held_value_notes(df, bf, topic_list, tolerance_ms) + said.notes({}),
+        "notes": held_value_notes(df, bf, topic_list, most_ms) + said.notes({}),
         "left_out": left_out,
     })
     if table.stored and key is not None:
@@ -1659,9 +1667,9 @@ def export_bag(
     sync: bool | None = Query(default=None, description="Time-align before export; overrides preset"),
     sync_method: str | None = Query(
         default=None, description="nearest, interpolate or sample_and_hold, with sync; overrides preset"),
-    sync_tolerance_ms: float | None = Query(
-        default=None, description="With sync, the largest time difference that counts as a match "
-                                  "(left out: 50 for nearest, no limit for the other two)"),
+    sync_tolerance_ms: str | None = Query(
+        default=None, description="With sync, the largest time difference that counts as a match, in milliseconds or "
+                                  "'no limit' (left out: 50 for nearest, no limit for the other two)"),
     sync_anchor: str | None = Query(
         default=None, description="With sync, the exported topic whose messages define the rows "
                                   "(left out: the one with the most messages)"),
@@ -1681,8 +1689,9 @@ def export_bag(
     """Run a synchronous bag export. Returns the output path on completion,
     with ``skipped_topics`` (nothing to write, with the reason), ``fields_left_out``
     (pixels, points and long arrays, which a table doesn't hold), ``replaced``
-    (an earlier export there is gone) and ``notes`` (anything else to know,
-    such as numbers that were rounded).
+    (an earlier export there is gone), ``sync`` (the method, tolerance and
+    anchor of a synced table, also those that were picked) and ``notes``
+    (anything else to know, such as numbers that were rounded).
 
     The dashboard's ExportDialog hits this. Writes the chosen format
     (parquet / hdf5 / csv / numpy / zarr / lerobot / rlds); chunk-streaming
@@ -2672,12 +2681,14 @@ def create_dataset_version_api(
 
     ``topics`` applies to every bag that gives none of its own;
     ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
-    ``tolerance_ms`` can be ``"no limit"``.
+    ``tolerance_ms`` can be ``"no limit"``. ``sync_config`` needs none of its
+    fields: ``{}`` is a sync with the defaults.
 
-    Returns 404 for an unknown dataset, 400 for no bags, a bag that isn't
+    Returns the ``name``, the ``version`` and ``notes``: settings the version
+    has no use for, and what will stop its export as things are now. 404 for an unknown dataset, 400 for no bags, a bag that isn't
     there or can't be read, a topic a bag lacks, an anchor that isn't one of
     the topics, a value of the wrong type, an unknown format or sync method,
-    a negative tolerance or a version name that can't be a folder, and 409
+    a negative tolerance, nothing to export in any bag or a version name that can't be a folder, and 409
     for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
@@ -2692,25 +2703,24 @@ def create_dataset_version_api(
     if not isinstance(payload["bag_refs"], list):
         raise HTTPException(400, "'bag_refs' must be a list, with a 'path' for each bag.")
     bag_refs = [_made_from(BagRef, b, "bag_refs") for b in payload["bag_refs"]]
-    sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if payload.get("sync_config") else None
-    if sync_cfg:
-        sync_cfg.tolerance_ms = limit_from_json(sync_cfg.tolerance_ms)
+    sync_cfg = _made_from(SyncConfig, payload["sync_config"], "sync_config") if "sync_config" in payload else None
     metadata = _made_from(DatasetMetadata, payload.get("metadata", {}), "metadata")
 
     mgr = _get_dataset_manager()
     try:
         try:
-            mgr.create_version(
-                dataset_name=name,
-                version=version,
-                bag_refs=bag_refs,
-                topics=payload.get("topics"),
-                action_topics=payload.get("action_topics"),
-                sync_config=sync_cfg,
-                export_format=text_field(payload, "export_format", "parquet"),
-                downsample_hz=payload.get("downsample_hz"),
-                metadata=metadata,
-            )
+            with _core_notes() as said:
+                mgr.create_version(
+                    dataset_name=name,
+                    version=version,
+                    bag_refs=bag_refs,
+                    topics=payload.get("topics"),
+                    action_topics=payload.get("action_topics"),
+                    sync_config=sync_cfg,
+                    export_format=text_field(payload, "export_format", "parquet"),
+                    downsample_hz=payload.get("downsample_hz"),
+                    metadata=metadata,
+                )
         except KeyError as e:
             raise HTTPException(404, str(e))
         except InvalidDatasetVersionError as e:
@@ -2721,7 +2731,7 @@ def create_dataset_version_api(
             raise HTTPException(409, str(e))
         except (TypeError, ValueError) as e:  # a tolerance below 0, a bag that can't be read
             raise HTTPException(400, str(e))
-        return {"name": name, "version": version}
+        return {"name": name, "version": version, "notes": said.notes({})}
     finally:
         mgr.close()
 
@@ -2760,7 +2770,7 @@ def export_dataset_version_api(
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
     as ``output``, with ``skipped_topics`` (nothing to write, with the reason),
-    ``fields_left_out``, ``replaced`` and ``notes`` as the single-bag export
+    ``fields_left_out``, ``replaced``, ``sync`` and ``notes`` as the single-bag export
     route gives them. Synchronous; large datasets block the request. Returns 404 for an unknown dataset or version; 400
     when LeRobot can't store a camera's frames; 409 when the folder holds
     files that were changed since the last export or that no export wrote, or

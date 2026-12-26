@@ -164,9 +164,14 @@ def test_a_format_that_takes_fewer_messages_says_so(client, runs, tmp_path, monk
         r = _trim(client, runs[0], tmp_path / "out", end=2, format="numpy")
     else:
         client.post("/api/datasets", json={"name": "d"})
-        made = client.post("/api/datasets/d/versions", json={
-            "version": "1", "bag_refs": [{"path": str(tmp_path / "run_1.mcap")}], "export_format": "numpy"})
-        assert made.status_code == 200, made.text
+        def add(version):
+            return client.post("/api/datasets/d/versions", json={
+                "version": version, "bag_refs": [{"path": str(tmp_path / "run_1.mcap")}], "export_format": "numpy"})
+        refused = add("0")   # its export could only fail
+        assert refused.status_code == 413 and "at most 10 rows" in refused.json()["detail"], refused.text
+        with monkeypatch.context() as m:
+            m.setattr("resurrector.core.export.NUMPY_HARD_CAP", 100)
+            assert add("1").status_code == 200
         r = client.post("/api/datasets/d/versions/1/export", json={"output_dir": str(tmp_path / "out")})
     assert r.status_code == 413 and "at most 10 rows" in r.json()["detail"], r.text
     assert "parquet" in r.json()["detail"]

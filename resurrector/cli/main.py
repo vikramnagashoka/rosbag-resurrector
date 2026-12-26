@@ -126,6 +126,16 @@ _IgnoreTopic = Annotated[Optional[list[str]], typer.Option("--ignore-topic",
 )]
 
 
+def _limit(text: str) -> float:
+    """The value of an option that is a limit: a number, or ``no limit``."""
+    from resurrector.core.units import read_limit
+
+    try:
+        return read_limit("it", text)
+    except ValueError as e:
+        raise typer.BadParameter(f"{e}.") from None
+
+
 def _say_unused(ctx: typer.Context, **why: str) -> None:
     """Say of each option that does nothing in this run, if it was typed, ``why``."""
     if unused := [text for name, text in why.items() if ctx.get_parameter_source(name).name == "COMMANDLINE"]:
@@ -1167,10 +1177,10 @@ def export(
              "sync_method if --preset is set. Ignored for lerobot, which "
              "always resamples onto its fps grid. e.g. --sync nearest",
     )] = None,
-    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms", parser=_limit, metavar="MS",
         help="With --sync or a preset that syncs: the largest time difference that counts as a match, in "
              "milliseconds. Default: 50 for nearest, no limit for the others. "
-             "e.g. --sync-tolerance-ms 20, or inf for no limit",
+             "e.g. --sync-tolerance-ms 20, or 'no limit'",
     )] = None,
     sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
         help="With --sync or a preset that syncs: the topic whose messages are the rows. Default: the one "
@@ -1220,8 +1230,9 @@ def export(
     )] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite",
         help="Replace what is in the way in the output directory (another "
-             "bag's export, files of your own with the same names, an export "
-             "of this bag with other settings) instead of stopping. Your files "
+             "bag's export, files of your own with the same names or that you "
+             "changed, an export of this bag with other settings that this one "
+             "would replace only in part) instead of stopping. Your files "
              "under other names stay. e.g. --overwrite",
     )] = False,
     decoders: Annotated[Optional[list[Path]], typer.Option("--decoders",
@@ -1428,6 +1439,7 @@ def export(
 
 
 def _say_exported(output: Path) -> None:
+    from resurrector.core.export import sync_text
     from resurrector.core.output_folder import files_beside, read_listing
 
     listing = read_listing(output)
@@ -1435,6 +1447,8 @@ def _say_exported(output: Path) -> None:
     beside = f" Beside it, from earlier exports: {rich_escape(some(there))}." if (there := files_beside(listing)) else ""
     console.print(f"[green]Exported to {rich_escape(str(output))}[/green]{instead}{'.' if beside else ''}{beside}",
                   soft_wrap=True)
+    if used := listing.get("sync"):
+        console.print(f"[dim]Synced: {rich_escape(sync_text(used))}.[/dim]", soft_wrap=True)
 
 
 def _export_failed(e: Exception) -> None:
@@ -1470,6 +1484,8 @@ def _export_payload(bf, result: Path, preset: Optional[str], split: Optional[dic
     budget.put_list(out, "files", files, EXPORT_FILE_CAP, whole)
     out |= {"bytes": sum(f["bytes"] for f in files), "split": split, "replaced": listing.get("replaced", False)}
     budget.put_list(out, "beside", files_beside(listing), EXPORT_FILE_CAP, whole)
+    if used := listing.get("sync"):
+        out["sync"] = used
     if prefixes := listed_prefixes(listing):
         out["column_prefixes"] = prefixes
     fewer = "Export fewer topics at a time to see the rest."
@@ -2686,10 +2702,10 @@ def dataset_add_version(
              "nearest (within 50 ms), interpolate, sample_and_hold. Ignored for lerobot "
              "(always resampled onto its fps grid). e.g. --sync nearest",
     )] = None,
-    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms",
+    sync_tolerance_ms: Annotated[Optional[float], typer.Option("--sync-tolerance-ms", parser=_limit, metavar="MS",
         help="With --sync: the largest time difference that counts as a match, in "
              "milliseconds. Default: 50 for nearest, no limit for the others. "
-             "e.g. --sync-tolerance-ms 20, or inf for no limit",
+             "e.g. --sync-tolerance-ms 20, or 'no limit'",
     )] = None,
     sync_anchor: Annotated[Optional[str], typer.Option("--sync-anchor",
         help="With --sync: the topic whose messages are the rows. Default: the one "
@@ -2733,7 +2749,7 @@ def dataset_add_version(
     )
     mgr = _open_datasets(db)
     bag_refs = [BagRef(path=str(b.resolve())) for b in bags]
-    sync_cfg = SyncConfig(sync_method, sync_tolerance_ms, sync_anchor) if sync_method else None
+    sync_cfg = None if sync_method is None else SyncConfig(sync_method, sync_tolerance_ms, sync_anchor)
     if sync_cfg is None:
         _say_unused(ctx, sync_tolerance_ms="--sync-tolerance-ms only applies with --sync",
                     sync_anchor="--sync-anchor only applies with --sync")
@@ -2941,9 +2957,11 @@ def _utc(value):
 
 
 def _version_text(v: dict) -> str:
-    """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is."""
+    """``v1``, or ``v1 (2 of 5 bags missing)`` for one that can't be exported as it is, and why."""
     total = len(set(v["bags"]))
     lost = [f"{len(v[state])} of {total} bag{'' if total == 1 else 's'} {state}" for state in ("missing", "changed") if v[state]]
+    if v["problem"]:
+        lost.append(f"can't be exported: {rich_escape(v['problem'])}")
     return rich_escape(v["version"]) + (f" [yellow]({', '.join(lost)})[/yellow]" if lost else "")
 
 

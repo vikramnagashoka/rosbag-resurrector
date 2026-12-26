@@ -574,6 +574,7 @@ def export_rlds(
     split: str = "train",
     metadata: Mapping[str, Any] = {},
     on_bag: Callable[[int, int, str], None] | None = None,
+    on_anchor: Callable[[str, str], None] | None = None,
 ) -> list[int]:
     """Write ``bags`` as RLDS, one episode per bag. Returns the places in
     ``bags`` of those with no messages to export, which have no episode.
@@ -590,6 +591,8 @@ def export_rlds(
             ``dataset_info.json`` gives, where they aren't empty.
         on_bag: Called before each bag is written: its number, how many
             there are, and its name.
+        on_anchor: Called with the topic that a bag's others are synced to,
+            and the bag's name.
 
     Raises:
         EpisodeTooLargeError: A bag's rows don't fit in one record.
@@ -636,17 +639,18 @@ def export_rlds(
     elif sync:
         columns = safe_names(topics, quiet=True)
 
-        def table(bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
+        def table(at: int, bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
             if len(chosen) > 1:
                 return synced_chunks(
-                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary)
+                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
+                    on_anchor and (lambda anchor: on_anchor(anchor, called[at])))
             # Named as the other bags' synced tables name them.
             return (
                 chunk.rename({c: f"{columns[chosen[0]]}__{c}" for c in chunk.columns if c != "timestamp_ns"})
                 for chunk in topic_chunks(bf[chosen[0]], downsample_hz)
             )
 
-        write(folder, ((i, table(bf, chosen)) for i, (bf, chosen) in enumerate(bags)),
+        write(folder, ((i, table(i, bf, chosen)) for i, (bf, chosen) in enumerate(bags)),
               lambda column: topic_of_column(column, columns) in action_topics)
     else:
         for topic, folder_name in safe_names(topics, files=True).items():

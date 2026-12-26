@@ -2,6 +2,7 @@ import {
   Cell, MOST_SIMILAR, Notebook, OP_PARAM, nextCellId,
   plottableTopics, syncableTopics, imageTopics, pointcloudTopics, startingTopics,
 } from './types'
+import { NO_LIMIT, readTolerance } from '../lib/syncSettings'
 
 // A runnable command in the palette. Each maps to a cell it appends.
 export interface CommandEntry {
@@ -156,12 +157,13 @@ function readArgs(text: string, command: string, keys: string[]): { args: Record
   const args: Record<string, string> = {}
   let next = 0
   for (const part of parts) {
-    const m = /^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$/s.exec(part)
+    const m = /^([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/s.exec(part)
     const key = m ? m[1] : keys[next++]
     if (!keys.includes(key)) {
       const known = keys.join(', ').replace(/, (?=[^,]*$)/, ' and ')
       return { problem: keys.length ? `This notebook supports ${known} for ${command}.` : `${command}() takes no arguments here.` }
     }
+    if (m && !m[2]) return { problem: `Give ${key} a value, or leave it out.` }
     if (key in args) return { problem: `Give each ${command} argument only once.` }
     args[key] = m ? m[2] : part
   }
@@ -218,11 +220,14 @@ export function parseCommand(text: string, nb: Notebook): Parsed | null {
     if (method === null || (method && !['nearest', 'interpolate', 'sample_and_hold'].includes(method))) {
       return { problem: 'method is "nearest", "interpolate" or "sample_and_hold".' }
     }
-    const toleranceMs = named.tolerance_ms === undefined || named.tolerance_ms === 'None' ? undefined : readNumber(named.tolerance_ms)
-    if (toleranceMs === null) return { problem: 'tolerance_ms is a number of milliseconds, such as tolerance_ms=50.' }
+    const asked = named.tolerance_ms ?? 'None'
+    const toleranceMs = asked === 'None' ? undefined
+      : /^(math\.inf|float\((["'])inf(inity)?\2\))$/.test(asked) ? NO_LIMIT : readTolerance(readString(asked) ?? asked)
+    if (toleranceMs === null) return { problem: `tolerance_ms is a number of milliseconds, 0 or more, or "${NO_LIMIT}", such as tolerance_ms=50.` }
     const anchor = named.anchor === undefined || named.anchor === 'None' ? undefined : readString(named.anchor)
-    if (anchor === null || (anchor !== undefined && !topics.includes(anchor))) {
-      return { problem: `Choose an anchor from the selected topics, such as anchor="${topics[0]}".` }
+    if (anchor === null) return { problem: `Put the anchor in quotes, such as anchor="${topics[0]}".` }
+    if (anchor !== undefined && !topics.includes(anchor)) {
+      return { problem: `The anchor ${anchor} isn't one of the synced topics: ${topics.join(', ')}.` }
     }
     return cell({ type: 'sync', topics: topics as string[], method, toleranceMs, anchor })
   }

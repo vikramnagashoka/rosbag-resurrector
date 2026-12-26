@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -143,6 +142,7 @@ def generate_dataset_readme(
     listing: dict[str, Any] | None = None,
     no_data: Mapping[int, Mapping[str, str]] = {},
     not_synced: Sequence[int] = (),
+    notes: Sequence[str] = (),
 ) -> Path:
     """Generate a README.md in the export directory.
 
@@ -159,6 +159,7 @@ def generate_dataset_readme(
             ``bag_refs``: the topics with the reasons, as ``listing`` has them.
         not_synced: Places of the bags that only one topic is taken from,
             so ``sync_config`` has nothing to align there.
+        notes: What the export did otherwise than the version says.
 
     Returns:
         Path to the generated README.md.
@@ -207,8 +208,8 @@ def generate_dataset_readme(
     from resurrector.core.dataset import bag_folder_names
     from resurrector.core.export import listed_prefixes, topic_of_file
     from resurrector.core.export_listing import some
-    from resurrector.core.sync import effective_tolerance_ms
-    from resurrector.core.units import NO_LIMIT, limit_from_json
+    from resurrector.core.sync import tolerance_used
+    from resurrector.core.units import NO_LIMIT
 
     folders = None if one_dataset else bag_folder_names(bag_refs)
     lines.extend(["## Source Bags", ""])
@@ -259,15 +260,23 @@ def generate_dataset_readme(
             lines.append("- **Sync**: none, as one topic has nothing to align to")
         elif sync_cfg:
             lines.append(f"- **Sync method**: `{sync_cfg['method']}`")
-            tolerance = effective_tolerance_ms(sync_cfg["method"], limit_from_json(sync_cfg.get("tolerance_ms")))
-            lines.append("- **Sync tolerance**: " + (NO_LIMIT if tolerance in (None, math.inf) else f"`{tolerance}ms`"))
-            if sync_cfg.get("anchor"):
-                lines.append(f"- **Anchor topic**: `{sync_cfg['anchor']}`")
+            used = (listing or {}).get("sync") or {
+                **sync_cfg, "tolerance_ms": tolerance_used(sync_cfg["method"], sync_cfg.get("tolerance_ms"))}
+            tolerance = used["tolerance_ms"]
+            lines.append("- **Sync tolerance**: " + (NO_LIMIT if tolerance == NO_LIMIT else f"`{tolerance}ms`"))
+            if used.get("anchor"):
+                lines.append(f"- **Anchor topic**: `{used['anchor']}`")
+            lines += [f"- **Anchor topic** of `{bag}`: `{anchor}`" for bag, anchor in used.get("anchors", {}).items()]
+            if "hold" in (edges := used.get("boundary") or {}):
+                held = [f"`{bag}`" for bag, how in edges.items() if how == "hold"] if isinstance(edges, dict) else []
+                lines.append(f"- **Outside a topic's own time**{f' ({some(held)})' if held else ''}: its first or last "
+                             f"value")
             if not_synced:
                 single = some([f"`{_bag_name(bag_refs[i])}`" for i in not_synced])
                 lines.append(f"- **Not synced**, as there is only one topic from it: {single}")
         if downsample_hz:
             lines.append(f"- **Downsampled to**: `{downsample_hz}Hz`")
+    lines += [f"- **Older version**: {note}" for note in notes]
     lines.append("")
 
     # Files

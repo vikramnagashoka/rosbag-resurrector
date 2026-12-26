@@ -256,7 +256,7 @@ Time-align two or more topics into one table and write it as Parquet.
 one with the most messages in the window); the result names the one
 used. A message at ``start`` is in the window, one at ``end`` isn't
 (unless the bag ends there). ``tolerance_ms`` is the largest time
-difference that still counts as a match: 50 for ``nearest`` when you leave it out,
+difference that still counts as a match, or ``"no limit"``: 50 for ``nearest`` when you leave it out,
 no limit for the other two; set it and held samples older than it, and
 interpolation across longer gaps, come out as NaN. Writes the table in
 chunks.
@@ -275,7 +275,7 @@ too late in a large topic for the table to hold.
 | `bag` | `str` | required |
 | `topics` | `list[str]` | required |
 | `method` | `str` | `"nearest"` |
-| `tolerance_ms` | `float \| None` | `null` |
+| `tolerance_ms` | `float \| str \| None` | `null` |
 | `anchor` | `str \| None` | `null` |
 | `start` | `float \| None` | `null` |
 | `end` | `float \| None` | `null` |
@@ -297,6 +297,7 @@ Parquet at 50 Hz, no cameras), camera-only or multimodal (synced Zarr).
 topics into one table, with sync_topics' ``method``, ``tolerance_ms`` and
 ``anchor``, each optional: ``{"method": "interpolate", "tolerance_ms": 20}``,
 or ``{}`` for the defaults. With a preset it changes the preset's sync.
+The result's ``sync`` has the three that were used.
 Topics that can't be decoded stop the export unless ``skip_undecodable`` is true. Returns the
 folder, the files written with their sizes and the ``topic`` each holds
 (none when it holds several), and what they leave out:

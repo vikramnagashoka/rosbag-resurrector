@@ -41,6 +41,14 @@ test('pick which topic supplies the rows of a synced table', async ({ page, capt
   await cell.getByLabel('Add a topic').selectOption('/fall')
   await expect(count).toContainText('First 50 of 2,001 rows')
   await expect(firstTime).toHaveText(/^0\.0+s$/)
+
+  await caption('Type another tolerance: the old rows go, and Enter brings the new ones')
+  await cell.getByLabel('Tolerance').fill('no limit')
+  await expect(cell.getByText('The settings changed. Press Enter to see their rows.')).toBeVisible()
+  await expect(count).toHaveCount(0)
+  await cell.getByLabel('Tolerance').press('Enter')
+  await expect(count).toContainText('First 50 of 2,001 rows')
+  await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms="no limit"')
 })
 
 test('the Sync tab and the export take an anchor, a method and a tolerance too', async ({ page, caption, request }) => {
@@ -61,7 +69,7 @@ test('the Sync tab and the export take an anchor, a method and a tolerance too',
 
   await caption('A tolerance that isn’t a number says so, and nothing runs with the default instead')
   await page.getByLabel('Tolerance').fill('2O')
-  await expect(page.getByText('The tolerance must be a number of milliseconds, 0 or more.')).toBeVisible()
+  await expect(page.getByText('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Synchronize' })).toBeDisabled()
 
   await caption('The export dialog has the same three once topics are synchronized')

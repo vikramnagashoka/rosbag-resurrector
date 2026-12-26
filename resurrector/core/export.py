@@ -75,9 +75,9 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import anchor_name, free_name, renamed, safe_names, topic_list
+from resurrector.core.topic_names import anchor_name, free_name, not_synced, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
-from resurrector.core.units import limit_as_json, number, whole_number
+from resurrector.core.units import called, number, whole_number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
@@ -892,11 +892,15 @@ class Exporter:
         about = {**export_about(format, topics, [bag_frame]), "tables": export_tables(topics, format, settings["sync"])}
         if format not in ("lerobot", "rlds"):  # each file is one table, whatever is beside it
             about["settings"] = table_settings(topics, **settings)
+        used = SyncUsed(settings["sync_method"], settings.get("sync_tolerance_ms")) if settings["sync"] else None
         with output_folder(
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
             about=about, alone=format == "lerobot",
         ) as folder:
-            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, about=about, **settings)
+            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, about=about, used=used,
+                                **settings)
+            if used:
+                about.update(used.as_listed())
             about["skipped_topics"] = skipped_topics(empty)
             about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         return output_path
@@ -919,12 +923,15 @@ class Exporter:
         sync_boundary: str = "null",
         split: str = "train",
         about: dict | None = None,
+        used: SyncUsed | None = None,
+        part: str = "",
     ) -> dict[str, str]:
         """Write one export's files into ``folder``, which exists and is
         empty. The caller has checked the arguments (:func:`check_export`)
         and moves the files to the folder called ``name``. Returns the
         topics left out, each with the reason. ``about``, the export's
-        listing, gets the fields the format has no place for."""
+        listing, gets the fields the format has no place for, and ``used``
+        the anchor of the synced table, as that of ``part``."""
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
             # writes through its own API, so it can't use the per-topic
@@ -940,17 +947,24 @@ class Exporter:
                 written.list_in(about)
             return {**topics_without_messages(bag_frame, topics), **written.no_numbers.get(0, {})}
         sync = sync and len(topics) > 1
+        if error := why_no_rows(bag_frame, topics, sync_anchor if sync else None):
+            raise error
+
+        def on_anchor(anchor: str, _bag: str = "") -> None:
+            if used is not None:
+                used.anchors[part] = anchor
+
         if format == "rlds":
             from resurrector.core.rlds_export import export_rlds
             export_rlds(
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
                 sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
-                task=task, action_topics=action_topics, split=split,
+                task=task, action_topics=action_topics, split=split, on_anchor=on_anchor,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
             chunks = nonempty_chunks(synced_chunks(
-                bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
+                bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary, on_anchor,
             ))
             if chunks is None:
                 raise no_rows(bag_frame, topics, sync_anchor)
@@ -1340,7 +1354,7 @@ def check_export(
     if downsample_hz is not None:
         check_rate(downsample_hz, "The downsample rate")
         if format == "lerobot":
-            check_fps(downsample_hz, "--downsample (downsample_hz)")
+            check_fps(downsample_hz, called("downsample_hz"))
     if format == "numpy":
         for part in parts or [bag_frame]:
             check_numpy_cap(part, [anchor] if anchor and sync and len(topics) > 1 else topics, downsample_hz)
@@ -1357,7 +1371,29 @@ def check_anchor(bag_frame: "BagFrame", anchor: Any, topics: Sequence[str], form
     if undecodable := bag_frame.undecodable_topics([anchor]):
         raise UndecodableTopicError(undecodable, anchor=anchor)
     if anchor not in topics:
-        raise ValueError(f"The anchor {anchor} isn't one of the synced topics: {', '.join(dict.fromkeys(topics))}.")
+        raise ValueError(not_synced(anchor, topics))
+
+
+def why_no_rows(bag_frame: "BagFrame", topics: Sequence[str], anchor: str | None = None) -> EmptyExportError | None:
+    """The error for an export that can't have a row: no topic has a message,
+    or the ``anchor`` of its synced table has none. None when it can."""
+    empty = topics_without_messages(bag_frame, topics)
+    return no_rows(bag_frame, topics, anchor) if len(empty) == len(topics) or anchor in empty else None
+
+
+def bags_without_rows(
+    bags: Sequence[tuple["BagFrame", Sequence[str]]], anchor: str | None = None,
+) -> dict[int, EmptyExportError]:
+    """The places in ``bags``, ``(bag, topics)`` pairs, of those without a
+    row to export, each with the error that says why
+    (:func:`why_no_rows`). Raises when that is all of them."""
+    empty = {i: e for i, (bag, topics) in enumerate(bags) if (e := why_no_rows(bag, topics, anchor))}
+    if len(empty) < len(bags):
+        return empty
+    if len(bags) == 1:
+        raise empty[0]
+    raise EmptyExportError(sorted({t for e in empty.values() for t in e.topics}), f"any of the {len(bags)} bags",
+                           next((e.anchor for e in empty.values() if e.anchor), None))
 
 
 def check_times(start, end, duration_sec: float) -> None:
@@ -1414,19 +1450,20 @@ def warn_unused(
     with fewer than two topics, and ``n_topics`` is the most a bag has."""
     unused = []
     if format not in ("lerobot", "rlds"):
-        unused += [f"{name} only applies to the lerobot and rlds formats"
+        unused += [f"{called(name)} only applies to the lerobot and rlds formats"
                    for name, value in (("task", task), ("action_topics", action_topics)) if value]
     sync = sync or bool(sync_settings)
     if sync and format == "lerobot":
-        unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
+        unused.append(f"{called('sync')} doesn't apply to lerobot, which aligns every topic to its own frame grid")
     elif sync and not synced:
-        unused += [f"{name} only applies with sync" for name in sync_settings]
+        unused += [f"{called(name)} only applies with {called('sync')}" for name in sync_settings]
     elif sync and n_topics == 1:  # with none, the export fails and says that
-        unused.append("sync needs two topics or more")
+        unused.append(f"{called('sync')} needs two topics or more")
     elif sync and version_bags:
-        unused.append(f"sync needs two topics or more, and there is one from {some(version_bags)}")
+        unused.append(f"{called('sync')} needs two topics or more, and there is one from {some(version_bags)}")
     if split_strategy != "time":
-        unused.append("split_strategy only applies with a split")
+        unused.append(f"{called('split_strategy')} only applies with "
+                      f"{'a split' if called('split') == 'split' else called('split')}")
     if unused:
         logger.warning("Not used in this %s: %s.", "export" if version_bags is None else "version",
                        "; ".join(unused))
@@ -1498,9 +1535,45 @@ def table_settings(topics: Sequence[str], sync=False, downsample_hz=None, split=
     folder."""
     made = {"downsample_hz": downsample_hz}
     if sync and len(topics) > 1:
-        made["sync"] = [sorted(topics), *(limit_as_json(
-            settings.get(k)) for k in ("sync_method", "sync_tolerance_ms", "sync_anchor", "sync_boundary"))]
+        from resurrector.core.sync import tolerance_used
+
+        method = settings["sync_method"]
+        made["sync"] = [sorted(topics), method, tolerance_used(method, settings.get("sync_tolerance_ms")),
+                        settings.get("sync_anchor"), settings.get("sync_boundary")]
     return made if split is None else {**made, "split": split}
+
+
+class SyncUsed:
+    """The settings an export's synced tables were made with, for its
+    listing (``sync``) and what is said of it. ``anchors`` gets the anchor of
+    each table, also when it was picked, by the name of the bag or split:
+    they can differ in which topic has the most messages."""
+
+    def __init__(self, method: str, tolerance_ms: Any):
+        from resurrector.core.sync import tolerance_used
+
+        self.method, self.tolerance_ms = method, tolerance_used(method, tolerance_ms)
+        self.anchors: dict[str, str] = {}
+
+    def as_listed(self) -> dict[str, Any]:
+        """``{"sync": {"method", "tolerance_ms", "anchor"}}``, with ``anchor``
+        None and an ``anchors`` when they differ. Empty when no table is synced."""
+        if not self.anchors:
+            return {}
+        used = {"method": self.method, "tolerance_ms": self.tolerance_ms, "anchor": None}
+        if len(set(self.anchors.values())) == 1:
+            return {"sync": {**used, "anchor": next(iter(self.anchors.values()))}}
+        return {"sync": {**used, "anchors": self.anchors}}
+
+
+def sync_text(sync: Mapping[str, Any]) -> str:
+    """The ``sync`` of an export's listing in words."""
+    tolerance = sync["tolerance_ms"]
+    limit = f"a tolerance of {tolerance:g} ms" if isinstance(tolerance, (int, float)) else "no limit on the tolerance"
+    anchors = f"to {sync['anchor']}" if sync["anchor"] else "to " + ", ".join(
+        f"{anchor} ({some([name for name, a in sync['anchors'].items() if a == anchor])})"
+        for anchor in dict.fromkeys(sync["anchors"].values()))
+    return f"{sync['method']} {anchors}, with {limit}"
 
 
 def export_about(format: str, topics: Sequence[str], bags: Iterable) -> dict:
@@ -1724,7 +1797,7 @@ def _how_to_get(view) -> str:
 def synced_chunks(
     bag_frame: "BagFrame", topics: Sequence[str], sync_method: str,
     downsample_hz: float | None, tolerance_ms: float | None = None, anchor: str | None = None,
-    boundary: str = "null",
+    boundary: str = "null", on_anchor: Callable[[str], None] | None = None,
 ) -> Iterator:
     """The synced table of ``topics`` (the rows :meth:`BagFrame.sync`
     gives), streamed in ``SYNC_CHUNK_SIZE`` chunks (see
@@ -1732,15 +1805,18 @@ def synced_chunks(
     ``downsample_hz`` is set. A column that starts too late for the
     table's fixed columns is added to the later chunks, so each format's
     writer treats it as it does without sync: HDF5, Zarr and ``.npz`` keep
-    it, CSV and Parquet report it."""
+    it, CSV and Parquet report it. No chunks, and no warning, for a table
+    without rows: the callers say so."""
     from resurrector.core import sync as sync_module
     from resurrector.core.transforms import iter_downsample_temporal
 
+    if why_no_rows(bag_frame, topics, anchor):
+        return iter(())
     views = sync_module.views_of(bag_frame, topics)
     chunks = _then_warn(sync_module.iter_synchronize(
         views, method=sync_method, tolerance_ms=tolerance_ms, anchor=anchor, boundary=boundary,
         chunk_size=sync_module.SYNC_CHUNK_SIZE,
-        late_columns="add",
+        late_columns="add", on_anchor=on_anchor,
     ), views.values())
     if downsample_hz:
         chunks = iter_downsample_temporal(chunks, downsample_hz)

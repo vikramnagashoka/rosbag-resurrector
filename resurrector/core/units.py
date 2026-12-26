@@ -8,10 +8,27 @@ is, it leaves out the message at 4.1 s.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import Any
+
+import numpy as np
 
 FOREVER_NS = 2**63 - 1  # the last time a table can hold
 NO_LIMIT = "no limit"  # an infinite one in JSON, which has no infinity
+
+#: While a command runs, the flag of each setting it takes (:mod:`resurrector.cli.app`).
+FLAGS: ContextVar[Mapping[str, str]] = ContextVar("resurrector_flags", default={})
+# What a function calls a setting that the commands have under another name.
+_AS_A_COMMAND = {"sync": "sync_method", "sync_method": "sync", "tolerance_ms": "sync_tolerance_ms", "downsample_hz": "downsample",
+                 "action_topics": "action_topic"}
+
+
+def called(name: str) -> str:
+    """What the user set the setting ``name`` with: its flag in a command,
+    else the name itself."""
+    flags = FLAGS.get()
+    return flags.get(name) or flags.get(_AS_A_COMMAND.get(name, "")) or name
 
 
 def sec_to_ns(sec: float) -> int:
@@ -29,9 +46,24 @@ def limit_as_json(limit: float | None) -> float | str | None:
     return NO_LIMIT if limit == math.inf else limit
 
 
-def limit_from_json(limit: float | str | None) -> Any:
-    """What :func:`limit_as_json` wrote, as a number again."""
-    return math.inf if limit == NO_LIMIT else limit
+def read_limit(name: str, value: Any) -> float:
+    """A limit called ``name`` as a float, from any way to give one: a
+    number, one as text, and ``"no limit"``, which is what files and answers
+    have for an infinite one.
+
+    Raises:
+        ValueError: It is NaN, under 0, or isn't a limit.
+    """
+    number_given = value
+    if isinstance(value, str):
+        try:
+            number_given = math.inf if value.strip().casefold() == NO_LIMIT else float(value)
+        except ValueError:
+            pass
+    try:
+        return number(name, number_given)
+    except ValueError:
+        raise ValueError(f'{called(name)} must be a number, 0 or more, or "{NO_LIMIT}", got {value!r}') from None
 
 
 def at_most(value: Any, limit: float) -> Any:
@@ -49,11 +81,11 @@ def number(name: str, value: Any, least: float | None = 0, finite: bool = False)
             neither over nor under any limit, so a check would pass or fail everything.
     """
     try:
-        x = float("nan") if isinstance(value, (str, bool)) else float(value)
+        x = float("nan") if isinstance(value, (str, bytes, bool, np.bool_)) else float(value)
     except (TypeError, ValueError, OverflowError):
         x = float("nan")
     if not math.isfinite(x) and (finite or x != x) or (least is not None and x < least):
-        raise ValueError(f"{name} must be a {'finite ' if finite else ''}number"
+        raise ValueError(f"{called(name)} must be a {'finite ' if finite else ''}number"
                          f"{'' if least is None else f', {least:g} or more'}, got {value!r}")
     return x
 
@@ -70,4 +102,4 @@ def whole_number(name: str, value: Any, least: int = 1) -> int:
             return int(value)
     except ValueError:
         pass
-    raise ValueError(f"{name} must be a whole number, {least} or more, got {value!r}")
+    raise ValueError(f"{called(name)} must be a whole number, {least} or more, got {value!r}")

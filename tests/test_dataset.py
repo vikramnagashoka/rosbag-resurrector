@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from tests.fixtures.generate_test_bags import generate_bag, BagConfig
 from resurrector.core.dataset import (
     DatasetManager, BagRef, SyncConfig, DatasetMetadata,
 )
+from resurrector.core.exceptions import EmptyExportError
 from resurrector.core.export import EXPORT_FORMATS
 from resurrector.core.output_folder import read_listing
 
@@ -301,21 +303,21 @@ class TestFailedExportCleanup:
     """Would catch: a failed export leaving an empty <output>/<dataset>
     folder behind (the version folder was removed, its parent wasn't)."""
 
-    def test_failure_removes_only_folders_it_created(self, mgr, healthy_bag, tmp_dir):
-        from resurrector.core.exceptions import EmptyExportError
-
+    def _version_of_an_empty_topic(self, mgr, healthy_bag):
+        """As versions of before 0.10.0 can be: a new one is refused."""
         mgr.create("ds")
-        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/tf"])
+        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/imu/data"])
+        mgr.conn.execute("UPDATE dataset_versions SET config_json = replace(config_json, '/imu/data', '/tf')")
+
+    def test_failure_removes_only_folders_it_created(self, mgr, healthy_bag, tmp_dir):
+        self._version_of_an_empty_topic(mgr, healthy_bag)
         root = tmp_dir / "exports"
         with pytest.raises(EmptyExportError):
             mgr.export_version("ds", "1.0", str(root / "nested"))
         assert not root.exists()
 
     def test_existing_version_folder_is_kept(self, mgr, healthy_bag, tmp_dir):
-        from resurrector.core.exceptions import EmptyExportError
-
-        mgr.create("ds")
-        mgr.create_version("ds", "1.0", [BagRef(path=str(healthy_bag))], topics=["/tf"])
+        self._version_of_an_empty_topic(mgr, healthy_bag)
         version_dir = tmp_dir / "exports" / "ds" / "1.0"
         version_dir.mkdir(parents=True)
         (version_dir / "earlier.parquet").write_text("from an earlier export")
@@ -705,7 +707,7 @@ class TestSyncSettingsApply:
 
     def test_negative_tolerance_is_refused_when_the_version_is_made(self, mgr, bag):
         mgr.create("ds")
-        with pytest.raises(ValueError, match="tolerance_ms must be a number, 0 or more, got -5"):
+        with pytest.raises(ValueError, match='tolerance_ms must be a number, 0 or more, or "no limit", got -5'):
             mgr.create_version("ds", "1.0", [BagRef(path=str(bag))], sync_config=SyncConfig("nearest", -5))
         assert mgr.get_dataset("ds")["versions"] == []
 
@@ -749,11 +751,14 @@ class TestVersionsMadeBefore010:
         assert df.height == 100
         assert df["b__position.0"].is_not_nan().sum() == (25 if method == "nearest" else 100)  # up to 0.24 s
         assert "0.9.0 didn't apply the sync tolerance of 1 ms, the anchor /b" in caplog.text
-        card = (out / "README.md").read_text()
-        assert "Anchor topic" not in card
-        assert ("`50.0ms`" if method == "nearest" else "no limit") in card
-        # What was recorded stays recorded, and a list has what the export used.
-        assert json.loads((out / "dataset_config.json").read_text())["config"]["sync_config"]["anchor"] == "/b"
+        # Both files have what made the table, and beside it what was stored and didn't.
+        card, config = (out / "README.md").read_text(), json.loads((out / "dataset_config.json").read_text())
+        assert "- **Anchor topic**: `/a`" in card and "didn't apply the sync tolerance of 1 ms, the anchor /b" in card
+        assert ("**Sync tolerance**: `50.0ms`" if method == "nearest" else "**Sync tolerance**: no limit") in card
+        assert config["config"]["sync_config"] == {
+            "method": method, "tolerance_ms": 50 if method == "nearest" else "no limit", "anchor": "/a",
+            **({"boundary": "hold"} if method == "interpolate" else {})}
+        assert config["not_applied"] == {"sync_config": {"tolerance_ms": 1.0, "anchor": "/b"}}
         [listed] = mgr.list_datasets()[0]["versions"]
         assert listed["sync"] == {"method": method, "tolerance_ms": None, "anchor": None}
 
@@ -765,6 +770,95 @@ class TestVersionsMadeBefore010:
         out = self._export(mgr, tmp_dir, bag, start=start, end=end, topics=["/a"])
         assert pl.read_parquet(out / "a.parquet").height == rows
         assert ("didn't apply the time range of two.mcap" in caplog.text) is (rows == 100)
+        # The config has the range that made the file, and beside it one that didn't.
+        config = json.loads((out / "dataset_config.json").read_text())
+        [used] = config["config"]["bag_refs"]
+        asked = {k: v for k, v in (("start_time", start), ("end_time", end)) if v is not None}
+        assert {k: used.get(k) for k in asked} == ({k: None for k in asked} if rows == 100 else asked)
+        assert config.get("not_applied") == ({"bag_refs": [{"path": str(bag), **asked}]} if rows == 100 else None)
+
+    # What 0.9.0 stored without a word, as JSON; None for a value that means
+    # something still, else what the list and the export say.
+    @pytest.mark.parametrize("stored, wrong", [
+        *[({"sync_config": {"method": "nearest", "tolerance_ms": t, "anchor": a}}, None)
+          for t, a in (("50", None), ("fast", None), ("", ""), (float("inf"), None), (float("nan"), None), ([5], "/b"), (-1, 5), (True, None))],
+        ({"sync_config": {"tolerance_ms": 5}}, None),
+        ({"sync_config": {}}, None),
+        ({"sync_config": {"method": "fast"}}, "its sync method is 'fast', not one of nearest, interpolate"),
+        ({"sync_config": {"method": ["nearest"]}}, "its sync method is ['nearest'], not one of"),
+        ({"sync_config": "nearest"}, "its sync is 'nearest', not a method with its settings"),
+        ({"downsample_hz": "5"}, "its downsample rate is '5', not a number of Hz"),
+        ({"downsample_hz": float("nan")}, "its downsample rate is 'NaN'"),
+        ({"downsample_hz": -5}, "its downsample rate is -5"),
+        ({"topics": "/a"}, "its list of topics of two.mcap is '/a', not a list of names"),
+        ({"action_topics": 5}, "its list of action topics is 5, not a list of names"),
+        ({"export_format": "mat"}, "its format is 'mat', not one of parquet"),
+        ({"export_format": ["csv"]}, "its format is ['csv'], not one of parquet"),
+        ({"bag_refs": None}, "its bags are None, not a list of paths"),
+        ({"bag_refs": [{"path": 5}]}, "its bags are [{'path': 5}], not a list of paths"),
+        ({"start_time": [1], "end_time": "5s"}, "its start time of two.mcap is [1], not a time"),
+        ({"bag_refs": [{"path": 5}, {"path": "two.mcap"}]}, "its bags are [{'path': 5}, {'path': 'two.mcap'}], not a list of paths"),
+        ({"bag_refs": "two.mcap"}, "its bags are 'two.mcap', not a list of paths"),
+        ('{"bag_refs": [{"path": "two.mcap"', "its settings can't be read"), ('["two.mcap"]', "its settings can't be read"),
+        ("{", "its settings can't be read"), ("[]", "its settings can't be read"), ("null", "its settings can't be read"),
+    ], ids=str)
+    def test_an_odd_stored_value_stops_only_its_own_export(self, tmp_dir, bag, monkeypatch, stored, wrong):
+        """Would catch: one version with a tolerance of "50" locking the list,
+        the page and the deletion of every dataset, with "Unknown format code 'g'"."""
+        from fastapi.testclient import TestClient
+        from typer.testing import CliRunner
+
+        from resurrector.cli.main import app as cli
+        from resurrector.dashboard.api import app
+
+        def strict(text):
+            def refuse(name):
+                raise AssertionError(name)
+            return json.loads(text, parse_constant=refuse)
+
+        db_path = tmp_dir / "index.db"
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(db_path))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_dir))
+        monkeypatch.setenv("COLUMNS", "400")
+        ref = {"path": str(bag), "topics": None, "start_time": None, "end_time": None}
+        config = {"bag_refs": [ref], "topics": ["/a", "/b"], "sync_config": None, "export_format": "parquet", "downsample_hz": None}
+        if isinstance(stored, dict):
+            ref.update({k: v for k, v in stored.items() if k in ref})
+            config.update({k: v for k, v in stored.items() if k not in ref})
+        with closing(DatasetManager(db_path)) as mgr:
+            mgr.create("ds")
+            mgr.create_version("ds", "good", [BagRef(path=str(bag))], topics=["/a"])
+            mgr.conn.execute("INSERT INTO dataset_versions (id, dataset_id, version, export_format, config_json) VALUES (100, 1, 'old', 'parquet', ?)",
+                             [stored if isinstance(stored, str) else json.dumps(config)])
+
+        def run(*args):
+            r = CliRunner().invoke(cli, [str(a) for a in args])
+            assert r.exception is None or isinstance(r.exception, SystemExit), r.exception
+            return r.exit_code, " ".join((r.stdout + r.stderr).split())
+        client = TestClient(app, raise_server_exceptions=False)
+        assert run("scan", bag.parent)[0] == 0   # it follows a bag that moved
+        lists = [strict(run("dataset", "list", "--json", "-")[1])["datasets"], strict(client.get("/api/datasets").text)["datasets"],
+                 [strict(client.get("/api/datasets/ds").text)]]
+        for [ds] in lists:
+            [good, old] = sorted(ds["versions"], key=lambda v: v["version"])
+            assert good["problem"] is None
+            assert (wrong in old["problem"]) if wrong else old["problem"] is None, old
+        assert (f"can't be exported: {wrong or ''}" in run("dataset", "list")[1]) == bool(wrong)
+
+        assert run("dataset", "export", "ds", "good", "-o", tmp_dir / "out")[0] == 0
+        code, said = run("dataset", "export", "ds", "old", "-o", tmp_dir / "out")
+        r = client.post("/api/datasets/ds/versions/old/export", json={"output_dir": str(tmp_dir / "api")})
+        if wrong:
+            why = f"Version 'old' of 'ds' can't be exported: {wrong}"
+            assert code == 1 and why in said and r.status_code == 400 and why in r.json()["detail"], (said, r.text)
+            assert not (tmp_dir / "out/ds/old").exists() and not (tmp_dir / "api").exists()
+        else:
+            assert code == 0 and r.status_code == 200, (said, r.text)
+            for file in (tmp_dir / "out").rglob("*.json"):
+                strict(file.read_text())
+        assert client.delete("/api/datasets/ds/versions/old").status_code == 200
+        assert run("dataset", "delete", "ds", "--yes")[0] == 0
+        assert strict(client.get("/api/datasets").text)["datasets"] == []
 
     def test_the_export_says_the_version_is_old(self, mgr, tmp_dir, bag, caplog):
         self._export(mgr, tmp_dir, bag, downsample_hz=10)
@@ -815,7 +909,7 @@ class TestDashboardDatasetRoutes:
         assert r.status_code == 409, r.text
         assert "already has version '1.0'" in r.json()["detail"]
 
-    @pytest.mark.parametrize("tolerance", [-1, "50"])
+    @pytest.mark.parametrize("tolerance", [-1, "5O", "", True, [50], "nan"])
     def test_a_tolerance_that_is_no_tolerance_is_a_400(self, client, healthy_bag, tolerance):
         # Would catch: a 409 Conflict, or a 500 for text.
         client.post("/api/datasets", json={"name": "ds"})
@@ -1110,9 +1204,9 @@ class TestTaskAndAction:
         assert seen["action_topics"] == ["/joint_states"]
 
     @pytest.mark.parametrize("options, said", [
-        ("-f csv --action-topic /joint_states", "action_topics only applies to the lerobot and rlds formats"),
-        ("-t /imu/data --sync nearest", "sync needs two topics or more."),
-        ("-f lerobot --sync nearest", "sync doesn't apply to lerobot"),
+        ("-f csv --action-topic /joint_states", "--action-topic only applies to the lerobot and rlds formats"),
+        ("-t /imu/data --sync nearest", "--sync needs two topics or more."),
+        ("-f lerobot --sync nearest", "--sync doesn't apply to lerobot"),
         ("-t /imu/data -t /joint_states --sync nearest", None),
         ("-f csv --task pick", None),
         ("-f rlds -t /imu/data --action-topic /joint_states --task pick --sync nearest", None),

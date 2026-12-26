@@ -122,7 +122,7 @@ export default function CellFeed(props: Props) {
             body = (
               <SyncCell
                 bagId={bagId} topics={cell.topics} choices={syncableTopics} messageCountFor={messageCountFor}
-                method={cell.method} toleranceMs={cell.toleranceMs} anchor={cell.anchor}
+                method={cell.method} toleranceMs={cell.toleranceMs} toleranceTyped={cell.toleranceTyped} anchor={cell.anchor}
                 onRuntime={rt} onPatch={patch} cursor={cursorFor(cell)}
               />
             )

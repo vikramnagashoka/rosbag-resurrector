@@ -5,7 +5,7 @@
 // Mirrors Exporter.export in resurrector/core/export.py.
 
 import type { Capability, CapabilityMap, ExportPreset } from './api'
-import { SYNC_DEFAULTS, readSettings, toleranceError, type SyncSettings } from './lib/syncSettings'
+import { SYNC_DEFAULTS, readSettings, toleranceError, type SyncSettings, type Tolerance } from './lib/syncSettings'
 
 export const LEROBOT_DEFAULT_FPS = 30
 
@@ -87,7 +87,7 @@ export function syncAndRateParams(
   rate: string,
   settings: SyncSettings = SYNC_DEFAULTS,
   topics: string[] = [],
-): { sync?: boolean; sync_method?: string; sync_tolerance_ms?: number; sync_anchor?: string; downsample_hz?: number } {
+): { sync?: boolean; sync_method?: string; sync_tolerance_ms?: Tolerance; sync_anchor?: string; downsample_hz?: number } {
   const n = parseRate(rate)
   const error = exportError(format, rate, sync, settings, topics)
   if (error) throw new Error(error)

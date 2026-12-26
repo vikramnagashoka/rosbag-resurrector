@@ -779,7 +779,7 @@ test.describe('Every page', () => {
         await form.getByLabel('Synchronize topics').selectOption('nearest')
         await form.getByLabel('Tolerance').fill('2O')
         await form.getByLabel('Downsample (Hz)').fill('5O')
-        await expect(form.getByLabel('Tolerance')).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more.')
+        await expect(form.getByLabel('Tolerance')).toHaveAccessibleDescription('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')
         await expect(form.getByLabel('Downsample (Hz)')).toHaveAccessibleDescription('The rate must be a number, e.g. 50.')
         await expect(form.getByText(/must be a number/)).toHaveCount(2)
         for (const field of ['Tolerance', 'Downsample (Hz)']) {

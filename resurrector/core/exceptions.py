@@ -207,10 +207,12 @@ class EmptyExportError(ResurrectorError, ValueError):
     A topic with no messages is skipped (with a warning) when other topics
     have data; this is raised only when nothing at all could be written,
     instead of reporting a successful export of nothing. ``anchor`` is the
-    topic without a message when the others of a synced table have some.
+    topic without a message when the others of a synced table have some, and
+    ``outcome`` what didn't happen.
     """
 
-    def __init__(self, topics: list[str], bag: str | os.PathLike, anchor: str | None = None):
+    def __init__(self, topics: list[str], bag: str | os.PathLike, anchor: str | None = None,
+                 outcome: str = "no file was written"):
         self.topics = list(topics)
         self.bag = bag
         self.anchor = anchor
@@ -219,10 +221,10 @@ class EmptyExportError(ResurrectorError, ValueError):
         self.message = (
             f"No messages to export from {name}: "
             f"{names} {'has' if len(self.topics) == 1 else 'have'} none in the "
-            f"exported range, so no file was written."
+            f"exported range, so {outcome}."
         ) if anchor is None else (
             f"No rows to export from {name}: each one is a message on the anchor, and "
-            f"{anchor!r} has none in the exported range, so no file was written. Choose another anchor."
+            f"{anchor!r} has none in the exported range, so {outcome}. Choose another anchor."
         )
         super().__init__(self.message)
 
@@ -470,12 +472,9 @@ class DecodeFailedError(ResurrectorError, ValueError):
 
 
 class SyncBufferExceededError(ResurrectorError):
-    """Raised when a streaming sync buffer fills up.
-
-    Happens when a non-anchor topic produces more than
-    ``max_buffer_messages`` samples within the lookahead window — a
-    likely sign of a pathological rate mismatch between the anchor
-    topic and this one.
+    """Raised when a streaming sync with ``out_of_order="reorder"`` holds
+    back more than ``max_buffer_messages`` samples of a topic to sort them.
+    Matching needs two per topic, so nothing else fills a buffer.
     """
 
     def __init__(
@@ -489,8 +488,7 @@ class SyncBufferExceededError(ResurrectorError):
         self.buffer_size = buffer_size
         self.max_buffer_messages = max_buffer_messages
         suggestion = suggestion or (
-            "Pick an anchor topic with a closer publication rate, "
-            "or raise max_buffer_messages= if the rate mismatch is intentional."
+            "Lower max_lateness_ms=, or raise max_buffer_messages=."
         )
         super().__init__(
             f"Sync buffer for topic {topic_name!r} hit "
@@ -883,7 +881,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
     ):
         # Imported here: export and sync import this module.
         from resurrector.core.export import EXPORT_FORMATS
-        from resurrector.core.sync import SYNC_METHODS
+        from resurrector.core.sync import unknown_method
 
         self.missing_bags = list(missing_bags or [])
         self.export_format = export_format
@@ -897,8 +895,7 @@ class InvalidDatasetVersionError(ResurrectorError, ValueError):
             parts.append(f"Unknown export format '{export_format}'; "
                          f"choose one of: {', '.join(EXPORT_FORMATS)}.")
         if sync_method is not None:
-            parts.append(f"Unknown sync method '{sync_method}'; "
-                         f"choose one of: {', '.join(SYNC_METHODS)}.")
+            parts.append(unknown_method(sync_method))
         for bag, topics, available in self.unknown_topics:
             parts.append(f"{os.path.basename(bag)} has no {', '.join(topics)}. "
                          f"Topics in it: {', '.join(available) or 'none'}.{comma_note(topics, available)}")

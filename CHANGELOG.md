@@ -24,7 +24,8 @@ Python 3.12, memory added by the call:
 - The streaming sync engine, which these topics use, works in chunks of
   10,000 rows (`SYNC_CHUNK_SIZE`, was 50,000). The rows and columns are the
   same; only the chunk boundaries move. Pass `chunk_size=` to
-  `iter_synchronize` to change it.
+  `iter_synchronize` to change it. `nearest` holds two samples of a topic
+  whatever the tolerance, so none is too wide.
 - `resurrector scan` takes 1.5 s for a 1.6 GB camera bag (6.6 s in 0.9.0).
 - A second scan of a folder reads only the bags that are new or changed.
 - `health` on a 344 MB recording without chunks (ROS 2's `fastwrite`)
@@ -261,7 +262,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `bf.export` takes `sync_tolerance_ms` and `sync_anchor`, for a split too.
   `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
   and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
-  A tolerance of `inf` is no limit.
+  A tolerance can be `"no limit"` everywhere. A synced export says which
+  method, tolerance and anchor it used.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation.
@@ -269,8 +271,9 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   fields with NaN or infinity in them.
 - LeRobot lists text fields and topics without numbers as left out, and
   refuses a rate over 240 with a camera before it reads the bag.
-- A dataset version without bags, with an anchor its bags don't have or with
-  metadata of the wrong type is refused when it's made. RLDS datasets carry
+- A dataset version without bags, with an anchor its bags don't have, with
+  nothing to export or with metadata of the wrong type is refused when it's
+  made, and what will stop its export as things are is said. RLDS datasets carry
   the description, license and citation.
 - 16-bit colour cameras keep their colours in JPEG, video, the dashboard and
   reports.

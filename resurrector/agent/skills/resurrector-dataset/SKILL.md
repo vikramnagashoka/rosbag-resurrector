@@ -113,10 +113,13 @@ installed it, and stop: retrying won't help.
   agent's shell tool), run it again in the background or with a longer
   timeout.
 - **One folder per recording.** Exports of one recording add up in a folder,
-  but an RLDS or LeRobot dataset needs one of its own. Another recording's
-  export, or one of this recording with other settings or splits, is
-  refused, so old and new data don't mix. Use a new folder, or
-  `--overwrite` if the user wants the old export gone.
+  but an RLDS or LeRobot dataset needs one of its own. Exporting the same
+  topics and format again replaces the earlier files, also when the settings
+  are other ones, and says so: to keep both, use a new folder. Refused, so
+  old and new data don't mix: another recording's export, a file someone put
+  there or edited, and an export with other settings or splits that the new
+  one would replace only in part. Use a new folder, or `--overwrite` if the
+  user wants the old files gone.
 - **Only LeRobot exports camera images.** Parquet, CSV, HDF5, NumPy, Zarr
   and RLDS keep the header and sizes of each image and point cloud message,
   not the pixels or points, and the export result names those topics. For

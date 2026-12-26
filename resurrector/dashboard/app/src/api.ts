@@ -10,6 +10,7 @@
 // new endpoint, it goes here first; pages only deal with typed helpers.
 
 import type { ScanResult } from './lib/scanSummary'
+import type { Tolerance } from './lib/syncSettings'
 
 export class ApiError extends Error {
   readonly status: number
@@ -330,7 +331,7 @@ export interface NewDatasetVersion {
   bag_refs: { path: string }[]
   topics: string[]
   action_topics: string[]
-  sync_config: { method: string; tolerance_ms: number | null; anchor?: string } | null
+  sync_config: { method: string; tolerance_ms: Tolerance | null; anchor?: string } | null
   export_format: string
   downsample_hz: number | null
   metadata: { task?: string }
@@ -344,8 +345,9 @@ export interface DatasetVersion {
   missing: string[]           // of them, those whose file is gone
   changed: string[]           // and those with another recording in their place
   topics: string[] | null     // null: every topic of each bag
-  sync: { method: string; tolerance_ms: number | 'no limit' | null; anchor?: string | null } | null   // as the export uses it
+  sync: { method: string; tolerance_ms: Tolerance | null; anchor?: string | null } | null   // as the export uses it
   downsample_hz: number | null
+  problem?: string | null     // why it can't be exported as it was stored
 }
 
 export interface BridgeStatus {
@@ -491,6 +493,9 @@ export interface ExportLeftovers {
   replaced?: boolean
   // Files of earlier exports of this recording that are still in the folder.
   beside?: string[]
+  // How its topics were aligned, also what was picked for you. `anchors` has
+  // one for each bag or split when they differ.
+  sync?: { method: string; tolerance_ms: Tolerance; anchor: string | null; anchors?: Record<string, string> } | null
   // Anything else to know: numbers that were rounded, a bag modified since
   // its dataset version was made.
   notes?: string[]
@@ -668,7 +673,7 @@ export const api = {
     request<TopicStatsResponse>('GET', `/api/bags/${bagId}/stats`, { query: { topic } }),
   // aroundSec: the rows around that time, instead of the first ones.
   getSyncedData: (
-    bagId: number, topics: string[], method = 'nearest', toleranceMs?: number, limit = 5000, aroundSec?: number,
+    bagId: number, topics: string[], method = 'nearest', toleranceMs?: Tolerance, limit = 5000, aroundSec?: number,
     signal?: AbortSignal, anchor?: string,
   ) =>
     request<SyncedDataResponse>('GET', `/api/bags/${bagId}/sync`, {
@@ -683,7 +688,7 @@ export const api = {
       output_dir: string
       sync?: boolean
       sync_method?: string
-      sync_tolerance_ms?: number
+      sync_tolerance_ms?: Tolerance
       sync_anchor?: string
       downsample_hz?: number
       preset?: string
@@ -825,7 +830,7 @@ export const api = {
   deleteDataset: (name: string) =>
     request<{ deleted: string }>('DELETE', `/api/datasets/${encodeURIComponent(name)}`),
   createDatasetVersion: (name: string, body: NewDatasetVersion) =>
-    request<{ name: string; version: string }>(
+    request<{ name: string; version: string; notes: string[] }>(
       'POST', `/api/datasets/${encodeURIComponent(name)}/versions`, { body },
     ),
   deleteDatasetVersion: (name: string, version: string) =>

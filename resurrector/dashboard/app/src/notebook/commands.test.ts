@@ -50,6 +50,7 @@ describe('parseCommand', () => {
     { type: 'plot', topic: '/imu', window: [14, 15.2] },
     { type: 'stats', topic: '/odom' },
     { type: 'sync', topics: ['/imu', '/odom'], method: 'interpolate', toleranceMs: 20, anchor: '/odom' },
+    { type: 'sync', topics: ['/imu', '/odom'], toleranceMs: 'no limit' },
     { type: 'image', topic: '/cam', frame: 7 },
     { type: 'scene', topic: '/points' },
     { type: 'search', query: 'gripper' },
@@ -65,6 +66,10 @@ describe('parseCommand', () => {
     expect(cellOf(cellCommand({ id: 'c', ...cell } as Cell))).toEqual(cell)
   })
 
+  it.each(['"no limit"', 'float("inf")', "float('inf')", 'math.inf', '"inf"'])('takes %s as no limit, as Python does', none => {
+    expect(cellOf(`bf.sync(["/imu", "/odom"], tolerance_ms=${none})`)).toMatchObject({ toleranceMs: 'no limit' })
+  })
+
   it('says in a sentence why a command can’t run', () => {
     // Would catch: a typo ending up as a Polars error in a new cell.
     expect(problemOf('bf["/imuu"].plot()')).toMatch(/^This bag has no topic \/imuu\./)
@@ -77,8 +82,15 @@ describe('parseCommand', () => {
     expect(problemOf('bf.sync(["/imu", "/gizmo"])')).toMatch(/has no decoder/)
     expect(problemOf('bf.sync(["/imu", "/odom"], "nearest", method="interpolate")')).toMatch(/only once/)
     expect(problemOf('bf.sync(["/imu", "/odom"], anchro="/imu")')).toMatch(/supports/)
-    expect(problemOf('bf.sync(["/imu", "/odom"], anchor="/points")')).toMatch(/anchor from the selected topics/)
-    expect(problemOf('bf.sync(["/imu", "/odom"], anchor=12)')).toMatch(/anchor from the selected topics/)
+    expect(problemOf('bf.sync(["/imu", "/odom"], anchor="/points")')).toBe("The anchor /points isn't one of the synced topics: /imu, /odom.")
+    expect(problemOf('bf.sync(["/imu", "/odom"], anchor=12)')).toMatch(/anchor in quotes/)
+    // Would catch: an answer about method for a tolerance left empty.
+    for (const name of ['tolerance_ms', 'method', 'anchor']) {
+      expect(problemOf(`bf.sync(["/imu", "/odom"], ${name}=)`)).toBe(`Give ${name} a value, or leave it out.`)
+    }
+    for (const wrong of ['-1', 'fast', '"2O"', 'float("nan")']) {
+      expect(problemOf(`bf.sync(["/imu", "/odom"], tolerance_ms=${wrong})`)).toMatch(/^tolerance_ms is a number of milliseconds, 0 or more, or "no limit"/)
+    }
     expect(problemOf('bf.sync(["/imu", "/odom"], method="fast")')).toMatch(/"nearest", "interpolate"/)
   })
 

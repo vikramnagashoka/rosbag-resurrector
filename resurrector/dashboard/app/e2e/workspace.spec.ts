@@ -27,6 +27,9 @@ async function run(page: Page, command: string): Promise<Locator> {
   return cells.nth(before)
 }
 
+// Whether a field is too narrow for its text.
+const cutOff = (field: Locator) => field.evaluate((e: HTMLInputElement) => e.scrollWidth > e.clientWidth)
+
 async function dragOver(page: Page, target: Locator, from: number, to: number) {
   await target.scrollIntoViewIfNeeded()
   const box = (await target.boundingBox())!
@@ -255,8 +258,9 @@ test.describe('notebook: what was recorded', () => {
     await cell.getByLabel('Tolerance').fill('2O')
     await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.getByLabel('Tolerance')).toHaveValue('2O')
-    await expect(cell.getByText('The tolerance must be a number of milliseconds, 0 or more.')).toBeVisible()
+    await expect(cell.getByText('The tolerance must be a number of milliseconds, 0 or more, or “no limit”.')).toBeVisible()
     await expect(cell.locator('tbody tr')).toHaveCount(0)   // those are of 20
+    await expect(cell.locator('.nb-cell-cmd')).toContainText('tolerance_ms=…')
     await cell.getByLabel('Tolerance').fill('20')
     await cell.getByLabel('Tolerance').press('Enter')
     await expect(cell.locator('.nb-table-foot').first()).toContainText('First 50 of 2,001 rows')
@@ -279,6 +283,43 @@ test.describe('notebook: what was recorded', () => {
     await expect(cell).toContainText('Sync needs at least two topics.')
     await cell.getByLabel('Add a topic').selectOption('/ramp')
     await expect(cell.locator('tbody tr')).toHaveCount(50, { timeout: 10_000 })
+  })
+
+  test('sync: rows are shown only under the tolerance they were matched with', async ({ page }) => {
+    // Would catch: 30 typed over 3 with the rows of 3 still under it, the text
+    // gone after a reload with the old rows back, and no way to ask for no limit.
+    await openNotebook(page)
+    const cell = await run(page, 'bf.sync(["/ramp", "/joints_grow"], tolerance_ms=3)')
+    const [tolerance, rows, header] = [cell.getByLabel('Tolerance'), cell.locator('tbody tr'), cell.locator('.nb-cell-cmd')]
+    const changed = cell.getByText('The settings changed. Press Enter to see their rows.')
+    const at20ms = async () => {   // /ramp every 10 ms, /joints_grow every 100: 20 ms from the next one
+      await expect(rows).toHaveCount(50, { timeout: 10_000 })
+      const names = await cell.getByRole('columnheader').allTextContents()
+      return rows.nth(8).locator('td').nth(names.indexOf('joints_grow__position.0'))
+    }
+    await expect(await at20ms()).toHaveText('—')
+
+    await tolerance.fill('30')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await expect(header).toContainText('tolerance_ms=30')
+    await page.waitForTimeout(600)   // for the notebook to be kept
+    await page.reload()
+    await expect(tolerance).toHaveValue('30')
+    await expect(changed).toBeVisible()
+    await expect(rows).toHaveCount(0)
+    await tolerance.press('Enter')
+    await expect(await at20ms()).toHaveText('0.1')
+
+    await tolerance.fill('no limit')
+    expect(await cutOff(tolerance)).toBe(false)
+    await tolerance.press('Enter')
+    await expect(header).toContainText('tolerance_ms="no limit"')
+    await expect(rows).toHaveCount(50, { timeout: 10_000 })
+    await page.waitForTimeout(600)
+    await page.reload()
+    await expect(tolerance).toHaveValue('no limit')
+    await expect(rows).toHaveCount(50, { timeout: 10_000 })
   })
 
   test('sync: a camera can be the anchor, for a row per frame', async ({ page }) => {
@@ -1024,6 +1065,14 @@ test.describe('classic Explorer', () => {
       expect((await rows('method')).at50ms).toBeCloseTo(0.05)
       await dialog.getByLabel('Anchor').selectOption('/joints_grow')
       expect(await rows('anchor')).toMatchObject({ rows: 200, matched: 200 })
+      // Would catch: a table without a word on the topic picked for you.
+      const said = dialog.getByTestId('export-leftovers')
+      await expect(said).toContainText('Aligned to /joints_grow (interpolate, no limit on the tolerance).')
+      await dialog.getByLabel('Anchor').selectOption('')
+      await dialog.getByLabel('Method').selectOption('nearest')
+      await dialog.getByLabel('Tolerance').fill('no limit')
+      expect(await rows('no-limit')).toMatchObject({ rows: 2001, matched: 2001 })
+      await expect(said).toContainText('Aligned to /ramp (nearest, no limit on the tolerance).')
     })
   }
 
@@ -1103,6 +1152,7 @@ test.describe('classic Explorer', () => {
     const align = page.getByRole('button', { name: 'Synchronize' })
     const joint = async () => {   // joint_0, whose position is its time, at 50 ms on /ramp
       const table = page.getByRole('region', { name: 'Synced rows' })
+      await expect(table).toBeVisible({ timeout: 10_000 })
       const at = (await table.getByRole('columnheader').allTextContents()).indexOf('joints_grow__position.0')
       return table.locator('tbody tr').nth(5).locator('td').nth(at)
     }
@@ -1120,6 +1170,10 @@ test.describe('classic Explorer', () => {
     await page.getByLabel('Tolerance').fill('')
     await expect(rows).toBeVisible()
     await expect(changed).toHaveCount(0)
+    await page.getByLabel('Tolerance').fill('no limit')
+    expect(await cutOff(page.getByLabel('Tolerance'))).toBe(false)
+    await align.click()
+    await expect(await joint()).toHaveText('0.1')
     await page.getByLabel('Tolerance').fill('20')
     await align.click()
     await expect(await joint()).toHaveText('—')

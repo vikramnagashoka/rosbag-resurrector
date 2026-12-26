@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 import re
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -391,7 +393,18 @@ class TestRatesInAContract:
             assert load_contract(save_contract(c, tmp_dir / name)).topics["/imu/data"].rate_limits() == (1.0, None)
         assert TopicContract(min_rate_hz=-math.inf, max_rate_hz=math.inf).to_dict() == {}
 
+    @pytest.mark.parametrize("make", [int, float, np.int64, np.float32, np.float64, Fraction, Decimal], ids=lambda t: t.__name__)
+    def test_any_real_number_is_a_limit(self, good_bags, tmp_dir, make):
+        """Would catch: "np.int64(25) is not a number of Hz" for one out of an array."""
+        c = Contract(topics={"/imu/data": TopicContract(min_rate_hz=make(25), max_rate_hz=make(400))})
+        assert check_contract(good_bags[0], c).passed
+        assert not check_contract(good_bags[0], Contract(topics={"/imu/data": TopicContract(max_rate_hz=make(25))})).passed
+        for name in ("c.json", "c.yaml"):
+            assert load_contract(save_contract(c, tmp_dir / name)).topics["/imu/data"].rate_limits() == (25.0, 400.0)
+
     @pytest.mark.parametrize("limits, says", [
+        ({"max_rate_hz": True}, "True is not a number of Hz"),
+        ({"max_rate_hz": np.True_}, "is not a number of Hz"),
         ({"max_rate_hz": math.nan}, "nan is not a number of Hz"),
         ({"min_rate_hz": math.inf}, "inf is not a number of Hz"),
         ({"min_rate_hz": "25"}, "'25' is not a number of Hz"),

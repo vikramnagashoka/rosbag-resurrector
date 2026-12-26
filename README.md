@@ -730,7 +730,7 @@ bf.export(topics=["/imu/data", "/joint_states"],
           downsample_hz=10)
 ```
 
-With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). So are `--sync`, `--sync-tolerance-ms` and `--sync-anchor` of `resurrector export` and `dataset add-version`, and the fields in the dashboard's export dialogs.
+With `sync=True`, `sync_method=`, `sync_tolerance_ms=` and `sync_anchor=` are the `method`, `tolerance_ms` and `anchor` of [`bf.sync()`](#multi-stream-synchronization). So are `--sync`, `--sync-tolerance-ms` and `--sync-anchor` of `resurrector export` and `dataset add-version`, and the fields in the dashboard's export dialogs. The export says which three it used, also when it picked the anchor.
 
 `resurrector export run.mcap -t /imu/data -f hdf5 -o out` does the same from a terminal, and `--start 10s --end 1min` (or `bf.time_slice("10s", "1min").export(...)`) exports a part of the bag.
 
@@ -738,7 +738,7 @@ Every topic you name must be in the bag; an unknown one fails the export before 
 
 The files appear in the output folder once all of them are written, so an export that fails, is stopped with Ctrl-C or fills the disk leaves nothing behind. One that is stopped while the files move to their names finishes that first and says so. If a `kill -9` or a power cut comes at that moment, the next export into the folder puts the earlier files back first. At any other moment it leaves a hidden `.resurrector-partial-...` folder, which the next export there removes (from another machine or container, once it is a day old).
 
-Exports of one recording add up in a folder: the same export again replaces its files, and another topic or format goes beside them, with `--split` too when the splits are the same. You can run several at once. An RLDS or LeRobot dataset needs a folder of its own.
+Exports of one recording add up in a folder: the same export again replaces its files (also with other settings, which it says), and another topic or format goes beside them, with `--split` too when the splits are the same. You can run several at once. An RLDS or LeRobot dataset needs a folder of its own.
 
 Anything else in the way stops the export before it writes: another recording's export, a file you put there or changed yourself, a synced table with a topic the new one doesn't have, or an earlier export that this one would replace only in part (some of its topics at another rate, an old `val` split), because old and new files would read as one dataset. `--overwrite` (`overwrite=True`) replaces and removes those. Your files under other names stay, and so do arrays you added to an exported Zarr store. If the store's rows would no longer be the ones you made the arrays for, that needs `--overwrite` too. A hidden `.resurrector-export.json` records what each export wrote, and holds in a copy of the folder as well.
 
@@ -1089,10 +1089,9 @@ Every knob below has a sensible default. Override per-call when you need to — 
 | `chunk_size=` | `50_000` | `iter_chunks()`, `materialize_ipc_cache()` | Lower for tighter RSS budgets on small machines; raise to reduce per-chunk overhead on fast NVMe |
 | `chunk_size=` | `10_000` | `iter_synchronize()`: rows per chunk of the synced table | The streaming sync engine holds a chunk of rows per topic plus one of output, so memory follows this, plus up to 64 MB. Lower it for many-topic or wide syncs. It doesn't change the table's columns: that engine takes them from each topic's first 50,000 messages |
 | `late_columns=` | `"drop"` | `iter_synchronize()`, streaming engine: a field that first appears after a topic's first 50,000 messages | `"drop"` leaves it out with a warning, so every chunk has the same columns. `"add"` adds it to the later chunks |
-| `max_buffer_messages=` | `100_000` | `bf.sync()`, streaming engine: the most messages of one topic held while matching | `nearest` holds every sample within `tolerance_ms` of the row, the other methods two. `SyncBufferExceededError` past the limit: lower `tolerance_ms`, or raise this if the topic really is that fast |
-| `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
+| `tolerance_ms=` | `None`: 50 ms for `nearest`, no limit for the others | `bf.sync()`, every method: the largest time difference that counts as a match, in milliseconds or `"no limit"`. Memory doesn't depend on it | Raise it for slow topics under `nearest`; set it under `sample_and_hold` or `interpolate` to get NaN instead of stale or bridged values |
 | `boundary=` | `"null"` | `bf.sync(method="interpolate")`: rows before a topic's first sample or after its last | `"drop"` leaves those rows out, `"hold"` takes the nearest sample, `"error"` raises `SyncBoundaryError` |
-| `out_of_order=`, `max_lateness_ms=` | `"error"`, `0.0` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
+| `out_of_order=`, `max_lateness_ms=`, `max_buffer_messages=` | `"error"`, `0.0`, `100_000` | `bf.sync()`, streaming engine: a topic whose timestamps go backwards. `"reorder"` holds up to that many messages back to sort them | Never needed for a bag: messages are read in log-time order, whatever order they were written in. They cover views of your own passed to `resurrector.core.sync.synchronize` |
 | `engine=` | `"auto"` | `bf.sync()` engine selector | `"auto"` picks eager when every topic is < 1 M messages, streaming otherwise. Force one explicitly to override |
 | `force=True` | `False` | `to_polars()`, `to_pandas()`, `to_numpy()` on a topic > 1 M messages | Escape hatch to materialize a large topic eagerly — you accept the RSS cost |
 

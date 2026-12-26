@@ -29,9 +29,11 @@ from typing import TYPE_CHECKING
 from resurrector.core.paths import check_name, user_path
 from resurrector.core.streaming import quietly
 from resurrector.core.topic_names import each_clash_once, safe_names
+from resurrector.core.units import number
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame
+    from resurrector.core.export import SyncUsed
 
 logger = logging.getLogger("resurrector.core.splits")
 
@@ -40,8 +42,8 @@ _RATIO_SUM_TOLERANCE = 1e-6
 SPLIT_STRATEGIES = ("time", "random")
 
 
-def validate_split_ratios(split: dict[str, float]) -> None:
-    """Raise ValueError if the split spec is malformed.
+def validate_split_ratios(split: dict[str, float]) -> dict[str, float]:
+    """The split spec with its ratios as floats. ValueError if it is malformed.
 
     Validations:
     - Empty dict not allowed
@@ -59,23 +61,25 @@ def validate_split_ratios(split: dict[str, float]) -> None:
     if not split:
         raise ValueError("split must be a non-empty dict like {'train': 0.8, 'val': 0.1, 'test': 0.1}")
     folders: dict[str, str] = {}
+    ratios: dict[str, float] = {}
     for name, ratio in split.items():
         check_name("split", name)
         if (other := folders.setdefault(name.casefold(), name)) != name:
             raise ValueError(f"The splits {other!r} and {name!r} would be one folder on macOS and Windows. "
                              f"Rename one of them.")
-        if not isinstance(ratio, (int, float)):
-            raise ValueError(f"split[{name!r}] must be numeric; got {type(ratio).__name__}")
-        if not 0.0 < ratio <= 1.0:  # NaN too
-            raise ValueError(
-                f"split[{name!r}]={ratio} out of range (0.0, 1.0]"
-            )
-    total = sum(split.values())
+        try:
+            ratios[name] = number("ratio", ratio)
+        except ValueError:
+            ratios[name] = 0.0
+        if not 0.0 < ratios[name] <= 1.0:
+            raise ValueError(f"split[{name!r}]={ratio!r} is out of range: a ratio must be numeric, above 0 and at most 1.")
+    total = sum(ratios.values())
     if abs(total - 1.0) > _RATIO_SUM_TOLERANCE:
         raise ValueError(
             f"split ratios must sum to 1.0 (within {_RATIO_SUM_TOLERANCE}); "
-            f"got {total} for {dict(split)!r}"
+            f"got {total} for {ratios!r}"
         )
+    return ratios
 
 
 def split_export(
@@ -156,17 +160,23 @@ def split_export(
         export_names,
         export_tables,
         left_out_of,
+        SyncUsed,
         table_settings,
+        why_no_rows,
     )
     from resurrector.core.output_folder import SPLIT_MANIFEST, output_folder
 
-    validate_split_ratios(split)
+    split = validate_split_ratios(split)
     check_strategy(strategy, format)
     windows = _time_windows(bag_frame, split) if strategy == "time" else []
     topics = check_export(bag_frame, topics, format, downsample_hz, parts=[part for *_, part in windows],
                           sync=sync, anchor=sync_anchor, action_topics=action_topics)
     aligned = {"sync": sync, "sync_method": sync_method, "sync_tolerance_ms": sync_tolerance_ms,
                "sync_anchor": sync_anchor}
+    synced = sync and format != "lerobot" and len(topics) > 1
+    if error := why_no_rows(bag_frame, topics, sync_anchor if synced else None):
+        raise error
+    used = SyncUsed(sync_method, sync_tolerance_ms)
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + [SPLIT_MANIFEST]
@@ -183,12 +193,13 @@ def split_export(
         if strategy == "time":
             manifest, skipped = _split_export_time(
                 bag_frame, topics, folder, split, windows, format=format, name=output.name, **aligned,
-                downsample_hz=downsample_hz, task=task, action_topics=action_topics, about=about,
+                downsample_hz=downsample_hz, task=task, action_topics=action_topics, about=about, used=used,
             )
         else:
             manifest, skipped = _split_export_random(
-                bag_frame, topics, folder, split, format=format, **aligned, downsample_hz=downsample_hz,
+                bag_frame, topics, folder, split, format=format, **aligned, downsample_hz=downsample_hz, used=used,
             )
+        about.update(used.as_listed())
         about["skipped_topics"] = skipped
         about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         _write_manifest(folder, manifest)
@@ -242,7 +253,8 @@ def _split_export_time(
         folder.mkdir()
         try:
             empty = Exporter()._write(
-                sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, **settings,
+                sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, part=split_name,
+                **settings,
             )
             written += 1
         except EmptyExportError as e:
@@ -282,6 +294,7 @@ def _split_export_random(
     sync_tolerance_ms: float | None,
     sync_anchor: str | None,
     downsample_hz: float | None,
+    used: SyncUsed,
 ) -> tuple[dict, list[dict]]:
     """Random split: each row goes to a split drawn with the split's ratio.
     Returns the manifest, and the topics with no messages.
@@ -313,7 +326,8 @@ def _split_export_random(
 
     if sync and len(topics) > 1:
         streams = [("synced", lambda: synced_chunks(
-            bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor))]
+            bag_frame, topics, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor,
+            on_anchor=lambda anchor: used.anchors.update({"": anchor})))]
     else:
         streams = []
         names = safe_names(topics, files=True)

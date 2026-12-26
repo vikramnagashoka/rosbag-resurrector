@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from resurrector.core.bag_frame import BagFrame
 from resurrector.core.exceptions import (
@@ -180,21 +181,15 @@ def test_out_of_order_warn_drop_at_row_iter():
     assert [t for t, _ in out] == [0, 10, 20]
 
 
-def test_buffer_exceeded_raises(sync_fixtures_dir):
-    """A burst of 10K samples between anchors with max_buffer_messages=100
-    must raise SyncBufferExceededError."""
-    fixture = bursty_fast(sync_fixtures_dir)
-    with pytest.raises(SyncBufferExceededError) as exc:
-        synchronize(
-            _topic_views(fixture.path),
-            method="nearest",
-            tolerance_ms=200.0,  # window large enough to swallow the burst
-            anchor="/joint_states",
-            engine="streaming",
-            out_of_order="warn_drop",  # avoid the OOO check firing first
-            max_buffer_messages=100,
-        )
-    assert exc.value.topic_name == "/imu/data"
+@pytest.mark.parametrize("tolerance_ms", [200.0, float("inf")])
+def test_a_burst_around_a_row_needs_no_buffer(sync_fixtures_dir, tolerance_ms):
+    """Would catch: every sample within the tolerance held for one row, so
+    that 10,000 of them, or no limit at all, stopped the sync."""
+    views = _topic_views(bursty_fast(sync_fixtures_dir).path)
+    eager, streaming = (synchronize(views, tolerance_ms=tolerance_ms, anchor="/joint_states", engine=engine,
+                                    max_buffer_messages=1) for engine in ("eager", "streaming"))
+    assert_frame_equal(eager, streaming)
+    assert not streaming["imu_data__linear_acceleration.x"].is_nan().any()
 
 
 def test_interpolate_boundary_null_default(sync_fixtures_dir):
@@ -377,8 +372,6 @@ def test_iter_synchronize_chunks_concat_to_synchronize(
     """Would catch: a chunk boundary changing which sample is matched,
     or chunks with drifting schemas (a streaming writer can't append
     those)."""
-    from polars.testing import assert_frame_equal
-
     from resurrector.core.sync import iter_synchronize
 
     fixture = builder(sync_fixtures_dir)
@@ -554,8 +547,6 @@ def test_streaming_output_equals_eager_for_every_dtype(method, anchor_last):
     matched. Also pins what both engines share: anchor columns keep
     their dtype, and the anchor's columns come first whatever order the
     topics were passed in."""
-    from polars.testing import assert_frame_equal
-
     kwargs = dict(method=method, tolerance_ms=1e-6, anchor="/anchor")
     eager = synchronize(_typed_views(anchor_last), engine="eager", **kwargs)
     streaming = synchronize(_typed_views(anchor_last), engine="streaming", **kwargs)
@@ -591,8 +582,6 @@ def test_streaming_equals_eager_exactly_on_fixtures(builder, method, sync_fixtur
     """Same rows, dtypes, NaN placement and column order as eager on every
     pathology fixture (the looser _frames_equivalent check above casts
     everything to float, which hid the Int64-vs-Float64 split)."""
-    from polars.testing import assert_frame_equal
-
     fixture = builder(sync_fixtures_dir)
     kwargs = dict(method=method, tolerance_ms=50.0, anchor="/joint_states")
     eager = synchronize(_topic_views(fixture.path), engine="eager", **kwargs)
@@ -756,8 +745,6 @@ def test_fields_that_change_after_the_first_chunk_equal_eager_at_default_sizes(m
     """Would catch: the columns taken from the first 10,000-row chunk. A
     velocity that starts at message 20,000 then vanished from the synced
     table, and an int column that turns float stopped the sync."""
-    from polars.testing import assert_frame_equal
-
     from resurrector.core.sync import SCHEMA_ROWS, SYNC_CHUNK_SIZE
 
     assert SYNC_CHUNK_SIZE < 20_000 < SCHEMA_ROWS  # or this tests nothing
@@ -770,8 +757,6 @@ def test_fields_that_change_after_the_first_chunk_equal_eager_at_default_sizes(m
 def test_columns_do_not_depend_on_chunk_size():
     """Same columns and values for a small chunk and for one as large as
     the old default, interpolate included."""
-    from polars.testing import assert_frame_equal
-
     from resurrector.core.sync import iter_synchronize
 
     def run(chunk_size):
@@ -908,8 +893,6 @@ def test_read_ahead_over_its_memory_share_keeps_the_schema_and_reads_again():
 
 @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
 def test_reading_again_gives_the_same_table(monkeypatch, method):
-    from polars.testing import assert_frame_equal
-
     from resurrector.core import sync
 
     def run():
@@ -925,8 +908,6 @@ def test_synchronize_keeps_a_field_that_starts_after_the_window(schema_from_firs
     """bf.sync() holds the whole result, so it has no reason to leave a
     late field out. Same values as eager: a missing number is NaN, or null
     in the anchor's own columns. The late column comes last."""
-    from polars.testing import assert_frame_equal
-
     def views():
         plain = _anchor_view(8)
         late = _ChunkedView(late_topic, [
@@ -1072,8 +1053,6 @@ def test_engines_agree_exactly_for_every_method_and_tolerance(method, boundary, 
     """Would catch: a tolerance only one engine or method follows; edge
     values held on one engine and NaN on the other; text columns dropped
     by the eager interpolate; a value that differs in the last bit."""
-    from polars.testing import assert_frame_equal
-
     kwargs = dict(method=method, tolerance_ms=tolerance_ms, anchor="/anchor", boundary=boundary)
     views = _uneven_views(seed)
     if boundary == "drop":
@@ -1193,9 +1172,8 @@ def test_unknown_option_values_raise_and_name_the_choices(option, value, engine)
     from resurrector.core.sync import iter_synchronize
 
     kwargs = {"engine": engine, option: value}
-    with pytest.raises(ValueError, match=f"{value}.*Use '") as exc:
+    with pytest.raises(ValueError, match=f"{value}.*(Use '.* or '|Choose one of: nearest, interpolate, sample_and_hold)"):
         iter_synchronize(_late_early_views(), **kwargs)
-    assert " or '" in str(exc.value)
 
 
 @pytest.mark.parametrize("tolerance_ms", [-1, float("nan")])
@@ -1214,35 +1192,18 @@ def test_boundary_with_another_method_warns(caplog):
 def test_unknown_anchor_raises_on_the_call(engine):
     from resurrector.core.sync import iter_synchronize
 
-    with pytest.raises(KeyError, match="'/nope' is not one of the synced topics: /anchor, /other"):
+    with pytest.raises(KeyError, match="The anchor /nope isn't one of the synced topics: /anchor, /other"):
         iter_synchronize(_late_early_views(), anchor="/nope", engine=engine)
 
 
 # ---------------------------------------------------------------------------
-# max_buffer_messages holds wherever a buffer grows.
+# max_buffer_messages caps the one buffer there is.
 # ---------------------------------------------------------------------------
 
 
 def _dense(name, start, n, period=1):
     t = [start + i * period for i in range(n)]
     return _ChunkedView(name, [pl.DataFrame({"timestamp_ns": t, "x": [float(i) for i in t]})])
-
-
-@pytest.mark.parametrize("start", [0, 25], ids=["from the start", "starts late"])
-def test_buffer_cap_holds_after_the_first_window(start):
-    """The window grows from 11 samples at the first row to 21. Would
-    catch: samples moved in from the lookahead slot not counted, so a cap
-    was only checked at the first row, and never for a late topic."""
-    def run(cap):
-        views = {"/anchor": _dense("/anchor", 0, 60), "/other": _dense("/other", start, 60)}
-        return synchronize(views, anchor="/anchor", engine="streaming", tolerance_ms=10 / MS,
-                           max_buffer_messages=cap)
-
-    assert run(21).height == 60
-    for cap in (20, 15, 1):
-        with pytest.raises(SyncBufferExceededError, match="Lower tolerance_ms") as exc:
-            run(cap)
-        assert (exc.value.topic_name, exc.value.buffer_size) == ("/other", cap + 1)
 
 
 @pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
@@ -1268,9 +1229,10 @@ def test_reorder_takes_samples_at_the_same_time():
     assert df["b__v"].to_list() == [0.0, 2.0, 4.0]
 
 
-@pytest.mark.parametrize("method", ["sample_and_hold", "interpolate"])
-def test_hold_and_interpolate_keep_two_samples(method):
+@pytest.mark.parametrize("tolerance_ms", [None, float("inf")])
+@pytest.mark.parametrize("method", ["nearest", "sample_and_hold", "interpolate"])
+def test_every_method_keeps_two_samples(method, tolerance_ms):
     """They need no buffer, so the smallest cap is never reached."""
     views = {"/anchor": _dense("/anchor", 0, 60, 10), "/other": _dense("/other", 0, 600)}
-    assert synchronize(views, method=method, anchor="/anchor", engine="streaming",
+    assert synchronize(views, method=method, anchor="/anchor", engine="streaming", tolerance_ms=tolerance_ms,
                        max_buffer_messages=1).height == 60

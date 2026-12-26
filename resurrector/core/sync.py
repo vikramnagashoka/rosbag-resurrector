@@ -10,11 +10,10 @@ listed further down:
   per topic. Available for backward compat and small bags via
   ``engine="eager"``.
 
-- **streaming** (v0.4.0): per-topic bounded lookahead buffers around
-  the current anchor timestamp. Memory bounded by
-  ``max_topic_rate * 2 * tolerance`` (``nearest``) or two samples per
-  topic (``interpolate``, ``sample_and_hold``). Same per-method rules as
-  eager. Selected via ``engine="streaming"``.
+- **streaming** (v0.4.0): two samples of each topic around the current
+  anchor timestamp, whatever the method and the tolerance, plus one chunk
+  of each topic. Same per-method rules as eager. Selected via
+  ``engine="streaming"``.
 
 ``engine="auto"`` (the default) routes to eager when every topic is
 under ``LARGE_TOPIC_THRESHOLD`` and to streaming otherwise — small bags
@@ -87,9 +86,8 @@ Where the streaming engine differs from eager:
 
 Failure modes are surfaced as typed exceptions:
 
-- :class:`SyncBufferExceededError` — a topic had more than
-  ``max_buffer_messages`` samples inside the lookahead window or the
-  reorder buffer (likely a pathological rate mismatch).
+- :class:`SyncBufferExceededError` — only when ``out_of_order="reorder"``
+  held back more than ``max_buffer_messages`` samples of a topic.
 - :class:`SyncOutOfOrderError` — only when ``out_of_order="error"``.
 - :class:`SyncBoundaryError` — only when ``boundary="error"`` and a row
   is before a topic's first sample or after its last.
@@ -102,8 +100,9 @@ from __future__ import annotations
 import functools
 import itertools
 import logging
+import math
 from collections import deque
-from typing import Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
 import polars as pl
@@ -118,8 +117,8 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import anchor_name, safe_name, safe_names, topic_list, topic_of_column
-from resurrector.core.units import ms_to_ns, number, whole_number
+from resurrector.core.topic_names import anchor_name, not_synced, safe_name, safe_names, topic_list, topic_of_column
+from resurrector.core.units import called, limit_as_json, ms_to_ns, number, read_limit, whole_number
 from resurrector.ingest.parser import peeking
 
 log = logging.getLogger("resurrector.core.sync")
@@ -224,11 +223,10 @@ def synchronize(
               - ``"hold"``: take the first or last sample, unless it is
                 further away than a ``tolerance_ms`` you passed.
               - ``"error"``: raise SyncBoundaryError.
-        max_buffer_messages: streaming-only. The most messages of one
-            topic to hold while matching; past it, SyncBufferExceededError.
-            ``nearest`` holds every sample within ``tolerance_ms`` of the
-            row, ``out_of_order="reorder"`` holds ``max_lateness_ms`` of
-            them, the other methods two.
+        max_buffer_messages: the most messages of one topic that
+            ``out_of_order="reorder"`` holds back; past it,
+            SyncBufferExceededError. Ignored otherwise: every method
+            matches with two samples per topic.
         max_lateness_ms: how long ``out_of_order="reorder"`` holds a
             sample back. Ignored otherwise, and never needed for a bag.
 
@@ -290,6 +288,7 @@ def iter_synchronize(
     max_lateness_ms: float = 0.0,
     chunk_size: int = SYNC_CHUNK_SIZE,
     late_columns: str = "drop",
+    on_anchor: Callable[[str], None] | None = None,
 ) -> Iterator[pl.DataFrame]:
     """Synchronize topics, yielding the result in chunks of ``chunk_size`` rows.
 
@@ -299,10 +298,9 @@ def iter_synchronize(
     schema unless ``late_columns="add"``, and no chunk is empty.
 
     Memory:
-        - streaming: one output chunk, one input chunk per topic, the
-          per-topic lookahead buffers and, at the start, up to
-          ``READ_AHEAD_BYTES`` (64 MB) of messages read ahead to set the
-          columns. Never the whole result.
+        - streaming: one output chunk, one input chunk per topic and, at
+          the start, up to ``READ_AHEAD_BYTES`` (64 MB) of messages read
+          ahead to set the columns. Never the whole result.
         - eager: every input topic is materialized (eager only runs when
           they are all under ``LARGE_TOPIC_THRESHOLD``, or when asked
           for), but output is built one chunk at a time.
@@ -324,6 +322,8 @@ def iter_synchronize(
                 null (NaN is not filled in) where it has no value, and
                 Float64 from the chunk where ints turn to floats. For
                 writers that can add a column or report it.
+        on_anchor: Called with the anchor's name before the first chunk,
+            also when it was picked for you.
 
     Raises:
         ValueError: Unknown ``method``, ``engine``, ``out_of_order``,
@@ -354,6 +354,7 @@ def iter_synchronize(
         max_lateness_ms=max_lateness_ms,
         chunk_size=chunk_size,
         late_columns=late_columns,
+        on_anchor=on_anchor,
     )
     return chunks
 
@@ -371,17 +372,14 @@ def _start(
     max_lateness_ms: float,
     chunk_size: int,
     late_columns: str,
+    on_anchor: Callable[[str], None] | None = None,
 ) -> tuple[Iterator[pl.DataFrame], str | None]:
     """Check the arguments and start an engine. Returns its chunks and, when
     it is the streaming one, the anchor (:func:`synchronize` needs it to
     fill a late field's gaps)."""
     chunk_size = whole_number("chunk_size", chunk_size)
     max_buffer_messages = whole_number("max_buffer_messages", max_buffer_messages)
-    if method not in SYNC_METHODS:
-        raise ValueError(
-            f"Unknown sync method: {method}. "
-            f"Use 'nearest', 'interpolate', or 'sample_and_hold'."
-        )
+    check_method(method)
     for option, value in (
         ("engine", engine), ("out_of_order", out_of_order),
         ("boundary", boundary), ("late_columns", late_columns),
@@ -394,9 +392,7 @@ def _start(
     max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms)), _FOREVER_NS)
     anchor = anchor_name(anchor)
     if anchor is not None and topic_views and anchor not in topic_views:
-        raise KeyError(
-            f"Anchor topic '{anchor}' is not one of the synced topics: {', '.join(topic_views)}"
-        )
+        raise KeyError(not_synced(anchor, topic_views))
     undecodable = [
         UndecodableTopic(name, view.message_type, reason)
         for name, view in topic_views.items()
@@ -431,6 +427,7 @@ def _start(
             anchor=anchor,
             boundary=boundary,
             chunk_size=chunk_size,
+            on_anchor=on_anchor,
         ), None
     # The most messages in the time range, a proxy for the highest frequency.
     anchor = anchor or max(topic_views, key=lambda t: topic_views[t].message_count)
@@ -445,6 +442,7 @@ def _start(
         max_lateness_ns=max_lateness_ns,
         chunk_size=chunk_size,
         late_columns=late_columns,
+        on_anchor=on_anchor,
     ), anchor
 
 
@@ -454,12 +452,34 @@ def _names(items: Iterable[str], last: str) -> str:
     return f"{', '.join(rest)} {last} {end}" if rest else end
 
 
+def unknown_method(method: Any) -> str:
+    """What to say of a ``method`` that isn't one of :data:`SYNC_METHODS`."""
+    name = called("sync_method")
+    what = (f"{'The sync method' if name == 'sync_method' else name} is empty" if method == ""
+            else f"Unknown sync method {str(method)!r}")
+    return f"{what}. Choose one of: {', '.join(SYNC_METHODS)}."
+
+
+def check_method(method: Any) -> None:
+    """ValueError unless ``method`` is one of :data:`SYNC_METHODS`."""
+    if method not in SYNC_METHODS:
+        raise ValueError(unknown_method(method))
+
+
 def effective_tolerance_ms(method: str, tolerance_ms: float | None) -> float | None:
     """The tolerance a sync uses: ``tolerance_ms``, or when it is None, the
-    method's default (None for no limit). ValueError for a negative one."""
+    method's default (None for no limit). ValueError for one that
+    :func:`~resurrector.core.units.read_limit` can't read."""
     if tolerance_ms is None:
         return DEFAULT_TOLERANCE_MS if method == "nearest" else None
-    return number("tolerance_ms", tolerance_ms)
+    return read_limit("tolerance_ms", tolerance_ms)
+
+
+def tolerance_used(method: str, tolerance_ms: Any) -> float | str:
+    """:func:`effective_tolerance_ms` as files and answers give it:
+    ``"no limit"`` when there is none."""
+    ms = effective_tolerance_ms(method, tolerance_ms)
+    return limit_as_json(math.inf if ms is None else ms)
 
 
 def _tolerance_ns(method: str, tolerance_ms: float | None) -> int | None:
@@ -574,6 +594,7 @@ def _iter_eager(
     anchor: str | None,
     boundary: str,
     chunk_size: int,
+    on_anchor: Callable[[str], None] | None,
 ) -> Iterator[pl.DataFrame]:
     """Eager sync: materializes every topic.
 
@@ -597,6 +618,8 @@ def _iter_eager(
         return
     if anchor is None:
         anchor = max(rows, key=lambda k: rows[k])
+    if on_anchor:
+        on_anchor(anchor)
     _warn_no_fields(topic_views, {name: dfs[name].columns for name, n in rows.items() if n}, anchor)
 
     for name, df in dfs.items():
@@ -817,8 +840,9 @@ def _streaming_chunks(
     max_lateness_ns: int,
     chunk_size: int,
     late_columns: str,
+    on_anchor: Callable[[str], None] | None,
 ) -> Iterator[pl.DataFrame]:
-    """Streaming sync: bounded-memory per-topic buffers."""
+    """Streaming sync: a chunk and two samples of each topic in memory."""
     rows_read = dict.fromkeys(topic_views, 0)
     rounded: dict[str, set[str]] = {name: set() for name in topic_views}
 
@@ -846,6 +870,8 @@ def _streaming_chunks(
         method, anchor, rows_read, {name: schema is not None for name, (schema, _) in sources.items()},
     ):
         return
+    if on_anchor:
+        on_anchor(anchor)
     _warn_no_fields(topic_views, {name: sources[name][0] or () for name, n in rows_read.items() if n}, anchor)
     schema, as_float = _streaming_schema(
         anchor, {name: s for name, (s, _) in sources.items()}, names, method,
@@ -891,11 +917,7 @@ def _streaming_chunks(
     anchor_iter = rows_of(anchor)
 
     if method == "nearest":
-        rows = _streaming_nearest(
-            anchor_iter, non_anchor_iters,
-            tolerance_ns=tolerance_ns,
-            max_buffer_messages=max_buffer_messages,
-        )
+        rows = _streaming_nearest(anchor_iter, non_anchor_iters, tolerance_ns=tolerance_ns)
     elif method == "sample_and_hold":
         rows = _streaming_sample_and_hold(
             anchor_iter, non_anchor_iters, tolerance_ns=tolerance_ns,
@@ -1217,7 +1239,6 @@ def _rows_from_chunks(
                         topic_name=topic_name,
                         buffer_size=len(heap),
                         max_buffer_messages=max_buffer_messages,
-                        suggestion="Lower max_lateness_ms=, or raise max_buffer_messages=.",
                     )
         # Drain remaining heap at end of stream.
         while heap:
@@ -1253,88 +1274,43 @@ def _rows_from_chunks(
             yield ts, renamed
 
 
+def _last_at_each_time(samples: Iterator[tuple[int, dict]]) -> Iterator[tuple[int, dict]]:
+    """``samples``, which are in time order, with only the last of those at one time."""
+    held = None
+    for sample in samples:
+        if held is not None and sample[0] != held[0]:
+            yield held
+        held = sample
+    if held is not None:
+        yield held
+
+
 def _streaming_nearest(
     anchor_iter: Iterator[tuple[int, dict]],
     non_anchor_iters: dict[str, Iterator[tuple[int, dict]]],
     *,
     tolerance_ns: int,
-    max_buffer_messages: int,
 ) -> Iterator[dict]:
-    """Lookahead-window nearest matching.
-
-    Memory bound: O(rate * 2 * tolerance) per topic.
-
-    For each non-anchor topic we maintain a deque of samples whose
-    timestamps fall in [anchor - tolerance, anchor + tolerance]. We
-    advance each topic forward until the next sample crosses
-    (anchor + tolerance), then pick the closest to the anchor.
-    """
-    # Per-topic state: deque of (ts, row_dict) pairs in time order, plus
-    # a single look-ahead "peeked" sample that we couldn't push to the
-    # deque yet because it was already past the current window.
-    buffers: dict[str, deque[tuple[int, dict]]] = {
-        name: deque() for name in non_anchor_iters
-    }
-    peeked: dict[str, tuple[int, dict] | None] = {
-        name: None for name in non_anchor_iters
-    }
-    exhausted: dict[str, bool] = {name: False for name in non_anchor_iters}
+    """The sample of each topic closest in time to each anchor row, if it is
+    within ``tolerance_ns``. Only the last one before the row and the first
+    one at or after it can be that, so it holds two samples per topic, also
+    without a limit."""
+    samples = {name: _last_at_each_time(it) for name, it in non_anchor_iters.items()}
+    before: dict[str, tuple[int, dict] | None] = dict.fromkeys(samples)
+    after = {name: next(it, None) for name, it in samples.items()}
 
     for anchor_ts, anchor_row in anchor_iter:
-        window_lo = anchor_ts - tolerance_ns
-        window_hi = anchor_ts + tolerance_ns
-
         merged = dict(anchor_row)
-
-        for name, it in non_anchor_iters.items():
-            buf = buffers[name]
-
-            # Drop stale entries (older than window_lo).
-            while buf and buf[0][0] < window_lo:
-                buf.popleft()
-
-            # Pull forward, the peeked sample first, until the next one is
-            # past window_hi.
-            while True:
-                if peeked[name] is None and not exhausted[name]:
-                    peeked[name] = next(it, None)
-                    exhausted[name] = peeked[name] is None
-                if peeked[name] is None or peeked[name][0] > window_hi:
-                    break
-                if peeked[name][0] >= window_lo:
-                    buf.append(peeked[name])
-                    if len(buf) > max_buffer_messages:
-                        raise SyncBufferExceededError(
-                            topic_name=name,
-                            buffer_size=len(buf),
-                            max_buffer_messages=max_buffer_messages,
-                            suggestion="Lower tolerance_ms= (every sample within it of a row "
-                                       "is held), or raise max_buffer_messages=.",
-                        )
-                peeked[name] = None  # used, or already older than the window
-
-            # Pick closest to anchor_ts. Tie-break: prefer the LATER
-            # sample, matching eager's `idx if d1 <= d2 else idx - 1`
-            # rule. `idx` is the upper bound from np.searchsorted, so
-            # equal-distance ties resolve to the later sample.
-            best: tuple[int, dict] | None = None
-            best_delta = tolerance_ns + 1
-            for ts, row in buf:
-                delta = abs(ts - anchor_ts)
-                if delta < best_delta or (delta == best_delta and best is not None and ts >= best[0]):
-                    best = (ts, row)
-                    best_delta = delta
-
-            if best is not None:
-                # Merge non-anchor columns into the output row. Skip the
-                # non-anchor topic's own timestamp_ns to avoid clobbering
-                # the anchor's.
-                for k, v in best[1].items():
-                    if k != "timestamp_ns":
-                        merged[k] = v
-            # else: no sample within tolerance → no columns added →
-            # downstream sees them as null. That matches eager.
-
+        for name, it in samples.items():
+            while (ahead := after[name]) is not None and ahead[0] < anchor_ts:
+                before[name], after[name] = ahead, next(it, None)
+            # Of two equally close the later one, which `min` meets first:
+            # eager's `idx if d_at <= d_before else idx - 1`.
+            near = min((s for s in (after[name], before[name]) if s is not None),
+                       key=lambda s: abs(s[0] - anchor_ts), default=None)
+            if near is not None and abs(near[0] - anchor_ts) <= tolerance_ns:
+                # Not its timestamp_ns, which is the anchor's.
+                merged.update((k, v) for k, v in near[1].items() if k != "timestamp_ns")
         yield merged
 
 

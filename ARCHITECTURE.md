@@ -74,7 +74,7 @@ The performance contract, stated once and policed everywhere: memory scales
 with the configured chunk size (default 50,000 rows), not with bag size, topic
 size, or export size. Aggregations that look batch-shaped are implemented as
 running state — Welford accumulators for statistics, per-topic bin counters
-for density, bounded lookahead buffers for sync.
+for density, two samples per topic for sync.
 
 The part that makes this an architecture rather than an aspiration: a
 dedicated **memory-regression suite** (`tests/test_streaming_oom.py`, its own
@@ -97,9 +97,8 @@ Time-aligning topics recorded at different rates is the workhorse operation
 behind cross-topic analysis and ML export. There are two implementations
 behind one API: an **eager** engine (vectorized `np.searchsorted`, fastest
 when topics fit the 1M-message threshold) and a **streaming** engine
-(per-topic lookahead buffers bounded at `max_topic_rate × 2 × tolerance`
-for `nearest`, default tolerance 50ms, and two samples for the other
-methods). `engine="auto"` picks per-bag.
+(a chunk and two samples of each topic, whatever the method and the
+tolerance). `engine="auto"` picks per-bag.
 
 Two engines invite drift, so the test suite runs both against nine edge-case
 fixture bags and random topics with gaps, late starts and early ends, and

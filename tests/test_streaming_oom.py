@@ -322,21 +322,23 @@ def peak_bytes():
 views = {t: Text(t) for t in ("/a", "/b", "/c", "/d")}
 for c in views["/a"].iter_chunks(1000): pass
 before, rows = peak_bytes(), 0
-for c in iter_synchronize(views, engine="streaming", tolerance_ms=1e-6, chunk_size=1000): rows += c.height
+for c in iter_synchronize(views, engine="streaming", tolerance_ms=float(sys.argv[1]), chunk_size=1000): rows += c.height
 print(json.dumps({"delta_mb": (peak_bytes() - before) / 2**20, "rows": rows}))
 """
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ru_maxrss is POSIX-only")
-def test_sync_memory_follows_a_small_chunk_size():
+@pytest.mark.parametrize("tolerance_ms", ["1e-6", "inf"])
+def test_sync_memory_follows_a_small_chunk_size(tolerance_ms):
     """Would catch: the 50,000 messages read for the columns held in
-    memory whatever ``chunk_size`` is (about 800 MB of text here)."""
+    memory whatever ``chunk_size`` is (about 800 MB of text here), or every
+    message within the tolerance."""
     import resurrector
 
     src_root = str(Path(resurrector.__file__).resolve().parents[1])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src_root, env.get("PYTHONPATH")) if p)
-    proc = subprocess.run([sys.executable, "-c", _SYNC_SMALL_CHUNK_CHILD],
+    proc = subprocess.run([sys.executable, "-c", _SYNC_SMALL_CHUNK_CHILD, tolerance_ms],
                           capture_output=True, text=True, env=env, check=False)
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout.strip().splitlines()[-1])

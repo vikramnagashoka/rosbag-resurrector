@@ -13,6 +13,8 @@ What every command needs is done here, so a new command can't forget it:
   a folder named ``--overwrite``.
 - An empty path (``scan "$BAGS"`` with no BAGS set), which is the current folder to Python.
 - A file to write that the command also reads (:func:`~resurrector.cli.writing.check_outputs`).
+- An error about a setting names the flag that sets it, not the argument it
+  is in Python (:data:`resurrector.core.units.FLAGS`).
 - The examples in ``--help``: one command per line. Markdown, which Typer
   reads docstrings as, runs them together into one paragraph.
 - Output a stream can't encode (:func:`~resurrector.cli.console.tolerant_streams`).
@@ -104,6 +106,16 @@ class _Command(TyperCommand):
             if value == "" and option.name in paths:
                 raise typer.BadParameter(empty, ctx=ctx, param_hint=name)
         return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: Any) -> Any:
+        from resurrector.core.units import FLAGS
+
+        flags = {p.name: max(p.opts, key=len) for p in self.get_params(ctx) if p.opts[0].startswith("-")}
+        token = FLAGS.set(flags)
+        try:
+            return super().invoke(ctx)
+        finally:
+            FLAGS.reset(token)
 
 
 class App(typer.Typer):

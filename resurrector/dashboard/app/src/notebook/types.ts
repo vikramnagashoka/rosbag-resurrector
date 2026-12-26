@@ -6,6 +6,7 @@
 import type { Bag } from '../api'
 import { roundSec } from '../lib/format'
 import { IMAGE_TYPES } from '../lib/imageTypes'
+import { readTolerance, type Tolerance } from '../lib/syncSettings'
 
 export type CellType = 'plot' | 'stats' | 'sync' | 'health' | 'image' | 'search' | 'scene' | 'transform' | 'compare' | 'query'
 
@@ -29,7 +30,8 @@ export interface Cell {
   bagPaths?: string[]
   // sync cell; unset = the defaults of bf.sync
   method?: string
-  toleranceMs?: number
+  toleranceMs?: Tolerance
+  toleranceTyped?: string    // in its field, and not what the rows were matched with
   anchor?: string
   // plot cell: the lines shown, by field name (unset = signals only), and
   // the brushed time window, in seconds from the bag's start
@@ -177,9 +179,10 @@ export function cellCommand(cell: Cell): string {
       : `bf["${cell.topic ?? '…'}"].plot()`
     case 'stats': return `bf["${cell.topic ?? '…'}"].stats()`
     case 'sync': {
+      const tolerance = cell.toleranceTyped === undefined ? cell.toleranceMs : readTolerance(cell.toleranceTyped)
       const options = [
         cell.method ? `, method="${cell.method}"` : '',
-        cell.toleranceMs != null ? `, tolerance_ms=${cell.toleranceMs}` : '',
+        tolerance === undefined ? '' : `, tolerance_ms=${tolerance === null ? '…' : JSON.stringify(tolerance)}`,
         cell.anchor ? `, anchor=${JSON.stringify(cell.anchor)}` : '',
       ].join('')
       return `bf.sync([${(cell.topics ?? []).map(t => `"${t}"`).join(', ')}]${options}).head()`

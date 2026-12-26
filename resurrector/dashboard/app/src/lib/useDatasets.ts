@@ -29,6 +29,8 @@ export function useDatasets() {
   // lists each column and what to do.
   const [failed, setFailed] = useState<FailedExport | null>(null)
   const [exported, setExported] = useState<({ output: string } & ExportLeftovers) | null>(null)
+  // What to know about the version just added, such as why its export will fail.
+  const [added, setAdded] = useState<{ name: string; version: string; notes: string[] } | null>(null)
 
   async function refresh(quiet = false) {
     try {
@@ -63,6 +65,7 @@ export function useDatasets() {
     if (!await runWithToast(toast, () => api.deleteDataset(name), { errorPrefix: 'Delete' })) return
     toast.push('info', `Deleted "${name}"`)
     setFailed(f => (f?.name === name ? null : f))
+    setAdded(a => (a?.name === name ? null : a))
     refresh()
   }
 
@@ -71,13 +74,15 @@ export function useDatasets() {
     if (!await runWithToast(toast, () => api.deleteDatasetVersion(name, version))) return
     toast.push('info', `Deleted ${name}@${version}`)
     setFailed(f => (f?.name === name && f.version === version ? null : f))
+    setAdded(a => (a?.name === name && a.version === version ? null : a))
     refresh()
   }
 
   // Why it wasn't added, for the form to show; null when it was.
   async function addVersion(name: string, body: NewDatasetVersion): Promise<string | null> {
     try {
-      await api.createDatasetVersion(name, body)
+      const { version, notes } = await api.createDatasetVersion(name, body)
+      setAdded({ name, version, notes })
     } catch (e) {
       return e instanceof Error ? e.message : String(e)
     }
@@ -103,7 +108,7 @@ export function useDatasets() {
   }
 
   return {
-    datasets, bags, loadError, select, create, addVersion, remove, removeVersion, exportVersion, exporting, exported, failed,
+    datasets, bags, loadError, select, create, addVersion, remove, removeVersion, exportVersion, exporting, exported, failed, added,
     selected: datasets.find(d => d.name === selectedName) ?? null,
     exportPath,
     // Another folder: whether to overwrite the last one is no longer the question.

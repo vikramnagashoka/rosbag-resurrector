@@ -1,5 +1,5 @@
 import React, { useId } from 'react'
-import { SYNC_METHODS, defaultTolerance, toleranceError, type SyncSettings as Settings } from '../lib/syncSettings'
+import { NO_LIMIT, SYNC_METHODS, defaultTolerance, toleranceError, type SyncSettings as Settings } from '../lib/syncSettings'
 
 // The anchor, method and tolerance fields of every form that aligns topics:
 // the sync cell, the classic Sync tab, both export dialogs and a dataset's
@@ -23,7 +23,7 @@ export default function SyncSettings({
   tolerance?: Look                 // its input, where that's narrower than the others
   error: Look                      // of the reason a tolerance isn't one
 }) {
-  const errorId = useId()
+  const errorId = useId(), listId = useId()
   const wrong = toleranceError(value.tolerance)
   const own = tolerance ?? input
   // The classic pages' inline border; the notebook's stylesheet has a rule.
@@ -52,8 +52,8 @@ export default function SyncSettings({
       <label {...field}>
         <span {...name}>Tolerance (ms)</span>{' '}
         <input
-          {...own} style={style} inputMode="decimal" value={value.tolerance}
-          title="The largest time difference that counts as a match"
+          {...own} style={style} value={value.tolerance} list={listId} autoComplete="off"
+          title={`The largest time difference that counts as a match, or “${NO_LIMIT}”`}
           placeholder={defaultTolerance(value.method)}
           aria-invalid={wrong ? true : undefined}
           aria-describedby={wrong ? errorId : undefined}
@@ -61,6 +61,7 @@ export default function SyncSettings({
           onBlur={onToleranceDone}
           onKeyDown={e => { if (e.key === 'Enter') onToleranceDone?.() }}
         />
+        <datalist id={listId}><option value={NO_LIMIT} /></datalist>
       </label>
       {wrong && <div id={errorId} {...error}>{wrong}</div>}
     </div>

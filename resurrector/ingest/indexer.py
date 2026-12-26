@@ -675,9 +675,13 @@ class BagIndex:
         for version_id, text in self.conn.execute(
                 "SELECT id, config_json FROM dataset_versions WHERE contains(config_json, ?) OR contains(config_json, ?)",
                 [scanned.fingerprint, json.dumps(Path(old_path or scanned.path).name)[1:]]).fetchall():
-            config = json.loads(text)
+            try:  # 0.9.0 stored anything
+                config = json.loads(text)
+                refs = [ref for ref in config["bag_refs"] if isinstance(ref["path"], str)]
+            except (ValueError, KeyError, TypeError):
+                continue
             changed = False
-            for ref in config.get("bag_refs", []):
+            for ref in refs:
                 path = str(user_path(ref["path"]).resolve())
                 # A folder's fingerprint in a version is "<size>-<fingerprint>".
                 same = ref.get("fingerprint", scanned.fingerprint).rpartition("-")[2] == scanned.fingerprint
