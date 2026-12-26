@@ -1975,6 +1975,7 @@ def report(
     """
     from resurrector.cli.undecodable import own_note
     from resurrector.core.report import generate_incident_report
+    from resurrector.ingest.scanner import recording_name
 
     bf = _open_bag(bag)
     if baseline is not None:
@@ -1994,7 +1995,7 @@ def report(
         raise typer.Exit(2)
     resolved_fmt = named or fmt or "html"
     # Without -o, a name that is free: not the last report's, nor --json's.
-    names = (Path(f"{bag.stem}_incident{n}.{resolved_fmt}") for n in ("", *(f"-{n}" for n in range(2, 10_000))))
+    names = (Path(f"{recording_name(Path(os.path.abspath(bag)))}_incident{n}.{resolved_fmt}") for n in ("", *(f"-{n}" for n in range(2, 10_000))))
     out_path = output or next(p for p in names if not p.exists() and not (json_output and same_file(p, json_output)))
 
     with writing(out_path, "Report"), own_note("copilot", "No AI summary"):

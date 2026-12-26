@@ -42,7 +42,7 @@ from resurrector.core.exceptions import BagNotFoundError, ConversionError, Unrea
 from resurrector.core.paths import ROS_INSTALL_ROOT, user_path
 from resurrector.ingest.scanner import (
     CONVERTING_PREFIX, ROS2_BAG_MARKER, is_ros2_bag_directory, recording_ctime_ns, recording_mtime_ns,
-    recording_size, ros2_shards,
+    recording_name, recording_size, ros2_shards,
 )
 
 logger = logging.getLogger("resurrector.ingest.convert")
@@ -424,7 +424,7 @@ def rosbags_convert() -> tuple[str, list[str]]:
 def rosbags_copy(path: Path) -> Path:
     """The folder the suggested ``rosbags-convert`` command writes."""
     path = path.absolute()
-    return path.with_name(f"{path.name if path.is_dir() else path.stem}_mcap")
+    return path.with_name(f"{recording_name(path)}_mcap")
 
 
 def _recorded_with(path: Path) -> str | None:

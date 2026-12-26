@@ -157,6 +157,13 @@ def recording_size(path: Path) -> int:
     return path.stat().st_size
 
 
+def recording_name(path: Path) -> str:
+    """What to call a recording in the name of a file made from it: without
+    ``.mcap``, ``.bag`` or ``.db3``. A recording folder has no such ending,
+    and what follows the last dot in ``run_12.30`` tells it from ``run_12.00``."""
+    return path.stem if path.suffix.lower() in BAG_EXTENSIONS else path.name
+
+
 def is_compressed_bag(path: Path) -> bool:
     """``run.mcap.zstd`` or ``run.db3.zstd``: a recording that ``ros2 bag
     record --compression-mode file`` compressed as a whole file."""
@@ -167,7 +174,7 @@ def check_mcap_name(path: Path) -> None:
     """Raise :class:`BagEndingError` unless a bag written to ``path`` opens
     again. A bag's format is told from its name."""
     if path.suffix.lower() != ".mcap":
-        stem = path.with_suffix("") if path.suffix.lower() in BAG_EXTENSIONS else path
+        stem = path.with_name(recording_name(path))
         raise BagEndingError(path, stem.with_name(stem.name + ".mcap"))
 
 

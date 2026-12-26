@@ -193,6 +193,19 @@ def test_a_second_report_gets_a_name_of_its_own(files):
     assert "<html" in (files / "a_incident-4.html").read_text() and json.loads((files / "a_incident-3.html").read_text())
 
 
+def test_reports_of_two_recording_folders_have_their_names(files, monkeypatch):
+    """Would catch: run_12.00 and run_12.30 both giving run_12_incident.html, or ".html" in the folder itself."""
+    for name in ("run_12.00", "run_12.30"):
+        (files / name).mkdir()
+        shutil.copy(files / "a.mcap", files / name / f"{name}_0.mcap")
+        (files / name / "metadata.yaml").write_text("rosbag2_bagfile_information:\n  storage_identifier: mcap\n")
+        r = CliRunner().invoke(app, ["report", name])
+        assert r.exit_code == 0 and (files / f"{name}_incident.html").is_file(), r.output
+    monkeypatch.chdir(files / "run_12.00")
+    assert CliRunner().invoke(app, ["report", "."]).exit_code == 0
+    assert (files / "run_12.00" / "run_12.00_incident.html").is_file()
+
+
 class TestWriteWhole:
     @pytest.fixture
     def full_disk(self, monkeypatch):

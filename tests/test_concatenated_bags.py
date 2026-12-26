@@ -77,6 +77,16 @@ class TestConstruction:
         bf = concatenate_bags([a, b])
         assert bf.labels == ["a", "b"]
 
+    def test_labels_of_recording_folders_differ(self, two_bags, tmp_path):
+        """Would catch: run_12.00 and run_12.30 both labelled run_12."""
+        for bag, name in zip(two_bags, ("run_12.00", "run_12.30")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / f"{name}_0.mcap").write_bytes(Path(bag).read_bytes())
+            (tmp_path / name / "metadata.yaml").write_text(
+                "rosbag2_bagfile_information:\n  storage_identifier: mcap\n")
+        bf = concatenate_bags([tmp_path / "run_12.00", tmp_path / "run_12.30"])
+        assert bf.labels == ["run_12.00", "run_12.30"]
+
     def test_custom_labels(self, two_bags):
         a, b = two_bags
         bf = concatenate_bags([a, b], labels=["session_one", "session_two"])
