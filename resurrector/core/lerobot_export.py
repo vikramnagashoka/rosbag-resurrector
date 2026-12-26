@@ -49,6 +49,7 @@ import re
 import shutil
 import sys
 import tempfile
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -784,8 +785,8 @@ def _topic_features(ep: _Episode, sizes: dict[str, str]) -> dict[str, dict[str, 
     return found
 
 
-def _check_same_features(bags: Sequence[tuple[str, dict[str, dict[str, str]]]]) -> None:
-    """Raise :class:`EpisodeMismatchError` unless every bag's
+def _check_same_features(bags: Sequence[tuple[str, dict[str, dict[str, str]]]], splits: bool = False) -> None:
+    """Raise :class:`EpisodeMismatchError` unless every bag's (or split's)
     :func:`_topic_features` are the first one's."""
     first, want = bags[0]
     differences = []
@@ -809,7 +810,7 @@ def _check_same_features(bags: Sequence[tuple[str, dict[str, dict[str, str]]]]) 
             differences.append((bag, said))
     if differences:
         same = [t for t in want if all(have.get(t) == want[t] for _, have in bags)]
-        raise EpisodeMismatchError(first, differences, same)
+        raise EpisodeMismatchError(first, differences, same, splits)
 
 
 @contextlib.contextmanager
@@ -967,44 +968,63 @@ def write_lerobot(
     episodes: Sequence[tuple["BagFrame", Sequence[str]]],
     root: Path,
     *,
-    name: str,
-    fps: int = DEFAULT_FPS,
-    task: str = "rosbag episode",
-    action_topics: Sequence[str] = (),
-    repo_id: str | None = None,
-    robot_type: str | None = None,
-    use_videos: bool = True,
     on_bag: Callable[[int, int, str], None] | None = None,
+    **settings,
 ) -> LeRobotExportResult:
     """:func:`export_lerobot` of ``(bag, topics)`` pairs into ``root``, an
     empty folder that the caller then moves to one called ``name``.
     ``on_bag`` is called before each episode is encoded, with its number,
     how many there are, and the bag's name. A bag with no messages on its
     topics is left out, with a warning, if there are others."""
-    from resurrector.core.export import check_fps, episode_names
+    writer = LeRobotWriter(episodes, root, **settings)
+    writer.write(on_bag)
+    return writer.result
 
-    LeRobotDataset = import_lerobot_dataset()
 
-    fps = check_fps(fps)
-    root.rmdir()  # LeRobot creates its own
-    repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', name) or 'dataset'}"
+class LeRobotWriter:
+    """One LeRobot dataset. Creating it reads and checks every bag, and
+    :meth:`write` encodes it: with video, encoding takes minutes per bag, so
+    nothing is encoded before every episode (of every split) is known to fit.
 
-    dataset = None
-    total_frames = 0
-    names = episode_names(episodes)
-    # Every bag is read and compared before the first is encoded: with
-    # video, encoding takes minutes per bag.
-    with tempfile.TemporaryDirectory(prefix="resurrector-lerobot-", ignore_cleanup_errors=True) as spill:
-        plans: list[_Episode] = []
-        contents = []
+    ``name`` is the folder the dataset ends up in, ``split`` the split it is.
+    """
+
+    def __init__(
+        self,
+        episodes: Sequence[tuple["BagFrame", Sequence[str]]],
+        root: Path,
+        *,
+        name: str,
+        fps: int = DEFAULT_FPS,
+        task: str = "rosbag episode",
+        action_topics: Sequence[str] = (),
+        repo_id: str | None = None,
+        robot_type: str | None = None,
+        use_videos: bool = True,
+        split: str = "",
+    ):
+        from resurrector.core.export import check_fps, episode_names
+
+        import_lerobot_dataset()
+        self.root, self.name, self.fps, self.task, self.split = root, name, check_fps(fps), task, split
+        self.repo_id = repo_id or f"local/{re.sub(r'[^A-Za-z0-9_.-]+', '_', name) or 'dataset'}"
+        self.robot_type, self.use_videos = robot_type, use_videos
+        self.plans: list[_Episode] = []
+        # ``(bag, what each topic gives a frame)`` for each of ``plans``.
+        self.contents: list[tuple[str, dict[str, dict[str, str]]]] = []
+        self.shapes: dict[str, tuple[int, int, int]] = {}
+        spill = Path(tempfile.mkdtemp(prefix="resurrector-lerobot-"))
+        # Also when a caller drops the writer without writing it.
+        self._remove_spill = weakref.finalize(self, shutil.rmtree, spill, ignore_errors=True)
+
         rounded: dict[str, None] = {}
         not_finite: dict[str, None] = {}
         skipped = []
         no_numbers: dict[int, dict[str, str]] = {}
         left_out: dict[str, dict[str, str]] = {}
-        for i, (bag, (bf, topics)) in enumerate(zip(names, episodes)):
+        for i, (bag, (bf, topics)) in enumerate(zip(episode_names(episodes), episodes)):
             try:
-                ep = _plan_episode(bf, topics, action_topics, fps, use_videos)
+                ep = _plan_episode(bf, topics, action_topics, self.fps, use_videos)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
@@ -1013,25 +1033,23 @@ def write_lerobot(
                 continue
             rounded.update(dict.fromkeys(ep.rounded))
             not_finite.update(dict.fromkeys(_not_finite(ep)))
-            if plans:
-                ep = _match_field_order(ep, (plans[0].state_names, plans[0].action_names))
+            if self.plans:
+                ep = _match_field_order(ep, (self.plans[0].state_names, self.plans[0].action_names))
             shapes = {}
             for v in ep.image_views:
                 shapes[v.name] = tuple(int(x) for x in next(frames_on_grid(v, ep.grid)).shape)
                 check_frame_shape(v.name, shapes[v.name], use_videos, bag=getattr(bf, "path", None))
-            contents.append((bag, _topic_features(ep, {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()})))
+            self.contents.append((bag, _topic_features(ep, {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()})))
             if ep.no_numbers:
                 no_numbers[i] = ep.no_numbers
             for topic, fields in ep.left_out.items():
                 left_out.setdefault(topic, {}).update(fields)
-            if not plans:
-                cam_keys = _camera_keys(list(shapes))
-                features = _features(ep, {cam_keys[t]: shape for t, shape in shapes.items()}, use_videos)
-            plans.append(_spill(ep, Path(spill) / str(len(plans))) if len(episodes) > 1 else ep)
-        if not plans:
+            self.shapes = self.shapes or shapes
+            self.plans.append(_spill(ep, spill / str(len(self.plans))) if split or len(episodes) > 1 else ep)
+        if not self.plans:
             topics = dict.fromkeys(t for _, chosen in episodes for t in [*chosen, *action_topics])
             raise EmptyExportError(list(topics), f"any of the {len(episodes)} bags")
-        _check_same_features(contents)
+        _check_same_features(self.contents)
         if rounded:
             logger.warning(
                 "LeRobot keeps numbers as float32, about seven digits. That rounds these fields: %s. Export to "
@@ -1043,19 +1061,52 @@ def write_lerobot(
                 "NaN or infinity there. LeRobot's mean and std of such a field are NaN, which turns every value it "
                 "normalizes into NaN. Leave that topic out if you don't need it.", some(list(not_finite)),
             )
+        self.camera_keys = _camera_keys(list(self.shapes))
+        first = self.plans[0]
+        self.result = LeRobotExportResult(
+            path=root,
+            episodes=len(self.plans),
+            frames=sum(len(ep.grid) for ep in self.plans),
+            fps=self.fps,
+            state_names=first.state_names,
+            action_names=first.action_names,
+            camera_keys=list(self.camera_keys.values()),
+            skipped=skipped,
+            no_numbers=no_numbers,
+            left_out=left_out,
+            renamed={**{t: f"{name}/" for t, name in renamed(first.labels, _label).items()},
+                     **{t: f"observation.images.{name}" for t, name in renamed(self.camera_keys, _camera_name).items()}},
+        )
 
+    @staticmethod
+    def match(splits: Sequence["LeRobotWriter"]) -> None:
+        """Give the splits of one export the same fields in the same order.
+        :class:`EpisodeMismatchError` if they don't have the same ones."""
+        first = splits[0]
+        _check_same_features([(w.split, w.contents[0][1]) for w in splits], splits=True)
+        names = first.result.state_names, first.result.action_names
+        for writer in splits[1:]:
+            writer.plans = [_match_field_order(ep, names) for ep in writer.plans]
+            writer.result.state_names, writer.result.action_names = names
+
+    def write(self, on_bag: Callable[[int, int, str], None] | None = None) -> None:
+        self.root.rmdir()  # LeRobot creates its own
+        dataset = None
+        first = self.plans[0]
         try:
             with _quiet_writer(), _log_lines_kept():
-                dataset = LeRobotDataset.create(
-                    repo_id=repo_id, fps=fps, features=features, root=root,
-                    robot_type=robot_type, use_videos=use_videos,
+                dataset = import_lerobot_dataset().create(
+                    repo_id=self.repo_id, fps=self.fps, root=self.root, robot_type=self.robot_type,
+                    features=_features(first, {self.camera_keys[t]: shape for t, shape in self.shapes.items()},
+                                       self.use_videos),
+                    use_videos=self.use_videos,
                 )
-                for i, ((bag, _), ep) in enumerate(zip(contents, plans), 1):
+                for i, ((bag, _), ep) in enumerate(zip(self.contents, self.plans), 1):
                     if on_bag:
-                        on_bag(i, len(plans), bag)
-                    streams = {cam_keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
+                        on_bag(i, len(self.plans), bag)
+                    streams = {self.camera_keys[v.name]: frames_on_grid(v, ep.grid) for v in ep.image_views}
                     for f in range(len(ep.grid)):
-                        frame: dict = {"task": task}
+                        frame: dict = {"task": self.task}
                         if ep.state_names:
                             frame["observation.state"] = np.array(ep.state[f])
                         if ep.action_names:
@@ -1069,31 +1120,17 @@ def write_lerobot(
                     # without an `if __name__ == "__main__":` guard re-runs its own
                     # export and dies with BrokenProcessPool. Only fork is safe.
                     dataset.save_episode(parallel_encoding=_start_method_is_fork())
-                    total_frames += len(ep.grid)
         except BaseException:
             if dataset is not None:
                 with contextlib.suppress(Exception), _log_lines_kept():
                     dataset.finalize()
-            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(self.root, ignore_errors=True)
             raise
         with _quiet_writer(), _log_lines_kept():
             dataset.finalize()
-    _remove_empty_image_dirs(root)
-    _sort_stats(root)
-
-    logger.info("Wrote LeRobot dataset: %d episode(s), %d frames @ %d fps -> %s",
-                len(plans), total_frames, fps, name)
-    return LeRobotExportResult(
-        path=root,
-        episodes=len(plans),
-        frames=total_frames,
-        fps=fps,
-        state_names=plans[0].state_names,
-        action_names=plans[0].action_names,
-        camera_keys=list(cam_keys.values()),
-        skipped=skipped,
-        no_numbers=no_numbers,
-        left_out=left_out,
-        renamed={**{t: f"{name}/" for t, name in renamed(plans[0].labels, _label).items()},
-                 **{t: f"observation.images.{name}" for t, name in renamed(cam_keys, _camera_name).items()}},
-    )
+        self.plans = []
+        self._remove_spill()
+        _remove_empty_image_dirs(self.root)
+        _sort_stats(self.root)
+        logger.info("Wrote LeRobot dataset: %d episode(s), %d frames @ %d fps -> %s",
+                    self.result.episodes, self.result.frames, self.fps, self.name)

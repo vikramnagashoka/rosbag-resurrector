@@ -160,6 +160,7 @@ def split_export(
         export_names,
         export_tables,
         left_out_of,
+        shared_anchor,
         SyncUsed,
         table_settings,
         why_no_rows,
@@ -177,6 +178,8 @@ def split_export(
     if error := why_no_rows(bag_frame, topics, sync_anchor if synced else None):
         raise error
     used = SyncUsed(sync_method, sync_tolerance_ms)
+    if synced and sync_anchor is None and windows:
+        aligned["sync_anchor"] = shared_anchor([(part, topics) for *_, part in windows], "split")
     output = user_path(output)
     names = export_names(topics, format, sync)
     writes = [f"{name}/{n}" for name in split for n in names] + [SPLIT_MANIFEST]
@@ -185,7 +188,7 @@ def split_export(
         "tables": {f: t for name in split for f, t in export_tables(topics, format, sync, name).items()},
     }
     if format not in ("lerobot", "rlds"):
-        about["settings"] = table_settings(topics, **aligned, downsample_hz=downsample_hz,
+        about["settings"] = table_settings(topics, **{**aligned, "sync_anchor": sync_anchor}, downsample_hz=downsample_hz,
                                            split=[strategy, *map(list, split.items())])
     with each_clash_once(), output_folder(
         output, writes, overwrite=overwrite, alone=format == "lerobot", about=about, join=_join_manifests,
@@ -248,13 +251,14 @@ def _split_export_time(
 
     skipped = []
     written = 0
+    unfinished: dict = {}
     for split_name, start_sec, end_sec, sliced in windows:
         folder = output / split_name
         folder.mkdir()
         try:
             empty = Exporter()._write(
                 sliced, topics, format, folder, name=f"{name}_{split_name}", split=split_name, part=split_name,
-                **settings,
+                unfinished=unfinished, **settings,
             )
             written += 1
         except EmptyExportError as e:
@@ -274,7 +278,20 @@ def _split_export_time(
 
     if not written:
         raise no_rows(bag_frame, topics, settings["sync_anchor"] if settings["sync"] else None)
+    finish_splits(unfinished)
     return manifest, skipped
+
+
+def finish_splits(unfinished: dict[str, list[tuple]]) -> None:
+    """Complete the datasets of episodes the splits put in ``unfinished``:
+    for each one, every split's ``(writer, finish)``. The splits of a dataset
+    get the same fields and types, or a model trained on one can't read
+    another."""
+    for splits in unfinished.values():
+        writers = [writer for writer, _ in splits]
+        writers[0].match(writers)
+        for _, finish in splits:
+            finish()
 
 
 # Every random split draws from this seed, so the same bag and split spec

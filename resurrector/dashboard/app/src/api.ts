@@ -279,6 +279,8 @@ export interface SyncedDataResponse extends TopicDataResponse {
   t_sec?: number[]                             // each row's time, seconds from the bag's start
   exact?: Record<string, (string | null)[]>    // integers too long for a JS number, as text
   notes?: string[]                             // where a topic's first or last value fills other rows
+  anchor?: string | null                       // what the sync used, also when it was left out; null without rows
+  tolerance_ms?: Tolerance
   left_out?: Record<string, Record<string, string>>   // each topic's fields with no column, and what they hold
 }
 

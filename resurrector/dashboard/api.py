@@ -67,7 +67,7 @@ from resurrector.dashboard.known_names import fields, only_known_names, only_the
 from resurrector.dashboard.origin_check import OriginCheck
 from resurrector.dashboard.same_index import SameIndex, check_index
 from resurrector.dashboard.series import (
-    JS_SAFE_INTEGER, bag_seconds, exact_integers, held_value_notes, joined_series, json_floats, series_json,
+    JS_SAFE_INTEGER, bag_seconds, exact_integers, joined_series, json_floats, series_json,
 )
 
 app = FastAPI(
@@ -1297,9 +1297,10 @@ def get_synced_data(
     size) + the first ``limit`` rows for inspection, or with ``around_sec``
     (seconds from the bag's start) the ``limit`` rows around that time;
     ``first_row`` is the place of the first one, from 0. ``t_sec`` has each
-    row's time in seconds from the bag's start, and ``exact`` the integer
+    row's time in seconds from the bag's start, ``anchor`` and ``tolerance_ms``
+    what the sync used, also when they were left out, and ``exact`` the integer
     columns too long for a JavaScript number (nanosecond timestamps), as
-    text. ``notes`` says where a topic's first or last value fills rows
+    text. ``notes`` says which rows show a topic's first or last value from
     outside the time it was recorded, which topics have no messages, and
     where the table rounds a topic's numbers. ``left_out`` names each topic's
     message fields that have no column, and what they hold. An unknown method
@@ -1313,7 +1314,7 @@ def get_synced_data(
     """
     bag = _indexed_bag(bag_id)
 
-    from resurrector.core.sync import check_method, effective_tolerance_ms
+    from resurrector.core.sync import check_method, effective_tolerance_ms, synchronize, tolerance_used, views_of
 
     topic_list = _topics_asked(bag, topics)
     try:
@@ -1350,9 +1351,11 @@ def get_synced_data(
     key = table_key(bag["path"], topic_list, method, most_ms, anchor)
     if key is not None and (kept := synced_tables.get(key)) is not None:
         return page(kept)
+    used: list[str] = []
     try:
         with _core_notes() as said:
-            df = bf.sync(topic_list, method=method, tolerance_ms=most_ms, anchor=anchor)
+            df = synchronize(views_of(bf, topic_list), method=method, tolerance_ms=most_ms, anchor=anchor,
+                             on_anchor=used.append)
     except (UndecodableTopicError, UnreadableBagError):
         raise  # their own handlers name the topics, or the bag and what's wrong with it
     except KeyError as e:
@@ -1364,8 +1367,10 @@ def get_synced_data(
         df = pl.DataFrame(schema={"timestamp_ns": pl.Int64})
     left_out = {t: fields for t in dict.fromkeys(topic_list) if (fields := bf[t].left_out_fields())}
     table = SyncedTable(df, {
+        "anchor": used[0] if used else anchor,
+        "tolerance_ms": tolerance_used(method, most_ms),
         # The core logs what it left out once per process: that's no answer to the second request.
-        "notes": held_value_notes(df, bf, topic_list, most_ms) + said.notes({}),
+        "notes": said.notes({}),
         "left_out": left_out,
     })
     if table.stored and key is not None:

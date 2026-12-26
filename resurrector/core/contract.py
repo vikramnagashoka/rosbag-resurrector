@@ -76,10 +76,13 @@ def _rate(v: Any, where: str) -> float | None:
     if v is None:
         return None
     try:
-        return number(where, v, least=None, finite=True)
+        hz = number(where, v, least=None, finite=True)
     except ValueError:
         raise ContractError(f"{v!r} is not a number of Hz (write 25.0, not \"25 Hz\"; null for no limit)",
                             where) from None
+    if hz < 0:
+        raise ContractError(f"{v} is under 0, which no rate is (null for no limit)", where)
+    return hz
 
 
 @dataclass
@@ -148,23 +151,21 @@ class Contract:
     def from_dict(cls, d: dict[str, Any]) -> "Contract":
         """Raises :class:`ContractError` on an unknown key or a value of the wrong type."""
         d = _keys(d, CONTRACT_KEYS, None)
-        try:
-            version = int(d.get("version", 1))
-        except (TypeError, ValueError):
-            raise ContractError(f"version must be 1, got {d.get('version')!r}", "version") from None
-        if version != 1:
-            raise ContractError(f"version {version} isn't one this resurrector reads (1)", "version")
+        version = d.get("version", 1)
+        if isinstance(version, bool) or version not in (1, "1"):
+            raise ContractError(f"version {version!r} isn't one this resurrector reads (1)", "version")
         frames = d.get("tf_frames") or []
         if not isinstance(frames, list) or not all(isinstance(f, str) for f in frames):
             raise ContractError("tf_frames must be a list of frame names", "tf_frames")
         topics = d.get("topics") or {}
         if not isinstance(topics, dict):
             raise ContractError(f"expected a mapping of topic names, got {_kind(topics)}", "topics")
+        if odd := [name for name in topics if not isinstance(name, str)]:
+            raise ContractError(f"a topic's name is text, got {odd[0]!r} (put it in quotes)", "topics")
         return cls(
-            version=version,
             topics={
                 name: TopicContract.from_dict(tc, name)
-                for name, tc in topics.items() if not str(name).startswith("_")
+                for name, tc in topics.items() if not name.startswith("_")
             },
             tf_frames=list(frames),
         )
@@ -298,8 +299,13 @@ def infer_contract(
     :class:`UnreadableBagError` for a bag with a damaged part: what it lost
     would be missing from the contract.
     """
-    if not 0 <= rate_tolerance < 1:
-        raise ValueError(f"rate_tolerance must be from 0 up to 1 (0.2 is ±20%), got {rate_tolerance}")
+    given = rate_tolerance
+    try:
+        rate_tolerance = number("rate_tolerance", given)
+    except ValueError:
+        rate_tolerance = 1.0
+    if not rate_tolerance < 1:
+        raise ValueError(f"rate_tolerance must be from 0 up to 1 (0.2 is ±20%), got {given!r}")
     paths = [user_path(b) for b in bags]
     if not paths:
         raise ValueError("infer_contract needs at least one good bag")

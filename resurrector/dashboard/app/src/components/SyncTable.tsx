@@ -54,6 +54,10 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
   if (first > 0) which = `Rows ${(first + 1).toLocaleString('en-US')} to ${(first + rows).toLocaleString('en-US')} of ${total}`
   else if (rows < resp.total) which = `First ${rows} of ${count(resp.total, 'row')}`
 
+  const within = resp.tolerance_ms == null ? '' : typeof resp.tolerance_ms === 'number'
+    ? `, matched within ${resp.tolerance_ms} ms` : `, with ${resp.tolerance_ms} on the time between matches`
+  const used = resp.anchor ? `One row per message on ${resp.anchor}${within}. ` : ''
+
   return (
     <div>
       <div ref={box} className={scrollClass} tabIndex={0} role="region" aria-label="Synced rows">
@@ -75,7 +79,7 @@ export default function SyncTable({ resp, cursor, tableClass, scrollClass, footC
         </table>
       </div>
       <div className={footClass}>
-        {`${which}, ${count(resp.columns.length, 'column')}. — means no match at that time, or no value in the message.`}
+        {`${which}, ${count(resp.columns.length, 'column')}. ${used}— means no match at that time, or no value in the message.`}
       </div>
       {resp.notes?.map(note => <div key={note} className={footClass}>{note}</div>)}
       {Object.entries(resp.left_out ?? {}).map(([topic, fields]) => (

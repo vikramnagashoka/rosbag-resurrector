@@ -63,7 +63,9 @@ installed it, and stop: retrying won't help.
 4. **Check alignment.** `sync_topics(bag, topics, anchor)` on one bag, with
    the slowest topic as the anchor
    (`resurrector tool sync_topics --bag run.mcap --topics /camera/image_raw --topics /joint_states --anchor /camera/image_raw --end 30`).
-   `match_rate` near 1.0 per topic means they line up within `tolerance_ms`.
+   `match_rate` near 1.0 per topic means they line up within `tolerance_ms`,
+   50 ms for `nearest`. The other methods have no limit unless you pass one,
+   and then it says little: read the `notes` for rows that show an old value.
    If it's low, say so before exporting. The sync you settle on goes into
    step 5; `lerobot` samples every topic at its fps instead.
 5. **Export each bag.** `export(bag, topics, format)` with `format` set to

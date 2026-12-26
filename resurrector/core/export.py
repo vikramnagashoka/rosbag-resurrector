@@ -66,6 +66,7 @@ from resurrector.core.paths import user_path
 from resurrector.ingest.images import to_display, to_png, value_range
 from resurrector.ingest.parser import parse_bag
 from resurrector.core.exceptions import (
+    AnchorNotSyncedError,
     EmptyExportError,
     LargeTopicError,
     MissingExtraError,
@@ -75,7 +76,7 @@ from resurrector.core.exceptions import (
 )
 from resurrector.core.export_listing import some
 from resurrector.core.stopping import HeldSignals
-from resurrector.core.topic_names import anchor_name, free_name, not_synced, renamed, safe_names, topic_list
+from resurrector.core.topic_names import anchor_name, free_name, renamed, safe_names, topic_list
 from resurrector.core.transforms import check_rate
 from resurrector.core.units import called, number, whole_number
 
@@ -925,27 +926,34 @@ class Exporter:
         about: dict | None = None,
         used: SyncUsed | None = None,
         part: str = "",
+        unfinished: dict | None = None,
     ) -> dict[str, str]:
         """Write one export's files into ``folder``, which exists and is
         empty. The caller has checked the arguments (:func:`check_export`)
         and moves the files to the folder called ``name``. Returns the
         topics left out, each with the reason. ``about``, the export's
         listing, gets the fields the format has no place for, and ``used``
-        the anchor of the synced table, as that of ``part``."""
+        the anchor of the synced table, as that of ``part``. ``unfinished``,
+        for one split of several, gets each dataset of episodes, whose files
+        :func:`~resurrector.core.splits.finish_splits` completes."""
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
             # writes through its own API, so it can't use the per-topic
             # chunk dispatch below. ``sync`` is implied by the grid.
-            from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
-            written = write_lerobot(
+            from resurrector.core.lerobot_export import DEFAULT_FPS, LeRobotWriter
+            writer = LeRobotWriter(
                 [(bag_frame, topics)], folder, name=name,
                 fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
-                action_topics=action_topics,
+                action_topics=action_topics, split=part,
             )
+            if unfinished is None:
+                writer.write()
+            else:
+                unfinished.setdefault("", []).append((writer, writer.write))
             if about is not None:
-                written.list_in(about)
-            return {**topics_without_messages(bag_frame, topics), **written.no_numbers.get(0, {})}
+                writer.result.list_in(about)
+            return {**topics_without_messages(bag_frame, topics), **writer.result.no_numbers.get(0, {})}
         sync = sync and len(topics) > 1
         if error := why_no_rows(bag_frame, topics, sync_anchor if sync else None):
             raise error
@@ -959,7 +967,7 @@ class Exporter:
             export_rlds(
                 [(bag_frame, topics)], folder, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
                 sync_tolerance_ms=sync_tolerance_ms, sync_anchor=sync_anchor, sync_boundary=sync_boundary,
-                task=task, action_topics=action_topics, split=split, on_anchor=on_anchor,
+                task=task, action_topics=action_topics, split=split, on_anchor=on_anchor, unfinished=unfinished,
             )
             return topics_without_messages(bag_frame, topics)
         if sync:
@@ -1371,7 +1379,7 @@ def check_anchor(bag_frame: "BagFrame", anchor: Any, topics: Sequence[str], form
     if undecodable := bag_frame.undecodable_topics([anchor]):
         raise UndecodableTopicError(undecodable, anchor=anchor)
     if anchor not in topics:
-        raise ValueError(not_synced(anchor, topics))
+        raise AnchorNotSyncedError(anchor, topics)
 
 
 def why_no_rows(bag_frame: "BagFrame", topics: Sequence[str], anchor: str | None = None) -> EmptyExportError | None:
@@ -1394,6 +1402,26 @@ def bags_without_rows(
         raise empty[0]
     raise EmptyExportError(sorted({t for e in empty.values() for t in e.topics}), f"any of the {len(bags)} bags",
                            next((e.anchor for e in empty.values() if e.anchor), None))
+
+
+def shared_anchor(parts: Sequence[tuple["BagFrame", Sequence[str]]], what: str) -> str | None:
+    """The anchor for the synced tables of one dataset, a table for each of
+    ``parts``: ``(bag or slice of one, topics)``. Each row is a message on it
+    and its columns come first, with their own types, so tables with different
+    anchors don't fit together.
+
+    Of the topics with messages in every part that has any, the one with the
+    most in all of them. None when there is no such topic, with a warning
+    that calls the parts ``what``: then each table has its own.
+    """
+    counts = [n for bag, topics in parts if len(topics) > 1
+              and (n := {t: c for t in topics if (c := bag[t].message_count)})]
+    shared = [t for t in (counts[0] if counts else ()) if all(t in n for n in counts)]
+    if counts and not shared:
+        logger.warning("No topic has messages in every %s, so each is synced to its own topic with the most messages, "
+                       "and their rows and columns differ. To sync all to one topic, name it with %s.",
+                       what, called("sync_anchor"))
+    return max(shared, key=lambda t: sum(n[t] for n in counts), default=None)
 
 
 def check_times(start, end, duration_sec: float) -> None:

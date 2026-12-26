@@ -98,7 +98,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Sync**: a tolerance you pass limits every method,
   `sample_and_hold` and `interpolate` too. Without one, `nearest` uses 50 ms and the others have
   no limit. `interpolate` has no value outside the time a topic was
-  recorded, and takes in text and list fields. Dataset versions made before
+  recorded, and takes in text and list fields. Of several messages with one
+  time, `nearest` takes the last. Dataset versions made before
   0.10.0 keep the rules they were made with.
 - **Topic rates** are measured from a topic's first message to its last. For
   topics that start late or end early, make contracts and benchmark
@@ -131,7 +132,8 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - **Filters** without a value (`health:`, an empty `--has-topic`) and scores
   over 100 are errors, in `list`, `search()` and the dashboard's search alike.
 - **Contracts, benchmarks and `diff`** read the whole bag, about a second per
-  GB, and fail on one with a damaged part.
+  GB, and fail on one with a damaged part. A contract whose version
+  isn't 1, or with a rate under 0, is an error.
 - **Limits**: a time or value exactly on a limit is within it, in sync,
   trims, health, contracts and benchmarks. NaN matches no comparison, and a
   benchmark metric over a field with NaN in it fails.
@@ -263,7 +265,11 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   `resurrector export` and `dataset add-version` have `--sync-tolerance-ms`
   and `--sync-anchor`, and the agent's `export` tool takes all three as `sync`.
   A tolerance can be `"no limit"` everywhere. A synced export says which
-  method, tolerance and anchor it used.
+  method, tolerance and anchor it used. Time splits, and the bags of a
+  dataset version, share one anchor, and their RLDS or LeRobot datasets the
+  same fields and types.
+- A sync without a limit says how many rows show a topic's value from after
+  its last message or before its first, and how old it is.
 - `export --start` and `--end` export part of a bag. `--task` and
   `--action-topic` set the LeRobot and RLDS fields; at least one other topic
   has to be the observation.

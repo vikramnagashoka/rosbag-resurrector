@@ -228,6 +228,8 @@ test.describe('notebook: what was recorded', () => {
       ['time in bag', 'timestamp_ns', 'ramp__data', 'late_ramp__data'], { timeout: 10_000 })
     await expect(cell.locator('tbody tr').nth(3).locator('td')).toHaveText(
       ['0.030s', '1600000000030000000', '0.03', '—'])
+    // Would catch: rows on an anchor and under a limit the page doesn't name.
+    await expect(cell.getByText('One row per message on /ramp, matched within 50 ms.')).toBeVisible()
   })
 
   test('sync: topics, method and tolerance are set in the cell, and the table follows the cursor', async ({ page }) => {
@@ -1174,9 +1176,11 @@ test.describe('classic Explorer', () => {
     expect(await cutOff(page.getByLabel('Tolerance'))).toBe(false)
     await align.click()
     await expect(await joint()).toHaveText('0.1')
+    await expect(page.getByText('One row per message on /ramp, with no limit on the time between matches.')).toBeVisible()
     await page.getByLabel('Tolerance').fill('20')
     await align.click()
     await expect(await joint()).toHaveText('—')
+    await expect(page.getByText('One row per message on /ramp, matched within 20 ms.')).toBeVisible()
     await page.getByLabel('Anchor').selectOption('/joints_grow')
     await page.getByLabel('Method').selectOption('sample_and_hold')
     await align.click()

@@ -32,6 +32,7 @@ it('aligns with the tolerance and anchor you set, and leaves what is empty to th
   set('Method', 'interpolate')
   set('Tolerance (ms)', '20')
   set('Anchor', '/c')
+  vi.mocked(api.getSyncedData).mockResolvedValueOnce({ ...none, anchor: '/c' } as unknown as SyncedDataResponse)
   await run()
   expect(asked()).toEqual([['/a', '/b', '/c'], 'interpolate', 20, '/c'])
   expect(screen.getByText(/^\/c has no messages.*Choose another anchor/)).toBeTruthy()

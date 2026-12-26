@@ -752,11 +752,11 @@ def test_no_sync_says_none(bag, client, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("format", ["parquet", "rlds"])
-def test_bags_with_another_busiest_topic_say_the_anchor_of_each(bag, tmp_path, monkeypatch, format):
-    """Would catch: the anchor of the last bag said to be that of all."""
+def test_bags_that_share_no_topic_say_the_anchor_of_each(bag, tmp_path, monkeypatch, format):
+    """Would catch: the anchor of the last bag said to be that of all, where no topic has messages in both."""
     if format == "rlds" and not _module_installed("tensorflow"):
         monkeypatch.setitem(sys.modules, "tensorflow", fake_tensorflow())
-    slow = _bag(tmp_path / "slow.mcap", slow=9, fast=3)
+    bag, slow = _bag(tmp_path / "run.mcap", slow=0), _bag(tmp_path / "slow.mcap", fast=0)
     _run("dataset", "create", "ds")
     _run("dataset", "add-version", "ds", "1", "-b", bag, "-b", slow, "-t", "/fast", "-t", "/slow", "--sync", "nearest", "-f", format)
     r = _run("dataset", "export", "ds", "1", "-o", tmp_path / "ds")

@@ -47,7 +47,7 @@ What counts as a match, both engines (``tolerance_ms=None`` is 50 ms for
 ``nearest``, no limit for the others):
 
 - ``nearest``: the sample closest in time, if within the tolerance. Of two
-  equally close, the later one.
+  equally close, or at one time, the later one.
 - ``sample_and_hold``: the last sample at or before the row, if no older
   than the tolerance.
 - ``interpolate``: a row at a sample's exact time takes that sample.
@@ -56,6 +56,11 @@ What counts as a match, both engines (``tolerance_ms=None`` is 50 ms for
   strings and lists are the earlier sample's. Before a topic's first
   sample and after its last there is no match, unless ``boundary`` says
   otherwise.
+
+Without a limit, a topic's last value goes on filling rows after the topic
+stopped (and its first one, rows before it started). A warning names the topic,
+how many rows, and how old the value gets. Not for a latched topic (``/map``),
+whose value does hold.
 
 Every method is tested to give the same frame on both engines
 (``tests/test_sync_streaming.py``) apart from the differences below.
@@ -76,9 +81,9 @@ Where the streaming engine differs from eager:
 - Fixed-size Array columns keep their dtype, null where unmatched;
   eager's ``nearest`` and ``sample_and_hold`` turn numeric Arrays into
   Array(Float64), NaN-filled where unmatched.
-- ``nearest`` with duplicate timestamps in a non-anchor topic:
-  streaming takes the last of the duplicates; eager takes the first
-  when the anchor is at or before them.
+- A column no message has until the anchor has ended, and then without a
+  value (a list that grows, empty): eager has it, all empty. Streaming never
+  reads that far.
 - ``out_of_order``, ``max_buffer_messages`` and ``max_lateness_ms`` apply
   to streaming only. Eager sorts each non-anchor topic and keeps anchor
   rows in recorded order. Bags are read in log-time order, so neither
@@ -108,7 +113,9 @@ import numpy as np
 import polars as pl
 
 from resurrector.core.bag_frame import LARGE_TOPIC_THRESHOLD, TopicView
+from resurrector.core.bag_text import sec_text
 from resurrector.core.exceptions import (
+    AnchorNotSyncedError,
     SyncBoundaryError,
     SyncBufferExceededError,
     SyncOutOfOrderError,
@@ -117,8 +124,9 @@ from resurrector.core.exceptions import (
     UndecodableTopicError,
 )
 from resurrector.core.streaming import concat_chunks
-from resurrector.core.topic_names import anchor_name, not_synced, safe_name, safe_names, topic_list, topic_of_column
+from resurrector.core.topic_names import anchor_name, safe_name, safe_names, topic_list, topic_of_column
 from resurrector.core.units import called, limit_as_json, ms_to_ns, number, read_limit, whole_number
+from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import peeking
 
 log = logging.getLogger("resurrector.core.sync")
@@ -189,6 +197,7 @@ def synchronize(
     boundary: str = "null",
     max_buffer_messages: int = 100_000,
     max_lateness_ms: float = 0.0,
+    on_anchor: Callable[[str], None] | None = None,
 ) -> pl.DataFrame:
     """Synchronize multiple topics by timestamp.
 
@@ -229,6 +238,8 @@ def synchronize(
             matches with two samples per topic.
         max_lateness_ms: how long ``out_of_order="reorder"`` holds a
             sample back. Ignored otherwise, and never needed for a bag.
+        on_anchor: Called with the anchor's name, also when it was picked
+            for you. Not when there are no rows.
 
     Returns:
         Unified Polars DataFrame with columns prefixed by topic name
@@ -243,7 +254,8 @@ def synchronize(
     Raises:
         ValueError: an unknown ``method``, ``engine``, ``out_of_order`` or
             ``boundary``, or a negative ``tolerance_ms``.
-        KeyError: ``anchor`` isn't one of the topics.
+        AnchorNotSyncedError: ``anchor`` isn't one of the topics (also a
+            ``KeyError`` and a ``ValueError``).
     """
     chunks, streaming_anchor = _start(
         topic_views,
@@ -257,6 +269,7 @@ def synchronize(
         max_lateness_ms=max_lateness_ms,
         chunk_size=SYNC_CHUNK_SIZE,
         late_columns="add",
+        on_anchor=on_anchor,
     )
     chunks = list(chunks)
     if not chunks:
@@ -332,8 +345,8 @@ def iter_synchronize(
             iteration.
         UndecodableTopicError: A topic's message type can't be decoded
             (also a ``ValueError``). Raised by the call itself.
-        KeyError: ``anchor`` isn't one of the topics. Raised by the call
-            itself.
+        AnchorNotSyncedError: ``anchor`` isn't one of the topics (also a
+            ``KeyError``). Raised by the call itself.
 
     Example::
 
@@ -392,7 +405,7 @@ def _start(
     max_lateness_ns = min(ms_to_ns(number("max_lateness_ms", max_lateness_ms)), _FOREVER_NS)
     anchor = anchor_name(anchor)
     if anchor is not None and topic_views and anchor not in topic_views:
-        raise KeyError(not_synced(anchor, topic_views))
+        raise AnchorNotSyncedError(anchor, topic_views)
     undecodable = [
         UndecodableTopic(name, view.message_type, reason)
         for name, view in topic_views.items()
@@ -580,6 +593,54 @@ def _warn_too_few(
     return True
 
 
+class _Held:
+    """Counts the rows that show a topic's last value after the topic stopped,
+    or its first before it started: in the table they look like any match."""
+
+    def __init__(self, view: "TopicView", tolerance_ns: int | None):
+        info = getattr(view, "_topic_info", None)
+        self.topic = view.name
+        # Within a limit someone asked for, it is a match. A latched topic's value does hold.
+        self.counts = (tolerance_ns is None or tolerance_ns >= _FOREVER_NS) and not (
+            info and is_latched(info.name, info.channel_metadata))
+        self.messages, self.first, self.last = 0, 0, 0
+        # Rows, and the most time between one of them and the value.
+        self.after, self.old_ns = 0, 0
+        self.before, self.early_ns = 0, 0
+        self.has_value = False
+
+    def watch(self, samples: Iterator[tuple[int, dict]]) -> Iterator[tuple[int, dict]]:
+        """``samples``, noting how many there are and when."""
+        for sample in samples:
+            if not self.messages:
+                self.first = sample[0]
+            self.messages += 1
+            self.last = sample[0]
+            yield sample
+
+    def shown(self, ns: int, row: dict, n: int = 1) -> None:
+        """``n`` more rows show ``row``, the furthest ``ns`` after it (before it if negative)."""
+        if ns > 0:
+            self.after, self.old_ns = self.after + n, max(self.old_ns, ns)
+        else:
+            self.before, self.early_ns = self.before + n, max(self.early_ns, -ns)
+        if not self.has_value:
+            self.has_value = any(v is not None and v == v for k, v in row.items() if k != "timestamp_ns")
+
+    def warn(self) -> None:
+        # While the topic runs, too, a row's value is up to one interval old.
+        usual = max(2 * (self.last - self.first) / max(self.messages - 1, 1), ms_to_ns(DEFAULT_TOLERANCE_MS))
+        for rows, ns, where, how in ((self.after, self.old_ns, "after the last", "old"),
+                                     (self.before, self.early_ns, "before the first", "early")):
+            if self.has_value and ns > usual:
+                log.warning(
+                    "%s %s message of %s and %s its value, up to %s s %s. Set %s to leave %s empty.",
+                    f"{rows:,} row is" if rows == 1 else f"{rows:,} rows are", where, self.topic,
+                    "shows" if rows == 1 else "show", sec_text(ns / 1e9), how, called("tolerance_ms"),
+                    "it" if rows == 1 else "them",
+                )
+
+
 # ---------------------------------------------------------------------------
 # Eager engine — v0.3.x behavior, kept for backward compat
 # ---------------------------------------------------------------------------
@@ -652,6 +713,8 @@ def _iter_eager(
             else:
                 position = "before_first" if ts < others[topic]["timestamp_ns"].min() else "after_last"
             raise SyncBoundaryError(topic_name=topic, anchor_ts=ts, position=position)
+    for name, plan in zip(others, plans):
+        plan.warn_held(_Held(topic_views[name], tolerance_ns), others[name], anchor_timestamps)
 
     for start in range(0, anchor_df.height, chunk_size):
         out = anchor_df.slice(start, chunk_size)
@@ -719,6 +782,7 @@ class _GatherPlan:
             d_at = np.abs(times[idx] - anchor)
             d_before = np.abs(times[np.maximum(idx - 1, 0)] - anchor)
             best = np.where((idx == 0) | (d_at <= d_before), idx, idx - 1)
+            best = np.searchsorted(times, times[best], side="right") - 1  # the last at that time
             return order[best], np.abs(times[best] - anchor) <= tolerance_ns
         held = np.searchsorted(times, anchor, side="right") - 1
         best = np.clip(held, 0, last)
@@ -726,6 +790,19 @@ class _GatherPlan:
         if tolerance_ns is not None:
             valid &= anchor - times[best] <= tolerance_ns
         return order[best], valid
+
+    def warn_held(self, held: _Held, df: pl.DataFrame, anchor: np.ndarray) -> None:
+        """Name the rows outside the topic's time that show a value of it."""
+        if not (held.counts and df.height):
+            return
+        times = df["timestamp_ns"].to_numpy()
+        held.messages, held.first, held.last = df.height, int(times.min()), int(times.max())
+        for outside in (self.valid & (anchor > held.last), self.valid & (anchor < held.first)):
+            if n := int(outside.sum()):
+                row = int(self.rows[outside.argmax()])  # the same one for each of them
+                ns = anchor[outside] - times[row]
+                held.shown(int(ns[np.abs(ns).argmax()]), df.row(row, named=True), n)
+        held.warn()
 
     @staticmethod
     def _is_numeric(series: pl.Series) -> bool:
@@ -911,20 +988,23 @@ def _streaming_chunks(
     # (timestamp_ns, row_dict) tuples — flattening across chunks so the
     # strategy code can pull row-by-row. The anchor streams the same way;
     # each output row is merged onto one anchor row.
+    held = {name: h for name, view in topic_views.items()
+            if name != anchor and (h := _Held(view, tolerance_ns)).counts}
     non_anchor_iters = {
-        name: rows_of(name) for name in topic_views if name != anchor
+        name: held[name].watch(rows_of(name)) if name in held else rows_of(name)
+        for name in topic_views if name != anchor
     }
     anchor_iter = rows_of(anchor)
 
     if method == "nearest":
-        rows = _streaming_nearest(anchor_iter, non_anchor_iters, tolerance_ns=tolerance_ns)
+        rows = _streaming_nearest(anchor_iter, non_anchor_iters, held, tolerance_ns=tolerance_ns)
     elif method == "sample_and_hold":
         rows = _streaming_sample_and_hold(
-            anchor_iter, non_anchor_iters, tolerance_ns=tolerance_ns,
+            anchor_iter, non_anchor_iters, held, tolerance_ns=tolerance_ns,
         )
     else:
         rows = _streaming_interpolate(
-            anchor_iter, non_anchor_iters,
+            anchor_iter, non_anchor_iters, held,
             tolerance_ns=tolerance_ns,
             boundary=boundary,
         )
@@ -934,6 +1014,8 @@ def _streaming_chunks(
         yield chunk
     if boundary == "drop":
         _warn_all_dropped(any_rows)
+    for topic in held.values():
+        topic.warn()
 
 
 def _read_ahead(
@@ -1288,6 +1370,7 @@ def _last_at_each_time(samples: Iterator[tuple[int, dict]]) -> Iterator[tuple[in
 def _streaming_nearest(
     anchor_iter: Iterator[tuple[int, dict]],
     non_anchor_iters: dict[str, Iterator[tuple[int, dict]]],
+    held: dict[str, _Held],
     *,
     tolerance_ns: int,
 ) -> Iterator[dict]:
@@ -1309,6 +1392,8 @@ def _streaming_nearest(
             near = min((s for s in (after[name], before[name]) if s is not None),
                        key=lambda s: abs(s[0] - anchor_ts), default=None)
             if near is not None and abs(near[0] - anchor_ts) <= tolerance_ns:
+                if name in held and near[0] != anchor_ts and (after[name] is None or before[name] is None):
+                    held[name].shown(anchor_ts - near[0], near[1])
                 # Not its timestamp_ns, which is the anchor's.
                 merged.update((k, v) for k, v in near[1].items() if k != "timestamp_ns")
         yield merged
@@ -1317,6 +1402,7 @@ def _streaming_nearest(
 def _streaming_sample_and_hold(
     anchor_iter: Iterator[tuple[int, dict]],
     non_anchor_iters: dict[str, Iterator[tuple[int, dict]]],
+    held: dict[str, _Held],
     *,
     tolerance_ns: int | None,
 ) -> Iterator[dict]:
@@ -1324,7 +1410,7 @@ def _streaming_sample_and_hold(
     if it is no older than ``tolerance_ns``. Holds two samples per topic."""
     # Per-topic state: most recent sample (ts, row) at or before current
     # anchor, plus a peeked sample that's after.
-    held: dict[str, tuple[int, dict] | None] = {
+    latest: dict[str, tuple[int, dict] | None] = {
         name: None for name in non_anchor_iters
     }
     peeked: dict[str, tuple[int, dict] | None] = {
@@ -1337,9 +1423,9 @@ def _streaming_sample_and_hold(
 
         for name, it in non_anchor_iters.items():
             # If we have a peeked sample that's now <= anchor_ts, it
-            # becomes the new held sample.
+            # becomes the latest sample.
             if peeked[name] is not None and peeked[name][0] <= anchor_ts:
-                held[name] = peeked[name]
+                latest[name] = peeked[name]
                 peeked[name] = None
 
             # Pull forward until the next sample is > anchor_ts.
@@ -1350,15 +1436,17 @@ def _streaming_sample_and_hold(
                     exhausted[name] = True
                     break
                 if ts <= anchor_ts:
-                    held[name] = (ts, row)
+                    latest[name] = (ts, row)
                 else:
                     peeked[name] = (ts, row)
                     break
 
-            sample = held[name]
+            sample = latest[name]
             if sample is not None and (
                 tolerance_ns is None or anchor_ts - sample[0] <= tolerance_ns
             ):
+                if name in held and peeked[name] is None and sample[0] != anchor_ts:
+                    held[name].shown(anchor_ts - sample[0], sample[1])
                 for k, v in sample[1].items():
                     if k != "timestamp_ns":
                         merged[k] = v
@@ -1369,6 +1457,7 @@ def _streaming_sample_and_hold(
 def _streaming_interpolate(
     anchor_iter: Iterator[tuple[int, dict]],
     non_anchor_iters: dict[str, Iterator[tuple[int, dict]]],
+    held: dict[str, _Held],
     *,
     tolerance_ns: int | None,
     boundary: str,
@@ -1428,6 +1517,8 @@ def _streaming_interpolate(
                     tolerance_ns is None or abs(anchor_ts - edge[0]) <= tolerance_ns
                 ):
                     values = edge[1]
+                    if name in held:
+                        held[name].shown(anchor_ts - edge[0], values)
             for k, v in values.items():
                 if k != "timestamp_ns":
                     merged[k] = v

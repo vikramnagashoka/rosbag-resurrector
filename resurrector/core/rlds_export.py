@@ -20,7 +20,9 @@ bytes of each value (``encoding: bytes``), and reads back as float64.
 uint64 is stored as the int64 with the same bits, which tfds undoes.
 Every step must have every field, so a missing float is NaN, a missing
 string is empty, and an integer or Boolean column with a value missing
-anywhere becomes float64 with NaN there, as in HDF5.
+anywhere becomes float64 with NaN there, as in HDF5. The splits of one
+export are datasets of their own with the same columns and types, whichever
+of them misses a value.
 
 Memory: one chunk. A record lists its columns one after the other and
 starts with its own length, so nothing of it can be written before the
@@ -81,6 +83,8 @@ class _Column:
     runs: list[list[tuple[str, int]]] = field(default_factory=list)  # per episode: (kind, rows), in order
     low: int = 0
     high: int = 0
+    empty: str | None = None  # _TEXT or _BYTES, when all that is known is that it holds that, without a value
+    elsewhere: set[str] = field(default_factory=set)  # its kinds in the other splits
     error: tuple[str, str, str] | None = None  # ExportColumnFailure's error_type, kind and message
 
     @property
@@ -96,9 +100,11 @@ class _Column:
 
     def dtype(self) -> str:
         """The one type every episode's values are written as."""
-        kinds = self.kinds
+        kinds = self.kinds | self.elsewhere
         gaps = _MISSING in kinds
         kinds -= {_MISSING}
+        if not kinds and self.empty:
+            return self.empty
         if kinds & {_TEXT, _BYTES}:
             return _BYTES if _BYTES in kinds else _TEXT
         if kinds == {"float32"}:
@@ -189,6 +195,8 @@ class RldsWriter:
         """Append a chunk's values to the column's file. Returns the fewest
         bytes they can take in the record."""
         kind, values = _raw_values(series)
+        if kind == _MISSING and series is not None and column.empty is None:
+            column.empty = _kind_of_text(series.dtype)
         seen = column.kinds - {_MISSING}
         text = bool(seen & {_TEXT, _BYTES})
         if kind not in (_MISSING, _TEXT, _BYTES) and seen and text or kind in (_TEXT, _BYTES) and seen and not text:
@@ -223,6 +231,31 @@ class RldsWriter:
         column.error = (error_type, kind, message)
 
     # ---------------------------------------------- writing the dataset
+
+    def like(self, others: Sequence["RldsWriter"]) -> None:
+        """Give this split the columns of the ``others`` and one type with
+        theirs. Called once all episodes of all of them are read."""
+        for other in others:
+            for name in other._columns:
+                if name not in self._columns:
+                    self._columns[name] = self._new_column(name, 0)
+                    self._columns[name].runs.pop()
+        for name, column in self._columns.items():
+            for theirs in (w._columns[name] for w in others if name in w._columns):
+                column.elsewhere |= theirs.kinds
+                column.empty = column.empty or theirs.empty
+                column.low, column.high = min(column.low, theirs.low), max(column.high, theirs.high)
+                column.error = column.error or theirs.error
+            text, both = {_TEXT, _BYTES}, column.kinds | column.elsewhere
+            if both & text and both - text - {_MISSING} and column.error is None:
+                self._fail(column, "TypeError", "it holds text in one split and numbers in another, "
+                                                "and text and numbers are never converted into each other")
+
+    @staticmethod
+    def match(splits: Sequence["RldsWriter"]) -> None:
+        """Give the splits of one export the same columns and types."""
+        for writer in splits:
+            writer.like([other for other in splits if other is not writer])
 
     def finish(self, description: str, metadata: Mapping[str, Any] = {}) -> None:
         """Write the shards and the two JSON files. ``metadata`` as in :func:`export_rlds`."""
@@ -357,6 +390,14 @@ class RldsWriter:
         }
         for name, data in (("features.json", features), ("dataset_info.json", info)):
             (self._folder / name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _kind_of_text(dtype: pl.DataType) -> str | None:
+    """``_TEXT`` or ``_BYTES`` for a column written as such, None for numbers
+    and for one with no type yet."""
+    if dtype == pl.Null or dtype.is_numeric() or dtype == pl.Boolean:
+        return None
+    return _BYTES if dtype == pl.Binary else _TEXT
 
 
 def _raw_values(series: pl.Series | None):
@@ -575,6 +616,7 @@ def export_rlds(
     metadata: Mapping[str, Any] = {},
     on_bag: Callable[[int, int, str], None] | None = None,
     on_anchor: Callable[[str, str], None] | None = None,
+    unfinished: dict[str, list[tuple[RldsWriter, Callable[[], None]]]] | None = None,
 ) -> list[int]:
     """Write ``bags`` as RLDS, one episode per bag. Returns the places in
     ``bags`` of those with no messages to export, which have no episode.
@@ -593,6 +635,9 @@ def export_rlds(
             there are, and its name.
         on_anchor: Called with the topic that a bag's others are synced to,
             and the bag's name.
+        unfinished: For one split of several: gets each dataset, which stays
+            unfinished until :func:`~resurrector.core.splits.finish_splits` has
+            all splits' of it.
 
     Raises:
         EpisodeTooLargeError: A bag's rows don't fit in one record.
@@ -628,9 +673,16 @@ def export_rlds(
         if not names:
             shutil.rmtree(where)
             return False
-        writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
-        if writer.failures:
-            raise ExportError(writer.failures, where, "rlds")
+
+        def finish() -> None:
+            writer.finish(f"Recorded in {some(names)}. Exported with RosBag Resurrector.", metadata)
+            if writer.failures:
+                raise ExportError(writer.failures, where, "rlds")
+
+        if unfinished is None:
+            finish()
+        else:
+            unfinished.setdefault("" if where == folder else where.name, []).append((writer, finish))
         return True
 
     if len(topics) == 1:
@@ -642,7 +694,8 @@ def export_rlds(
         def table(at: int, bf, chosen: list[str]) -> Iterable[pl.DataFrame]:
             if len(chosen) > 1:
                 return synced_chunks(
-                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms, sync_anchor, sync_boundary,
+                    bf, chosen, sync_method, downsample_hz, sync_tolerance_ms,
+                    sync_anchor if sync_anchor in chosen else None, sync_boundary,
                     on_anchor and (lambda anchor: on_anchor(anchor, called[at])))
             # Named as the other bags' synced tables name them.
             return (

@@ -33,7 +33,7 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
   const [tolerance, setTolerance] = useKept('sync.tolerance', SYNC_DEFAULTS.tolerance)
   const [anchor, setAnchor] = useKept('sync.anchor', SYNC_DEFAULTS.anchor)
   const canSync = selectedTopics.length >= 2 && !toleranceError(tolerance)
-  const [data, setData] = useState<SyncedDataResponse & { anchor?: string } | null>(null)
+  const [data, setData] = useState<SyncedDataResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -60,7 +60,7 @@ export default function SyncView({ bagId, availableTopics, undecodableTopics = [
     try {
       const { topics, method, toleranceMs, anchor } = request
       const got = await api.getSyncedData(bagId, topics, method, toleranceMs, undefined, undefined, undefined, anchor)
-      if (asked.current === request) setData({ ...got, anchor })
+      if (asked.current === request) setData(got)
     } catch (e: any) {
       // A failed sync leaves its reason here, not the last table.
       if (asked.current === request) { setData(null); setError(e?.message ?? String(e)) }

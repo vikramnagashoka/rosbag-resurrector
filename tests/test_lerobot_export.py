@@ -501,6 +501,18 @@ def _values_bag(path: Path, topics: dict[str, list[float]], fields: str = "x") -
     return path
 
 
+def _lists_bag(path: Path, rows: list[dict[str, list[float] | None]]) -> Path:
+    """Every 50 ms, a float64 list for each topic of ``rows`` that has one."""
+    from tests.test_tables_and_rates import write
+
+    topics: dict[str, list] = {}
+    for i, row in enumerate(rows):
+        for topic, values in row.items():
+            if values is not None:
+                topics.setdefault(topic, []).append((i / 20, {"data": values}))
+    return write(path, {t: ("my_msgs/msg/L", "float64[] data\n", msgs) for t, msgs in topics.items()})
+
+
 class TestEpisodeRange:
     """A frame needs a value of every topic, so topics limit the episode."""
 
@@ -1114,6 +1126,45 @@ class TestGuardsRunBeforeLeRobot:
                      split={"a": 0.6, "gap": gap, "b": 0.4 - gap}, strategy="time", format="lerobot")
         assert len(fake_lerobot.create) == 2
         assert not (out / "gap").exists()
+
+    @pytest.mark.parametrize("last, said", [
+        ({"/e": None}, "val has no data on /e"),
+        ({"/e": [1.0, 2.0]}, r"val also has data\.1 on /e"),
+    ], ids=["a topic stops", "a list grows"])
+    def test_splits_have_the_same_fields_or_nothing_is_written(self, tmp_dir, fake_lerobot, monkeypatch, last, said):
+        """Would catch: a train split with two state fields next to a val
+        split with one, so the policy trained on it can't be run on val."""
+        from resurrector.core import export as export_module
+        from resurrector.core.exceptions import EpisodeMismatchError
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [1.0]}] * 50 + [{"/a": [1.0], **last}] * 50))
+        with pytest.raises(EpisodeMismatchError, match=f"Compared with train, {said}.*Nothing was exported.*-t /a "):
+            bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert fake_lerobot.create == [] and not (tmp_dir / "o").exists()
+        bag.export(["/a"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        assert len(fake_lerobot.create) == 2
+
+    def test_splits_have_their_fields_in_one_order(self, tmp_dir, fake_lerobot, monkeypatch):
+        """Would catch: two topics' fields swapped between train and val,
+        because val saw them in another order."""
+        from resurrector.core import export as export_module, lerobot_export
+
+        monkeypatch.setattr(export_module, "require_export_dependencies", lambda f: None)
+        plan = lerobot_export._plan_episode
+
+        def swapped(bf, *args):
+            ep = plan(bf, *args)
+            if ep.grid[0] > bf.metadata.start_time_ns + 2_000_000_000:
+                ep = lerobot_export.replace(ep, state=ep.state[:, ::-1], state_names=ep.state_names[::-1])
+            return ep
+
+        monkeypatch.setattr(lerobot_export, "_plan_episode", swapped)
+        bag = BagFrame(_lists_bag(tmp_dir / "b.mcap", [{"/a": [1.0], "/e": [2.0]}] * 100))
+        bag.export(["/a", "/e"], format="lerobot", output=str(tmp_dir / "o"), split={"train": 0.5, "val": 0.5})
+        train, val = fake_lerobot.create
+        assert train["features"] == val["features"]
+        assert {tuple(f["observation.state"]) for f in fake_lerobot.frames} == {(1.0, 2.0)}
 
     def test_bag_export_with_topics_none_takes_every_topic(self, tmp_dir, fake_lerobot, monkeypatch):
         """Would catch: TypeError 'NoneType' object is not iterable from

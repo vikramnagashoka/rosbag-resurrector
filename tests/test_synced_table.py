@@ -8,6 +8,7 @@ import math
 import polars as pl
 import pytest
 
+from resurrector.core import sync as core_sync
 from resurrector.core.bag_frame import BagFrame, TopicView
 from resurrector.dashboard import synced_table
 from resurrector.dashboard.synced_table import SyncedTable, synced_tables
@@ -60,11 +61,12 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
     messages eight times, with 1.5 GB of memory."""
     syncs = []
     monkeypatch.setattr("resurrector.ingest.scanner.recording_ctime_ns", lambda _: 123)
-    whole = BagFrame.sync
-    monkeypatch.setattr(BagFrame, "sync", lambda self, *a, **kw: syncs.append(kw) or whole(self, *a, **kw))
+    whole, sync = BagFrame.sync, core_sync.synchronize
+    monkeypatch.setattr(core_sync, "synchronize", lambda *a, **kw: syncs.append(kw["method"]) or sync(*a, **kw))
     url, start = f"/api/bags/{known[1]}/sync", BagFrame(known[2]).metadata.start_time_ns
     for method in ("nearest", "interpolate", "sample_and_hold"):
         df = whole(BagFrame(known[2]), TOPICS, method=method)
+        syncs.clear()
         for sec in (0, 3.004, 9.99, 14.5, 19.93, 20):
             body = (await client.get(url, params={
                 "topics": ",".join(TOPICS), "method": method, "limit": 50, "around_sec": sec})).json()
@@ -72,7 +74,7 @@ async def test_moving_the_cursor_does_not_sync_again(client, known, monkeypatch)
             assert (body["first_row"], body["total"]) == (first, df.height)
             for got, row in zip(body["data"], df.slice(first, 50).to_dicts(), strict=True):
                 assert got == {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in row.items()}
-    assert [s["method"] for s in syncs] == ["nearest", "interpolate", "sample_and_hold"]
+        assert syncs == [method]
 
 
 def test_sync_cache_needs_a_change_time(tmp_path, monkeypatch):

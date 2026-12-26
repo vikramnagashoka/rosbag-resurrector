@@ -681,8 +681,8 @@ class DatasetManager:
         no data, bag by bag, and for each bag skipped, by its number, its
         topics with the reasons. ``about`` as in :meth:`Exporter._write`."""
         from resurrector.core.export import (
-            Exporter, SyncUsed, bags_without_rows, episode_names, no_rows, skipped_by_bag, topics_without_messages,
-            why_empty,
+            Exporter, SyncUsed, bags_without_rows, episode_names, no_rows, shared_anchor, skipped_by_bag,
+            topics_without_messages, why_empty,
         )
 
         export_format = config.get("export_format", "parquet")
@@ -698,6 +698,8 @@ class DatasetManager:
         synced = sync_cfg is not None
         used = SyncUsed(settings["sync_method"], settings["sync_tolerance_ms"])
         bags_without_rows(episodes, settings["sync_anchor"] if synced and export_format != "lerobot" else None)
+        if synced and export_format != "lerobot" and settings["sync_anchor"] is None:
+            settings["sync_anchor"] = shared_anchor(episodes, "bag")
         names = episode_names(episodes)
 
         # One dataset, one episode per bag; per-bag directories would make

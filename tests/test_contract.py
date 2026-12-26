@@ -234,6 +234,12 @@ class TestBadContracts:
         ('{"topics": {"/imu/data": {"type": 5}}}', "type must be a message type string"),
         ('{"topics": ["/imu/data"]}', "topics: expected a mapping of topic names, got a list"),
         ('{"version": 2, "topics": {"/imu/data": {}}}', "version 2 isn't one this resurrector reads"),
+        ('{"version": true, "topics": {"/imu/data": {}}}', "version True isn't one this resurrector reads"),
+        ('{"version": 1.9, "topics": {"/imu/data": {}}}', "version 1.9 isn't one this resurrector reads"),
+        ('{"version": Infinity, "topics": {"/imu/data": {}}}', "version inf isn't one this resurrector reads"),
+        ('{"version": null, "topics": {"/imu/data": {}}}', "version None isn't one this resurrector reads"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"max": -1}}}}', "topic /imu/data, rate_hz.max: -1 is under 0"),
+        ('{"topics": {"/imu/data": {"rate_hz": {"min": -5}}}}', "topic /imu/data, rate_hz.min: -5 is under 0"),
         # The reason's wording and column differ by Python version.
         ('{"topics": {"/imu/data": {}},}', "not valid JSON: "),
         ('{"version": 1, "topics": {}, "tf_frames": []}', "requires no topics and no TF frames"),
@@ -260,6 +266,24 @@ class TestBadContracts:
         missing = _gate(bag, "-c", tmp_dir / "nope.json")
         assert missing.exit_code == 2 and "Contract not found" in missing.stderr and missing.stdout == ""
         assert command_line("contract", "init", "GOOD.mcap", "-o", str(tmp_dir / "nope.json")) in missing.stderr
+
+    @pytest.mark.parametrize("text, expect", [
+        ("topics:\n  5: {}\n", "a topic's name is text, got 5 (put it in quotes)"),
+        ("topics:\n  true: {}\n", "a topic's name is text, got True (put it in quotes)"),
+        ("version: .inf\ntopics:\n  /imu/data: {}\n", "version inf isn't one"),
+    ])
+    def test_what_only_yaml_can_say(self, tmp_dir, text, expect):
+        """Would catch: "Something went wrong inside resurrector" for a file with a typo."""
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        p = tmp_dir / "c.yaml"
+        p.write_text(text)
+        r = _gate(bag, "-c", p)
+        assert r.exit_code == 2 and expect in " ".join(r.stderr.split()) and "Traceback" not in r.stderr, r.output
+
+    @pytest.mark.parametrize("wrong", [None, "0.2", [], True, 1, -0.1, float("nan"), float("inf")])
+    def test_a_rate_tolerance_that_is_none(self, tmp_dir, wrong):
+        with pytest.raises(ValueError, match="rate_tolerance must be from 0 up to 1"):
+            infer_contract([tmp_dir / "x.mcap"], rate_tolerance=wrong)
 
     def test_a_folder_is_no_contract(self, tmp_dir):
         """Would catch: exit 1, which a CI gate reads as a bag that broke the contract."""

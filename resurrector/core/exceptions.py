@@ -18,7 +18,7 @@ from pathlib import Path
 
 from resurrector.core.bag_text import sec_text
 from resurrector.core.invocation import command_line
-from resurrector.core.topic_names import comma_note
+from resurrector.core.topic_names import comma_note, not_synced
 
 
 class ResurrectorError(Exception):
@@ -200,6 +200,24 @@ class TopicNotFoundError(ResurrectorError, KeyError, ValueError):
         return self.message
 
 
+class AnchorNotSyncedError(ResurrectorError, KeyError, ValueError):
+    """The anchor of a sync isn't one of the topics synced to it.
+
+    A ``KeyError`` (what ``bf.sync`` raised for it) and a ``ValueError``
+    (what an export did).
+    """
+
+    def __init__(self, anchor: str, topics: Iterable[str]):
+        self.anchor = anchor
+        self.topics = list(dict.fromkeys(topics))
+        self.message = not_synced(anchor, self.topics)
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        # KeyError's own __str__ would quote the whole message.
+        return self.message
+
+
 class EmptyExportError(ResurrectorError, ValueError):
     """Every topic selected for an export has no messages (in the bag, or
     in the exported time range), so no file was written.
@@ -353,25 +371,28 @@ class EpisodeTooLargeError(ResurrectorError, ValueError):
 
 class EpisodeMismatchError(ResurrectorError, ValueError):
     """Bags that can't be episodes of one LeRobot dataset, which gives
-    every episode the same fields and image sizes.
+    every episode the same fields and image sizes; or, with ``splits``, the
+    splits of one bag, where a policy trained on one can't take another.
 
     ``differences`` pairs each bag that isn't like ``first`` with what
     differs; ``same`` is the topics that are alike in every bag.
     """
 
-    def __init__(self, first: str, differences: list[tuple[str, list[str]]], same: list[str]):
+    def __init__(self, first: str, differences: list[tuple[str, list[str]]], same: list[str], splits: bool = False):
         self.first = first
         self.differences = differences
         self.same = same
         shown = "; ".join(f"{bag} {', '.join(said)}" for bag, said in differences[:5])
         if len(differences) > 5:
-            shown += f"; {len(differences) - 5} more bags differ too"
+            shown += f"; {len(differences) - 5} more {'splits' if splits else 'bags'} differ too"
+        rule = ("A policy trained on one split of a LeRobot export can only run on another with the same fields and "
+                "image sizes" if splits else "Every episode of a LeRobot dataset has the same fields and image sizes")
         super().__init__(
-            f"Every episode of a LeRobot dataset has the same fields and image sizes. Compared with {first}, "
-            f"{shown}. Nothing was exported. " + (
-                f"To use these bags together, take only the topics that are alike in all of them: "
-                f"{' '.join(f'-t {t}' for t in same)} (topics=[...] in Python)."
-                if same else "No topic is alike in all of them, so export them as separate datasets."
+            f"{rule}. Compared with {first}, {shown}. Nothing was exported. " + (
+                f"To {'split this bag' if splits else 'use these bags together'}, take only the topics that are alike "
+                f"in all of them: {' '.join(f'-t {t}' for t in same)} (topics=[...] in Python)."
+                if same else "No topic is alike in all of them, so export " + (
+                    "the bag without a split." if splits else "them as separate datasets.")
             )
         )
 
