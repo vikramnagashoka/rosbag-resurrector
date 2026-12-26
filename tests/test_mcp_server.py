@@ -423,6 +423,18 @@ class TestElicitation:
         assert e["user_choice"] == "load_definitions" and e["definitions_loaded"]["loaded_types_total"] == 1
         assert "but /gizmo still can't be decoded" in e["message"]
 
+    async def test_folder_without_the_types_counts_the_topics_left(self, mode, tmp_path):
+        """Would catch: ten topics named and nothing about the other fifty."""
+        names = [f"/g{i:02d}" for i in range(60)]
+        bag = _write_bag(tmp_path / "many.mcap", names, undecodable=set(names), n=2)
+        other = tmp_path / "other" / "acme_msgs" / "msg"
+        other.mkdir(parents=True)
+        (other / "Thing.msg").write_text("float64 z\n")
+        ask = Asker(content={"choice": "load_definitions", "path": str(tmp_path / "other")})
+        async with Client(build_server(str(tmp_path / "out")), mode=mode, elicitation_callback=ask) as c:
+            e = _err(await c.call_tool("sync_topics", {"bag": str(bag), "topics": names}), "undecodable_topics")
+        assert "/g09 and 50 more still can't be decoded" in e["message"], e["message"]
+
     @pytest.mark.parametrize("path,code,text", [
         ("", "undecodable_topics", "gave no folder"),
         ("/definitely/not/here", "path_not_allowed", "couldn't be loaded"),

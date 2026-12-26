@@ -116,6 +116,12 @@ class TestFleetQC:
         ]
         assert len(tf_issues) == 1
 
+    def test_topic_missing_from_many_bags_says_how_many(self, tmp_dir):
+        """Would catch: "Missing from: a, b, c..." for a topic five bags don't have."""
+        bags = [generate_bag(tmp_dir / f"r{i}.mcap", BagConfig(duration_sec=0.5, include_tf=i == 0)) for i in range(6)]
+        issue = next(i for i in run_qc(bags).fleet_issues if i.topic == "/tf")
+        assert "Topic present in 1/6 bags" in issue.message and issue.message.endswith("and 2 more")
+
     def test_rate_anomaly_detected(self, tmp_dir):
         # Three bags with very different IMU rates
         slow = tmp_dir / "slow.mcap"
@@ -283,13 +289,13 @@ class TestQCCLI:
         for i in range(GATE_REASONS + 2):
             _bag_with_an_error(tmp_dir / f"run_{i:02}.mcap")
         rc, out, err = _run_cli(str(tmp_dir), "--fail-on-error", "--json", str(tmp_dir / "qc.json"))
-        lines = err.splitlines()
+        lines = [line for line in err.splitlines() if not line.startswith("Bag ")]
         assert rc == 1 and out.count("\n") == 1 and "saved to" in out
         assert lines[0].startswith("FAIL run_00.mcap: time_gaps: /imu/data: 1 gap of 2.0s")
         assert len(lines) == GATE_REASONS + 1 and lines[-1] == "and 2 more"
         # Without the gate flag the exit code is 0 and nothing failed.
         rc, _, err = _run_cli(str(tmp_dir), "--json", str(tmp_dir / "qc.json"))
-        assert rc == 0 and err == ""
+        assert rc == 0 and "FAIL" not in err
 
     def test_bags_with_the_same_file_name_are_told_apart(self, tmp_dir):
         # Would catch: "Overlap between run_0.mcap and run_0.mcap": rosbag2

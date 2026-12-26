@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Annotated, Iterable, Optional
+from typing import Annotated, Callable, Iterable, Optional, Sequence, TypeVar
 
 import typer
 from rich.markup import escape as rich_escape
@@ -19,6 +19,7 @@ from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_std
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import check_writable, exporting, file_to_replace, file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
+from resurrector.core.export_listing import some
 from resurrector.core.small_file import same_file, write_whole
 
 app = App(
@@ -55,10 +56,22 @@ GATE_REASONS = 10
 def _say_failed(reasons: list[str]) -> None:
     """Why a gate failed, one line each on stderr. For --json, whose file is
     all a CI log would otherwise mention."""
-    for reason in reasons[:GATE_REASONS]:
-        err_console.print(f"[red]FAIL {rich_escape(reason)}[/red]", highlight=False)
-    if len(reasons) > GATE_REASONS:
-        err_console.print(f"[red]and {len(reasons) - GATE_REASONS} more[/red]", highlight=False)
+    _print_first(GATE_REASONS, reasons, lambda r: f"[red]FAIL {rich_escape(r)}[/red]", to=err_console)
+
+
+T = TypeVar("T")
+
+
+def _print_first(n: int, items: Sequence[T], line: Callable[[T], str], rest: str = "", *, indent: str = "",
+                 to: Console | None = None) -> None:
+    """A line for each of the first ``n`` items, then how many more there are and where: a list cut
+    without a word reads as all of it."""
+    to = to or console
+    for item in items[:n]:
+        to.print(indent + line(item), highlight=False, soft_wrap=True)
+    if len(items) > n:
+        to.print(f"{indent}[dim]and {len(items) - n} more{rest and f': {rich_escape(rest)}'}[/dim]",
+                 highlight=False, soft_wrap=True)
 
 
 def _one_of(value: str, allowed: tuple[str, ...], option: str) -> str:
@@ -116,6 +129,22 @@ def _say_not_ignored(asked: list[str] | None, found: Iterable[str]) -> None:
     if missing := [t for t in asked or [] if t not in set(found)]:
         err_console.print(f"[yellow]No bag has the topic {rich_escape(', '.join(missing))}, "
                           "so --ignore-topic left nothing out for it.[/yellow]", highlight=False)
+
+
+def _say_which(i: int, n: int, bag: str) -> None:
+    """Which bag a command is at, on stderr: a big one takes minutes to read."""
+    if n > 1:
+        err_console.print(f"[dim]Bag {i} of {n}: {rich_escape(bag)}[/dim]", highlight=False)
+
+
+def _run_qc(bags: list, **options):
+    """``run_qc`` that says which bag it is at."""
+    from resurrector.core.bag_text import short_names
+    from resurrector.core.qc import bag_files, run_qc
+
+    files = bag_files(bags)
+    names = short_names(files)
+    return run_qc(files, progress=lambda p, i: _say_which(i + 1, len(files), names[str(p)]), **options)
 
 
 def _title(path: Path, bf) -> str:
@@ -648,7 +677,9 @@ def health(
     entries = {}
     config = HealthConfig(ignore_topics=ignore_topic or ())
     ignored: set[str] = set()
-    for bag_path in paths:
+    for i, bag_path in enumerate(paths, 1):
+        if format == "json":  # the reports themselves say it otherwise
+            _say_which(i, len(paths), names[str(bag_path)])
         found, why = _try_bag(
             bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums, bf.metadata.start_time_ns))
         if found is None:
@@ -754,9 +785,8 @@ def qc(
           resurrector qc /data/campaign --json campaign_qc.json --fail-on-error
     """
     from resurrector.core.bag_text import short_names
-    from resurrector.core.qc import run_qc
 
-    report = run_qc(paths, detect_anomalies=anomalies, ignore_topics=ignore_topic or ())
+    report = _run_qc(paths, detect_anomalies=anomalies, ignore_topics=ignore_topic or ())
     where = ", ".join(str(p) for p in paths)
     if json_output is not None:
         emit_json(report.to_dict(), json_output, "QC report")
@@ -840,12 +870,10 @@ def _print_qc(report, names: dict[str, str]) -> None:
     # Only populated with --anomalies.
     if report.anomaly_ranking:
         console.print("\n[bold]Most suspicious bags[/bold] [dim](relative outliers)[/dim]")
-        for r in report.anomaly_ranking[:10]:
-            console.print(
-                f"  [yellow]{r['score']}×[/yellow] {rich_escape(names.get(r['bag_path'], r['name']))} "
-                f"[dim]{rich_escape('; '.join(r['reasons'][:3]))}"
-                f"{'...' if len(r['reasons']) > 3 else ''}[/dim]"
-            )
+        _print_first(10, report.anomaly_ranking, lambda r: (
+            f"[yellow]{r['score']}×[/yellow] {rich_escape(names.get(r['bag_path'], r['name']))} "
+            f"[dim]{rich_escape('; '.join(r['reasons'][:3]))}"
+            f"{'...' if len(r['reasons']) > 3 else ''}[/dim]"), "--json lists them all", indent="  ")
 
     if report.fleet_issues:
         console.print("\n[bold]Cross-bag findings[/bold]")
@@ -968,9 +996,9 @@ def list_bags(
         console.print(f"{total} of {indexed} bags match.", highlight=False)
     else:
         console.print(f"{total} bag{'' if total == 1 else 's'}.", highlight=False)
-    for b in [b for b in bags if b.get("damage") and not b["changed"]][:LIST_DAMAGED]:
-        console.print(f"[yellow]Damaged: {rich_escape(Path(b['path']).name)}: {rich_escape(b['damage'])}[/yellow]",
-                      highlight=False, soft_wrap=True)
+    _print_first(LIST_DAMAGED, [b for b in bags if b.get("damage") and not b["changed"]], lambda b: (
+        f"[yellow]Damaged: {rich_escape(Path(b['path']).name)}: {rich_escape(b['damage'])}[/yellow]"),
+        "resurrector health names the damaged part")
     if n := sum(b["missing"] for b in bags):
         console.print(f"[yellow]{n} missing: moved or deleted since the scan. To drop missing bags from the "
                       f"index: {rich_escape(_command('prune', db=db))}[/yellow]", highlight=False, soft_wrap=True)
@@ -1365,7 +1393,7 @@ def export(
 
 
 def _say_exported(output: Path) -> None:
-    from resurrector.core.output_folder import files_beside, read_listing, some
+    from resurrector.core.output_folder import files_beside, read_listing
 
     listing = read_listing(output)
     instead = ", in place of the earlier export there" if listing.get("replaced") else ""
@@ -1506,8 +1534,7 @@ def publish(
     if qc:
         bag_paths, not_graded = bags_to_grade(dataset_dir)
         if bag_paths:
-            from resurrector.core.qc import run_qc
-            report = run_qc(bag_paths)
+            report = _run_qc(bag_paths)
             qc_summary = report.to_dict()
             console.print(
                 f"[dim]QC: {report.n_errors} error(s), "
@@ -1515,12 +1542,12 @@ def publish(
             )
             issues = sorted((i for i in report.all_issues if i.severity in ("error", "warning")),
                             key=lambda i: i.severity)
-            for issue in issues[:5]:
+
+            def said(issue) -> str:
                 where = " ".join(filter(None, (issue.bag and Path(issue.bag).name, issue.topic)))
-                console.print(f"[dim]  {rich_escape(f'{issue.severity}: {where}: ' if where else f'{issue.severity}: ')}"
-                              f"{rich_escape(issue.message)}[/dim]", soft_wrap=True)
-            if len(issues) > 5:
-                console.print(f"[dim]  and {len(issues) - 5} more: resurrector qc lists them all[/dim]")
+                return f"[dim]{rich_escape(': '.join(filter(None, (issue.severity, where, issue.message))))}[/dim]"
+
+            _print_first(5, issues, said, "resurrector qc lists them all", indent="  ")
         else:
             console.print(f"[dim]No quality grade: {rich_escape(not_graded)}[/dim]", soft_wrap=True)
 
@@ -1552,25 +1579,19 @@ def publish(
             f"[yellow]Dry run[/yellow] — card written to {rich_escape(str(result.card_path))}. "
             f"{result.n_files} file(s) would upload to {rich_escape(result.url)}", soft_wrap=True
         )
-        for name in result.files[:20]:
-            note = "  (with names in place of local paths)" if name in result.without_paths else ""
-            console.print(f"[dim]  {rich_escape(name)}{note}[/dim]", soft_wrap=True)
-        if result.n_files > 20:
-            console.print(f"[dim]  and {result.n_files - 20} more[/dim]")
+        _print_first(20, result.files, lambda name: (
+            f"[dim]{rich_escape(name)}"
+            f"{'  (with names in place of local paths)' if name in result.without_paths else ''}[/dim]"), indent="  ")
     else:
         console.print(f"[green]Published {result.n_files} file(s) → {rich_escape(result.url)}[/green]", soft_wrap=True)
         if result.removed:
             console.print(f"Removed {len(result.removed)} file(s) an earlier publish put there and this dataset "
-                          f"doesn't have: {_some_names(result.removed)}", markup=False, soft_wrap=True)
+                          f"doesn't have: {some(result.removed)}", markup=False, soft_wrap=True)
         if result.left:
             err_console.print(f"[yellow]The repo also holds {len(result.left)} data file(s) this dataset doesn't "
-                              f"have: {rich_escape(_some_names(result.left))}. Publish didn't put them there, or can't "
+                              f"have: {rich_escape(some(result.left))}. Publish didn't put them there, or can't "
                               f"tell, so it left them. If they are from an earlier version, delete them on the "
                               f"Hub.[/yellow]", soft_wrap=True)
-
-
-def _some_names(names: list[str], n: int = 5) -> str:
-    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
 
 
 @app.command()
@@ -2070,8 +2091,7 @@ def contract_init(
         f"inferred from {len(resolved)} bag(s).", soft_wrap=True
     )
     if unrated := [name for name, t in c.topics.items() if t.min_rate_hz is None]:
-        more = f" and {len(unrated) - 5} more" if len(unrated) > 5 else ""
-        console.print(f"No rate limit for {rich_escape(', '.join(unrated[:5]))}{more}: latched, or under "
+        console.print(f"No rate limit for {rich_escape(some(unrated))}: latched, or under "
                       f"10 messages in one of the bags.", highlight=False)
     if unread:
         raise _stop(f"{unread} of {unread + len(resolved)} bags couldn't be read, so the contract doesn't cover them.")
@@ -2336,16 +2356,17 @@ def quicklook(
         if n_notes:
             summary.append(f"[dim]{n_notes} note(s)[/dim]")
         console.print(f"  Issues: {', '.join(summary)}")
-        for rec in health.recommendations[:3]:
-            console.print(f"  [dim]→ {rich_escape(rec)}[/dim]")
+        _print_first(3, health.recommendations, lambda rec: f"[dim]→ {rich_escape(rec)}[/dim]",
+                     f"{_command('health', path)} lists them all", indent="  ")
 
     console.print()
 
 
 def _quicklook_payload(path: Path, whole: bool = False) -> dict:
     """``quicklook --json``: :func:`_info_payload` plus what the quicklook
-    screen adds, each topic's group, the issues and three recommendations,
-    held to the agent output budget like a tool result unless ``whole``."""
+    screen adds, each topic's group, the issues and the recommendations (three
+    of them), held to the agent output budget like a tool result unless ``whole``."""
+    from resurrector.core.invocation import command_line
     from resurrector.core.topic_groups import classify_topics
 
     payload, health = _info_payload(path, whole)
@@ -2354,8 +2375,6 @@ def _quicklook_payload(path: Path, whole: bool = False) -> dict:
     payload["issues"] = health["issues"]
     payload["issues_total"] = health["issues_total"]
     if health.get("issues_truncated"):
-        from resurrector.core.invocation import command_line
-
         # Bounded follow-ups only: `health --json -` prints every issue
         # (83 KB for 295 issues on a 650 MB bag), past what an agent reads.
         payload["issues_truncated"] = True
@@ -2363,7 +2382,12 @@ def _quicklook_payload(path: Path, whole: bool = False) -> dict:
             f"`{command_line('tool', 'health_check', '--bag', path, '--topics', 'TOPIC')}` lists one "
             f"topic's issues; `{command_line('health', path, '--json', 'health.json')}` writes all "
             "of them to a file.")
-    payload["recommendations"] = health["recommendations"][:3]
+    recommendations = health["recommendations"]
+    payload["recommendations"] = recommendations if whole else recommendations[:3]
+    total = health.get("recommendations_total", len(recommendations))
+    if total > len(payload["recommendations"]):
+        payload |= {"recommendations_total": total, "recommendations_truncated": True, "recommendations_hint":
+                    f"`{command_line('tool', 'health_check', '--bag', path)}` lists them."}
     if whole:
         return payload
     # health_check's own trims (issues, recommendations) stay in the record,
@@ -2727,10 +2751,6 @@ def dataset_export(
     add_version = _command("dataset", "add-version", db=db)
     skip = skip_undecodable
 
-    def say_which(i: int, n: int, bag: str) -> None:
-        if n > 1:
-            err_console.print(f"[dim]Bag {i} of {n}: {rich_escape(bag)}[/dim]")
-
     try:
         with writing(output, "Export"):
             try:
@@ -2738,7 +2758,7 @@ def dataset_export(
                     # Raised before any bag is written, so exporting again is safe.
                     try:
                         result = mgr.export_version(name, version, str(output), overwrite=overwrite,
-                                                    skip_undecodable=skip, on_bag=say_which)
+                                                    skip_undecodable=skip, on_bag=_say_which)
                         break
                     except UndecodableTopicError as e:
                         if skip:  # nothing else is left to export

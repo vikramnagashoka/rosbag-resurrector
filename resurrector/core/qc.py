@@ -33,6 +33,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.core.bag_text import rates_apart, short_names
 from resurrector.core.contract import most_have_a_typical_rate
 from resurrector.core.exceptions import bag_problem
+from resurrector.core.export_listing import some
 from resurrector.core.paths import user_path
 from resurrector.ingest.health_check import HealthConfig, HealthIssue
 from resurrector.ingest.parser import parse_bag
@@ -309,8 +310,7 @@ def _check_topic_set_divergence(bag_metas: list[tuple[str, Any]]) -> list[QCIssu
                 bag=None, topic=topic,
                 message=(
                     f"Topic present in {len(present_in)}/{len(per_bag)} bags. "
-                    f"Missing from: {', '.join(missing_from[:3])}"
-                    f"{'...' if len(missing_from) > 3 else ''}"
+                    f"Missing from: {some(missing_from, 3)}"
                 ),
             ))
     return issues

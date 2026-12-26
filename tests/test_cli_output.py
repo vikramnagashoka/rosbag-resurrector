@@ -514,3 +514,43 @@ class TestDemo:
         r = _run("demo", "--full")
         assert r.exit_code == 1 and "Can't open the index" in r.stderr and "Traceback" not in r.output
         assert "[OK] Exported" in r.stdout and "Index the bag" in r.stdout
+
+
+def test_a_cut_list_says_how_many_more(tmp_path, monkeypatch):
+    """Would catch: ten suspicious bags, three recommendations or five damaged bags that read as all of them."""
+    import resurrector.ingest.health_check as health_check
+
+    fleet = tmp_path / "fleet"
+    for i in range(40):  # 27 alike, 13 cut short
+        _bag(fleet / f"r{i:02d}.mcap", topics=("/x",), n=200 if i < 27 else 40 + i)
+    ranked = _run("qc", fleet, "--anomalies").stdout.partition("Most suspicious bags")[2].partition("Cross-bag")[0]
+    assert len(re.findall(r"r\d\d.mcap", ranked)) == 10 and "and 3 more: --json lists them all" in ranked, ranked
+
+    bags = [_bag(tmp_path / "bad" / f"b{i}.mcap", n=100 + i) for i in range(7)]
+    assert _run("scan", tmp_path / "bad", "--db", tmp_path / "i.db").exit_code == 0
+    for bag in bags:
+        bag.write_bytes(bag.read_bytes()[:2000])
+    _run("scan", tmp_path / "bad", "--db", tmp_path / "i.db")
+    listed = _run("list", "--db", tmp_path / "i.db").stdout
+    assert listed.count("Damaged: ") == 5 and "and 2 more" in listed, listed
+
+    monkeypatch.setattr(health_check, "_recommendations", lambda *a: [f"Do {n}." for n in range(12)])
+    bag = _bag(tmp_path / "gap.mcap", topics=("/x",), n=300, gap=range(100, 200))
+    seen = _run("quicklook", bag).stdout
+    assert "Do 2." in seen and "Do 3." not in seen and "and 9 more" in seen and f"health {bag}" in seen, seen
+    told = json.loads(_run("quicklook", bag, "--json", "-").stdout)
+    assert len(told["recommendations"]) == 3 and told["recommendations_total"] == 12, told
+    assert told["recommendations_truncated"] and "health_check" in told["recommendations_hint"]
+    assert _run("quicklook", bag, "--json", tmp_path / "q.json").exit_code == 0
+    assert len(json.loads((tmp_path / "q.json").read_text())["recommendations"]) == 12
+
+
+@pytest.mark.parametrize("args", [["qc", "{fleet}"], ["qc", "{fleet}", "--json", "-"], ["health", "{fleet}", "--json", "-"]],
+                         ids=lambda a: " ".join(a))
+def test_a_command_over_many_bags_says_which_it_is_at(tmp_path, args):
+    """Would catch: an hour of nothing on the terminal for `qc` over a campaign."""
+    for day in ("mon", "tue"):
+        _bag(tmp_path / "fleet" / day / "run.mcap")
+    r = _run(*[a.format(fleet=tmp_path / "fleet") for a in args])
+    assert "Bag 1 of 2: mon/run.mcap\nBag 2 of 2: tue/run.mcap\n" in r.stderr, r.stderr
+    assert "Bag 1" not in _run(*[a.format(fleet=tmp_path / "fleet/mon/run.mcap") for a in args]).stderr

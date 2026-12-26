@@ -351,7 +351,9 @@ def _load_then_call(name: str, args: dict, ctx: tools.AgentContext, path: str | 
     result = tools.call(name, args, ctx)
     err = result.get("error")
     if err and err.get("code") == "undecodable_topics":
-        still = ", ".join(t["topic"] for t in err.get("topics", [])[:10])
+        named = [t["topic"] for t in err.get("topics", [])[:10]]
+        more = err.get("topics_total", len(err.get("topics", []))) - len(named)
+        still = ", ".join(named) + (f" and {more} more" if more else "")
         err["message"] = (f"Loaded {loaded['loaded_types_total']} message type(s) from {loaded['path']}, but {still} "
                           f"still can't be decoded: the folder has no definition for their types.")
         return _with_note(name, result, user_choice="load_definitions", definitions_loaded=info)
