@@ -1368,12 +1368,8 @@ def warn_unused(
     with fewer than two topics, and ``n_topics`` is the most a bag has."""
     unused = []
     if format not in ("lerobot", "rlds"):
-        only = "{} only applies to the lerobot and rlds formats"
-        if task:
-            unused.append(only.format("task") + (
-                ", so it is only on the README and card" if version_bags is not None else ""))
-        if action_topics:
-            unused.append(only.format("action_topics"))
+        unused += [f"{name} only applies to the lerobot and rlds formats"
+                   for name, value in (("task", task), ("action_topics", action_topics)) if value]
     if sync and format == "lerobot":
         unused.append("sync doesn't apply to lerobot, which aligns every topic to its own frame grid")
     elif sync and not synced:
@@ -1385,7 +1381,7 @@ def warn_unused(
     if split_strategy != "time":
         unused.append("split_strategy only applies with a split")
     if unused:
-        logger.warning("Not used in this %s: %s.", "export" if version_bags is None else "version's data",
+        logger.warning("Not used in this %s: %s.", "export" if version_bags is None else "version",
                        "; ".join(unused))
 
 

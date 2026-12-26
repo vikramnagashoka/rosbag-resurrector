@@ -1044,11 +1044,11 @@ class TestTaskAndAction:
         assert seen["action_topics"] == ["/joint_states"]
 
     @pytest.mark.parametrize("options, said", [
-        ("-f parquet --task pick", "task only applies to the lerobot and rlds formats, so it is only on the README and"),
         ("-f csv --action-topic /joint_states", "action_topics only applies to the lerobot and rlds formats"),
         ("-t /imu/data --sync nearest", "sync needs two topics or more."),
         ("-f lerobot --sync nearest", "sync doesn't apply to lerobot"),
         ("-t /imu/data -t /joint_states --sync nearest", None),
+        ("-f csv --task pick", None),
         ("-f rlds -t /imu/data --action-topic /joint_states --task pick --sync nearest", None),
         ("-f lerobot -t /imu/data --action-topic /joint_states --task pick", None),
     ])
@@ -1063,8 +1063,10 @@ class TestTaskAndAction:
         r = CliRunner().invoke(app, ["dataset", "add-version", "ds", "1", "-b", str(healthy_bag),
                                      "--db", str(mgr.db_path), *options.split()])
         assert r.exit_code == 0, r.output
-        assert ("Not used in this version's data: " in caplog.text) == bool(said)
+        assert ("Not used in this version: " in caplog.text) == bool(said)
         assert (said or "") in caplog.text
+        assert ("The task goes on its README and card: csv files have no place for it." in r.output) == (
+            options == "-f csv --task pick")
 
     def test_a_bag_with_one_topic_beside_others_with_more(self, mgr, healthy_bag, tmp_dir, caplog):
         """Would catch: 'Sync method: nearest' on the README of a table nothing was synced in."""

@@ -2588,8 +2588,8 @@ def dataset_add_version(
              "fps, a whole number (default 30). e.g. --downsample 50",
     )] = None,
     task: Annotated[Optional[str], typer.Option("--task",
-        help="lerobot and rlds: what the robot was told to do, stored on every "
-             "frame, and shown on the dataset's card. e.g. --task 'pick up the red cube'",
+        help="What the robot was told to do: on the dataset's README and card, and "
+             "with lerobot and rlds on every frame. e.g. --task 'pick up the red cube'",
     )] = None,
     action_topic: Annotated[Optional[list[str]], typer.Option("--action-topic",
         help="lerobot and rlds: topic whose fields are the `action` instead of "
@@ -2660,6 +2660,8 @@ def dataset_add_version(
     finally:
         mgr.close()
     console.print(f"[green]Added version '{rich_escape(version)}' (id={vid}) to dataset '{rich_escape(name)}'[/green]")
+    if task and format not in ("lerobot", "rlds"):
+        console.print(f"[dim]The task goes on its README and card: {rich_escape(format)} files have no place for it.[/dim]")
 
 
 @dataset_app.command("export")

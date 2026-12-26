@@ -408,8 +408,7 @@ class DatasetManager:
         }
         counts = _check_version_topics(config)
         warn_unused(
-            export_format, max(counts), sync=sync_config is not None, task=metadata.task if metadata else None,
-            action_topics=action_topics,
+            export_format, max(counts), sync=sync_config is not None, action_topics=action_topics,
             version_bags=[Path(br.path).name for br, n in zip(bag_refs, counts) if n == 1],
         )
         self._reopen()
