@@ -165,7 +165,7 @@ def test_a_wrong_setting_stops_the_cli_and_the_agent(bag, tmp_path, monkeypatch,
     monkeypatch.setenv("RESURRECTOR_OUT", str(tmp_path / "agent"))
     flags = [str(x) for k, v in asked.items() for x in (f"--{k.replace('_', '-')}", v)]
     r = CliRunner().invoke(cli, ["export", str(bag), "-t", "/fast", "-t", "/slow", *flags, "-o", str(tmp_path / "cli")])
-    assert r.exit_code != 0 and why in " ".join(r.stderr.split()), r.output
+    assert r.exit_code != 0 and why in " ".join(r.stderr.replace("│", " ").split()), r.output
     names = {"sync": "method", "sync_tolerance_ms": "tolerance_ms", "sync_anchor": "anchor"}
     said = tools.call("export", {"bag": str(bag), "topics": TOPICS, "preset": asked.get("preset"),
                                  "sync": {names[k]: v for k, v in asked.items() if k in names}})
@@ -334,7 +334,7 @@ def test_an_anchor_that_cannot_be_decoded_is_named(tmp_path, client, monkeypatch
     def refused(site, *args):
         r = CliRunner().invoke(cli, [str(a) for a in args])
         assert r.exit_code == 1, r.output
-        said[site] = " ".join(r.stderr.split())
+        said[site] = " ".join(r.stderr.replace("│", " ").split())
 
     def answered(site, r):
         assert r.status_code == (422 if "/odd" in topics or "export" in site else 400), r.text
