@@ -7,6 +7,7 @@ missing frame shows up as a wrong colour in a known place.
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import os
@@ -109,6 +110,60 @@ class TestColour:
     def test_sixteen_bit_colour(self, tmp_path, encoding, big):
         frame = one(tmp_path, encoding, *pack(encoding, big=big), big=int(big))
         assert frame.dtype == np.uint16 and np.array_equal(frame[..., :3], scene().astype(np.uint16) * 257)
+
+    @pytest.mark.parametrize("encoding", ["rgb16", "bgr16", "rgba16", "bgra16", "bayer_rggb16"])
+    @pytest.mark.parametrize("consumer", ["png", "jpeg", "video", "get_frame", "dashboard", "report", "search"])
+    @pytest.mark.parametrize("bits", [12, 16])
+    def test_sixteen_bit_colour_looks_as_recorded_everywhere(self, tmp_path, monkeypatch, encoding, consumer, bits):
+        """Would catch: (200, 30, 60) shown as (255, 1, 45), its range
+        stretched, and a 12-bit camera's PNG almost black."""
+        from PIL import Image
+
+        want = np.array([200, 30, 60])
+        colour = np.tile(want.astype("<u2") * (257 if bits == 16 else 16), (H, W, 1))
+        if encoding.startswith("bayer"):
+            data = np.empty((H, W), "<u2")
+            for i, channel in enumerate((0, 1, 1, 2)):
+                data[i // 2::2, i % 2::2] = colour[i // 2::2, i % 2::2, channel]
+        else:
+            data = colour if encoding.startswith("rgb") else colour[..., ::-1]
+            if "a" in encoding:
+                data = np.dstack([data, np.full((H, W), 2 ** bits - 1, "<u2")])
+        monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "i.db"))
+        monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
+        bag = write_images(tmp_path / "c.mcap", {"/cam": [raw_msg(encoding, data.tobytes(), data.nbytes // H)] * 5})
+        view, ex = BagFrame(bag)["/cam"], Exporter()
+        if consumer == "video":
+            cv2 = pytest.importorskip("cv2")
+            got = cv2.VideoCapture(str(ex.export_video(view, tmp_path / "v.mp4"))).read()[1][..., ::-1]
+        else:
+            if consumer in ("png", "jpeg"):
+                file = next(ex.export_frames(view, tmp_path / "o", format=consumer).glob("frame_000000.*"))
+            elif consumer == "get_frame":
+                from resurrector.agent import tools
+
+                file = tools.call("get_frame", {"bag": str(bag), "topic": "/cam", "time_sec": 0.1},
+                                  tools.make_context(tmp_path / "out"))["path"]
+            elif consumer == "dashboard":
+                from fastapi.testclient import TestClient
+
+                from resurrector.dashboard.api import app
+
+                client = TestClient(app)
+                client.post("/api/scan", params={"path": str(tmp_path)})
+                [listed] = client.get("/api/bags").json()
+                file = io.BytesIO(client.get(f"/api/bags/{listed['id']}/topics/cam/frame/1").content)
+            elif consumer == "report":
+                from resurrector.core.report import build_incident_report
+
+                file = io.BytesIO(base64.b64decode(
+                    build_incident_report(bag, 0.0, 0.4)["thumbnail"].partition("base64,")[2]))
+            else:
+                from resurrector.core.vision import FrameSearchResult, _save_frame
+
+                _save_frame(FrameSearchResult(1, str(bag), "/cam", T0, 1.0, 0), file := tmp_path / "s.jpg")
+            got = np.asarray(Image.open(file))
+        assert np.abs(got[H // 2, W // 2, :3].astype(int) - want).max() <= (12 if consumer == "video" else 3)
 
     @pytest.mark.parametrize("name, order", [("yuv422", "UYVY"), ("uyvy", "UYVY"), ("yuv422_yuy2", "YUY2"), ("yuyv", "YUY2")])
     def test_yuv422_matches_opencv(self, tmp_path, name, order):

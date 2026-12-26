@@ -138,8 +138,9 @@ def value_range(arr: np.ndarray) -> tuple[float, float] | None:
 def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np.ndarray:
     """An 8-bit gray or RGB picture of a decoded frame.
 
-    8-bit frames keep their values (alpha is dropped). Anything else is
-    scaled from ``limits`` (default: this frame's own range) to 1-255, with
+    8-bit frames keep their values (alpha is dropped), and 16-bit colour the
+    upper 8 of its 16 bits, or of 12 when no value needs more. Anything else
+    is scaled from ``limits`` (default: this frame's own range) to 1-255, with
     0 for pixels that have no reading; pass the same ``limits`` for every
     frame of a video or it flickers.
     """
@@ -147,6 +148,11 @@ def to_display(arr: np.ndarray, limits: tuple[float, float] | None = None) -> np
         arr = arr[..., 0] if arr.shape[2] <= 2 else arr[..., :3]
     if arr.dtype == np.bool_:
         return np.ascontiguousarray(arr.astype(np.uint8) * 255)
+    if arr.ndim == 3 and arr.dtype == np.uint16:
+        # Stretched to its range, the colours would change. 10- and 12-bit
+        # cameras leave the upper bits empty.
+        high = limits[1] if limits else arr.max(initial=0)
+        arr = (arr >> (8 if high > 4095 else 4)).astype(np.uint8)
     if arr.dtype == np.uint8:
         return np.ascontiguousarray(arr)
     limits = limits or value_range(arr)
@@ -173,8 +179,6 @@ def to_png(arr: np.ndarray) -> np.ndarray:
     if arr.ndim == 2 and arr.dtype.kind == "f":
         mm = np.where(np.isfinite(arr), arr * 1000.0, 0)
         return np.clip(np.rint(mm), 0, 65535).astype(np.uint16)
-    if arr.dtype == np.uint16:
-        return to_display((arr >> 8).astype(np.uint8))
     return to_display(arr)
 
 
