@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import struct
 import tempfile
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from resurrector.core.bag_frame import BagFrame
 from resurrector.ingest.indexer import BagIndex
 from resurrector.ingest.parser import parse_bag
 from resurrector.ingest.scanner import scan_path
+from tests.fixtures import odd_bags
 from tests.fixtures.ros2_definitions import DEFINITIONS
 from tests.fixtures.scene_bag import generate_scene_bag
 from tests.test_cdr_reference import _header, _write_bag
@@ -215,9 +217,18 @@ def _markers(answer):
     ("visualization_msgs/msg/MarkerArray", IRON, {"markers": MARKERS}, "markers?topic=/t", _markers, SHOWN),
     *(("visualization_msgs/msg/Marker", ros.split("MSG: visualization_msgs/Marker\n")[1], MARKERS[1],
        "markers?topic=/t", _markers, SHOWN[1:2]) for ros in (HUMBLE, IRON)),
+    ("tf2_msgs/msg/TFMessage", DEFINITIONS["tf2_msgs/msg/TFMessage"].replace(
+        "\nstring child_frame_id\n", "\nstring child_frame_id\nfloat64 confidence\n"),
+     {"transforms": [{"header": _header("map"), "child_frame_id": "base", "confidence": 0.5,
+                      "transform": {"translation": {"x": 7.0}}}]}, "tf-tree?",
+     lambda answer: [(e["child_frame"], e["translation"]) for e in answer["edges"]], [("base", [7, 0, 0])]),
+    ("sensor_msgs/msg/PointCloud2", odd_bags._CLOUD.replace("uint32 height", "float64 exposure\nuint32 height"),
+     {"header": _header("lidar"), "height": 1, "width": 1, "point_step": 12, "row_step": 12, "is_dense": True,
+      "fields": [{"name": n, "offset": 4 * i, "datatype": 7, "count": 1} for i, n in enumerate("xyz")],
+      "data": struct.pack("<3f", 1, 2, 3)}, "pointcloud?topic=/t", lambda answer: answer["points"], [[1, 2, 3]]),
     *(("std_msgs/msg/String", text, {"version": 3, "data": "<robot/>"}, "urdf-from-bag?topic=/t",
        lambda answer: answer["urdf"], "<robot/>") for text in ("string data", "uint32 version\nstring data")),
-], ids=["markers, Humble", "markers, Iron", "marker, Humble", "marker, Iron", "robot model", "with a version"])
+], ids=["markers, Humble", "markers, Iron", "marker, Humble", "marker, Iron", "transforms", "cloud", "robot model", "with a version"])
 def test_the_scene_follows_the_bags_own_definitions(
     tmp_path, monkeypatch, kind, definition, message, part, read, shown,
 ):
@@ -228,7 +239,7 @@ def test_the_scene_follows_the_bags_own_definitions(
     monkeypatch.setenv("RESURRECTOR_ALLOWED_ROOTS", str(tmp_path))
     monkeypatch.setenv("RESURRECTOR_DB_PATH", str(tmp_path / "index.db"))
     monkeypatch.setitem(DEFINITIONS, kind, definition)
-    _write_bag(tmp_path / "own.mcap", [("/t", kind, message)])
+    _write_bag(tmp_path / "own.mcap", [("/tf" if "TFMessage" in kind else "/t", kind, message)])
     client = TestClient(app)
     assert client.post("/api/scan", params={"path": str(tmp_path)}).json()["indexed"] == 1
     r = client.get(f"/api/bags/1/scene/{part}")

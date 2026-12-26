@@ -6,7 +6,8 @@
 // the walk.
 
 import * as THREE from 'three'
-import { SceneTfTree } from '../api'
+import { SceneMarker, SceneTfTree } from '../api'
+import { count } from '../lib/format'
 
 /**
  * A recorded quaternion (x, y, z, w) as a rotation. Three.js scales and skews
@@ -82,18 +83,115 @@ export function apart(tree: SceneTfTree, poses: Map<string, THREE.Matrix4>): str
   return missing.length ? `Nothing connects ${list(missing)} to ${[...poses.keys()][0]}: not drawn.` : null
 }
 
-/** Marker.type: ones with a drawing of their own, and those made of `points`. */
-export const TEXT = 9
-export const MESH = 10
-const OF_POINTS = [4, 5, 6, 7, 8, 11, 12]
+/** Marker.type */
+export const ARROW = 0, LINE_STRIP = 4, LINE_LIST = 5, CUBE_LIST = 6, SPHERE_LIST = 7, POINTS = 8
+export const TEXT = 9, MESH = 10, TRIANGLE_LIST = 11, ARROW_STRIP = 12
 
-/** Said of the markers that aren't drawn as they are. */
-export function markerNote(markers: { type: number; type_name: string }[]): string | null {
-  const points = markers.filter(m => OF_POINTS.includes(m.type))
-  const meshes = markers.filter(m => m.type === MESH)
+/** What a marker's `points` make: how many each shape takes, and how many on the next one starts. */
+const SHAPES: Record<number, [number, number]> = {
+  [ARROW]: [2, 2], [LINE_STRIP]: [2, 1], [LINE_LIST]: [2, 2], [CUBE_LIST]: [1, 1], [SPHERE_LIST]: [1, 1],
+  [POINTS]: [1, 1], [TRIANGLE_LIST]: [3, 3], [ARROW_STRIP]: [2, 1],
+}
+export const ofPoints = (m: SceneMarker) => m.type in SHAPES && (m.type !== ARROW || m.n_points > 0)
+
+const finite = (numbers: number[]) => numbers.every(Number.isFinite)
+
+/** Why a marker can't be seen, or null. */
+export function whyNotDrawn(m: SceneMarker): string | null {
+  if (m.type < 0 || m.type > ARROW_STRIP) return "ROS has no such type"
+  if (!finite([...m.position, ...m.orientation, ...m.scale, ...m.color])) return 'NaN or infinite numbers'
+  if (ofPoints(m) && m.n_points < SHAPES[m.type][0]) return m.n_points ? 'too few points' : 'no points'
+  if (!(m.colors.length ? m.colors.some(c => c[3] !== 0) : m.color[3])) return 'an alpha of 0'
+  const sizes = m.scale.filter(Boolean).length
+  if (m.type === POINTS || (ofPoints(m) && [ARROW, ARROW_STRIP].includes(m.type))) return sizes ? null : 'a scale of 0'
+  return [LINE_STRIP, LINE_LIST, TEXT].includes(m.type) || sizes > 1 ? null : 'a scale of 0'
+}
+
+/** Each shape's points one after the other, and their colors. `left`: shapes with NaN or infinite numbers, which aren't here. */
+function shapes(m: SceneMarker) {
+  const [size, step] = SHAPES[m.type]
+  const points: THREE.Vector3[] = [], colors: number[] = []
+  let left = 0
+  for (let i = 0; i + size <= m.points.length; i += step) {
+    const its = m.points.slice(i, i + size)
+    const paint = m.colors.length ? m.colors.slice(i, i + size) : its.map(() => m.color)
+    if (![...its, ...paint].every(finite)) { left++; continue }
+    points.push(...its.map(p => new THREE.Vector3(...p)))
+    colors.push(...paint.flat())
+  }
+  return { points, colors, left }
+}
+
+export const FOV = 50 // degrees, of the scene's camera
+
+/** What a marker's points make, to go into its pose. */
+export function drawPoints(m: SceneMarker): THREE.Mesh | THREE.LineSegments | THREE.Points {
+  const { points, colors } = shapes(m)
+  const paint = { vertexColors: true, transparent: true }
+  const geometry = new THREE.BufferGeometry().setFromPoints(points)
+    .setAttribute('color', new THREE.Float32BufferAttribute(colors, 4))
+  switch (m.type) {
+    case LINE_STRIP: case LINE_LIST:
+      return new THREE.LineSegments(geometry, new THREE.LineBasicMaterial(paint))
+    case POINTS:   // Three.js sizes them as for a field of view of 90 degrees
+      return new THREE.Points(geometry, new THREE.PointsMaterial(
+        { ...paint, size: Math.max(...m.scale.slice(0, 2)) / Math.tan(FOV * Math.PI / 360) }))
+    case TRIANGLE_LIST: {
+      geometry.computeVertexNormals()
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ ...paint, side: THREE.DoubleSide }))
+      mesh.scale.set(...m.scale)
+      return mesh
+    }
+  }
+  const arrows = SHAPES[m.type][0] === 2
+  const shape = arrows ? new THREE.ConeGeometry(0.5, 1, 12)
+    : m.type === CUBE_LIST ? new THREE.BoxGeometry() : new THREE.SphereGeometry(0.5, 12, 8)
+  const each = arrows ? points.length / 2 : points.length
+  // Each arrow has the color of the point it starts from.
+  shape.setAttribute('color', new THREE.InstancedBufferAttribute(
+    new Float32Array(arrows ? colors.filter((_, i) => i % 8 < 4) : colors), 4))
+  const mesh = new THREE.InstancedMesh(shape, new THREE.MeshStandardMaterial(paint), each)
+  const size = new THREE.Vector3(...m.scale), turn = new THREE.Quaternion(), place = new THREE.Matrix4()
+  for (let i = 0; i < each; i++) {
+    if (arrows) {
+      const along = points[2 * i + 1].clone().sub(points[2 * i]), width = m.scale[1] || m.scale[0]
+      points[i] = points[2 * i].clone().addScaledVector(along, 0.5)
+      size.set(width, along.length(), width)
+      turn.setFromUnitVectors(new THREE.Vector3(0, 1, 0), along.normalize())
+    }
+    mesh.setMatrixAt(i, place.compose(points[i], turn, size))
+  }
+  return mesh
+}
+
+/** The middle of the markers, for a bag without transforms or clouds to look at. */
+export function markersCenter(markers: SceneMarker[]): THREE.Matrix4 | undefined {
+  if (!markers.length) return undefined
+  const sum = new THREE.Vector3()
+  for (const m of markers) {
+    if (ofPoints(m)) sum.add((shapes(m).points[0] ?? new THREE.Vector3()).applyQuaternion(rotation(m.orientation)))
+    sum.add(new THREE.Vector3(...m.position))
+  }
+  return new THREE.Matrix4().setPosition(sum.divideScalar(markers.length))
+}
+
+/** Said of the markers that aren't drawn, or not as they are. */
+export function markerNote(markers: SceneMarker[]): string | null {
+  const why = new Map<string, SceneMarker[]>()
+  for (const m of markers) {
+    const reason = whyNotDrawn(m)
+    if (reason) why.set(reason, [...why.get(reason) ?? [], m])
+  }
+  const of = (some: SceneMarker[]) => `${some.length} of ${markers.length}`
+  const drawn = markers.filter(m => !whyNotDrawn(m)), pointed = drawn.filter(ofPoints)
+  const meshes = drawn.filter(m => m.type === MESH)
+  const total = (of: (m: SceneMarker) => number) => pointed.reduce((n, m) => n + of(m), 0)
+  const [recorded, here, left] = [total(m => m.n_points), total(m => m.points.length), total(m => shapes(m).left)]
   return [
-    points.length && `${points.length} of ${markers.length} not drawn (${list(points.map(m => m.type_name))}): their points aren't read.`,
-    meshes.length && `${meshes.length} of ${markers.length} drawn as an outline (MESH_RESOURCE).`,
+    ...[...why].map(([reason, some]) => `${of(some)} not drawn (${list(some.map(m => m.type_name))}): ${reason}.`),
+    here < recorded && `${here.toLocaleString('en-US')} of ${recorded.toLocaleString('en-US')} points drawn.`,
+    left && `${count(left, 'shape')} not drawn: NaN or infinite numbers.`,
+    meshes.length && `${of(meshes)} drawn as an outline (MESH_RESOURCE).`,
   ].filter(Boolean).join(' ') || null
 }
 

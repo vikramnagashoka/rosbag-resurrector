@@ -40,6 +40,30 @@ test.describe('Explorer', () => {
     })
   })
 
+  test('markers made of points are drawn, and the rest say why not', async ({ page, request }) => {
+    // Would catch: a path, a voxel map or a triangle mesh missing from the
+    // scene, one with a NaN blanking it, and a bag whose only 3D topic is
+    // markers said to have nothing to draw.
+    await withBag(request, bag.root, 'marker_shapes', 'marker_shapes', async ({ id }) => {
+      await page.goto(`/classic/bag/${id}?topic=/shapes`)
+      await page.getByRole('button', { name: /^scene$/i }).click()
+      const said = page.getByRole('alert')
+      const rest = '1 of 13 not drawn (CUBE): an alpha of 0. 1 of 13 not drawn (SPHERE): NaN or infinite numbers. '
+        + '1 of 13 not drawn (POINTS): no points.'
+      const parts = '1 shape not drawn: NaN or infinite numbers. 1 of 13 drawn as an outline (MESH_RESOURCE).'
+      await expect(said).toHaveText([`/shapes: ${rest} ${parts}`], { timeout: 15_000 })
+      const canvas = page.locator('canvas:visible')
+      const drawn = await canvas.screenshot()
+      await page.getByTitle('Hide markers').click()
+      await expect(said).toHaveCount(0)
+      expect((await canvas.screenshot()).equals(drawn)).toBe(false)
+
+      await page.getByLabel('Markers:').selectOption('/shapes')
+      await page.getByLabel('Max points:').selectOption('1000')
+      await expect(said).toHaveText([`/shapes: ${rest} 765 of 3,033 points drawn. ${parts}`])
+    })
+  })
+
   test('the scene has a cloud, a marker and a robot where their frames were', async ({ page, request }) => {
     // Would catch: the lidar's points and the markers at the map's origin, 25 m
     // from the robot, and a scene lying on its side (z drawn as a horizontal axis).
@@ -56,7 +80,6 @@ test.describe('Explorer', () => {
       await page.getByRole('button', { name: /^scene$/i }).click()
       await expect(page.getByText('5 markers', { exact: true })).toBeVisible({ timeout: 15_000 })
       expect(await page.getByRole('alert').allTextContents()).toEqual([
-        "/markers: 1 of 5 not drawn (LINE_LIST): their points aren't read.",
         '/markers: No transform to elsewhere at this time: drawn at the origin.',
       ])
       await expect(async () => {   // the parts arrive one by one

@@ -202,7 +202,9 @@ class TestTheBagsOwnVersionOfAType:
             {"header": _H, "child_frame_id": child, "transform": {"translation": _XYZ, "rotation": {**_XYZ, "w": 0.5}}}
             for child in ("lidar", "wheel_left")]},
         "visualization_msgs/msg/MarkerArray": {"markers": [
-            {"header": _H, "ns": "n", "id": i, "type": 2, "pose": {"position": _XYZ}, "scale": _XYZ, "text": "t"} for i in (1, 2)]},
+            {"header": _H, "ns": "n", "id": i, "type": 4, "pose": {"position": _XYZ}, "scale": _XYZ, "text": "t",
+             "points": [_XYZ, _XYZ][:i], "colors": [{"r": 1.0, "g": 0.5, "b": 0.0, "a": 0.25}] * i,
+             "mesh_use_embedded_materials": True} for i in (1, 2)]},
     }
     INSIDE = {"tf2_msgs/msg/TFMessage": "geometry_msgs/TransformStamped",
               "visualization_msgs/msg/MarkerArray": "visualization_msgs/Marker"}

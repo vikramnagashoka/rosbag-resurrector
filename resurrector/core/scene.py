@@ -17,6 +17,7 @@ them up, but the core math is unit-testable without a bag file.
 
 from __future__ import annotations
 
+import contextlib
 import struct
 from dataclasses import dataclass, field
 from typing import Any
@@ -310,8 +311,6 @@ def parse_tf_message(raw_data: bytes, is_static: bool = False) -> list[Transform
         # Sequence count (uint32, 4-byte aligned)
         (n,) = struct.unpack_from("<I", buf, 0)
         off = 4
-        if n > 100_000:  # sanity
-            return []
         for _ in range(n):
             tf, off = _parse_transform_stamped(buf, off, is_static)
             if tf is not None:
@@ -432,8 +431,6 @@ def parse_pointcloud2_meta(raw_data: bytes) -> PointCloud2Meta | None:
         # Fields[]
         (n_fields,) = struct.unpack_from("<I", buf, off)
         off += 4
-        if n_fields > 100:  # sanity
-            return None
         fields = []
         for _ in range(n_fields):
             name, off = _read_cdr_string(buf, off)
@@ -562,13 +559,13 @@ MARKER_ACTIONS = {
 }
 
 
-@dataclass
-class Marker:
-    """Decoded visualization_msgs/Marker.
+_NO_POINTS, _NO_COLORS = np.zeros((0, 3)), np.zeros((0, 4), np.float32)
+_NO_POINTS.flags.writeable = _NO_COLORS.flags.writeable = False  # every marker without any has these
 
-    Not the whole message: ``points``, ``colors`` and the texture aren't here,
-    so the kinds made of points (LINE_LIST, POINTS, ...) can't be drawn from it.
-    """
+
+@dataclass(eq=False)  # arrays have no one answer to ==
+class Marker:
+    """Decoded visualization_msgs/Marker, as ROS 2 Humble defines it."""
     frame_id: str
     timestamp_ns: int
     ns: str
@@ -583,6 +580,9 @@ class Marker:
     frame_locked: bool
     text: str = ""
     mesh_resource: str = ""
+    points: np.ndarray = field(default_factory=lambda: _NO_POINTS)  # Nx3
+    colors: np.ndarray = field(default_factory=lambda: _NO_COLORS)  # Nx4, one a point, or none
+    mesh_use_embedded_materials: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -602,6 +602,9 @@ class Marker:
             "frame_locked": self.frame_locked,
             "text": self.text,
             "mesh_resource": self.mesh_resource,
+            "points": self.points,
+            "colors": self.colors,
+            "mesh_use_embedded_materials": self.mesh_use_embedded_materials,
         }
 
 
@@ -624,7 +627,43 @@ def marker_from_fields(m: dict[str, Any]) -> Marker:
         frame_locked=bool(m["frame_locked"]),
         text=m.get("text", ""),
         mesh_resource=m.get("mesh_resource", ""),
+        points=np.array([(p["x"], p["y"], p["z"]) for p in m.get("points", ())]).reshape(-1, 3),
+        colors=np.array([(c["r"], c["g"], c["b"], c["a"]) for c in m.get("colors", ())], np.float32).reshape(-1, 4),
+        mesh_use_embedded_materials=bool(m.get("mesh_use_embedded_materials", False)),
     )
+
+
+# How many points one line, triangle or cube of a marker takes; one, but for these.
+_TOGETHER = {5: 2, 11: 3}
+_FOR_PAGE = (*(f for f in Marker.__dataclass_fields__ if f not in ("points", "colors")), "type_name", "action_name")
+
+
+def marker_for_page(marker: dict[str, Any], every: int = 1) -> dict[str, Any]:
+    """A decoded marker as JSON has it: without a texture's or a mesh's bytes, and
+    with one in ``every`` of the lines, triangles or cubes that its points make.
+    ``n_points`` is how many points were recorded."""
+    points, colors = marker["points"], marker["colors"]
+    n, together = len(points), _TOGETHER.get(marker["type"], 1)
+    if together == 3 and len(colors) * 3 == n:  # RViz takes one a triangle too
+        colors = np.repeat(colors, 3, axis=0)
+    keep = slice(None)
+    if every > 1 and marker["type"]:  # an arrow's two points are its ends
+        keep = (np.arange(0, n // together, every)[:, None] * together + np.arange(together)).ravel()
+        if marker["type"] in (4, 12) and n and keep[-1] != n - 1:  # a strip ends where it ended
+            keep = np.append(keep, n - 1)
+    return {**{k: marker[k] for k in _FOR_PAGE}, "n_points": n, "points": points[keep].tolist(),
+            "colors": colors[keep].tolist() if len(colors) == n else []}
+
+
+def _read_rows(buf: bytes, off: int, dtype: str, width: int) -> tuple[np.ndarray, int]:
+    """A CDR sequence of messages that are ``width`` numbers each."""
+    off = (off + 3) & ~3
+    (n,) = struct.unpack_from("<I", buf, off)
+    off += 4
+    size = np.dtype(dtype).itemsize
+    if n:
+        off = (off + size - 1) & -size
+    return np.frombuffer(buf, dtype, n * width, off).reshape(n, width), off + n * width * size
 
 
 def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
@@ -674,38 +713,17 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
         # Tail: points[], colors[], text, mesh_resource, mesh_use_embedded_materials.
         # CDR alignment is relative to the buf start (= encapsulation body
         # start), so each uint32 / string-length field needs 4-byte alignment.
-        text = ""
-        mesh_resource = ""
-        try:
-            # Align to 4 for the points[] length prefix
-            off = (off + 3) & ~3
-            (n_points,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            if n_points > 1_000_000:  # sanity
-                return None, off
-            if n_points > 0:
-                off = (off + 7) & ~7
-                off += n_points * 24
-            # colors[] length — align to 4
-            off = (off + 3) & ~3
-            (n_colors,) = struct.unpack_from("<I", buf, off)
-            off += 4
-            if n_colors > 1_000_000:
-                return None, off
-            if n_colors > 0:
-                off = (off + 3) & ~3
-                off += n_colors * 16
-            # text (string) — length prefix needs 4-byte alignment
+        points, colors, text, mesh_resource, embedded = _NO_POINTS, _NO_COLORS, "", "", 0
+        # ValueError: a count of more points than the message has bytes for.
+        with contextlib.suppress(struct.error, IndexError, ValueError):  # what's before them is there
+            points, off = _read_rows(buf, off, "<f8", 3)
+            colors, off = _read_rows(buf, off, "<f4", 4)
             off = (off + 3) & ~3
             text, off = _read_cdr_string(buf, off)
-            # mesh_resource (string)
             off = (off + 3) & ~3
             mesh_resource, off = _read_cdr_string(buf, off)
-            # mesh_use_embedded_materials (bool) — skip
+            (embedded,) = struct.unpack_from("<B", buf, off)
             off += 1
-        except (struct.error, IndexError):
-            # Tail fields unreadable — caller-relevant fields already captured
-            pass
 
         marker = Marker(
             frame_id=frame_id,
@@ -722,6 +740,9 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
             frame_locked=bool(frame_locked),
             text=text,
             mesh_resource=mesh_resource,
+            points=points,
+            colors=colors,
+            mesh_use_embedded_materials=bool(embedded),
         )
         return marker, off
     except (struct.error, IndexError, UnicodeDecodeError):
@@ -731,9 +752,7 @@ def _parse_marker_inline(buf: bytes, off: int) -> tuple[Marker | None, int]:
 def parse_marker(raw_data: bytes) -> Marker | None:
     """Parse a single visualization_msgs/Marker CDR message.
 
-    Returns None on malformed input — never raises. Decodes the fields
-    needed for rendering primitives (CUBE / SPHERE / CYLINDER / ARROW)
-    plus text and mesh_resource for completeness.
+    Returns None on malformed input — never raises.
     """
     if len(raw_data) < 4:
         return None
@@ -755,10 +774,6 @@ def parse_marker_array(raw_data: bytes) -> list[Marker]:
     try:
         (n,) = struct.unpack_from("<I", buf, 0)
     except struct.error:
-        return []
-    if n > 100_000:  # sanity guard
-        return []
-    if n == 0:
         return []
     out: list[Marker] = []
     off = 4

@@ -4,7 +4,8 @@ import { ReactNode, useEffect, useMemo, useRef } from 'react'
 import { Canvas, useThree } from '@react-three/fiber'
 import { OrbitControls, Grid, Html } from '@react-three/drei'
 import * as THREE from 'three'
-import { posesCentroid } from './sceneMath'
+import { SceneMarker } from '../api'
+import { drawPoints, FOV, posesCentroid } from './sceneMath'
 
 /**
  * Whether Three.js can draw here, tried once on import: fiber's <Canvas>
@@ -83,6 +84,13 @@ export function PointCloud({ points }: { points: [number, number, number][] }) {
   return <points geometry={geometry}><pointsMaterial size={0.025} vertexColors sizeAttenuation /></points>
 }
 
+/** The lines, triangles, cubes, ... that a marker's points make. */
+export function PointShapes({ marker }: { marker: SceneMarker }) {
+  const object = useMemo(() => drawPoints(marker), [marker])
+  useEffect(() => () => { object.geometry.dispose(); (object.material as THREE.Material).dispose() }, [object])
+  return <primitive object={object} />
+}
+
 // Moves with `at`, from where and as near as the user looks.
 function Follow({ at }: { at: THREE.Vector3 | null }) {
   const { camera, controls } = useThree() as unknown as { camera: THREE.Camera; controls: { target: THREE.Vector3; update(): void } | null }
@@ -104,7 +112,7 @@ export function Stage({ poses, focus, background, children }: {
     () => (focus ? new THREE.Vector3().setFromMatrixPosition(focus) : posesCentroid(poses)), [focus, poses])
   return (
     <Canvas
-      camera={{ position: [3, -3, 3], up: [0, 0, 1], fov: 50, near: 0.01, far: 1000 }}
+      camera={{ position: [3, -3, 3], up: [0, 0, 1], fov: FOV, near: 0.01, far: 1000 }}
       gl={{ antialias: true }}
     >
       <color attach="background" args={[background]} />

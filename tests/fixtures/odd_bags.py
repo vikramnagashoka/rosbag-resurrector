@@ -22,6 +22,8 @@
   a wall 2 m ahead of the lidar; ``/markers``, one of each way to draw them,
   one in a frame that has no transform and one that deletes; and
   ``/robot_description``, whose arm ``/tf`` has straight up.
+- ``marker_shapes``: 1 s of ``/shapes``, a marker of every kind that has
+  points, a mesh, and four that can't be seen or not whole.
 
 Run (the e2e launcher does)::
 
@@ -125,6 +127,33 @@ def _robot_scene() -> list[tuple]:
     return rows
 
 
+def _marker_shapes() -> list[tuple]:
+    """Markers made of points, 60 m from the map's origin, in a bag without transforms."""
+    at = lambda *points: [dict(zip("xyz", map(float, p))) for p in points]
+    paint = lambda n: [{"r": i / n, "g": 0.4, "b": 1 - i / n, "a": 1.0} for i in range(n)]
+    ring = at(*((math.cos(i / 500), math.sin(i / 500), i / 3000) for i in range(3000)))
+    row = at(*((i / 2, 0, 0) for i in range(4)))
+    corners = at((0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 0), (1, 0, 1), (0, 0, 1))
+    size = (0.2, 0.2, 0.2)
+    made = lambda n, kind, y, scale=size, z=0.0, **more: _marker(n, kind, "map", (60.0, y, z), scale, **more)
+    markers = [
+        made(0, 0, -2.0, (0.05, 0.2, 0.0), points=at((0, 0, 0), (1.5, 0, 0.5))),
+        made(1, 4, -1.5, points=row, colors=paint(4)),
+        made(2, 5, -1.0, points=row),
+        made(3, 6, -0.5, points=row, colors=paint(4)),
+        made(4, 7, 0.0, points=row),
+        made(5, 8, 2.0, (0.03, 0.03, 0.0), points=ring),
+        made(6, 11, 0.5, (1.0, 1.0, 1.0), points=corners, colors=paint(6)),
+        made(7, 12, 1.0, (0.05, 0.1, 0.0), points=row),
+        made(8, 10, 1.5, mesh_resource="package://robot/arm.stl"),
+        made(9, 1, 0.0, color={"r": 1.0, "g": 0.0, "b": 0.0, "a": 0.0}),
+        made(10, 2, math.nan),
+        made(11, 6, -0.5, z=1.0, points=[*row, {"x": math.nan, "y": 0.0, "z": 0.0}]),
+        made(12, 8, 0.0),
+    ]
+    return [(i * 1_000_000_000, "/shapes", "markers", {"markers": markers}) for i in range(2)]
+
+
 LONG_NAME = "/" + "a_level_".ljust(63, "x")
 
 
@@ -157,6 +186,7 @@ def write_odd_bags(folder: Path) -> None:
             *([(i * 100_000_000, "/slow", "f64", float(i))] if i % 40 == 0 else []),
         )],
         "robot_scene": _robot_scene(),
+        "marker_shapes": _marker_shapes(),
         "many_fields": [row for i in range(101) for row in (
             (i * 100_000_000, "/many", "many", {f"q{n:02}": float(n) for n in range(14)}),
             (i * 100_000_000, "/encoder", "i64", 2**53 + i),

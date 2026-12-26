@@ -226,8 +226,9 @@ def typical_rate_hz(topic: TopicInfo) -> float | None:
 
     None for a latched topic (by its name, its QoS, or ROS 1's own flag) and
     for one with under 10 messages: they publish when something starts or
-    changes, so their rate falls as the recording gets longer. The health
-    check doesn't judge them on rate either.
+    changes, so their rate falls as the recording gets longer. (The health
+    check has one bag only: it goes by the name and by how steady the
+    messages came, and still reports a 1 Hz costmap that stops.)
     """
     qos = topic.channel_metadata
     if (topic.message_count < HealthConfig.min_messages_for_rate_check

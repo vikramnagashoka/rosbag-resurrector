@@ -3784,14 +3784,17 @@ def get_scene_markers(
     topic: str = Query(..., description="Marker or MarkerArray topic name"),
     time_ns: int | None = None,
     t_sec: float | None = _SCENE_SEC,
+    max_points: int = Query(default=20_000, ge=10, le=200_000),
 ) -> dict[str, Any]:
     """Return the decoded markers from one Marker / MarkerArray message.
 
     Picks the message nearest to ``t_sec`` (seconds from the bag's start) or
     ``time_ns``, or the first message if unspecified. Auto-detects whether the topic is `Marker` (returns
-    a single-element list) or `MarkerArray` (returns the full list).
+    a single-element list) or `MarkerArray` (returns the full list). When their
+    points are more than ``max_points``, whole lines, triangles or cubes are
+    left out evenly; ``n_points`` is what each marker had.
 
-    Returns ``{frame_id, time_ns, n_markers, markers: [...]}``.
+    Returns ``{topic, time_ns, n_markers, markers: [...]}``.
     """
     bag = _indexed_bag(bag_id)
     from resurrector.core.bag_frame import BagFrame
@@ -3809,14 +3812,17 @@ def get_scene_markers(
     if msg is None:
         raise HTTPException(404, f"No marker messages on {topic!r}")
 
+    from resurrector.core.scene import marker_for_page
+
     markers = [msg.data["marker"]] if "marker" in msg.data else msg.data.get("markers")
     if markers is None:
         raise HTTPException(422, f"The message on {topic!r} at this time is damaged: it isn't a marker")
+    every = -(-sum(len(m["points"]) for m in markers) // max_points)
     return {
         "topic": topic,
         "time_ns": msg.timestamp_ns,
         "n_markers": len(markers),
-        "markers": markers,
+        "markers": [marker_for_page(m, every) for m in markers],
     }
 
 

@@ -23,27 +23,29 @@ import { count } from '../lib/format'
 import { useFrameError } from '../lib/useFrameError'
 import { useBagFile } from '../lib/bagFile'
 import { useLatest } from '../lib/useLatest'
-import { apart, framePose, markerNote, poseRobot, resolveFramePoses, rotation, TEXT, MESH, unplaced } from './sceneMath'
-import { InFrame, Label, PointCloud, Stage, WEBGL_AVAILABLE } from './sceneParts'
+import {
+  apart, ARROW, framePose, markerNote, markersCenter, MESH, ofPoints, poseRobot, resolveFramePoses, rotation, TEXT, unplaced, whyNotDrawn,
+} from './sceneMath'
+import { InFrame, Label, PointCloud, PointShapes, Stage, WEBGL_AVAILABLE } from './sceneParts'
 
 interface Props {
   bagId: number
   bagDurationSec: number
 }
 
-// One marker, in its frame. Kinds with points of their own aren't here:
-// markerNote says so.
+// One marker, in its frame.
 function MarkerShape({ marker }: { marker: SceneMarker }) {
   const { type, position, scale, text } = marker
   const quaternion = useMemo(() => rotation(marker.orientation), [marker.orientation])
   const color = useMemo(() => new THREE.Color(...(marker.color.slice(0, 3) as [number, number, number])), [marker.color])
   if (type === TEXT) return <Label at={position} color={`#${color.getHexString()}`}>{text}</Label>
+  if (ofPoints(marker)) return <group position={position} quaternion={quaternion}><PointShapes marker={marker} /></group>
   const material = type === MESH
     ? <meshBasicMaterial color={color} wireframe transparent opacity={marker.color[3]} />
     : <meshStandardMaterial color={color} transparent opacity={marker.color[3]} />
   return (
     <group position={position} quaternion={quaternion} scale={scale}>
-      {type === 0 && ( // ARROW: from the position along x
+      {type === ARROW && ( // from the position along x
         <mesh position={[0.5, 0, 0]} rotation={[0, 0, -Math.PI / 2]}><coneGeometry args={[0.5, 1, 12]} />{material}</mesh>
       )}
       {(type === 1 || type === MESH) && <mesh><boxGeometry args={[1, 1, 1]} />{material}</mesh>}
@@ -133,8 +135,8 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
     ? () => api.getScenePointCloud(bagId, selectedPointCloudTopic, { tSec: at, maxPoints })
     : null, [bagId, selectedPointCloudTopic, at, maxPoints, file])
   const marked = useLatest(selectedMarkerTopic
-    ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { tSec: at })
-    : null, [bagId, selectedMarkerTopic, at, file])
+    ? () => api.getSceneMarkers(bagId, selectedMarkerTopic, { tSec: at, maxPoints })
+    : null, [bagId, selectedMarkerTopic, at, maxPoints, file])
   const frame = useLatest(selectedCameraTopic
     ? () => api.getCameraFrameAt(bagId, selectedCameraTopic, at)
         .then(r => ({ url: api.frameUrl(bagId, selectedCameraTopic, r.frame_index, 320), dtNs: r.dt_ns }))
@@ -143,13 +145,17 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   const pointCloud = cloud.data
   // Not the ones that take another marker away.
   const markers = useMemo(() => (marked.data?.markers ?? []).filter(m => m.action < 2), [marked.data])
+  const drawn = useMemo(() => markers.filter(m => !whyNotDrawn(m)), [markers])
+  const notDrawn = useMemo(() => markerNote(markers), [markers])
   const picture = useFrameError(frame.data?.url ?? '')
   const poses = useMemo(() => (tree ? resolveFramePoses(tree) : new Map<string, THREE.Matrix4>()), [tree])
+  const focus = useMemo(() => (pointCloud?.points.length ? framePose(poses, pointCloud.frame_id)
+    : poses.size ? undefined : markersCenter(drawn)), [poses, pointCloud, drawn])
   const problems = [
     ['Transforms', tf.problem ?? (tree && apart(tree, poses))],
     [selectedPointCloudTopic, cloud.problem ?? pointCloud?.warning ?? (tree && pointCloud && unplaced(poses, [pointCloud.frame_id]))],
-    [selectedMarkerTopic, marked.problem ?? markerNote(markers)],
-    [selectedMarkerTopic, tree && unplaced(poses, markers.map(m => m.frame_id))],
+    [selectedMarkerTopic, marked.problem ?? notDrawn],
+    [selectedMarkerTopic, tree && unplaced(poses, drawn.map(m => m.frame_id))],
     [selectedCameraTopic, frame.problem ?? picture.error],
   ].filter(([, why]) => why)
 
@@ -233,11 +239,12 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
   if (
     topics.tf.length === 0 &&
     topics.tf_static.length === 0 &&
-    topics.pointclouds.length === 0
+    topics.pointclouds.length === 0 &&
+    topics.markers.length === 0
   ) {
     return (
       <div style={{ color: '#8b949e', padding: 24, fontFamily: 'monospace' }}>
-        No /tf, /tf_static, or PointCloud2 topics in this bag.
+        No /tf, /tf_static, PointCloud2 or marker topics in this bag.
         <br />
         The 3D scene viewer needs at least one of these to render anything useful.
       </div>
@@ -458,14 +465,14 @@ export default function SceneViewer({ bagId, bagDurationSec }: Props) {
         )}
         <Stage
           poses={poses}
-          focus={pointCloud && pointCloud.points.length > 0 ? framePose(poses, pointCloud.frame_id) : undefined}
+          focus={focus}
           background="#0d1117"
         >
           {pointCloud && pointCloud.points.length > 0 && (
             <InFrame pose={framePose(poses, pointCloud.frame_id)}><PointCloud points={pointCloud.points} /></InFrame>
           )}
           {urdfXml && <UrdfModel urdfXml={urdfXml} poses={poses} onNote={setUrdfNote} />}
-          {markers.map((m, i) => (
+          {drawn.map((m, i) => (
             <InFrame key={`${m.ns}-${m.id}-${i}`} pose={framePose(poses, m.frame_id)}><MarkerShape marker={m} /></InFrame>
           ))}
         </Stage>

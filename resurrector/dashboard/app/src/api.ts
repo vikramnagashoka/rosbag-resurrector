@@ -390,6 +390,7 @@ export interface ScenePointCloud {
 }
 
 // v0.6.0 — Marker types
+// A number that is NaN or infinite in the bag is null here.
 export interface SceneMarker {
   frame_id: string
   timestamp_ns: number
@@ -407,6 +408,10 @@ export interface SceneMarker {
   frame_locked: boolean
   text: string
   mesh_resource: string
+  mesh_use_embedded_materials: boolean
+  n_points: number                             // in the bag; `points` can be some of them
+  points: [number, number, number][]
+  colors: [number, number, number, number][]   // one a point, or none
 }
 
 export interface SceneMarkers {
@@ -699,10 +704,10 @@ export const api = {
     ),
   // v0.6.0 — Markers
   getSceneMarkers: (
-    bagId: number, topic: string, opts?: { tSec?: number },
+    bagId: number, topic: string, opts?: { tSec?: number; maxPoints?: number },
   ) =>
     request<SceneMarkers>('GET', `/api/bags/${bagId}/scene/markers`, {
-      query: { topic, t_sec: opts?.tSec },
+      query: { topic, t_sec: opts?.tSec, max_points: opts?.maxPoints },
     }),
   // v0.6.0 — Camera frame at time
   getCameraFrameAt: (bagId: number, topic: string, tSec: number) =>

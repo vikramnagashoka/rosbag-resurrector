@@ -9,8 +9,10 @@
 import { describe, it, expect } from 'vitest'
 import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
-import { apart, framePose, markerNote, poseRobot, posesCentroid, resolveFramePoses, rotation, unplaced } from './sceneMath'
-import { SceneTfTree, SceneTfEdge } from '../api'
+import {
+  apart, drawPoints, framePose, markerNote, markersCenter, poseRobot, posesCentroid, resolveFramePoses, rotation, unplaced,
+} from './sceneMath'
+import { SceneMarker, SceneTfTree, SceneTfEdge } from '../api'
 
 function edge(
   parent: string,
@@ -259,13 +261,91 @@ describe('what has a frame of its own', () => {
   })
 })
 
-it('says which markers are not drawn as they are', () => {
-  const kinds = [[1, 'CUBE'], [5, 'LINE_LIST'], [8, 'POINTS'], [8, 'POINTS'], [10, 'MESH_RESOURCE']] as const
-  const markers = kinds.map(([type, type_name]) => ({ type, type_name }))
-  expect(markerNote(markers)).toBe(
-    "3 of 5 not drawn (LINE_LIST, POINTS): their points aren't read. 1 of 5 drawn as an outline (MESH_RESOURCE).")
-  expect(markerNote(markers.slice(0, 1))).toBeNull()
-  expect(markerNote([])).toBeNull()
+const KINDS = ['ARROW', 'CUBE', 'SPHERE', 'CYLINDER', 'LINE_STRIP', 'LINE_LIST', 'CUBE_LIST', 'SPHERE_LIST', 'POINTS',
+  'TEXT_VIEW_FACING', 'MESH_RESOURCE', 'TRIANGLE_LIST', 'ARROW_STRIP']
+function marker(type: number, more: Partial<SceneMarker> = {}): SceneMarker {
+  return {
+    frame_id: 'map', timestamp_ns: 0, ns: '', id: 0, type, type_name: KINDS[type] ?? `UNKNOWN_${type}`, action: 0, action_name: 'ADD',
+    position: [0, 0, 0], orientation: [0, 0, 0, 1], scale: [0.1, 0.2, 0.4], color: [1, 0, 0, 1], lifetime_sec: 0, frame_locked: false,
+    text: '', mesh_resource: '', mesh_use_embedded_materials: false, n_points: more.points?.length ?? 0, points: [], colors: [], ...more,
+  }
+}
+const NOT = null as unknown as number   // what the API has for NaN
+const ROW: [number, number, number][] = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [3, 1, 0], [3, 2, 0]]
+
+describe('markers', () => {
+  it('says which are not drawn, or not as they are', () => {
+    expect(markerNote([marker(1), marker(9, { text: 'a', scale: [0, 0, 1] }), marker(4, { points: ROW, scale: [0, 0, 0] })])).toBeNull()
+    expect(markerNote([])).toBeNull()
+    expect(markerNote([
+      marker(1), marker(10), marker(5), marker(8), marker(4, { points: ROW.slice(0, 1) }), marker(2, { position: [NOT, 0, 0] }),
+      marker(3, { scale: [NOT, 1, 1] }), marker(1, { color: [1, 1, 1, 0] }), marker(8, { points: ROW, colors: ROW.map(() => [1, 1, 1, 0]) }),
+      marker(1, { scale: [0, 0, 0] }), marker(11, { points: ROW, scale: [0, 0, 0] }), marker(99),
+    ])).toBe('2 of 12 not drawn (LINE_LIST, POINTS): no points. 1 of 12 not drawn (LINE_STRIP): too few points. '
+      + '2 of 12 not drawn (SPHERE, CYLINDER): NaN or infinite numbers. 2 of 12 not drawn (CUBE, POINTS): an alpha of 0. '
+      + '2 of 12 not drawn (CUBE, TRIANGLE_LIST): a scale of 0. 1 of 12 not drawn (UNKNOWN_99): ROS has no such type. '
+      + '1 of 12 drawn as an outline (MESH_RESOURCE).')
+    // Colors of the points count, not the marker's own, which some leave at 0.
+    expect(markerNote([marker(8, { points: ROW, color: [0, 0, 0, 0], colors: ROW.map(() => [1, 1, 1, 1]) })])).toBeNull()
+    expect(markerNote([marker(8, { points: ROW, n_points: 20000 }), marker(6, { points: [[NOT, 0, 0], [1, 1, 1]] })])).toBe(
+      '8 of 20,002 points drawn. 1 shape not drawn: NaN or infinite numbers.')
+  })
+
+  const xs = (type: number, points = ROW) => {
+    const position = drawPoints(marker(type, { points })).geometry.getAttribute('position')
+    return Array.from({ length: position.count }, (_, i) => position.getX(i) + 10 * position.getY(i))
+  }
+  it('are drawn as lines, triangles and dots of their points', () => {
+    // Would catch: a line list drawn as one line, and a strip with gaps in it.
+    expect(xs(4)).toEqual([0, 1, 1, 2, 2, 3, 3, 13, 13, 23])
+    expect(xs(5)).toEqual([0, 1, 2, 3, 13, 23])
+    expect(xs(8)).toEqual([0, 1, 2, 3, 13, 23])
+    expect(xs(11)).toEqual([0, 1, 2, 3, 13, 23])
+    expect(xs(5, ROW.slice(0, 5))).toEqual([0, 1, 2, 3])
+    // A point that isn't a number takes only the shapes it is in with it.
+    const gap = ROW.map((p, i) => (i === 2 ? [NOT, 0, 0] : p)) as typeof ROW
+    expect(xs(4, gap)).toEqual([0, 1, 3, 13, 13, 23])
+    expect(xs(11, gap)).toEqual([3, 13, 23])
+    // Triangles are scaled; the points of lines aren't.
+    expect(drawPoints(marker(11, { points: ROW })).scale.toArray()).toEqual([0.1, 0.2, 0.4])
+    expect(drawPoints(marker(5, { points: ROW })).scale.toArray()).toEqual([1, 1, 1])
+  })
+
+  it('are cubes, balls and arrows at their points', () => {
+    const boxes = (type: number, points = ROW) => {
+      const mesh = drawPoints(marker(type, { points })) as THREE.InstancedMesh, at = new THREE.Matrix4()
+      mesh.geometry.computeBoundingBox()
+      return Array.from({ length: mesh.count }, (_, i) => {
+        mesh.getMatrixAt(i, at)
+        const { min, max } = mesh.geometry.boundingBox!.clone().applyMatrix4(at)
+        return [min, max].flatMap(v => v.toArray().map(x => +x.toFixed(6) + 0))
+      })
+    }
+    expect(boxes(6).slice(0, 2)).toEqual([[-0.05, -0.1, -0.2, 0.05, 0.1, 0.2], [0.95, -0.1, -0.2, 1.05, 0.1, 0.2]])
+    expect([boxes(6).length, boxes(7).length, boxes(12).length]).toEqual([6, 6, 5])
+    // An arrow goes from the first point to the second, as wide as scale.y.
+    expect(boxes(0, [[1, 1, 0], [1, 1, 3]])).toEqual([[0.9, 0.9, 0, 1.1, 1.1, 3]])
+    expect(boxes(12)[0]).toEqual([0, -0.1, -0.1, 1, 0.1, 0.1])
+  })
+
+  it('have the color of each point', () => {
+    const colors = ROW.map((_, i) => [i / 8, 0, 0, 0.5] as [number, number, number, number])
+    const reds = (type: number, more: Partial<SceneMarker>) => {
+      const color = drawPoints(marker(type, { points: ROW, ...more })).geometry.getAttribute('color')
+      return Array.from({ length: color.count }, (_, i) => color.getX(i) * 8 + color.getW(i))
+    }
+    expect(reds(8, { colors })).toEqual([0.5, 1.5, 2.5, 3.5, 4.5, 5.5])
+    expect(reds(4, { colors })).toEqual([0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 3.5, 4.5, 4.5, 5.5])
+    expect(reds(12, { colors })).toEqual([0.5, 1.5, 2.5, 3.5, 4.5])
+    expect(reds(6, {})).toEqual(Array(6).fill(9))
+  })
+
+  it('are looked at when nothing else is there', () => {
+    const at = (...m: SceneMarker[]) => new THREE.Vector3().setFromMatrixPosition(markersCenter(m)!).toArray()
+    expect(at(marker(1, { position: [60, 0, 0] }), marker(1, { position: [62, 2, 0] }))).toEqual([61, 1, 0])
+    expect(at(marker(8, { position: [1, 0, 0], points: [[60, 0, 0]] }))).toEqual([61, 0, 0])
+    expect(markersCenter([])).toBeUndefined()
+  })
 })
 
 describe('a robot model', () => {
