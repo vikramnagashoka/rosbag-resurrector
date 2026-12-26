@@ -148,7 +148,7 @@ def clock_jump_sec(tmp_path, at):
     times += [times[-1] + round(at * SEC) + t for t in times]
     path = bag(tmp_path / "a.mcap", {n: (*F64, [(t, {"data": 1.0}) for t in times]) for n in ("/x", "/y")})
     report = BagFrame(path).health_report(HealthConfig(clock_jump_min_sec=at))
-    return any("Clock jump" in i.message for i in report.issues)
+    return any("No topic has a message for" in i.message for i in report.issues)
 
 
 def contract_min_hz(tmp_path, at):

@@ -38,7 +38,8 @@ from resurrector.ingest.parser import (
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
 )
 from resurrector.ingest.health_check import (
-    MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, missing_file_issue,
+    MISSING_FILE_ADVICE, BagHealthReport, HealthChecker, HealthConfig, HealthIssue, Severity,
+    missing_file_issue,
 )
 from resurrector.ingest.scanner import recording_size
 
@@ -1094,6 +1095,9 @@ class BagFrame:
         if missing := missing_file_issue(self._parser.path):
             report.issues = _worst_first([*report.issues, missing])
             report.recommendations.insert(0, MISSING_FILE_ADVICE)
+        if not self.has_checksums:
+            report.issues.append(HealthIssue("checksums", Severity.INFO, (
+                "This file stores no chunk checksums, so damage that only changes a value can't be detected")))
         return report
 
     def sync(

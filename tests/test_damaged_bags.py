@@ -217,13 +217,26 @@ def test_a_damaged_message_index_costs_nothing(tmp_path, compression):
         assert (report.score, report.issues) == (health.score, health.issues), damage_at
 
 
-def test_a_bag_without_checksums_says_so(bag, tmp_path):
-    """rosbag2 records none by default, so there a changed value can't be told from a real one."""
-    assert BagFrame(bag).has_checksums
-    assert "no checksums" not in cli("health", bag).output
-    plain = write_bag(tmp_path / "plain.mcap", enable_crcs=False)
-    assert not BagFrame(plain).has_checksums
-    assert "stores no chunk checksums" in cli("health", plain).output
+def test_a_bag_without_checksums_says_so_in_every_health_report(bag, client):
+    """rosbag2 records none by default, so there a changed value can't be told from a real one.
+    Would catch: only the terminal's table saying it, and an agent or a script told of no issue."""
+    plain = write_bag(bag.with_name("plain.mcap"), enable_crcs=False)
+    assert client.post("/api/scan", params={"path": str(bag.parent)}).json()["indexed"] == 2
+    ids = {b["path"]: b["id"] for b in client.get("/api/bags").json()}
+    for path, says in ((bag, False), (plain, True)):
+        reports = {
+            "Python": str([i.message for i in BagFrame(path).health_report().issues]),
+            "a time slice": str([i.message for i in BagFrame(path).time_slice(1, 5).health_report().issues]),
+            "terminal": cli("health", path).output,
+            "--json": cli("health", path, "--json", "-").stdout,
+            "qc": cli("qc", path).output,
+            "agent": str(tools.call("health_check", {"bag": str(path)})),
+            "agent, one topic": str(tools.call("health_check", {"bag": str(path), "topics": ["/a"]})),
+            "dashboard": client.get(f"/api/bags/{ids[str(path)]}/health").text,
+        }
+        assert {where: "stores no chunk checksums" in text for where, text in reports.items()} == dict.fromkeys(reports, says)
+        assert BagFrame(path).health_report().score == 100
+        assert cli("qc", path, "--fail-on-error").exit_code == 0
 
 
 def changed(monkeypatch, path, at=400, writer=None, **fields):
@@ -241,7 +254,7 @@ def changed(monkeypatch, path, at=400, writer=None, **fields):
                 seen += 1
                 if seen == at:
                     for name, value in fields.items():
-                        layout, offset = {"channel_id": ("<H", 0), "log_time": ("<Q", 6)}[name]
+                        layout, offset = {"channel_id": ("<H", 0), "log_time": ("<Q", 6), "length": ("<Q", -8)}[name]
                         struct.pack_into(layout, data, pos + 9 + offset, value)
                         landed += 1
             pos += 9 + length
@@ -296,6 +309,69 @@ def test_a_changed_topic_shows_in_a_file_without_chunks(tmp_path, monkeypatch, f
     for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
         with pytest.raises(DamagedBagError, match=why):
             read()
+
+
+MESSAGE = 22 + 4 + 24  # the length of write_bag's message records
+
+
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("length", [MESSAGE - 1, MESSAGE + 1, MESSAGE + 2**40])
+@pytest.mark.parametrize("at", [2, 300])  # /b's first message, and one of /a
+def test_a_changed_length_shows_without_checksums(tmp_path, monkeypatch, compression, length, at):
+    """Would catch: a message read a byte short or long, with 0.5 as another number, and a health check that finds nothing."""
+    path = changed(monkeypatch, tmp_path / "run.mcap", at=at, length=length, writer={"compression": compression})
+    topic = "/b" if at == 2 else "/a"
+    for read in (BagFrame(path)[topic].to_polars, BagFrame(path).health_report, lambda: BagFrame(path).sync(["/a", "/b"])):
+        with pytest.raises(DamagedBagError, match="its data from"):
+            read()
+
+
+@pytest.mark.parametrize("compression", CODECS)
+def test_health_and_a_topic_agree_when_another_topics_index_is_damaged(tmp_path, monkeypatch, compression):
+    """Would catch: a score of 100 for a bag of which /a can't be read, as /b's damaged index in the
+    same chunk had health skip the comparison of all of them."""
+    path = changed(monkeypatch, tmp_path / "run.mcap", at=400, log_time=START, writer={"compression": compression})
+    with pytest.raises(DamagedBagError) as e:
+        BagFrame(path)["/a"].to_polars()
+    ci = next(c for c in summary(path).chunk_indexes if (c.message_start_time - START) / 1e9 == pytest.approx(e.value.start_sec, abs=0.02))
+    data = bytearray(path.read_bytes())
+    at = ci.message_index_offsets[2]
+    data[at + 9:at + 60] = b"\xff" * 51
+    path.write_bytes(bytes(data))
+    for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report):
+        with pytest.raises(DamagedBagError, match="another time"):
+            read()
+
+
+@pytest.mark.parametrize("checksums", [True, False])
+@pytest.mark.parametrize("compression", CODECS)
+def test_a_chunk_that_says_another_length_is_damaged(tmp_path, compression, checksums):
+    """Would catch: health 100 for a bag whose topics can't be read together. The chunk's checksum
+    covers its records, not the field that says how long they are."""
+    path = write_bag(tmp_path / "run.mcap", compression=compression, enable_crcs=checksums)
+    ci = summary(path).chunk_indexes[1]
+    flip_at = ci.chunk_start_offset + 9 + 8 + 8 + 8 + 4 + 4 + len(ci.compression)  # the length of its records
+    data = bytearray(path.read_bytes())
+    data[flip_at] ^= 0x10
+    path.write_bytes(bytes(data))
+    bf = BagFrame(path)
+    for read in (bf["/a"].to_polars, bf["/b"].to_polars, bf.health_report, lambda: bf.sync(["/a", "/b"])):
+        with pytest.raises(DamagedBagError, match="its data from"):
+            read()
+
+
+@pytest.mark.parametrize("writer", [{}, {"use_chunking": False}, {"index_types": IndexType.NONE}],
+                         ids=["chunks", "no chunks", "no index of them"])
+def test_an_index_that_counts_a_topic_it_doesnt_list(tmp_path, writer):
+    """Would catch: a bag with one topic fewer, and no word of it, for one changed bit in the index's
+    list of topics."""
+    path = write_bag(tmp_path / "run.mcap", enable_crcs=False, **writer)
+    record = struct.pack("<HHI", 2, 1, 2) + b"/b"  # channel 2 with schema 1, "/b"
+    data = bytearray(path.read_bytes())
+    data[data.rindex(record)] = 3  # its number
+    path.write_bytes(bytes(data))
+    with pytest.raises(UnreadableBagError, match="no usable index"):
+        BagFrame(path).metadata
 
 
 def flip(path, find, at, value):
@@ -359,6 +435,38 @@ def test_a_chunk_whose_size_isnt_the_indexs_is_damaged(tmp_path, compression):
     for read in (BagFrame(path)["/a"].to_polars, BagFrame(path).health_report, BagFrame(path)._parser.read_through):
         with pytest.raises(DamagedBagError, match="hasn't the size its index says"):
             read()
+
+
+def test_an_uncompressed_chunk_with_two_lengths_is_damaged(tmp_path):
+    """Such a chunk gives its length twice. Would catch: one message too few, with the second a message short."""
+    path = write_bag(tmp_path / "run.mcap", compression=CompressionType.NONE, enable_crcs=False)
+    ci = sorted(summary(path).chunk_indexes, key=lambda c: c.message_start_time)[1]
+    data = bytearray(path.read_bytes())
+    at = ci.chunk_start_offset + 9 + 28 + 4  # after the record's head, its times, size and checksum, and ""
+    (length,) = struct.unpack_from("<Q", data, at)
+    assert length == ci.uncompressed_size
+    data[at:at + 8] = struct.pack("<Q", length - (9 + 22 + 28))
+    path.write_bytes(bytes(data))
+    bf = BagFrame(path)
+    for read in (bf["/a"].to_polars, bf.health_report, bf._parser.read_through, lambda: list(bf._parser.iter_rows())):
+        with pytest.raises(DamagedBagError, match="hasn't the size its index says"):
+            read()
+
+
+def test_a_message_between_two_the_index_lists_is_damage():
+    """Would catch: a message passed over without a word, because the index has no entry for it."""
+    message = struct.pack("<BQ", 5, 22) + bytes(22)
+    schema = struct.pack("<BQ", 3, 10) + bytes(10)
+
+    def reaches(*between):
+        data = b"".join([*between, message])
+        fast_mcap._check_reaches(lambda at: data[at:at + 9], 0, len(data) - len(message))
+
+    reaches()
+    reaches(schema, schema)
+    for between in ([message], [schema, message], [schema[:-1]], [b"\x03"]):
+        with pytest.raises(fast_mcap._Unreadable, match="hasn't the size its index says"):
+            reaches(*between)
 
 
 def test_bags_without_checksums_read_as_ever(tmp_path):

@@ -272,6 +272,19 @@ def test_health_reports_the_readable_bags_and_exits_1(folder_with_a_locked_bag):
     assert bags[locked]["score"] is None and "permission denied" in bags[locked]["error"]
 
 
+@pytest.mark.parametrize("args", [("--json", "-"), ("--format", "json")])
+def test_health_json_of_one_unreadable_bag_has_an_entry(tmp_path, good_bag, args):
+    """Would catch: nothing on stdout, which no script can parse, where a folder gives an entry."""
+    bag = tmp_path / "cut.mcap"
+    bag.write_bytes(good_bag.read_bytes()[:3000])
+    result = _run("health", bag, *args)
+    assert result.exit_code == 1 and "cut.mcap" in result.stderr
+    import json
+
+    (path, entry), = json.loads(result.stdout).items()
+    assert path == str(bag.resolve()) and entry["score"] is None and "cut off or damaged" in entry["error"]
+
+
 @needs_posix_permissions
 def test_index_frames_goes_on_past_an_unreadable_bag(folder_with_a_locked_bag, tmp_path, monkeypatch):
     from resurrector.core.vision import FrameSearchEngine, TopicIndexResult

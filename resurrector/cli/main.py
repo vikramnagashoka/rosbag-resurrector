@@ -697,23 +697,20 @@ def health(
         if format == "json":  # the reports themselves say it otherwise
             _say_which(i, len(paths), names[str(bag_path)])
         found, why = _try_bag(
-            bag_path, use=lambda bf: (bf.health_report(config), bf.has_checksums, bf.metadata.start_time_ns))
+            bag_path, use=lambda bf: (bf.health_report(config), bf.metadata.start_time_ns))
         if found is None:
-            if not is_folder:
+            if not is_folder and format != "json":
                 raise _stop(why)
             # One bad bag in a directory doesn't stop the others' reports.
             err_console.print(f"[red]{rich_escape(why)}[/red]")
             unreadable[str(bag_path)] = why
             continue
-        report, has_checksums, bag_start_ns = found
+        report, bag_start_ns = found
         ignored.update(report.ignored_topics)
         if format == "rich":
             print_health_report(report, names[str(bag_path)])
             if report.ignored_topics:
                 console.print(f"[dim]Ignored: {rich_escape(', '.join(report.ignored_topics))}[/dim]", highlight=False)
-            if not has_checksums:
-                console.print("[dim]This file stores no chunk checksums, so damage that only changes values "
-                              "can't be detected.[/dim]")
         entries[str(bag_path)] = {
             "score": report.score,
             "issues": [
@@ -743,7 +740,7 @@ def health(
         # Not console.print: Rich wraps long lines (a long bag path key
         # broke the JSON when piped) and reads [brackets] as markup.
         emit_json(entries, json_output, "Report")
-    if unreadable:
+    if unreadable and is_folder:
         console.print(f"\n[red]Checked {checked} of {checked + len(unreadable)} bags. "
                       f"{len(unreadable)} couldn't be read.[/red]", highlight=False)
     elif checked > 1:

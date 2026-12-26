@@ -170,6 +170,9 @@ def _summary(f, reader):
             "option). The mcap command-line tool (https://mcap.dev/guides/cli) can write a copy "
             f"with a full index: mcap recover {shlex.quote(f.name)} -o fixed.mcap"
         ))
+    if summary.statistics and any(n and cid not in summary.channels
+                                  for cid, n in summary.statistics.channel_message_counts.items()):
+        raise UnreadableBagError(f.name, ValueError("its index counts messages of a topic it doesn't list"))
     _ros1_to_ros2(summary)
     with _SUMMARIES_LOCK:
         _SUMMARIES[key] = summary
@@ -713,12 +716,33 @@ class MCAPParser:
     ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """``{topic: (intervals in ns, payload sizes)}``, a sample of the whole
         recording from the message index, or from the messages when the index can't
-        be used. Topics with few messages in the sample may be left out."""
+        be used. Topics with few messages may be left out."""
         with open(self.path, "rb") as f:
             summary = _summary(f, _reader(f))
             if summary.chunk_indexes and fast_mcap.can_read(summary):
-                return fast_mcap.sampled_timing(f, summary, start_time_ns, end_time_ns)
+                return self._sampled(f, summary, start_time_ns, end_time_ns)
         return self._timing_by_reading(start_time_ns, end_time_ns, progress)
+
+    def _sampled(
+        self, f, summary, start_time_ns: int | None = None, end_time_ns: int | None = None,
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """:meth:`sampled_timing` from the index: from chunks spread over the recording,
+        and for a topic with more than EXACT_MESSAGES that has few of them there, from its own."""
+        from resurrector.ingest.health_check import EXACT_MESSAGES
+
+        found = fast_mcap.sampled_timing(f, summary, start_time_ns, end_time_ns)
+        spans = {}
+        for t in self._infos().values():
+            if t.name in found or t.message_count <= EXACT_MESSAGES or t.first_time_ns is None:
+                continue
+            first = max(t.first_time_ns, start_time_ns or 0)
+            last = t.last_time_ns if end_time_ns is None else min(t.last_time_ns, end_time_ns - 1)
+            if (whole := t.last_time_ns - t.first_time_ns) > 0 and last > first:
+                spans[t.name] = first, last, int(t.message_count * (last - first) / whole)
+        try:
+            return {**found, **fast_mcap.timing_in_windows(f, summary, spans)} if spans else found
+        except (ValueError, KeyError, struct.error):  # a damaged index: reading the messages will say so
+            return found
 
     def intervals_ns(self, topic: str) -> np.ndarray:
         """The intervals between messages of ``topic`` over the whole bag: all of
@@ -751,7 +775,7 @@ class MCAPParser:
             small = [t for t, i in self._infos().items() if t == topic or few and i.message_count <= EXACT_MESSAGES]
             return {t: np.diff(at) for t, at in fast_mcap.topic_times(f, summary, small).items() if len(at)}
         if "sampled" not in summary.__dict__:
-            summary.sampled = {t: d for t, (d, _) in fast_mcap.sampled_timing(f, summary).items()}
+            summary.sampled = {t: d for t, (d, _) in self._sampled(f, summary).items()}
         found = summary.sampled.get(topic)
         if found is not None and found.mean() * 1.5 >= 1e9 / (info.frequency_hz or np.inf):
             return {topic: found}

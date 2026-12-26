@@ -104,8 +104,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
   baselines from 0.9.0 again.
 - **Health scores**: weighted by how much of a topic is lost, so scores
   move. One gap is one issue; it's an error from 1 s of silence or a fifth
-  of the topic. An empty bag scores 0. Impossible log times, and one time
-  for every message, are errors. Rescan to update the scores in your index.
+  of the topic. A pause of the whole recording is told once and takes up to
+  20 points off the bag, none off its topics. An empty bag scores 0.
+  Impossible log times, and one time for every message, are errors. Rescan
+  to update the scores in your index.
 - **Exports**: an export appears whole or not at all. Exporting the same
   recording again replaces its files, and another topic or format goes
   beside them, in the same splits too. RLDS and LeRobot datasets need a
@@ -334,9 +336,10 @@ takes 219 MB for 240K messages, 255 MB for 720K and 243 MB for 1.4M.
 - `health` warns of a topic that lost most of its messages or only publishes
   now and then, with the rate and the share lost that it would be. It finds a
   rate that rose during the recording, slower stretches of topics with uneven
-  intervals, and header stamps that stand still or are missing. It names the
-  topics it can't judge, and why. A file without an index gets the same report
-  as one with it.
+  intervals, and header stamps that stand still or are missing. Several nodes
+  on one topic, as on `/tf`, are judged together. It names the topics it can't
+  judge, and why, and says when a file has no checksums to find damage with.
+  A file without an index gets the same report as one with it.
 - `diff` shows both rates of each topic, in its table and its JSON.
 - A recording in several files with one of them gone names it, in every
   command and the agent tools. It is an error in the health report, so

@@ -1783,10 +1783,12 @@ class TestHttpAddress:
         env = {**os.environ, "RESURRECTOR_HOME": str(tmp_path / "rr")}
         p = subprocess.Popen([sys.executable, "-m", "resurrector", "mcp", "--http", "--port", str(port)], cwd=tmp_path,
                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        silent = threading.Timer(60, p.kill)  # a server that says nothing is a failure, not a hang
+        silent.start()
         try:
             line = next((x for x in p.stderr if "MCP endpoint" in x), "")
-            url = line.split()[-1]
-            assert url == f"http://127.0.0.1:{port}/mcp"
+            silent.cancel()
+            assert line.split()[-1:] == [url := f"http://127.0.0.1:{port}/mcp"]
 
             async def names():
                 async with Client(url) as client:
@@ -1802,5 +1804,6 @@ class TestHttpAddress:
                         raise
                     time.sleep(0.2)
         finally:
+            silent.cancel()
             p.terminate()
             p.wait(10)

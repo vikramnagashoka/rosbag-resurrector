@@ -84,7 +84,8 @@ topic is judged against its own typical interval; one with no steady rate
 gets a note instead of gaps, or a warning if it may have lost most of its
 messages, and one with no messages scores null.
 Issues come most severe first, with start_sec/end_sec from the bag's
-first message; pass ``topics`` to keep only those topics.
+first message; pass ``topics`` to keep only those topics and what holds
+for the whole bag.
 
 | Argument | Type | Default |
 |---|---|---|

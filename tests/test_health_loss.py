@@ -138,7 +138,7 @@ class TestLostAtRandom:
         r = report({"/a": lossy(jitter(every(100, 60)), 0.7)})
         (line,), (advice,) = r.issues_by_check(), r.recommendations
         assert either("100.0", "69.7") in line.message
-        assert "expect that rate in a contract" in advice and "--ignore-topic" in advice
+        assert "contract check --fail-on-violation" in advice and "--ignore-topic" in advice
 
     def test_a_contract_says_its_good_bag_may_not_be(self, tmp_path):
         """Would catch: a contract that asks for 30 Hz of a 100 Hz topic, without a word."""
@@ -146,6 +146,27 @@ class TestLostAtRandom:
         bag = write_bag(tmp_path / "good.mcap", [("/a", x, None) for x in t] + [("/b", x, None) for x in every(10, 60).tolist()])
         (note,) = infer_contract([bag]).notes
         assert note.startswith("/a lost many of its messages in good.mcap, or only publishes now and then")
+
+
+    @pytest.mark.parametrize("n, noted", [(3, True), (4, True), (9, True), (11, False)])
+    def test_a_contract_says_when_its_good_bag_lost_some(self, tmp_path, n, noted):
+        """Would catch: 75 Hz asked of a 100 Hz topic without a word, and a complete bag that then fails with
+        "above contract max". From a tenth lost on, or what the tolerance leaves room for."""
+        t = np.delete(every(100, 60), slice(n - 1, None, n) if n > 3 else np.random.default_rng(1).permutation(6000)[:2000])
+        bag = write_bag(tmp_path / "good.mcap", [("/a", x, None) for x in t.tolist()])
+        notes = [x for x in infer_contract([bag]).notes if "/a" in x]
+        assert len(notes) == noted, notes
+        assert not noted or re.match(r"/a lost about \d+% of its messages in good\.mcap \(see the bag's health\)", notes[0]), notes
+        assert infer_contract([bag], rate_tolerance=0).notes  # no room at all: any loss is worth a note
+
+    def test_a_clean_window_has_no_note(self, tmp_path):
+        """Would catch: "lost 0% of its messages, or it only publishes now and then" of ten complete seconds."""
+        t = jitter(every(100, 60))
+        t = np.concatenate([lossy(t[:4000], 0.8), t[4000:]])
+        bag = str(write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t.tolist()]))
+        clean, lost = (tools.call("topic_stats", {"bag": bag, "topic": "/a", "start": a, "end": a + 10}) for a in (45, 5))
+        assert clean["count"] == pytest.approx(1000, abs=1) and "rate_note" not in clean
+        assert "lost" in lost["rate_note"]
 
 
 def two_nodes(hz: float, other: float, phase_ms: float) -> np.ndarray:
@@ -274,11 +295,13 @@ class TestRateThatRose:
         t = np.concatenate([every(1, 60), every(n, 1, 60), every(1, 60, 61)])
         assert any("rose" in i.message for i in report({"/a": t}).issues) is rises
 
-    def test_a_second_message_close_to_the_first_is_not_a_rise(self):
-        """Would catch: a node that sends each message twice for a while told as 200 Hz."""
+    @pytest.mark.parametrize("extra, rises", [(1, True), (3, False)], ids=["each", "one in three"])
+    def test_a_second_message_close_to_the_first(self, extra, rises):
+        """Would catch: 1,000 messages too many in 10 s, without a word."""
         t = every(100, 60)
-        r = report({"/a": np.sort(np.concatenate([t, t[2000:3000] + 800_000]))})
-        assert not any("rose" in i.message for i in r.issues)
+        r = report({"/a": np.sort(np.concatenate([t, t[2000:3000:extra] + 800_000]))})
+        assert [i.message for i in r.issues] == [
+            "Message rate rose to 200.1Hz (usually ~100.0Hz) for 10.0s at 20.00s"] * rises
 
     def test_the_one_line_has_both_the_drop_and_the_rise(self):
         t = np.concatenate([every(50, 30), every(20, 5, 30), every(50, 20, 35), every(100, 5, 55), every(50, 20, 60)])

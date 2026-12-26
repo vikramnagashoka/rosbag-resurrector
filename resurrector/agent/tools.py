@@ -1861,7 +1861,8 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     gets a note instead of gaps, or a warning if it may have lost most of its
     messages, and one with no messages scores null.
     Issues come most severe first, with start_sec/end_sec from the bag's
-    first message; pass ``topics`` to keep only those topics.
+    first message; pass ``topics`` to keep only those topics and what holds
+    for the whole bag.
     """
     from resurrector.ingest.health_check import MISSING_FILE_ADVICE, naming
 
@@ -1874,8 +1875,8 @@ def health_check(bag: str, topics: list[str] | None = None) -> dict[str, Any]:
     issues, scores, recs = h["issues"], h["topic_scores"], h["recommendations"]
     if topics:
         wanted = set(topics)
-        issues = [i for i in issues if i["topic"] in wanted or wanted.intersection(i.get("topics", ()))
-                  or i["check"] == "missing_file"]
+        # What is said of the whole recording (a pause, a missing file) holds for these, too.
+        issues = [i for i in issues if (i["topic"] in wanted if i["topic"] else wanted.intersection(i.get("topics", wanted)))]
         # A line about several topics names the first ten: name the ones asked for.
         issues = [{**i, "message": naming(i["message"].partition(": ")[0],
                                           {t: v for t, v in i["topics"].items() if t in wanted})}
@@ -2106,7 +2107,7 @@ def topic_stats(bag: str, topic: str, fields: list[str] | None = None,
         gaps.update(largest_total=gap_count, largest_truncated=True,
                     largest_hint="The longest ones. A shorter start=/end= lists the ones in that time.")
     out["gaps"] = gaps
-    if steps and count > 1:
+    if steps and count > 1 and 1 + span / steps - count >= 0.5:  # some are missing in this window, too
         out["rate_note"] = lost_or_now_and_then(steps, count, span) + ". Compare with the publisher's rate."
     _note_failures(out, failures)
     _note_empty(out, empty)

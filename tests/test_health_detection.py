@@ -197,9 +197,11 @@ class TestWhatFailsAGate:
         assert len(self.errors(silent(every(50, 30), 0.1, 2))) == 1  # it was running: an outage
 
     def test_a_topic_that_never_reaches_the_rate_you_name(self):
-        """Would catch: a TypeError, as no interval was ever about the expected one."""
+        """Would catch: a TypeError, as no interval was ever about the expected one, or a
+        warning only, which `qc --fail-on-error` passes."""
         r = HealthChecker().run_all_checks({"/a": every(0.5, 40)}, None, T0, T0 + 40 * SEC, {"/a": 100.0})
-        assert len(r.errors) == 20 and "19 gaps, the longest 2.0s" in r.issues_by_check()[0].message
+        (issue,) = r.errors
+        assert issue.message == "Message rate dropped to 0.5Hz (expected ~100.0Hz) for 38000ms"
 
     def test_thresholds(self):
         ms = np.delete(every(1000, 20), slice(5000, 5005))
@@ -343,11 +345,15 @@ class TestSizes:
 
 def test_a_silence_shared_by_every_topic_is_the_recorder():
     """Would catch: a paused recorder told as N sensor faults, or one sensor's gap
-    called a clock jump."""
+    called a pause of the recorder."""
     a, b = every(100, 60), every(10, 60)
     shared = report({"/a": silent(a, 20, 30), "/b": silent(b, 20, 30)})
     (jump,) = [i for i in shared.issues if i.topic is None]
-    assert "Clock jump of 10.01s" in jump.message and "every topic is silent" in jump.message
+    assert jump.message == ("No topic has a message for 10.0s, from 19.99s on: the recording was paused or stalled, "
+                            "or the recorder's clock was set forward") and jump.severity is Severity.ERROR
+    # Told once, and no fault of a topic: it costs the bag its share of the 60 s.
+    assert {t: (s.score, s.issues) for t, s in shared.topic_scores.items()} == {"/a": (100, []), "/b": (100, [])}
+    assert shared.score == 83 and "that isn't a sensor" in shared.recommendations[0]
     alone = report({"/a": silent(a, 20, 30), "/b": b})
     assert [i for i in alone.issues if i.topic is None] == []
 
@@ -515,6 +521,18 @@ class TestTypicalTiming:
         got = {t: (np.median(ns), np.median(size)) for t, (ns, size) in parse_bag(bag).sampled_timing().items()}
         assert got == {"/a": (5_000_000.0, 12.0)}
 
+    def test_messages_recorded_out_of_order_across_chunks(self, tmp_path):
+        """Would catch: intervals of less than nothing in the sample of a topic that is in one chunk of
+        four, where a chunk's message is later than the one in the next."""
+        t = every(100, 60)
+        a = t + 1000
+        a[::2], a[1::2] = a[1::2].copy(), a[::2].copy()
+        messages = [m for x, late in zip(t.tolist(), a.tolist())
+                    for m in [("/b", x, None), ("/a", late, None), *[("/b", x + i * 10**6, None) for i in range(1, 7)]]]
+        bag = write_bag(tmp_path / "b.mcap", messages, chunk_size=60)
+        d, _ = parse_bag(bag).sampled_timing()["/a"]
+        assert len(d) > 900 and set(d.tolist()) == {10_000_000}
+
     def test_a_topic_that_starts_slow_is_judged_by_its_usual_rate(self, tmp_path):
         """Would catch: the first 1,024 intervals taken for the whole topic: a
         minute at 40 Hz, then 100 Hz, where 20 ms intervals went unseen."""
@@ -658,7 +676,7 @@ class TestOneLinePerTopicAndCheck:
             ("error", "/a"), ("error", "/b"), ("warning", "/late")]
         shown = self.lines({"/small": silent(silent(every(100, 60), 20, 30), 40, 40.1), "/b": b})
         assert [(sev, topic, check) for sev, topic, check, _ in shown] == [
-            ("error", "/small", "time_gaps"), ("error", "/b", "time_gaps"), ("warning", None, "timestamp_ordering")]
+            ("error", None, "timestamp_ordering"), ("warning", "/small", "time_gaps")]
 
     def test_counts_past_the_100_listed(self):
         t = every(100, 600)
@@ -837,7 +855,8 @@ class TestTimesThatCantBeRight:
         t = [0] * 1500 + every(100, 14).tolist()
         path = write_bag(tmp_path / "b.mcap", [("/a", x, None) for x in t], **FILES[kind])
         r = BagFrame(path).health_report()
-        assert [i.message for i in r.issues] == ["1500 messages have log time 0: the recorder had no clock yet"]
+        assert [i.message for i in r.issues if i.check_name != "checksums"] == [
+            "1500 messages have log time 0: the recorder had no clock yet"]
         start = float(re.search(r"--start ([\d.]+)", r.recommendations[0])[1])
         rest = BagFrame(path).time_slice(start, None)
         assert rest["/a"].message_count == 1400 and rest.health_report().score == 100

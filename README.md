@@ -382,12 +382,14 @@ Every bag and every topic gets a quality score (0-100), and every point off has 
 - **Dropped messages** — counted, single ones included, as a share of the topic: one point off the topic per percent missing, however long the recording. Catches the classic rosbag buffer overflow
 - **Time gaps** — two or more messages missing in a row, from sensor disconnects and recording interruptions. The 100 longest per topic are listed; the totals cover all of them
 - **Mostly lost, or only now and then** — intervals that are multiples of a shorter one, such as 10, 30 and 20 ms. A 100 Hz topic that lost most of its messages leaves these, and so does a detector that runs at 100 Hz and publishes when it sees something. The report says it is one of the two, with the rate and the share lost that it would be. A warning, and the score stays as it is
-- **Rate changes** — a stretch where a topic published a quarter more slowly than usual, or a third faster
+- **Rate changes** — half a second or more in which a topic published a quarter more slowly than usual, or a third faster
+- **Pauses of the whole recording** — a second or more, and a hundred intervals of the fastest topic, without a message on any topic: the recording was paused or stalled, or its clock was set. Told once for the bag and not as a gap of each topic
 - **Out-of-order timestamps** — a log time that steps back in the file, or a `header.stamp` that steps back (types that start with a `std_msgs/Header`), by more than 1 ms
 - **Stuck and missing stamps** — a `header.stamp` that stands still for a second or more while messages keep coming, or that isn't set on some of them
 - **Partial topics** — topics that start late, end early or recorded no messages
 - **Missing files** — a file of a split recording that its `metadata.yaml` lists and that isn't in the folder
 - **Message size anomalies** — sudden changes indicating corruption or config changes
+- **No checksums** — a note when the file has none, as `ros2 bag record` writes it by default: a value changed by damage can't be told from a real one there
 
 ```python
 report = bf.health_report()
@@ -406,11 +408,29 @@ for issue in report.issues:
 # /tf Recorded no messages
 ```
 
-"Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses, a `/tf` with many publishers) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
+"Expected" is the topic's own typical interval, and messages that only came late, in a burst, don't count as missing. Topics with under 10 messages, topics with no steady rate (`/rosout`, button presses) and latched ones (`/tf_static`, `/map`, `/robot_description`) aren't checked for rate or gaps. The report names those it can't judge, and why, except the latched ones.
 
-Some losses can't be told from a healthy topic by its times alone: every second message gone, all the way through, looks like half the rate; every third gone looks like two nodes on one topic; and random loss on a topic whose intervals vary by about 20%, or that has under 15 messages left, can look like one without a steady rate. A contract knows the rate and finds them all: `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others.
+Several nodes on one topic, as on `/tf`, are judged together. A silence of all of them is told, and so is one of two or three that stops. Of four or more, one that stops may not show, and the report says that. Two nodes at one rate can look like one node of which every third message is missing: then a warning names both, and the score stays as it is.
 
-Missing messages are an **error** when a topic is silent for a second or more (and at least five of its intervals) or lost a fifth of its messages, and a warning otherwise: five lost messages of a 1 kHz IMU are 6 ms. A log time that can't be right is an error too: 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, or the same for every message, and so is a missing file of a split recording; that one takes nothing off the score, which is that of the file alone. `resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
+Some faults can't be told from a healthy topic by its times alone:
+
+- Every second message gone, all the way through, looks like half the rate.
+- Random loss of 60% or more, on a topic whose intervals vary by 15% or more or that has only a few dozen messages left, can look like a topic without a steady rate.
+- A rate that changes for some seconds may not show on a topic whose intervals vary by 20% or more.
+
+A contract knows the rate, and tells when a topic's average is off by more than 20% (`--rate-tolerance` of `contract init`): `resurrector contract init good_run.mcap`, then `resurrector contract check` on the others. `contract init` says so when the good run itself lost messages.
+
+What is an **error**, and what a warning:
+
+| Finding | Error | Warning |
+|---|---|---|
+| A topic is silent, or slower | A second or more between messages, and at least five of its intervals | Shorter, or slower than usual for most of the recording |
+| Messages missing | A fifth of the topic | Fewer. Five lost messages of a 1 kHz IMU are 6 ms |
+| The whole recording pauses | Messages are missing. It takes up to 20 points off the bag's score, and none off a topic's | The messages came late and are all there |
+| Log times | 0 (recorded with `use_sim_time` before the first `/clock`), a month or more from the rest of the bag, the same for every message, or a step back of 100 ms or more | A smaller step back |
+| A file of a split recording is missing | Always. The score is that of the files that are there | |
+
+`resurrector qc --fail-on-error` fails on errors only. A topic that publishes only on events, such as contacts, or detections that come for a second or more and then stop, has silences that look like gaps: leave it out with `--ignore-topic /contact` (repeatable, on `health` and `qc`) or `HealthConfig(ignore_topics=["/contact"])`. `resurrector health` and `qc` print one line per topic and check, with the number of gaps, the longest and the total missing (`report.issues_by_check()` in Python); `report.issues` and `--json` list each one, errors first.
 
 **Configurable thresholds** — every robot is different. Tune thresholds for your platform:
 
@@ -1115,6 +1135,7 @@ npm install && npm run build
 | test_sync | All 3 sync methods |
 | test_health | Health checks, recommendations, caching |
 | test_health_config | Configurable thresholds, edge cases |
+| test_health_loss, test_health_patterns | Lost messages, several nodes on a topic, rate changes, pauses of the whole recording |
 | test_export | All export formats, downsampling |
 | test_topic_groups | Topic classification, custom patterns |
 | test_compressed_image | CompressedImage CDR parsing, decoding, iter_images |

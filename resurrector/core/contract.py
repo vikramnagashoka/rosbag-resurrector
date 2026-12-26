@@ -258,6 +258,16 @@ def _rate_while_sending(parser: MCAPParser, topic: TopicInfo) -> float:
     return 1e9 / float(d.mean()) if len(d) and d.mean() > 0 else 0.0
 
 
+def _lost_shares(path: Path) -> dict[str, float]:
+    """What share of its messages each topic that lost some is missing, by the bag's
+    health. That reads all of the bag, so a damaged one is an error here."""
+    from resurrector.core.bag_frame import BagFrame
+
+    results = {t: r.details for t, th in BagFrame(path).health_report().topic_scores.items() for r in th.results
+               if r.check_name == "time_gaps" and r.details.get("missing")}
+    return {t: d["missing"] / (d["missing"] + d["messages"]) for t, d in results.items()}
+
+
 def most_have_a_typical_rate(recordings: list[TopicInfo]) -> bool:
     """Whether to compare the rates of one topic across bags. More than half
     of ``recordings`` decide, so one bag where a camera sent four frames is
@@ -297,9 +307,11 @@ def infer_contract(
     per_bag_frames: list[set[str]] = []
     left_out: dict[str, None] = {}
     lossy: dict[str, str] = {}
+    lost: dict[str, tuple[float, str]] = {}  # (share, bag)
     for p in paths:
         parser = parse_bag(p)
-        parser.read_through()
+        for t, share in _lost_shares(p).items():
+            lost[t] = max(lost.get(t, (0.0, "")), (share, p.name))
         per_bag_topics.append({
             ti.name: (ti.types, hz := typical_rate_hz(ti), _rate_while_sending(parser, ti) if hz else 0.0)
             for ti in parser.get_metadata().topics if ti.message_count > 0
@@ -325,9 +337,10 @@ def infer_contract(
         )
         if all(rates):
             lo, hi = min(rates), max(rates)
+            silent = False
             sending, slow, bag = max((d[name][2], d[name][1], p.name) for d, p in zip(per_bag_topics, paths))
             if sending > hi * (1 + rate_tolerance):
-                hi = sending
+                hi, silent = sending, True
                 notes.append(f"{name} has silences in {bag}: {rate_text(slow)} Hz over the bag, {rate_text(sending)} Hz "
                              f"without them. Its range takes in both; raise its rate_hz min for such a bag to fail.")
             tc.min_rate_hz = max(0.0, lo * (1 - rate_tolerance))
@@ -336,6 +349,12 @@ def infer_contract(
             notes.append(f"{name} lost many of its messages in {lossy[name]}, or only publishes now and then (see the "
                          f"bag's health). Its range is that of what was recorded: if messages were lost, leave the bag "
                          f"out, or raise the range to the rate the topic is sent at.")
+        # With that much lost, a bag with every message may be above the range.
+        elif all(rates) and not silent and name in lost and (share := lost[name][0]) >= min(
+                0.1, rate_tolerance / (1 + rate_tolerance)):
+            notes.append(f"{name} lost about {share:.0%} of its messages in {lost[name][1]} (see the bag's health). Its range "
+                         f"is that of what was recorded: leave the bag out, or raise the range to the rate the topic is "
+                         f"sent at.")
         topics[name] = tc
 
     return Contract(version=1, topics=topics, tf_frames=sorted(set.intersection(*per_bag_frames)), notes=notes)
