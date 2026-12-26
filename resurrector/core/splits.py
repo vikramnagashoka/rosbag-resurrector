@@ -180,6 +180,7 @@ def split_export(
             manifest, skipped = _split_export_time(
                 bag_frame, topics, folder, split, windows, format=format, name=output.name, sync=sync,
                 sync_method=sync_method, downsample_hz=downsample_hz, task=task, action_topics=action_topics,
+                about=about,
             )
         else:
             manifest, skipped = _split_export_random(
@@ -187,7 +188,7 @@ def split_export(
                 format=format, sync=sync, sync_method=sync_method, downsample_hz=downsample_hz,
             )
         about["skipped_topics"] = skipped
-        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
+        about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         _write_manifest(folder, manifest)
     logger.info("%s-split export to %s: %d splits", strategy.capitalize(), output, len(split))
     return output

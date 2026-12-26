@@ -814,8 +814,8 @@ class Exporter:
         Returns:
             ``Path`` to ``output_dir``. Its ``.resurrector-export.json``
             (:func:`~resurrector.core.output_folder.read_listing`) lists the
-            files written and, as ``skipped_topics``, the topics with no
-            messages to write.
+            files written and, as ``skipped_topics``, the topics with
+            nothing to write and why.
 
         Raises:
             EarlierExportError: ``output_dir`` holds an export of another
@@ -874,9 +874,9 @@ class Exporter:
             output_path, export_names(topics, format, settings["sync"]), overwrite=overwrite,
             about=about, alone=format == "lerobot",
         ) as folder:
-            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, **settings)
+            empty = self._write(bag_frame, topics, format, folder, name=output_path.name, about=about, **settings)
             about["skipped_topics"] = skipped_topics(empty)
-            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format)
+            about["fields_left_out"] = left_out_of([(bag_frame, topics)], format, about)
         return output_path
 
     def _write(
@@ -896,23 +896,27 @@ class Exporter:
         sync_anchor: str | None = None,
         sync_boundary: str = "null",
         split: str = "train",
-    ) -> list[str]:
+        about: dict | None = None,
+    ) -> dict[str, str]:
         """Write one export's files into ``folder``, which exists and is
         empty. The caller has checked the arguments (:func:`check_export`)
         and moves the files to the folder called ``name``. Returns the
-        topics left out because they have no messages."""
+        topics left out, each with the reason. ``about``, the export's
+        listing, gets the fields the format has no place for."""
         if format == "lerobot":
             # LeRobot needs every topic in one uniform-grid episode and
             # writes through its own API, so it can't use the per-topic
             # chunk dispatch below. ``sync`` is implied by the grid.
             from resurrector.core.lerobot_export import DEFAULT_FPS, write_lerobot
-            write_lerobot(
+            written = write_lerobot(
                 [(bag_frame, topics)], folder, name=name,
                 fps=check_fps(downsample_hz or DEFAULT_FPS),
                 task=task or bag_frame.path.stem,
                 action_topics=action_topics,
             )
-            return topics_without_messages(bag_frame, topics)
+            if about is not None:
+                written.list_in(about)
+            return {**topics_without_messages(bag_frame, topics), **written.no_numbers.get(0, {})}
         sync = sync and len(topics) > 1
         if format == "rlds":
             from resurrector.core.rlds_export import export_rlds
@@ -933,7 +937,7 @@ class Exporter:
 
         from resurrector.core.sync import views_of
 
-        empty = []
+        empty = {}
         names = safe_names(topics, files=True)
         for topic, view in views_of(bag_frame, topics).items():
             chunks = nonempty_chunks(topic_chunks(view, downsample_hz))
@@ -944,7 +948,7 @@ class Exporter:
                     "Topic '%s' has no messages in the exported range; "
                     "no file written for it", topic,
                 )
-                empty.append(topic)
+                empty[topic] = NO_MESSAGES
                 continue
             self._stream_dataframe_chunks(chunks, format, folder, names[topic])
         if len(empty) == len(topics):
@@ -1375,14 +1379,14 @@ def listed_prefixes(listing: dict) -> dict[str, str]:
     """``{topic: the start of its columns}`` for an export whose topics share
     a table, if two of them would have had the same."""
     if listing.get("tables") or listing.get("format") == "lerobot":
-        return {}
+        return listing.get("prefixes", {})
     return {t: f"{name}__" for t, name in renamed(listing.get("topics", [])).items()}
 
 
-def left_out_of(bags: Iterable[tuple], format: str) -> dict[str, dict[str, str]]:
+def left_out_of(bags: Iterable[tuple], format: str, about: dict) -> dict[str, dict[str, str]]:
     """``{topic: its fields_left_out}`` over ``(bag, topics)`` pairs, for an
-    export's listing."""
-    found: dict[str, dict[str, str]] = {}
+    export's listing, and those the format's own writer put into ``about``."""
+    found: dict[str, dict[str, str]] = about.get("fields_left_out", {})
     for bf, topics in bags:
         for topic in topics:
             if fields := fields_left_out(bf[topic], format):
@@ -1429,14 +1433,32 @@ def _about(format: str, topics: Sequence[str], parts: list[tuple[str | Path, int
     return about
 
 
-def topics_without_messages(bag_frame, topics: Sequence[str]) -> list[str]:
-    return [t for t in topics if not bag_frame[t].message_count]
+NO_MESSAGES = "no messages"
 
 
-def skipped_topics(empty: Iterable[str], **where) -> list[dict[str, str]]:
+def topics_without_messages(bag_frame, topics: Sequence[str]) -> dict[str, str]:
+    return {t: NO_MESSAGES for t in topics if not bag_frame[t].message_count}
+
+
+def skipped_topics(empty: Iterable[str] | Mapping[str, str], **where) -> list[dict[str, str]]:
     """How an export's listing and results name the topics it has no data
-    for; ``where`` is the bag or split of an export with several."""
-    return [{"topic": t, "reason": "no messages", **where} for t in empty]
+    for, given with the reasons or as those without messages; ``where`` is the
+    bag or split of an export with several."""
+    reasons = empty if isinstance(empty, Mapping) else dict.fromkeys(empty, NO_MESSAGES)
+    return [{"topic": t, "reason": reason, **where} for t, reason in reasons.items()]
+
+
+def skipped_by_bag(episodes: Sequence[tuple], others: Mapping[int, Mapping[str, str]] = {}) -> list[dict[str, str]]:
+    """:func:`skipped_topics` of an export of ``(bag, topics)`` pairs.
+    ``others`` are topics left out though they have messages, by the pair's place."""
+    from resurrector.core.cross_bag import unique_labels
+
+    names = unique_labels([bag_label(bf) for bf, _ in episodes], extension=True)  # run_a/run.mcap, run_b/run.mcap
+    return [
+        entry for i, (bf, topics) in enumerate(episodes)
+        for entry in skipped_topics({**topics_without_messages(bf, topics), **others.get(i, {})},
+                                    **({"bag": names[i]} if len(episodes) > 1 else {}))
+    ]
 
 
 def bag_topic_names(bag_frame) -> list[str]:
@@ -1504,16 +1526,18 @@ def check_numpy_cap(
             )
 
 
-def topic_chunks(view, downsample_hz: float | None) -> Iterator:
+def topic_chunks(view, downsample_hz: float | None, others: Mapping[str, str] = {}) -> Iterator:
     """One topic's export rows in chunks of up to ``CHUNK_SIZE``,
-    downsampled as one stream when ``downsample_hz`` is set."""
+    downsampled as one stream when ``downsample_hz`` is set. ``others`` are
+    the table's columns that the format has no place for, as the caller finds
+    them, for the warning about what is left out."""
     from resurrector.core.transforms import iter_downsample_temporal
 
-    chunks = _then_warn(view.iter_chunks(CHUNK_SIZE), [view])
+    chunks = _then_warn(view.iter_chunks(CHUNK_SIZE), [view], others)
     return iter_downsample_temporal(chunks, downsample_hz) if downsample_hz else chunks
 
 
-def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
+def _then_warn(chunks: Iterable, views: Iterable, others: Mapping[str, str] = {}) -> Iterator:
     """``chunks``, then :func:`warn_left_out_of_export`: any message can hold
     a list too long for the table, so it's known once they are read."""
     from resurrector.core.bag_frame import _WARNED_LEFT_OUT
@@ -1524,7 +1548,7 @@ def _then_warn(chunks: Iterable, views: Iterable) -> Iterator:
     try:
         yield from chunks
     finally:
-        warn_left_out_of_export(views)
+        warn_left_out_of_export(views, others)
 
 
 def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> dict[str, str]:
@@ -1545,12 +1569,12 @@ def fields_left_out(view, format: str | None = None, *, scan: bool = True) -> di
 _WARNED: set[tuple] = set()  # (topic, its fields left out) warn_left_out_of_export has named
 
 
-def warn_left_out_of_export(views: Iterable) -> None:
-    """Log one warning per topic naming its :func:`fields_left_out` and
-    what gets them. Once for all the bags of a dataset that leave out the
-    same fields, or 100 bags would say it 100 times."""
+def warn_left_out_of_export(views: Iterable, others: Mapping[str, str] = {}) -> None:
+    """Log one warning per topic naming its :func:`fields_left_out`, and
+    ``others``, and what gets them. Once for all the bags of a dataset that
+    leave out the same fields, or 100 bags would say it 100 times."""
     for view in views:
-        fields = fields_left_out(view, scan=False)
+        fields = {**others, **fields_left_out(view, scan=False)}
         key = (view.name, view.message_type, *fields)
         if not fields or key in _WARNED:
             continue

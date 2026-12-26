@@ -36,7 +36,8 @@ _CARD = "README.md"
 NOT_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 _KINDS = {"files": dict, "tables": dict, "fields_left_out": dict, "settings": dict, "beside": list, "bags": list,
-          "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list, "format": str}
+          "topics": list, "fingerprints": list, "windows": list, "splits": list, "skipped_topics": list, "format": str,
+          "prefixes": dict}
 
 
 def read_json(path: Path) -> Any:

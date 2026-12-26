@@ -512,7 +512,7 @@ class DatasetManager:
         Returns:
             ``Path`` to the version's output directory. Its
             ``.resurrector-export.json`` lists the files written and, as
-            ``skipped_topics``, the topics a bag has no messages on.
+            ``skipped_topics``, the topics a bag has nothing to write of.
 
         Raises:
             DatasetNotFoundError: The dataset or version doesn't exist
@@ -602,13 +602,13 @@ class DatasetManager:
             earlier=_files_of_an_older_export(output_path, recorded), about=about,
         ) as folder:
             about["skipped_topics"], no_data = self._write_version_data(
-                config, metadata, dataset_name, version, episodes, folders, folder, on_bag,
+                config, metadata, dataset_name, version, episodes, folders, folder, on_bag, about,
             )
             about["tables"] = {
                 f: t for name, (_, chosen) in zip(folders, episodes)
                 for f, t in export_tables(chosen, export_format, synced, name).items()
             } if folders else export_tables(topics, export_format, synced)
-            about["fields_left_out"] = left_out_of(episodes, export_format)
+            about["fields_left_out"] = left_out_of(episodes, export_format, about)
             manifest = {
                 f.relative_to(folder).as_posix(): _file_sha256(f)
                 for f in sorted(folder.rglob("*")) if f.is_file()
@@ -646,23 +646,15 @@ class DatasetManager:
         folders: list[str] | None,
         output_path: Path,
         on_bag: Callable[[int, int, str], None] | None,
+        about: dict[str, Any],
     ) -> tuple[list[dict[str, str]], list[int]]:
         """Write a version's data files into the empty folder ``output_path``
         (see :meth:`export_version` for the layout). Returns the topics with
-        no messages, bag by bag, and the numbers of the bags skipped because
-        they have none on any topic."""
-        from resurrector.core.cross_bag import unique_labels
+        no data, bag by bag, and the numbers of the bags skipped because
+        they have no messages on any topic. ``about`` as in
+        :meth:`Exporter._write`."""
         from resurrector.core.exceptions import EmptyExportError
-        from resurrector.core.export import Exporter, skipped_topics, topics_without_messages
-
-        names = unique_labels([bf.path for bf, _ in episodes], extension=True)  # run_a/run.mcap, run_b/run.mcap
-
-        def skipped(i: int, empty: list[str]) -> list[dict[str, str]]:
-            return skipped_topics(empty, **({"bag": names[i]} if len(episodes) > 1 else {}))
-
-        def without_messages() -> list[dict[str, str]]:
-            return [s for i, (bf, topics) in enumerate(episodes)
-                    for s in skipped(i, topics_without_messages(bf, topics))]
+        from resurrector.core.export import NO_MESSAGES, Exporter, skipped_by_bag
 
         export_format = config.get("export_format", "parquet")
         action_topics = config.get("action_topics") or []
@@ -690,39 +682,39 @@ class DatasetManager:
                 robot_type=metadata.get("robot_type") or None,
                 on_bag=on_bag,
             )
-            return without_messages(), written.skipped
+            written.list_in(about)
+            return skipped_by_bag(episodes, written.no_numbers), written.skipped
         if export_format == "rlds":
             from resurrector.core.rlds_export import export_rlds
 
             no_data = export_rlds(
                 episodes, output_path, sync=synced, task=task, action_topics=action_topics,
                 on_bag=on_bag, sync_boundary=_boundary(sync_cfg, episodes), **settings)
-            return without_messages(), no_data
+            return skipped_by_bag(episodes), no_data
 
         # One directory per bag: exported into one directory, every bag
         # wrote the same file names and only the last bag's data survived.
         empty: dict[int, EmptyExportError] = {}
-        left_out = []
+        left_out: dict[int, dict[str, str]] = {}
         for i, (bf, topics) in enumerate(episodes):
             if on_bag:
                 on_bag(i + 1, len(episodes), bf.path.name)
             folder = output_path / folders[i] if folders else output_path
             folder.mkdir(exist_ok=True)
             try:
-                left_out += skipped(
-                    i, Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
-                                         sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings))
+                left_out[i] = Exporter()._write(bf, topics, export_format, folder, name=version, sync=synced,
+                                                sync_boundary=_boundary(sync_cfg, [(bf, topics)]), **settings)
             except EmptyExportError as e:
                 if len(episodes) == 1:
                     raise
                 folder.rmdir()
                 logger.warning("%s Skipping that bag.", e)
                 empty[i] = e
-                left_out += skipped(i, topics)
+                left_out[i] = dict.fromkeys(topics, NO_MESSAGES)
         if empty and len(empty) == len(episodes):
             topics = sorted({t for e in empty.values() for t in e.topics})
             raise EmptyExportError(topics, f"any of the {len(episodes)} bags")
-        return left_out, list(empty)
+        return skipped_by_bag(episodes, left_out), list(empty)
 
     def _store_manifest(self, version_id: int, manifest: dict[str, str]) -> None:
         """Keep the manifest in the index too. The index may be open in

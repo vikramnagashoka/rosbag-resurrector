@@ -263,7 +263,8 @@ def generate_dataset_readme(
             lines.append(f"| `{f}` |{topic} `{manifest.get(f, '?')[:12]}...` |")
         lines.append("")
     if prefixes := listed_prefixes(listing or {}):
-        lines.extend(["The synced table's columns start with their topic's name. Here:", ""])
+        what = "The names in a frame" if is_lerobot else "The synced table's columns"
+        lines.extend([f"{what} start with their topic's name. Here:", ""])
         lines.extend([f"- `{topic}`: `{prefix}`" for topic, prefix in prefixes.items()] + [""])
 
     # Quick start code snippet

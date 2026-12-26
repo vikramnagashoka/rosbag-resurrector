@@ -26,8 +26,8 @@ Our job is the mapping from a bag to LeRobot frames:
   while its topic keeps publishing is held at its last value, also
   logged; one missing from some samples in between keeps its previous
   value, as the as-of join does.
-- ``observation.state`` = numeric fields of non-image topics (minus header
-  stamps), ``action`` = numeric fields of ``action_topics`` if given, and
+- ``observation.state`` = numeric fields of non-image topics (minus the
+  message header), ``action`` = numeric fields of ``action_topics`` if given, and
   ``observation.images.<topic>`` = one video stream per image topic
   (names that would clash, ``/cam/a`` and ``/cam_a``, are told apart).
 
@@ -66,7 +66,7 @@ from resurrector.core.exceptions import (  # noqa: F401  (re-exported)
     MissingExtraError,
 )
 from resurrector.core.streaming import concat_chunks, quietly
-from resurrector.core.topic_names import safe_names
+from resurrector.core.topic_names import renamed, safe_names
 
 if TYPE_CHECKING:
     from resurrector.core.bag_frame import BagFrame, TopicView
@@ -107,13 +107,12 @@ def __getattr__(name: str):
 
 DEFAULT_FPS = 30
 
-# Fields that are bookkeeping, not signal. Header stamps duplicate the
-# timeline; image geometry fields are constant per camera.
-_SKIP_SUFFIXES = (
-    "header.stamp_sec", "header.stamp_nsec", "data_length",
-)
-_NUMERIC = (pl.Float32, pl.Float64, pl.Int8, pl.Int16, pl.Int32, pl.Int64,
-            pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Boolean)
+# A message's header is bookkeeping, not signal: every frame has a time, and
+# the frame name is text. README says so, so nothing names it as left out.
+_HEADER = ("header.stamp_sec", "header.stamp_nsec", "header.frame_id")
+
+# What a stamp cut to whole nanoseconds or microseconds can be early by.
+_STAMP_ROUNDING_NS = 1_000
 
 
 class _LastResort(logging.Handler):
@@ -221,16 +220,29 @@ class LeRobotExportResult:
     action_names: list[str] = field(default_factory=list)
     camera_keys: list[str] = field(default_factory=list)
     skipped: list[int] = field(default_factory=list)  # places in ``bags`` of those with no messages
+    no_numbers: dict[int, dict[str, str]] = field(default_factory=dict)  # {such a place: {topic left out: why}}
+    left_out: dict[str, dict[str, str]] = field(default_factory=dict)  # {topic: {field no frame has: what it holds}}
+    renamed: dict[str, str] = field(default_factory=dict)  # {topic: start of its names}, if two would have shared one
+
+    def list_in(self, about: dict) -> None:
+        """Put into an export's listing what only LeRobot leaves out or renames."""
+        for topic, fields in self.left_out.items():
+            about.setdefault("fields_left_out", {}).setdefault(topic, {}).update(fields)
+        if self.renamed:
+            about["prefixes"] = self.renamed
 
 
 # ----------------------------------------------------------------- helpers
 
 def build_grid(start_ns: int, end_ns: int, fps: int) -> np.ndarray:
-    """Uniform int64 timestamps from ``start_ns`` to ``end_ns`` at ``fps``."""
+    """Uniform int64 timestamps from ``start_ns`` to ``end_ns`` at ``fps``.
+
+    A 30 fps camera's 90th stamp is 2,966,666,666.67 ns after its first. Cut
+    to 666, it is before the grid's 667, and still that grid point's frame."""
     if end_ns < start_ns:
         return np.empty(0, dtype=np.int64)
     step = 1e9 / fps
-    n = int((end_ns - start_ns) // step) + 1
+    n = int((end_ns - start_ns + _STAMP_ROUNDING_NS) // step) + 1
     return start_ns + np.round(np.arange(n) * step).astype(np.int64)
 
 
@@ -239,9 +251,19 @@ def numeric_columns(schema: pl.Schema) -> list[str]:
     return [
         name for name, dtype in schema.items()
         if name != "timestamp_ns"
-        and dtype in _NUMERIC
-        and not name.endswith(_SKIP_SUFFIXES)
+        and (dtype.is_numeric() or dtype == pl.Boolean)
+        and not name.endswith(_HEADER)
     ]
+
+
+def other_columns(schema: pl.Schema) -> dict[str, str]:
+    """``{column: what it holds}`` for the data in a topic chunk that a frame
+    has no place for."""
+    known = {"timestamp_ns", *numeric_columns(schema)}
+    return {
+        name: "text" if dtype == pl.String else str(dtype) for name, dtype in schema.items()
+        if name not in known and dtype != pl.Null and not name.endswith(_HEADER)
+    }
 
 
 def asof_on_grid(
@@ -396,19 +418,27 @@ class _Span:
     last: int
     count: int
     useful: bool  # has a camera image or a numeric field
+    left_out: dict[str, str]  # its :func:`other_columns`, unless it isn't useful
 
 
 def _span(view: "TopicView") -> _Span | None:
     """``view``'s span, or None if it has no messages."""
+    from resurrector.core.export import topic_chunks
+
     first = last = None
     count, useful = 0, view.is_image_topic
+    others: dict[str, str] = {}
+    left_out: dict[str, str] = {}
     if view.is_image_topic:
         parts = ((m.timestamp_ns, m.timestamp_ns, 1) for m in view.iter_messages())
     else:
         def scan():
             nonlocal useful
-            for chunk in view.iter_chunks():
+            for chunk in topic_chunks(view, None, left_out):
                 useful = useful or bool(numeric_columns(chunk.schema))
+                others.update(other_columns(chunk.schema))
+                if useful:  # else all of the topic is left out, and said to be
+                    left_out.update(others)
                 ts = chunk["timestamp_ns"]
                 yield int(ts.min()), int(ts.max()), len(ts)
         parts = scan()
@@ -416,7 +446,7 @@ def _span(view: "TopicView") -> _Span | None:
         first = lo if first is None else min(first, lo)
         last = hi if last is None else max(last, hi)
         count += n
-    return None if first is None else _Span(view.name, first, last, count, useful)
+    return None if first is None else _Span(view.name, first, last, count, useful, left_out)
 
 
 # An episode that covers less of the topics' time than this gets a warning
@@ -472,16 +502,22 @@ def _start_method_is_fork() -> bool:
     return (method or multiprocessing.get_all_start_methods()[0]) == "fork"
 
 
+def _camera_name(topic: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", topic.strip("/"))
+
+
 def _camera_keys(topics: Sequence[str]) -> dict[str, str]:
     """Each camera topic's feature key, no two the same."""
-    names = safe_names(
-        topics, files=True, flatten=lambda t: re.sub(r"[^A-Za-z0-9_]+", "_", t.strip("/")),
-    )
-    return {t: f"observation.images.{name}" for t, name in names.items()}
+    return {t: f"observation.images.{name}" for t, name in safe_names(topics, files=True, flatten=_camera_name).items()}
 
 
-def _label(topic: str, col: str) -> str:
-    return f"{topic.strip('/')}/{col}"
+def _label(topic: str) -> str:
+    return topic.strip("/")
+
+
+def _labels(topics: Sequence[str]) -> dict[str, str]:
+    """What each topic's names in the state and the action start with, no two the same."""
+    return {t: f"{name}/" for t, name in safe_names(topics, flatten=_label).items()}
 
 
 # --------------------------------------------------------------- episodes
@@ -494,11 +530,15 @@ class _Episode:
     state_names: list[str]
     action_names: list[str]
     image_views: list["TopicView"]
-    rounded: list[str] = field(default_factory=list)  # whole numbers float32 can't hold
+    labels: dict[str, str] = field(default_factory=dict)      # see _labels
+    rounded: list[str] = field(default_factory=list)          # fields float32 has too few digits for
+    no_numbers: dict[str, str] = field(default_factory=dict)  # {topic left out though it has messages: why}
+    left_out: dict[str, dict[str, str]] = field(default_factory=dict)  # by topic, see _Span
 
 
 def _resample_topics(
-    bf: "BagFrame", topics: Sequence[str], grid: np.ndarray, rounded: list[str] | None = None,
+    bf: "BagFrame", topics: Sequence[str], grid: np.ndarray, labels: dict[str, str] | None = None,
+    rounded: list[str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Every numeric field of each topic on ``grid``, as float32 columns.
 
@@ -509,16 +549,16 @@ def _resample_topics(
     holds the field's previous value or, before its first value, its
     first value, with a warning naming the frames filled that way: NaN
     would make LeRobot's statistics for the field NaN. Fields with no
-    value at any frame are dropped. Those with whole numbers that float32
-    rounds are added to ``rounded``.
+    value at any frame are dropped. Those :func:`_float32_rounds` are added
+    to ``rounded``.
     """
-    from resurrector.core.export import topic_chunks
     from resurrector.core.sync import views_of
 
+    labels = labels or _labels(topics)
     blocks: list[np.ndarray] = []
     names: list[str] = []
     for topic, view in views_of(bf, topics).items():
-        chunks = quietly(topic_chunks(view, None))  # as above, _span did
+        chunks = quietly(view.iter_chunks())  # as above, _span did
         first = next(chunks, None)
         if first is None:
             continue
@@ -556,9 +596,9 @@ def _resample_topics(
             )
         df = df.fill_null(strategy="forward").fill_null(strategy="backward")
         if rounded is not None:
-            rounded += [_label(topic, c) for c in df.columns if df[c].dtype.is_integer() and _float32_rounds(df[c])]
+            rounded += [labels[topic] + c for c in df.columns if _float32_rounds(df[c])]
         blocks.append(df.cast(pl.Float32).to_numpy())
-        names.extend(_label(topic, c) for c in df.columns)
+        names.extend(labels[topic] + c for c in df.columns)
     if not blocks:
         return np.zeros((len(grid), 0), dtype=np.float32), []
     return np.concatenate(blocks, axis=1).astype(np.float32), names
@@ -573,11 +613,28 @@ def _not_finite(ep: _Episode) -> list[str]:
 
 
 def _float32_rounds(values: pl.Series) -> bool:
-    """Whether float32 changes any of these integers: it holds one exactly
-    if what is left after dividing out the twos is under 2**24."""
-    v = values.unique().to_numpy()
-    v = v[v != 0]
-    return bool((np.abs(v // (v & -v)) >= 2**24).any())
+    """Whether float32 loses something of these numbers that matters.
+
+    Any whole number it doesn't hold exactly does: more than 24 bits are left
+    after dividing out the twos. A float64 does where float32's step is over
+    1% of what the values change by, frame to frame: 0.4 m for a latitude,
+    128 s for a Unix time. The change is the 90th percentile, not to count
+    the noise of a robot that mostly stands still, and below 8, where the step
+    is under a millionth, noise is all that is lost.
+    """
+    if values.dtype.is_integer():
+        v = values.unique().to_numpy()
+        v = v[v != 0]
+        return bool((np.abs(v // (v & -v)) >= 2**24).any())
+    if values.dtype != pl.Float64:
+        return False
+    v = values.to_numpy()
+    v = v[np.abs(v) <= np.finfo(np.float32).max]  # not NaN either
+    changes = np.abs(np.diff(v))
+    changes = changes[changes > 0]
+    if not changes.size or (largest := np.abs(v).max()) < 8:
+        return False
+    return bool(np.spacing(np.float32(largest)) > np.quantile(changes, 0.9) / 100)
 
 
 def _match_field_order(ep: _Episode, names: tuple[list[str], list[str]]) -> _Episode:
@@ -638,6 +695,7 @@ def _plan_episode(
     if not any(spans.values()):
         # A time split skips such a window, a dataset version such a bag.
         raise EmptyExportError(list(dict.fromkeys([*topics, *action_topics])), bag_label(bf))
+    no_numbers = {t: "no numeric fields" for t, s in spans.items() if s is not None and not s.useful}
     for t, span in spans.items():
         if span is None:
             logger.warning("Topic %s has no messages in the exported range, so it is not in the dataset", t)
@@ -652,18 +710,21 @@ def _plan_episode(
 
     grid = build_grid(*_grid_bounds(bf, list(spans.values())), fps)
 
+    # Of every topic asked for, so that each bag's names are the same.
+    labels = _labels([t for t in [*topics, *action_topics] if t in action_topics or not bf[t].is_image_topic])
     rounded: list[str] = []
-    state, state_names = _resample_topics(bf, state_topics, grid, rounded)
+    state, state_names = _resample_topics(bf, state_topics, grid, labels, rounded)
     action, action_names = (None, [])
     if act_topics:
-        action, action_names = _resample_topics(bf, act_topics, grid, rounded)
+        action, action_names = _resample_topics(bf, act_topics, grid, labels, rounded)
     if state.shape[1] == 0 and not image_views:
         raise ValueError(
             f"Only the action topics ({', '.join(act_topics)}) have numbers to export, and a LeRobot dataset needs "
             f"an observation too. Add the topics to observe (-t, topics=[...])."
             if action_names else "No numeric or image data in the selected topics"
         )
-    return _Episode(grid, state, action, state_names, action_names, image_views, rounded)
+    return _Episode(grid, state, action, state_names, action_names, image_views, labels, rounded, no_numbers,
+                    {t: s.left_out for t, s in spans.items() if s.left_out})
 
 
 def _features(ep: _Episode, cam_shapes: dict[str, tuple[int, int, int]], use_videos: bool) -> dict:
@@ -685,16 +746,16 @@ def _features(ep: _Episode, cam_shapes: dict[str, tuple[int, int, int]], use_vid
     return feats
 
 
-def _topic_features(ep: _Episode, topics: Sequence[str], sizes: dict[str, str]) -> dict[str, dict[str, str]]:
+def _topic_features(ep: _Episode, sizes: dict[str, str]) -> dict[str, dict[str, str]]:
     """What each topic gives a frame: ``{field: "state" or "action"}``, or
     ``{"image size": "640x480"}`` for a camera."""
     found = {t: {"image size": size} for t, size in sizes.items()}
     # Longest first, so /arm/left/x is /arm/left's and not /arm's.
-    by_length = sorted(topics, key=len, reverse=True)
+    by_length = sorted(ep.labels.items(), key=lambda label: len(label[1]), reverse=True)
     for part, names in (("state", ep.state_names), ("action", ep.action_names)):
         for name in names:
-            topic = next(t for t in by_length if name.startswith(_label(t, "")))
-            found.setdefault(topic, {})[name[len(_label(topic, "")):]] = part
+            topic, start = next((t, start) for t, start in by_length if name.startswith(start))
+            found.setdefault(topic, {})[name[len(start):]] = part
     return found
 
 
@@ -849,23 +910,33 @@ def export_lerobot(
             or a camera frame after decodable ones is in an encoding the
             export can't read (nothing is left behind).
     """
-    from resurrector.core.export import export_about, export_names, with_action_topics
+    from resurrector.core.export import (
+        export_about,
+        export_names,
+        left_out_of,
+        skipped_by_bag,
+        with_action_topics,
+    )
     from resurrector.core.output_folder import output_folder
+    from resurrector.core.topic_names import each_clash_once
 
     import_lerobot_dataset()
     if not bags:
         raise ValueError("export_lerobot needs at least one bag")
     root = user_path(output_dir)
     chosen = with_action_topics(topics or bags[0].topic_names, action_topics, "lerobot", True)
-    with output_folder(
-        root, export_names(chosen, "lerobot", True), overwrite=overwrite,
-        about=export_about("lerobot", chosen, bags), alone=True,
+    about = export_about("lerobot", chosen, bags)
+    with each_clash_once(), output_folder(
+        root, export_names(chosen, "lerobot", True), overwrite=overwrite, about=about, alone=True,
     ) as folder:
         result = write_lerobot(
             [(bf, list(topics) if topics else list(bf.topic_names)) for bf in bags], folder, name=root.name,
             fps=fps, task=task, action_topics=action_topics,
             repo_id=repo_id, robot_type=robot_type, use_videos=use_videos,
         )
+        result.list_in(about)
+        about["fields_left_out"] = left_out_of([(bf, chosen) for bf in bags], "lerobot", about)
+        about["skipped_topics"] = skipped_by_bag([(bf, chosen) for bf in bags], result.no_numbers)
     result.path = root
     return result
 
@@ -909,6 +980,8 @@ def write_lerobot(
         rounded: dict[str, None] = {}
         not_finite: dict[str, None] = {}
         skipped = []
+        no_numbers: dict[int, dict[str, str]] = {}
+        left_out: dict[str, dict[str, str]] = {}
         for i, (bag, (bf, topics)) in enumerate(zip(names, episodes)):
             try:
                 ep = _plan_episode(bf, topics, action_topics, fps)
@@ -926,9 +999,11 @@ def write_lerobot(
             for v in ep.image_views:
                 shapes[v.name] = tuple(int(x) for x in next(frames_on_grid(v, ep.grid)).shape)
                 check_frame_shape(v.name, shapes[v.name], use_videos, bag=getattr(bf, "path", None))
-            contents.append((bag, _topic_features(
-                ep, [*topics, *action_topics], {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()},
-            )))
+            contents.append((bag, _topic_features(ep, {t: f"{w}x{h}" for t, (h, w, _) in shapes.items()})))
+            if ep.no_numbers:
+                no_numbers[i] = ep.no_numbers
+            for topic, fields in ep.left_out.items():
+                left_out.setdefault(topic, {}).update(fields)
             if not plans:
                 cam_keys = _camera_keys(list(shapes))
                 features = _features(ep, {cam_keys[t]: shape for t, shape in shapes.items()}, use_videos)
@@ -939,14 +1014,14 @@ def write_lerobot(
         _check_same_features(contents)
         if rounded:
             logger.warning(
-                "LeRobot keeps numbers as float32, which rounds whole numbers beyond +/-2**24 (16777216). Rounded "
-                "here: %s. Export to Parquet to keep them exact.", _some(list(rounded)),
+                "LeRobot keeps numbers as float32, about seven digits. That rounds these fields: %s. Export to "
+                "Parquet to keep them exact.", _some(list(rounded)),
             )
         if not_finite:
             logger.warning(
-                "The recording has NaN or infinity in %s, and so does the dataset. LeRobot's mean and std of such a "
-                "field are NaN, which turns every value it normalizes into NaN. Leave that topic out if you don't "
-                "need it.", _some(list(not_finite)),
+                "The recording has NaN, infinity or a number beyond float32's 3.4e38 in %s, and so the dataset has "
+                "NaN or infinity there. LeRobot's mean and std of such a field are NaN, which turns every value it "
+                "normalizes into NaN. Leave that topic out if you don't need it.", _some(list(not_finite)),
             )
 
         try:
@@ -997,4 +1072,8 @@ def write_lerobot(
         action_names=plans[0].action_names,
         camera_keys=list(cam_keys.values()),
         skipped=skipped,
+        no_numbers=no_numbers,
+        left_out=left_out,
+        renamed={**{t: f"{name}/" for t, name in renamed(plans[0].labels, _label).items()},
+                 **{t: f"observation.images.{name}" for t, name in renamed(cam_keys, _camera_name).items()}},
     )
