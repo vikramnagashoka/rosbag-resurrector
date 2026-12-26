@@ -1656,11 +1656,12 @@ def search_bags(q: str = Query(description="Search query")) -> list[dict[str, An
     ``topic:/imu/data``, ``health:>=80``, ``tag:robot:digit``,
     ``after:2026-04-01``, free text against the file path.
 
-    Returns a list of bag records. 400 when a term can't be read.
+    Returns a list of bag records, as ``GET /api/bags``. 400 when a term
+    can't be read.
     """
     index = _get_index()
     try:
-        return _search_or_400(index, q)
+        return _for_page(index, _search_or_400(index, q))
     finally:
         index.close()
 

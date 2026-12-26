@@ -288,7 +288,8 @@ def test_a_missing_bag_is_marked_and_can_be_removed(client, two_bags):
     gone.write_bytes(gone.read_bytes()[:-100])
     assert {b["id"]: b["changed"] for b in client.get("/api/bags").json()} == {bag: True, other: False}
     gone.unlink()
-    assert {b["id"]: b["missing"] for b in client.get("/api/bags").json()} == {bag: True, other: False}
+    for url in ("/api/bags", "/api/bags?search=mcap", "/api/search?q=mcap"):  # the last had no "missing"
+        assert {b["id"]: b["missing"] for b in client.get(url).json()} == {bag: True, other: False}, url
     assert client.get(f"/api/bags/{bag}").json()["missing"] is True
     assert client.delete(f"/api/bags/{bag}").json() == {"removed": str(gone.resolve())}
     assert [b["id"] for b in client.get("/api/bags").json()] == [other]
