@@ -342,15 +342,16 @@ _index_no_wait_until = 0.0
 
 
 def _open_index_db(cls):
-    """``cls`` (BagIndex, DatasetManager) on this dashboard's index. A 409 when
-    the page that asks was opened on another one."""
-    from resurrector.ingest.indexer import index_holder
+    """``cls`` (BagIndex, DatasetManager) on this dashboard's index, to read
+    only where it may not be written to. A 409 when the page that asks was
+    opened on another one."""
+    from resurrector.ingest.indexer import index_holder, open_to_read
 
     global _index_no_wait_until
     db_path = os.environ.get("RESURRECTOR_DB_PATH")
     wait_sec = _INDEX_WAIT_SEC if time.monotonic() >= _index_no_wait_until else 0.0
     try:
-        index = cls(Path(db_path) if db_path else None, wait_sec=wait_sec)
+        index = open_to_read(cls, Path(db_path) if db_path else None, wait_sec=wait_sec)
     except duckdb.Error as e:
         if index_holder(e):
             _index_no_wait_until = time.monotonic() + 5.0
@@ -392,7 +393,8 @@ def _index_problem(exc: duckdb.Error) -> str:
                 f"Close that, or try again when it's done.")
     path = default_index_path()
     flag = f" --db {shlex.quote(str(path))}" if os.environ.get(DB_PATH_ENV) else ""  # `dashboard --db` sets it
-    return f"Can't open the index {path}: " + ". ".join(index_problem(path, exc, flag) or [str(exc).splitlines()[0]])
+    use = "write to" if "attached in read-only mode" in str(exc) else "open"  # it was opened to be read
+    return f"Can't {use} the index {path}: " + ". ".join(index_problem(path, exc, flag) or [str(exc).splitlines()[0]])
 
 
 @app.exception_handler(duckdb.Error)

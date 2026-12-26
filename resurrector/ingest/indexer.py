@@ -55,7 +55,7 @@ def index_holder(error: Exception) -> str | None:
 
 
 _NOT_OURS = "is not a resurrector index"
-_REFUSED = re.compile(r"(?i)permission denied|operation not permitted|read-only file system")
+_REFUSED = re.compile(r"(?i)permission denied|operation not permitted|read-only file system|attached in read-only mode")
 
 
 def index_problem(path: Path, error: Exception, db_flag: str = "", option: str = "--db") -> tuple[str, str] | None:
@@ -75,7 +75,8 @@ def index_problem(path: Path, error: Exception, db_flag: str = "", option: str =
     if re.search(r"(?i)no space left|not enough space on the disk|quota exceeded", text):
         return "the disk is full", f"Free some space, or pass an index on another disk with {option}."
     if refused := _REFUSED.search(text):
-        return refused[0].lower(), f"Pass an index in a folder you can write to with {option}."
+        why = "it's read-only" if "mode" in refused[0] else refused[0].lower()
+        return why, f"Pass an index in a folder you can write to with {option}."
     if path.is_dir():
         return "it's a folder", f"Pass an index file with {option}, such as {shlex.quote(str(path / 'index.db'))}."
     if "version number" in text:

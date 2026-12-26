@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from resurrector.dashboard.api import app
 from resurrector.demo.sample_bag import BagConfig, generate_bag
-from resurrector.ingest.indexer import BagIndex, index_bag
+from resurrector.ingest.indexer import BagIndex, default_index_path, index_bag
 from resurrector.ingest.scanner import scan_path
 from tests.fixtures.odd_bags import write_odd_bags
 from tests.fixtures.run_bags import T0, write_run
@@ -519,3 +519,23 @@ def test_a_cameras_frame_times_are_read_once_for_all_who_ask(client, takes, monk
         answers = list(pool.map(client.get, urls))
     assert [r.status_code for r in answers] == [200] * len(urls)
     assert [r.json()["frame_index"] for r in answers[:3]] == [0, 2, 4] and len(built) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="permissions don't hold there")
+def test_an_index_that_may_not_be_written_to_is_read(client, two_bags):
+    """Would catch: every page answered 503 for a read-only index, which list and search read."""
+    _, [bag, _] = two_bags
+    index = default_index_path()
+    folder, mode = index.parent, index.parent.stat().st_mode
+    index.chmod(0o444)
+    folder.chmod(0o555)
+    try:
+        for url in ("/api/bags", f"/api/bags/{bag}", f"/api/bags/{bag}/health", f"/api/bags/{bag}/annotations",
+                    "/api/search?q=mcap", "/api/datasets"):
+            assert client.get(url).status_code == 200, url
+        r = client.delete(f"/api/bags/{bag}")
+        assert r.status_code == 503 and "Can't write to the index" in r.json()["detail"]["message"], r.text
+        assert len(client.get("/api/bags").json()) == 2
+    finally:
+        folder.chmod(mode)
+        index.chmod(0o644)
