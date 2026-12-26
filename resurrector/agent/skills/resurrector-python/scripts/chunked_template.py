@@ -2,7 +2,7 @@
 
 Memory stays bounded by --chunk-size rows, whatever the size of the bag or
 topic: each chunk is folded into running totals and dropped. Copy this file
-and change ``Running.add`` (or what ``main`` folds) for your own analysis.
+and change ``fold`` and ``result`` for your own analysis.
 
 Usage::
 
@@ -28,42 +28,31 @@ import polars as pl
 
 from resurrector import BagFrame
 from resurrector.core.exceptions import UndecodableTopicError
+from resurrector.core.streaming import FieldStats
 
 SKIP = {"timestamp_ns", "header.stamp_sec", "header.stamp_nsec"}
 
 
-class Running:
-    """Count, min, max, mean and variance of one field, merged chunk by chunk (Chan/Welford)."""
+def fold(stats: dict[str, FieldStats], chunk: pl.DataFrame, wanted: list[str]) -> None:
+    """Add one chunk to the running totals. A field can start in a later chunk, or stop."""
+    for name in wanted or [c for c in chunk.columns if c not in SKIP]:
+        dtype = chunk.schema.get(name)
+        if dtype is None or not dtype.is_numeric():
+            continue
+        field = stats.setdefault(name, FieldStats())
+        if dtype.is_integer():
+            field.add_integers(chunk[name])  # exact past 2**53, where a float isn't
+        else:
+            field.add(chunk[name].cast(pl.Float64).to_numpy())  # nulls as NaN
 
-    def __init__(self) -> None:
-        self.n, self.mean, self.m2, self.nulls, self.inf = 0, 0.0, 0.0, 0, 0
-        self.lo = self.hi = None  # as recorded: an integer field's stay integers
 
-    def add(self, values: pl.Series) -> None:
-        self.nulls += values.null_count()
-        values = values.drop_nulls()
-        if values.dtype.is_float():
-            self.nulls += int(values.is_nan().sum())
-            self.inf += int(values.is_infinite().sum())
-            values = values.filter(values.is_finite())
-        if values.len() == 0:
-            return
-        lo, hi = values.min(), values.max()
-        self.lo = lo if self.lo is None else min(self.lo, lo)
-        self.hi = hi if self.hi is None else max(self.hi, hi)
-        values = values.cast(pl.Float64)
-        n_b, mean_b = values.len(), float(values.mean())
-        m2_b = float(((values - mean_b) ** 2).sum())
-        n = self.n + n_b
-        delta = mean_b - self.mean
-        self.mean += delta * n_b / n
-        self.m2 += m2_b + delta * delta * self.n * n_b / n
-        self.n = n
-
-    def result(self) -> dict:
-        out = {"count": self.n, "min": self.lo, "max": self.hi, "mean": self.mean if self.n else None,
-               "std": math.sqrt(self.m2 / self.n) if self.n else None, "nulls": self.nulls}
-        return {**out, "inf": self.inf} if self.inf else out
+def result(st: FieldStats, messages: int) -> dict:
+    """A message that has no value for the field, or NaN, is one of its nulls."""
+    out = {"count": st.count, "min": st.min, "max": st.max, "mean": st.mean, "std": st.std}
+    if not st.count:
+        out = dict.fromkeys(out, None) | {"count": 0}
+    out["nulls"] = messages - st.count - st.infinite
+    return {**out, "inf": st.infinite} if st.infinite else out
 
 
 def fail(message: str) -> int:
@@ -98,9 +87,10 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"The window {start}-{end} s is empty: a message at end isn't in it.")
     view = bf.time_slice(start, end if end < dur else None)[args.topic]  # reads only that part of the file
 
-    stats: dict[str, Running] = {}
+    fields = list(dict.fromkeys(args.fields or []))
+    stats: dict[str, FieldStats] = {}
+    columns: dict[str, None] = {}  # the numeric ones so far, in order
     count, first, last = 0, None, None
-    fields = None
     try:
         for chunk in view.iter_chunks(chunk_size=args.chunk_size):
             if chunk.height == 0:
@@ -108,26 +98,21 @@ def main(argv: list[str] | None = None) -> int:
             count += chunk.height
             first = chunk["timestamp_ns"][0] if first is None else first
             last = chunk["timestamp_ns"][-1]
-            if fields is None:  # from the first chunk, as topic_stats does
-                numeric = [c for c, t in chunk.schema.items()
-                           if c not in SKIP and t.is_numeric() and t != pl.Boolean]
-                missing = [f for f in args.fields or [] if f not in numeric]
-                if missing:
-                    return fail(f"No numeric field(s) {missing} on {args.topic}. Numeric fields include: "
-                                + ", ".join(numeric[:30]))
-                fields = args.fields or numeric
-            for col in fields:
-                if col in chunk.columns:  # a field can be missing from some chunks
-                    stats.setdefault(col, Running()).add(chunk[col])
+            fold(stats, chunk, fields)
+            columns.update({c: None for c, t in chunk.schema.items() if t.is_numeric() and c not in SKIP})
     except UndecodableTopicError as e:
         return fail(f"{e}\nLoad the topic's .msg definitions first (resurrector.load_decoders(path)).")
+    # Only now: a list that fills up late has no column before.
+    if count and (missing := [f for f in fields if f not in stats]):
+        return fail(f"No numeric field(s) {missing} on {args.topic} from {start:.3f} to {end:.3f} s. "
+                    f"Numeric fields include: {', '.join(list(columns)[:30])}")
 
     print(json.dumps({
         "bag": str(bf.path), "topic": args.topic,
         "window": {"start_sec": start, "end_sec": end},
         # The average between the first and last message; none from fewer than two.
         "count": count, "rate_hz": (count - 1) / ((last - first) / 1e9) if count >= 2 and last > first else None,
-        "fields": {name: r.result() for name, r in stats.items()},
+        "fields": {name: result(st, count) for name, st in stats.items()},
     }, indent=2))
     return 0
 
