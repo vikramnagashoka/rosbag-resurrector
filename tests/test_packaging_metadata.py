@@ -212,6 +212,14 @@ def test_deb_license_matches_pyproject(pyproject):
     assert licenses == [pyproject["project"]["license"]]
 
 
+def test_deb_description_names_what_it_leaves_out():
+    """The build has no torch and no LeRobot, and `apt show` promised semantic search."""
+    text = re.search(r'--description "(.+)"', (REPO_ROOT / "packaging/ubuntu/build_deb.sh").read_text())[1].lower()
+    has, _, needs_pip = text.rpartition(". ")
+    assert "semantic" not in has and "frame search" not in has and "lerobot" not in has
+    assert needs_pip.startswith("the optional extras (frame search") and needs_pip.endswith("need the pip install.")
+
+
 def _run_in_scratch_checkout(tmp_path: Path, script: str, *args: str) -> str:
     """Run a packaging script from a copy of the repo that has no build output.
 
