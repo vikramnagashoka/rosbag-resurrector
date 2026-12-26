@@ -39,6 +39,7 @@ from typing import Any, Literal
 
 from resurrector.core.exceptions import BenchmarkFileError
 from resurrector.core.paths import user_path
+from resurrector.core.units import at_most
 
 Direction = Literal["lower_is_better", "higher_is_better", "stable"]
 
@@ -288,11 +289,11 @@ def _evaluate(spec: MetricSpec, current: float, baseline: float | None) -> Metri
         delta_pct = math.copysign(math.inf, delta) if abs(delta) > spec.tolerance else 0.0
 
     if spec.direction == "lower_is_better":
-        regressed = delta_pct > spec.tolerance
+        regressed = not at_most(delta_pct, spec.tolerance)
     elif spec.direction == "higher_is_better":
-        regressed = delta_pct < -spec.tolerance
+        regressed = not at_most(-delta_pct, spec.tolerance)
     else:  # stable
-        regressed = abs(delta_pct) > spec.tolerance
+        regressed = not at_most(abs(delta_pct), spec.tolerance)
 
     return MetricCheck(
         name=spec.name, current=current, baseline=baseline,

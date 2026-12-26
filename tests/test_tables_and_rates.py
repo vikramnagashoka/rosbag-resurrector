@@ -276,7 +276,7 @@ class TestCountsAndRates:
         }, **kw)
         info = {t.name: t for t in BagFrame(bag).topics}
         assert {n: t.frequency_hz for n, t in info.items()} == {
-            "/whole": 100.0, "/late": 10.0, "/early": 50.0, "/slow": 0.0667, "/latched": None, "/once": None}
+            "/whole": 100.0, "/late": 10.0, "/early": 50.0, "/slow": 0.0666666667, "/latched": None, "/once": None}
         assert (info["/late"].first_time_ns, info["/late"].last_time_ns) == (T0 + 20 * S, T0 + 30 * S)
 
     def test_chunks_that_overlap_in_time(self, tmp_path):

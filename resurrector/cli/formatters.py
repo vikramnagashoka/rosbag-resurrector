@@ -12,7 +12,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 
 from resurrector.cli.console import Console
 from resurrector.core.bag_diff import BagDiff
-from resurrector.core.bag_text import short_names
+from resurrector.core.bag_text import rate_text, short_names
 from resurrector.ingest.health_check import BagHealthReport, HealthIssue, Severity, TopicHealth
 from resurrector.ingest.parser import BagMetadata
 
@@ -87,7 +87,7 @@ def print_bag_info(metadata: BagMetadata, health: BagHealthReport, file_size: in
     table.add_column("Health", justify="center", no_wrap=True)
 
     for topic in metadata.topics:
-        freq = f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
+        freq = rate_text(topic.frequency_hz) if topic.frequency_hz else "?"
         th = health.topic_scores.get(topic.name)
         health_str = topic_health_icon(th)
         table.add_row(

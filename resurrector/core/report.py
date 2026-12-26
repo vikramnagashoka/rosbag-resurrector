@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 
+from resurrector.core.bag_text import rate_text
 from resurrector.core.copilot import explain_time_range, issue_text
 from resurrector.core.exceptions import ResurrectorError
 from resurrector.core.paths import user_path
@@ -164,9 +165,9 @@ def build_incident_report(
 # ---------------------------------------------------------------------------
 
 
-def _hz(rate: float | None, digits: int = 1) -> str:
+def _hz(rate: float | None) -> str:
     """A rate, or a dash for a window too short to have one."""
-    return "—" if rate is None else f"{rate:.{digits}f} Hz"
+    return "—" if rate is None else f"{rate_text(rate)} Hz"
 
 
 def _window_rate(topic: dict[str, Any]) -> str:
@@ -182,7 +183,7 @@ def _activity_svg(topics: list[dict[str, Any]], width: int = 520) -> str:
     rows = topics[:12]
     max_count = max((t["count_in_window"] for t in rows), default=1) or 1
     bar_h, gap, label_w = 18, 8, 200
-    counts = [f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'], 0)})" for t in rows]
+    counts = [f"{t['count_in_window']:,} ({_hz(t['rate_in_window_hz'])})" for t in rows]
     # The longest bar's own count still fits after it, at 6.7 px a character.
     chart_w = width - label_w - 6 - int(6.7 * max(map(len, counts))) - 1
     height = len(rows) * (bar_h + gap) + gap
@@ -253,7 +254,7 @@ def render_html(data: dict[str, Any]) -> str:
         f"<td style='text-align:right'>{t['count_in_window']:,}</td>"
         f"<td style='text-align:right'>{_window_rate(t)}</td>"
         f"<td style='text-align:right;color:#8b949e'>"
-        f"{(str(round(t['overall_rate_hz'],1)) + ' Hz') if t.get('overall_rate_hz') else '—'}</td></tr>"
+        f"{_hz(t.get('overall_rate_hz'))}</td></tr>"
         for t in data["topics"]
     )
 
@@ -344,8 +345,7 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines += [data["narrative"], ""]
     lines += ["## Topic activity in window", "", "| Topic | Count | Rate (window) | Rate (overall) |", "|---|---:|---:|---:|"]
     for t in data["topics"]:
-        overall = f"{t['overall_rate_hz']:.1f} Hz" if t.get("overall_rate_hz") else "—"
-        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_window_rate(t)} | {overall} |")
+        lines.append(f"| `{t['topic']}` | {t['count_in_window']:,} | {_window_rate(t)} | {_hz(t.get('overall_rate_hz'))} |")
     lines += ["", "## Health findings", ""]
     if data["health_issues"]:
         for h in data["health_issues"]:

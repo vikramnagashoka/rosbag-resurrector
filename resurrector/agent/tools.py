@@ -56,7 +56,6 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,6 +89,7 @@ from resurrector.ingest.convert import (
     converted_copy, converted_path, files_opened, is_converted_copy, missing_converter, ros2_setup, rosbags_copy,
 )
 from resurrector.core.topic_names import renamed, safe_names, topic_of_column
+from resurrector.core.units import ms_to_ns, number, sec_to_ns
 from resurrector.ingest.custom_decoders import ENV_VAR as DECODERS_ENV
 from resurrector.ingest.scanner import is_ros2_bag_directory, recording_size, ros2_mcap_files
 
@@ -1308,7 +1308,7 @@ def _typical_interval_ns(bf: BagFrame, info) -> float | None:
         try:
             middle = median()
         except ImpossibleTimeError as e:  # the caller's window may end before it
-            middle = median(bf.metadata.start_time_ns + int((e.before_sec or 0) * 1e9))
+            middle = median(bf.metadata.start_time_ns + sec_to_ns(e.before_sec or 0))
         except DamagedBagError:  # perhaps outside the caller's window, which then still reads
             exact = False
     if not exact:
@@ -2481,11 +2481,10 @@ def find_events(bag: str, topic: str, where: str, start: float | None = None, en
     _preflight(bf, "decode", (e - s) / dur if dur else 1.0, topics=[topic], windowed=True)
     t0 = bf.metadata.start_time_ns
     limit = max(1, min(int(limit), 200))
-    # Match an event exactly at the inclusive threshold, even at 2.007 ms.
     if not math.isfinite(min_duration_ms) or min_duration_ms < 0:
         raise ToolError("invalid_arguments", "min_duration_ms must be finite and nonnegative.",
                         "Use 0 to include single-message events.")
-    min_ns = Decimal(str(min_duration_ms)) * 1_000_000
+    min_ns = ms_to_ns(min_duration_ms)
 
     events: list[dict[str, Any]] = []
     total = 0
@@ -2672,7 +2671,10 @@ def get_frame(bag: str, topic: str, time_sec: float, max_width: int = 640,
         raise ToolError("invalid_arguments", f"{topic} is {info.message_type}, not an image topic.",
                         hint="bag_summary shows each topic's type; image topics are sensor_msgs/Image or CompressedImage.")
     s, _, t_ns, _ = _window(bf, time_sec, None)
-    w_ns = int(max(0.0, float(window_sec)) * 1e9)
+    try:
+        w_ns = sec_to_ns(number("window_sec", window_sec))
+    except ValueError as e:
+        raise ToolError("invalid_arguments", f"{e}.", hint="It is seconds either side of time_sec; 2 is the default.") from None
     arr, frame_ns = read_nearest_frame(bf.path, topic, t_ns, w_ns)
     if arr is None and frame_ns is not None:
         raise ToolError("tool_failed", f"The frame on {topic} nearest {time_sec} s is damaged and doesn't decode.",

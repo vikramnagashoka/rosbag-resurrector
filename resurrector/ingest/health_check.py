@@ -28,12 +28,15 @@ from __future__ import annotations
 import heapq
 import html
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
 
 import numpy as np
+
+from resurrector.core.bag_text import rate_text
+from resurrector.core.units import at_most, ms_to_ns, number, sec_to_ns
 
 
 class Severity(Enum):
@@ -262,6 +265,11 @@ class HealthConfig:
         if isinstance(self.ignore_topics, str):
             raise TypeError(f"ignore_topics must be a list of topic names, not one string: "
                             f"pass [{self.ignore_topics!r}].")
+        for f in fields(self):
+            if isinstance(f.default, (int, float)):
+                number(f.name, getattr(self, f.name))
+        for check, weight in self.weights.items():
+            number(f"weights[{check!r}]", weight, finite=True)
 
 
 # ---------------------------------------------------------------------------
@@ -601,10 +609,10 @@ def _check_sizes(state: TopicHealthState, times: np.ndarray, sizes: np.ndarray, 
         state.size_jumped = True
     state.prev_size = int(sizes[-1])
     limit = state.typical_size * config.size_deviation_threshold
-    if state.typical_size <= 0 or (hi - state.typical_size <= limit and state.typical_size - lo <= limit):
+    if state.typical_size <= 0 or at_most(max(hi - state.typical_size, state.typical_size - lo), limit):
         state.size_was_off = False
         return
-    off = np.abs(sizes - state.typical_size) > limit
+    off = ~at_most(np.abs(sizes - state.typical_size), limit)
     was = np.concatenate([[state.size_was_off], off[:-1]])
     state.size_off += int(off.sum())
     state.size_changes += int((off & ~was).sum())
@@ -678,7 +686,7 @@ def _find_rate_drops(
     Returns where judging may go on to (a stretch too short to call yet is
     left for the next block) and which intervals belong to a rate drop.
     """
-    window_ns = config.rate_drop_window_ms * 1e6
+    window_ns = ms_to_ns(config.rate_drop_window_ms)
     slow = np.flatnonzero((d[:stop] > slow_from) & (d[:stop] < outage_from))
     carried, state.open_slow = state.open_slow, None
     if carried is not None and (not len(slow) or slow[0] != 0):
@@ -759,13 +767,13 @@ def _find_missing(
 def _record_missing(state: TopicHealthState, g: _LongInterval, config: HealthConfig) -> None:
     period, mult = state.interval_ns, config.gap_multiplier
     state.missing += g.missing
-    if g.length >= period * max(_OUTAGE, mult):
+    if g.length >= period * _OUTAGE and not at_most(g.length, period * mult):
         # Held up and then all delivered: worth a line only if it lasted.
-        listed = g.missing > 0 or g.length > config.rate_drop_window_ms * 1e6
+        listed = g.missing > 0 or g.length > ms_to_ns(config.rate_drop_window_ms)
     elif mult < 2:  # asks for every missing message by name
-        listed = g.missing > 0 and g.length > period * mult
+        listed = g.missing > 0 and not at_most(g.length, period * mult)
     else:  # one missing message is a drop, two or more in a row are a gap
-        listed = g.missing >= 2 and g.length > period * max(mult, 2.5)
+        listed = g.missing >= 2 and not at_most(g.length, period * max(mult, 2.5))
     if listed:
         state.gaps.add(g.length, g.start, g.end, g.missing)
     elif g.missing:
@@ -968,8 +976,8 @@ def _rate_result(
     issues = [HealthIssue(
         check_name=check,
         severity=Severity.WARNING,
-        message=(f"Message rate dropped to {n / (length / 1e9):.1f}Hz "
-                 f"(expected ~{expected:.1f}Hz) for {length / 1e6:.0f}ms"),
+        message=(f"Message rate dropped to {rate_text(n / (length / 1e9))}Hz "
+                 f"(expected ~{rate_text(expected)}Hz) for {length / 1e6:.0f}ms"),
         topic=topic,
         **_span_of(start, end),
         details={"actual_hz": n / (length / 1e9), "expected_hz": expected},
@@ -997,14 +1005,14 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
     total = state.missing + state.dated
     lost = state.missing / total if state.missing else 0.0
     too_many = max(1, config.loss_error_threshold * total)
-    outage_ns = max(config.gap_error_min_sec * 1e9, _OUTAGE * state.interval_ns)
+    outage_ns = max(sec_to_ns(config.gap_error_min_sec), _OUTAGE * state.interval_ns)
     issues, late = [], 0
     for length, start, end, missing in state.gaps.listed():
         if missing:
             told = f"~{missing} missing message{'' if missing == 1 else 's'}"
         else:
             told = "none missing: the messages came late, all at once"
-        severe = missing and (length >= outage_ns or missing >= too_many)
+        severe = missing and (length >= outage_ns or at_most(too_many, missing))
         # A node that sends a message or two before it gets going is late, not broken.
         if severe and not state.runs_before and state.steady_from is not None and end <= state.steady_from:
             severe = False
@@ -1019,7 +1027,7 @@ def _gap_result(state: TopicHealthState, topic: str, config: HealthConfig) -> tu
             details={"gap_duration_ms": length / 1e6, "estimated_missing": missing},
         ))
     unlisted = state.gaps.count - len(issues)
-    too_much = state.missing - late >= too_many
+    too_much = at_most(too_many, state.missing - late)
     if state.drops.count or unlisted or (too_much and len(issues) > 1):
         # The gaps above don't tell it all: give the totals.
         places = []
@@ -1054,7 +1062,7 @@ def _order_result(
             f"All {state.dated} messages have the same log time, so their rate and gaps can't be checked",
             topic=topic, **_span_of(state.first_ts, state.last_ts),
         )], log_back=0, stamp_back=0)
-    severe_ns = config.out_of_order_error_min_ms * 1e6
+    severe_ns = ms_to_ns(config.out_of_order_error_min_ms)
     issues = [HealthIssue(
         check_name=check,
         severity=Severity.ERROR if jump >= severe_ns else Severity.WARNING,
@@ -1109,7 +1117,7 @@ def _completeness_result(
     unsure = not has_rate or (state.last_ts - bag_start_ns <= tolerance and state.dated < 20)
     severity = Severity.INFO if unsure else Severity.WARNING
     issues, uncovered = [], 0
-    if delay > tolerance and not unsure and not state.runs_before:
+    if not at_most(delay, tolerance) and not unsure and not state.runs_before:
         uncovered += delay
         issues.append(HealthIssue(
             check_name=check,
@@ -1119,7 +1127,7 @@ def _completeness_result(
             **_span_of(bag_start_ns, state.first_ts),
             details={"delay_sec": delay / 1e9},
         ))
-    if early > tolerance and not state.runs_after:
+    if not at_most(early, tolerance) and not state.runs_after:
         uncovered += early
         issues.append(HealthIssue(
             check_name=check,
@@ -1198,7 +1206,8 @@ def _in_one_line(result: HealthResult, bag_start_sec: float) -> HealthIssue:
     elif result.check_name == "message_rate_stability" and found.get("significant_drops"):
         n = found["significant_drops"]
         shown = max((i for i in issues if "actual_hz" in i.details), key=lambda i: i.end_time_sec - i.start_time_sec)
-        longest = (f"to {shown.details['actual_hz']:.1f}Hz (expected ~{shown.details['expected_hz']:.1f}Hz) for "
+        longest = (f"to {rate_text(shown.details['actual_hz'])}Hz "
+                   f"(expected ~{rate_text(shown.details['expected_hz'])}Hz) for "
                    f"{_length(1000 * (shown.end_time_sec - shown.start_time_sec))} {at()}")
         message = f"The rate dropped {longest}" if n == 1 else (
             f"The rate dropped {n} times, for {found['slow_sec']:.1f}s in all, the longest time {longest}")
@@ -1224,10 +1233,10 @@ def _shared_silences(states: dict[str, TopicHealthState], config: HealthConfig) 
     if len(steady) < 2:
         return []
     fastest = steady[0]
-    at_least = max(config.clock_jump_min_sec * 1e9, fastest.interval_ns * config.clock_jump_multiplier)
+    at_least = max(sec_to_ns(config.clock_jump_min_sec), fastest.interval_ns * config.clock_jump_multiplier)
     issues = []
     for length, start, end, *_ in fastest.gaps.listed():
-        if length <= at_least:
+        if not at_most(at_least, length):
             continue
         # The others must have a gap over the same time; a topic too slow to tell doesn't count.
         others = [s for s in steady[1:]

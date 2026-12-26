@@ -36,6 +36,8 @@ from resurrector.core.paths import user_path
 from resurrector.core.streaming import (
     concat_chunks, series_of_view, silence_ns, stream_bucketed_minmax_from_view, stream_series,
 )
+from resurrector.core.units import number, sec_to_ns
+from resurrector.ingest.ros2msg import field_column
 from resurrector.ingest.scanner import BAG_EXTENSIONS
 
 
@@ -75,7 +77,7 @@ def _checked_offsets(bag_paths: list, offsets_sec: list[float] | None) -> list[f
         raise ValueError(
             f"offsets_sec length {len(offsets_sec)} != bag_paths length {n}"
         )
-    return offsets_sec
+    return [number("offsets_sec", o, None, finite=True) for o in offsets_sec]
 
 
 def _open_topic(path: Path, topic: str):
@@ -143,10 +145,11 @@ def difference_of_bags(
         ValueError: A bag doesn't have the topic or the column.
     """
     sides = []
-    for path, offset, name in zip((bag_a, bag_b), offsets_sec, unique_labels([bag_a, bag_b])):
+    offsets = _checked_offsets([bag_a, bag_b], offsets_sec)
+    for path, offset, name in zip((bag_a, bag_b), offsets, unique_labels([bag_a, bag_b])):
         view, start, _ = _open_topic(user_path(path), topic)
         # On one axis: nanoseconds from the bag's start, shifted by its offset.
-        sides.append((view, start - round(offset * 1e9), name))
+        sides.append((view, start - sec_to_ns(offset), name))
     flip = sides[0][0].message_count < sides[1][0].message_count
     if flip:
         sides.reverse()
@@ -210,6 +213,9 @@ def _at(t: np.ndarray, ot: np.ndarray, ov: np.ndarray, gap: float) -> np.ndarray
     return v
 
 
+_OWN_COLUMNS = ("bag_label", "relative_t_sec")
+
+
 def align_bags_by_offset(
     bag_paths: list[str | Path],
     topic: str,
@@ -240,11 +246,13 @@ def align_bags_by_offset(
               start, with its offset applied. A topic that starts 8 s into
               its bag starts at 8
             - all numeric columns from the topic, flattened by dot
-              notation (whatever the BagFrame produces)
+              notation (whatever the BagFrame produces). A field of the
+              message called ``relative_t_sec`` or ``bag_label`` is
+              ``@relative_t_sec`` or ``@bag_label``
 
     Raises:
         ValueError: if ``bag_paths`` is empty, lengths don't match, or
-            a bag is missing the topic.
+            a bag is missing the topic, or an offset isn't a finite number.
     """
     offsets_sec = _checked_offsets(bag_paths, offsets_sec)
     n = len(bag_paths)
@@ -270,15 +278,10 @@ def align_bags_by_offset(
         # Seconds from this bag's start, then the user's offset. Not from the
         # topic's first message: that would slide a topic that starts late
         # out of line with everything else in its bag.
-        offset_ns = int(offsets_sec[i] * 1e9)
-        df = df.with_columns(
-            (
-                (pl.col("timestamp_ns") - bag_start + offset_ns)
-                / 1e9
-            ).alias("relative_t_sec")
-        )
-        df = df.with_columns(pl.lit(labels[i]).alias("bag_label"))
-        pieces.append(df)
+        into = df["timestamp_ns"].to_numpy() - bag_start + sec_to_ns(offsets_sec[i])
+        df = df.rename({c: field_column(c, _OWN_COLUMNS) for c in df.columns})
+        pieces.append(df.with_columns(  # NumPy divides exactly; polars turns 1.001 into 1.0010000000000001
+            pl.Series("relative_t_sec", into / 1e9), pl.lit(labels[i]).alias("bag_label")))
 
     if not pieces:
         return pl.DataFrame({

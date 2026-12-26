@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -533,12 +534,15 @@ def _render_nested(node: _Node) -> str:
     return node[1]
 
 
+def field_column(name: str, own: Collection[str]) -> str:
+    """The column of a message field in a table that has ``own`` columns besides."""
+    # @ cannot occur in a ROS field name.
+    return f"@{name}" if name in own else name
+
+
 def payload_column(name: str, has_msg: bool) -> str:
     """Reserve timestamp_ns for the log. A real msg field owns its own namespace."""
-    if name != "timestamp_ns":
-        return name
-    # @ cannot occur in a ROS field name.
-    return "@timestamp_ns" if has_msg else "msg.timestamp_ns"
+    return "msg.timestamp_ns" if name == "timestamp_ns" and not has_msg else field_column(name, ("timestamp_ns",))
 
 
 def _render_row(node: _Node, prefix: str, out: list[str], has_msg: bool = False) -> None:

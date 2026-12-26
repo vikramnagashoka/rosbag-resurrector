@@ -22,12 +22,14 @@ from typing import Any, Callable, Iterator
 import numpy as np
 import polars as pl
 
+from resurrector.core.bag_text import rate_text
 from resurrector.core.exceptions import (
     BagNotFoundError, DamagedBagError, DecodeFailedError, LargeTopicError, UndecodableTopic, UndecodableTopicError,
     UnreadableBagError,
 )
 from resurrector.core.paths import user_path
 from resurrector.core.streaming import concat_chunks
+from resurrector.core.units import FOREVER_NS, sec_to_ns
 from resurrector.ingest.parser import (
     BagMetadata, LeftOut, MCAPParser, Message, TopicInfo, parse_bag, resolve_bag_path,
     _DECODER_REGISTRY, _PEEKING, _rate_hz, flatten_into, get_image_array, get_compressed_image_array, peeking,
@@ -679,7 +681,7 @@ class TopicView:
         return self.message_count
 
     def __repr__(self) -> str:
-        freq = f"{self.frequency_hz:.1f}Hz" if self.frequency_hz else "unknown Hz"
+        freq = f"{rate_text(self.frequency_hz)}Hz" if self.frequency_hz else "unknown Hz"
         window = ""
         if self._start_time_ns is not None or self._end_time_ns is not None:
             window = ", " + _window_text(
@@ -951,7 +953,7 @@ class BagFrame:
                     "so subtract bf.metadata.start_time_sec")
         if start_sec is not None and end_sec is not None and hi < lo:
             raise ValueError(f"{what} ends before it starts. {bag}.")
-        if end_sec is not None and lo <= duration and _to_ns(hi) >= _to_ns(duration):
+        if end_sec is not None and lo <= duration and sec_to_ns(hi) >= sec_to_ns(duration):
             end_sec = None  # time_slice(0, bf.duration_sec) is the whole bag
         elif lo > duration or (end_sec is not None and (hi <= 0 or hi == lo)):
             logger.warning("%s holds no messages. %s.", what, bag)
@@ -1461,8 +1463,8 @@ class TimeslicedBagFrame(BagFrame):
         self._counted: dict[str, TopicInfo] = {}
         # Times count from the parent's start and can't leave its range.
         zero = parent._window_ns[0]
-        starts = [parent._start_ns, None if start_sec is None else min(zero + _to_ns(start_sec), _LAST_NS)]
-        ends = [parent._end_ns, None if end_sec is None else min(zero + _to_ns(end_sec), _LAST_NS)]
+        starts = [parent._start_ns, None if start_sec is None else min(zero + sec_to_ns(start_sec), FOREVER_NS)]
+        ends = [parent._end_ns, None if end_sec is None else min(zero + sec_to_ns(end_sec), FOREVER_NS)]
         self._start_ns = max((t for t in starts if t is not None), default=None)
         self._end_ns = min((t for t in ends if t is not None), default=None)
 
@@ -1585,20 +1587,12 @@ def _parse_time(t: str | float | None, open_end: float = math.inf) -> float | No
     return value
 
 
-_LAST_NS = 2**63 - 1  # the last time a table can hold
-
-
-def _to_ns(sec: float) -> int:
-    """Seconds as nanoseconds, those past any recording as its far end."""
-    return round(max(-_LAST_NS / 1e9, min(sec, _LAST_NS / 1e9)) * 1e9)
-
-
 def _seconds(t: float | None) -> str:
     return "None" if t is None else f"{t:.12g} s"
 
 
 def _hz_text(topic: TopicInfo) -> str:
-    return f"{topic.frequency_hz:.1f}" if topic.frequency_hz else "?"
+    return rate_text(topic.frequency_hz) if topic.frequency_hz else "?"
 
 
 def _format_size(size_bytes: int) -> str:

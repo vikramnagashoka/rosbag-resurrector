@@ -231,7 +231,8 @@ def assert_matches_golden(text: str, name: str, bags, tmp_path) -> None:
     match, and every number must match in type and to 1e-9.
 
     What 0.9.0 got wrong is corrected in the saved files. In 0.10.0: rates
-    counted one interval too many (21.1 Hz for 20.9), and health measured
+    counted one interval too many (21.1 Hz for 20.85) and were rounded twice
+    in a message (20.9), and health measured
     gaps against the average rate, which the gaps themselves bring down, so
     it found 12 of 18 missing camera frames, reported a gap twice (as a rate
     drop too), didn't say that a lidar lost 8 of 20 messages, an error, and

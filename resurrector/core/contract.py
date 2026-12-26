@@ -23,10 +23,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from resurrector.core.bag_text import rates_apart
+from resurrector.core.bag_text import rate_text, rates_apart
 from resurrector.core.exceptions import ContractError, UnreadableBagError, bag_problem
 from resurrector.core.paths import user_path
 from resurrector.core.small_file import write_whole
+from resurrector.core.units import at_most
 from resurrector.ingest.health_check import HealthConfig, _is_latched
 from resurrector.ingest.parser import TopicInfo, parse_bag
 
@@ -375,17 +376,17 @@ def check_contract(bag_path: str | Path, contract: Contract) -> ContractResult:
                 code="rate_low", topic=name,
                 message=(
                     f"{name}: {ti.message_count} message(s), no measurable rate; "
-                    f"contract min {tc.min_rate_hz:.1f} Hz"
+                    f"contract min {rate_text(tc.min_rate_hz)} Hz"
                 ),
             ))
         if hz is not None and hz > 0:
-            if tc.min_rate_hz is not None and hz < tc.min_rate_hz:
+            if tc.min_rate_hz is not None and not at_most(tc.min_rate_hz, hz):
                 rate, limit = rates_apart(hz, tc.min_rate_hz)
                 result.violations.append(ContractViolation(
                     code="rate_low", topic=name,
                     message=f"{name}: {rate} Hz below contract min {limit} Hz",
                 ))
-            if tc.max_rate_hz is not None and hz > tc.max_rate_hz:
+            if tc.max_rate_hz is not None and not at_most(hz, tc.max_rate_hz):
                 rate, limit = rates_apart(hz, tc.max_rate_hz)
                 result.violations.append(ContractViolation(
                     code="rate_high", topic=name,

@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from resurrector.core.exceptions import DamagedBagError, InvalidTimeWindowError, MissingExtraError, bag_problem
+from resurrector.core.bag_text import rate_text, rates_apart
+from resurrector.core.units import sec_to_ns
 
 logger = logging.getLogger("resurrector.core.copilot")
 
@@ -97,10 +99,12 @@ def gather_evidence(
         bf, start_sec, end_sec,
     )
     for t in topic_activity:
-        for key, digits in (("rate_in_window_hz", 2), ("overall_rate_hz", 2), ("starts_sec", 3),
-                            ("ends_sec", 3), ("silent_from_sec", 3), ("silent_for_sec", 3)):
-            if t.get(key) is not None:
-                t[key] = round(t[key], digits)
+        for key in ("starts_sec", "ends_sec", "silent_from_sec", "silent_for_sec"):
+            if key in t:
+                t[key] = round(t[key], 3)
+        for key in ("rate_in_window_hz", "overall_rate_hz"):
+            if t[key] is not None:
+                t[key] = float(f"{t[key]:.6g}")
 
     # Health issues overlapping the window.
     overlapping: list[dict[str, Any]] = []
@@ -172,8 +176,8 @@ def window_ns(meta, start_sec: float, end_sec: float) -> tuple[int, int]:
     included and ``end_sec`` isn't, so windows that meet share no message,
     except that a window ending at the bag's end keeps the last message.
     """
-    start = meta.start_time_ns + round(start_sec * 1e9)
-    stop = meta.start_time_ns + round(end_sec * 1e9)
+    start = meta.start_time_ns + sec_to_ns(start_sec)
+    stop = meta.start_time_ns + sec_to_ns(end_sec)
     return start, (meta.end_time_ns + 1 if stop >= meta.end_time_ns else stop)
 
 
@@ -291,8 +295,8 @@ def _in_this_window(topics: list[dict[str, Any]], window: dict[str, float]) -> l
           for t in topics if "ends_sec" in t and well_inside(t, window["end_sec"] - t["ends_sec"])], "end in this window"),
         ([f"⚠ {t['topic']} was silent for {t['silent_for_sec']:.2f}s, from {t['silent_from_sec']:.2f}s."
           for t in silent], "went silent for a second or more"),
-        ([f"⚠ {t['topic']} ran at {t['rate_in_window_hz']:.1f} Hz here vs "
-          f"{t['overall_rate_hz']:.1f} Hz overall — a slowdown in this window."
+        (["⚠ {} ran at {} Hz here vs {} Hz overall".format(
+            t['topic'], *rates_apart(t['rate_in_window_hz'], t['overall_rate_hz'])) + " — a slowdown in this window."
           for t in topics if slow(t)], "ran at under half their overall rate here"),
     ]
     lines = []
@@ -329,7 +333,7 @@ def summarize_rule_based(evidence: dict[str, Any]) -> str:
         rate = top["rate_in_window_hz"]
         lines.append(
             f"Most active: {top['topic']} ({_counted(top['count_in_window'], 'msg')}"
-            + ("" if rate is None else f", {rate:.1f} Hz") + ")."
+            + ("" if rate is None else f", {rate_text(rate)} Hz") + ")."
         )
         lines += _in_this_window(topics, w)
 

@@ -26,6 +26,7 @@ from typing import Any
 from resurrector.core.bag_text import rates_apart
 from resurrector.core.exceptions import BagNotFoundError
 from resurrector.core.paths import user_path
+from resurrector.core.units import at_most
 from resurrector.ingest.parser import parse_bag
 
 # A rate change below this fraction is treated as noise, not a real shift.
@@ -171,12 +172,12 @@ def diff_bags(bag_a: str | Path, bag_b: str | Path) -> BagDiff:
         rb = tb.frequency_hz
         if ra and rb and ra > 0:
             frac = abs(rb - ra) / ra
-            if frac >= _RATE_CHANGE_THRESHOLD:
+            if at_most(_RATE_CHANGE_THRESHOLD, frac):
                 before, after = rates_apart(ra, rb)
                 changes.append(TopicChange(
                     topic=name, kind="rate",
                     detail=f"rate {before} Hz → {after} Hz ({(rb - ra) / ra * 100:+.0f}%)",
-                    a_value=round(ra, 2), b_value=round(rb, 2),
+                    a_value=ra, b_value=rb,
                 ))
 
         # Message-count change

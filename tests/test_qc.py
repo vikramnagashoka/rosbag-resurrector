@@ -344,7 +344,7 @@ class TestRatesThatMeanNothing:
         bags = [_recording(tmp_dir / f"{i}.mcap", 60 * i, 60, imu_hz=0.09 if i == 2 else 0.2) for i in range(3)]
         found = [i for i in run_qc(bags).fleet_issues if i.code == "rate_anomaly"]
         assert [Path(i.bag).name for i in found] == ["2.mcap"]
-        assert "Frequency 0.1 Hz" in found[0].message and "median 0.2 Hz" in found[0].message
+        assert "Frequency 0.09 Hz" in found[0].message and "median 0.2 Hz" in found[0].message
 
     def test_a_bag_without_messages_covers_no_time(self, tmp_dir):
         # Would catch: "Gap of 1700000000.0s": an empty bag's start is 0, 1970.

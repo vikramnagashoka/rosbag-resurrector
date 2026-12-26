@@ -30,6 +30,7 @@ from resurrector.core.exceptions import EmptyExportError, TopicNotFoundError
 from resurrector.core.export import refuse_to_overwrite_source
 from resurrector.core.output_folder import output_file, refuse_to_replace_file
 from resurrector.core.paths import user_path
+from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest import fast_mcap
 from resurrector.ingest.latched import is_latched
 from resurrector.ingest.parser import _mcap_messages, _reader, parse_bag
@@ -54,6 +55,15 @@ def _messages(f, reader, summary, channel_ids: list[int], start_ns: int | None,
     topics = [summary.channels[c].topic for c in channel_ids]
     for _, channel, msg in _mcap_messages(f, reader, summary, topics, start_ns, end_ns):
         yield fast_mcap.RawMessage(channel.id, msg.sequence, msg.log_time, msg.publish_time, msg.data)
+
+
+def _checked_range(start_sec: float, end_sec: float) -> tuple[float, float]:
+    start_sec, end_sec = number("start_sec", start_sec, None), number("end_sec", end_sec, None)
+    if end_sec <= start_sec:
+        raise ValueError(
+            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
+        )
+    return start_sec, end_sec
 
 
 def trim_to_mcap(
@@ -94,17 +104,14 @@ def trim_to_mcap(
         EarlierExportError: ``output_path`` is there already (a
             ``FileExistsError``).
         ValueError: The output is the source bag itself or doesn't end in
-            .mcap (``BagEndingError``), or the range is empty.
+            .mcap (``BagEndingError``), or the range is empty or has a NaN.
         TopicNotFoundError: One of ``topics`` isn't in the bag.
         EmptyExportError: No message in the range, so no file is written.
             (A latched topic on its own still gets its message from before.)
     """
     from mcap.writer import Writer
 
-    if end_sec <= start_sec:
-        raise ValueError(
-            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
-        )
+    start_sec, end_sec = _checked_range(start_sec, end_sec)
 
     source = user_path(source_path)
     output = user_path(output_path)
@@ -119,8 +126,8 @@ def trim_to_mcap(
         raise TopicNotFoundError(missing, known, source)
     refuse_to_replace_file(output, overwrite)
     bag_start_ns = metadata.start_time_ns
-    target_start_ns = bag_start_ns + round(start_sec * 1e9)
-    target_end_ns: int | None = bag_start_ns + round(end_sec * 1e9)
+    target_start_ns = bag_start_ns + max(sec_to_ns(start_sec), 0)
+    target_end_ns: int | None = bag_start_ns + sec_to_ns(end_sec)
     if target_end_ns >= metadata.end_time_ns:
         target_end_ns = None  # as BagFrame.time_slice, which the other formats use
 
@@ -244,11 +251,7 @@ def trim_to_format(
             f"Unsupported trim format: {format}. "
             f"Supported: {sorted(SUPPORTED_FORMATS)}"
         )
-
-    if end_sec <= start_sec:
-        raise ValueError(
-            f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})"
-        )
+    start_sec, end_sec = _checked_range(start_sec, end_sec)
 
     if format == "mcap":
         return trim_to_mcap(source_path, output_path, start_sec, end_sec, topics, overwrite)

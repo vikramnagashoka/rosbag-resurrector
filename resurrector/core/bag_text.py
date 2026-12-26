@@ -1,7 +1,8 @@
-"""How messages name bags and give rates (the CLI, contract, qc)."""
+"""How messages and tables name bags and give rates."""
 
 from __future__ import annotations
 
+import math
 import os
 from collections import Counter
 from collections.abc import Iterable
@@ -28,11 +29,20 @@ def short_names(paths: Iterable[str | os.PathLike]) -> dict[str, str]:
     return names
 
 
+def rate_text(hz: float) -> str:
+    """A rate as text, without the unit: one decimal, and under 1 Hz two
+    digits that count, so a camera with a frame every 80 s isn't at 0.0 Hz."""
+    if hz >= 0.95 or not hz > 0:
+        return f"{hz:.1f}"
+    return f"{hz:.{1 - math.floor(math.log10(hz))}f}".rstrip("0")
+
+
 def rates_apart(a: float, b: float) -> tuple[str, str]:
-    """Two different rates as text that differs: one decimal, or as many as
-    it takes, so no message says that 0.1 Hz is below 0.1 Hz."""
-    for digits in range(1, 10):
-        texts = f"{a:.{digits}f}", f"{b:.{digits}f}"
+    """Two different rates as text that differs: :func:`rate_text`, or as many
+    decimals as it takes, so no message says that 0.1 Hz is below 0.1 Hz."""
+    texts = rate_text(a), rate_text(b)
+    for digits in range(2, 10):
         if texts[0] != texts[1]:
             return texts
-    return repr(a), repr(b)
+        texts = f"{a:.{digits}f}", f"{b:.{digits}f}"
+    return texts if texts[0] != texts[1] else (repr(a), repr(b))

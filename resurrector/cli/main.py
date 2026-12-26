@@ -2242,6 +2242,7 @@ def quicklook(
 
       resurrector quicklook experiment.mcap --json -
     """
+    from resurrector.core.bag_text import rate_text
     from resurrector.core.topic_groups import classify_topics
     from rich.table import Table
     from rich.text import Text
@@ -2290,7 +2291,7 @@ def quicklook(
     for group in groups:
         for i, topic_name in enumerate(group.topics):
             topic = bf._find_topic(topic_name)
-            freq = f"{topic.frequency_hz:.0f}" if topic.frequency_hz else "?"
+            freq = rate_text(topic.frequency_hz) if topic.frequency_hz else "?"
             th = health.topic_scores.get(topic_name)
             h = topic_health_icon(th, short=True)
 

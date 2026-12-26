@@ -245,8 +245,8 @@ def _rate_hz(count: int, span_sec: float) -> float | None:
     """Average rate of ``count`` messages, the first and last ``span_sec`` apart."""
     if count < 2 or span_sec <= 0:
         return None
-    hz = (count - 1) / span_sec
-    return round(hz, 2) if hz >= 1 else float(f"{hz:.3g}")
+    # Nine digits: 200.0, not 200.00000000000003, and still 33.3333 where a limit is 33.333.
+    return float(f"{(count - 1) / span_sec:.9g}")
 
 
 def _file_key(f) -> tuple:

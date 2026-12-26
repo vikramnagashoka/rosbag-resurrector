@@ -25,6 +25,7 @@ import numpy as np
 
 from resurrector.core.exceptions import ClipModelError, MissingExtraError, UnsupportedImageEncodingError
 from resurrector.core.paths import user_path
+from resurrector.core.units import number, sec_to_ns
 from resurrector.ingest.images import to_display
 
 if TYPE_CHECKING:
@@ -176,7 +177,7 @@ class FrameSampler:
         self.sampled = self.damaged = 0
         interval_ns = max(1, int(1e9 / self.target_hz))
         # Half an interval of slack: a camera's frames never land exactly on the second.
-        max_gap_ns = int(self.max_gap_sec * 1e9) - interval_ns // 2
+        max_gap_ns = sec_to_ns(self.max_gap_sec) - interval_ns // 2
         next_ns: int | None = None
         kept: np.ndarray | None = None  # small copy of the last changed frame
         kept_ns = 0
@@ -533,9 +534,10 @@ class FrameSearchEngine:
         Sorted by average similarity. ``.total`` on the returned list is how
         many clips there were.
         """
+        max_gap_ns = sec_to_ns(number("clip_duration_sec", clip_duration_sec))
         query_emb = self._get_embedder().embed_text(query)
         rows = self._index.search_clips(
-            query_embedding=query_emb.tolist(), max_gap_ns=int(clip_duration_sec * 1e9), top_k=top_k,
+            query_embedding=query_emb.tolist(), max_gap_ns=max_gap_ns, top_k=top_k,
             bag_id=bag_id, min_similarity=min_similarity, share_of_best=CLIP_SHARE_OF_BEST,
         )
         return SearchResults([
