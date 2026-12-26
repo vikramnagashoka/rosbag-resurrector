@@ -376,10 +376,10 @@ def test_a_video_name_opencv_doesnt_know(tmp_path):
 @pytest.mark.parametrize("command", ["info", "quicklook"])
 def test_a_converted_recording_goes_by_its_own_name(tmp_path, command):
     # Would catch: `info run.bag` titled run.bag.mcap, a file the user never made.
-    copy = _bag(tmp_path / "run.bag.mcap")
     (tmp_path / "run.bag").write_bytes(b"#ROSBAG V2.0\n")
-    times = os.stat(copy)
-    os.utime(tmp_path / "run.bag", ns=(times.st_atime_ns, times.st_mtime_ns))  # the copy is up to date
+    copy = _bag(tmp_path / "run.bag.mcap")
+    times = os.stat(tmp_path / "run.bag")
+    os.utime(copy, ns=(times.st_atime_ns, times.st_mtime_ns))  # the copy is up to date
     r = _run(command, tmp_path / "run.bag")
     assert r.exit_code == 0 and "run.bag " in r.stdout and "run.bag.mcap" not in r.stdout, r.output
 

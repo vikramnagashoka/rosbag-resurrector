@@ -599,6 +599,7 @@ def save_search_results(
     query: str,
     save_dir: str | Path,
     extract_clips: bool = False,
+    overwrite: bool = False,
 ) -> Path:
     """Save search results to disk with extracted frames/clips and metadata.
 
@@ -611,17 +612,48 @@ def save_search_results(
         query: The search query text.
         save_dir: Directory to save results.
         extract_clips: If True and results are ClipSearchResult, extract MP4 clips.
+        overwrite: Replace what is in the way in ``save_dir``, and remove an
+            earlier search's pictures, instead of raising
+            :class:`~resurrector.core.exceptions.EarlierExportError`.
 
     Returns:
         Path to the save directory.
     """
+    from resurrector.core.exceptions import EarlierExportError
+    from resurrector.core.export_listing import read_json
+    from resurrector.core.output_folder import output_folder
+
     save_dir = user_path(save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
+    before = read_json(save_dir / "results.json")
+    before = before if isinstance(before, dict) and isinstance(before.get("results"), list) else {}
+    if before and before.get("query") != query and not overwrite:
+        raise EarlierExportError(save_dir, f"{save_dir} holds the results of another search ({before.get('query')!r}), "
+                                           f"so nothing was written.", ["results.json"], other_recording=True)
+    earlier = [e["saved_file"] for e in before.get("results", []) if isinstance(e, dict) and e.get("saved_file")]
+    writes = ["results.json", *(_saved_name(rank, r) for rank, r in enumerate(results, 1))]
+    about = {"format": "mp4" if extract_clips else "jpeg", "topics": sorted({r.topic for r in results}),
+             "bags": sorted({Path(r.bag_path).name for r in results})}
+    with output_folder(save_dir, writes, overwrite=overwrite, about=about,
+                       # From before 0.10.0, which kept no listing.
+                       earlier=["results.json", *earlier] if before and overwrite else ()) as folder:
+        _write_search_results(results, query, folder, extract_clips)
+    logger.info("Saved %d results to %s", len(results), save_dir)
+    return save_dir
+
+
+def _saved_name(rank: int, r: FrameSearchResult | ClipSearchResult) -> str:
+    stem = f"{rank:02d}_{Path(r.bag_path).stem}"
+    if isinstance(r, ClipSearchResult):
+        return f"{stem}_{r.start_offset_sec:.1f}s-{r.end_offset_sec:.1f}s.mp4"
+    return f"{stem}_{r.offset_sec:.1f}s.jpg"
+
+
+def _write_search_results(results: list, query: str, save_dir: Path, extract_clips: bool) -> None:
     entries = []
 
     for rank, r in enumerate(results, 1):
         is_clip = isinstance(r, ClipSearchResult)
-        stem = f"{rank:02d}_{Path(r.bag_path).stem}"
+        name = _saved_name(rank, r)
         if is_clip:
             entry = {
                 "rank": rank,
@@ -638,7 +670,7 @@ def save_search_results(
                 "end_timestamp_sec": round(r.end_sec, 2),
                 "frame_count": r.frame_count,
             }
-            name, save = f"{stem}_{r.start_offset_sec:.1f}s-{r.end_offset_sec:.1f}s.mp4", _save_clip
+            save = _save_clip
         else:
             entry = {
                 "rank": rank,
@@ -650,7 +682,7 @@ def save_search_results(
                 "timestamp_sec": round(r.timestamp_sec, 2),
                 "frame_index": r.frame_index,
             }
-            name, save = f"{stem}_{r.offset_sec:.1f}s.jpg", _save_frame
+            save = _save_frame
 
         if extract_clips or not is_clip:
             entry["saved_file"] = None
@@ -668,8 +700,6 @@ def save_search_results(
         "results": entries,
     }
     (save_dir / "results.json").write_text(json.dumps(results_json, indent=2), encoding="utf-8")
-    logger.info("Saved %d results to %s", len(entries), save_dir)
-    return save_dir
 
 
 def _save_frame(r: FrameSearchResult, path: Path) -> None:

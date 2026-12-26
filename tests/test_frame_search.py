@@ -267,9 +267,37 @@ class TestSearch:
         assert (out / first["saved_file"]).stat().st_size > 0 and "error" not in first
         assert (first["offset_sec"], first["timestamp_ns"]) == (frames[0].offset_sec, frames[0].timestamp_ns)
         bag.unlink()
-        vision.save_search_results(frames, "red", out)
+        vision.save_search_results(frames, "red", out, overwrite=True)
         for entry in json.loads((out / "results.json").read_text())["results"]:
             assert entry["saved_file"] is None and "bag.mcap" in entry["error"]
+
+    @pytest.mark.parametrize("listed", [True, False], ids=["this version's", "0.9.0's"])
+    def test_a_second_search_is_not_mixed_with_the_first(self, engine, tmp_path, listed):
+        """Would catch: the pictures of two searches in one folder, with a results.json that lists one."""
+        from resurrector.core.exceptions import EarlierExportError
+
+        many, one, out = engine.search("red", top_k=3), engine.search("red", top_k=1), tmp_path / "out"
+        vision.save_search_results(many, "a red box", out)
+        (out / "notes.txt").write_text("mine")
+        if not listed:
+            (out / ".resurrector-export.json").unlink()
+        files = {p.name: p.read_bytes() for p in out.iterdir()}
+        with pytest.raises(EarlierExportError, match="another search"):
+            vision.save_search_results(one, "a person", out)
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == files
+        vision.save_search_results(one, "a person", out, overwrite=True)
+        entries = json.loads((out / "results.json").read_text())["results"]
+        assert sorted(p.name for p in out.glob("*.jpg")) == [e["saved_file"] for e in entries] and len(entries) == 1
+        assert (out / "notes.txt").read_text() == "mine"
+
+    def test_a_results_json_of_yours_stays(self, engine, tmp_path):
+        """Would catch: --save into a project folder replacing its results.json."""
+        from resurrector.core.exceptions import EarlierExportError
+
+        (tmp_path / "results.json").write_text('{"accuracy": 0.9}')
+        with pytest.raises(EarlierExportError):
+            vision.save_search_results(engine.search("red", top_k=1), "red", tmp_path)
+        assert (tmp_path / "results.json").read_text() == '{"accuracy": 0.9}'
 
 
 class TestModel:

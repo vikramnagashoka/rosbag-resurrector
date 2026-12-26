@@ -11,6 +11,7 @@ What every command needs is done here, so a new command can't forget it:
 - An option typed without its value (``--sync -f parquet``). Click takes the
   next option for the value, and then blames the word after it, or writes to
   a folder named ``--overwrite``.
+- A file to write that the command also reads (:func:`~resurrector.cli.writing.check_outputs`).
 - The examples in ``--help``: one command per line. Markdown, which Typer
   reads docstrings as, runs them together into one paragraph.
 - Output a stream can't encode (:func:`~resurrector.cli.console.tolerant_streams`).
@@ -31,6 +32,7 @@ from rich.markup import escape
 from typer.core import TyperCommand
 
 from resurrector.cli.console import Console, tolerant_streams
+from resurrector.cli.writing import check_outputs
 from resurrector.core.paths import user_path
 
 err_console = Console(stderr=True, soft_wrap=True, highlight=False)
@@ -79,7 +81,9 @@ class _Command(TyperCommand):
             value = next(words, "")
             if value.split("=")[0] in options:
                 raise typer.BadParameter(f"it needs a value, and {value} is another option.", ctx=ctx, param_hint=word)
-        return super().parse_args(ctx, args)
+        rest = super().parse_args(ctx, args)
+        check_outputs(ctx, self.get_params(ctx))
+        return rest
 
 
 class App(typer.Typer):

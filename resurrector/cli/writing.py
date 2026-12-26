@@ -5,7 +5,8 @@ clean up after any exception. This turns what ended them into one line and
 an exit code, and makes ``kill`` and a closed terminal go the same way as
 Ctrl-C instead of ending the process with the temporary files still there.
 
-:func:`file_to_write` keeps an option that names a file from naming a bag.
+:func:`file_to_write` keeps an option that names a file from naming a bag or
+other data, and :func:`check_outputs` from naming what the command reads.
 """
 
 from __future__ import annotations
@@ -30,22 +31,47 @@ from resurrector.core.paths import user_path
 err_console = Console(stderr=True, soft_wrap=True)
 
 
-def file_to_write(param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
+_WRITES = "resurrector.files_to_write"
+
+
+def file_to_write(ctx: typer.Context, param: typer.CallbackParam, value: Optional[Path]) -> Optional[Path]:
     """Callback of every option that names a report, a log or another small
-    file to write: refuses a recording, before the command reads anything.
+    file to write: refuses a recording, a table, the index and other data,
+    before the command reads anything.
 
     ``resurrector qc --json *.mcap`` is why: the shell makes the first bag of
     the folder the file to write.
     """
-    from resurrector.ingest.scanner import is_recording
+    from resurrector.core.small_file import why_not_replace
 
-    if value is not None and str(value) != "-" and is_recording(path := user_path(value)):
-        option = param.opts[0]
-        what = ("is a recording, and writing there would destroy it" if path.exists()
-                else "is the name of a recording")
-        or_stdout = ", or - for the terminal" if option == "--json" else ""
-        raise typer.BadParameter(f"{value} {what}. {option} takes the file to write{or_stdout}.")
+    if value is not None and str(value) != "-":
+        if why := why_not_replace(value):
+            raise typer.BadParameter(f"{value} {why}. {_takes(param)}")
+        ctx.meta.setdefault(_WRITES, {})[param.name] = param
     return value
+
+
+def _takes(param: typer.CallbackParam) -> str:
+    option = param.opts[0]
+    return f"{option} takes the file to write{', or - for the terminal' if '--json' in param.opts else ''}."
+
+
+def check_outputs(ctx: typer.Context, params: list) -> None:
+    """Refuse a file to write that is also a file the command reads or
+    writes under another option: ``benchmark --metrics m.json --json m.json``
+    would put the report in place of the metrics."""
+    from resurrector.core.small_file import same_file
+
+    for name, param in ctx.meta.get(_WRITES, {}).items():
+        for other in params:
+            if other.name == name or other.type.name not in ("path", "file", "directory"):
+                continue
+            named = ctx.params.get(other.name)
+            for path in named if isinstance(named, (list, tuple)) else [named]:
+                if path is not None and str(path) != "-" and same_file(ctx.params[name], path):
+                    what = other.opts[0] if other.param_type_name == "option" else other.make_metavar(ctx)
+                    raise typer.BadParameter(
+                        f"{ctx.params[name]} is what {what} names too. {_takes(param)}", ctx=ctx, param=param)
 
 
 class _Stopped(KeyboardInterrupt):

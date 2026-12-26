@@ -26,6 +26,7 @@ from typing import Any
 from resurrector.core.bag_text import rates_apart
 from resurrector.core.exceptions import ContractError, UnreadableBagError, bag_problem
 from resurrector.core.paths import user_path
+from resurrector.core.small_file import write_whole
 from resurrector.ingest.health_check import HealthConfig, _is_latched
 from resurrector.ingest.parser import TopicInfo, parse_bag
 
@@ -433,10 +434,10 @@ def save_contract(contract: Contract, path: str | Path) -> Path:
             import yaml
         except ImportError as e:
             raise _no_yaml("Writing") from e
-        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        text = yaml.safe_dump(data, sort_keys=False)
     else:
-        path.write_text(json.dumps(data, indent=2))
-    return path
+        text = json.dumps(data, indent=2)
+    return write_whole(path, text)
 
 
 def load_contract(path: str | Path) -> Contract:

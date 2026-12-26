@@ -22,6 +22,7 @@ from typing import Any, Optional
 import typer
 from resurrector.cli.console import Console
 from resurrector.cli.writing import file_to_write
+from resurrector.core.small_file import write_whole
 from rich.markup import escape
 
 _console = Console()
@@ -77,7 +78,7 @@ def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[P
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
     if is_stdout(value):
         route_stdout_to_stderr(ctx)
-    return file_to_write(param, value)
+    return file_to_write(ctx, param, value)
 
 
 def json_option(help: str):
@@ -112,7 +113,7 @@ def emit_json(payload: Any, dest: Path, saved: str) -> None:
         out.flush()
         return
     try:
-        Path(dest).write_text(text)
+        write_whole(dest, text)
     except OSError as e:
         reason = "it's a folder" if isinstance(e, IsADirectoryError) else (
             e.strerror.lower() if e.strerror else str(e))

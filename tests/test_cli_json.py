@@ -772,7 +772,7 @@ def test_export_refuses_a_summary_over_an_earlier_table(bags, tmp_path, target):
     elif target == "source":
         dest = source
     result = run("export", bags["a"], "-t", "/joint_states", "-o", out, "--json", dest)
-    reason = "is a recording" if target == "source" else "conflicts with the export"
+    reason = {"source": "is a recording", "table": "is a file of an export", "hardlink": "holds data, not text"}[target]
     assert result.exit_code != 0 and reason in result.output
     assert source.read_bytes() == original
     assert imu.read_bytes() == before and not (out / "joint_states.parquet").exists()

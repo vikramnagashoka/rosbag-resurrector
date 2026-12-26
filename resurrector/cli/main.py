@@ -19,6 +19,7 @@ from resurrector.cli.jsonout import emit_json, is_stdout, json_option, route_std
 from resurrector.cli.undecodable import DECODERS_HELP, SKIP_HELP
 from resurrector.cli.writing import exporting, file_to_write, writing
 from resurrector.core.export import TENSORFLOW_WHERE
+from resurrector.core.small_file import same_file, write_whole
 
 app = App(
     name="resurrector",
@@ -1682,7 +1683,7 @@ def benchmark(
             undecodable.ask(e.topics, can_skip=False)
 
     if write_baseline:
-        baseline.write_text(json.dumps(values, indent=2), encoding="utf-8")
+        write_whole(baseline, json.dumps(values, indent=2))
     if update_baseline:
         console.print(f"[green]Baseline ({len(values)} metrics) written to {rich_escape(str(baseline))}[/green]",
                       highlight=False, soft_wrap=True)
@@ -1956,7 +1957,9 @@ def report(
                           f"name, or leave out --format.[/red]")
         raise typer.Exit(2)
     resolved_fmt = named or fmt or "html"
-    out_path = output or Path(f"{bag.stem}_incident.{resolved_fmt}")
+    # Without -o, a name that is free: not the last report's, nor --json's.
+    names = (Path(f"{bag.stem}_incident{n}.{resolved_fmt}") for n in ("", *(f"-{n}" for n in range(2, 10_000))))
+    out_path = output or next(p for p in names if not p.exists() and not (json_output and same_file(p, json_output)))
 
     with writing(out_path, "Report"), own_note("copilot", "No AI summary"):
         result = generate_incident_report(
@@ -3207,6 +3210,10 @@ def search_frames_cmd(
              "The directory is created if it does not exist. "
              "e.g. --save ./search_results",
     )] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite",
+        help="Replace what is in the way in the --save directory: an earlier "
+             "search's files, or yours with the same names. e.g. --overwrite",
+    )] = False,
     db: Annotated[Optional[Path], typer.Option("--db",
         help="Path to a non-default index database. Defaults to "
              "~/.resurrector/index.db. Match the value used by `scan` and "
@@ -3315,7 +3322,8 @@ def search_frames_cmd(
                       soft_wrap=True)
 
     if save:
-        folder = save_search_results(results, query, save, extract_clips=clips)
+        with writing(save, "Saving", option="--save"):
+            folder = save_search_results(results, query, save, extract_clips=clips, overwrite=overwrite)
         entries = json.loads((folder / "results.json").read_text(encoding="utf-8"))["results"]
         problems = {e["error"] for e in entries if e.get("error")}
         saved = sum(1 for e in entries if e.get("saved_file"))
