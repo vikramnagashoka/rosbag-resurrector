@@ -1588,7 +1588,7 @@ def export_bag(
     ),
 ) -> dict[str, Any]:
     """Run a synchronous bag export. Returns the output path on completion,
-    with ``skipped_topics`` (no messages, so no file), ``fields_left_out``
+    with ``skipped_topics`` (nothing to write, with the reason), ``fields_left_out``
     (pixels, points and long arrays, which a table doesn't hold), ``replaced``
     (an earlier export there is gone) and ``notes`` (anything else to know,
     such as numbers that were rounded).
@@ -2549,10 +2549,11 @@ def create_dataset_version_api(
     ``topics`` applies to every bag that gives none of its own;
     ``action_topics`` and ``metadata.task`` are for lerobot and rlds.
 
-    Returns 404 for an unknown dataset, 400 for a bag that isn't there or
-    can't be read, a topic a bag lacks, an unknown (or null) format or sync
-    method, a negative tolerance or a version name that can't be a folder,
-    and 409 for a version the dataset already has.
+    Returns 404 for an unknown dataset, 400 for no bags, a bag that isn't
+    there or can't be read, a topic a bag lacks, an anchor that isn't one of
+    the topics, metadata of the wrong type, an unknown (or null) format or
+    sync method, a negative tolerance or a version name that can't be a
+    folder, and 409 for a version the dataset already has.
     """
     from resurrector.core.dataset import BagRef, SyncConfig, DatasetMetadata
 
@@ -2638,7 +2639,7 @@ def export_dataset_version_api(
     downsample / format settings, and writes data + manifest +
     auto-README + reproducibility config under
     ``<output_dir>/<dataset>/<version>/``. Returns that folder's full path
-    as ``output``, with ``skipped_topics`` (no messages, so no data),
+    as ``output``, with ``skipped_topics`` (nothing to write, with the reason),
     ``fields_left_out``, ``replaced`` and ``notes`` as the single-bag export
     route gives them. Synchronous; large datasets block the request. Returns 404 for an unknown dataset or version; 400
     when LeRobot can't store a camera's frames; 409 when the folder holds

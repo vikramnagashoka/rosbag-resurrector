@@ -29,6 +29,22 @@ describe('a finished export', () => {
     expect(screen.getByTestId('export-leftovers')).toHaveTextContent('/hw has integers beyond +/-2**53 in id')
   })
 
+  it('says why each topic has no data', () => {
+    // Would catch: "No messages, so no data: /log" for a topic of 200 texts
+    // that a LeRobot dataset has no place for.
+    const skipped_topics = [
+      { topic: '/tf', reason: 'no messages', bag: 'a.mcap' }, { topic: '/map', reason: 'no messages' },
+      { topic: '/log', reason: 'no numeric fields', bag: 'a.mcap' }, { topic: '/tf', reason: 'no numeric fields', bag: 'b.mcap' },
+    ]
+    expect(exportedMessage('/out', { ...PLAIN, skipped_topics }))
+      .toBe('Exported to /out. Not in it: 2 topics with no messages; 2 topics with no numeric fields.')
+    render(<ExportLeftovers result={{ ...PLAIN, skipped_topics }} />)
+    expect([...screen.getByTestId('export-leftovers').querySelectorAll('p')].map(p => p.textContent)).toEqual([
+      'No messages, so no data: /tf in a.mcap; /map.',
+      'No numeric fields, so no data: /log in a.mcap; /tf in b.mcap.',
+    ])
+  })
+
   it('takes no room when there is nothing to say', () => {
     const { container } = render(<ExportLeftovers result={PLAIN} />)
     expect(container).toBeEmptyDOMElement()

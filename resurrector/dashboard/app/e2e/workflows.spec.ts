@@ -35,6 +35,7 @@ for (const path of ['/n/datasets', '/classic/datasets']) {
       for (const topic of await form.getByRole('group', { name: 'Topics' }).getByRole('checkbox').all()) await topic.uncheck()
       await expect(form.getByText('Tick at least one topic.')).toBeVisible()
       await form.getByRole('checkbox', { name: '/ramp', exact: true }).check()
+      await expect(form.getByLabel('Synchronize topics')).toBeDisabled()   // one topic has nothing to line up with
       await form.getByLabel('Format').selectOption('csv')
       await form.getByLabel('Downsample (Hz)').fill('1O')
       await expect(add).toBeDisabled()

@@ -32,7 +32,6 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     await waitFor(() => expect(within(topics).getAllByRole('checkbox')).toHaveLength(2))   // /imu, /joints
     expect(topics.textContent).toContain('Not in all of these bags, so left out: /gps, /tf')
     expect(topics.textContent).toContain('Not exportable (no decoder): /odd')
-    fireEvent.click(within(topics).getByLabelText('/joints'))
     fireEvent.change(screen.getByLabelText('Synchronize topics'), { target: { value: 'nearest' } })
     fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: '25' } })
     fireEvent.change(screen.getByLabelText('Downsample (Hz)'), { target: { value: '5O' } })
@@ -45,10 +44,32 @@ describe.each([true, false])('NewVersion (classic: %s)', classic => {
     fireEvent.click(add())
     await waitFor(() => expect(onClose).toHaveBeenCalled())
     expect(onAdd).toHaveBeenLastCalledWith({
-      version: '1.0', bag_refs: [{ path: '/data/a.mcap' }, { path: '/data/b.mcap' }], topics: ['/imu'],
+      version: '1.0', bag_refs: [{ path: '/data/a.mcap' }, { path: '/data/b.mcap' }], topics: ['/imu', '/joints'],
       action_topics: [], sync_config: { method: 'nearest', tolerance_ms: 25 }, export_format: 'parquet',
       downsample_hz: 50, metadata: {},
     })
+  })
+
+  it('does not offer to align one topic', async () => {
+    // Would catch: a version of one topic stored with a sync that no export
+    // uses, and only the terminal saying so.
+    const onAdd = vi.fn().mockResolvedValue(null)
+    render(<NewVersion classic={classic} dataset="pick" taken={[]} onAdd={onAdd} onClose={() => {}} />)
+    fireEvent.click(await screen.findByText('a.mcap'))
+    const sync = screen.getByLabelText('Synchronize topics') as HTMLSelectElement
+    await waitFor(() => expect(sync).toBeEnabled())
+    fireEvent.change(sync, { target: { value: 'nearest' } })
+    fireEvent.change(screen.getByLabelText('Tolerance (ms)'), { target: { value: 'x' } })
+    expect(add()).toBeDisabled()
+    for (const name of ['/joints', '/tf']) fireEvent.click(screen.getByLabelText(name))
+    expect(sync).toBeDisabled()
+    expect(sync.selectedOptions[0].textContent).toBe('needs two topics or more')
+    expect(screen.queryByLabelText('Tolerance (ms)')).toBeNull()
+    fireEvent.click(add())
+    await waitFor(() => expect(onAdd).toHaveBeenCalled())
+    expect(onAdd.mock.calls[0][0]).toMatchObject({ topics: ['/imu'], sync_config: null })
+    fireEvent.click(screen.getByLabelText('/tf'))   // with a second one, what was picked is back
+    expect(sync.value).toBe('nearest')
   })
 
   it('a LeRobot version has a task and action topics, and no sync of its own', async () => {
