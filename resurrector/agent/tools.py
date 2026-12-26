@@ -3075,6 +3075,9 @@ def run_qc(path: str, contract: str | None = None, offset: int = 0) -> dict[str,
         rules_file = _resolve(contract)
         init = f"{command_line('contract', 'init')} <good bag> -o {quote_arg(str(rules_file))}"
         if not rules_file.is_file():
+        if rules_file.is_dir():
+            raise ToolError("invalid_arguments", f"{rules_file} is a folder, not a contract.",
+                            hint="Name the contract file in it.")
             raise ToolError("not_found", f"No contract at {rules_file}.",
                             hint=f"`{init}` writes one from a bag that is known to be good.")
         try:

@@ -2144,6 +2144,8 @@ def contract_check(
         if failed:
             _say_failed([f"{bag.name}: {v.code}: {v.message}" for v in result.violations])
     elif unread:
+    except OSError as e:  # a folder: exit 1 would read as a bag that broke the contract
+        raise _stop(f"Can't read {e.filename}: {_os_reason(e)}", 2)
         _open_bag(bag)  # says why, and exits 1
         raise _stop(result.violations[0].message)  # it opens, and a part of it doesn't read
     elif result.passed:

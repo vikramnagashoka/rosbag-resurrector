@@ -254,6 +254,17 @@ class TestBadContracts:
         missing = _gate(bag, "-c", tmp_dir / "nope.json")
         assert missing.exit_code == 2 and "Contract not found" in missing.stderr and missing.stdout == ""
 
+        assert command_line("contract", "init", "GOOD.mcap", "-o", str(tmp_dir / "nope.json")) in missing.stderr
+
+    def test_a_folder_is_no_contract(self, tmp_dir):
+        """Would catch: exit 1, which a CI gate reads as a bag that broke the contract."""
+        from resurrector.agent import tools
+
+        bag = _imu_and_joints(tmp_dir / "ok.mcap", 50)
+        r = _gate(bag, "-c", tmp_dir)
+        assert r.exit_code == 2 and r.stderr.strip() == f"Can't read {tmp_dir}: it's a folder" and r.stdout == ""
+        error = tools.call("run_qc", {"path": str(bag), "contract": str(tmp_dir)}, tools.make_context(tmp_dir / "o"))["error"]
+        assert error["message"].endswith("is a folder, not a contract.") and "contract init" not in error["hint"]
     def test_bom_and_notes_are_fine(self, tmp_dir):
         # PowerShell 5's Out-File writes a UTF-8 BOM; "_"-keys are notes.
         p = tmp_dir / "c.json"
