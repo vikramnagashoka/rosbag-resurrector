@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -38,7 +39,7 @@ _NAMES = {"--json", "--log-file", "--baseline", "--output"}
 _FOLDERS_OR_BAGS = {("export", "--output"), ("export-frames", "--output"), ("demo", "--output"), ("dataset export", "--output"),
                     ("report", "--baseline")}
 OPTIONS = [(name, opt) for name, c in _commands() for p in c.params for opt in _NAMES.intersection(p.opts)
-           if p.type.name == "path" and (" ".join(name), opt) not in _FOLDERS_OR_BAGS]
+           if (" ".join(name), opt) not in _FOLDERS_OR_BAGS]
 
 
 @pytest.fixture(scope="module")
@@ -123,7 +124,9 @@ def test_a_file_the_command_also_names_is_not_written(files, args):
     (files / "w").mkdir()
     before = _contents(files)
     r = CliRunner().invoke(app, args.split())
-    assert r.exit_code == 2 and "names too" in " ".join(r.output.split()), r.output
+    said = " ".join(r.output.replace("│", " ").split())  # without the box Typer draws
+    assert r.exit_code == 2 and "names too" in said, r.output
+    assert re.search("--(json|output|baseline|log-file) takes the file to write", said), r.output
     assert _contents(files) == before
 
 

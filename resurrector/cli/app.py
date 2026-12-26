@@ -81,9 +81,7 @@ class _Command(TyperCommand):
             value = next(words, "")
             if value.split("=")[0] in options:
                 raise typer.BadParameter(f"it needs a value, and {value} is another option.", ctx=ctx, param_hint=word)
-        rest = super().parse_args(ctx, args)
-        check_outputs(ctx, self.get_params(ctx))
-        return rest
+        return super().parse_args(ctx, args)
 
 
 class App(typer.Typer):
@@ -100,6 +98,7 @@ class App(typer.Typer):
                 from resurrector.cli.errors import debug, show_traceback
 
                 kw = {name: _expanded(value) for name, value in kw.items()}
+                check_outputs(fn, kw)
                 try:
                     return fn(*a, **kw)
                 except _ON_PURPOSE as e:

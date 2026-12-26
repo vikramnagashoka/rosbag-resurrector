@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 import typer
 from resurrector.cli.console import Console
-from resurrector.cli.writing import file_to_write
+from resurrector.cli.writing import WRITERS, file_to_write
 from resurrector.core.small_file import write_whole
 from rich.markup import escape
 
@@ -78,7 +78,10 @@ def _json_dest(ctx: typer.Context, param: typer.CallbackParam, value: Optional[P
     """``--json`` callback: with ``-``, route the command's other output to stderr."""
     if is_stdout(value):
         route_stdout_to_stderr(ctx)
-    return file_to_write(ctx, param, value)
+    return file_to_write(param, value)
+
+
+WRITERS.append(_json_dest)
 
 
 def json_option(help: str):
